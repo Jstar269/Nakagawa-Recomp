@@ -4066,7 +4066,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {285, 286, 287, 288}
                          | {260, 261, 262}
                          | {240, 241, 242, 243, 244, 245}
-                         | {230, 231, 232, 233, 234, 236}
+                         | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
                          | {218, 219, 220, 221, 222, 223, 224, 225, 226}
@@ -7619,6 +7619,9 @@ class HleMeasureProbeTests(unittest.TestCase):
          "HLE_CASE_UTILITY_BUSY", "PSP-HLE-UTILITY-BUSY-001"),
         ("hle-libc-pointers", 236, "hle_libc_pointers", None,
          "HLE_CASE_LIBC_POINTERS", "PSP-HLE-LIBC-PTR-001"),
+        # #5868 and #2397: the same helper and the same checks.
+        ("hle-async-pools", 291, "hle_async_pools", None,
+         "HLE_CASE_ASYNC_POOLS", "PSP-HLE-ASYNC-POOLS-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -7933,6 +7936,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceKernelLibcGettimeofday", "sceIoRename",
         # hle-libc-pointers: its block leaves the cache round each call.
         "sceKernelDcacheWritebackInvalidateRange",
+        # hle-async-pools: the asynchronous calls on a read-only font.
+        "sceIoOpenAsync", "sceIoReadAsync", "sceIoCloseAsync", "sceIoWaitAsyncCB", "sceIoGetAsyncStat",
         # hle-utility-args: the parameter block leaves the data cache before InitStart reads it.
         "sceKernelDcacheWritebackAll",
     })
@@ -8385,6 +8390,14 @@ class HleMeasureProbeTests(unittest.TestCase):
         for writer in ("hle_step(", "hle_write(", "hle_record(", "hle_skip("):
             self.assertNotIn(writer, probe[pdp_start:pdp_end])
         pdp_lines = (probe.count("\n", 0, pdp_start), probe.count("\n", 0, pdp_end))
+        # hle-async-pools' alarm handler calls the pools from interrupt context, where nothing can be
+        # written; the step is written right before the alarm is set.
+        alarm_start = probe.index("static SceUInt hle_ap_alarm(")
+        alarm_end = probe.index("\n}\n", alarm_start)
+        self.assertNotIn("hle_step(", probe[alarm_start:alarm_end])
+        self.assertIn("    hle_step(hle_ap_row());\n"
+                      "    const SceUID alarm = sceKernelSetAlarm(20000u, hle_ap_alarm, NULL);\n", probe)
+        alarm_lines = (probe.count("\n", 0, alarm_start), probe.count("\n", 0, alarm_end))
         checked = 0
         unstepped: list[str] = []
         for index, line in enumerate(lines):
@@ -8394,6 +8407,8 @@ class HleMeasureProbeTests(unittest.TestCase):
                 continue  # a whole-line prototype, not a call
             if pdp_lines[0] <= index <= pdp_lines[1]:
                 continue  # called only after its cell's step (above)
+            if alarm_lines[0] <= index <= alarm_lines[1]:
+                continue
             if callback_lines[0] <= index <= callback_lines[1] and callback_clock_line in line:
                 continue  # the callback samples time; host logging is unsafe there
             if arest_lines[0] <= index <= arest_lines[1]:
@@ -16809,6 +16824,54 @@ class GeExactProbeTests(unittest.TestCase):
                 parse_golden.parse_ge_exact_output(self._stream("ge-exact-blend", {"s-f1": torn}))
 
 
+class GeExactPrimsProbeTests(unittest.TestCase):
+    """CASE=ge-exact-prims (290, PSP-GE-EXACT-008): the registered cells are the section's, and the section draws only
+    where the menu keeps nothing (#3343: the XMB has live data in VRAM 0x110000 to 0x13ffff)."""
+
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = _c_code(probe_source(fixture / "probe_ge_sample.c"))
+        start = cls.probe.index("#define GP_WORDS ")
+        cls.section = cls.probe[start:cls.probe.index("static int gq_run(void)", start)]
+
+    def test_registered_cells_are_the_probes(self) -> None:
+        nexts = self.section[self.section.index("gp_nexts[28] = {"):].split("};", 1)[0]
+        cells = [f"nx-{name}" for name in re.findall(r'\{"([a-z-]+)", ', nexts)]
+        kinds = re.findall(r'\{"([a-z]+-[uv])", [^,]+, (\d)u\}', self.section)
+        self.assertEqual(len(kinds), 12)
+        cells += [f"{kind}{scale}" for kind, only in kinds for scale in ((0, 3) if only == "1" else range(6))]
+        cells += [f"turn-{scale}" for scale in range(5)]
+        cells += _matched(re.search(r"name\[4\] = \{([^}]+)\}", self.section)).group(1).replace('"', "").split(", ")
+        cells += _matched(re.search(r"kind\[4\] = \{([^}]+)\}", self.section)).group(1).replace('"', "").split(", ")
+        self.assertEqual(cells, list(parse_golden.GE_EXACT_PRIMS))
+        self.assertEqual(len(cells), len(set(cells)))
+
+    def test_a_full_stream_parses_and_the_time_limit_covers_its_own(self) -> None:
+        stream = parse_campaign_probe_output(_campaign_stream("ge-exact-prims"), "ge-exact-prims")
+        self.assertTrue(stream.complete)
+        self.assertEqual(len(CAMPAIGN_PROBE_CASES["ge-exact-prims"][0].semantic_cases), 990)
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-exact-prims"], 300)
+
+    def test_every_write_stays_out_of_the_menus_block(self) -> None:
+        defines = dict(re.findall(r"^#define (GP_WORDS|GP_GUARD|GP_ZB) +(?:\()?(0x[0-9a-f]+|\d+)u", self.section,
+                                  re.MULTILINE))
+        target = int(_matched(re.search(r"^#define GQ_FB +(0x[0-9a-fA-F]+)u", self.probe, re.MULTILINE)).group(1), 16)
+        end = target + 4 * (int(defines["GP_WORDS"], 0) + int(defines["GP_GUARD"], 0))
+        self.assertEqual((target, end), (0x100000, 0x10D000))
+        # Depth: 32 rows of 512 values from GP_ZB, kept at offset ^ 0x2040, inside what is saved.
+        depth = int(defines["GP_ZB"], 16)
+        self.assertGreaterEqual(depth, target + 0x4000)
+        self.assertLessEqual(depth + 16 * 512 * 2, end)
+        # The first thing done is the copy, and the block is put back whatever stopped the cells.
+        run = _c_function_bodies(self.section)["gp_run"]
+        self.assertLess(run.index("s_gp_save[i] = fb[i];"), run.index("gp_run_next()"))
+        self.assertGreater(run.index("fb[i] = s_gp_save[i];"), run.index("gp_run_clear()"))
+
+
 class GeTimeProbeTests(unittest.TestCase):
     """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
 
@@ -19645,6 +19708,7 @@ class HleArgProbeTests(unittest.TestCase):
         ("hle-impose-language", 233, "HLE_CASE_IMPOSE_LANGUAGE", "k_impose_rows", "HLE_IMPOSE_LANGUAGE_ROWS"),
         ("hle-utility-busy", 234, "HLE_CASE_UTILITY_BUSY", "k_ub_rows", "HLE_UTILITY_BUSY_ROWS"),
         ("hle-libc-pointers", 236, "HLE_CASE_LIBC_POINTERS", "k_libc_rows", "HLE_LIBC_POINTERS_ROWS"),
+        ("hle-async-pools", 291, "HLE_CASE_ASYNC_POOLS", "k_ap_rows", "HLE_ASYNC_POOLS_ROWS"),
     )
     # PSPAutotests' tests/utility/dialog/sizes.expected (recorded on a PSP): the sizes InitStart accepts.
     ACCEPTED_SIZES = (0x5C8, 0x5DC, 0x600, 0x23C, 0x244, 0x2C4, 0x40, 0x44, 0x38, 0x590, 0x598, 0x50, 0x54, 0x64)
@@ -24534,6 +24598,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-impose-language", "PSP-HLE-IMPOSE-LANG-001", "NOT_RUN"),
             ("hle-utility-busy", "PSP-HLE-UTILITY-BUSY-001", "NOT_RUN"),
             ("hle-libc-pointers", "PSP-HLE-LIBC-PTR-001", "NOT_RUN"),
+            ("hle-async-pools", "PSP-HLE-ASYNC-POOLS-001", "NOT_RUN"),
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),

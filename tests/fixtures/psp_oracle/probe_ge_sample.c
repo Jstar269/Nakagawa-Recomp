@@ -8170,7 +8170,7 @@ static int gp_show(const char *name, uint32_t result, uint32_t words, int depth)
 
 static void gp_rows(const char *name, uint32_t index)
 {
-    static char row[40];
+    static char row[64];
     snprintf(row, sizeof(row), "%s-%u", name, (unsigned int)index);
     hle_record(row, "PASS", index, s_gq_row, 64);
 }

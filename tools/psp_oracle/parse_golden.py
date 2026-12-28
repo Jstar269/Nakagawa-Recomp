@@ -2185,6 +2185,15 @@ _register_campaign_probe("hle-utility-busy", "PSP-HLE-UTILITY-BUSY-001", HLE_UTI
 # hle-libc-pointers (236): kernel addresses of the probe's own memory, #6094 too.
 HLE_LIBC_POINTERS_ROWS = (("libcptr-time", 15), ("libcptr-day", 12), ("libcptr-zone", 12), ("libcptr-module", 4))
 _register_campaign_probe("hle-libc-pointers", "PSP-HLE-LIBC-PTR-001", HLE_LIBC_POINTERS_ROWS)
+# hle-async-pools (291): asking again after a background read was collected (#5868), pool details (#2397).
+HLE_ASYNC_POOLS_ROWS = (
+    ("as-idle", 10), ("as-wait", 14), ("as-poll", 14), ("as-stat1", 14), ("as-stat0", 14), ("as-waitcb", 14),
+    ("as-held", 18), ("as-running", 18), ("as-open", 8), ("as-missing", 10), ("as-close", 9), ("fpl-stride", 12),
+    ("fpl-option", 12), ("fpl-align", 10), ("fpl-order", 8), ("fpl-free", 7), ("fpl-create", 3), ("vpl-create", 12),
+    ("vpl-odd", 12), ("vpl-place", 16), ("vpl-holes", 9), ("vpl-fit", 9), ("vpl-size", 9), ("vpl-free", 5),
+    ("pool-alarm", 7),
+)
+_register_campaign_probe("hle-async-pools", "PSP-HLE-ASYNC-POOLS-001", HLE_ASYNC_POOLS_ROWS)
 
 # hle-adhoc-pdp (207, probe_hle_measure.c): #4740's lone-console ad hoc PDP sockets, built on
 # case 204's two workers. The group is created before the address is read: a PSP has no local
