@@ -4652,7 +4652,7 @@ NkResult package_builder_start(
     char vulkan_environment[NK_MAX_PATH + 64];
     /* PATH, two Vulkan entries, and with a renamed build (#3395) its two
        settings (the Makefile reads NK_APP_NAME and NK_APP_ID: the games it builds are this
-       application's windows), then the terminator. */
+       application's windows; removed for an Android build), then the terminator. */
     const char *envp[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
     int envc = 0;
     char toolchain_bin[NK_MAX_PATH];
@@ -4728,8 +4728,15 @@ NkResult package_builder_start(
     }
 
 #ifdef NK_APP_IDENTITY_RENAMED
-    envp[envc++] = "NK_APP_NAME=" NK_APP_NAME;
-    envp[envc++] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;
+    /* The Android app's identity is its Gradle project's, and the Makefile refuses the two
+       for Android (APP_IDENTITY_UNSUPPORTED_TARGET), so that build gets neither (#5956). */
+    if (android) {
+        envp[envc++] = "NK_APP_NAME"; /* no '=': removed, as above */
+        envp[envc++] = "NK_APP_ID";
+    } else {
+        envp[envc++] = "NK_APP_NAME=" NK_APP_NAME;
+        envp[envc++] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;
+    }
 #endif
 
     /* Background starts the whole build tree low: Python, Make and every compiler
