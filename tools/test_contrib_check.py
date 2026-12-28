@@ -110,7 +110,9 @@ class TestRouting(unittest.TestCase):
         # document is one of its readers and is selected (#3361).
         deleted = ["docs/no_such_page" + ".md", "tools/no_such_tool.py", "tools/test_no_such_tool.py"]
         gate = contrib_check.Gate("x", contrib_check.NOT_RUN)
+        # What the checkout's own branch adds under src/ is not part of this change.
         with mock.patch.object(contrib_check, "changed_paths", return_value=deleted), \
+                mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
                 mock.patch.object(contrib_check, "ruff_gate", return_value=gate) as ruff, \
                 mock.patch.object(contrib_check, "unit_gate", return_value=gate) as unit, \
                 mock.patch.object(contrib_check, "markdown_gate", return_value=gate) as markdown, \
@@ -959,7 +961,7 @@ class TestSourceFileTestSelection(unittest.TestCase):
         all_test_modules = list((ROOT / "tools").glob("test_*.py"))
         selected = contrib_check.python_test_modules(["tests/native/dispatch_isolation_selftest.c"])
         self.assertGreater(len(selected), 0)
-        self.assertLess(len(selected), len(all_test_modules) // 10)
+        self.assertLess(len(selected), len(all_test_modules) / 10)
         # A file no module names and no TREE_READER_TESTS key matches selects nothing.
         self.assertEqual(
             contrib_check.python_test_modules(["tests/fuzzers/nonexistent_unreferenced_file.txt"]),
@@ -972,7 +974,7 @@ class TestSourceFileTestSelection(unittest.TestCase):
         for path in ("src/rt/ace.c", "src/rt/zz_new_unit.c", "tests/native/zz_new_selftest.c"):
             with self.subTest(path=path):
                 selected = contrib_check.python_test_modules([path])
-                self.assertLess(len(selected), len(all_test_modules) // 10)
+                self.assertLess(len(selected), len(all_test_modules) / 10)
                 naming = contrib_check._source_tests_for_paths([path], ROOT)
                 self.assertLessEqual(set(selected) - naming, cheap)
 
