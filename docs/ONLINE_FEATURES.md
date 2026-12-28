@@ -334,10 +334,10 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 - **Hardcore is unavailable.** The bridge turns rcheevos' hardcore mode off before every sign-in, game
   load and frame, and refuses to send any request that claims it (`h=` other than `0`, or a leaderboard
   entry); neither the player nor the runtime has a setting, option or variable that turns it on.
-- **Off with cheats or a changed speed.** A game started with cheats on (saved, or `--cheats` for the
-  session) or with a package that changes its game logic's speed (60 FPS game logic) loads no achievement
-  set and evaluates no frame. The game's page says why before it starts, and Settings says so while cheats
-  are on.
+- **Off with cheats, mods or a changed speed.** A game started with cheats on (saved, or `--cheats` for the
+  session), with [mods](SETUP.md#mods-your-own-files-in-place-of-the-discs) on (`SR_MODS`) or with a package that
+  changes its game logic's speed (60 FPS game logic) loads no achievement set and evaluates no frame. The game's page
+  says why before it starts, and Settings says so while cheats or mods are on.
 - **Frames read the game's own memory.** The achievements are evaluated once per guest VBLANK, on the
   game's clock, over rcheevos' PSP memory map: RetroAchievements addresses `0x00000000`-`0x03FFFFFF` are
   guest `0x08000000`-`0x0BFFFFFF` (kernel, user and extended RAM). That is right for a game whose image is
@@ -475,7 +475,9 @@ default 10000).
   answered: a search ends with no room, and a room it wants to open or join ends with an error a second later. A
   message over it says why: "Can't play online. Turn off 60 FPS and cheats for this game, then start it again.
   Online, everyone plays the original game." It shows once per try. Cheats cannot be switched on during an online
-  session, and 60 FPS game logic is chosen only when a game starts. In a room, fast forward's keys and Ace's
+  session, and 60 FPS game logic is chosen only when a game starts. A game built with a
+  [port's own code](PORTING.md#a-ports-own-code) never connects either, and its message says "This version of the game
+  has its own changes. Online, everyone plays the original game." In a room, fast forward's keys and Ace's
   shorter loads do nothing. Playing alone is as before, with Online play turned on too, and picture settings
   (resolution, widescreen, textures, smooth motion, VSync) are not affected. The check runs on the player's own
   device, so a person who changes the program can still cheat, and players on other programs are not checked.

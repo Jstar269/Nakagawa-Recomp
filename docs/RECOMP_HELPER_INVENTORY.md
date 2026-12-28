@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **599** (declared in `recomp.h`: 513)
-- reach class: emitter-reached 98, production-runtime-only 459, selftest-only 0, address-only 6, none 36
-- provenance class of the home definition: declared-only 1, project_authored_attested 89, upstream_derived 509
+- helpers: **600** (declared in `recomp.h`: 514)
+- reach class: emitter-reached 98, production-runtime-only 460, selftest-only 0, address-only 6, none 36
+- provenance class of the home definition: declared-only 1, project_authored_attested 89, upstream_derived 510
 
 ## Helpers
 
@@ -466,6 +466,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_mem_adopt_arena` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_mem_init` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_mem_reset` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_mods_start` | `rt/hle_io.c` | yes | production-runtime-only | `rt/hle_io.c`: upstream_derived |
 | `sr_module_bind_result_name` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |
 | `sr_module_code_at` | `rt/guest_interp.c` | yes | none | `rt/guest_interp.c`: project_authored_attested |
 | `sr_module_code_bind` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |

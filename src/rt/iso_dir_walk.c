@@ -30,7 +30,7 @@ static const char *iso_record_damage(const uint8_t *r, const uint8_t *first, con
                   (first && (first[32] != r[32] || memcmp(first + 33, r + 33, r[32]) ||
                              ((r[25] ^ first[25]) & 0x7f)))))
         return "ISO_MULTI_EXTENT";
-    if (part.lba != read_be32(r + 6) || part.size != read_be32(r + 14) || !nk_iso_span(s_reader, part))
+    if (part.lba != read_be32(r + 6) || part.size != read_be32(r + 14) || !iso_span(s_reader, part))
         return multi ? "ISO_MULTI_EXTENT" : "ISO_EXTENT_RANGE";
     if ((more && (!part.size || part.size % SECTOR_SIZE)) ||
         (first && part.size > UINT32_MAX - m->info.size))
@@ -137,6 +137,7 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
             m = iso_append(dir);
             if (!m) return nk_iso_refuse("ISO_NO_MEMORY");
             m->supplementary = joliet;
+            m->record = (uint64_t)extent.lba * SECTOR_SIZE + (uint64_t)(r - buf);
             m->info.lba = part.lba;
             m->info.is_dir = (r[25] & 2) != 0;
             m->info.is_symlink = rr.link;
@@ -182,7 +183,7 @@ static bool iso_records(IsoDirectory *dir, const uint8_t *buf, NkIsoExtent exten
 bool iso_load_tree(IsoDirectory *dir, NkIsoExtent extent, bool joliet, const char *path) {
     if (!extent.size) return true;
     uint8_t *buf;
-    if (nk_iso_read_directory(s_reader, extent.lba, extent.size, &buf) != NK_OK)
+    if (iso_read_directory(s_reader, extent.lba, extent.size, &buf) != NK_OK)
         return nk_iso_refuse("ISO_DIRECTORY_READ");
     bool ok = iso_records(dir, buf, extent, joliet, path);
     free(buf);

@@ -557,7 +557,8 @@ switch in the launcher yet (section 11.3.15).
   code holds the package's bytes and digests, and registers them whatever the launch line says.
 - **At start, with `files=patch`.** After the build's registrations and before any guest instruction, the runtime
   finds every file on the disc image, streams it once and checks its size and both digests. All files pass or none is
-  patched. A refusal names the package, the file and the reason (`ENHANCEMENT_DATA_MISMATCH: package=<id> file=<id>
+  patched. [A mod](SETUP.md#mods-your-own-files-in-place-of-the-discs) of one of these files is left out for that
+  run, so the bytes checked are the disc's. A refusal names the package, the file and the reason (`ENHANCEMENT_DATA_MISMATCH: package=<id> file=<id>
   reason=<reason>`) and stops the run with status 1: a run that asked for the patches never goes on without them. So
   does a launch line that asks for `files=patch` and is itself refused.
 - **What is refused at start:** `file_not_on_disc`, `file_in_several_extents`, `stock_size_mismatch`,
@@ -1165,7 +1166,7 @@ fixed when it is built, and no launcher starts it. Before the runtime reads any 
 `SR_ACE=off` and the other play-mode variables above, the GPU GE (`SR_GPU_GE=1`, which every launch exports), native
 resolution and frame rate with vblank pacing on (`SR_NOVBPACE` removed, as a normal launch removes it), both
 upscalers off, the retired part switches empty, and online play, cheats and developer mode off. It also clears
-`SR_GPU_SCALE`, which the runtime reads before `SR_RESOLUTION_SCALE`. A variable the environment set to another value
+`SR_GPU_SCALE`, which the runtime reads before `SR_RESOLUTION_SCALE`, and `SR_MODS`, the player's own mods (#6047). A variable the environment set to another value
 is replaced, and one `LITE_PROFILE: <name> ignored` line names it, never its value; one `LITE_PROFILE: on` line
 follows. A Lite run is therefore Authentic whatever it inherits. The rest of what the launcher exports is left as
 inherited: host preferences, the console's nickname and time zone, the online-play and cheat details the fixed

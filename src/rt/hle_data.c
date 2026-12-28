@@ -3649,6 +3649,10 @@ int sr_enhancement_file_register(const char *disc_path, const uint8_t stock_sha2
     entry->data = data;
     entry->size = size;
     entry->served = 0;
+    if (!iso_mods_keep_disc_file(entry->key)) {   /* its stock bytes are the disc's */
+        s_enhancement_file_count--;
+        return 0;
+    }
     if (!s_enhancement_report_registered) {
         s_enhancement_report_registered = 1;
         sr_at_process_end(hle_enhancement_report);
@@ -3905,6 +3909,13 @@ static void file_patch_report(void) {
 
 int sr_file_patches_start(int wanted) {
     if (!wanted || s_file_patch_count == 0u || s_file_patch_spans) return 0;
+    /* A mod of one of these files is left out (iso_mods.c), or the check below would find the mod's
+     * bytes and stop the run. Said before the first lookup, which opens the image and reads the mods. */
+    for (unsigned f = 0; f < s_file_patch_count; f++)
+        if (!iso_mods_keep_disc_file(s_file_patches[f]->disc_path + sizeof(FILE_PATCH_ROOT) - 1u)) {
+            file_patch_refuse(s_file_patches[f], "out_of_memory");
+            return -1;
+        }
     FilePatchSpan *spans = (FilePatchSpan *)malloc(s_file_patch_ranges * sizeof(*spans));
     size_t count = 0;
     if (!spans) { file_patch_refuse(s_file_patches[0], "out_of_memory"); return -1; }
