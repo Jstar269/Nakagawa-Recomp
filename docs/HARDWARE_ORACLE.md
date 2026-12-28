@@ -1252,8 +1252,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Sample point.* Each pixel samples the texture coordinate interpolated at its centre (x + 0.5, y + 0.5);
     with s that coordinate in texels, texel i covers [i, i + 1), so its centre is at i + 0.5. Nearest
     (`TEXFILTER` 0x000) returns texel floor(s). Bilinear (0x101) takes taps floor(s - 0.5) and floor(s - 0.5) + 1
-    with the weight of the second tap equal to frac(s - 0.5) truncated to 1/16; each channel is the 16x16-weighted
-    sum divided by 256, truncated (weight 5/16 of 0 and 0xff gives 79, 15/16 gives 239).
+    with the weight of the second tap equal to frac(s - 0.5) truncated to 1/16; each channel is the weighted sum,
+    truncated (weight 5/16 of 0 and 0xff gives 79, 15/16 gives 239). These cells mix in one direction at a time in
+    each channel, so they do not show where a mix in both directions is cut. PSP-GE-EXACT-006 does (#6099): each row's
+    pair is mixed and truncated first, then the two results.
   - *1:1, integer origin* (`*-1to1-*`, `*-s16-*`: 8x8 pixels at x, y 4..12 to texels 8..16). Pixel x shows texel
     8 + (x - 4) under both filters, with no blend: bilinear at an integer origin is exact, and the last row and
     column take nothing from texel 16.
@@ -2234,9 +2236,10 @@ One console is one data point; see §11. Nothing here closes issue #70
     rounded right or bottom one. There is one exception: the left edge of a sprite, in both modes, still lights the
     pixel when it is one sixteenth past the centre.
 
-  Runtime comparison: both renderers follow these rules where w is 1 (`ge_corner_snap`, `line_end_grid` and
-  `ge_sprite_columns` in `src/rt/ge_shared.h`). A corner with another w keeps `floor(16 x + 0.375)`, taken from PPSSPP;
-  what a PSP does there is not measured (#5832).
+  Runtime comparison: both renderers follow these rules (`ge_corner_snap`, `line_end_grid` and `ge_sprite_columns` in
+  `src/rt/ge_shared.h`). A corner with a w other than 1 follows them too, with 1/w to 17 significant bits
+  (`ge_corner_rw`). For that there are eight corners, of `ge-exact-rest`'s `persp0` and `persp1`: the one with w 3 lands
+  a sixteenth beside its pixel, the others on it (#5832, #6099).
 
   The native selftest runs the lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer and names each cell
   that differs from the PSP with its issue: 1 of 95, 14 of 78 and none of 48. `gpu_coherence_selftest --case psp-family`

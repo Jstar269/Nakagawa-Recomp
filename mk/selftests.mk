@@ -1702,6 +1702,10 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 		if [ "$$cell" = ngef-no-shadow ]; then export SR_GPU_TEX_SHADOW_DISABLE=1; fi; \
 		$(GPU_COHERENCE_LEG) --authentic --scale 1 --case "$$cell" || exit $$?; \
 	done
+	$(GPU_COHERENCE_RUN) --scale 2 --case exact-modes
+	$(GPU_COHERENCE_RUN) --scale 4 --case exact-modes
+	$(GPU_COHERENCE_RUN) --scale 2 --case colour-modes
+	$(GPU_COHERENCE_RUN) --scale 4 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case wide-stride
@@ -2275,7 +2279,7 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 # a line that reads the destination (the snapshot route), 8 drops the rule that keeps a line whose
 # texture overlaps its own framebuffer on ge.c, 9 sizes an 8888 framebuffer at 2 bytes a pixel, 10
 # sees only a texture that starts inside the framebuffer (fallback-reasons catches 9 and 10), 11 leaves
-# psp.frag's integer texel path off, so a linear texel comes from the sampler, 12 calls exactly one texel
+# psp.frag's integer texel path off, so a line's filter is picked from derivatives that a line's pixels don't have, 12 calls exactly one texel
 # per pixel minified, 13 keeps the vertex alpha of an antialiased line, 14 samples an antialiased line at
 # its vertices' texture coordinates, and 15 draws a clear-mode line on the GPU
 # with the sprite clear state (#3249), so the lines case's clear-mode list takes no fallback. Each builds its
@@ -2294,7 +2298,7 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 			8) kill="lines\]: tex-feedback-8888 list took the software fallback for [0-9]+ primitives";; \
 			9) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture in the second half of an 8888 framebuffer gave -1";; \
 			10) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture running into the framebuffer from below it gave -1";; \
-			11) kill="lines\]: tex-linear-8888: [1-9][0-9]* pixels differ from ge.c";; \
+			11) kill="lines\]: tex-mixed-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			12) kill="lines\]: tex-mixed-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			13) kill="lines\]: aa-5551: [1-9][0-9]* pixels differ from ge.c";; \
 			14) kill="lines\]: tex-aa-8888: [1-9][0-9]* pixels differ from ge.c";; \
@@ -2672,9 +2676,10 @@ gpu-texscale-mutant: shader-verify $(RT_GE_O)
 # one colour (shallow, steep, four texels, two) draw without a ribbed row; a rewritten page draws its
 # new tile, never the old, also when the rewrite misses the bytes the cache's content hash samples; more new rectangles than the per-present count are rebuilt over two presents;
 # no guest byte changes. At render scale 1 the setting is idle. The key off is byte-identical: one scene drawn
-# in an authentic run, in an Ace run whose line has no glyphs key and in one with glyphs=off rebuilds and
-# decodes nothing and has one picture hash; with glyphs=on it draws rebuilt glyphs and another hash, so the
-# hash can tell. In an Ace run with the key off (`--glyphs off`) the sharp cell must fail, which shows it is
+# in an Ace run whose line has no glyphs key and in one with glyphs=off rebuilds and decodes nothing and has one
+# picture hash; with glyphs=on it draws rebuilt glyphs and another hash, so the hash can tell. An authentic run rebuilds
+# nothing either; above 1x its picture is another, because Ace filters finer there (ge_gpu.c psp_exact). At 1x an Ace run
+# with every option off must draw the authentic run's picture, bit for bit. In an Ace run with the key off (`--glyphs off`) the sharp cell must fail, which shows it is
 # not vacuous. Exit 77 (SKIP) without Vulkan.
 GPU_GLYPH_BUILD = $(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_TEXSCALE_SELFTEST -DSR_GPU_GLYPH_SELFTEST \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
@@ -2701,9 +2706,19 @@ gpu-glyph-selftest: shader-verify $(RT_GE_O)
 	done; \
 	h() { grep -a '^GLYPH-SCENE-HASH ' $(BUILD_DIR)/gpu_glyph_scene_$$1.log; }; \
 	a=$$(h authentic); b=$$(h absent); c=$$(h off); d=$$(h on); \
-	if [ -z "$$a" ] || [ "$$a" != "$$b" ] || [ "$$a" != "$$c" ]; then echo "FAIL gpu-glyph-selftest key-off: the picture differs (authentic '$$a', no key '$$b', glyphs=off '$$c')"; exit 1; fi; \
-	if [ -z "$$d" ] || [ "$$d" = "$$a" ]; then echo "FAIL gpu-glyph-selftest key-on: glyphs=on draws the same picture ('$$d'): the hash cannot see the feature"; exit 1; fi; \
-	echo "PASS gpu-glyph-selftest key-off: the same picture authentic, with no glyphs key and with glyphs=off ($$a); glyphs=on differs ($$d)"
+	if [ -z "$$a" ] || [ -z "$$b" ] || [ "$$b" != "$$c" ]; then echo "FAIL gpu-glyph-selftest key-off: the picture differs (no key '$$b', glyphs=off '$$c'; authentic '$$a')"; exit 1; fi; \
+	if [ -z "$$d" ] || [ "$$d" = "$$b" ]; then echo "FAIL gpu-glyph-selftest key-on: glyphs=on draws the same picture ('$$d'): the hash cannot see the feature"; exit 1; fi; \
+	echo "PASS gpu-glyph-selftest key-off: the same picture with no glyphs key and with glyphs=off ($$b); glyphs=on differs ($$d)"
+	@for run in "authentic:--authentic" "absent:--scene-hash --glyphs absent"; do \
+		name=$${run%%:*}; args=$${run#*:}; rc=0; \
+		$(BUILD_DIR)/gpu_glyph_selftest.exe $$args --scale 1 > $(BUILD_DIR)/gpu_glyph_scene1_$$name.log 2>&1 || rc=$$?; \
+		if [ $$rc -eq 77 ]; then echo "SKIP gpu-texscale gpu-glyph-selftest scene $$name at 1x (exit 77; the reason is printed above)"; exit 0; \
+		elif [ $$rc -ne 0 ]; then cat $(BUILD_DIR)/gpu_glyph_scene1_$$name.log; echo "FAIL gpu-glyph-selftest scene $$name at 1x (exit $$rc)"; exit $$rc; fi; \
+	done; \
+	h() { grep -a '^GLYPH-SCENE-HASH ' $(BUILD_DIR)/gpu_glyph_scene1_$$1.log; }; \
+	a=$$(h authentic); b=$$(h absent); \
+	if [ -z "$$a" ] || [ "$$a" != "$$b" ]; then echo "FAIL gpu-glyph-selftest all off at 1x: an Ace run with every option off draws another picture ('$$b') than an authentic one ('$$a')"; exit 1; fi; \
+	echo "PASS gpu-glyph-selftest all off at 1x: an Ace run with every option off draws an authentic run's picture ($$a)"
 
 # gpu-glyph-mutant - the selftest above built with one guard removed per build, each of which must fail
 # the cell that names it: no entry-content check on a bound tile (rewrite), tiles keyed on the cache's sampled

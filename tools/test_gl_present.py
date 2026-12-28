@@ -632,7 +632,10 @@ static void draw(const GlVert *v, int n, int persp, int sprite) {
         (tex ? 1u : 0u) | (tex && (g->tex_func & 0x100u) ? 2u : 0u) | (tex && (g->tex_func & 0x10000u) ? 4u : 0u) |
         (tex && nearest ? 64u : 0u) | (g->dither_enable ? 512u : 0u) | (g->fbfmt & 3u) << 10 | (blend ? 4096u : 0u) |
         (stencil ? 8192u : 0u) | (ctest ? 1u << 20 | (g->color_test & 3u) << 21 : 0u) | (lod ? 16384u : 0u);
-    pc.cfg[0] = (int32_t)((g->tex_func & 7u) | flags << 8);
+    /* build_state's bits for psp.frag's own filter: every texture here is one of the guest's, at its size. */
+    const uint32_t exact = !tex ? 0u : 1u << 7 | (g->tex_wrap & 1u) << 3 | ((g->tex_wrap >> 8) & 1u) << 4 |
+                                       (g->tex_filter & 1u) << 5 | ((g->tex_filter >> 8) & 1u) << 6;
+    pc.cfg[0] = (int32_t)((g->tex_func & 7u) | exact | flags << 8);
     pc.cfg[1] = (int32_t)(!clear && g->atest_enable ? g->atest & 0xFFFFFFu : 1u);
     if (ctest && tex) pc.cfg[1] |= (int32_t)(((g->tex_wrap & 1u) | ((g->tex_wrap >> 8) & 1u) << 1) << 24);
     pc.cfg[2] = (int32_t)g->minz;
@@ -1236,7 +1239,6 @@ GE_CELL_BOUNDS: dict[str, tuple[int, int, int | None]] = {
     "texfunc0-8888": (2, 0, None),
     "texfunc1-8888": (2, 0, None),
     "texfunc2-8888": (2, 0, None),
-    "texture-linear-8888": (1, 0, None),
     "transform-gouraud-depth-8888": (1, 1, None),
     "transform-depth-range-8888": (0, 1, None),
     # a coordinate a few ulps from a texel's edge takes the texel beside it
@@ -1244,15 +1246,13 @@ GE_CELL_BOUNDS: dict[str, tuple[int, int, int | None]] = {
     # a driver may clip a triangle that leaves the target, and the moved edge takes or misses a pixel:
     # as many as ge_gpu_selftest.inc's mip-span cells allow on Vulkan
     "transform-lod-auto-8888": (255, 0, 8),
-    # the sampler blends two levels in its own weight steps, ge.c in truncated sixteenths
-    "transform-lod-slope-8888": (1, 0, None),
 }
 GE_CELLS = frozenset(
     [f"{name}-{fmt}" for fmt in ("5650", "5551", "4444", "8888")
      for name in ("coverage", "cull", "blend", "overlap", "logic", "stencil", "dither", "alpha-test",
                   "texture-nearest", "clear")]
     + ["edge-ties-8888", "colour-test-8888", "depth-test-8888", "texfunc3-8888", "texfunc4-8888",
-       "transform-fog-8888"]
+       "texture-linear-8888", "transform-fog-8888", "transform-lod-slope-8888"]
     + list(GE_CELL_BOUNDS))
 
 

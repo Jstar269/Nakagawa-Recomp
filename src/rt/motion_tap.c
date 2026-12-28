@@ -559,13 +559,9 @@ static void place(const MotionTapPrim *p, const float c[4], float u, float v, Mo
         return;
     }
     float inv_w = 1.0f / c[3];
-    float ndcx = c[0] * inv_w, ndcy = c[1] * inv_w, ndcz = c[2] * inv_w;
-    o->x = ndcx * p->viewport[0] + p->viewport[3] - p->offset[0];
-    o->y = ndcy * p->viewport[1] + p->viewport[4] - p->offset[1];
-    if (inv_w == 1.0f) {
-        o->x = line_end_grid(c[0] * p->viewport[0], p->viewport[3]) - p->offset[0];
-        o->y = line_end_grid(c[1] * p->viewport[1], p->viewport[4]) - p->offset[1];
-    }
+    float ndcz = c[2] * inv_w, corner = ge_corner_rw(c[3]);
+    o->x = line_end_grid(c[0] * corner * p->viewport[0], p->viewport[3]) - p->offset[0];
+    o->y = line_end_grid(c[1] * corner * p->viewport[1], p->viewport[4]) - p->offset[1];
     float sz = ndcz * p->viewport[2] + p->viewport[5];
     o->z = sz < 0.0f ? 0.0f : sz > 65535.0f ? 65535.0f : sz;
     o->rw = inv_w;

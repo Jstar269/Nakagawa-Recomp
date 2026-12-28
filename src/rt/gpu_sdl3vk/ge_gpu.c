@@ -3788,6 +3788,23 @@ static SnapRect pending_box(void) {
  * BL_LOGIC (psp.frag reads pc.bl.x >> 24). */
 #define BL_LOGIC (1u << 28)
 #define BL_LOGIC_SHIFT 24
+#define BL_FINER (1u << 30)   /* psp.frag may be finer than a PSP: not psp_exact (bit 29 is BL_WMASK) */
+
+/* Are a picture's texels to be a PSP's own, step for step, at render scale `scale`? The one place that decides it. Authentic is as
+ * close to a PSP as it can be, at every scale. Enhanced is the same game looking better: exact at 1x, where the pixels are
+ * a PSP's, and above it as fine as the card filters. */
+static int psp_exact(int scale) { return !g_ace_on || scale <= 1; }
+/* psp.frag's own texel reads (exact_level, ct_place) wrap at a power of two, as every side of a texture is. An image a
+ * texture pack draws over part of a texture (s_tex_bound_cover) can have any side: such a draw keeps the sampler. */
+static int pc_tex_wraps(const PushPC *pc) {
+    const int w = (int)pc->texsize[0], h = (int)pc->texsize[1];
+    return !(w & (w - 1)) && !(h & (h - 1));
+}
+static void pc_set_scale(PushPC *pc, int scale) {
+    /* The low byte: guest-pixel dither keying at higher scales. The rest is the write mask (BL_WMASK_RGB_SHIFT). */
+    pc->bl[1] = (int32_t)(((uint32_t)pc->bl[1] & ~0xFFu) | (uint32_t)scale);
+    pc->bl[0] = (int32_t)(((uint32_t)pc->bl[0] & ~BL_FINER) | (psp_exact(scale) ? 0u : BL_FINER));
+}
 static int ge_logic_active(const GeState *g) {
 #if SR_GPU_LOGIC_MUTANT == 4
     return g->logic_op_enable && (g->logic_op & 15u) != 3u;    /* clear mode too */
@@ -5823,8 +5840,7 @@ static VkDescriptorSet twin_dset(const Batch *b) {
 /* The twin pass's push constants for batch `b`: the authentic ones with the picture options. */
 static void twin_pc(const Batch *b, PushPC *out) {
     *out = b->pc;
-    /* guest-pixel dither keying at the twin's scale; the bits above it are the write mask */
-    out->bl[1] = (int32_t)(((uint32_t)b->pc.bl[1] & ~0xFFu) | (uint32_t)s_tscale);
+    pc_set_scale(out, s_tscale);           /* the bits above the scale are the write mask */
     if (s_twin_color) {
         uint32_t cfg = (uint32_t)out->cfg[0];
         cfg &= ~((uint32_t)F_DITHER << 8);
@@ -7862,14 +7878,17 @@ static int tex_make(int w, int h, uint32_t levels, uint32_t img_levels, int min_
     return 0;
 }
 
+/* Whether Texture filtering (ace.h) applies to a draw of the current state: tex_entry_set. */
+static int tex_af_applies(void) {
+    return s_ace_af && (tex_filter_variant(s_ge->tex_filter) & 2u) && !(s_ge->vtype & (1u << 23));
+}
 /* The set a draw binds for cache entry `e`. Ace Mode's texture filtering (ace.h) applies to a
  * draw that minifies linearly and is transformed: through-mode draws (HUDs, menus, text) and
  * nearest-filtered textures keep the guest's sampling exactly, and render targets and the
  * snapshot never come here. The anisotropic pair is made the first time it is needed; if it
  * cannot be, the draw keeps the plain set. */
 static VkDescriptorSet tex_entry_set(TexEnt *e) {
-    if (!s_ace_af || e->sheet) return e->set;   /* a sheet is read texel by texel, past any sampler */
-    if (!(tex_filter_variant(s_ge->tex_filter) & 2u) || (s_ge->vtype & (1u << 23))) return e->set;
+    if (e->sheet || !tex_af_applies()) return e->set;   /* a sheet is read texel by texel, past any sampler */
     if (!e->set_af) {
         VkSamplerCreateInfo sci;
         tex_sampler_info(1, (tex_filter_variant(s_ge->tex_filter) & 1u) != 0,
@@ -9388,7 +9407,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
     if (!xs_enabled() || color_test_active(s_ge) || !tex_xs_bindable(e) || !tex_xs_eligible(e, levels))
         return tex_hm_or_entry_set(e);
     VkDescriptorSet set = e->xs.set;
-    if (s_ace_af && (tex_filter_variant(s_ge->tex_filter) & 2u) && !(s_ge->vtype & (1u << 23))) {
+    if (tex_af_applies()) {
         /* Ace Mode's texture filtering applies to the copy as tex_entry_set applies it. */
         if (!e->xs.set_af) {
             VkSamplerCreateInfo sci;
@@ -11005,15 +11024,18 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
         if (filter_variant == 0u) flags |= F_NEAREST;
         b->pc.texsize[0] = (float)ge_tex_fetch_size(g->tex_w);
         b->pc.texsize[1] = (float)ge_tex_fetch_size(g->tex_h);
-        /* Automatic or slope level of detail, per fragment in psp.frag (#1373). Such a state
-         * always samples a cached chain: a render target bound directly has no levels. */
-        const int sheet = !tex_mip_chain_supported();   /* always picked in psp.frag, the constant mode too */
-        if (ge_tex_mip_active(g) && (sheet || tex_lod_per_fragment(g->tex_level_mode))) {
+        /* The level of detail, in psp.frag for every mode (#1373), which filters the levels itself. Such a state
+         * always samples a cached chain: a render target bound directly has no levels. With Texture filtering the
+         * constant mode stays on the sampler, which holds its level: an explicit level takes no anisotropy. So it does where
+         * the picture may be finer than a PSP's (psp_exact), and there the smart 2D filter and sharp game text take it. A sheet
+         * has no sampler that could. */
+        const int sheet = !tex_mip_chain_supported();
+        if (ge_tex_mip_active(g) && (sheet || tex_lod_per_fragment(g->tex_level_mode) || (psp_exact(s_scale) && !tex_af_applies()))) {
             flags |= F_LODFRAG;
-            lodcfg = (g->tex_level_mode == 2u ? 1u : 0u) | (((g->tex_filter >> 1) & 1u) << 1) |
+            lodcfg = (g->tex_level_mode == 2u ? 1u : 0u) | (tex_lod_per_fragment(g->tex_level_mode) ? 0u : LODCFG_CONSTANT) | (((g->tex_filter >> 1) & 1u) << 1) |
                      ((g->tex_max_level & 7u) << 2);
             if (sheet) {
-                lodcfg |= LODCFG_SHEET | (tex_lod_per_fragment(g->tex_level_mode) ? 0u : LODCFG_CONSTANT);
+                lodcfg |= LODCFG_SHEET;
                 cfgx_mid = (g->tex_wrap & 1u) | (((g->tex_wrap >> 8) & 1u) << 1) |
                            ((g->tex_filter & 1u) << 2) | (((g->tex_filter >> 8) & 1u) << 3);
             }
@@ -11041,7 +11063,7 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
 #endif
         b->pc.bl[0] = (int32_t)((uint32_t)b->pc.bl[0] | BL_LOGIC | (op << BL_LOGIC_SHIFT));
     }
-    b->pc.bl[1] = (int32_t)s_scale;   /* guest-pixel dither keying at higher scales */
+    pc_set_scale(&b->pc, s_scale);
     if (wmask) {
         const uint32_t rgb = nm.c[0] | (nm.c[1] << 8) | (nm.c[2] << 16);
         b->pc.bl[0] = (int32_t)((uint32_t)b->pc.bl[0] | BL_WMASK);
@@ -11323,7 +11345,15 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
         if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
     }
-    b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | (cfgx_mid << 3) | ((uint32_t)flags << 8));
+    /* A texture from the cache: psp.frag's exact filter wraps or clamps and picks the filter itself (exact_level).
+     * A direct bind has its texture's size in texenv.a, and its bits elsewhere. Texture filtering (tex_entry_set) is the
+     * sampler's work, so such a draw keeps the sampler. A sheet has the same bits (cfgx_mid) and a filter of its own. */
+    uint32_t exact = 0u;
+    if (textured && !(lodcfg & LODCFG_SHEET) && !tex_af_applies() && ((flags & F_LODFRAG) || b->pc.texenv[3] == 0.0f) &&
+        pc_tex_wraps(&b->pc))
+        exact = 1u << 7 | (g->tex_wrap & 1u) << 3 | ((g->tex_wrap >> 8) & 1u) << 4 | (g->tex_filter & 1u) << 5 |
+                ((g->tex_filter >> 8) & 1u) << 6;
+    b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | (cfgx_mid << 3) | exact | ((uint32_t)flags << 8));
     /* PSP-GE-FAMILY-001 sp-two: truncate MODULATE before adding the highlight. Use the
      * integer path for nearest base-level textures without changing a direct bind. */
     if (textured && g->lighting_enable && g->light_mode && !(g->tex_func & 7u) &&
@@ -12885,8 +12915,10 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
     b.key.tnl = 1;
     /* A level of detail picked per fragment needs its triangle's three positions (tri_lod_box),
-     * which psp_tnl.vert, one vertex at a time, does not have: ge.c's T&L sends each to hook_tri. */
-    if (((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) return cpu_profile_hook_leave(0);
+     * which psp_tnl.vert, one vertex at a time, does not have: ge.c's T&L sends each to hook_tri. The
+     * constant mode needs none. */
+    if ((((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) && !((uint32_t)b.pc.cfg[1] >> 24 & LODCFG_CONSTANT))
+        return cpu_profile_hook_leave(0);
     /* A render target bound directly whose texture has rows below it: ge.c's T&L sends each triangle
      * to hook_tri, which knows the rows it reads (tex_reads_below). */
     if ((b.tsrc || b.tsnap) && ge_tex_fetch_size(s_ge->tex_h) > (int)FB_H - (int)b.pc.texsize[3])
@@ -13665,6 +13697,7 @@ static void batch_exact_texel(Batch *b) {
 #if SR_GPU_LINE_MUTANT != 11
     uint32_t flags = (uint32_t)b->pc.cfg[0] >> 8;
     if (!(flags & F_TEX) || (flags & (F_CTEST | F_LODFRAG))) return;
+    if (b->pc.texenv[3] == 0.0f && !pc_tex_wraps(&b->pc)) return;   /* a direct bind has its size in texenv.a */
     flags |= F_CTEST | (2u << F_CTEST_FUNC_SHIFT);
     b->pc.cfg[0] = (int32_t)(((uint32_t)b->pc.cfg[0] & 0xFFu) | (flags << 8));
     b->pc.cfg[1] |= (int32_t)(((s_ge->tex_wrap & 1u) | (((s_ge->tex_wrap >> 8) & 1u) << 1)) << 24);
@@ -13727,8 +13760,9 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         const int q = ge_line_row(A->x, A->y, B->x, B->y, d.xmajor, p);
         t = line_clamp01(t);
         px->x = d.xmajor ? p : q; px->y = d.xmajor ? q : p;
-        px->r = (int)(A->r + (B->r - A->r) * t); px->g = (int)(A->g + (B->g - A->g) * t);
-        px->b = (int)(A->b + (B->b - A->b) * t); px->a = (int)(A->a + (B->a - A->a) * t);
+        const long long along = d.dir * (p * 16ll + 8 - g_amaj);
+        px->r = ge_line_colour(A->r, B->r, along, llabs(g_dmaj)); px->g = ge_line_colour(A->g, B->g, along, llabs(g_dmaj));
+        px->b = ge_line_colour(A->b, B->b, along, llabs(g_dmaj)); px->a = ge_line_colour(A->a, B->a, along, llabs(g_dmaj));
         if (flat) { px->r = B->r; px->g = B->g; px->b = B->b; px->a = B->a; }
         const float aa_dist = aa ? ge_line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q) : 0.0f;
 #if SR_GPU_LINE_MUTANT != 13

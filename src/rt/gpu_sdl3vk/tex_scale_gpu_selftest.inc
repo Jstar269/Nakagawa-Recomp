@@ -32,7 +32,8 @@
  *                    unlisted content never draws the old image; an authentic start reads no pack;
  *   replace-size     images 2.5 times the texture, of another shape, the same size, smaller and ten times
  *                    larger are drawn over it texel for texel (#2580), and an image a [hashranges]
- *                    line gives part of the texture is drawn over that part;
+ *                    line gives part of the texture is drawn over that part, also where its side is
+ *                    no power of two;
  *   replace-mips     a one-level texture the game filters linearly is drawn with its image's own mip
  *                    levels, the one the render scale asks for; filtered nearest, with level 0 alone;
  *   replace-chain    a texture the game mip-maps is replaced (#3397): each level of detail the game
@@ -80,6 +81,7 @@
 #define XST_STRIDE 512u
 #define XST_TEX    0x04040000u
 #define XST_ONLY_TEX_B (XST_TEX + 0x1000u)
+#define XST_PART_TEX (XST_TEX + 0x2000u)
 #define XST_W      16
 #define XST_H      16
 #define XST_RGB    0x00FFFFFFu
@@ -1139,6 +1141,16 @@ static int xst_cell_smart2d(void) {
     const uint64_t n0 = s_cnt_smart2d;
     int ok = xst_draw(20.0f, 20.0f);                 /* smart 2D on */
     const uint64_t on_count = s_cnt_smart2d - n0;
+    /* The same sprite with a second level, in the constant level mode at level 0: the filter takes it too, above 1x, where
+     * it shows. At 1x psp.frag filters such levels itself, and the two filters read the same texel. */
+    s_ge->tex_filter = 0x105u; s_ge->tex_max_level = 1u; s_ge->tex_level_mode = 1u; s_ge->tex_lod_bias = 0.0f;
+    s_ge->tex_mip_addr[0] = XST_TEX; s_ge->tex_mip_bufw[0] = XST_W; s_ge->tex_mip_wlog2[0] = s_ge->tex_mip_hlog2[0] = 3u;
+    ge_state_note_external_write();
+    s_tmpl_ok = 0;
+    const uint64_t n2 = s_cnt_smart2d;
+    ok = ok && xst_draw(180.0f, 20.0f);
+    const uint64_t level_count = s_cnt_smart2d - n2;
+    xst_state(XST_BASE, XST_TEX, 3u, 1, 1);
     s_xs_smart2d = 0;
     s_tmpl_ok = 0;
     ok = ok && xst_draw(60.0f, 20.0f);               /* off */
@@ -1156,6 +1168,11 @@ static int xst_cell_smart2d(void) {
     const uint64_t tri_count = s_cnt_smart2d - n1;
     s_xs_factor = factor;
     if (!ok) { fprintf(stderr, "gpu texscale selftest: FAIL smart2d: draw failed\n"); return 0; }
+    if (s_scale > 1 && level_count != 1u) {
+        fprintf(stderr, "gpu texscale selftest: FAIL smart2d: the 1:1 sprite with a second level was classified %llu times (want 1)\n",
+                (unsigned long long)level_count);
+        return 0;
+    }
     if (on_count != 1u || tri_count != 0u) {
         fprintf(stderr, "gpu texscale selftest: FAIL smart2d: the 1:1 sprite was classified %llu times (want 1), "
                         "the perspective triangle %llu (want 0)\n",
@@ -1400,6 +1417,8 @@ static int xst_repl_use(const char *cell, const char *dir) {
     return s_repl != NULL;
 }
 
+static void xst_chain_state(uint32_t mode, float bias);
+
 /* Images of any size (#2580): each stands for the 16x16 texture whole. The quad is five times the texture,
  * so every texel of an image up to 2.5 times it covers at least two pixels, and none may be missing. */
 static int xst_cell_replace_size(int f) {
@@ -1424,10 +1443,17 @@ static int xst_cell_replace_size(int f) {
     snprintf(path, sizeof(path), "%s/range.png", dir);
     for (int i = 0; ok && i < 24 * 24; i++) img[i] = 0xFF000000u | xst_hash(0x900000u + (uint32_t)i);
     ok = ok && synpng_write(path, 24, 24, img);
+    /* 12x12 of a third one, by an image of their own size. */
+    snprintf(path, sizeof(path), "%s/part.png", dir);
+    for (int i = 0; ok && i < 12 * 12; i++) img[i] = 0xFF000000u | xst_hash(0xA00000u + (uint32_t)i);
+    ok = ok && synpng_write(path, 12, 12, img);
     snprintf(path, sizeof(path), "%s/textures.ini", dir);
     FILE *ini = ok ? fopen(path, "wb") : NULL;
-    ok = ini && fprintf(ini, "[options]\nhash = quick\n[hashes]\n%016llx = range.png\n[hashranges]\n%08x,16,16 = 8,8\n",
-                        (unsigned long long)nk_texrepl_cache_key(XST_ONLY_TEX_B, 3u, 4u | (4u << 8), 0u), XST_ONLY_TEX_B) > 0;
+    ok = ini && fprintf(ini, "[options]\nhash = quick\n[hashes]\n%016llx = range.png\n%016llx = part.png\n[hashranges]\n"
+                             "%08x,16,16 = 8,8\n%08x,16,16 = 12,12\n",
+                        (unsigned long long)nk_texrepl_cache_key(XST_ONLY_TEX_B, 3u, 4u | (4u << 8), 0u),
+                        (unsigned long long)nk_texrepl_cache_key(XST_PART_TEX, 3u, 4u | (4u << 8), 0u),
+                        XST_ONLY_TEX_B, XST_PART_TEX) > 0;
     if (ini) ok = fclose(ini) == 0 && ok;
     if (!ok) {
         fprintf(stderr, "gpu texscale selftest: FAIL replace-size: cannot write the synthetic pack\n");
@@ -1468,11 +1494,40 @@ static int xst_cell_replace_size(int f) {
                 ok = 0;
             }
     }
+    /* A side of 12 texels is no power of two, by which psp.frag's own texel reads wrap (pc_tex_wraps): its filter, which a
+     * texture with mip levels takes at 1x, and its integer texture function, which a draw with a separate highlight takes. */
+    for (int k = s_scale > 1; ok && k < 2; k++) {
+        const uint64_t bound0 = s_cnt_repl_bound;
+        for (int i = 0; i < 12 * 12; i++) img[i] = xst_hash(0xA00000u + (uint32_t)i) & XST_RGB;
+        xst_pattern(tex, 850u);
+        memcpy(SR_HOST(XST_PART_TEX), tex, sizeof(tex));
+        xst_wrote(XST_PART_TEX, sizeof(tex));
+        if (k) {
+            xst_state(XST_BASE, XST_PART_TEX, 3u, 0, 0);
+            s_ge->tex_func = 0u; s_ge->lighting_enable = 1; s_ge->light_mode = 1;
+        } else {
+            xst_chain_state(1u, 0.0f);
+            s_ge->tex_addr = XST_PART_TEX; s_ge->tex_wrap = 0u;
+        }
+        ge_state_note_external_write();
+        ok = xst_quad(40, 100, 12, 12, 12.0f, 12.0f);
+        if (!ok || s_cnt_repl_bound == bound0) {
+            fprintf(stderr, "gpu texscale selftest: FAIL replace-size: a 12x12 image is not drawn for 12x12 of a texture\n");
+            ok = 0;
+        }
+        for (int i = 0; ok && i < 12 * 12; i++) {
+            if (xst_shown(40 + i % 12, 100 + i / 12) == img[i]) continue;
+            fprintf(stderr, "gpu texscale selftest: FAIL replace-size: a 12x12 image for 12x12 of a texture%s: pixel %d,%d shows "
+                            "%06x, want %06x\n", k ? ", with a separate highlight" : " with mip levels", i % 12, i / 12,
+                    xst_shown(40 + i % 12, 100 + i / 12), img[i]);
+            ok = 0;
+        }
+    }
     nk_texrepl_close(s_repl);
     s_repl = saved;
     free(img);
     if (ok) printf("gpu texscale selftest: PASS %-12s images 2.5 times the texture, uneven, equal, smaller and 10 times it, and "
-                   "one for a hash range, are drawn texel for texel\n", "replace-size");
+                   "two for a hash range, are drawn texel for texel\n", "replace-size");
     return ok;
 }
 

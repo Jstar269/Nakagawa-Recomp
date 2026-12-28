@@ -137,6 +137,13 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   texture function over a flat colour and a nearest-filtered texture. A linear-filtered or mipmapped
   texel, an interpolated vertex colour and a fog factor can still be a step away, and the mask can
   then show that as a larger difference.
+- What varies over a triangle can be one step away from `ge.c`, which takes a PSP's own steps (`ge_plane` and `ge_uvq` in
+  `ge_shared.h`, #6099): a smooth colour, whose steps a PSP rounds down to 1/1024, by one; and where w changes, the texel,
+  because a PSP holds u/w, v/w and 1/w in 15 bits, for up to 3.3 % of the pixels of a texture 1024 texels wide. Here both
+  are interpolated in floating point. Corners and the colours along a line are the same in both.
+- A smooth vertex colour is cut to whole steps, as `ge.c` and a PSP cut it, where `psp_exact(scale)` says so: in Authentic always, in
+  Enhanced at 1x. In Enhanced above 1x it is not cut, because a texture function that doubles the colour would show every other step
+  alone (`vertex-colour`, `colour-modes`).
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
@@ -668,6 +675,26 @@ loss leaves a working device with work on it, so `sdl3vk_device_lost_at` waits f
 and only then: from there on both look the same. A real driver restart has to be tried by hand: on
 Windows, `Win+Ctrl+Shift+B` restarts the graphics driver.
 
+## Linear filtering (#6099)
+
+`psp.frag` mixes the four texels itself, in whole numbers, as `ge.c` does: each row's pair at a weight in
+sixteenths, cut to 8 bits, then the two results, cut again (`bilinear_mix`, `ge_bilinear_mix`). That is what a
+PSP does (PSP-GE-EXACT-006: eight pictures of 65,536 pixels, compared by digest in `bilinear-exact` at 1x); a Vulkan
+sampler mixes all four at once and rounds as the GPU likes. The rule holds for every texture from the cache at the guest's own
+size, with its mip levels, and for a picture bound directly. Above 1x each device pixel mixes by it, at its own place, so there
+is no PSP picture to equal.
+
+When it holds is one question, `psp_exact(scale)`: in Authentic always, in Enhanced at 1x. In Enhanced above 1x (the host twin asks for
+its own scale) the sampler blends at the coordinate itself, not cut to a sixteenth, so a small texture shown very large is a
+smooth gradient and not 16 steps; `exact-modes` counts them. The color test keeps the PSP's texel in either mode.
+
+Where both weights are 0 one texel is fetched, else four. Two would do where one weight is 0, but on the cards measured that is
+no faster. A replacement of another size, a
+scaled copy, a host mip chain and a draw under Texture filtering (`tex_af_applies`) keep the sampler, which alone can filter
+anisotropically; `gpu-ace-selftest` holds that in pixels. `cfg.x` bits 3 to 7
+carry the wrap modes, the two filters and the switch for it. Between two mip levels each level is filtered and cut first; a PSP's
+blend of two flat levels is measured, that order is not.
+
 ## Render scale and render targets read as textures (#2052)
 
 At a render scale above 1x (`SR_GPU_SCALE`, the player's Internal Render Resolution) every render
@@ -697,8 +724,8 @@ into one target and read it back as a texture keep the scale in these cases:
     never bound directly. Each fragment picks its filter from its footprint per guest pixel, as
     `ge.c` does. With different minification and magnification filters the shader fetches every
     sample itself (for nearest the device texel at the guest texel's centre, as below; for linear
-    the four taps), since a Vulkan sampler may judge the footprint another way. A linear tap pair that straddles a repeated texture's seam is
-    fetched and blended in the shader, wrapped in device texels.
+    the four taps), since a Vulkan sampler may judge the footprint another way. The four taps are
+    mixed in the shader, wrapped in device texels, by the PSP's rule ("Linear filtering" above).
   - A texture that starts inside the target, at a pixel-aligned offset, is read through that
     offset (`texsize.zw`): `rtt-scale-offset` runs the bloom-like pass with its buffer as a
     sub-rectangle of a 512-wide target.
