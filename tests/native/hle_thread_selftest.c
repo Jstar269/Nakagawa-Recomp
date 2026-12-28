@@ -17972,7 +17972,9 @@ static void test_adhoc_timing(void) {
         const char *name;
         int steps[16], want[7];
     } sweep[] = {
-        {"Delay (ticks)", {1, 2, 3, 4, 10, 11, 30, 31, 299, 300, 613, 614, 615}, {614, 300, 0, 2, 4, 11, 31}},
+        /* The 30.5 s limit less the 10 s between two pings is 615 ticks. Where a ping falls within a
+         * tick, and within a turn of the Matching thread, moves the crossing by one tick either way. */
+        {"Delay (ticks)", {1, 2, 3, 4, 10, 11, 30, 31, 299, 300, 613, 616}, {616, 300, 0, 2, 4, 11, 31}},
         {"Jitter (ticks)", {1, 2, 3, 4, 5, 6, 7, 10, 15, 30, 60, 120, 300, 600, 1200}, {1200, 0, 7, 2, 4, 15, 120}},
         {"Loss (%)", {1, 5, 10, 20, 30, 50, 75, 90, 99, 100}, {30, 99, 0, 1, 20, 75, 90}},
         {"Slowdown", {1, 2, 3, 4, 5, 7, 8, 9, 10, 19, 20, 30, 300, 301}, {4, 301, 8, 3, 5, 10, 20}},

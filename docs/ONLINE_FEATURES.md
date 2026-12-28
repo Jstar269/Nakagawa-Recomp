@@ -944,7 +944,7 @@ A dash means none. Loss and jitter use fixed seeds and can give different result
 
 | Setting | Matching | Gone | Buffer | >1 | >3 | >10 | >30 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Delay (ticks) | 614 | 300 | - | 2 | 4 | 11 | 31 |
+| Delay (ticks) | 616 | 300 | - | 2 | 4 | 11 | 31 |
 | Jitter (ticks) | 1200 | - | 7 | 2 | 4 | 15 | 120 |
 | Loss (%) | 30 | 99 | - | 1 | 20 | 75 | 90 |
 | Slowdown | 4 | 301 | 8 | 3 | 5 | 10 | 20 |
@@ -955,7 +955,8 @@ slow one. With normal pings at the same slowdown neither did. The lobby still li
 
 **Library rules.** In `src/rt/hle_network.c`, `h_NetAdhocMatchingCreate` and `matching_thread_body`
 give a 30.5 s guest timeout (10 s keepalive times three plus 0.5 s, with a 5 s discovery hello).
-Expiry precedes reading queued pings. At 614 ticks (20.47 s), a delayed ping met that deadline.
+Expiry precedes reading queued pings. The timeout less one keepalive is 20.5 s, or 615 ticks. Where a ping
+falls within a tick can move the crossing by one tick, so the test takes 613 and 616.
 Buffer counts drops by `adhoc_pdp_queue_datagram` beyond the requested 64 bytes. Loopnet lost none.
 
 **Test rules.** Gone means 300 ticks without receiving state. The last four columns use the greatest
