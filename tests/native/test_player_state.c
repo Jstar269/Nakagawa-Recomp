@@ -13596,8 +13596,10 @@ static void test_queue_case_old_notes_go(const char *root) {
 static void test_idle_player_build(const char *root) {
     PlayerApp *app = queue_case_begin(root, 3);
     char path[NK_MAX_PATH];
-    write_tree_file(root, "locks/build-package-TEST00099.lock", "");
-    snprintf(path, sizeof(path), "%s/locks/build-package-TEST00099.lock", root);
+    const char *lock = "locks/build-package-TEST00099.lock";
+    assert(nk_shared_path_join(path, sizeof(path), root, lock, nk_platform_path_separator(),
+                               NK_SHARED_PATH_JOIN_ALWAYS, NK_SHARED_PATH_REQUIRE_FIT));
+    write_tree_file(root, lock, "");
     NkFileLock other;
     assert(nk_platform_file_lock_acquire(&other, path, 0u));
     for (int i = 0; i < 3; ++i)

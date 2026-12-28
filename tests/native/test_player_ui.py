@@ -3819,8 +3819,11 @@ class NativePlayerUiTests(unittest.TestCase):
         check (a full check reads the disc, and every title was checked in turn);
         Page Down turns pages, focus keeps its place, and the page shown gets its
         disc icons (the art cache was filled by the first 64 titles)."""
-        events = (("WAIT_MS=4000", "KEY_RIGHT", "WAIT_MS=300")
-                  + ("KEY_PAGEDOWN", "WAIT_MS=100") * 9 + ("WAIT_MS=3000",))
+        # Checks on a full page can overlap the next round. Wait for the selected title.
+        events = (("WAIT_ONLY_MS=4000", "WAIT_PACKAGE_STATUS=MISSING,30000",
+                   "KEY_RIGHT", "WAIT_ONLY_MS=300")
+                  + ("KEY_PAGEDOWN", "WAIT_ONLY_MS=100") * 9
+                  + ("WAIT_ONLY_MS=3000", "WAIT_PACKAGE_STATUS=MISSING,30000"))
         run = self.run_player("library", events, library_titles=300, timeout=180.0)
         stdout = run["stdout"]
         assert isinstance(stdout, str)
@@ -10163,7 +10166,7 @@ class NativePlayerUiTests(unittest.TestCase):
         log = {"developer_mode": True}
         start = (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
                  "WAIT_VIEW=cheat_db_busy,5000", "KEY_F12", "WAIT_VIEW=developer_log,5000",
-                 "WAIT_MS=300", "KEY_F12")
+                 "WAIT_ONLY_MS=300", "KEY_F12")
         with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
             folder = Path(tmp)
             env = self.cheat_db_env(folder, self.CHEAT_DB_CONTENTS)
@@ -14319,9 +14322,10 @@ class NativePlayerUiTests(unittest.TestCase):
             "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
                         "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_ONLY_MS=300",
                         "KEY_RETURN", "KEY_ESCAPE", "KEY_S", "KEY_O", "PAD_SOUTH", "PAD_EAST",
-                        self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN", "WAIT_MS=1800"),
+                        self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN",
+                        "RELEASE_REMOVAL", "WAIT_MS=1800"),
             wait_background=True,
-            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "1200", "NK_UI_TEST_PAGE_TEXT": "1"})
+            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "until-release", "NK_UI_TEST_PAGE_TEXT": "1"})
         frames = run["frames"]
         assert isinstance(frames, list)
         lines = str(run["stdout"]).splitlines()

@@ -88028,6 +88028,8 @@ static void selfstop_guest_entry(CpuState *s) {
     s->r[4] = s_selfstop_guest_args[0]; /* unnamed in the public PSPSDK declaration */
     s->r[5] = s_selfstop_guest_args[1];
     s->r[6] = s_selfstop_guest_args[2];
+    /* In compact memory, creating this thread clears the last word of RAM in its k0 block. */
+    if (s->r[6] == SR_GUEST_RAM_END - 4u) MEM_W32(s->r[6], 0x11223344u);
     s_selfstop_guest_result = sr_syscall(s, NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE);
     s_selfstop_guest_returned = 1u; /* the API is terminal on the modeled success path */
 }
@@ -88657,7 +88659,6 @@ static void test_self_stop_unload_measured_forms(void) {
 
         MEM_W32(SELFSTOP_ARG_ADDR, 0x11223344u);
         MEM_W32(SELFSTOP_ARG_ADDR + 4u, 0x55667788u);
-        MEM_W32(SR_GUEST_RAM_END - 4u, 0x11223344u);
         s_selfstop_guest_args[0] = cases[i].first;
         s_selfstop_guest_args[1] = cases[i].arglen;
         s_selfstop_guest_args[2] = cases[i].argp;

@@ -5151,7 +5151,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
             environment = {"CODEGEN_USER_ARGS": f"--omit-aot=0x08804200 {capture_arg}"}
             with (
                 mock.patch.dict(os.environ, environment),
-                mock.patch.object(nk_cli, "_runtime_build_environment", return_value=environment),
+                mock.patch.object(nk_cli, "_runtime_build_environment", return_value=dict(os.environ)),
                 mock.patch.object(package_cache, "compiler_identity", return_value="synthetic-compiler"),
                 mock.patch.object(package_cache, "compiler_target", return_value="synthetic-target"),
             ):
