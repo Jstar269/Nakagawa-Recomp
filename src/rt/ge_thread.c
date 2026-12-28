@@ -14,6 +14,7 @@
 void ge_run_outcome_take(GeRunOutcome *out, uint32_t next, int stopped) {
     memset(out, 0, sizeof(*out));
     out->next = next;
+    out->signal = g_ge_signal_state;
     out->stopped = stopped;
     out->dispatches = ge_take_signal_dispatches(out->dispatch, GE_SIGNAL_DISPATCH_MAX, &out->suspended);
     out->faulted = ge_take_signal_fault(out->fault, sizeof(out->fault));
@@ -89,6 +90,7 @@ static int SDLCALL ge_thread_main(void *unused) {
             s_fresh = 0;
             pc = s_list.pc;
             resume = s_list.resume;
+            g_ge_signal_state = s_list.signal;
             fence = s_list.first;
         } else {
             fence = s_fence[s_fence_head];

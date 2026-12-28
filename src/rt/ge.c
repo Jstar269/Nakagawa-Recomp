@@ -808,6 +808,7 @@ static int s_stalled_signal = 0;
 static uint32_t s_stalled_signal_op = 0;
 uint32_t g_ge_signal_stack_limit = 32u;
 uint32_t g_ge_signal_handler = 0u;
+GeSignalState g_ge_signal_state;
 static char s_ge_signal_fault[160];
 /* SIGNAL HANDLER_SUSPEND and HANDLER_CONTINUE whose list has a signal callback: the calls the
  * run owes, in list order, for hle_ge.c to make once the run returns (ge_take_signal_dispatches).
@@ -10334,57 +10335,50 @@ static int ge_signal_fail(const char *name, uint32_t signal_pc, const char *why)
  * A JUMP or CALL to an address that is not word-aligned or not readable, a CALL with the
  * list's stack full and a RET with it empty return -1 with the fault recorded: the GE
  * driver reports each, and stops the game on an SDK 2.00 or later title, so the list stops
- * at the SIGNAL. The handler behaviours HANDLER_SUSPEND and HANDLER_CONTINUE (0x01, 0x02)
- * call the list's signal callback (g_ge_signal_handler). With one, the call is queued for the
- * caller (ge_take_signal_dispatches) with the SIGNAL's 16-bit argument and the address after
- * the END. HANDLER_SUSPEND returns 2: the run stops at the word after the END, so the list
- * waits there while the handler runs and resumes after it returns (PSP-GE-SIGNAL-001 b01,
- * CAPTURED, not accepted: only the marker before the SIGNAL had run when the handler ran).
- * HANDLER_CONTINUE returns 0 and the list runs on; its handler runs when the run returns, before
- * the list's finish callback (b02 and b02-block, CAPTURED: the marker after the SIGNAL had run
- * at the handler's entry, and the finish callback came after the handler returned; PSP-GE-
- * TIMING-001 c4, MEASURED: the list continues). A CONTINUE that fills the queue returns 2 as
- * well, a bound of this runtime's. With no signal callback they return 0 after a
- * once-per-behaviour note and the list runs on after the END, as PSP-GE-SIGNAL-001 b01-nocb
- * and b02-nocb (CAPTURED, not accepted) showed both completing without a sceGeContinue. Every
- * other behaviour returns -1 with a named fault: HANDLER_PAUSE (0x03) parks the list until
- * sceGeContinue, with or without a handler (b03-nocb), which is not modelled, and the
- * undefined 0x00 and 0x04 left the GE busy in the same capture. */
+ * at the SIGNAL. PSP-GE-SIGNAL-HANDLERS-001: SUSPEND stops after this END,
+ * CONTINUE before the next SIGNAL, FINISH or END. PAUSE and SYNC act at the next
+ * FINISH's END, even if this run ends at a stall first. */
 static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, uint32_t *next) {
     static const char *const names[] = {"JUMP", "CALL", "RET", "RJUMP", "RCALL", "OJUMP", "OCALL"};
-    static const char *const handlers[] = {"HANDLER_SUSPEND", "HANDLER_CONTINUE", "HANDLER_PAUSE"};
+    static const char *const handlers[] = {"HANDLER_SUSPEND", "HANDLER_CONTINUE"};
     const unsigned behavior = (signal_op >> 16) & 0xFFu;
     const uint32_t signal_pc = addr - 8u;
     if (behavior < 0x10u || behavior > 0x16u) {
-        const int handler = behavior >= 0x01u && behavior <= 0x03u;
-        if (behavior != 0x03u && handler && g_ge_signal_handler != 0u) {
+        if (behavior == 0x03u || behavior == 0x08u) {
+            if (g_ge_signal_state.pending)
+                return ge_signal_fail("PAUSE/SYNC", signal_pc, "another request before FINISH");
+            g_ge_signal_state.pending = signal_op;
+            return 0;
+        }
+        const int handler = behavior == 0x01u || behavior == 0x02u;
+        if (handler && g_ge_signal_handler != 0u) {
             if (s_ge_signal_dispatch_count >= GE_SIGNAL_DISPATCH_MAX)   /* never: a full queue stops */
                 return ge_signal_fail(handlers[behavior - 1u], signal_pc, "signal dispatch queue full");
             GeSignalDispatch *d = &s_ge_signal_dispatch[s_ge_signal_dispatch_count++];
             d->id = signal_op & 0xFFFFu;
             d->behaviour = behavior;
             d->after_end = addr;
-            if (behavior == 0x01u || s_ge_signal_dispatch_count == GE_SIGNAL_DISPATCH_MAX) {
+            if (behavior == 0x01u) {
                 s_ge_signal_suspended = 1;
                 return 2;
             }
             return 0;
         }
-        if (behavior != 0x03u && handler && g_ge_signal_handler == 0u) {
+        if (handler) {
             static unsigned char reported[3];
             if (!reported[behavior]) {
                 reported[behavior] = 1;
                 fprintf(stderr, "GE: SIGNAL %s at 0x%08" PRIx32 " with no signal callback runs on "
-                        "after its END (PSP-GE-SIGNAL-001 b0%u-nocb, CAPTURED, not accepted) "
-                        "[reported once]\n", handlers[behavior - 1u], signal_pc, behavior);
+                        "after its END (PSP-GE-SIGNAL-HANDLERS-001) [reported once]\n",
+                        handlers[behavior - 1u], signal_pc);
             }
             return 0;
         }
         char other[24];
         snprintf(other, sizeof other, "behaviour 0x%02x", behavior);
-        const char *why = !handler ? "this SIGNAL behaviour is not modelled"
-                                   : "the pause until sceGeContinue is not modelled";
-        return ge_signal_fail(handler ? handlers[behavior - 1u] : other, signal_pc, why);
+        g_ge_signal_state.standing = behavior == 0x00u || behavior == 0x04u;
+        return ge_signal_fail(other, signal_pc, g_ge_signal_state.standing ?
+                              "list stays busy until reset" : "this SIGNAL behaviour is not modelled");
     }
     const char *name = names[behavior - 0x10u];
     if (behavior == 0x12u) {
@@ -10645,6 +10639,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
         s_sig_sp = 0;
         s_hw_floor = 0;
         s_stalled_signal = 0;
+        g_ge_signal_state = (GeSignalState){0};
         s_ge_signal_fault[0] = '\0';
         s_ge_signal_dispatch_count = 0u;
         s_ge_signal_suspended = 0;
@@ -10697,6 +10692,12 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
             return addr;
         }
         uint32_t op=ge_list_word(&lw, addr);
+        if (s_ge_signal_dispatch_count &&
+            ((op >> 24) == GE_SIGNAL || (op >> 24) == GE_FINISH || (op >> 24) == GE_END)) {
+            s_ge_signal_suspended = (op >> 24) == GE_SIGNAL ? 1 : GE_SIGNAL_BEFORE_FINISH;
+            ge_run_close(sig, prims);
+            return addr;
+        }
         /* A draw observer may stop the run before a draw command: nothing of it has run. */
         if (s_draw_observer && ge_draw_observed(op, addr, list_addr)) return addr;
         addr+=4;
@@ -10773,6 +10774,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
             case GE_FINISH:
                 s_ge_run_tail_words++;   /* FINISH and the END after it are part of T0 */
                 s_ge_finish_id = data & 0xFFFFu;
+                g_ge_signal_state.finish_seen = g_ge_signal_state.pending != 0;
                 if (flight_ge_enabled)
                     sr_flight_record(SR_FLIGHT_CLASS_GE, SR_FLIGHT_KIND_GE_FINISH_COMMAND,
                                      list_addr, addr - 4u, data, 0u);
@@ -10795,6 +10797,26 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                     if (flow > 0) addr = signal_next;
                     break;
                 }
+                if (g_ge_signal_state.pending) {
+                    const uint32_t signal = g_ge_signal_state.pending;
+                    if (!g_ge_signal_state.finish_seen) {
+                        ge_list_fail(list_addr, addr - 4u, "SIGNAL PAUSE/SYNC reached END without FINISH");
+                        ge_run_close(sig, prims);
+                        return addr - 4u;
+                    }
+                    g_ge_signal_state.pending = 0;
+                    g_ge_signal_state.finish_seen = 0;
+                    s_ge_finish_id = 0;
+                    s_ge_run_tail_words++;
+                    if (((signal >> 16) & 0xffu) == 0x08u) break;
+                    /* Even a NULL handler leaves a pause for the queue to honour. */
+                    s_ge_signal_dispatch[0] = (GeSignalDispatch){signal & 0xffffu, 0x03u, addr};
+                    s_ge_signal_dispatch_count = 1;
+                    s_ge_signal_suspended = 1;
+                    ge_run_close(sig, prims);
+                    return addr;
+                }
+                g_ge_signal_state.after_end = addr;
                 ge_list_end(list_addr, sig, prims, s_list_prims + prims, snap, start_nz);
                 s_list_sig = 0;
                 s_list_prims = 0;
