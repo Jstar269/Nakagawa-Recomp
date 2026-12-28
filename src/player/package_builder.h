@@ -630,9 +630,8 @@ bool package_http_call_finish(PackageHttpCancel *cancel, PackageHttpCallSlot *sl
  * written into text. It never holds an address. */
 const char *package_http_winhttp_failure(uint32_t error, char *text, size_t text_size);
 
-/* Says in a zeroed response why a WinHTTP request gave no usable answer, as one of three:
- * refused for a cancel, else http_status when an answer arrived that cannot be used (a redirect
- * that is not followed), else (http_status 0) failure, the words for WinHTTP's error. */
+/* After the initial cancel check, a request may have been sent. Report cancellation in
+ * failure, otherwise the unusable answer's status or the words for WinHTTP's error. */
 void package_http_winhttp_open_failure(PackageHttpResponse *response, bool cancelled,
                                        int http_status, uint32_t error);
 
@@ -877,10 +876,11 @@ void package_builder_request_prerequisite_cancel(
  * whose folder cannot be found (a dangling link: its drive not connected, or the folder
  * gone), that Nakagawa could not find the build tools folder. With no download folder
  * there is nothing to remove: it returns true with error_code TOOLS_NOT_DOWNLOADED and
- * no message (#4798). */
+ * no message (#4798). For an unreadable build lock, details gets its path. */
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
-                                            char *error_message, size_t error_message_size);
+                                            char *error_message, size_t error_message_size,
+                                            char *details, size_t details_size);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 /* Test only: package_builder_remove_downloaded_tools calls hook with each build lock's path
    after the listing and before the probe, so a test can change the file in between. NULL

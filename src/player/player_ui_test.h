@@ -232,6 +232,7 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
 const char *player_ui_test_report_data_root(void);
 /* True when the script asked the Problem report worker thread to fail to start. */
 bool player_ui_test_fail_report_thread_create(void);
+bool player_ui_test_fail_remove_thread_create(void);
 /* One frame's scripted step: the waits, the assertions and the next event. */
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending);
@@ -387,6 +388,7 @@ static inline void player_ui_test_report_update_phase(const PlayerUiTest *t,
 }
 static inline const char *player_ui_test_report_data_root(void) { return NULL; }
 static inline bool player_ui_test_fail_report_thread_create(void) { return false; }
+static inline bool player_ui_test_fail_remove_thread_create(void) { return false; }
 static inline void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs,
                                             bool player_count_runs) {
     (void)t; (void)build_check_runs; (void)player_count_runs;

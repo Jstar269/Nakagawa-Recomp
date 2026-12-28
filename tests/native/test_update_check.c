@@ -3011,7 +3011,7 @@ static void test_curl_answers(const PackageCurlApi *api) {
         assert(!package_http_open_following(package_http_curl_get_once, &client, &options,
                                             DOWNLOAD "v0.0.2/a b", UPDATE_HOSTS, &response));
         assert(g_curl.requests == 0 && response.refused != NULL && response.http_status == 0);
-        /* So is a request a cancel ended between two hops, as on Windows. */
+        /* A cancel between hops cannot undo the first request. */
         RedirectThenCancel cancelled;
         memset(&cancelled, 0, sizeof(cancelled));
         cancelled.client = client;
@@ -3020,9 +3020,9 @@ static void test_curl_answers(const PackageCurlApi *api) {
         script_hop(&cancelled.script, 302, ASSET_HOST "a", NULL);
         assert(!package_http_open_following(redirect_then_cancel, &cancelled, &options, url,
                                             UPDATE_HOSTS, &response));
-        assert(g_curl.requests == 0 && response.http_status == 0);
-        assert(response.refused &&
-               strcmp(response.refused, "refused: the request was canceled") == 0);
+        assert(cancelled.script.requests == 1 && g_curl.requests == 0);
+        assert(!response.refused && !response.http_status && !response.read);
+        assert(response.failure && strcmp(response.failure, "the request was cancelled") == 0);
         package_http_cancel_destroy(cancelled.client.cancel);
         assert_curl_idle();
     }

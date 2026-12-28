@@ -9075,6 +9075,7 @@ const char *player_error_retry_label(const ErrorState *error) {
     switch (error->retry) {
         case PLAYER_ERROR_RETRY_RESTART_GAME: return "Restart game";
         case PLAYER_ERROR_RETRY_BUILD:
+        case PLAYER_ERROR_RETRY_ANDROID:
         case PLAYER_ERROR_RETRY_QUEUE: return "Try again";
         case PLAYER_ERROR_RETRY_DELETE_KEPT: return "Delete kept copy";
         case PLAYER_ERROR_RETRY_WITHOUT_PACK: return "Play without the pack";
@@ -9139,9 +9140,10 @@ bool player_app_retry_from_error(PlayerApp *app) {
                        app->last_error.subject_disc_id);
     app->selected_game_index = index;
     player_app_set_view(app, VIEW_LIBRARY);
-    if (retry == PLAYER_ERROR_RETRY_BUILD) {
+    if (retry == PLAYER_ERROR_RETRY_BUILD || retry == PLAYER_ERROR_RETRY_ANDROID) {
         /* A new refusal has its own card, which stays (#5912). */
-        (void)player_app_start_package_build(app, index);
+        if (retry == PLAYER_ERROR_RETRY_ANDROID) (void)player_app_start_android_export(app, index);
+        else (void)player_app_start_package_build(app, index);
         return true;
     }
     /* The same launch PLAY runs, on the event loop's launch worker, with what the refused start
@@ -10680,7 +10682,7 @@ static bool player_launch_check_older_save(PlayerLaunchWork *work) {
 
 /* The automatic backup's line for a game whose own saves cannot be told from others' (#5945). */
 #define SAVE_BACKUP_UNSURE_FORMAT "%lu saves on the shared Memory Stick are no known game's and are " \
-    "not in this backup: nothing records which saves this game made"
+    "not in this backup"
 static void player_save_backup_before_launch(PlayerLaunchWork *work);
 static const char save_backup_redirected[] =
     "This launch uses a different save folder from the game's Saves page.";
@@ -13729,12 +13731,10 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                              "Close other programs, then try again. If it keeps happening, "
                              "copy the details and report it.",
                              "Back to library", VIEW_LIBRARY);
-        /* The card says to try again and to report it (#5056). Try again is the same build: it
-           starts neither a build for Android nor the queue's build (the queue has its own
-           Resume), so those cards have Report without it. */
         player_error_set_subject(app, game->disc_id, game->iso_path,
-                                 !android_apk && !queued ? PLAYER_ERROR_RETRY_BUILD
-                                                         : PLAYER_ERROR_RETRY_NONE);
+                                 queued ? PLAYER_ERROR_RETRY_QUEUE
+                                        : android_apk ? PLAYER_ERROR_RETRY_ANDROID
+                                                      : PLAYER_ERROR_RETRY_BUILD);
         return false;
     }
 
@@ -14852,12 +14852,13 @@ void player_app_remove_prerequisites(PlayerApp *app) {
     char data_root[NK_MAX_PATH];
     char code[48];
     char message[sizeof(app->settings_result)];
+    char details[NK_MAX_PATH] = "";
     if (!player_app_data_root(app, data_root, sizeof(data_root))) {
         snprintf(code, sizeof(code), "DATA_DIR_UNAVAILABLE");
         snprintf(message, sizeof(message), "%s. No files were removed.",
                  player_data_dir_unavailable_text(nk_platform_host_kind()));
     } else if (package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                       message, sizeof(message))) {
+                                                       message, sizeof(message), details, sizeof(details))) {
         for (size_t i = 0; i < app->prerequisites.items.count; i++)
             app->prerequisites.items.items[i].installed = false;
         app->prerequisites.item_count = 0;
@@ -14879,10 +14880,10 @@ void player_app_remove_prerequisites(PlayerApp *app) {
         player_app_set_view(app, VIEW_BUILD_CACHE);
         return;
     }
-    player_app_set_error(app, code[0] ? code : "TOOLS_REMOVE_FAILED",
-                         "Downloaded build tools could not be removed",
-                         message[0] ? message : "Close any program that is using the tools, then try again.",
-                         "Back to settings", VIEW_SETTINGS);
+    player_app_set_error_with_details(
+        app, code[0] ? code : "TOOLS_REMOVE_FAILED", "Downloaded build tools could not be removed",
+        message[0] ? message : "Close any program that is using the tools, then try again.",
+        details, "Back to settings", VIEW_SETTINGS);
 }
 
 /* True when `path` is `root` or lies inside it. */
@@ -17240,11 +17241,11 @@ static bool player_stick_backup_whole(const NkMemstickGameUnits *units, char *er
     return false;
 }
 
-/* The saves no game claims, when they may be the title's: no record names a save it made. */
+/* A newer build's claims cannot rule out an older, unrecorded save (#5945). */
 static size_t player_stick_unsure(const NkMemstickGameUnits *units) {
     static const char savedata[] = "PSP/SAVEDATA/";
     size_t count = 0u;
-    for (size_t i = 0; !units->names_recorded && i < units->unclaimed_count; ++i) {
+    for (size_t i = 0; i < units->unclaimed_count; ++i) {
         const char *path = units->unclaimed[i].path;
         size_t at = 0u;
         if (units->unclaimed[i].kind != NK_MEMSTICK_UNIT_TREE) continue;   /* a save is a folder */
@@ -22400,6 +22401,16 @@ bool player_app_disc_copy_info(const PlayerApp *app, const GameRecord *game,
         nk_shared_format_size(copy_size, copy_size_cap, game->iso_size_bytes);
     }
     return true;
+}
+
+void player_app_discard_import(PlayerApp *app, bool (*start)(PlayerStageImportLease *lease)) {
+    PlayerStageImportLease *lease = app->declined_content_import;
+    if (!lease) return;
+    app->declined_content_import = NULL;
+    if (!start(lease)) {
+        player_stage_release_import_lease(lease);
+        player_app_note_import_unfinished(app);
+    }
 }
 
 void player_app_note_import_unfinished(PlayerApp *app) {

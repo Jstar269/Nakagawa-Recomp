@@ -20782,6 +20782,15 @@ static void test_remove_from_library(void) {
                   PLAYER_UI_ACTION_BACK,
           "the buttons work while the files are measured");
     remove.measuring = false;
+    remove.sizes_unknown = true;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, "Unknown \xC2\xB7 Your saves stay.") &&
+              !strstr(dump, "Measuring") && !strstr(dump, "FREES") && !strstr(dump, " MB"),
+          "a failed worker leaves sizes unknown");
+    remove.sizes_unknown = false;
     /* While it runs: what goes, how far it is, and no button that acts. */
     remove.removing = true;
     remove.progress = "Files deleted: 1234";
