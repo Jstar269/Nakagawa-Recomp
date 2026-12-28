@@ -17,9 +17,9 @@ contributor could not make their own pull request green.
 This tool regenerates both files from inputs a contributor already has: the
 committed public ledger, the committed publication policy, and the candidate
 tree (the staged index, exactly as the maintainer's refresh and the publication
-audit read it).  It is the *same generation* every time: every changed path
-that already has a public entry keeps that entry's claim verbatim, and the
-ledger is written in the committed claims form (a base still on the hashed
+audit read it). It compares existing claims with the merge base, keeping
+branch changes and picking up changes made only on main. The ledger is
+written in the committed claims form (a base still on the hashed
 schema-1 form is converted); the export is rebuilt through the verifier's own
 ``_generate_ephemeral_export`` and ``public_export.build_control_document``, so
 no part of the control format is reimplemented here.
@@ -61,14 +61,14 @@ describe safely:
   ledger nor the change's scope;
 * ``UNRESOLVED_ENTRY`` -- the changed path's committed entry carries no resolved
   claim, so there is nothing to carry forward;
+* ``CLAIM_CONFLICT`` -- both sides changed the same claim differently;
 * ``POLICY_CHANGED`` -- the publication profile itself changed beyond the test files
   the rule covers, which needs the externally blessed candidate policy and
   policy-delta authority.
 
 Usage-level refusals are separate and also fatal: ``CANDIDATE_INDEX_STALE`` (the
 index has unstaged edits, so it is not the candidate the audit reads),
-``TRUSTED_BASE_REQUIRED`` / ``TRUSTED_BASELINE_MISSING`` /
-``TRUSTED_BASE_NOT_ANCESTOR`` (the base commit cannot be resolved),
+``TRUSTED_BASE_REQUIRED`` / ``TRUSTED_BASELINE_MISSING`` (the base or common ancestor cannot be resolved),
 ``CANDIDATE_TREE_INVALID`` (the staged tree is unreadable) and
 ``GENERATED_LEDGER_INVALID`` (the regenerated ledger fails the public ledger's own
 validator, which would be a bug here rather than a bad change). Exit codes: 0 refreshed
@@ -100,7 +100,6 @@ the output; say so in the pull request and a maintainer admits the path.
 from __future__ import annotations
 
 import argparse
-import copy
 from pathlib import Path
 import subprocess
 import sys
@@ -145,23 +144,63 @@ def _git(repo: Path, *args: str, check: bool = False) -> subprocess.CompletedPro
     )
 
 
-def _resolve_base(repo: Path, requested: str | None) -> str:
-    if requested is not None:
-        try:
-            returned: str = verifier._rev_commit(repo, requested)
-            return returned
-        except verifier.VerifyError as error:
-            raise RefreshRefused("TRUSTED_BASE_REQUIRED", "", str(error)) from error
-    result = _git(repo, "merge-base", "HEAD", "origin/main")
+def _resolve_base(repo: Path, requested: str | None) -> tuple[str, str]:
+    """Measure path changes from the common ancestor, but read existing claims at the tip too."""
+    try:
+        tip = verifier._rev_commit(repo, "origin/main" if requested is None else requested)
+    except verifier.VerifyError as error:
+        raise RefreshRefused("TRUSTED_BASE_REQUIRED", "", str(error)) from error
+    result = _git(repo, "merge-base", "HEAD", tip)
     value = result.stdout.strip()
     if result.returncode or len(value) != 40:
         raise RefreshRefused(
             "TRUSTED_BASELINE_MISSING",
             "",
-            "cannot resolve a base from merge-base(HEAD, origin/main); pass --base <commit>",
+            "cannot find a common ancestor of HEAD and the base; pass --base <commit>",
         )
-    returned = value
-    return returned
+    return value, tip
+
+
+def _claims(raw: bytes) -> dict:
+    document = verifier.strict_json(raw, code="LEDGER_INVALID", label=LEDGER)
+    entries = verifier._entry_map(document, code="LEDGER_INVALID", label=LEDGER)
+    for path, row in entries.items():
+        if not isinstance(row.get("classification"), str):
+            raise RefreshRefused("LEDGER_INVALID", path, "missing or invalid classification")
+    errors = ledger_tool.validate_ledger(document, require_hashes=False)
+    if errors:
+        raise RefreshRefused("LEDGER_INVALID", LEDGER, errors[0])
+    claims: dict = ledger_tool.claims_ledger(document)
+    return claims
+
+
+def _merge_claims(ancestor: dict, branch: dict, base: dict) -> dict[str, dict]:
+    """Select complete claims for existing paths only. Path admission stays with the profile rules."""
+    ours = {row["path"]: row for row in branch["entries"]}
+    theirs = {row["path"]: row for row in base["entries"]}
+    changes = {}
+    for old in ancestor["entries"]:
+        path = old["path"]
+        if path not in ours or path not in theirs:
+            continue
+        left, right = ours[path], theirs[path]
+        if left == right == old:
+            continue
+        if any(row.get("classification") == "unresolved" for row in (old, left, right)):
+            raise RefreshRefused("UNRESOLVED_ENTRY", path, "a maintainer must resolve the claim first")
+        if left != old and right != old and left != right:
+            raise RefreshRefused(
+                "CLAIM_CONFLICT", path,
+                "both sides changed this claim differently. Ask the maintainer to regenerate it "
+                "with tools/provenance_refresh.py --trusted-ledger",
+            )
+        chosen = right if left == old else left
+        changes[path] = chosen
+        if left != right:
+            side = "base" if left == old else "branch"
+            print(f"Keeping {side} claim for {path} ({old.get('classification')} -> "
+                  f"{chosen.get('classification')}). Only the maintainer's record and hosted attestation decide it.")
+    return changes
 
 
 def _changed_paths(base_blobs: dict[str, bytes], candidate_blobs: dict[str, bytes]) -> list[str]:
@@ -234,12 +273,12 @@ def _rule_profile(
     return profile, list(split.added), list(split.removed)
 
 
-def _generate(repo: Path, base: str) -> tuple[bytes, bytes, bytes, list[tuple[str, str]]]:
+def _generate(repo: Path, base: str | None) -> tuple[bytes, bytes, bytes, list[tuple[str, str]]]:
     """Return (profile bytes, ledger bytes, export bytes, claims) for the staged candidate.
 
     The ledger is written in its committed claims form (#1673), which carries no content
-    hash, so a change to an existing path keeps every claim and leaves the ledger's bytes as
-    the base's. A test file the test-file class rule covers is added to (or dropped from) the
+    hash, so an edit to an existing file alone leaves the ledger unchanged.
+    A test file the test-file class rule covers is added to (or dropped from) the
     profile and the ledger. The fourth value names each changed path with its claim.
     """
 
@@ -250,9 +289,7 @@ def _generate(repo: Path, base: str) -> tuple[bytes, bytes, bytes, list[tuple[st
             "publication audit does",
         )
 
-    base_commit = _resolve_base(repo, base)
-    if not verifier._is_ancestor(repo, base_commit, "HEAD"):
-        raise RefreshRefused("TRUSTED_BASE_NOT_ANCESTOR", "", "the base must be an ancestor of HEAD")
+    base_commit, tip = _resolve_base(repo, base)
 
     base_tree = verifier._rev_tree(repo, base_commit)
     base_blobs = verifier.read_tree(repo, base_tree)
@@ -307,12 +344,18 @@ def _generate(repo: Path, base: str) -> tuple[bytes, bytes, bytes, list[tuple[st
                 "the committed public entry is unresolved and cannot be refreshed; a maintainer "
                 "must record its provenance first",
             )
-        kept.append((path, str(entry.get("classification"))))
 
     # A base still on the hashed schema-1 ledger is validated in that form first, so a
     # malformed base is refused rather than silently converted.
     errors = ledger_tool.validate_ledger(base_ledger, require_hashes=True, require_resolved=True)
-    new_ledger = ledger_tool.claims_ledger(copy.deepcopy(base_ledger))
+    new_ledger = ledger_tool.claims_ledger(base_ledger)
+    branch = _claims(candidate_blobs[LEDGER]) if LEDGER in candidate_blobs else new_ledger
+    main = new_ledger if tip == base_commit else _claims(verifier._git(repo, "show", f"{tip}:{LEDGER}"))
+    changes = _merge_claims(new_ledger, branch, main)
+    new_ledger["entries"] = [changes.get(row["path"], row) for row in new_ledger["entries"]]
+    for path in changed:
+        if path not in changes and path not in rule_added and path not in rule_removed:
+            kept.append((path, str(base_entries[path].get("classification"))))
     if rule_added or rule_removed:
         # The entry the hosted attestation generates for a new path with no exact record: the
         # class and evidence the gate's classifier gives it.
@@ -349,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=Path, default=ROOT,
                         help="repository to refresh (default: the repository this tool lives in)")
     parser.add_argument("--base", default=None,
-                        help="base commit to diff against (default: merge-base(HEAD, origin/main))")
+                        help="base tip for claim changes (default: origin/main)")
     parser.add_argument("--check", action="store_true",
                         help="report what would change; write nothing")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)

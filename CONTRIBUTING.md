@@ -103,13 +103,14 @@ make contrib-refresh          # Linux
 mingw32-make contrib-refresh  # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-refresh` runs `tools/contrib_refresh.py`, which measures from the merge base of HEAD and
-`origin/main`, so a branch behind `origin/main` needs no merge first. Set `CONTRIB_BASE` to give another
-base, which must be an ancestor of HEAD. On a successful refresh it reports retained claims,
-regenerates the ledger and export, and stages the three controls. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
+`contrib-refresh` measures file changes from the common ancestor of HEAD and `origin/main`. Set
+`CONTRIB_BASE` to use another tip. A branch behind main needs no merge first. The tool stages the
+three controls on success. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
 
-The refresh uses the repository's public controls. **Trusted provenance attestation** uses private
-authority records to verify the public provenance controls for the exact candidate.
+For an existing path, the refresh keeps a class or evidence change on your branch and picks up a
+change made only on main. If both sides changed the same claim differently, `CLAIM_CONFLICT` names
+the path. Ask the maintainer to regenerate the claim. Only **Trusted provenance attestation** checks
+the candidate against the maintainer's private records.
 
 ### New test files
 
@@ -409,6 +410,12 @@ hosted shards are (one lane per 300 measured seconds at most, so a light selecti
 lane). The modules that change tracked files (that file's `separate` groups) then run afterwards,
 one at a time. Parallel lanes share your checkout and memory: set `CONTRIB_TEST_JOBS=1` to run the
 modules one after another, or a larger number when nothing else is running.
+
+A changed tool that has no test module of its own name (`tools/codegen.py`) runs the test modules
+that import it or run it, up to `TOOL_READER_SECONDS` measured seconds in all, those named after the
+tool first and then the quickest. The summary names the ones left out. Any changed file that no test module
+was chosen for and no other gate checks, such as a file under `mk/`, a PowerShell script or a workflow, is
+`NOT_RUN` with its name. `OK` covers neither; hosted CI may check them.
 
 Narrowing is opt-in, module by module. Each entry in `NARROWABLE_MODULES` in
 `tools/contrib_check.py` records a review of the module's test classes. When a module on

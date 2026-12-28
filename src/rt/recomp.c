@@ -147,6 +147,26 @@ void sr_profile_block(uint32_t target_pc) {
     }
 }
 
+unsigned sr_profile_top_blocks(SrProfBlock *out, unsigned max, uint64_t *total) {
+    unsigned n = 0;
+    *total = 0;
+    if (!g_prof_enabled) return 0;
+    for (int i = 0; i < PROF_HASH_SIZE; i++) {
+        const SrProfEntry *e = &g_prof_table[i];
+        if (!e->used || e->block_count == 0) continue;
+        *total += e->block_count;
+        unsigned at = n;
+        while (at > 0 && (out[at - 1u].count < e->block_count ||
+                          (out[at - 1u].count == e->block_count && out[at - 1u].pc > e->pc))) at--;
+        if (at >= max) continue;
+        if (n < max) n++;
+        memmove(&out[at + 1u], &out[at], (n - at - 1u) * sizeof(*out));
+        out[at].pc = e->pc;
+        out[at].count = e->block_count;
+    }
+    return n;
+}
+
 #ifdef SR_PROFILER_SELFTEST
 void sr_profile_test_reset(void) {
     memset(g_prof_table, 0, sizeof(g_prof_table));
@@ -2497,6 +2517,16 @@ static int dispatch_run_interp(
             fault.opcode_valid ? "" : "unavailable/", fault.opcode, fault.address);
     fprintf(stderr, "  SEMANTIC_BOUNDARY: %s; in the works: #308\n",
             dispatch_semantic_boundary_name(interp_result));
+    /* mfic and mtic (Allegrex SPECIAL2 0x24 and 0x26: rt, and one rd field) reach the CPU's
+     * interrupt-enable word. PSP-CPU-EDGES-001 measured it in kernel mode: one state with
+     * Status.IE, and with sceKernelCpuSuspendIntr. It stays unmodelled: the runtime runs no
+     * kernel-mode program and holds no privilege for a thread, so a game that ran into data
+     * would change its interrupt state silently. What a PSP does in user mode is not measured. */
+    if (fault.opcode_valid && (fault.opcode & 0xFFE007FDu) == 0x70000024u)
+        fprintf(stderr,
+                "  INTERRUPT_WORD: %s at 0x%08" PRIx32 " is kernel code's access to the "
+                "interrupt-enable word, measured (PSP-CPU-EDGES-001) but not modelled (#5476)\n",
+                (fault.opcode & 2u) ? "mtic" : "mfic", fault.pc);
     if (interp_result == SR_GUEST_INTERP_NOT_EXECUTABLE) {
         const char *module_name = NULL;
         uint32_t link_pc = 0u;
