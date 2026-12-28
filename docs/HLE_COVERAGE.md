@@ -25,10 +25,10 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 76 |
-| `ppsspp-derived` | 246 | 88 |
+| `ppsspp-derived` | 247 | 88 |
 | `game-route` | 0 | 0 |
 | `synthetic` | 500 | 193 |
-| `unverified` | 17 | 22 |
+| `unverified` | 16 | 22 |
 | total | 827 | 379 |
 
 The VFPU census also lists 297 forms the runtime refuses at the
@@ -652,7 +652,7 @@ a title that translates none has generated code unchanged.
 | `0xa7144800` | `sceCtrlSetIdleCancelThreshold` | input | `synthetic` | HLE selftest dispatch |
 | `0xa780cf7e` | `sceMpegMallocAvcEsBuf` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c; registry notes name PPSSPP |
 | `0xa834319d` | `sceFontOpen` | font | `synthetic` | HLE selftest dispatch |
-| `0xa85880d0` | `scePowerCheckWlanCoexistenceClock` | power | `unverified` | generic success handler; performs none of the API contract |
+| `0xa85880d0` | `scePowerCheckWlanCoexistenceClock` | power | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xa8aa591f` | `sceKernelCancelFpl` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xa8e8c846` | `sceKernelReferMbxStatus` | kernel_sync | `hardware-measured` | PSP oracle PSP-KERNEL-001 |
 | `0xa9c2cb9a` | `sceKernelReferMutexStatus` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
