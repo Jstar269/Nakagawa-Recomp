@@ -1346,9 +1346,12 @@ static inline uint32_t sr_vfpu_pfx_outside(uint32_t prefix, int n) {
     return lanes;
 }
 
-/* vadd, vsub, vmul and vscl, and the last lane of the forms below: a lane with an operand from
- * outside the width is +0, not a result over 0 (prefix_ctrl.expected and prefix_sat.expected:
- * vadd.s/.p/.t; the others share the rule by extension). */
+/* A lane with an operand from outside the width is +0, not a result over 0 and whatever its negate bit says:
+ * vadd, vsub, vmul, vscl, vmov, vabs, vneg, vsat0, vsat1, vmin, vmax, vscmp, vsge, vslt and vcmov, the last column
+ * of vmscl and vmmov, and the last lane of the forms below. Recorded: vadd.s/.p/.t (prefix_ctrl.expected and
+ * prefix_sat.expected) and, at .t, vmov to vslt and vcmovt with conditions 1 and 6 (PSP-VFPU-PREFIX-003; vneg.t is
+ * its one negated lane). By extension: vsub, vmul, the other widths and conditions, vcmovf, and vscl and vmscl under
+ * a scalar that would make the product -0 or a NaN. docs/HARDWARE_ORACLE.md lists where PPSSPP differs. */
 static inline void sr_vfpu_zero_outside(float *d, int n, uint32_t sp, uint32_t tp) {
     const uint32_t lanes = sr_vfpu_pfx_outside(sp, n) | sr_vfpu_pfx_outside(tp, n);
     for (int i = 0; i < n && lanes != 0u; i++)
@@ -1402,19 +1405,30 @@ static inline void sr_vfpu_const_read(float *r, const CpuState *s, int n, uint32
     sr_vread(r, s, any, n, (prefix & 0xf0f00u) | SR_VFPU_PFX_CONST | idx);
 }
 
-/* The T operand of vscl: one register in every lane, each lane's swizzle read as x, constants
- * included, and the abs, constant and negate bits as given (prefix_consume.expected vscl.q,
- * prefixes.expected checkVScl). */
+/* The T operand of vscl and of vmscl's last column: one register in every lane, under the prefix's abs, constant and
+ * negate bits. The swizzle is the scalar's own row, not the prefix's, so a constant lane is entry `row` of the table:
+ * 0 (3 with abs) in row 0, then 1 (1/3), 2 (1/4) and 1/2 (1/6). Every record has its scalar in row 0
+ * (prefix_consume.expected vscl.q, prefixes.expected checkVScl, PSP-VFPU-PREFIX-002 and -003). Rows 1 to 3 are
+ * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0,
+ * Core/MIPS/MIPSIntVFPU.cpp Int_VScl and Int_Vmscl. sr_vfpu_scalar_row_note logs the first use once per run. */
+void sr_vfpu_scalar_row_note(void);
 static inline void sr_vfpu_scalar_read(float *r, const CpuState *s, uint8_t idx, int n, uint32_t prefix) {
     const uint8_t lanes[4] = {idx, idx, idx, idx};
-    sr_vread(r, s, lanes, n, (prefix & ~0xffu) ? prefix & ~0xffu : SR_VFPU_PFX_ID);
+    const uint32_t row = idx & 3u, constants = (prefix >> 12) & ((1u << n) - 1u);
+    prefix &= ~0xffu;
+    if (row != 0u && constants != 0u) {
+        for (int i = 0; i < n; i++)
+            if ((constants >> i) & 1u) prefix |= row << (2 * i);
+        sr_vfpu_scalar_row_note();
+    }
+    sr_vread(r, s, lanes, n, prefix ? prefix : SR_VFPU_PFX_ID);
 }
 
 /* vneg sets every lane's negate bit, so a lane the prefix already negates stays negated, and
- * vabs sets the abs bit under the prefix's own negate (prefix_consume.expected). A constant
- * lane's abs bit selects another constant; vabs leaves it as given. */
+ * vabs sets the abs bit under the prefix's own negate (prefix_consume.expected). In a constant lane that
+ * bit selects the other constant, so vabs of the constant 0 is 3 (PSP-VFPU-PREFIX-003, vabs.t). */
 static inline uint32_t sr_vfpu_neg_prefix(uint32_t sp) { return sp | 0xf0000u; }
-static inline uint32_t sr_vfpu_abs_prefix(uint32_t sp) { return sp | (0xf00u & ~((sp >> 4) & 0xf00u)); }
+static inline uint32_t sr_vfpu_abs_prefix(uint32_t sp) { return sp | 0xf00u; }
 
 /* vcrs.t is vmul.t with both swizzles fixed, S to y,z,x and T to z,x,y; the other fields keep
  * their lanes (prefix_consume.expected vcrs.t records the S swizzle being ignored and a negate on
@@ -1435,9 +1449,9 @@ static inline int sr_vfpu_unpack_unrecorded(uint32_t sp, int n) { return sr_vfpu
 
 /* The prefix a form reads where the PSP fixes some of its fields (PSP-VFPU-PREFIX-002). vhdp and
  * vhtfm: lane k is the constant 1 under the user's abs and negate. vqmul's last lane and z of vcrsp.t:
- * T's swizzle and negate bits are the form's. vdet.p: T's lanes 0 and 1 are (y, x), with lane 1's negate
+ * T's swizzle and negate bits are the form's. vdet: T's lanes 0 and 1 are (y, x), with lane 1's negate
  * bit always set; the rest is the user's (pspautotests 49ed32cd prefix_lanes.expected has constants in
- * lanes 2 and 3). */
+ * lanes 2 and 3 of vdet.p; PSP-VFPU-PREFIX-003 has .t and .q). */
 static inline uint32_t sr_vfpu_one_lane(uint32_t prefix, int k) {
     return (prefix & ~(3u << (2 * k))) | (1u << (2 * k)) | (0x1000u << k);
 }
@@ -1451,7 +1465,7 @@ static inline uint32_t sr_vfpu_vdet_t(uint32_t tp) { return (tp & 0xffff0u) | 0x
  * 1000.199951, 0x447a0ccc, where a rounded product and a rounded subtract give 0x447a0ccd),
  * nan_gen.expected's 0x7f800001 for inf * 0 and inf - inf, signed_zero.expected's +0 for every
  * zero sum and 0xc0000000 for 1 - 1, and undefined.expected's one .p, .t and .q word each.
- * This is the form with no prefix; vdet.p under one is sr_vfpu_dot4 with sr_vfpu_vdet_t. */
+ * This is the form with no prefix; under one it is sr_vfpu_dot4 with sr_vfpu_vdet_t. */
 static inline float sr_vfpu_det(const float *fs, const float *ft, int n) {
     float t[4];
     uint32_t tx;

@@ -98,13 +98,21 @@ PREFIX_RECORDED_WORDS: tuple[int, ...] = (
 )
 
 
-# PSP-VFPU-PREFIX-002 bodies with a direct path. A prefix can route to the interpreter.
+# The words of check_vfpu_prefix_forms_measured() with a direct path (PSP-VFPU-PREFIX-002, then -003). A prefix can
+# route to the interpreter.
 PREFIX_FORM_WORDS: tuple[int, ...] = (
     0x61010008, 0x63818088, 0x65018088, 0x66018088, 0x66818008, 0x67010088, 0x6E818088, 0x6F018088, 0x6F818088,
     0xD0108088, 0xD0188088, 0xD01C8088, 0xD0210008, 0xD0220008, 0xD0330008, 0xD0330088, 0xD0380008, 0xD03A0008,
     0xD03A0088, 0xD03B0008, 0xD03B0088, 0xD03C8088, 0xD03D8088, 0xD03E0088, 0xD03E8088, 0xD03F0088, 0xD03F8088,
     0xD0440088, 0xD0448088, 0xD0450008, 0xD0450088, 0xD2258088, 0xD2838088, 0xD2A18088, 0xD2A68088, 0xD3800008,
     0xF004A088, 0xF1848008, 0xF1848088, 0xF2048088, 0xF2818008, 0xF2818088, 0xF3808088, 0xF3838088, 0xF3A48088,
+    0x63818008, 0x64810088, 0x64818008, 0x65018008, 0x66010088, 0x66018008, 0x67018008, 0x67018088,
+    0x6D018008, 0x6D818008, 0x6E818008, 0x6F018008, 0x6F818008, 0xD0008008, 0xD0018008, 0xD0028008, 0xD0030088,
+    0xD0038088, 0xD0048008, 0xD0058008, 0xD0068088, 0xD0078088, 0xD0100088, 0xD0108008, 0xD0188008, 0xD01A8088,
+    0xD01C8008, 0xD0230008, 0xD0448008, 0xD0628008, 0xD0628088, 0xD2258008, 0xD2838008, 0xD2A18008, 0xD2A68008,
+    0xF0042088, 0xF004A008, 0xF0840008, 0xF0840088, 0xF1040088, 0xF1048008, 0xF2040088, 0xF2048008, 0xF2818000,
+    0xF2818001, 0xF2818080, 0xF2818081, 0xF3800088, 0xF3808008, 0xF3830088, 0xF3838008, 0xF3868008, 0xF3868088,
+    0xF3870088, 0xF3878088, 0xF3A10088, 0xF3A68008,
 )
 
 
@@ -113,7 +121,24 @@ PREFIX_ROUTED_WORDS = (
     0xD0200000, 0xD0218088, 0xD0228088, 0xD0238088, 0xD0320088, 0xD0328088, 0xD0390008, 0xD0408088,
     0xD0418088, 0xD0420088, 0xD0428088, 0xD0438088, 0xD0460088, 0xD0468008, 0xD0468088, 0xD0470088,
     0xD0478008, 0xD0478088, 0xD0488088, 0xD0498088, 0xD04A8088, 0xD0598088, 0xD05A8088, 0xD05B8088,
+    0xD0210088, 0xD0218008, 0xD0220088, 0xD0228008, 0xD04A0088, 0xD04A8008,
 )
+
+
+# The directly emitted words of the checks of the prefix rules that no record holds, in vfpu_interp_selftest.c:
+# check_lane_past_width_is_zero() at .s, .p and .t, a matrix form from .p on, and
+# check_prefix_constants_a_form_selects() at every width, the scalar of vscl and vmscl in each row.
+_RULE_SIZES = (0, 0x80, 0x8000, 0x8080)
+PREFIX_RULE_WORDS: tuple[int, ...] = tuple(sorted({
+    *(base | size for size in _RULE_SIZES[:3] for base in (
+        0x60840008, 0x64040008, 0x65040008, 0x6D040008, 0x6D840008, 0x6E840008, 0x6F040008, 0x6F840008, 0xD0000008,
+        0xD0010008, 0xD0020008, 0xD0040008, 0xD0050008, 0xD2A10008, 0xD2A60008, 0xD2A90008, 0xD2AE0008)),
+    *(base | size for size in _RULE_SIZES[1:3] for base in (0xF2040008, 0xF3800008)),
+    *(0xD0010008 | size for size in _RULE_SIZES),
+    *(0x65040008 | row << 21 | size for size in _RULE_SIZES for row in range(4)),
+    *(0xF2040008 | row << 21 | size for size in _RULE_SIZES[1:] for row in range(4)),
+    0xF1048008,
+}))
 
 
 def census_gap_size(word: int) -> int:
@@ -292,6 +317,8 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
         cases.append((w, f"prefix-{w:08x}", census_gap_size(w)))
     for w in PREFIX_FORM_WORDS:
         cases.append((w, f"prefix-form-{w:08x}", census_gap_size(w)))
+    for w in PREFIX_RULE_WORDS:
+        cases.append((w, f"prefix-rule-{w:08x}", census_gap_size(w)))
 
     # Finite distinct-bank inputs, split encodings and nonzero destination lanes.
     cases.extend((
