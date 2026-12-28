@@ -289,12 +289,48 @@ struct SDL_Thread {
     char name[16];        /* the longest name a Linux thread can carry */
 };
 
+/* The tests use static TLS IDs and create all workers through SDL_CreateThread.
+ * Keep one binding per ID per worker, including the destructor from the last set. */
+typedef struct Binding {
+    SDL_TLSID *id;
+    void *value;
+    SDL_TLSDestructorCallback destroy;
+    struct Binding *next;
+} Binding;
+static _Thread_local Binding *bindings;
+static _Thread_local bool worker;
+
+NK_SDL3_SHIM bool SDL_IsMainThread(void) { return !worker; }
+
+NK_SDL3_SHIM bool SDL_SetTLS(SDL_TLSID *id, const void *value, SDL_TLSDestructorCallback destroy) {
+    if (!id) return false;
+    Binding *b = bindings;
+    while (b && b->id != id) b = b->next;
+    if (!b) {
+        b = malloc(sizeof *b);
+        if (!b) { set_error("out of memory"); return false; }
+        b->id = id;
+        b->next = bindings;
+        bindings = b;
+    }
+    b->value = (void *)value;
+    b->destroy = destroy;
+    return true;
+}
+
 static void *thread_main(void *arg) {
+    worker = true;
     SDL_Thread *thread = arg;
 #if defined(__linux__)
     if (thread->name[0]) pthread_setname_np(pthread_self(), thread->name);
 #endif
     thread->status = thread->fn(thread->data);
+    while (bindings) {
+        Binding *b = bindings;
+        bindings = b->next;
+        if (b->destroy) b->destroy(b->value);
+        free(b);
+    }
     /* Whichever of the end and SDL_DetachThread comes second frees a detached thread. */
     if (__atomic_fetch_or(&thread->state, THREAD_DONE, __ATOMIC_ACQ_REL) & THREAD_DETACHED) free(thread);
     return NULL;

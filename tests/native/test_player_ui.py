@@ -11,6 +11,7 @@ import os
 import platform
 import hashlib
 import hmac
+import io
 import itertools
 import json
 import math
@@ -193,10 +194,52 @@ def select_shard(tests: unittest.TestSuite, spec: str) -> unittest.TestSuite:
     return unittest.TestSuite(selected)
 
 
+class ShardTestResult(unittest.TextTestResult):
+    """Each test's result in one piece once the test is over, on a line of its own with the shard and
+    the test's name, and the failures at the end in one piece too. unittest writes the name first and
+    "ok" or "FAIL" after the test, so with several shards in one log another shard's result could
+    stand behind a test's name."""
+
+    shard = ""
+    kept: io.StringIO | None = None
+
+    def getDescription(self, test: unittest.TestCase) -> str:
+        return super().getDescription(test) if self.kept is None else " ".join(str(test.id()).split())
+
+    def startTest(self, test: unittest.TestCase) -> None:
+        if self.showAll:
+            self.shared, self.kept = self.stream, io.StringIO()
+            self.stream = type(self.stream)(self.kept)
+        super().startTest(test)
+
+    def stopTest(self, test: unittest.TestCase) -> None:
+        super().stopTest(test)
+        if self.kept is None:
+            return
+        first, *parts = self.kept.getvalue().splitlines() or [""]
+        self.stream, self.kept = self.shared, None
+        if first.endswith("... "):   # only its subtests have a result, each on a line of its own
+            first += "FAIL" if any(part.endswith(("FAIL", "ERROR")) for part in parts) else "ok"
+        self.stream.write("".join(f"[{self.shard}] {line.strip()}\n" for line in [first, *parts] if line.strip()))
+        self.stream.flush()
+
+    def printErrors(self) -> None:
+        shared, kept = self.stream, io.StringIO()
+        self.stream = type(shared)(kept)
+        super().printErrors()
+        self.stream = shared
+        self.stream.write(kept.getvalue())
+        self.stream.flush()
+
+
 def load_tests(loader: unittest.TestLoader, standard_tests: unittest.TestSuite,
                pattern: str | None) -> unittest.TestSuite:
     spec = os.environ.get(PLAYER_UI_SHARD_ENV, "").strip()
-    return select_shard(standard_tests, spec) if spec else standard_tests
+    if not spec:
+        return standard_tests
+    ShardTestResult.shard = spec
+    unittest.TextTestRunner.resultclass = ShardTestResult
+    return select_shard(standard_tests, spec)
 
 
 # The player accepts a package only for the CpuState ABI it was compiled with, so a
@@ -479,7 +522,7 @@ def current_build_identity() -> dict[str, str]:
     (NkPackageBuildIdentity in src/core/nk_title_manifest.h)."""
     return {
         "runtime_source_digest": package_cache.source_tree_digest(ROOT),
-        "analyzer_sha256": package_cache.analyzer_sources_sha256(ROOT / "tools"),
+        "analyzer_sha256": package_cache.analyzer_sources_sha256(ROOT),
         "codegen_sha256": package_cache.sha256_file(ROOT / "tools" / "codegen.py"),
         "planner_sha256": package_cache.sha256_file(ROOT / "tools" / "title_codegen_plan.py"),
     }
@@ -821,7 +864,11 @@ def compute_effective_timeout(
     """Compute adaptive subprocess timeout based on scripted UI test events.
 
     Scripted wait events parse as:
-      - WAIT_MS=<duration_ms>: waits for explicit millisecond duration.
+      - WAIT_MS=<duration_ms>: waits at least that long, and until a build check, a player
+        count or a folder's size that is on its way has come. Use it before a key or a look at
+        the page that needs their result.
+      - WAIT_ONLY_MS=<duration_ms>: waits that long and no longer. Use it for a step that must
+        come while such work runs, or before something that time ends (a hold, an animation).
       - WAIT_VIEW=<view_mask>,<timeout_ms>: waits up to timeout_ms for view match.
       - WAIT_PACKAGE_STATUS=<status>,<timeout_ms>: waits for package validation.
       - WAIT_UPDATE=<phase>,<timeout_ms>: waits until the update phase is <phase>, by its
@@ -848,7 +895,7 @@ def compute_effective_timeout(
         return explicit_timeout
     effective = DEFAULT_BASE_TIMEOUT_SECONDS
     for ev in event_script:
-        if ev.startswith("WAIT_MS="):
+        if ev.startswith(("WAIT_MS=", "WAIT_ONLY_MS=")):
             try:
                 effective += int(ev.split("=", 1)[1]) / 1000.0
             except ValueError:
@@ -876,6 +923,31 @@ def compute_effective_timeout(
 SCRIPT_STEP_RE = re.compile(r"^\[PLAYER_UI_TEST\] frame=\S+ .*\bscript_step=(\d+)")
 
 
+def run_story(args: Sequence[str], stdout: str, stderr: str) -> str:
+    """A run in a few lines, for a failure's message: when each step of the script came, each change
+    of page and focus with its frame and time, how the waits ended, and the last errors."""
+    script = next((arg.split("=", 1)[1].split(";") for arg in args if arg.startswith("--ui-test-events=")), [])
+    told: list[str] = []
+    seen, taken, last = ("", "", ""), 0, ""
+    for line in stdout.splitlines():
+        if not line.startswith("[PLAYER_UI_TEST] frame="):
+            if re.search(r"\] (wait_\w+|assert_\w+|screenshot).*result=(?!PASS)|\] screenshot=(?!PASS)", line):
+                told.append("  " + line)
+            continue
+        fields = dict(re.findall(r"([a-z_]+)=(\S+)", line))
+        step = int(fields.get("script_step", "0"))
+        shown = (fields.get("view", "?"), fields.get("next_route", "?"), fields.get("next_focus", "?"))
+        last = f"  frame {fields.get('frame')} at {fields.get('ticks_ms')} ms"
+        if step != taken or shown != seen:
+            names = ", ".join(script[taken:step]) or "no step"
+            told.append(f"{last}: {names}; view {shown[0]}, page {shown[1]}, focus {shown[2]}")
+            seen, taken = shown, step
+    left = "all steps taken" if taken >= len(script) else f"next step {script[taken]}"
+    told.append(f"{last or '  no frame was drawn'}, the last one: {taken} of {len(script)} steps, {left}")
+    errors = [f"  stderr: {line}" for line in stderr.splitlines()[-5:]]
+    return "\n".join(["", "What the run did:", *told[-60:], *errors])
+
+
 class PlayerScriptStalled(subprocess.TimeoutExpired):
     """The player took no new step of its script for `timeout` seconds: a hang, which a
     slow runner is not."""
@@ -889,7 +961,7 @@ class PlayerScriptStalled(subprocess.TimeoutExpired):
         where = ("before its first frame" if self.step is None
                  else f"after script step {self.step}")
         return (f"the player made no progress for {self.timeout:.1f} s {where}: "
-                f"{self.cmd!r}")
+                f"{self.cmd!r}" + run_story(self.cmd, str(self.output or ""), str(self.stderr or "")))
 
 
 class PlayerOutputHeldOpen(PlayerScriptStalled):
@@ -1021,6 +1093,46 @@ def run_scripted_player(
     raise PlayerScriptStalled(command, stall_timeout, stdout, stderr, step)
 
 
+class ShardTestResultTests(unittest.TestCase):
+    def test_each_result_is_one_line_written_in_one_piece(self) -> None:
+        """Four shards wrote into one log, and another test's FAIL stood behind the name of a
+        test that had passed. So each write is whole lines, and each result has its test's name."""
+        class Sample(unittest.TestCase):
+            def test_a(self) -> None:
+                """A first line that unittest would print under the name."""
+
+            def test_b(self) -> None:
+                self.fail("no")
+
+            def test_c(self) -> None:
+                for part in range(2):
+                    with self.subTest(part=part):
+                        self.assertEqual(part, 0)
+
+            def test_d(self) -> None:
+                with self.subTest(part=0):
+                    self.skipTest("later")
+
+            def test_e(self) -> None:
+                self.skipTest("not here")
+
+        class Log(io.StringIO):
+            def write(self, text: str) -> int:
+                writes.append(text)
+                return len(text)
+
+        writes: list[str] = []
+        result = type("Result", (ShardTestResult,), {"shard": "1/4"})
+        unittest.TextTestRunner(Log(), verbosity=2, resultclass=result).run(
+            unittest.defaultTestLoader.loadTestsFromTestCase(Sample))
+        name = f"[1/4] {Sample.__module__}.{Sample.__qualname__}.test_"
+        self.assertEqual(writes[:5], [
+            f"{name}a ... ok\n", f"{name}b ... FAIL\n", f"{name}c ... FAIL\n{name}c (part=1) ... FAIL\n",
+            f"{name}d ... ok\n{name}d (part=0) ... skipped 'later'\n", f"{name}e ... skipped 'not here'\n"])
+        details = [text for text in writes if "AssertionError" in text]
+        self.assertEqual([text.count("FAIL: test_") for text in details], [2], "the failures are one piece")
+
+
 class PlayerRunGuardTests(unittest.TestCase):
     """run_scripted_player on a stand-in player (this Python, printing frame records), with
     no SDL: what it lets finish and what it stops, whatever the runner's pace (#3735)."""
@@ -1067,9 +1179,30 @@ class PlayerRunGuardTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 20.0)
         self.assertEqual(raised.exception.step, 1)
         self.assertIn("after script step 1", str(raised.exception))
+        self.assertIn("frame 1 at 1 ms", str(raised.exception), "the message says what the run did")
         output = raised.exception.output
         assert isinstance(output, str)
         self.assertIn("script_step=1", output, "the output so far is kept")
+
+    def test_a_failure_tells_what_the_run_did(self) -> None:
+        """A failed assertion names two values and nothing of the run before it. The story names each
+        step, its frame and its time, where the focus went, a wait that ran out, and the step the
+        run never came to."""
+        def frame(number: int, step: int, focus: int) -> str:
+            return (f"[PLAYER_UI_TEST] frame={number} ticks_ms={number * 50} view=library next_route=1 "
+                    f"next_focus={focus} script_step={step}\n")
+        story = run_story(["player", "--ui-test-events=KEY_DOWN;WAIT_MS=100;KEY_RETURN;WAIT_VIEW=error,50"],
+                          frame(0, 0, 7) + frame(1, 1, 7) + frame(2, 2, 8) + frame(3, 2, 8) + frame(4, 3, 8),
+                          "[PLAYER_UI_TEST] wait_view result=FAIL actual=library\n")
+        self.assertEqual(story.splitlines(), [
+            "", "What the run did:",
+            "  frame 0 at 0 ms: no step; view library, page 1, focus 7",
+            "  frame 1 at 50 ms: KEY_DOWN; view library, page 1, focus 7",
+            "  frame 2 at 100 ms: WAIT_MS=100; view library, page 1, focus 8",
+            "  frame 4 at 200 ms: KEY_RETURN; view library, page 1, focus 8",
+            "  frame 4 at 200 ms, the last one: 3 of 4 steps, next step WAIT_VIEW=error,50",
+            "  stderr: [PLAYER_UI_TEST] wait_view result=FAIL actual=library"])
+        self.assertIn("no frame was drawn", run_story(["player"], "", ""))
 
     def test_a_silent_player_is_stopped(self) -> None:
         """No frame at all: the limit runs from the start, on the real clock."""
@@ -1403,8 +1536,10 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         enter = _c_function_body(gui, "gui_pause_enter")
         self.assert_has(enter, r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
                         "opening the pause menu no longer lets the display sleep")
-        # The setter only runs if the entry guard lets a closed menu through.
+        # The setter only runs if the entry guard lets a closed menu through. Only the wait for the GE thread's
+        # list stands between them.
         self.assert_has(enter, r"if \(!s_sdl3 \|\| s_pause_open\) return;\s*"
+                               r"#ifndef SR_GUI_PRESENT_SELFTEST\s*ge_thread_gate\(GE_THREAD_WAIT_PRESENT\);\s*#endif\s*"
                                r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
                         "opening a closed pause menu no longer reaches the play-paused setter")
         leave = _c_function_body(gui, "gui_pause_leave")
@@ -2499,6 +2634,12 @@ class NativePlayerUiTests(unittest.TestCase):
     # (package_builder_cli_candidate_paths). A test that needs the CLI (the problem
     # report, a package rebuild) names the checkout as the install root with this.
     CLI_INSTALL_ROOT = {"NK_INSTALL_ROOT": str(ROOT)}
+    last_story = ""
+
+    def _formatMessage(self, msg: object, standardMsg: str) -> str:
+        """Each failed assertion ends with what the test's last run did, so that a failure seen once
+        on a busy computer can be explained from its message."""
+        return super()._formatMessage(msg, standardMsg) + self.last_story
 
     def run_player(
         self,
@@ -3004,6 +3145,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 marker_stop.set()
                 if mover is not None:
                     mover.join(5.0)
+            self.last_story = run_story(args, completed.stdout, completed.stderr)
             wall_seconds = time.perf_counter() - started
             if os.environ.get(PLAYER_UI_ECHO_ENV) == "1":
                 sys.stderr.write(completed.stdout)
@@ -3639,7 +3781,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(("0", "1"), [(game, shown) for _, game, shown in frames],
                       "after resting on the first card, its picture is behind the library")
 
-        browse = self.run_player("ready", ("WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=1500"),
+        browse = self.run_player("ready", ("WAIT_ONLY_MS=300", "KEY_RIGHT", "WAIT_MS=1500"),
                                  art_iso="available", settings=motion,
                                  env_extra=keep)
         self.assertNotIn("0", [game for _, game, _ in self.backdrops(browse)],
@@ -3677,8 +3819,11 @@ class NativePlayerUiTests(unittest.TestCase):
         check (a full check reads the disc, and every title was checked in turn);
         Page Down turns pages, focus keeps its place, and the page shown gets its
         disc icons (the art cache was filled by the first 64 titles)."""
-        events = (("WAIT_MS=4000", "KEY_RIGHT", "WAIT_MS=300")
-                  + ("KEY_PAGEDOWN", "WAIT_MS=100") * 9 + ("WAIT_MS=3000",))
+        # Checks on a full page can overlap the next round. Wait for the selected title.
+        events = (("WAIT_ONLY_MS=4000", "WAIT_PACKAGE_STATUS=MISSING,30000",
+                   "KEY_RIGHT", "WAIT_ONLY_MS=300")
+                  + ("KEY_PAGEDOWN", "WAIT_ONLY_MS=100") * 9
+                  + ("WAIT_ONLY_MS=3000", "WAIT_PACKAGE_STATUS=MISSING,30000"))
         run = self.run_player("library", events, library_titles=300, timeout=180.0)
         stdout = run["stdout"]
         assert isinstance(stdout, str)
@@ -4761,7 +4906,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the check gave the FACTORY_RESET_BUSY card, and the measurement still
         ran when the folders moved."""
         checked = self.run_player(
-            "factory-reset", ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN",
+            "factory-reset", ("WAIT_ONLY_MS=100", "KEY_RIGHT", "WAIT_ONLY_MS=50", "KEY_RETURN",
                               "WAIT_MS=4000"),
             runtime_ready=True,
             env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"},
@@ -4777,7 +4922,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         measured = self.run_player(
             "build-cache",
-            ("WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+            ("WAIT_ONLY_MS=200", "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
              "KEY_DOWN", "WAIT_MS=50", "KEY_RETURN",
              "WAIT_VIEW=confirm_factory_reset,5000", "WAIT_LAID_OUT=5000", "KEY_RIGHT",
              "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=5000"),
@@ -4797,8 +4942,8 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the measurement still ran when the folder was deleted, which Windows
         refuses for a folder being listed."""
         run = self.run_player(
-            "build-cache", ("WAIT_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB",
-                            "KEY_RETURN", "WAIT_MS=300"),
+            "build-cache", ("WAIT_ONLY_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB",
+                            "KEY_RETURN", "WAIT_ONLY_MS=300"),
             env_extra={"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": "20000"},
         )
         stdout = str(run["stdout"])
@@ -6898,7 +7043,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
             # Read to its end, this file takes 6 steps of 1 s; PLAY comes in the first.
             run = self.next_ui_run(
-                "ready", (*self.PLAY_READY_TITLE, "KEY_RETURN", "WAIT_MS=7000"),
+                "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_PACKAGE_STATUS=OK,30000",
+                          "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=7000"),
                 post_build_ready=True, wait_background=True, settings=on,
                 env_extra={**env, "NK_UI_TEST_ADHOC_STATUS_READ_MS": "1000",
                            "NK_UI_TEST_SLOW_START_MS": "6500"})
@@ -7576,6 +7722,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(said, ["Sign in to connect."],
                          "nothing is sent, and no sign-in is even attempted")
         trail = self.focus_trail(run)
+        self.assertIn(self.ACHIEVEMENTS_USERNAME, trail)
         at = trail.index(self.ACHIEVEMENTS_USERNAME)
         self.assertEqual(trail[at + 2:at + 5],
                          [self.ACHIEVEMENTS_USERNAME, self.ACHIEVEMENTS_PASSWORD,
@@ -8157,12 +8304,12 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_motion_tab_changes_frame_pacing(self) -> None:
         """Frame pacing keeps its fps_cap values under Enhanced > Motion: E moves from Picture
-        to the Motion tab, Down from the tab is Smooth motion and then Frame pacing, and the
-        select button, Right or Left switches it between PSP timing and no extra cap."""
+        to the Motion tab, Down from the tab is Smooth motion, Low latency and then Frame pacing,
+        and the select button, Right or Left switches it between PSP timing and no extra cap."""
         focus = self.SETTINGS_FOCUS
         to_pacing = (("WAIT_MS=100",) + ("KEY_DOWN",) * 4 +
                      ("KEY_RETURN", "WAIT_MS=120", "KEY_E", "WAIT_MS=100") +
-                     ("KEY_DOWN", "WAIT_MS=50") * 2)
+                     ("KEY_DOWN", "WAIT_MS=50") * 3)
         for name, keys, saved_cap in (("select", ("KEY_RETURN",), 0), ("right", ("KEY_RIGHT",), 0),
                                       ("left twice", ("KEY_LEFT", "WAIT_MS=80", "KEY_LEFT"), -1)):
             with self.subTest(keys=name):
@@ -8170,9 +8317,10 @@ class NativePlayerUiTests(unittest.TestCase):
                     "settings", to_pacing + keys + ("WAIT_MS=120", "KEY_ESCAPE", "WAIT_MS=120"),
                     settings={"fps_cap": -1, "enhanced": {"default": "enhanced"}},
                 )
-                self.assertEqual(self.focus_trail(run)[-5:],
+                self.assertEqual(self.focus_trail(run)[-6:],
                                  [focus["preset"], focus["enhanced_motion"],
-                                  self.enhanced_row_focus(5), focus["pacing"], focus["ace_open"]],
+                                  self.enhanced_row_focus(5), self.enhanced_row_focus(23),
+                                  focus["pacing"], focus["ace_open"]],
                                  "the shoulder key focuses Motion; its rows are under it")
                 settings = run["settings"]
                 assert isinstance(settings, dict)
@@ -8679,18 +8827,19 @@ class NativePlayerUiTests(unittest.TestCase):
     # Settings > Enhanced as the page shows it: each tab's name on the strip and the parts on
     # it from the top (PlayerEnhancedPart numbers), with each part's settings key.
     ENHANCED_GROUPS = (
-        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1)),
-        ("Motion", (5,)),
+        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1, 24)),
+        ("Motion", (5, 23)),
         ("Sound", (6, 18)),
         ("Controls", (10,)),
         ("On-screen", (2, 3)),
-        ("Advanced", (7, 8, 11, 16, 17, 23)),
+        ("Advanced", (7, 8, 11, 16, 17, 25)),
     )
     ENHANCED_TABS = ("enhanced_picture", "enhanced_motion", "enhanced_sound",
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
-                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape", "ffspeed")
+                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape",
+                          "latency", "hdr", "ffspeed")
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
     def test_next_ui_enhanced_preset_edit_uses_the_displayed_value(self) -> None:
@@ -8740,6 +8889,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(same["settings_json"], untouched["settings_json"],
                          "and writes nothing")
 
+    def test_next_ui_enhanced_rows_say_when_a_session_found_no_support(self) -> None:
+        """#2298, #2299: once a session reported that this display or driver cannot do HDR output or
+        Low latency, that part's row on the page says that it has no effect, and the other
+        part's row keeps its own sentence."""
+        own = {"latency": "Less delay between your button press and the picture. Needs VSync.",
+               "hdr": "Shows the game on an HDR display. The number sets how bright white is."}
+        no_effect = {"latency": "Has no effect with this graphics driver.",
+                     "hdr": "Has no effect: HDR is off or your display doesn't have it."}
+        for option, part in (("low_latency", "latency"), ("hdr", "hdr")):
+            for state in ("unavailable", "on"):
+                with self.subTest(option=option, state=state):
+                    run = self.next_ui_run(
+                        "settings", self.OPEN_ENHANCED, settings={"enhanced": {"default": "enhanced"}},
+                        env_extra={"NK_UI_TEST_SESSION_EVENT":
+                                   f"BOOT_EVENT phase=display_option option={option} state={state}"})
+                    page = self.enhanced_pages(run)[-1]
+                    other = "hdr" if part == "latency" else "latency"
+                    self.assertEqual(page[f"{other}_sentence"], own[other])
+                    if state == "on":
+                        self.assertEqual(page[f"{part}_sentence"], own[part])
+                    else:
+                        self.assertEqual(page[f"{part}_sentence"], no_effect[part])
+
     def test_next_ui_enhanced_options_group_every_part_in_visual_order(self) -> None:
         """Every part is on one of the six tabs, once. ENHANCED_GROUPS is the order as a person
         sees it, written out here by hand: the page reports the name each tab draws on the strip
@@ -8756,8 +8928,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(
             layouts[-1]["groups"].split(";"),
             [
-                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text",
-                "Motion:smooth",
+                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text,hdr",
+                "Motion:smooth,latency",
                 "Sound:sas,peak",
                 "Controls:stick",
                 "On-screen:readout,notice",
@@ -8772,7 +8944,10 @@ class NativePlayerUiTests(unittest.TestCase):
             "the table the walks use is that order")
         flattened = [part for _, parts in self.ENHANCED_GROUPS for part in parts]
         self.assertEqual(len(flattened), len(set(flattened)), "a part is assigned once")
-        # Picture shape is on the page only while Widescreen is on (the test below).
+        # Picture shape is a row only while Widescreen is on (its own test, below).
+        self.assertEqual(set(flattened), set(range(len(self.ENHANCED_PART_KEYS))) -
+                         {self.ENHANCED_PART_KEYS.index("wideshape")},
+                         "the table covers every part")
         self.assertEqual(set(flattened) | {self.ENHANCED_PART_KEYS.index("wideshape")},
                          set(range(len(self.ENHANCED_PART_KEYS))), "the table covers every part")
         pages = self.enhanced_pages(run)
@@ -8866,8 +9041,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "enhanced": {
                 "default": "enhanced", "af": "16", "wide": "off", "wideshape": "adaptive", "upscale": "off",
                 "texpack": "off", "twin": "off", "ssaa": "off", "mips": "off",
-                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
-                "smooth": "off",
+                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off", "hdr": "off",
+                "smooth": "off", "latency": "off",
                 "sas": "off", "peak": "off", "stick": "off", "tess": "off",
                 "cull": "off", "load": "off", "pad": "off", "shadow": "off", "ffspeed": "3",
                 "readout": "off", "notice": "off",
@@ -9172,6 +9347,8 @@ class NativePlayerUiTests(unittest.TestCase):
         (no space to wrap at) is shown whole in the detail panel when the d-pad reaches the
         Texture pack folder row, broken across lines inside the panel: no run of its text is
         drawn past the panel's edge. At 1280x720 and at Larger text in a 960x540 window.
+        At 1280x720 the panel also says how many of the pack's images are missing, one or
+        more (#2580).
         Failing before: the name was one run, drawn far past the panel's right edge."""
         name = ("ULUS10000_Remastered_HD_Texture_Pack_v2.1_final_with_widescreen_HUD_"
                 "and_supersampled_fonts")
@@ -9183,12 +9360,20 @@ class NativePlayerUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix=".player-ui-pack-", dir=ROOT) as tmp:
             pack = Path(tmp) / name
             pack.mkdir()
-            (pack / "textures.ini").write_text(
-                "[options]\nversion = 1\nhash = quick\n[hashes]\n"
-                "0880000004040000deadbeef = a.png\n0880100004040000cafef00d =\n",
-                encoding="utf-8")
-            for width, height, text_size in ((1280, 720, 100), (960, 540, 150)):
-                with self.subTest(window=f"{width}x{height}", text=text_size):
+            for width, height, text_size, missing, sentence in (
+                    (1280, 720, 100, 1, "1 image is missing from this pack, so you'll see the "
+                                        "game's own texture there."),
+                    (1280, 720, 100, 12, "12 images are missing from this pack, so you'll see the "
+                                         "game's own textures there."),
+                    # The name alone fills the panel here.
+                    (960, 540, 150, 1, "")):
+                (pack / "textures.ini").write_text(
+                    "[options]\nversion = 1\nhash = quick\n[hashes]\n"
+                    + "".join(f"0880000004040000dead{image:04x} = {image}.png\n"
+                              for image in range(missing))
+                    + "0880100004040000cafef00d =\n",
+                    encoding="utf-8")
+                with self.subTest(window=f"{width}x{height}", text=text_size, missing=missing):
                     settings: dict[str, object] = {
                         **self.LIBRARY_ENHANCED,
                         "title_play": {"TEST00005": {"mode": "enhanced"}},
@@ -9209,6 +9394,11 @@ class NativePlayerUiTests(unittest.TestCase):
                                      f"no run of the panel's text is drawn past it: {shown[-1]}")
                     self.assertIn(name, shown[-1]["text"].replace("^", ""),
                                   f"the folder's name is shown whole: {shown[-1]}")
+                    words = re.sub(r"[\s^]", "", shown[-1]["text"])
+                    self.assertIn(re.sub(r"\s", "", sentence), words,
+                                  f"the panel says how many images are missing: {shown[-1]}")
+                    self.assertNotIn("Usedwhile", words,
+                                     f"the missing images' sentence stands alone: {shown[-1]}")
 
     def test_a_dedicated_data_root_keeps_everything_out_of_the_default_profile(self) -> None:
         """--user-data-root=<folder> opens the player on a second profile, for example a
@@ -9976,7 +10166,7 @@ class NativePlayerUiTests(unittest.TestCase):
         log = {"developer_mode": True}
         start = (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
                  "WAIT_VIEW=cheat_db_busy,5000", "KEY_F12", "WAIT_VIEW=developer_log,5000",
-                 "WAIT_MS=300", "KEY_F12")
+                 "WAIT_ONLY_MS=300", "KEY_F12")
         with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
             folder = Path(tmp)
             env = self.cheat_db_env(folder, self.CHEAT_DB_CONTENTS)
@@ -10277,11 +10467,11 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.focus_trail(held)[-1], self.SETTINGS_FOCUS["controller"],
                          "it returns to Settings on Controls, as Back does")
         short = self.next_ui_run(
-            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_MS=300", "PAD_EAST_UP",
+            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_ONLY_MS=300", "PAD_EAST_UP",
                            "WAIT_MS=1200"))
         self.assertEqual([view for view, _ in self.screens(short)], ["controller"])
         away = self.next_ui_run(
-            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_MS=300", "FOCUS_LOST",
+            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_ONLY_MS=300", "FOCUS_LOST",
                            "WAIT_MS=1400", "FOCUS_GAINED", "WAIT_MS=100"))
         self.assertEqual([view for view, _ in self.screens(away)], ["controller"],
                          "the hold ends when the window loses the focus")
@@ -10756,7 +10946,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.screens(still)[-1][1], self.LOVE_ALL_ROUTE,
                          "Love All opens at once without the ripple")
 
-        moving = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_MS=400",),
+        moving = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_ONLY_MS=400",),
                                  motion=True)
         found = self.secret_lines(moving, "found")
         self.assertEqual([line["motion"] for line in found], ["1"], moving["stdout"])
@@ -10770,7 +10960,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # settings, motion). The toast is taken mid-ripple; Love All with Reduce motion on, which
     # opens it at once and holds it at its top, after the greeting has gone.
     SECRET_SCREENSHOTS: tuple[tuple[str, str, tuple[str, ...], dict[str, object], bool], ...] = (
-        ("secret-toast", "library", ("WAIT_MS=700",), {}, True),
+        ("secret-toast", "library", ("WAIT_ONLY_MS=700",), {}, True),
         ("secret-love-all", "library", ("WAIT_MS=3800",), {}, False),
         ("secret-theme", "accessibility-settings",
          ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "WAIT_MS=200"),
@@ -11208,6 +11398,30 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(phases[-1], 2, stdout)
             self.assertIn("about.txt", names)
 
+    def test_problem_report_names_its_game_and_writes_that_games_report(self) -> None:
+        """#5913: the page names the game its report is about in every step, and Create writes
+        the report of that game, not one about no game."""
+        with tempfile.TemporaryDirectory(prefix="nk-report-test-") as tmp:
+            env = {**self.CLI_INSTALL_ROOT, "NK_UI_TEST_REPORT_DATA_ROOT": tmp}
+            run = self.next_ui_run(
+                "problem-report",
+                ("WAIT_REPORT=2|5|6,60000", "KEY_RETURN", "WAIT_REPORT=4|5|6,150000", "WAIT_MS=200"),
+                env_extra=env, library_titles=1, library_first_title_name="Synthetic Report Game")
+            stdout = run["stdout"]
+            assert isinstance(stdout, str)
+            steps, _ = self.problem_report_steps(stdout)
+            phases = [int(step["problem_report"]) for step in steps]
+            if 6 in phases:
+                self.skipTest("no Python interpreter on this host, so the page shows the command")
+            self.assertEqual(phases[-1], 4, stdout)
+            with zipfile.ZipFile(steps[-1]["path"]) as bundle:
+                about = bundle.read("about.txt").decode("utf-8").splitlines()
+            self.assertIn("Title name: Synthetic Report Game", about)
+        named = re.findall(r"^\[PLAYER_UI_TEST\] next_ui_report_game step=(\d) game=(.*?)\r?$",
+                           stdout, re.M)
+        self.assertEqual(named[-1], ("4", "Synthetic Report Game"), stdout)
+        self.assertEqual({game for _, game in named}, {"Synthetic Report Game"}, stdout)
+
     JAPANESE_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
 
     def library_fonts(self, title_name: str, eager: bool) -> list[dict[str, str]]:
@@ -11561,6 +11775,52 @@ class NativePlayerUiTests(unittest.TestCase):
                 run = self.next_ui_run("library", (step,), expect_failure=True, timeout=60)
                 self.assertIn("Invalid synthetic event script", run["stderr"], run["stdout"])
                 self.assertNotIn("wait_update target=", run["stdout"])
+
+    COUNTED = {"nickname": "Player", "nickname_asked": True, "online_play": True,
+               "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+               "online_play_consent_card": 2}
+
+    def late_run(self, late: str, step: str, delay_ms: int, limit_ms: int = 0) -> dict[str, object]:
+        """A run of one step while `late`, a piece of the launcher's own work, comes late."""
+        with tempfile.TemporaryDirectory(prefix=".adhoc-status-", dir=ROOT) as tmp:
+            (Path(tmp) / "www.socom.cc").write_text(
+                '<prometheus usercount="1"><game name="ULUS10100" usercount="4"/></prometheus>',
+                encoding="utf-8")
+            env = {"build_check": {"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": str(delay_ms)},
+                   "size": {"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": str(delay_ms)},
+                   # The status file is read in six pieces.
+                   "player_count": {"NK_UI_TEST_ADHOC_STATUS_DIR": tmp, "NK_UI_TEST_PAGE_TEXT": "1",
+                                    "NK_UI_TEST_ADHOC_STATUS_READ_MS": str(delay_ms // 6)}}[late]
+            if limit_ms:
+                env["NK_UI_TEST_WAIT_LATE_LIMIT_MS"] = str(limit_ms)
+            view = {"build_check": "ready", "size": "build-cache", "player_count": "library"}[late]
+            return self.next_ui_run(
+                view, (step,), env_extra=env, post_build_ready=late == "build_check",
+                settings=self.COUNTED if late == "player_count" else None,
+                expect_failure=limit_ms > 0)
+
+    def test_wait_ms_also_waits_for_the_launchers_late_work(self) -> None:
+        """A busy computer can run a build check, a folder's measuring or a player count long after
+        the time a script allows for it. WAIT_MS is the shortest wait: it ends once the work is over
+        and a frame shows its result. WAIT_ONLY_MS ends at its time, while the work still runs."""
+        shown = {"build_check": "selected_runtime=1", "size": "next_ui_build_cache shared=0 KB",
+                 "player_count": "playing online now"}
+        for late, text in shown.items():
+            with self.subTest(late=late):
+                stdout = str(self.late_run(late, "WAIT_MS=100", 1500)["stdout"])
+                self.assertIn(text, stdout[:stdout.index("wait_ms result=PASS")], "a frame shows it before the wait ends")
+                stdout = str(self.late_run(late, "WAIT_ONLY_MS=100", 4000)["stdout"])
+                self.assertNotIn(text, stdout[:stdout.index("wait_ms result=PASS")])
+
+    def test_wait_ms_names_the_work_that_never_came(self) -> None:
+        """At its limit a WAIT_MS fails the run and names what was still on its way."""
+        for late in ("build_check", "size", "player_count"):
+            with self.subTest(late=late):
+                run = self.late_run(late, "WAIT_MS=100", 5000, limit_ms=1000)
+                named = re.search(r"wait_ms result=FAIL late=(\S+), frame=", str(run["stderr"]))
+                assert named is not None, run["stderr"]
+                self.assertIn(late, named[1].split(","))
+                self.assertNotIn("wait_ms result=PASS", str(run["stdout"]))
 
     def test_wait_package_failure_fails_on_timeout_and_refuses_bad_steps(self) -> None:
         """WAIT_PACKAGE_FAILURE is a ceiling like every other wait: a count that never comes
@@ -12220,7 +12480,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "KEY_RETURN",
                 "WAIT_MS=200",
                 "KEY_RETURN",
-                "WAIT_MS=100",
+                "WAIT_ONLY_MS=100",
                 "INVALIDATE_PACKAGE_CACHE",
                 "WAIT_MS=1700",
             ),
@@ -12254,7 +12514,7 @@ class NativePlayerUiTests(unittest.TestCase):
         check's thread, so the window stayed up until the check ended (up to
         about 25 s with three titles); now the check stops at its next read."""
         run = self.run_player(
-            "ready", ("WAIT_MS=300",),
+            "ready", ("WAIT_ONLY_MS=300",),
             env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "5000"},
         )
         frames = run["frames"]
@@ -12309,7 +12569,7 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.run_player(
                 "ready", ("WAIT_MS=500",), wait_background=True,
                 env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "2500"},
-                timeout=30.0,
+                timeout=45.0,   # more than the 30 s a WAIT_MS gives late work, which it names
             )
         except subprocess.TimeoutExpired:
             self.fail("the launcher never went idle: each 2.5 s package check queued the next")
@@ -13621,7 +13881,7 @@ class NativePlayerUiTests(unittest.TestCase):
         OPEN SAVE FOLDER and stayed there when PLAY came on; Enter (or a pad's A) then
         opened the save folder instead of starting the game."""
         run = self.run_player(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=4000"),
+            "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_MS=4000"),
             post_build_ready=True, wait_background=True,
             env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"},
         )
@@ -14060,11 +14320,12 @@ class NativePlayerUiTests(unittest.TestCase):
         to leave, Return opened the next game, S opened Settings, O the file picker."""
         run = self.next_ui_run(
             "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_ONLY_MS=300",
                         "KEY_RETURN", "KEY_ESCAPE", "KEY_S", "KEY_O", "PAD_SOUTH", "PAD_EAST",
-                        self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN", "WAIT_MS=1800"),
+                        self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN",
+                        "RELEASE_REMOVAL", "WAIT_MS=1800"),
             wait_background=True,
-            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "1200", "NK_UI_TEST_PAGE_TEXT": "1"})
+            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "until-release", "NK_UI_TEST_PAGE_TEXT": "1"})
         frames = run["frames"]
         assert isinstance(frames, list)
         lines = str(run["stdout"]).splitlines()
@@ -14108,7 +14369,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
                         "KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=120", "KEY_DOWN",
                         "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
-                        "KEY_RETURN", "WAIT_MS=300"),
+                        "KEY_RETURN", "WAIT_ONLY_MS=300"),
             wait_background=True, dedicated_data_root=True, save_fixture=saves,
             env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "60000", "NK_UI_TEST_PAGE_TEXT": "1"})
         self.assertIn("Keep Nakagawa open", str(run["stdout"]), "the removal was running")
@@ -14919,7 +15180,7 @@ class NativePlayerUiTests(unittest.TestCase):
         before the player chooses. The library is then another view and the same page."""
         iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
         run = self.next_ui_run(
-            "ready", ("WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "KEY_O", "WAIT_MS=100",
+            "ready", ("WAIT_ONLY_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "KEY_O", "WAIT_MS=100",
                       "WAIT_VIEW=ready_library,15000", f"PICK_FILE={iso}", "WAIT_MS=400"),
             wait_background=True, build_ready_test=True, timeout=120.0,
             env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "3000"})
@@ -15344,14 +15605,14 @@ class NativePlayerUiTests(unittest.TestCase):
             shots = {arrives: Path(tmp) / f"arrives-{arrives}.bmp" for arrives in (False, True)}
             runs = {}
             for arrives, shot in shots.items():
-                # Until the check has ended and a frame after it is drawn, however long the
-                # check takes, then time for the page's scroll to settle before the capture.
-                events = opened + (("ENHANCEMENT_ARRIVES=TEST00043",) if arrives else ()) + (
-                    "WAIT_DISC_CHECK=30000", "WAIT_MS=1500")
+                # The check is held until this game's declaration, or another game's, arrives:
+                # a check that ended during the walk would move its stops. Then until it has
+                # ended and a frame after it is drawn, and time for the page's scroll to settle.
+                events = opened + ("ENHANCEMENT_ARRIVES=TEST000" + ("43" if arrives else "05"),
+                                   "WAIT_DISC_CHECK=30000", "WAIT_MS=1500")
                 runs[arrives] = self.next_ui_run(
                     "library", events, drop_bytes=("synthetic.iso", iso), disc_list=disc_list,
-                    env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival" if arrives
-                               else "1500"},
+                    env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival"},
                     settings=settings, screenshot_path=shot, width=960, height=540)
             strokes = {arrives: self.focus_ring_strokes(shot) for arrives, shot in shots.items()}
         for arrives, run in runs.items():
@@ -15812,8 +16073,10 @@ class NativePlayerUiTests(unittest.TestCase):
                   "WAIT_LAID_OUT=5000", "KEY_DOWN",
                   "WAIT_LAID_OUT=5000", "KEY_RETURN", "KEY_RIGHT", "WAIT_LAID_OUT=5000",
                   "KEY_RETURN", "WAIT_VIEW=ace_settings,10000", "WAIT_MS=150")
+        # The page's build check moves its controls; WAIT_MS waits for it too.
         run = self.next_ui_run(
-            "ready", events, width=1280, height=720, post_build_ready=True,
+            "ready", (*events[:2], "WAIT_MS=100", *events[2:]), width=1280, height=720,
+            post_build_ready=True,
             wait_background=True, settings=settings,
             enhancement_packages={"TEST00006": "display-smoke-v1"})
         trail = self.focus_trail(run)
@@ -16262,7 +16525,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_play_line_names_texture_scaling_and_smart_2d(self) -> None:
         """The game page's play line names Texture scaling with its factor and the Smart 2D filter
-        (with its capital D) when the settings file turns them on, at the library's level and at
+        (with its capital D), and Low latency and HDR output (with its capitals), when the settings file turns them on, at the library's level and at
         the title's own, and names neither while they are off."""
         def play_line(enhanced: dict[str, str], title: dict[str, str]) -> str:
             settings = {"enhanced": {"default": "enhanced", **enhanced},
@@ -16286,6 +16549,8 @@ class NativePlayerUiTests(unittest.TestCase):
                         {"mode": "enhanced", "texscale": "6", "smart2d": "off"})
         self.assertTrue(own.endswith("6x texture scaling."), own)
         self.assertNotIn("smart 2", own)
+        display = play_line({"latency": "on", "hdr": "300"}, {"mode": "enhanced"})
+        self.assertTrue(display.endswith("low latency, 300 nits HDR output."), display)
 
     def culling_play_line(self, steps: int, culling: dict[str, object]) -> str:
         """The packaged TEST00006's play line with every part on in the library (Wider culling

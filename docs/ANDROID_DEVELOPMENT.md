@@ -158,12 +158,29 @@ at install time. The player still asks you to approve each server. The relay use
 native sockets, so it needs no exception to Android's [cleartext policy](https://developer.android.com/reference/android/security/NetworkSecurityPolicy).
 The manifest keeps `usesCleartextTraffic="false"` for components that enforce it.
 
+**Manual check on a device** ([#4957](https://github.com/Jstar269/Nakagawa-Recomp/issues/4957)).
+This uses a public relay. Both players must agree to send the [data listed on the card](ONLINE_FEATURES.md#online-play)
+over an unencrypted connection.
+
+1. Start a fresh [Android log capture](#what-to-report). On the Android device and a second installation
+   with a different console ID, leave **Local play** off. Open **Settings > Online and developer > Online play**.
+   Check that the card names `socom.cc` on both, then choose **TURN ON**.
+   Android needs only the install-time `INTERNET` permission for this public server.
+2. Start the same version of an ad hoc game on both, with cheats and 60 FPS game logic off. Create a room
+   in the game on one and join it on the other. Check that both screens show the other player and that
+   each player's actions appear on the other screen during play.
+3. Look under `nakagawa-title` for `HLE: online ad hoc stack active`. This shows the game entered the
+   network code. Note any login failure, timeout or lobby disconnect. Quit and turn **Online play** off on both.
+4. Record the model, Android version, launcher and package commits, game, server and observations in #4957.
+   Mark **PASS** only with the log line and play in both directions, **BLOCKED** if the peer, relay or
+   log is unavailable, or **FAIL** with the first failed step. Keep raw logs, names and console IDs private.
+
 ## Prerequisites
 
 Command-line tools from the Android SDK are enough; Android Studio is not needed. The versions
 below are the ones this was built and tested with.
 
-- Android SDK with platform `android-37.2`, build-tools 37.0.0, platform-tools, CMake 4.1.2 and
+- Android SDK with platform `android-37.2`, build-tools 37.0.0, platform-tools, CMake 4.4.5 and
   NDK 30.0.16248370 (`android sdk install` from cmdline-tools 23, or the SDK manager).
 - Gradle 9.9.4 (`android/gradle/wrapper/gradle-wrapper.properties` pins it; run
   `gradle -p android wrapper` once to create a local `gradlew`, which stays untracked).
@@ -172,7 +189,8 @@ below are the ones this was built and tested with.
   from #3683 on the buildscript and Android lint classpaths.
 - A JDK from 17 to 27, the versions
   [Gradle 9.9.4 runs on](https://docs.gradle.org/9.9.4/userguide/compatibility.html) (Android
-  Studio's bundled JBR works).
+  Studio's bundled JBR works). CI runs Gradle on Eclipse Temurin 27.0.1.1+4. The app uses Java 17
+  source and target compatibility.
 - Git, for the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 sources the build fetches into
   `build/android-deps` (the commits hosted CI builds for Linux; `android/app/deps.cmake`), or
   checks there when they are declared ([Dependency sources](#dependency-sources)).
@@ -490,12 +508,21 @@ What keeps the two builds equal:
   (`NK_PLAYER_BUILD_EPOCH` in `CMakeLists.txt`). A build outside a Git checkout with no
   `SOURCE_DATE_EPOCH` has no build date, and its `libmain.so` differs from a checkout's.
 
-Measured on Windows 11 with the versions under [Prerequisites](#prerequisites) and the JDK of
-Android Studio, from two clones at different paths sharing one Gradle cache: the two APKs were
-identical. Not yet measured: builds on two machines, on Linux (F-Droid builds on Debian), with
-another JDK, or with `nk.demos`, `nk.titles`
-or `nk.toolchain`. Compare unsigned APKs: signing adds the signature to the file, so a signed APK
-never equals an unsigned build.
+On Debian 13, two clean clones of v0.1.0 (`0034d3ef5af5c8a0e4ab32487b6939005c21a34c`) built the
+unsigned arm64-v8a APK one after the other with separate Gradle user homes and `--no-build-cache`.
+Both used OpenJDK 21.0.13, Gradle 9.9.4, Android Gradle plugin 9.5.3, Kotlin 2.5.0, Android command-line
+tools 23.0, platform `android-37.2` revision 2, build-tools 37.0.0, platform-tools 37.0.3, NDK
+30.0.16248370, CMake 4.1.2, Git 2.56.1, GNU Make 4.4.1 and Python 3.12.14.
+`package_repro_check.py` reported `IDENTICAL` and `sha256sum` confirmed both hashes.
+
+| Clone relative to `/tmp` | Unsigned APK SHA-256 |
+| --- | --- |
+| `a/nakagawa` | `ba4ccfac40d8262197ea25159a0710cb9c38a07ca053bf2468830cfc03b0427d` |
+| `longer-name/b/nakagawa` | `ba4ccfac40d8262197ea25159a0710cb9c38a07ca053bf2468830cfc03b0427d` |
+
+An earlier Windows 11 check with Android Studio's JDK and a shared Gradle cache also produced two
+identical APKs. Builds across machines or JDKs and builds with `nk.demos`, `nk.titles` or
+`nk.toolchain` remain untested. Compare unsigned APKs because signing changes the file.
 
 ### A title library from the package route
 
@@ -557,7 +584,9 @@ copy a picked disc image gets, and unpacks it into `files/package-import/`. Impo
 was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
 says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
 cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
-folders are still the export. This route is Experimental, like the rest of the Android build route; the picker round
+folders are still the export. A title manifest allows a guest module name of up to 128 characters, but the exported
+file at most 64. An Android export stops before the build and names the module with `ANDROID_MODULE_NAME_TOO_LONG`.
+This route is Experimental, like the rest of the Android build route; the picker round
 trip on a device is unverified until a device result is recorded here.
 
 The file is read as untrusted input. All integers are little-endian.
@@ -1134,7 +1163,7 @@ file and `NK_ANDROID_TEST_DIR`, a folder under `/data/local/tmp`:
 
 ```bash
 cmake -S . -B build/android-arm64-ctest -G Ninja \
-  -DCMAKE_MAKE_PROGRAM=$ANDROID_HOME/cmake/4.1.2/bin/ninja.exe \
+  -DCMAKE_MAKE_PROGRAM=$ANDROID_HOME/cmake/4.4.5/bin/ninja.exe \
   -DCMAKE_TOOLCHAIN_FILE=$ANDROID_HOME/ndk/30.0.16248370/build/cmake/android.toolchain.cmake \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DBUILD_PLAYER=OFF \
   -DNK_ANDROID_TEST_DIR=/data/local/tmp/<folder>
@@ -1188,8 +1217,8 @@ section covers building it and putting it in the APK.
      --bionic <bionic clone> --extra <pinned files> \
      --make-tarball <dl>/make-4.4.1.tar.gz \
      --python-tarball <dl>/python-3.15.3-aarch64-linux-android.tar.gz \
-     --sh C:/msys64/usr/bin/sh.exe --cmake <sdk>/cmake/4.1.2/bin/cmake.exe \
-     --ninja <sdk>/cmake/4.1.2/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
+     --sh C:/msys64/usr/bin/sh.exe --cmake <sdk>/cmake/4.4.5/bin/cmake.exe \
+     --ninja <sdk>/cmake/4.4.5/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
    ```
 
    The first build takes about three hours at `--jobs 3`; each stage keeps a `.done` stamp, so an

@@ -95,7 +95,7 @@ enum {
     PRESENT_CAP_SCANOUT = -2
 };
 
-/* gui-present-selftest compiles this file alone. It exercises the host present pacing below
+/* gui-present-selftest exercises the host present pacing below, the run recorder
  * and, with the SDL3 presenter, the input and quit hand-off after Ace Mode's held present
  * (gui_ace_vblank): the events that present reads must reach the game's input state before
  * its controller sample, and a closed window must request quit. That hand-off and the input
@@ -283,8 +283,23 @@ static void sr_gui_boot_event(const char *format, ...) {
 }
 
 #if defined(SR_SDL3VK) || defined(_WIN32)
+#ifdef SR_SDL3VK
+/* Tells the player which optional display parts this display and driver can do, so the part's row
+ * can say when it has no effect (nk_shared_helpers.h). Nothing is said of a part not asked for. */
+static void gui_report_display_options(void) {
+    const Sdl3VkHdrState hdr = sdl3vk_hdr_state();
+    if (hdr != SDL3VK_HDR_NONE)
+        sr_gui_boot_event("%s", nk_display_option_event(NK_DISPLAY_OPTION_HDR, hdr == SDL3VK_HDR_ON));
+    const Sdl3VkLatencyPath latency = sdl3vk_latency_path();
+    if (latency != SDL3VK_LATENCY_NONE)
+        sr_gui_boot_event("%s", nk_display_option_event(NK_DISPLAY_OPTION_LOW_LATENCY,
+                                                        latency == SDL3VK_LATENCY_PRESENT_WAIT));
+}
+#endif
+
 /* Shared by startup and gui-present-selftest: assemble the status and write the real event
- * before any overlay is created. The in-window notice uses the same returned fallback. */
+ * before any overlay is created, with what the started presenter's optional display parts can do.
+ * The in-window notice uses the same returned fallback. */
 static NkRenderPath gui_emit_render_path(bool vulkan_asked, bool vulkan_started, bool gpu_ge_asked,
                                           bool gpu_ge_started, bool vulkan_cpu, uint32_t missing_features) {
     NkRenderPath path = nk_render_path_from_init(vulkan_asked, vulkan_started, gpu_ge_asked,
@@ -292,6 +307,9 @@ static NkRenderPath gui_emit_render_path(bool vulkan_asked, bool vulkan_started,
     path.missing_features = path.vulkan ? missing_features : 0u;
     char line[512];
     if (nk_render_path_event_format(&path, line, sizeof(line)) > 0) sr_gui_boot_event("%s", line);
+#ifdef SR_SDL3VK
+    if (vulkan_started) gui_report_display_options();
+#endif
     return path;
 }
 #endif
@@ -487,7 +505,7 @@ static bool gui_pause_render_scale_saved(void) {
 }
 #endif
 
-/* Output slots sit on a host-time grid one period apart, its phase set by the first present.
+/* Outside a recording, output slots sit on a host-time grid phased by the first present.
  * A submission takes the slot nearest to it, so one that arrives up to half a period before
  * the next slot is still presented. Guest VBLANKs reach the host with scheduling jitter: with
  * a floor rule (present only once the slot has started), every flip that came a little ahead
@@ -495,6 +513,17 @@ static bool gui_pause_render_scale_saved(void) {
  * still advances one period per present, so the long-run rate never exceeds the cap, and a
  * second submission inside the same slot is dropped. */
 static int present_slot_due_at(uint64_t now) {
+    /* A recording writes one picture per guest VBLANK. Consecutive VBLANKs can reach
+     * the host in the same time slot, which would turn the second picture into a repeat. */
+    if (sr_videorec_active()) {
+        static int have_slot;
+        static uint32_t last_vcount;
+        uint32_t vcount = sr_display_vcount();
+        if (have_slot && last_vcount == vcount) return 0;
+        last_vcount = vcount;
+        have_slot = 1;
+        return 1;
+    }
     uint64_t period = present_period_ns();
     if (!period) return 1;
 
@@ -602,6 +631,11 @@ static AcePresentKind s_ace_present_kind;
 static AceShow s_ace_show_pending;     /* what the show pass showed, until its present ends */
 static uint64_t s_ace_between_serial;  /* the in-between it showed, for its measurement */
 static AceMotionQueue s_ace_motion_queue;
+#ifdef SR_GUI_PRESENT_SELFTEST
+/* The fake renderer counts keeps without submitting pixels to the recorder. */
+static void selftest_frame_keep(void);
+#define sr_videorec_frame_keep selftest_frame_keep
+#endif
 /* Software keys are part of a real picture. The next upload reuses its
  * map, so keep a copy with the frame that smooth motion holds. */
 static const OskHitMap *s_ace_held_keyboard, *s_ace_recorded_keyboard;
@@ -4041,6 +4075,10 @@ int gui_pause_presenter(void) {
 void gui_pause_enter(void) {
 #ifdef SR_SDL3VK
     if (!s_sdl3 || s_pause_open) return;
+#ifndef SR_GUI_PRESENT_SELFTEST
+    /* The overlay presents on the GE's queue and reads its state; no list starts while paused. */
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
+#endif
     s_pause_open = 1;
     sdl3vk_set_play_paused(1);   /* the display may sleep while paused (#3750) */
     gui_render_notice_dismiss();   /* any pause hides the render notice (#2151) */
@@ -4409,6 +4447,14 @@ int gui_dialog_render_test_start(const NkUiTextBackend *text) {
 
 void gui_dialog_render_test_keys(void) {
     sr_gui_feed_keyboard();
+}
+
+/* This build links no GE renderer, so the pause menu's Render scale row gets the renderer's own
+ * refusal. Without this stand-in the test linked only where --gc-sections drops the row (#6118). */
+int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
+    (void)scale;
+    snprintf(err, err_cap, "%s", GEGPU_RESCALE_NOT_RUNNING);
+    return 0;
 }
 
 /* Put one of the player's messages in the toast, as gui_host_toast_poll does. */
@@ -5161,7 +5207,7 @@ uint64_t ace_smooth_between_serial(const AceBetween *s) { (void)s; return s_stub
 const AceSmoothAux *ace_hud_take(VkImage src) { (void)src; return NULL; }
 void ace_hud_stats(AceSmoothAuxStats *out) { (void)out; }
 uint64_t sdl3vk_present_completed(void) { return s_stub_smooth.completed; }
-void sr_videorec_frame_keep(void) { if (s_busy) s_busy->keeps++; }
+static void selftest_frame_keep(void) { if (s_busy) s_busy->keeps++; }
 
 /* A record read before the presenter saw its submission finish may be torn: that fails the test.
  * One the ring no longer holds is refused, as ace_smooth.c refuses it. */
@@ -5864,6 +5910,57 @@ static char s_fallback_events_path[1024];
 
 /* After selftest_render_fallback_rule has set the event file, exercise startup's actual
  * record assembly and writer. Keeping the CPU fallback must not drop the feature list. */
+/* What the presenter says of the two optional display parts; not asked for unless a case sets it. */
+static Sdl3VkHdrState s_stub_hdr_state = SDL3VK_HDR_NONE;
+static Sdl3VkLatencyPath s_stub_latency_path = SDL3VK_LATENCY_NONE;
+Sdl3VkHdrState sdl3vk_hdr_state(void) { return s_stub_hdr_state; }
+Sdl3VkLatencyPath sdl3vk_latency_path(void) { return s_stub_latency_path; }
+
+/* Startup's report also tells the player whether HDR output (#2298) and Low latency (#2299) can work
+ * here, one event for each that was asked for, which is what each part's row goes by. A presenter
+ * that did not start says nothing of either. */
+static void selftest_display_options_reported(void) {
+    static const struct {
+        bool started;
+        Sdl3VkHdrState hdr;
+        Sdl3VkLatencyPath latency;
+        int answer[NK_DISPLAY_OPTION_COUNT];   /* -1: no event */
+    } cases[] = {
+        { true, SDL3VK_HDR_NONE, SDL3VK_LATENCY_NONE, { -1, -1 } },
+        { true, SDL3VK_HDR_UNAVAILABLE, SDL3VK_LATENCY_PRESENT_WAIT, { 1, 0 } },
+        { true, SDL3VK_HDR_ON, SDL3VK_LATENCY_UNAVAILABLE, { 0, 1 } },
+        { false, SDL3VK_HDR_ON, SDL3VK_LATENCY_PRESENT_WAIT, { -1, -1 } },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        int answer[NK_DISPLAY_OPTION_COUNT] = { -1, -1 }, events = 0, want = 0;
+        char line[512];
+        FILE *f = fopen(s_fallback_events_path, "wb");
+        assert(f && fclose(f) == 0);
+        s_stub_hdr_state = cases[i].hdr;
+        s_stub_latency_path = cases[i].latency;
+        (void)gui_emit_render_path(true, cases[i].started, true, cases[i].started, false, 0u);
+        f = fopen(s_fallback_events_path, "rb");
+        assert(f);
+        while (fgets(line, sizeof line, f)) {
+            NkDisplayOption option;
+            line[strcspn(line, "\r\n")] = '\0';   /* as the player reads it */
+            const int on = nk_display_option_event_parse(line, &option);
+            if (on < 0) continue;
+            answer[option] = on;
+            events++;
+        }
+        assert(fclose(f) == 0);
+        for (int o = 0; o < NK_DISPLAY_OPTION_COUNT; o++) {
+            assert(answer[o] == cases[i].answer[o]);
+            want += cases[i].answer[o] >= 0;
+        }
+        assert(events == want);
+    }
+    s_stub_hdr_state = SDL3VK_HDR_NONE;
+    s_stub_latency_path = SDL3VK_LATENCY_NONE;
+    assert(remove(s_fallback_events_path) == 0);
+}
+
 static void selftest_render_path_features(void) {
     const uint32_t missing = (1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY) |
                              (1u << NK_RENDER_FEATURE_FRAGMENT_STORES_ATOMICS);
@@ -6645,6 +6742,56 @@ static void selftest_dialog_env(const char *name, const char *value) {
     assert((value ? setenv(name, value, 1) : unsetenv(name)) == 0);
 #endif
 }
+
+static uint32_t s_selftest_vcount;
+uint32_t sr_display_vcount(void) { return s_selftest_vcount; }
+
+#ifdef SR_VIDEOREC_SELFTEST
+/* Two NEXTFRAME flips reach the presenter only 1 ms apart on the host (#6109).
+ * As in sr_vblank_tick, offer each picture before writing its VBLANK. */
+static void selftest_recording_slots(const char *exe) {
+    char dir[900], path[940];
+    int n = snprintf(dir, sizeof dir, "%s.recording", exe);
+    assert(n > 0 && (size_t)n < sizeof dir);
+    selftest_dialog_env("SR_VIDEOREC_DIR", dir);
+    selftest_dialog_env("SR_VIDEOREC_CODEC", "raw");
+    selftest_dialog_env("SR_VIDEOREC_START", NULL);
+    selftest_dialog_env("SR_DETERMINISTIC_CLOCK", "1");
+    assert(sr_videorec_test_start_from_env());
+    selftest_reset_slots(NULL);
+    const uint32_t pictures[] = { 0x00112233u, 0x00445566u };
+    for (uint32_t i = 0; i < 2; i++) {
+        s_selftest_vcount = i;
+        sr_videorec_guest_flip();
+        if (present_slot_due_at(SELFTEST_T0_NS + i * SELFTEST_MS_NS))
+            sr_videorec_frame(&pictures[i], 1, 1, 4, SR_CAP_ORDER_BGRX);
+        sr_videorec_vblank(i, i * SR_DISPLAY_PERIOD_US);
+    }
+    /* Host time alone cannot open another slot for the same VCOUNT. */
+    int duplicate = present_slot_due_at(SELFTEST_T0_NS + 2u * PSP_SCANOUT_PERIOD_NS);
+    assert(sr_videorec_finish());
+    SrVideoRecStats stats;
+    sr_videorec_test_stats(&stats);
+    assert(stats.frames == 2 && stats.new_frames == 2 && stats.repeat_frames == 0);
+    assert(stats.first_vcount == 0 && stats.guest_flips == 2 && !duplicate);
+    snprintf(path, sizeof path, "%s/video.bgr0", dir);
+    FILE *f = fopen(path, "rb");
+    uint32_t written[2];
+    assert(f && fread(written, sizeof written, 1, f) == 1);
+    assert(fclose(f) == 0 && memcmp(written, pictures, sizeof pictures) == 0);
+    selftest_dialog_env("SR_VIDEOREC_DIR", NULL);
+    selftest_dialog_env("SR_VIDEOREC_CODEC", NULL);
+    selftest_dialog_env("SR_DETERMINISTIC_CLOCK", NULL);
+    sr_videorec_test_reset();
+    /* With recording off, the same two submissions still share a host slot. */
+    assert(present_slot_due_at(SELFTEST_T0_NS));
+    assert(!present_slot_due_at(SELFTEST_T0_NS + SELFTEST_MS_NS));
+    selftest_reset_slots(NULL);
+}
+#else
+/* The Lite pause-menu harness links no recorder. */
+int sr_videorec_active(void) { return 0; }
+#endif
 
 static int s_stub_msg_active;
 static int s_stub_list_active;
@@ -7583,6 +7730,9 @@ int main(int argc, char **argv) {
     }
     selftest_auto_load_host_poll_veto();
 #endif
+#ifdef SR_VIDEOREC_SELFTEST
+    selftest_recording_slots(argv[0]);
+#endif
     s_present_cap = present_cap_from_value(NULL);
     assert(PSP_SCANOUT_PERIOD_NS == 16683333ull);
     assert(present_period_ns() == PSP_SCANOUT_PERIOD_NS);
@@ -7635,6 +7785,7 @@ int main(int argc, char **argv) {
     selftest_consecutive_flips_are_not_held();
     selftest_render_fallback_rule(argc, argv);
     selftest_render_path_features();
+    selftest_display_options_reported();
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
     selftest_screen_keyboard_enter_finishes();

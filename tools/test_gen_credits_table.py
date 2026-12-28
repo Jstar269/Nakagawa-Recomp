@@ -43,6 +43,13 @@ class GenCreditsTableTests(unittest.TestCase):
                 self.assertIn(name.strip(), entries, line)
         self.assertEqual(rows[-1][0], gen_credits_table.DEDICATION)
 
+    def test_sal063_is_credited_once_in_the_table(self) -> None:
+        # A further idea of sal063's is credited in the text of that entry, not as a second row.
+        markdown = (ROOT / gen_credits_table.SOURCE).read_text(encoding="utf-8")
+        rows = [name for _, name, people in gen_credits_table.parse(markdown)
+                if "sal063" in f"{name} {people}"]
+        self.assertEqual(rows, ["PSP Recompilation Project"])
+
     def test_parse_reads_names_people_and_the_dedication(self) -> None:
         sample = "\n".join([
             "# Credits",

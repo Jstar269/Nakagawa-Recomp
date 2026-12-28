@@ -233,16 +233,21 @@ static uint64_t picture_mark(const Dec *d, const uint8_t *src, uint32_t len) {
 
 /* A unit cut off early can come out as a picture from long before (Windows 11: an IDR picture of which a third was
  * there came out as the first picture of the group before it).  FFmpeg gives the last picture once more.  So does
- * this, when the decoder marks the picture as damaged or it is an old one again.  Any other picture is left alone. */
+ * this, when the decoder says that the picture is damaged.  Windows 11 says it either way for every picture: 0 for a
+ * whole unit, 1 for one that lacks a tenth or more (measured on five kinds of H.264 movie).  A movie's own last picture
+ * can look like an earlier one, so an old picture counts as damaged only where the decoder says nothing. */
 static const uint8_t *cut_picture(const Dec *d, IMFSample *smp, const uint8_t *src, uint32_t *len) {
     if (!d->last || d->lastW != d->outW || d->lastH != d->outH || d->lastStride != d->outStride) return src;
     UINT32 damaged = 0;
-    if (FAILED(IMFSample_GetUINT32(smp, &L_MFSampleExtension_FrameCorruption, &damaged))) damaged = 0;
-    const uint64_t mark = picture_mark(d, src, *len);
+    const int says = SUCCEEDED(IMFSample_GetUINT32(smp, &L_MFSampleExtension_FrameCorruption, &damaged));
     int old = 0;
-    for (uint32_t i = 0; i + 1u < d->nKnown; i++) old |= d->known[i] == mark;
-    if (mflog()) fprintf(stderr, "h264: the feed ended in this picture's unit: marked damaged %u, an old picture %d\n",
-                         (unsigned)damaged, old);
+    if (!says) {
+        const uint64_t mark = picture_mark(d, src, *len);
+        damaged = 0;
+        for (uint32_t i = 0; i + 1u < d->nKnown; i++) old |= d->known[i] == mark;
+    }
+    if (mflog()) fprintf(stderr, "h264: the feed ended in this picture's unit: the decoder says %s, an old picture %d\n",
+                         !says ? "nothing" : damaged == 1u ? "it is damaged" : "it is whole", old);
     if (damaged != 1u && !old) return src;
     *len = d->lastLen;
     return d->last;

@@ -254,7 +254,7 @@ class CallbackCorrectnessTests(unittest.TestCase):
         self.assertIn("0x80020197u", impl)
         self.assertIn("sched_thread_exit_status(uid)", impl)
         self.assertIn("SCE_KERNEL_ERROR_WAIT_TIMEOUT", impl)
-        self.assertIn("MEM_W32(toptr, now < deadline", impl)
+        self.assertIn("MEM_W32(toptr, sched_wait_time_left(invocation))", impl)
         self.assertIn("sched_wait_begin_join(uid, deadline, is_cb)", impl)
         self.assertIn("sched_wait_take_result(invocation, &status)", impl)
         self.assertIn("sched_wait_finish(invocation)", impl)
@@ -262,7 +262,10 @@ class CallbackCorrectnessTests(unittest.TestCase):
     def test_terminate_delete_delegates_owned_callback_cleanup_to_scheduler(self):
         body = strip_comments(function_body(HLE_SOURCE, "h_TerminateDeleteThread"))
         self.assertNotIn("sr_callback_unregister_owner(A0)", body)
-        self.assertIn("sched_terminate_thread(A0)", body)
+        self.assertIn("terminate_thread(A0)", body)
+        helper = strip_comments(function_body(HLE_SOURCE, "terminate_thread"))
+        self.assertIn("sched_terminate_thread(uid)", helper)
+        self.assertNotIn("sr_callback_unregister_owner", helper)
         sched = strip_comments((ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8"))
         self.assertIn("sr_callback_unregister_owner(t->uid)", sched)
 

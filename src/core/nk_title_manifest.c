@@ -464,13 +464,30 @@ static bool is_guest_device_path(const char *s) {
     return false;
 }
 
-static bool is_load_address_evidence(const char *s) {
-    static const char * const classes[] = {
-        "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default", NULL
-    };
-    for (int i = 0; classes[i]; i++) {
-        if (strcmp(s, classes[i]) == 0) return true;
+/* How a load address was established, as in assets/title_manifest.schema.json. The last class names
+   the default load address of a main executable, so a module allows only the ones before it. */
+static const char * const k_load_address_evidence[] = {
+    "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default"
+};
+#define EXECUTABLE_EVIDENCE_COUNT (sizeof(k_load_address_evidence) / sizeof(k_load_address_evidence[0]))
+#define MODULE_EVIDENCE_COUNT (EXECUTABLE_EVIDENCE_COUNT - 1u)
+
+/* `node` is one of the first `count` classes; if not, the error names `object`'s field and them. */
+static bool check_load_address_evidence(const JsonNode *node, const char *object, size_t count,
+                                        char *error_buf, size_t error_buf_len) {
+    if (node && node->type == JSON_STRING) {
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(node->u.str_val, k_load_address_evidence[i]) == 0) return true;
+        }
     }
+    char allowed[128] = "";
+    for (size_t i = 0; i < count; i++) {
+        size_t used = strlen(allowed);
+        snprintf(allowed + used, sizeof(allowed) - used, "%s%s", i ? ", " : "", k_load_address_evidence[i]);
+    }
+    if (error_buf) snprintf(error_buf, error_buf_len,
+                            "%s.load_address_evidence: unsupported evidence class; allowed: %s",
+                            object, allowed);
     return false;
 }
 
@@ -793,10 +810,8 @@ static bool manifest_parse_executable(ManifestParse *mp) {
                                     "$.executable.base: must match load_address when a main executable load binding is declared");
             return false;
         }
-        if (!load_address_evidence_node || load_address_evidence_node->type != JSON_STRING ||
-            !is_load_address_evidence(load_address_evidence_node->u.str_val)) {
-            if (error_buf) snprintf(error_buf, error_buf_len,
-                                    "$.executable.load_address_evidence: unsupported evidence class");
+        if (!check_load_address_evidence(load_address_evidence_node, "$.executable",
+                                         EXECUTABLE_EVIDENCE_COUNT, error_buf, error_buf_len)) {
             return false;
         }
     } else if (load_address_evidence_node) {
@@ -972,11 +987,9 @@ static bool manifest_parse_modules(ManifestParse *mp) {
             }
         }
         JsonNode *evidence_node = obj_get(m, "load_address_evidence");
-        if (evidence_node) {
-            if (evidence_node->type != JSON_STRING || !is_load_address_evidence(evidence_node->u.str_val)) {
-                if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].load_address_evidence: unsupported evidence class", i);
-                return false;
-            }
+        if (evidence_node && !check_load_address_evidence(evidence_node, mod_path, MODULE_EVIDENCE_COUNT,
+                                                          error_buf, error_buf_len)) {
+            return false;
         }
     }
     return true;
@@ -7246,7 +7259,8 @@ static bool bundle_component_ok(const char *text, size_t length) {
 
 /* packages/<DISC>/<rel> or title-input-identities/<DISC>/<rel>; <rel> is 1 to 8 components of
  * 1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The writer
- * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. */
+ * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. A module name may
+ * be longer (is_valid_filename); the build then says that it makes no exported file. */
 static bool bundle_name_ok(const char *name, size_t length, const char *disc) {
     static const char *const folders[] = {"packages/", "title-input-identities/"};
     if (length == 0u || length > BUNDLE_MAX_NAME || memchr(name, '\0', length) != NULL) return false;
@@ -7996,30 +8010,37 @@ static bool package_runtime_source_digest(const char *source_root, char out_hex[
     return true;
 }
 
-/* analyzer_sha256 covers analyze.py and the module split out of it, the way
- * package_cache.analyzer_sources_sha256 does: SHA-256 over each source's name, NUL, the
- * lowercase hex SHA-256 of its bytes, NUL, in the order of package_cache.ANALYZER_SOURCES. */
-static bool package_analyzer_sources_digest(const char *source_root,
-                                            const char analyze_hex[65],
-                                            char out_hex[65]) {
-    char absolute[NK_MAX_PATH * 2];
-    char cfg_hex[65];
+/* Repository paths in package_cache.ANALYZER_SOURCES order, checked by test_title_manifest_parity. */
+static const char * const PACKAGE_ANALYZER_SOURCES[] = {
+    "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py", "tools/code_capture.py",
+    "tools/codegen_hst_stubs.py", "tools/compat_overrides.py", "tools/elf_bounds.py",
+    "tools/enhancement_package.py", "tools/entry_frame_balance.py", "tools/gen_nidnames.py",
+    "tools/host_stubs.py", "tools/imports.py", "tools/lowering_plan.py", "tools/miss_seeds.py",
+    "tools/nid_name_proof.py", "tools/prx_reloc_model.py", "tools/prxload.py",
+    "tools/psp_import_table.py", "tools/timing_package.py", "tools/title_manifest.py",
+    "tools/nid_corpus.json", "src/rt/hle_evidence.h",
+};
+
+/* The digest package_cache.analyzer_sources_sha256 gives: SHA-256 over each source's name, NUL,
+ * the lowercase hex SHA-256 of its bytes, NUL. False when a file is missing or unreadable. */
+static bool package_analyzer_sources_digest(const char *source_root, char out_hex[65]) {
     static const uint8_t nul = 0;
-    if (!package_source_absolute(source_root, "tools/analyze_cfg.py", absolute,
-                                 sizeof(absolute)) ||
-        !nk_platform_file_exists(absolute) || !package_hash_file(absolute, cfg_hex)) {
-        return false;
-    }
     NkSha256 ctx;
     nk_sha256_init(&ctx);
-    nk_sha256_update(&ctx, (const uint8_t *)"analyze.py", 10u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)analyze_hex, 64u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)"analyze_cfg.py", 14u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)cfg_hex, 64u);
-    nk_sha256_update(&ctx, &nul, 1u);
+    for (size_t i = 0;
+         i < sizeof(PACKAGE_ANALYZER_SOURCES) / sizeof(PACKAGE_ANALYZER_SOURCES[0]); i++) {
+        const char *name = PACKAGE_ANALYZER_SOURCES[i];
+        char absolute[NK_MAX_PATH * 2];
+        char file_hex[65];
+        if (!package_source_absolute(source_root, name, absolute, sizeof(absolute)) ||
+            !nk_platform_file_exists(absolute) || !package_hash_file(absolute, file_hex)) {
+            return false;
+        }
+        nk_sha256_update(&ctx, (const uint8_t *)name, strlen(name));
+        nk_sha256_update(&ctx, &nul, 1u);
+        nk_sha256_update(&ctx, (const uint8_t *)file_hex, 64u);
+        nk_sha256_update(&ctx, &nul, 1u);
+    }
     package_identity_finish(&ctx, out_hex);
     return true;
 }
@@ -8027,15 +8048,13 @@ static bool package_analyzer_sources_digest(const char *source_root,
 bool nk_title_manifest_source_build_identity(const char *source_root,
                                              NkPackageBuildIdentity *out) {
     static const char * const tools[] = {
-        "tools/analyze.py", "tools/codegen.py", "tools/title_codegen_plan.py"
+        "tools/codegen.py", "tools/title_codegen_plan.py"
     };
     char absolute[NK_MAX_PATH * 2];
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!source_root || !*source_root || !nk_platform_dir_exists(source_root)) return false;
-    char *const targets[] = {
-        out->analyzer_sha256, out->codegen_sha256, out->planner_sha256
-    };
+    char *const targets[] = {out->codegen_sha256, out->planner_sha256};
     for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
         if (!package_source_absolute(source_root, tools[i], absolute, sizeof(absolute)) ||
             !nk_platform_file_exists(absolute) || !package_hash_file(absolute, targets[i])) {
@@ -8043,9 +8062,7 @@ bool nk_title_manifest_source_build_identity(const char *source_root,
             return false;
         }
     }
-    char analyze_hex[65];
-    memcpy(analyze_hex, out->analyzer_sha256, sizeof(analyze_hex));
-    if (!package_analyzer_sources_digest(source_root, analyze_hex, out->analyzer_sha256) ||
+    if (!package_analyzer_sources_digest(source_root, out->analyzer_sha256) ||
         !package_runtime_source_digest(source_root, out->runtime_source_digest)) {
         memset(out, 0, sizeof(*out));
         return false;

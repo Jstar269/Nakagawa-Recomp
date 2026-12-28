@@ -53,6 +53,7 @@ typedef bool (*PlayerUiTestHttpRequest)(void *options, const char *url,
 /* Harness actions, carried in SDL_EVENT_USER's code. */
 enum {
     PLAYER_UI_TEST_ACTION_WAIT_MS = -20260926,
+    PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL = -20261253,
     PLAYER_UI_TEST_ACTION_WAIT_VIEW = -20260927,
     PLAYER_UI_TEST_ACTION_ASSERT_CONSENT = -20260928,
     PLAYER_UI_TEST_ACTION_ASSERT_VIEW = -20260929,
@@ -143,7 +144,10 @@ typedef struct PlayerUiTest {
     size_t event_cursor;
     unsigned script_step;    /* the script's steps taken so far, in every frame record */
     int frame;
-    bool waiting_for_time;
+    bool waiting_for_time;       /* WAIT_MS */
+    bool waiting_for_time_only;  /* WAIT_ONLY_MS */
+    int wait_late_frame;         /* the last frame in which a WAIT_MS had late work, or -1 */
+    bool build_check_runs, player_count_runs;   /* player_ui_test_note_work */
     /* WAIT_OUTDATED_SCAN: until the outdated-games scan has been applied, with the time and
        frame it began, for its report */
     bool waiting_for_outdated_scan;
@@ -225,6 +229,8 @@ bool player_ui_test_fail_report_thread_create(void);
 /* One frame's scripted step: the waits, the assertions and the next event. */
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending);
+/* Every frame, before the script's step: the work that a WAIT_MS also waits for. */
+void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs, bool player_count_runs);
 void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event);
 void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app);
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
@@ -258,7 +264,7 @@ void player_ui_test_report_post_build_validation(int status, const char *reason,
 void player_ui_test_report_post_build_transition(PlayerApp *app, const char *disc_id,
                                                  int current_index);
 void player_ui_test_hold_disc_check(void);
-/* The removal worker waits NK_UI_TEST_REMOVE_HOLD_MS before it starts, or until stop is set. */
+/* NK_UI_TEST_REMOVE_HOLD_MS holds the worker for a time or until RELEASE_REMOVAL. Stop cancels either. */
 void player_ui_test_hold_removal(SDL_AtomicInt *stop);
 /* The host file picker, answered by the script's PICK_FILE=<path> the way SDL answers it: the
    callback runs on a thread of its own, as SDL's dialog thread calls it on Windows. False, and
@@ -352,6 +358,10 @@ static inline void player_ui_test_report_update_phase(const PlayerUiTest *t,
 }
 static inline const char *player_ui_test_report_data_root(void) { return NULL; }
 static inline bool player_ui_test_fail_report_thread_create(void) { return false; }
+static inline void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs,
+                                            bool player_count_runs) {
+    (void)t; (void)build_check_runs; (void)player_count_runs;
+}
 static inline void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app,
                                               SDL_Window *window, bool *running,
                                               bool background_pending) {

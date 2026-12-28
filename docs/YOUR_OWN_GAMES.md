@@ -310,17 +310,24 @@ preset that sets it), sets the preset back to **Custom**, which uses your settin
 
 The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
-Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth and Crisp system text), **Motion** (Smooth motion and Frame
-pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
+Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth, Crisp system text and HDR output), **Motion** (Smooth motion, Low
+latency and Frame pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
 readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading speed, Late pad sampling, Soft
 shadows and Fast forward speed). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
 Right, or click the value you want. A panel on the right gives the focused option's value, description and caveats.
 On a game's page, inherited values are shown as `Library (value)` in muted text and an override is highlighted.
-Ace-only options carry a tag; options that cannot apply as the page stands stay visible but dimmed, with the reason
-in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
+Ace-only and Experimental options carry a tag; options that cannot apply as the page stands stay visible but dimmed,
+with the reason in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
 
 **Widescreen** shows more of a game's 3D scene on a screen wider than 16:9. Objects a game skips off screen can pop
 in at the edges. With **Smooth motion** on, Widescreen is unavailable.
+
+**HDR output** (Experimental) shows a game's normal picture on an HDR display, with white at the brightness you
+choose. Turn HDR on in your system's display settings first; without it the option has no effect, and its panel says so after a game has run.
+
+**Low latency** (Experimental) skips a frame when finished frames stay in line for the display, so what you see
+follows your input sooner. It needs **VSync** and a graphics driver that tells when a frame was shown; after a game has run without one,
+the option's panel says that it has no effect.
 
 To speed up silent disc reads, open **Advanced > Loading speed** and choose **Automatic**. Choose it on the library
 page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults
@@ -377,16 +384,20 @@ much faster a game gets has not been measured yet.
 
 A texture pack replaces a game's textures with sharper images while the game plays in Enhanced or Ace. Nakagawa
 ships no pack and downloads none: a pack is a folder you made yourself or got from a community for your game, in
-the layout PSP emulators use (a `textures.ini` and PNG files named for the textures they replace). A folder that
-holds a `textures.zip` is read from that ZIP.
+the layout PSP emulators use (a `textures.ini` and PNG or DDS files named for the textures they replace). A folder
+that holds a `textures.zip` is read from that ZIP. An image can be any size up to 2048 pixels a side. DDS files are
+read in DXT1, DXT3, DXT5, BC7 and plain 24 or
+32-bit colour.
 
 Texture replacement is **Experimental** and off until you choose a pack or turn it on. Performance and the
 absence of regressions with a real game and pack have not been measured.
 
 1. Put the pack's folder anywhere on your PC.
 2. On the game's page, open **Enhanced options** and choose **Texture pack folder**. Pick the folder that holds the
-   `textures.ini`, the PNG files or the `textures.zip`. The row then shows the folder's name and how many textures
-   it lists, and **Texture pack** turns on for that game.
+   `textures.ini`, the image files or the `textures.zip`. You can also pick a memory stick folder that has the pack in
+   `PSP/TEXTURES/<disc ID>`, or the folder the pack was unpacked into: Nakagawa finds the pack there and uses it in
+   place. The row then shows the folder's name and how many textures it lists, and **Texture pack** turns on for that
+   game. If the pack names images it doesn't hold, the row says how many.
 3. Play the game in Enhanced or Ace. In Authentic, the pack is not used.
 
 Choose an ordinary filesystem folder. On Windows, device-namespace paths and paths with a reserved name such as
@@ -452,9 +463,10 @@ files (its own texture scaling works while the game draws and writes no files), 
    changes one of the smaller copies of a texture it stores at several sizes (a mip level), the dump replaces the
    file it wrote for that copy. A file you edited, or one another program saved, is never replaced. To be safe,
    turn **Dump textures** off and copy the folder before you edit its files.
-3. Enlarge the PNG files with your upscaler, a whole number from 2 to 6 times their size (the same on both sides),
-   with no side over 2048 pixels, keeping each file's name: a 512-pixel side can grow 4 times at most. A texture
-   the game stores at several sizes is saved but not replaced yet, so enlarging its files changes nothing
+3. Enlarge the PNG files with your upscaler, to any size with no side over 2048 pixels, keeping each file's name: a
+   512-pixel side can grow 4 times at most. A texture the game stores at several sizes is saved as one file for each
+   size, the smaller ones ending in `_1`, `_2` and so on. Enlarge all of them by the same amount, or enlarge the first
+   and delete the rest: Nakagawa then makes the smaller ones from it
    ([the limits](ENHANCEMENT_CONTRACT.md#1012-texture-replacement)). Delete the files you don't want to change.
 4. Choose that folder as the game's texture pack (the game's **Enhanced options** > **Texture pack folder**).
 
@@ -478,11 +490,13 @@ When a game needs something Nakagawa doesn't support, it usually stops and
 names the missing piece. Some games end without naming a cause, and some
 keep running on a black screen.
 
-If you see `SAS_REVERB_UNMODELED`, the game asked for the PSP's sound
-reverb, which Nakagawa doesn't play yet. You hear the sound without the
-echo, even if the game asked for the echo alone. The game keeps running.
-The warning appears once per run
-([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
+If you see `SAS_REVERB_UNMODELED`, the game mixes its sound from four
+channels itself and asked for the PSP's reverb on them, which Nakagawa
+doesn't add there yet. You may hear that game without its echo. The game
+keeps running, and the warning appears once per run
+([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). Games
+with stereo output have their reverb. If the log says `SAS_REVERB_NOT_ON`, a
+game chose a reverb but never fully switched it on; please report the game.
 
 - **Game not in the built-in list:** a valid PSP disc with no profile yet is
   imported, and its card reads **UNTESTED** (see [Status of retail games](#status-of-retail-games)).
@@ -599,7 +613,7 @@ any command with `--help` for its exact options. The runtime's environment switc
 | `fonts import <folder> [--choose SLOT=FILE] [--json]` | `.pgf` font files you dumped from your own PSP | Copies them into the player data for the `japanese`, `latin` and `korean` slots |
 | `fonts status [--project-root DIR] [--json]` | The player data and project `font/` folder | The source of each font slot |
 | `fonts remove (--slot SLOT \| --all)` | The player data | Removes fonts this tool imported |
-| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). It first runs the player's disc check to decrypt supported programs and modules from the disc into the [per-title folder](SETUP.md#per-title-decrypted-input-folder-standalone-player-and-cli), as `inspect` and `build-package` do. |
+| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N] [--no-decrypt]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). It first runs the player's disc check to decrypt supported programs and modules from the disc into the [per-title folder](SETUP.md#per-title-decrypted-input-folder-standalone-player-and-cli), as `inspect` and `build-package` do; `--no-decrypt` leaves that step out and uses only files that are already there. |
 | `vram <image> --addr A --width W --height H --format F [...] --output PNG` | A 2 MiB raw VRAM capture | Decodes one surface to PNG; `--from-sidecar FILE --out-dir DIR` exports every surface a runtime capture describes |
 
 ### Privacy boundary

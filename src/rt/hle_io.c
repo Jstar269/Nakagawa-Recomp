@@ -2778,6 +2778,15 @@ static void io_memstick_follow_rename(const char *old_guest, const char *new_rel
  * of the new name inside its own parent, whatever folder the new name gives; a name taken there,
  * its own included, is 0x80010011, and another device 0x80020322. Files, and folders on Windows,
  * still move to where the new name points (#5620). */
+static uint32_t io_rename_check(const char *from, const char *to) {
+    if (sr_flash0_font_is_device_path(from) || sr_flash0_font_is_device_path(to))
+        return sr_flash0_font_refuse_write(sr_flash0_font_is_device_path(from) ? from : to, "rename");
+    /* pspautotests io/file/rename.expected records ms0 to host0 and wildcards in either name. */
+    if (sr_ms0_device_path(from) && sr_vfs_strnicmp(to, "host0:", 6u) == 0) return 0x80020322u;
+    if (strpbrk(from, "*?") || strpbrk(to, "*?")) return 0x80010016u;
+    return 0u;
+}
+
 #ifdef _WIN32
 #ifdef SR_HLE_THREAD_SELFTEST
 /* Test-only seam (#3743): runs once the by-name checks have passed and before the rename
@@ -2796,9 +2805,8 @@ static uint32_t h_IoRename(CpuState *s) {
     if (path_rc == 0u) path_rc = io_guest_path(A1, newpath, sizeof(newpath));
     if (path_rc != 0u)
         return io_path_error(path_rc, 0x80010016u);
-    if (sr_flash0_font_is_device_path(oldpath) || sr_flash0_font_is_device_path(newpath))
-        return sr_flash0_font_refuse_write(sr_flash0_font_is_device_path(oldpath) ? oldpath : newpath,
-                                           "rename");
+    path_rc = io_rename_check(oldpath, newpath);
+    if (path_rc) return path_rc;
     char *old_hp = host_path_alloc(oldpath);
     char *new_hp = host_path_alloc(newpath);
     if (!old_hp || !new_hp) {
@@ -2952,13 +2960,13 @@ static uint32_t h_IoRename(CpuState *s) {
     char given[sizeof(new_guest)];
     uint32_t folder_rc;
     const int bare = guest_cstr(A1, given, (int)sizeof(given)) && !strchr(given, ':');
-    if (st == SR_CD_OK && (bare || !sr_flash0_font_is_device_path(new_guest)) &&
-        ms0_posix_rename_folder(old_guest, old_rel, bare ? given : new_guest, &folder_rc))
+    path_rc = io_rename_check(old_guest, bare ? given : new_guest);
+    if (path_rc) return path_rc;
+    if (st == SR_CD_OK && ms0_posix_rename_folder(old_guest, old_rel, bare ? given : new_guest, &folder_rc))
         return folder_rc;
 #endif
-    if (sr_flash0_font_is_device_path(old_guest) || sr_flash0_font_is_device_path(new_guest))
-        return sr_flash0_font_refuse_write(
-            sr_flash0_font_is_device_path(old_guest) ? old_guest : new_guest, "rename");
+    path_rc = io_rename_check(old_guest, new_guest);
+    if (path_rc) return path_rc;
     if (st == SR_CD_OK)
         st = ms0_posix_guest_relpath(new_guest, new_rel, sizeof(new_rel));
     if (st != SR_CD_OK) return ms0_posix_psp_error(st);

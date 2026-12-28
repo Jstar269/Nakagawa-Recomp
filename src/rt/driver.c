@@ -98,9 +98,11 @@ static int driver_stop_requested(void) {
  * Every return from main after the window or the trace opened comes through here.
  * Returning from main flushes stdio and runs every atexit handler (#1377). */
 static void driver_run_teardown(void) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
     /* Before the window goes. gui_shutdown quits only SDL's subsystems. No SDL_Quit may ever run
-     * before this call: after one, SDL_WaitThread returns at once and the thread would live on. */
+     * before these calls: after one, SDL_WaitThread returns at once and the threads would live on. */
     sched_preempt_timer_stop();
+    sched_host_work_stop();
     sr_perf_shutdown();
     gui_shutdown();
     sr_trace_close();
@@ -109,6 +111,7 @@ static void driver_run_teardown(void) {
 /* An end of main once the guest has run: a recording (#1273) names it and the exit status
  * main is about to return, so record.json tells a clean end from a failed one. */
 static int driver_run_end(int status, const char *how) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
     sr_cheats_run_end();        /* the counts behind the cheats' hold lines (cheats.h) */
     sr_texdump_exit_finish();   /* the texture dump's files land and its exit line prints */
     (void)sr_videorec_finish_status(how, status);
@@ -634,6 +637,9 @@ static void seed_from_init(const char *trace_path, CpuState *s) {
         if (strncmp(buf, "# init", 6) != 0)
             continue;
         found = 1;
+        /* The trace writer names only registers that are not zero (src/ref/interp.cpp), so an
+         * FCR31 it leaves out was 0, not the thread-entry word. */
+        s->fcr31 = 0u;
         char *tok = strtok(buf + 6, " \t\n");
         while (tok) {
             char *eq = strchr(tok, '=');
@@ -904,7 +910,7 @@ have_image:;
 
     CpuState s;
     memset(&s, 0, sizeof(s));
-    sr_vfpu_thread_ctrl_init(&s);  /* identity S/T, no D prefix, measured RCX0-7 */
+    sr_thread_ctrl_init(&s);  /* FCR31, identity S/T, no D prefix, measured RCX0-7 */
     /* The direct entry is a host entry (#1375): its $ra is the host return address unless the
      * reference trace recorded one, which then seeds both sides of the comparison (the
      * reference runner, src/ref/run_elf.cpp, starts the same way). */
@@ -1098,7 +1104,7 @@ have_image:;
                 break;
             }
             memset(&s, 0, sizeof(s));
-            sr_vfpu_thread_ctrl_init(&s);
+            sr_thread_ctrl_init(&s);
             if (!sr_driver_seed_loadexec_arguments(&s, &request, next_entry, next_gp)) {
                 sr_hle_loadexec_release(&request);
                 run_refusal = "LoadExec could not pass the replacement its arguments";

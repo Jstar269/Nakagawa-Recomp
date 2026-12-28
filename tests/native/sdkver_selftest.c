@@ -66,6 +66,8 @@ static const struct { uint32_t nid; uint32_t version; } k_variants[] = {
     { 0x358CA1BBu, 0xA6060002u },  /* sceKernelSetCompiledSdkVersion606 */
     { 0x342061E5u, 0x03070010u },  /* sceKernelSetCompiledSdkVersion370 */
     { 0x315AD3A0u, 0x03090010u },  /* sceKernelSetCompiledSdkVersion380_390 */
+    { 0x057E7380u, 0x04010010u },  /* sceKernelSetCompiledSdkVersion401_402 */
+    { 0x7893F79Au, 0x05070010u },  /* sceKernelSetCompiledSdkVersion507 */
 };
 
 static void test_initial_state_is_default(void) {

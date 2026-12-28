@@ -264,7 +264,10 @@ _Noreturn void __wrap__Exit(int status) {
     result = nk_lite_status(&outcome, status);
     if (!outcome.reason[0]) nk_lite_exit_reason("runtime_immediate_exit", result != 0);
     lite_stop_if_failed(result);
-    sched_preempt_timer_stop();   /* no exit handler runs here, and this frees the program's memory */
+    /* _Exit skips the handlers. Stop the threads before giving back the program's memory. */
+    sched_preempt_timer_stop();
+    sched_host_work_stop();
+    sr_audio_cleanup();
     finish_log();
     __real__Exit(result);
 }
