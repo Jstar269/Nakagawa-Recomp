@@ -10327,6 +10327,23 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             snprintf(app->inspecting_game.disc_id, sizeof(app->inspecting_game.disc_id), "UCUS98701");
             snprintf(app->inspecting_game.title_name, sizeof(app->inspecting_game.title_name), "Hot Shots Tennis: Get a Grip");
             app->wizard.step = WIZARD_STEP_READY_LAUNCH;
+        } else if (strncmp(test_view, "wizard-step-", 12u) == 0) {
+            /* A step after the disc check (#6152), with every question open and the library's
+               first game building: look, controls, name, updates or play. */
+            static const char *const steps[] = {"look", "controls", "name", "updates", "play"};
+            player_app_start_setup_wizard(app);
+            if (app->game_count > 0) app->inspecting_game = app->games[0];
+            app->wizard.extraction_complete = true;
+            app->wizard.controls = app->wizard.name = app->wizard.updates = true;
+            for (int i = 0; i < 5; ++i)
+                if (strcmp(test_view + 12, steps[i]) == 0)
+                    app->wizard.step = (WizardStep)(WIZARD_STEP_LOOK + i);
+            package_builder_init_session(&app->build_session, app->inspecting_game.disc_id,
+                                         app->inspecting_game.title_name);
+            app->build_session.is_building = true;
+            app->build_session.current_stage = PACKAGE_BUILD_STAGE_COMPILE;
+            snprintf(app->build_session.current_stage_name,
+                     sizeof(app->build_session.current_stage_name), "compile");
         } else if (strcmp(test_view, "build-failed") == 0) {
             /* A build session that has ended in failure (#1277). */
             player_app_set_view(app, VIEW_BUILDING_PACKAGE);
