@@ -3787,11 +3787,11 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_build_cache_page_leads_to_tool_removal_and_back(self) -> None:
         """#1306: Settings > Build tools and cache holds the shared-library switch, the
         clear button and tool removal; cancelling a removal returns to the page."""
-        # Build speed sits between the switch and the clear button, one more Tab before
-        # Remove build tools.
+        # Build games when added and Build speed sit beside the switch, before the clear button,
+        # which is one Tab before Remove build tools.
         run = self.run_player(
             "build-cache",
-            ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "KEY_ESCAPE", "KEY_ESCAPE"),
+            ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "KEY_ESCAPE", "KEY_ESCAPE"),
         )
         frames = run["frames"]
         assert isinstance(frames, list)
@@ -3822,11 +3822,11 @@ class NativePlayerUiTests(unittest.TestCase):
         too)."""
         reopen = ("KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_RETURN",
                   "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000", "WAIT_MS=200")
-        # Share libraries, Build speed, Clear: two Tabs, Return. Opened from Settings.
+        # The two switches, Build speed, Clear: three Tabs, Return. Opened from Settings.
         to_page = ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS + (
             "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000")
         cleared = self.next_ui_run(
-            "settings", to_page + ("KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+            "settings", to_page + ("KEY_TAB", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
                                    "WAIT_MS=200") + reopen)
         notices = self.cache_page_notices(cleared)
         self.assertEqual(
@@ -3836,7 +3836,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         removed = self.next_ui_run(
             "settings",
-            to_page + ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+            to_page + ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                        "WAIT_VIEW=confirm_remove_tools,5000", "WAIT_LAID_OUT=5000",
                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
                        "WAIT_MS=200")
@@ -3870,7 +3870,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     "settings",
                     ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS
                     + ("KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
-                       "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+                       "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
                        "WAIT_MS=200"),
                     settings=settings,
                 )
@@ -5797,7 +5797,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the measurement still ran when the folder was deleted, which Windows
         refuses for a folder being listed."""
         run = self.run_player(
-            "build-cache", ("WAIT_ONLY_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB",
+            "build-cache", ("WAIT_ONLY_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_TAB",
                             "WAIT_ONLY_MS=1300", "KEY_RETURN", "WAIT_MS=300"),
             env_extra={"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": "20000"},
         )
@@ -11771,7 +11771,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # Right comes straight after the removal card opens, before its buttons are
         # laid out; nk_ui holds it a frame instead of losing it (a slow CI runner did).
         to_removal = ("KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
-                      "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN")
+                      "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN")
         removal = self.next_ui_run(
             "settings",
             ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS + to_removal +
@@ -11826,7 +11826,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_build_cache_sizes_follow_their_folders_and_actions(self) -> None:
         """#4313: settings measures nested files at the same roots the actions use."""
         run = self.next_ui_run(
-            "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+            "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
                             "WAIT_MS=400", "KEY_TAB", "KEY_RETURN",
                             "WAIT_VIEW=confirm_remove_tools,5000", "KEY_RIGHT", self.FINAL_WAIT,
                             "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
@@ -12084,6 +12084,26 @@ class NativePlayerUiTests(unittest.TestCase):
         )
         return iso, sha1, cover_png, cover_dir, disc_list
 
+    def test_a_game_just_added_goes_into_the_build_queue(self) -> None:
+        """#4009: with "Build games when added" on, as it is by default, a disc added to the
+        library is in the build queue with no further press; off, it waits on its page for BUILD
+        GAME. Whether the build then runs, asks for the tools or says they are missing is up to
+        the host. Failing before: every added game waited."""
+        with tempfile.TemporaryDirectory(prefix=".build-added-", dir=ROOT) as tmp:
+            iso, _, _, _, disc_list = self.verified_cover_disc(Path(tmp))
+        events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
+                  "KEY_RETURN", "WAIT_VIEW=library|error|prereq_consent|building_package,5000",
+                  "WAIT_MS=2500")
+        for settings, queued in ((None, True), ({"build_when_added": False}, False)):
+            with self.subTest(settings=settings):
+                run = self.next_ui_run(
+                    "library", events, drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
+                    settings=settings, env_extra={"NK_UI_TEST_BUILD_WHEN_ADDED": "1"})
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["games"], "3", "the two synthetic games and the added one")
+                self.assertEqual("1" in {frame["rebuild_queue"] for frame in frames}, queued)
+
     def test_next_ui_cover_art_opt_in_and_refresh(self) -> None:
         """#2632: cover art download is off by default, opt-in via Settings > Online and
         developer (naming thumbnails.libretro.com), matched by exact Redump name with
@@ -12201,7 +12221,7 @@ class NativePlayerUiTests(unittest.TestCase):
                             "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
                             *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
                             "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
-                            "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                            "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                             "WAIT_COVER_ART=15000", "KEY_ESCAPE", "WAIT_VIEW=settings,5000",
                             "WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
                             "WAIT_COVER_ART=15000"),
@@ -12225,7 +12245,7 @@ class NativePlayerUiTests(unittest.TestCase):
                             "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
                             *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
                             "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
-                            "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                            "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                             "WAIT_MS=1000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
                 settings={"download_cover_art": True},
@@ -12311,7 +12331,7 @@ class NativePlayerUiTests(unittest.TestCase):
                          f"crc=\"{index:08x}\" sha1=\"{sha1}\"/></game>\n"
                          for index, sha1 in enumerate(sha1s)) + "</datafile>\n")
         own = png_pixel(200, 100, 50)
-        refresh = ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+        refresh = ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                    "WAIT_MS=1200")
 
         def run(server: Path | None, covers: dict[str, bytes]) -> tuple[dict[str, bytes], str]:
@@ -12383,7 +12403,7 @@ class NativePlayerUiTests(unittest.TestCase):
             (Path(tmp) / "Cover 0.png").write_bytes(png_pixel(0, 2, 2))
             result = self.next_ui_run(
                 "build-cache",
-                ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                  "WAIT_MS=1200"),
                 library_titles=3, library_verified_sha1s=(sha1,), disc_list=disc_list,
                 settings={"download_cover_art": True, "performance_mode": True},
