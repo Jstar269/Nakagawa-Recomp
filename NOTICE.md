@@ -526,8 +526,8 @@ The fonts under assets/fonts/ui/ are Chakra Petch, Geist, Geist Mono, Noto Sans 
 Noto Sans KR, distributed under the SIL Open Font License 1.1. Each family's OFL text is beside its font
 files; only whitespace normalization was applied, with all license wording retained
 (Noto Sans KR's file and license text are byte for byte their upstream release's; that
-license text carries no copyright line, and the font's name table gives it: "© 2014-2021
-Adobe (http://www.adobe.com/)."). Exact
+license text carries no copyright line, and the font's name table gives it:
+`"© 2014-2021 Adobe (http://www.adobe.com/)."`). Exact
 upstream revisions, file hashes, static weights, and license hashes are recorded in
 docs/provenance/FONT_ORIGINS.md and assets/fonts/ui/manifest.json. These are project UI
 assets, not game data. The build also converts the Noto Sans JP file into the Japanese

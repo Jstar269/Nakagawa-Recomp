@@ -595,7 +595,7 @@ conversion:
 It is that project's Korean subset: all 11,172 Hangul syllables, the jamo, and the
 hanja, kana, Latin and symbols of the Korean set. Its line metrics are Noto Sans
 JP's (ascender 1160, descender -288 on 1000 units per em). The font's name table
-carries the copyright "© 2014-2021 Adobe (http://www.adobe.com/)"; the Reserved
+carries the copyright `© 2014-2021 Adobe (http://www.adobe.com/).`; the Reserved
 Font Name `Source` is not used.
 
 Each family has its OFL text beside the TTF files. Text hygiene removed trailing
