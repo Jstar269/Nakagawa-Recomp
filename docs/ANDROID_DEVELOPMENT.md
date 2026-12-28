@@ -506,12 +506,21 @@ What keeps the two builds equal:
   (`NK_PLAYER_BUILD_EPOCH` in `CMakeLists.txt`). A build outside a Git checkout with no
   `SOURCE_DATE_EPOCH` has no build date, and its `libmain.so` differs from a checkout's.
 
-Measured on Windows 11 with the versions under [Prerequisites](#prerequisites) and the JDK of
-Android Studio, from two clones at different paths sharing one Gradle cache: the two APKs were
-identical. Not yet measured: builds on two machines, on Linux (F-Droid builds on Debian), with
-another JDK, or with `nk.demos`, `nk.titles`
-or `nk.toolchain`. Compare unsigned APKs: signing adds the signature to the file, so a signed APK
-never equals an unsigned build.
+On Debian 13, two clean clones of v0.1.0 (`0034d3ef5af5c8a0e4ab32487b6939005c21a34c`) built the
+unsigned arm64-v8a APK one after the other with separate Gradle user homes and `--no-build-cache`.
+Both used OpenJDK 21.0.13, Gradle 9.9.4, Android Gradle plugin 9.5.3, Kotlin 2.5.0, Android command-line
+tools 23.0, platform `android-37.2` revision 2, build-tools 37.0.0, platform-tools 37.0.3, NDK
+30.0.16248370, CMake 4.1.2, Git 2.56.1, GNU Make 4.4.1 and Python 3.12.14.
+`package_repro_check.py` reported `IDENTICAL` and `sha256sum` confirmed both hashes.
+
+| Clone relative to `/tmp` | Unsigned APK SHA-256 |
+| --- | --- |
+| `a/nakagawa` | `ba4ccfac40d8262197ea25159a0710cb9c38a07ca053bf2468830cfc03b0427d` |
+| `longer-name/b/nakagawa` | `ba4ccfac40d8262197ea25159a0710cb9c38a07ca053bf2468830cfc03b0427d` |
+
+An earlier Windows 11 check with Android Studio's JDK and a shared Gradle cache also produced two
+identical APKs. Builds across machines or JDKs and builds with `nk.demos`, `nk.titles` or
+`nk.toolchain` remain untested. Compare unsigned APKs because signing changes the file.
 
 ### A title library from the package route
 
