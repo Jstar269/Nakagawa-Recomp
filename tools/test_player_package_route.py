@@ -64,6 +64,7 @@ import nk_powershell  # noqa: E402
 import scratch_dir  # noqa: E402
 from test_build_truth import _class_scratch_build_root  # noqa: E402
 from test_nk_core import launcher_c_source, launcher_english_catalog  # noqa: E402
+from test_package_notices import synthetic_pe  # noqa: E402
 from nk_core import package_cache  # noqa: E402
 from nk_core import prereq_fetcher  # noqa: E402
 from nk_core import report_bundle  # noqa: E402
@@ -374,9 +375,6 @@ def release_layout_problems(release: Path, manifest: Path, path_value: str) -> l
         prereq_fetcher.verify_bundle(manifest, prereqs)
     except prereq_fetcher.PrerequisiteFetchError as error:
         problems.append(str(error))
-    carried = [path.relative_to(prereqs).as_posix() for path in prereqs.rglob("*") if path.is_file()]
-    problems.extend(f"RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/{program}"
-                    for program in prereq_fetcher.missing_bundle_files(carried))
     bundle = prereqs.resolve()
     for entry in filter(None, path_value.split(os.pathsep)):
         folder = Path(entry)
@@ -1082,7 +1080,7 @@ class TestReleaseLayoutRules(unittest.TestCase):
         with tarfile.open(fileobj=toolchain, mode="w:gz") as archive:
             for member in (".PKGINFO", *programs):
                 data = (b"pkgname = toolchain\npkgver = 1.0\n" if member == ".PKGINFO"
-                        else f"synthetic {member}\n".encode())
+                        else synthetic_pe() if member.endswith((".exe", ".dll")) else f"synthetic {member}\n".encode())
                 info = tarfile.TarInfo(member)
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
@@ -1151,7 +1149,7 @@ class TestReleaseLayoutRules(unittest.TestCase):
         self.assertIn("BUNDLE_INVALID: msys64/ucrt64/bin/mingw32-make.exe is missing.", self.problems())
 
     def test_a_bundle_staged_from_another_manifest_is_refused(self) -> None:
-        other = self.write_manifest("other", (*self.PROGRAMS, "ucrt64/bin/libother.dll"))
+        other = self.write_manifest("other", (*self.PROGRAMS, "ucrt64/share/licenses/other/COPYING"))
         self.assertEqual(self.problems(manifest=other),
                          ["BUNDLE_INVALID: the bundle was staged from a different manifest."])
 
@@ -1160,7 +1158,7 @@ class TestReleaseLayoutRules(unittest.TestCase):
                                                         if not program.endswith("/mingw32-make.exe")))
         release = self.lay_out("release-no-make", manifest)
         self.assertEqual(self.problems(release, manifest),
-                         ["RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/msys64/ucrt64/bin/mingw32-make.exe"])
+                         ["BUNDLE_INCOMPLETE: the bundle does not hold msys64/ucrt64/bin/mingw32-make.exe."])
 
     def test_a_toolchain_outside_the_bundle_on_path_is_refused(self) -> None:
         outside = self.root / "msys64" / "ucrt64" / "bin"

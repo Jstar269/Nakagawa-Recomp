@@ -550,6 +550,15 @@ class TestPackageNotices(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "PACKAGE_LICENSE_TEXT_MISSING")
         self.assertIn("LICENSE_TEXT_DRIFT", str(ctx.exception))
 
+    def test_binary_import_scan_reads_a_program_linked_by_gnu_ld(self) -> None:
+        """Its import directory is as long as the import section, not a multiple of 20 bytes, and the scan
+        refused such a file when no objdump was there: 118 of the 139 programs and DLLs of the build tools."""
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(
+                package_notices.shutil, "which", return_value=None):
+            program = Path(temp) / "gcc.exe"
+            program.write_bytes(synthetic_pe("libgcc_s_seh-1.dll", "KERNEL32.dll"))
+            self.assertEqual(package_notices.get_binary_imports(program), ["KERNEL32.dll", "libgcc_s_seh-1.dll"])
+
     def test_binary_import_scan_refuses_unparsable_pe_but_accepts_no_import_pe(self) -> None:
         invalid = {
             "non-PE bytes": b"synthetic non-PE executable",
@@ -1000,6 +1009,28 @@ class TestPackageNotices(unittest.TestCase):
 
 
 
+def synthetic_pe(*imports: str) -> bytes:
+    """A minimal PE32+ image that imports the named DLLs, a stand-in for a program or a DLL of the build tools.
+    Its import directory is as long as the whole import section, the way GNU ld records it."""
+    rva, raw = 0x1000, 0x200
+    descriptors, names = b"", b""
+    for name in imports:
+        descriptors += struct.pack("<IIIII", 1, 0, 0, rva + 20 * (len(imports) + 1) + len(names), 1)
+        names += name.encode("ascii") + b"\0"
+    section = descriptors + bytes(20) + names + b"lookup tables"
+    image = bytearray(raw)
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, 64)
+    image[64:68] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", image, 68, 0x8664, 1, 0, 0, 0, 240, 0x22)
+    struct.pack_into("<H", image, 88, 0x20B)
+    struct.pack_into("<I", image, 88 + 108, 16)
+    if imports:
+        struct.pack_into("<II", image, 88 + 112 + 8, rva, len(section))
+    struct.pack_into("<8sIIII", image, 88 + 240, b".idata", len(section), rva, len(section), raw)
+    return bytes(image) + section
+
+
 def _no_import_pe() -> bytes:
     """A minimal PE image with an empty import table: a synthetic stand-in for a DLL."""
     image = bytearray(88 + 224)
@@ -1039,7 +1070,7 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
             ".BUILDINFO": b"format = 2\n",
             ".MTREE": b"synthetic mtree\n",
             f"ucrt64/bin/{self.DLL}": self.dll_bytes,
-            "ucrt64/bin/gcc.exe": b"synthetic gcc stand-in\n",
+            "ucrt64/bin/gcc.exe": synthetic_pe(self.DLL),
         }
         # The package's licence files, with the recorded text the drift check expects.
         record = package_notices.load_component_inventory()["native"]["dlls"][self.DLL]
@@ -1179,14 +1210,14 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
         for field, value in (("version", "1.18-1"), ("name", "mingw-w64-ucrt-x86_64-zlib")):
             with self.subTest(field=field):
                 bundle = self.stage_bundle()
-                verify_bundle(self.manifest, bundle)
+                verify_bundle(self.manifest, bundle, required_files=())
 
                 def change(installed, field=field, value=value):
                     installed[self.PACKAGE]["package"][field] = value
 
                 self.edit_record(bundle, change)
                 with self.assertRaises(PrerequisiteFetchError) as ctx:
-                    verify_bundle(self.manifest, bundle)
+                    verify_bundle(self.manifest, bundle, required_files=())
                 self.assertIn(f"the package record of {self.PACKAGE} does not name the pinned package",
                               str(ctx.exception))
 
@@ -1230,7 +1261,7 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
         record_path.write_text(json.dumps(record), encoding="utf-8")
 
         with self.assertRaises(PrerequisiteFetchError) as ctx:
-            verify_bundle(self.manifest, bundle)
+            verify_bundle(self.manifest, bundle, required_files=())
         self.assertIn(f"msys64/ucrt64/bin/{self.DLL} is not the DLL {self.PACKAGE} installed",
                       str(ctx.exception))
 

@@ -28,6 +28,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 REPOSITORY_ROOT_FOR_TESTS = Path(__file__).resolve().parent.parent
 
+from test_package_notices import synthetic_pe  # noqa: E402
 from nk_core.prereq_fetcher import (
     BUNDLE_REQUIRED_FILES,
     PrerequisiteFetchError,
@@ -46,8 +47,10 @@ from nk_core.prereq_fetcher import (
 
 
 #: Stand-ins, as package members, for the build tools no release bundle may lack.
-REQUIRED_TOOLS = {path.removeprefix("msys64/").replace("*", "1.0"): f"synthetic {path}\n".encode()
+REQUIRED_TOOLS = {path.removeprefix("msys64/").replace("*", "1.0"):
+                  (synthetic_pe() if path.endswith((".exe", ".dll")) else b"") + f"synthetic {path}\n".encode()
                   for path in BUNDLE_REQUIRED_FILES if path.startswith("msys64/")}
+GCC = REQUIRED_TOOLS["ucrt64/bin/gcc.exe"]
 
 
 def _zip_payload() -> bytes:
@@ -1071,9 +1074,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             for name, data in python_files.items():
                 archive.writestr(name, data)
         members = msys_members if msys_members is not None else {
-            **REQUIRED_TOOLS,
-            "ucrt64/bin/gcc.exe": b"synthetic gcc\n",
-            "ucrt64/share/licenses/gcc/COPYING": b"GPL text\n",
+            **REQUIRED_TOOLS, "ucrt64/share/licenses/gcc/COPYING": b"GPL text\n",
         }
         # Every MSYS2 package names itself, and the bundle records its DLLs under that name (#3450).
         members = {".PKGINFO": b"pkgname = mingw-w64-ucrt-x86_64-gcc\npkgver = 1.0-test\n", **members}
@@ -1131,7 +1132,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         dest = self.root / "release" / "prereqs"
         bundle = stage_bundle(manifest, dest, self.root / "cache", allow_http=True)
         self.assertEqual((dest / "python" / "python.exe").read_bytes(), b"synthetic python\n")
-        self.assertEqual((dest / "msys64" / "ucrt64" / "bin" / "gcc.exe").read_bytes(), b"synthetic gcc\n")
+        self.assertEqual((dest / "msys64" / "ucrt64" / "bin" / "gcc.exe").read_bytes(), GCC)
         # A zip cannot carry links, so the package's cc.exe would be a second copy of gcc.exe (#5987).
         self.assertFalse(os.path.lexists(dest / "msys64" / "ucrt64" / "bin" / "cc.exe"))
         self.assertFalse((dest / ".staging").exists())
@@ -1269,33 +1270,44 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["code"], "BUNDLE_CACHE_REJECTED")
 
     def test_bundle_carries_what_a_build_uses_and_every_licence_file(self) -> None:
-        # #5987: of the pinned packages a bundle carries the programs a game build runs, each once, and what
-        # they read. #1285: the GFDL manuals stay out, and a licence that a package keeps only in share/doc
-        # (MSYS2 mpfr's COPYING.LESSER) still reaches notices/.
+        # #5987, #5997: of the pinned packages a bundle carries the programs a game build runs, each once, what
+        # they load, and what the build includes and links. #1285: the GFDL manuals stay out, and a licence that a
+        # package keeps only in share/doc (MSYS2 mpfr's COPYING.LESSER) still reaches notices/.
         gcc = "ucrt64/lib/gcc/x86_64-w64-mingw32/1.0"
         carried = {
             **REQUIRED_TOOLS,
-            f"{gcc}/libgcc.a": b"!<arch>\n", f"{gcc}/libgcc_eh.a": b"!<arch>\n",
-            f"{gcc}/crtbegin.o": b"start\n", f"{gcc}/crtend.o": b"end\n",
-            f"{gcc}/include/immintrin.h": b"/* intrinsics */\n",
-            "ucrt64/bin/libiconv-2.dll": b"library\n",
-            "ucrt64/include/stdio.h": b"/* C */\n", "ucrt64/include/SDL3/SDL.h": b"/* SDL3 */\n",
-            "ucrt64/lib/crt2.o": b"start\n", "ucrt64/lib/libkernel32.a": b"!<arch>\n",
+            # gcc loads one DLL, which loads the next; Windows brings its own.
+            "ucrt64/bin/gcc.exe": synthetic_pe("LIBGCC_S_SEH-1.dll", "KERNEL32.dll"),
+            "ucrt64/bin/libgcc_s_seh-1.dll": synthetic_pe("libwinpthread-1.dll"),
+            "ucrt64/bin/libwinpthread-1.dll": synthetic_pe(),
+            # The runtime includes <stdio.h>, <windows.h> and <vulkan/vulkan.h>; they include the rest, in any #if
+            # branch and letter case, from the compiler's own folder, and beside themselves.
+            "ucrt64/include/stdio.h": b"#include <CoreCrt.h>\n#if 0\n #  include_next <stdarg.h>\n#endif\n",
+            "ucrt64/include/corecrt.h": b"/* C */\n", f"{gcc}/include/stdarg.h": b"/* compiler */\n",
+            "ucrt64/include/Windows.h": b"/* Win32 */\n",
+            "ucrt64/include/vulkan/vulkan.h": b'#include "vk_platform.h"\n',
+            "ucrt64/include/vulkan/vk_platform.h": b"/* Vulkan */\n",
+            # An Android build takes SDL3's headers whole.
+            "ucrt64/include/SDL3/SDL_not_included.h": b"/* SDL3 */\n",
             "ucrt64/share/licenses/gcc/COPYING": b"GPL text\n",
         }
         left_out = {
             # Second names, and binutils' second folder.
-            "ucrt64/bin/x86_64-w64-mingw32-gcc.exe": b"synthetic gcc\n", "ucrt64/bin/ld.exe": b"linker\n",
+            "ucrt64/bin/x86_64-w64-mingw32-gcc.exe": GCC, "ucrt64/bin/ld.exe": b"linker\n",
             "ucrt64/bin/as.exe": b"assembler\n", "ucrt64/x86_64-w64-mingw32/bin/objdump.exe": b"objdump\n",
             "ucrt64/x86_64-w64-mingw32/bin/ld.bfd.exe": b"linker\n",
             # The C++ compiler and link-time optimisation.
             "ucrt64/bin/g++.exe": b"C++\n", f"{gcc}/cc1plus.exe": b"C++\n", f"{gcc}/lto1.exe": b"LTO\n",
             f"{gcc}/libstdc++.a": b"!<arch>\n", "ucrt64/include/c++/1.0/vector": b"// C++\n",
             "ucrt64/lib/bfd-plugins/liblto_plugin.dll": b"plugin\n",
-            # The libraries' own programs and data, and names that only look like a carried file.
+            # Import libraries, headers and DLLs that no build links, includes or loads.
+            "ucrt64/lib/libcomdlg32.a": b"!<arch>\n", "ucrt64/lib/libSDL3.a": b"!<arch>\n",
+            "ucrt64/lib/dllcrt2.o": b"start\n", "ucrt64/include/glib-2.0/glib.h": b"/* GLib */\n",
+            "ucrt64/include/mshtml.h": b"/* Win32 */\n", f"{gcc}/include/quadmath.h": b"/* compiler */\n",
+            "ucrt64/bin/libgomp-1.dll": synthetic_pe("libgcc_s_seh-1.dll"), "ucrt64/bin/sub/other.dll": b"library\n",
+            # The libraries' own programs and data.
             "ucrt64/bin/license-check.exe": b"tool\n", "ucrt64/bin/glib-mkenums.py": b"tool\n",
-            "ucrt64/bin/sub/other.dll": b"library\n", "ucrt64/lib/pkgconfig/sdl3.pc": b"Name: SDL3\n",
-            "ucrt64/lib/libfoo.la": b"libtool\n", "ucrt64/share/gcc-1.0/python/libstdcxx.py": b"printers\n",
+            "ucrt64/lib/pkgconfig/sdl3.pc": b"Name: SDL3\n", "ucrt64/share/gcc-1.0/python/libstdcxx.py": b"printers\n",
             "ucrt64/share/locale/de/LC_MESSAGES/gcc.mo": b"Deutsch\n",
             # Manuals.
             "ucrt64/share/doc/mpfr/COPYING.LESSER": b"LGPL-3.0 text\n",
@@ -1318,34 +1330,57 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             "file_count": len(left_out) + 1,
             "bytes": sum(map(len, left_out.values())) + len(carried["ucrt64/bin/gcc.exe"])})
         self.assertEqual(verify_bundle(manifest, dest), bundle)
-        # An extracted tree that lists such a file again is refused by name.
+        # tools/package_notices.py reads a DLL's package version from the records (#3450): exactly the DLLs left.
+        record = json.loads((dest / "installed.json").read_text(encoding="utf-8"))
+        dlls = record["installed"]["mingw-w64-ucrt-x86_64-gcc"]["package"]["dlls"]
+        self.assertEqual(sorted(dlls), sorted(name for name in carried if name.endswith(".dll")))
+        # A finished tree that holds such a file again, or a DLL no record names, is refused by name.
         inventory = (dest / "bundle-inventory.txt").read_text(encoding="utf-8")
-        for name in ("ucrt64/share/info/gcc.info", "ucrt64/bin/g++.exe", f"{gcc}/cc1plus.exe",
-                     "ucrt64/x86_64-w64-mingw32/bin/ld.bfd.exe", "ucrt64/include/c++/1.0/vector"):
+        for name in ("ucrt64/share/info/gcc.info", "ucrt64/bin/g++.exe", "ucrt64/lib/libcomdlg32.a",
+                     "ucrt64/include/glib-2.0/glib.h", "ucrt64/bin/libgomp-1.dll", "ucrt64/include/c++/1.0/vector"):
             with self.subTest(name=name):
+                added = msys / name
+                added.parent.mkdir(parents=True, exist_ok=True)
+                added.write_bytes(left_out[name])
                 digest = hashlib.sha256(left_out[name]).hexdigest()
                 (dest / "bundle-inventory.txt").write_text(
-                    f"{inventory}{digest} {len(left_out[name])} msys64/{name}\n", encoding="utf-8")
+                    f"{inventory}{digest} {len(left_out[name])} msys64/{name}\n", encoding="utf-8", newline="\n")
+                record["bundle"] = {**bundle, "file_count": bundle["file_count"] + 1,
+                                    "unpacked_bytes": bundle["unpacked_bytes"] + len(left_out[name])}
+                (dest / "installed.json").write_text(json.dumps(record), encoding="utf-8")
                 with self.assertRaisesRegex(PrerequisiteFetchError,
                                             f"BUNDLE_INVALID: msys64/{re.escape(name)} is not a file the bundle ships"):
                     verify_bundle(manifest, dest)
-
-    def test_bundle_dll_records_name_exactly_the_dlls_it_carries(self) -> None:
-        # tools/package_notices.py reads a DLL's package version from these records (#3450).
-        plugin = "ucrt64/lib/bfd-plugins/liblto_plugin.dll"
-        manifest = self.bundle_manifest(msys_members={
-            **REQUIRED_TOOLS, "ucrt64/bin/libgcc_s_seh-1.dll": b"runtime\n", plugin: b"plugin\n"})
-        dest = self.root / "records"
-        stage_bundle(manifest, dest, self.root / "cache", allow_http=True)
-        record = json.loads((dest / "installed.json").read_text(encoding="utf-8"))
-        dlls = record["installed"]["mingw-w64-ucrt-x86_64-gcc"]["package"]["dlls"]
-        self.assertEqual(sorted(dlls), ["ucrt64/bin/libgcc_s_seh-1.dll",
-                                        "ucrt64/lib/gcc/x86_64-w64-mingw32/1.0/liblto_plugin.dll"])
-        del dlls["ucrt64/bin/libgcc_s_seh-1.dll"]
+                added.unlink()
+        (dest / "bundle-inventory.txt").write_text(inventory, encoding="utf-8", newline="\n")
+        del dlls["ucrt64/bin/libwinpthread-1.dll"]
+        record["bundle"] = bundle
         (dest / "installed.json").write_text(json.dumps(record), encoding="utf-8")
         with self.assertRaisesRegex(PrerequisiteFetchError, "BUNDLE_INVALID: no package record names "
-                                                            "msys64/ucrt64/bin/libgcc_s_seh-1.dll"):
+                                                            "msys64/ucrt64/bin/libwinpthread-1.dll"):
             verify_bundle(manifest, dest)
+
+    def test_a_finished_bundle_without_a_file_a_build_needs_is_refused(self) -> None:
+        # Its inventory and its record agree with it, so only the list of needed files can tell (#5987).
+        for number, name in enumerate(REQUIRED_TOOLS):
+            with self.subTest(name=name):
+                manifest = self.bundle_manifest(msys_members={k: v for k, v in REQUIRED_TOOLS.items() if k != name})
+                dest = self.root / f"finished-{number}"
+                stage_bundle(manifest, dest, self.root / f"cache-{number}", allow_http=True, required_files=())
+                with self.assertRaisesRegex(PrerequisiteFetchError, "BUNDLE_INCOMPLETE: the bundle does not hold "
+                                                                    f".*/{re.escape(name.rpartition('/')[2])}"):
+                    verify_bundle(manifest, dest)
+
+    def test_a_program_or_header_whose_needs_cannot_be_read_is_refused(self) -> None:
+        # Guessing here would leave out a file and stop every game build (#5997).
+        for name, data, reason in (
+            ("ucrt64/bin/gcc.exe", b"not a program\n", "BUNDLE_PROGRAM_UNREADABLE: .*gcc.exe"),
+            ("ucrt64/include/stdio.h", b"#include NK_HEADER\n",
+             "BUNDLE_HEADER_UNKNOWN: msys64/ucrt64/include/stdio.h includes the file NK_HEADER names"),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(PrerequisiteFetchError, reason):
+                stage_bundle(self.bundle_manifest(msys_members={**REQUIRED_TOOLS, name: data}),
+                             self.root / Path(name).stem, self.root / f"cache-{Path(name).stem}", allow_http=True)
 
     def test_bundle_notices_name_the_pinned_source_of_every_artifact(self) -> None:
         manifest = self.bundle_manifest()

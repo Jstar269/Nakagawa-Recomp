@@ -455,8 +455,10 @@ def parse_pe_imports(binary_path: Path) -> list[str]:
             if import_size != 0:
                 raise _pe_import_failure(binary_path, "empty import RVA has a nonzero size")
             return []
-        if import_size < 20 or import_size % 20:
-            raise _pe_import_failure(binary_path, "import table size is not a descriptor span")
+        # GNU ld records the size of the whole import section here, names and lookup tables included, so the
+        # table ends at its empty descriptor, not at a multiple of 20 (#5997).
+        if import_size < 20:
+            raise _pe_import_failure(binary_path, "import table size holds no descriptor")
 
         section_offset = optional_end
         sections: list[tuple[int, int, int, int]] = []
