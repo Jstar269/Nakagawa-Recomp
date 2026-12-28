@@ -31558,7 +31558,7 @@ static void test_remove_tools_waits_for_package_build(void) {
                   "A package build you cancelled has not stopped yet, so it may still be "
                   "using the build tools. Wait a moment, then try again. If it does not "
                   "stop, end process 4242 in your system's task manager or restart the "
-                  "computer, then remove the build tools.") == 0);
+                  "device, then remove the build tools.") == 0);
     assert(app->last_error.return_view == VIEW_SETTINGS);
     assert(!app->settings_notice[0]);
     assert(app->build_session.stop_pending);
