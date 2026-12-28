@@ -414,10 +414,10 @@ static bool slh_verify_parts(const uint8_t *sig, size_t sig_length, const uint8_
                              const uint8_t pub[NK_SLHDSA_PUBLIC_KEY_BYTES]) {
     static const uint8_t zeros[64 - SLH_N] = {0};
     const uint8_t *pk_seed = pub;
-    const uint8_t *pk_root = pub + SLH_N;
+    const uint8_t *pk_root;
     const uint8_t *r = sig;
-    const uint8_t *sig_fors = sig + SLH_N;
-    const uint8_t *sig_ht = sig + SLH_N + SLH_FORS_BYTES;
+    const uint8_t *sig_fors;
+    const uint8_t *sig_ht;
     SlhContext context;
     NkSha256 sha;
     uint8_t inner[32];
@@ -434,6 +434,10 @@ static bool slh_verify_parts(const uint8_t *sig, size_t sig_length, const uint8_
         (m1 == NULL && m1_length != 0u) || (m2 == NULL && m2_length != 0u)) {
         return false;
     }
+    /* After the check: a refused call may pass a null signature or key. */
+    pk_root = pub + SLH_N;
+    sig_fors = sig + SLH_N;
+    sig_ht = sig + SLH_N + SLH_FORS_BYTES;
     /* H_msg(R, PK.seed, PK.root, M') = MGF1-SHA-256(R || PK.seed ||
        SHA-256(R || PK.seed || PK.root || M'), m), M' = 0x00 || |ctx| || ctx || M. */
     prefix[0] = 0;
