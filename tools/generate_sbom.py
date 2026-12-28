@@ -799,6 +799,20 @@ def resolve_shipped_dlls(
     return [shipped[k] for k in sorted(shipped)]
 
 
+def media_left_out(manifest_data: dict[str, Any], package_dir: Path) -> set[str]:
+    """The ids of the release manifest's pictures and clips that a finished package leaves out (#5987).
+
+    ``package_dir`` is the package's ``bin/``; the media are under ``docs/media`` in the ``source/``
+    beside it. A folder without that ``source/`` is no finished package, so nothing counts as left out.
+    """
+    source = package_dir.resolve().parent / "source"
+    if not source.is_dir():
+        return set()
+    return {component["id"] for component in manifest_data.get("components", [])
+            if str(component.get("source_path", "")).startswith("docs/media/")
+            and not (source / component["source_path"]).is_file()}
+
+
 class RuntimeBindingError(Exception):
     """The package's runtime manifest and the SBOM's binary inventory disagree (#324)."""
 
@@ -1215,7 +1229,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--package-dir", type=Path,
         help=("The package's bin/ folder: shipped DLLs, notices and runtime-manifest.json, whose "
-              "SHA-256 of every executable and DLL the SBOMs carry (checked against the files first)"),
+              "SHA-256 of every executable and DLL the SBOMs carry (checked against the files first). "
+              "A picture or clip that the source/ beside it leaves out is not listed"),
     )
     args = parser.parse_args(argv)
     if not args.manifest.is_file():
@@ -1251,6 +1266,9 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeBindingError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
+        absent = media_left_out(manifest_data, args.package_dir)
+        manifest_data = {**manifest_data, "components": [
+            component for component in manifest_data.get("components", []) if component.get("id") not in absent]}
     try:
         spdx23_doc = generate_spdx23(
             manifest_data, py_packages, lock_files=parsed["lock_files"],
