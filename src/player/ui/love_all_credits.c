@@ -135,6 +135,8 @@ const LoveAllCredit g_love_all_credits[] = {
      NULL},
     {LOVE_ALL_ENTRY, "Noto Sans JP",
      "Google; upstream copyright notice credits Adobe"},
+    {LOVE_ALL_ENTRY, "Noto Sans KR",
+     "Google; upstream copyright notice credits Adobe"},
     {LOVE_ALL_DEDICATION, "Dedicated to Blitzen",
      NULL},
 };

@@ -108,7 +108,9 @@ void nk_ui_vk_set_scale(NkUiVk *vk, float density);
    Text, images and waves are drawn as the SDL_Renderer backend draws them: a
    glyph atlas filled through the NkUiTextBackend, image textures cached by
    NkUiImage.serial (and drawn size, when shrunk), the waves through the CPU
-   reference at a third of their size. An image whose texture cannot be made is
+   reference at a third of their size. A glyph whose raster call returned false
+   is left out and tried again some prepares later; one that returned true with
+   no pixels is blank and not asked for again. An image whose texture cannot be made is
    left out and counted, not an error; other custom commands are skipped and
    counted. */
 /* The draw-list elements a caller needs evidence of (prepare_tracked). Each

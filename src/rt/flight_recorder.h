@@ -208,7 +208,30 @@ enum {
      * the user's file, from 1, arg1 the decoded picture it starts at, arg2 the decoder's guest
      * address. Its words are never recorded. */
     SR_FLIGHT_KIND_MEDIA_CAPTION = 37u,
-    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_MEDIA_CAPTION
+    /* "Mark a problem here" on the pause menu (gui.c pause_mark_write, #3404), recorded in the
+     * present class: the person says the frame shown, or the sound with it, is wrong. arg0 is what
+     * went wrong (SR_FLIGHT_MARK_*), arg1 the VBLANK count, arg2 the host milliseconds since the
+     * run started (its low 32 bits) and arg3 the play mode (0 Authentic, 1 Enhanced, 2 Ace). The
+     * game is paused, so the event changes nothing the guest sees. */
+    SR_FLIGHT_KIND_PROBLEM_MARK = 38u,
+    /* The graphics device was lost (present class, #5857); arg0 numbers the loss, and arg1
+     * is SR_FLIGHT_GRAPHICS_*. */
+    SR_FLIGHT_KIND_GRAPHICS_LOST = 39u,
+    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_GRAPHICS_LOST
+};
+
+enum {
+    SR_FLIGHT_MARK_AUDIO = 1u,
+    SR_FLIGHT_MARK_VIDEO = 2u,
+    SR_FLIGHT_MARK_INPUT = 3u,
+    SR_FLIGHT_MARK_OTHER = 4u
+};
+
+/* arg1 of SR_FLIGHT_KIND_GRAPHICS_LOST. */
+enum {
+    SR_FLIGHT_GRAPHICS_LOST = 0u,
+    SR_FLIGHT_GRAPHICS_RESTARTED = 1u,
+    SR_FLIGHT_GRAPHICS_GIVEN_UP = 2u
 };
 
 enum { SR_FLIGHT_WATCH_KNOWN = 1u << 8 };

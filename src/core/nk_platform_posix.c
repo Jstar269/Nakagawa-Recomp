@@ -27,6 +27,7 @@
 #include "nk_launch.h"
 #endif
 #include "nk_data_migrate.h"
+#include "nk_shared_helpers.h"
 #include "nk_types.h"
 #include <fcntl.h>
 #include <limits.h>
@@ -56,6 +57,9 @@
 #include <dlfcn.h>         /* dynamic lookup of libiconv and CoreFoundation */
 #include <iconv.h>         /* CP932 -> UTF-8 for APFS filenames */
 #include <mach-o/dyld.h>   /* _NSGetExecutablePath: nk_platform_get_executable_path */
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/prctl.h>     /* PR_SET_PDEATHSIG: a game ends with its launcher */
 #endif
 /* renameat2's flag (linux/fs.h), named here so no kernel header is needed. */
 #define NK_RENAME_NOREPLACE 1u
@@ -887,8 +891,10 @@ typedef struct {
     bool ok;
 } TreeTallyWalk;
 
+/* A sum past 64 bits fails the walk: every total made of these names then fits too. */
 static bool tree_tally_add(NkTreeTally *tally, const NkTreeName *name) {
     if (tally->stop && tally->stop(tally->stop_ctx)) return false;
+    if (name->bytes > UINT64_MAX - tally->name_bytes) return false;
     if (tally->count == tally->capacity) {
         size_t capacity = tally->capacity ? tally->capacity * 2u : 256u;
         NkTreeName *grown = (NkTreeName *)realloc(tally->names, capacity * sizeof(*grown));
@@ -942,6 +948,12 @@ bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *sk
     kind = nk_platform_inspect_entry(path, &size);
     if (kind == NK_ENTRY_FILE) {
         NkTreeName name = {0u, 0u, 0u, size, 0u, walk};
+        struct stat st;
+        if (tally->want_links && lstat(path, &st) == 0) {
+            name.volume = (uint64_t)st.st_dev;
+            name.id_low = (uint64_t)st.st_ino;
+            name.links = st.st_nlink > UINT32_MAX ? UINT32_MAX : (uint32_t)st.st_nlink;
+        }
         ok = tree_tally_add(tally, &name);
     } else if (kind == NK_ENTRY_DIRECTORY) {
         TreeTallyWalk w;
@@ -1058,6 +1070,39 @@ bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
     return true;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static char s_test_broken_listing[256];
+
+void nk_platform_test_break_listing(const char *folder_name) {
+    snprintf(s_test_broken_listing, sizeof(s_test_broken_listing), "%s",
+             folder_name ? folder_name : "");
+}
+
+static bool test_listing_breaks(const char *dir, size_t listed) {
+    const char *name = strrchr(dir, '/');
+    return listed && s_test_broken_listing[0] && name && !strcmp(name + 1, s_test_broken_listing);
+}
+#endif
+
+/* The next entry but "." and "..", or NULL: at the end with errno 0, or with the read error. */
+static struct dirent *listing_next(DIR *handle, const char *dir, size_t *listed) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (test_listing_breaks(dir, *listed)) {
+        errno = EIO;
+        return NULL;
+    }
+#else
+    (void)dir;
+#endif
+    struct dirent *item;
+    do {
+        errno = 0;
+        item = readdir(handle);
+    } while (item && (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0));
+    if (item) ++*listed;
+    return item;
+}
+
 /* Count or report skipped entries only for strict walks. */
 static bool posix_list_dir(const char *dir, NkDirEntryFn fn, void *ctx, size_t *skipped,
                           NkDirFileFn skipped_name) {
@@ -1066,15 +1111,13 @@ static bool posix_list_dir(const char *dir, NkDirEntryFn fn, void *ctx, size_t *
     DIR *handle = opendir(dir);
     if (!handle) return false;
     bool ok = true;
-    struct dirent *item;
+    size_t listed = 0u;
     for (;;) {
-        errno = 0;
-        item = readdir(handle);
+        struct dirent *item = listing_next(handle, dir, &listed);
         if (!item) {
             if ((skipped || skipped_name) && errno != 0) ok = false;
             break;
         }
-        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) continue;
         char path[4096];
         int written = snprintf(path, sizeof(path), "%s/%s", dir, item->d_name);
         struct stat st;
@@ -1106,21 +1149,24 @@ bool nk_platform_list_dir_report_skipped(const char *dir, NkDirEntryFn fn,
     return skipped_name && posix_list_dir(dir, fn, ctx, NULL, skipped_name);
 }
 
-/* The lstat the listing makes for each entry also gives its size and identity. */
+static uint64_t listing_stamp(const struct timespec *at) {
+    return (uint64_t)at->tv_sec * 1000000000u + (uint64_t)at->tv_nsec;
+}
+
+/* The lstat the listing makes for each entry also gives its size, identity and times. */
 bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
                                 void *ctx) {
     if (!dir || !*dir || !fn || !skipped_name) return false;
     DIR *handle = opendir(dir);
     if (!handle) return false;
     bool ok = true;
+    size_t listed = 0u;
     for (;;) {
-        errno = 0;
-        struct dirent *item = readdir(handle);
+        struct dirent *item = listing_next(handle, dir, &listed);
         if (!item) {
             if (errno != 0) ok = false;
             break;
         }
-        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) continue;
         char path[4096];
         struct stat st;
         NkDirSizedEntry entry;
@@ -1134,6 +1180,13 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
             entry.volume = (uint64_t)st.st_dev;
             entry.id_low = (uint64_t)st.st_ino;
             entry.links = st.st_nlink > UINT32_MAX ? UINT32_MAX : (uint32_t)st.st_nlink;
+#if defined(__APPLE__)
+            entry.written = listing_stamp(&st.st_mtimespec);
+            entry.changed = listing_stamp(&st.st_ctimespec);
+#else
+            entry.written = listing_stamp(&st.st_mtim);
+            entry.changed = listing_stamp(&st.st_ctim);
+#endif
         } else if (sized && S_ISDIR(st.st_mode)) {
             entry.kind = NK_DIR_ENTRY_DIR;
         } else if (sized && S_ISLNK(st.st_mode)) {
@@ -2306,10 +2359,16 @@ static bool posix_child_spawn(
     NkProcessPriority priority,
     int inherited_lock_fd,
     int input_fd,
+    bool ends_with_launcher,
     NkProcessHandle *out_process
 ) {
     if (!executable_path || !out_process) return false;
     memset(out_process, 0, sizeof(*out_process));
+#if defined(__linux__) && !defined(__ANDROID__)
+    const pid_t launcher = getpid();
+#else
+    (void)ends_with_launcher;
+#endif
 
     /* The log, the input and the status pipe all reach the child above the standard
        descriptors (posix_fd_above_standard), so moving one onto 0, 1 or 2 never replaces
@@ -2359,6 +2418,14 @@ static bool posix_child_spawn(
             posix_child_fail(status_pipe[1]);
         /* Child process: establish own process group to allow tree-wide signals */
         (void)setpgid(0, 0);
+#if defined(__linux__) && !defined(__ANDROID__)
+        /* A game ends with its launcher (posix_game_spawn). The signal is kept across exec.
+           A launcher that went between the fork and here is not there to be told of. */
+        if (ends_with_launcher) {
+            (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+            if (getppid() != launcher) _exit(127);
+        }
+#endif
 
         /* The signal mask and ignored dispositions survive exec. The spawning thread may
            block SIGTERM and the other asynchronous signals (SDL's threads do, and the player
@@ -2516,13 +2583,15 @@ static bool posix_child_priority(const NkProcessHandle *process, NkProcessPriori
     return true;
 }
 
+static bool posix_child_force_again(NkProcessHandle *process, pid_t pid);
+
 static bool posix_child_is_running(NkProcessHandle *process) {
     if (!process || !process->is_active) return false;
     pid_t pid = (pid_t)(intptr_t)process->native_handle;
     int status = 0;
     pid_t res = waitpid(pid, &status, WNOHANG);
     if (res == 0) {
-        return true;
+        return !posix_child_force_again(process, pid);
     }
     /* This call just reaped the child, so it is the only chance to read the
        exit status: a second waitpid fails with ECHILD. Cache it so a following
@@ -2621,25 +2690,326 @@ static int posix_child_wait(NkProcessHandle *process, int timeout_ms) {
    thread calling Stop does not visibly hang. */
 #define NK_TERM_GRACE_MS 2000
 #define NK_KILL_GRACE_MS 1000
+#define NK_KILL_SETTLE_MS 100
+
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+static int s_test_unstoppable;
+
+void nk_platform_test_set_unstoppable(int process_id) {
+    s_test_unstoppable = process_id;
+}
+#endif
+
+/* Whether a test has named this child as one the host does not end (nk_platform.h). */
+static bool posix_child_end_left_out(pid_t pid) {
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+    return s_test_unstoppable > 0 && (pid_t)s_test_unstoppable == pid;
+#else
+    (void)pid;
+    return false;
+#endif
+}
+
+static uint64_t posix_monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0u;
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+}
+
+/* ---- What a stop reaches ---------------------------------------------------------------------
+ *
+ * A stop asks first (SIGTERM, then SIGCONT, so that a stopped program can act on it) and forces
+ * NK_TERM_GRACE_MS later (SIGKILL). Both go to
+ *   - the child's process group, which the spawn gave it and which what it starts inherits;
+ *   - the child itself when it has left that group;
+ *   - on Linux and Android, the processes the child started, and theirs, that have left the
+ *     group: found by their parent links in /proc before the first signal, while those links
+ *     exist, and again before the forced one.
+ * A program that traces the child and is one of those processes ends with them, and with it
+ * what it held back of the child's end. One that is not (somebody's debugger) keeps the ended
+ * child from being reaped; that child counts as ended (posix_child_ended_unreaped).
+ *
+ * Whose number it is. A child that waitpid has not reaped keeps its number, so a signal to it
+ * or to the group it leads reaches nobody else. Once it is reaped the number can be given out
+ * again; its group is then signalled only while no process has the number, because a group in
+ * use keeps its number from being given out, so a process that has it is another program
+ * (posix_group_left_behind). A process found in /proc is its number and its start time
+ * together. Where the system has pidfds it is held by one from then on (Linux 5.3; not asked
+ * for on Android, where an older seccomp filter ends the process that asks); elsewhere the
+ * start time is read again before each signal. */
+
+#if defined(__linux__)
+/* One process as /proc/<pid>/stat describes it. */
+typedef struct {
+    pid_t pid, parent, group;
+    char state;                 /* 'Z': ended, and waiting for its end to be taken */
+    long threads;
+    unsigned long long start;   /* clock ticks since boot */
+} PosixProcStat;
+
+static bool posix_proc_stat(pid_t pid, PosixProcStat *out) {
+    char path[48], text[1024];
+    (void)snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t length = 0;
+    for (;;) {
+        ssize_t got = read(fd, text + length, sizeof(text) - 1u - length);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        length += (size_t)got;
+        if (length == sizeof(text) - 1u) break;
+    }
+    close(fd);
+    text[length] = '\0';
+    /* The program's name, in brackets, may hold spaces and brackets of its own: the fields
+       that follow start after the last ')'. They are the state (3), the parent (4), the
+       process group (5), the thread count (20) and the start time (22). */
+    const char *rest = strrchr(text, ')');
+    long parent = 0, group = 0;
+    if (!rest ||
+        sscanf(rest + 1, " %c %ld %ld %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s "
+                         "%ld %*s %llu",
+               &out->state, &parent, &group, &out->threads, &out->start) != 5) {
+        return false;
+    }
+    out->pid = pid;
+    out->parent = (pid_t)parent;
+    out->group = (pid_t)group;
+    return true;
+}
+#endif
+
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SYS_pidfd_open) && \
+    defined(SYS_pidfd_send_signal)
+#define NK_POSIX_HAS_PIDFD 1
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+static bool s_test_no_pidfd;
+
+void nk_platform_test_set_no_pidfd(bool none) {
+    s_test_no_pidfd = none;
+}
+#endif
+
+/* A descriptor that is this one process whatever becomes of its number, closed on exec by the
+   call itself; -1 where the system has none (ENOSYS before Linux 5.3, or a sandbox's answer). */
+static int posix_pidfd_open(pid_t pid) {
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+    if (s_test_no_pidfd) {
+        errno = ENOSYS;
+        return -1;
+    }
+#endif
+    return (int)syscall(SYS_pidfd_open, pid, 0);
+}
+
+static int posix_pidfd_signal(int fd, int sig) {
+    return (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0);
+}
+#elif defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+void nk_platform_test_set_no_pidfd(bool none) {
+    (void)none;
+}
+#endif
+
+/* A process the child started, or one of theirs, outside the child's process group. */
+typedef struct {
+    pid_t pid;
+    unsigned long long start;
+    int fd;   /* its pidfd, or -1 */
+} PosixKin;
+
+typedef struct {
+    PosixKin *items;
+    size_t count;
+} PosixKinList;
+
+static void posix_kin_free(PosixKinList *kin) {
+    for (size_t i = 0; i < kin->count; i++) {
+        if (kin->items[i].fd >= 0) close(kin->items[i].fd);
+    }
+    free(kin->items);
+    kin->items = NULL;
+    kin->count = 0;
+}
+
+/* Fills `kin` with the processes `root` started, and theirs, that are outside its process
+   group: the group's signal does not reach them. Empty where there is no /proc to ask (macOS)
+   or no memory. One pass over /proc, so only a stop that waits anyway calls it. */
+static void posix_child_kin(pid_t root, PosixKinList *kin) {
+    kin->items = NULL;
+    kin->count = 0;
+#if defined(__linux__)
+    DIR *dir = opendir("/proc");
+    if (!dir) return;
+    PosixProcStat *all = NULL;
+    size_t count = 0, capacity = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        char *end = NULL;
+        if (entry->d_name[0] < '1' || entry->d_name[0] > '9') continue;
+        long number = strtol(entry->d_name, &end, 10);
+        if (*end != '\0' || number <= 0) continue;
+        if (count == capacity) {
+            size_t wider = capacity ? capacity * 2u : 256u;
+            PosixProcStat *grown = (PosixProcStat *)realloc(all, wider * sizeof(*all));
+            if (!grown) break;
+            all = grown;
+            capacity = wider;
+        }
+        if (posix_proc_stat((pid_t)number, &all[count])) count++;
+    }
+    closedir(dir);
+    bool *below = count ? (bool *)calloc(count, sizeof(*below)) : NULL;
+    size_t outside = 0;
+    for (bool grew = below != NULL; grew;) {
+        grew = false;
+        for (size_t i = 0; i < count; i++) {
+            if (below[i] || all[i].pid == root) continue;
+            bool child = all[i].parent == root;
+            for (size_t j = 0; !child && j < count; j++) {
+                child = below[j] && all[j].pid == all[i].parent;
+            }
+            if (!child) continue;
+            below[i] = true;
+            grew = true;
+            if (all[i].group != root) outside++;
+        }
+    }
+    if (outside) kin->items = (PosixKin *)calloc(outside, sizeof(*kin->items));
+    for (size_t i = 0; kin->items && i < count; i++) {
+        if (!below[i] || all[i].group == root) continue;
+        PosixKin *one = &kin->items[kin->count];
+        one->pid = all[i].pid;
+        one->start = all[i].start;
+        one->fd = -1;
+#if defined(NK_POSIX_HAS_PIDFD)
+        /* Held from here on, once it is seen to be the process that was listed. */
+        PosixProcStat now;
+        one->fd = posix_pidfd_open(one->pid);
+        if (one->fd >= 0 && !(posix_proc_stat(one->pid, &now) && now.start == one->start)) {
+            close(one->fd);
+            continue;
+        }
+#endif
+        kin->count++;
+    }
+    free(below);
+    free(all);
+#else
+    (void)root;
+#endif
+}
+
+static void posix_kin_signal(const PosixKinList *kin, int sig) {
+    for (size_t i = 0; i < kin->count; i++) {
+        const PosixKin *one = &kin->items[i];
+#if defined(NK_POSIX_HAS_PIDFD)
+        if (one->fd >= 0) {
+            (void)posix_pidfd_signal(one->fd, sig);
+            continue;
+        }
+#endif
+#if defined(__linux__)
+        PosixProcStat now;
+        if (posix_proc_stat(one->pid, &now) && now.start == one->start) (void)kill(one->pid, sig);
+#else
+        (void)one;
+        (void)sig;
+#endif
+    }
+}
+
+/* One signal to a child that is not reaped: to its group, and to the child itself when it has
+   left that group. SIGKILL goes to both always; no process sees it twice. True when one of
+   them took it; *refused gets the reason of a refusal other than "no such process". */
+static bool posix_child_signal(pid_t pid, int sig, int *refused) {
+    bool taken = false;
+    if (kill(-pid, sig) == 0) taken = true;
+    else if (errno != ESRCH) *refused = errno;
+    if (sig == SIGKILL || getpgid(pid) != pid) {
+        if (kill(pid, sig) == 0) taken = true;
+        else if (errno != ESRCH) *refused = errno;
+    }
+    return taken;
+}
+
+/* Whether a reaped child's process group still has members (see "Whose number it is"). */
+static bool posix_group_left_behind(pid_t pid) {
+    if (kill(pid, 0) == 0 || errno != ESRCH) return false;
+    return kill(-pid, 0) == 0;
+}
+
+/* A stopped child that has ended, though waitpid still answers "running" for it: a program
+   that traces it (a debugger, a crash reporter) has not taken its end yet, and until it does
+   the end is kept from the parent. Everything of the child is gone by then, its memory and
+   its open files, the stick's lock with them, so it counts as ended, without an exit status,
+   as a child a signal ended. True when the child is ended now, whichever way. */
+static bool posix_child_ended_unreaped(NkProcessHandle *process, pid_t pid) {
+#if defined(__linux__)
+    PosixProcStat now;
+    /* A main thread that ended before the program's other threads reads 'Z' too. */
+    if (!posix_proc_stat(pid, &now) || now.state != 'Z' || now.threads > 1) return false;
+    (void)posix_child_wait(process, 0);   /* it may be reaped by now, with its real status */
+    if (!process->is_active) return true;
+    fprintf(stderr, "[PLATFORM] process %ld has ended; the program that traces it has not "
+                    "taken its end yet\n", (long)pid);
+    process->cached_exit_code = -1;
+    process->has_cached_exit = true;
+    process->is_active = false;
+    return true;
+#else
+    (void)process;
+    (void)pid;
+    return false;
+#endif
+}
+
+/* The forced close again, for a child that was asked to end and that the look just before
+   this call still saw: waitpid answered 0 for it, so it is not reaped and its number is still
+   its own. About once a second, and never with a wait or a pass over /proc (nk_platform.h).
+   True when the child turned out to have ended. */
+static bool posix_child_force_again(NkProcessHandle *process, pid_t pid) {
+    if (!process->stop_requested || pid <= 0) return false;
+    const uint64_t now = posix_monotonic_ms();
+    if (now - process->stop_forced_ms < NK_PLATFORM_FORCE_AGAIN_MS) return false;
+    process->stop_forced_ms = now;
+    if (posix_child_end_left_out(pid)) return false;
+    int refused = 0;
+    (void)posix_child_signal(pid, SIGKILL, &refused);
+    return posix_child_ended_unreaped(process, pid);
+}
 
 static void posix_child_terminate(NkProcessHandle *process) {
     if (!process) return;
-    pid_t pid = (pid_t)process->process_id;
-    if (pid <= 0) {
-        pid = (pid_t)(intptr_t)process->native_handle;
-    }
+    /* A child that is not reaped is waited for by this number, so it is the child's own. */
+    pid_t pid = process->is_active ? (pid_t)(intptr_t)process->native_handle : 0;
+    if (pid <= 0) pid = (pid_t)process->process_id;
+    if (pid <= 0) pid = (pid_t)(intptr_t)process->native_handle;
     if (pid <= 0) return;
-    if (!process->is_active && kill(-pid, 0) != 0) return;
-
-    if (kill(-pid, SIGTERM) != 0 && errno != ESRCH) {
-        /* The host refused the signal (EPERM from a sandbox or a policy), so the child was
-           not seen to end. is_active stays as it was, as a timeout leaves it: clearing it
-           here reported a build that may still be running as ended, and its caller dropped
-           the handle and the guard on the build tools with it (#4613). */
-        int saved = errno;
-        fprintf(stderr, "[PLATFORM] PROCESS_STOP_REFUSED: process %ld was not stopped: %s\n",
-                (long)pid, strerror(saved));
+    const bool left_out = posix_child_end_left_out(pid);
+    if (!process->is_active) {
+        /* Reaped before the stop: only what it left behind in its group can still run. */
+        if (!left_out && posix_group_left_behind(pid)) {
+            (void)kill(-pid, SIGTERM);
+            (void)kill(-pid, SIGKILL);
+        }
         return;
+    }
+    /* From here on a look that still sees the child forces its end again. */
+    process->stop_requested = true;
+    process->stop_forced_ms = posix_monotonic_ms();
+
+    PosixKinList kin = { NULL, 0 }, late = { NULL, 0 };
+    int refused = 0, unused = 0;
+    bool taken = false;
+    if (!left_out) {
+        posix_child_kin(pid, &kin);
+        taken = posix_child_signal(pid, SIGTERM, &refused);
+        posix_kin_signal(&kin, SIGTERM);
+        /* A stopped program acts on SIGTERM only once it is continued. */
+        (void)posix_child_signal(pid, SIGCONT, &unused);
+        posix_kin_signal(&kin, SIGCONT);
     }
 
     /* SIGTERM is a request, not an outcome. Marking the child inactive right
@@ -2648,18 +3018,45 @@ static void posix_child_terminate(NkProcessHandle *process) {
        a runtime that delays or ignores SIGTERM still running while the UI
        reported it stopped. Reap it, and escalate if it will not go.
        posix_child_wait leaves is_active true on a timeout and clears
-       it once the child is reaped, which is what distinguishes the two. */
+       it once the child is reaped, which is what distinguishes the two.
+       A refused SIGTERM (EPERM from a sandbox or a policy) gets the same time: the forced
+       close is no earlier for it than for any other child, and it is tried all the same. */
     posix_child_wait(process, NK_TERM_GRACE_MS);
-    if (process->is_active || kill(-pid, 0) == 0) {
-        kill(-pid, SIGKILL);
+    if (!left_out) {
         if (process->is_active) {
-            posix_child_wait(process, NK_KILL_GRACE_MS);
+            posix_child_kin(pid, &late);   /* what it started meanwhile */
+            if (posix_child_signal(pid, SIGKILL, &refused)) taken = true;
+        } else if (posix_group_left_behind(pid)) {
+            (void)kill(-pid, SIGKILL);
+        }
+        posix_kin_signal(&kin, SIGKILL);
+        posix_kin_signal(&late, SIGKILL);
+    }
+    if (process->is_active) {
+        if (!left_out && !taken && refused != 0) {
+            /* The host refused every signal, so the child was not seen to end. is_active
+               stays as it was, as a timeout leaves it: clearing it here reported a build
+               that may still be running as ended, and its caller dropped the handle and
+               the guard on the build tools with it (#4613). */
+            fprintf(stderr, "[PLATFORM] PROCESS_STOP_REFUSED: process %ld was not stopped: %s\n",
+                    (long)pid, strerror(refused));
+        } else {
+            /* A killed child is reaped within milliseconds. One that is not may have ended
+               under a trace, which the rest of the wait would not show. */
+            posix_child_wait(process, NK_KILL_SETTLE_MS);
+            if (process->is_active && (left_out || !posix_child_ended_unreaped(process, pid))) {
+                posix_child_wait(process, NK_KILL_GRACE_MS - NK_KILL_SETTLE_MS);
+            }
         }
     }
+    if (process->is_active && !left_out) (void)posix_child_ended_unreaped(process, pid);
+    posix_kin_free(&kin);
+    posix_kin_free(&late);
     /* is_active stays as the waits left it: true when the child was not reaped, as on
-       Win32. Clearing it here reported a child that outlived the kill (one that left its
-       process group, or is stuck in the kernel) as ended, and its caller dropped the
-       handle while it ran on (#4456). */
+       Win32. Clearing it here reported a child that outlived the kill (one stuck in the
+       kernel) as ended, and its caller dropped the handle while it ran on (#4456). The next
+       forced close is a second after this one's wait, not after its signal. */
+    process->stop_forced_ms = posix_monotonic_ms();
 }
 
 static void posix_child_close(NkProcessHandle *process) {
@@ -2671,6 +3068,8 @@ static void posix_child_close(NkProcessHandle *process) {
     process->has_cached_exit = false;
     process->cached_exit_code = 0;
     process->tool_child = false;
+    process->stop_requested = false;
+    process->stop_forced_ms = 0u;
 }
 
 /* ---- Bundled tool programs (nk_platform.h) --------------------------------------------------- */
@@ -2694,11 +3093,124 @@ bool nk_platform_path_is_tool_in_dir(const char *dir, const char *path) {
 }
 
 #if !defined(__ANDROID__)
+/* ---- A game ends with its launcher -----------------------------------------------------------
+ *
+ * A game must not play on unseen once its launcher is gone, however the launcher went: closed,
+ * crashed or killed. Win32 has the kill-on-close job for that. Linux has the parent-death
+ * signal: the system sends the child SIGKILL when its parent ends (PR_SET_PDEATHSIG, prctl(2)).
+ * But "parent" there is the thread that started the child, not the process, and the player
+ * starts a game from a worker thread that ends long before the game does. So games are started
+ * from one thread of their own, which never ends: it ends only with the launcher's process,
+ * and then the system ends every game it started.
+ *
+ * The signal goes to the game itself, at once, as a job's close ends its processes at once.
+ * What the game started is ended by a stop, not by this. A launcher that closes with a game
+ * running stops the game first, the same way as before.
+ *
+ * A game that runs without the launcher's window (a shortcut, Add to Steam) is started by the
+ * player all the same, which waits for it: that player is its launcher here. Every other
+ * program the player starts is a tool (nk_platform_spawn_tool) and is not tied. macOS has no
+ * such signal and is as it was; an Android title is another app process and lives by Android's
+ * rules. */
+#if defined(__linux__)
+typedef struct {
+    const char *executable_path;
+    const char * const *argv;
+    const char * const *envp;
+    const char *working_directory;
+    const char *output_log_path;
+    int relay_fd;                /* the launcher's pipe for the game's output, or -1 */
+    int lock_fd;
+    NkProcessHandle *out_process;
+    bool started;
+    bool done;
+} PosixGameStart;
+
+static pthread_mutex_t s_game_starter_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_game_starter_wake = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t s_game_starter_done = PTHREAD_COND_INITIALIZER;
+static PosixGameStart *s_game_start;
+static bool s_game_starter_runs;
+static pthread_once_t s_game_starter_fork_once = PTHREAD_ONCE_INIT;
+
+/* A forked copy of this process has none of its threads, and may have copied the lock while
+   another thread held it: it starts over, with a thread of its own for the games it starts. */
+static void posix_game_starter_forked(void) {
+    (void)pthread_mutex_init(&s_game_starter_lock, NULL);
+    (void)pthread_cond_init(&s_game_starter_wake, NULL);
+    (void)pthread_cond_init(&s_game_starter_done, NULL);
+    s_game_start = NULL;
+    s_game_starter_runs = false;
+}
+
+static void posix_game_starter_watch_forks(void) {
+    (void)pthread_atfork(NULL, NULL, posix_game_starter_forked);
+}
+
+/* The thread games are started from. It takes no signal and has no way to end. */
+static void *posix_game_starter(void *unused) {
+    (void)unused;
+    sigset_t all;
+    (void)sigfillset(&all);
+    (void)pthread_sigmask(SIG_SETMASK, &all, NULL);
+    pthread_mutex_lock(&s_game_starter_lock);
+    for (;;) {
+        while (!s_game_start) pthread_cond_wait(&s_game_starter_wake, &s_game_starter_lock);
+        PosixGameStart *start = s_game_start;
+        start->started = posix_child_spawn(start->executable_path, start->argv, start->envp,
+                                           start->working_directory, start->output_log_path,
+                                           start->relay_fd, NK_PROCESS_PRIORITY_NORMAL,
+                                           start->lock_fd, -1, true,
+                                           start->out_process);
+        start->done = true;
+        s_game_start = NULL;
+        pthread_cond_broadcast(&s_game_starter_done);
+    }
+    return NULL;
+}
+#endif
+
+static bool posix_game_spawn(const char *executable_path, const char * const *argv,
+                             const char * const *envp, const char *working_directory,
+                             const char *output_log_path, int relay_fd, int lock_fd,
+                             NkProcessHandle *out_process) {
+#if defined(__linux__)
+    PosixGameStart start = { executable_path, argv, envp, working_directory, output_log_path,
+                             relay_fd, lock_fd, out_process, false, false };
+    (void)pthread_once(&s_game_starter_fork_once, posix_game_starter_watch_forks);
+    pthread_mutex_lock(&s_game_starter_lock);
+    if (!s_game_starter_runs) {
+        pthread_t thread;
+        pthread_attr_t detached;
+        if (pthread_attr_init(&detached) == 0) {
+            s_game_starter_runs =
+                pthread_attr_setdetachstate(&detached, PTHREAD_CREATE_DETACHED) == 0 &&
+                pthread_create(&thread, &detached, posix_game_starter, NULL) == 0;
+            (void)pthread_attr_destroy(&detached);
+        }
+    }
+    if (s_game_starter_runs) {
+        /* One start at a time; another caller's turn is over once its place is free. */
+        while (s_game_start) pthread_cond_wait(&s_game_starter_done, &s_game_starter_lock);
+        s_game_start = &start;
+        pthread_cond_signal(&s_game_starter_wake);
+        while (!start.done) pthread_cond_wait(&s_game_starter_done, &s_game_starter_lock);
+        pthread_mutex_unlock(&s_game_starter_lock);
+        return start.started;
+    }
+    pthread_mutex_unlock(&s_game_starter_lock);
+    fprintf(stderr, "[PLATFORM] GAME_NOT_TIED_TO_LAUNCHER: no thread to start the game from, so "
+                    "it would outlive a launcher that ends without stopping it\n");
+#endif
+    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+                             relay_fd, NK_PROCESS_PRIORITY_NORMAL, lock_fd, -1, false, out_process);
+}
+
 bool nk_platform_spawn_process(const char *executable_path, const char * const *argv,
                                const char * const *envp, const char *working_directory,
                                const char *output_log_path, NkProcessHandle *out_process) {
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
-                             NK_PROCESS_PRIORITY_NORMAL, -1, -1, out_process);
+    return posix_game_spawn(executable_path, argv, envp, working_directory, output_log_path, -1, -1,
+                            out_process);
 }
 
 bool nk_platform_spawn_locked_process(const char *executable_path,
@@ -2706,8 +3218,8 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                                       const char *working_directory, const char *output_log_path,
                                       const NkFileLock *lock, NkProcessHandle *out_process) {
     if (!lock || !lock->held || lock->fd < 0) return false;
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
-                             NK_PROCESS_PRIORITY_NORMAL, lock->fd, -1, out_process);
+    return posix_game_spawn(executable_path, argv, envp, working_directory, output_log_path,
+                            -1, lock->fd, out_process);
 }
 
 /* The child keeps a duplicate of the locked descriptor across exec (nk_platform.h). */
@@ -2722,7 +3234,7 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
                                            NkProcessPriority priority,
                                            NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
-                             priority, -1, -1, out_process);
+                             priority, -1, -1, false, out_process);
 }
 
 /* Every desktop program is an ordinary child, a tool included (nk_platform.h). */
@@ -2746,7 +3258,7 @@ bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *
     }
 #endif
     return posix_child_spawn(executable_path, argv, environment, NULL, output_log_path, -1,
-                             NK_PROCESS_PRIORITY_NORMAL, -1, input_fd, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, -1, input_fd, false, out_process);
 }
 
 bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char * const *argv,
@@ -2761,7 +3273,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
     }
 #endif
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
-                             priority, -1, -1, out_process);
+                             priority, -1, -1, false, out_process);
 }
 
 bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPriority *out) {
@@ -2812,11 +3324,15 @@ void nk_platform_close_process(NkProcessHandle *process) {
  * NK_ANDROID_PID_FILE when it starts and its exit status in NK_ANDROID_EXIT_FILE when it ends;
  * both are per-launch files in the cache folder. A title process that dies without recording a
  * status (killed, or a crash) reads as exit -1, as a signalled POSIX child does.
+ * Android may then give its number to another process, so the launcher takes a process for the
+ * title, and stops it, only by the name the manifest gives the title's process (#5574).
  *
  * A stop can come before that process exists, and Android may still start it later (#5952). The
  * launcher then leaves a ".stop" file beside the pid file and looks for the pid once more.
  * TitleActivity records its pid first and looks for the ".stop" file next, before it loads any
  * game code. Whichever comes second sees the other, so the title is killed or ends itself.
+ * A stop of a title that runs leaves the file too, before the kill: Android may start a killed
+ * process's activity again with the same launch, and that process then ends itself the same way.
  *
  * The app's own tool programs are the exception (nk_platform_spawn_tool). The APK ships them as
  * lib*.so files in its native library folder, the one place an app may execute from (measured on
@@ -2873,7 +3389,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
         return false;
     }
     if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
-                           priority, -1, -1, out_process)) {
+                           priority, -1, -1, false, out_process)) {
         return false;
     }
     out_process->tool_child = true;
@@ -2887,6 +3403,63 @@ static jmethodID s_android_start_title;
 static jclass s_android_animator_class;
 static jmethodID s_android_animators_enabled;
 static unsigned s_android_launch_serial;
+
+void *nk_platform_android_new_string(void *jni_env, const char *text, const char *what,
+                                     bool from_java) {
+    JNIEnv *env = (JNIEnv *)jni_env;
+    const size_t length = strlen(text);
+    size_t count = 0;
+    jchar *units = length <= INT32_MAX ? (jchar *)malloc((length + 1u) * sizeof(*units)) : NULL;
+    const bool valid = units && nk_utf8_to_utf16(text, from_java, units, length, &count);
+    jstring made = valid ? (*env)->NewString(env, units, (jsize)count) : NULL;
+    const bool refused = units && !valid;
+    if (!made) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        __android_log_print(ANDROID_LOG_ERROR, "nakagawa", "NK_JAVA_TEXT_REFUSED %s: %s", what,
+                            refused ? "not valid UTF-8" : "no memory for the Java string");
+    }
+    free(units);
+    if (!made) errno = refused ? EILSEQ : ENOMEM;
+    return made;
+}
+
+/* `count` units of a Java string as UTF-8 the caller frees; NULL when they are not valid text or
+   there is no memory. JNI's GetStringUTFChars gives Modified UTF-8, which may write a character
+   past U+FFFF as two surrogates: a path would then name another file (#5130). */
+static char *android_utf8(const jchar *units, size_t count) {
+    const size_t capacity = count * 3u + 1u;   /* a jsize of units: no overflow on 64-bit Android */
+    char *text = (char *)malloc(capacity);
+    if (text && !nk_utf16_to_utf8(units, count, text, capacity)) {
+        free(text);
+        text = NULL;
+    }
+    return text;
+}
+
+/* Sets one NAME=VALUE of the activity's environment. False after a line naming the entry by its
+   index and, when it has one, its name; never its value. */
+static bool android_import_entry(JNIEnv *env, jstring entry, int index) {
+    const size_t count = entry ? (size_t)(*env)->GetStringLength(env, entry) : 0u;
+    jchar *units = (jchar *)malloc((count + 1u) * sizeof(*units));
+    size_t eq = 0;
+    if (units && count) (*env)->GetStringRegion(env, entry, 0, (jsize)count, units);
+    while (units && eq < count && units[eq] != '=') eq++;
+    const bool named = units && eq > 0u && eq < count;
+    char *name = named ? android_utf8(units, eq) : NULL;
+    char *value = name ? android_utf8(units + eq + 1u, count - eq - 1u) : NULL;
+    const bool applied = value && setenv(name, value, 1) == 0;
+    if (!applied) {
+        __android_log_print(ANDROID_LOG_ERROR, "nakagawa", "NK_ENV_IMPORT_FAILED entry=%d%s%s: %s",
+                            index, name ? " name=" : "", name ? name : "",
+                            !units ? "no memory" : !named ? "no name before '='"
+                            : !name ? "its name is not valid text"
+                            : !value ? "its value is not valid text" : "it could not be set");
+    }
+    free(value);
+    free(name);
+    free(units);
+    return applied;
+}
 
 /* The player's libmain.so is loaded by System.loadLibrary from app code, so FindClass here sees
    the app's classes; a native thread later would not. A library loaded in a process without the
@@ -2925,25 +3498,7 @@ static bool android_import_environment(JNIEnv *env) {
             applied = false;
             continue;
         }
-        const char *text = entry ? (*env)->GetStringUTFChars(env, entry, NULL) : NULL;
-        if (entry && !text) {   /* GetStringUTFChars threw OutOfMemoryError */
-            (*env)->ExceptionClear(env);
-            __android_log_print(ANDROID_LOG_ERROR, "nakagawa", "NK_ENV_IMPORT_FAILED entry=%d", (int)i);
-            (*env)->DeleteLocalRef(env, entry);
-            applied = false;
-            continue;
-        }
-        const char *eq = text ? strchr(text, '=') : NULL;
-        if (eq && eq != text && (size_t)(eq - text) < 256u) {
-            char name[256];
-            memcpy(name, text, (size_t)(eq - text));
-            name[eq - text] = '\0';
-            if (setenv(name, eq + 1, 1) != 0) {
-                __android_log_print(ANDROID_LOG_ERROR, "nakagawa", "NK_ENV_IMPORT_FAILED entry=%d", (int)i);
-                applied = false;
-            }
-        }
-        if (text) (*env)->ReleaseStringUTFChars(env, entry, text);
+        if (!android_import_entry(env, entry, (int)i)) applied = false;
         if (entry) (*env)->DeleteLocalRef(env, entry);
     }
     (*env)->DeleteLocalRef(env, entries);
@@ -3018,32 +3573,87 @@ static bool android_launch_file(unsigned serial, const char *suffix, char *out, 
     return written > 0 && (size_t)written < out_size;
 }
 
+/* One element of android_string_array: item `index` of the list called `kind`. A variable is named
+   too, never with its value. */
+static bool android_array_put(JNIEnv *env, jobjectArray array, jsize at, const char *text,
+                              const char *kind, size_t index) {
+    char what[96];
+    const size_t name = strspn(text, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
+    const bool variable = name > 0u && name < 64u && text[name] == '=';
+    (void)snprintf(what, sizeof(what), "%s %zu%s%.*s%s", kind, index, variable ? " (" : "",
+                   variable ? (int)name : 0, text, variable ? ")" : "");
+    jstring s = (jstring)nk_platform_android_new_string(env, text, what, false);
+    if (!s) return false;
+    (*env)->SetObjectArrayElement(env, array, at, s);
+    (*env)->DeleteLocalRef(env, s);
+    return true;
+}
+
+/* The items from `skip` on, then the extras given, as a Java String[]. NULL, with no exception
+   pending and nothing for the caller to use, when any of them cannot be a Java string. */
 static jobjectArray android_string_array(JNIEnv *env, const char * const *items, size_t skip,
-                                         const char *extra1, const char *extra2) {
+                                         const char *kind, const char *extra1, const char *extra2) {
+    const char *extras[2] = { extra1, extra2 };
     size_t count = 0;
     while (items && items[count]) count++;
     size_t total = (count > skip ? count - skip : 0) + (extra1 ? 1u : 0u) + (extra2 ? 1u : 0u);
     jclass string_class = (*env)->FindClass(env, "java/lang/String");
-    if (!string_class) return NULL;
-    jobjectArray array = (*env)->NewObjectArray(env, (jsize)total, string_class, NULL);
-    (*env)->DeleteLocalRef(env, string_class);
-    if (!array) return NULL;
+    jobjectArray array = string_class
+        ? (*env)->NewObjectArray(env, (jsize)total, string_class, NULL) : NULL;
+    if (string_class) (*env)->DeleteLocalRef(env, string_class);
+    if (!array) {
+        (*env)->ExceptionClear(env);
+        return NULL;
+    }
     jsize at = 0;
-    for (size_t i = skip; i < count; i++) {
-        jstring s = (*env)->NewStringUTF(env, items[i]);
-        if (!s) return NULL;
-        (*env)->SetObjectArrayElement(env, array, at++, s);
-        (*env)->DeleteLocalRef(env, s);
+    bool ok = true;
+    for (size_t i = skip; ok && i < count; i++) {
+        ok = android_array_put(env, array, at++, items[i], kind, i);
     }
-    const char *extras[2] = { extra1, extra2 };
-    for (size_t i = 0; i < 2u; i++) {
-        if (!extras[i]) continue;
-        jstring s = (*env)->NewStringUTF(env, extras[i]);
-        if (!s) return NULL;
-        (*env)->SetObjectArrayElement(env, array, at++, s);
-        (*env)->DeleteLocalRef(env, s);
+    for (size_t i = 0; ok && i < 2u; i++) {
+        if (extras[i]) ok = android_array_put(env, array, at++, extras[i], kind, count + i);
     }
-    return array;
+    if (ok) return array;
+    (*env)->DeleteLocalRef(env, array);
+    return NULL;
+}
+
+/* LauncherActivity.startTitle with the launch as Java strings. A value that cannot be one stops
+   here, named in the log, before anything reaches Java. */
+static bool android_start_title(JNIEnv *env, const char *executable_path, const char * const *argv,
+                                const char * const *envp, const char *working_directory,
+                                const char *output_log_path, const char *pid_env,
+                                const char *exit_env) {
+    const bool has_cwd = working_directory && working_directory[0];
+    const bool has_log = output_log_path && output_log_path[0];
+    if ((*env)->PushLocalFrame(env, 64) != 0) {
+        (*env)->ExceptionClear(env);
+        return false;
+    }
+    bool ok = false;
+    jstring cwd = NULL, log = NULL;
+    jobjectArray args = NULL, environment = NULL;
+    jstring library = (jstring)nk_platform_android_new_string(env, executable_path,
+                                                              "the library path", false);
+    /* argv[0] is the program path on the desktop; SDL supplies its own argv[0]. */
+    if (library) args = android_string_array(env, argv, argv && argv[0] ? 1u : 0u, "argument", NULL, NULL);
+    if (args) environment = android_string_array(env, envp, 0u, "environment entry", pid_env, exit_env);
+    if (environment && has_cwd) {
+        cwd = (jstring)nk_platform_android_new_string(env, working_directory, "the package folder", false);
+    }
+    if (environment && has_log && (cwd || !has_cwd)) {
+        log = (jstring)nk_platform_android_new_string(env, output_log_path, "the log path", false);
+    }
+    if (environment && (cwd || !has_cwd) && (log || !has_log)) {
+        ok = (*env)->CallStaticBooleanMethod(env, s_android_launcher_class, s_android_start_title,
+                                             library, args, environment, cwd, log) == JNI_TRUE;
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            ok = false;
+        }
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return ok;
 }
 
 bool nk_platform_spawn_process(
@@ -3125,25 +3735,8 @@ bool nk_platform_spawn_process_at_priority(
         }
         attached = true;
     }
-    bool ok = false;
-    (*env)->PushLocalFrame(env, 64);
-    jstring library = (*env)->NewStringUTF(env, executable_path);
-    /* argv[0] is the program path on the desktop; SDL supplies its own argv[0]. */
-    jobjectArray args = android_string_array(env, argv, argv && argv[0] ? 1u : 0u, NULL, NULL);
-    jobjectArray environment = android_string_array(env, envp, 0u, pid_env, exit_env);
-    jstring cwd = working_directory && working_directory[0]
-        ? (*env)->NewStringUTF(env, working_directory) : NULL;
-    jstring log = output_log_path && output_log_path[0]
-        ? (*env)->NewStringUTF(env, output_log_path) : NULL;
-    if (library && args && environment) {
-        ok = (*env)->CallStaticBooleanMethod(env, s_android_launcher_class, s_android_start_title,
-                                             library, args, environment, cwd, log) == JNI_TRUE;
-    }
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-        ok = false;
-    }
-    (*env)->PopLocalFrame(env, NULL);
+    const bool ok = android_start_title(env, executable_path, argv, envp, working_directory,
+                                        output_log_path, pid_env, exit_env);
     if (attached) (*s_android_vm)->DetachCurrentThread(s_android_vm);
     if (!ok) {
         out_process->spawn_error = ECHILD;
@@ -3163,6 +3756,46 @@ static bool android_read_int(const char *path, int *out) {
     fclose(f);
     if (ok) *out = value;
     return ok;
+}
+
+/* What TitleActivity's android:process adds to the app's own process name. */
+#define ANDROID_TITLE_PROCESS ":title"
+
+/* The name Android gave a process (/proc/<who>/cmdline); "" for one that has ended and waits to
+   be reaped. False, with errno, when it cannot be read. */
+static bool android_process_name(const char *who, char *out, size_t out_size) {
+    char path[64];
+    (void)snprintf(path, sizeof(path), "/proc/%s/cmdline", who);
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    size_t length = fread(out, 1, out_size - 1u, f);
+    int read_error = ferror(f) ? errno : 0;
+    fclose(f);
+    out[length] = '\0';
+    errno = read_error;
+    return read_error == 0;
+}
+
+typedef enum {
+    ANDROID_TITLE_ENDED,     /* no such process, or its number is another process's now */
+    ANDROID_TITLE_RUNNING,
+    ANDROID_TITLE_UNKNOWN    /* a process of this app, whose name cannot be read */
+} AndroidTitleState;
+
+/* Android reuses a process number, so one that answers is the title only by its name (#5574).
+   The title has this app's user ID: a process that may not be signalled (EPERM) is another
+   app's. */
+static AndroidTitleState android_title_state(int pid) {
+    char own[256], name[256], who[16];
+    if (kill((pid_t)pid, 0) != 0) return ANDROID_TITLE_ENDED;
+    (void)snprintf(who, sizeof(who), "%d", pid);
+    if (!android_process_name(who, name, sizeof(name))) {
+        return errno == ENOENT || errno == ESRCH ? ANDROID_TITLE_ENDED : ANDROID_TITLE_UNKNOWN;
+    }
+    if (!android_process_name("self", own, sizeof(own)) || !own[0]) return ANDROID_TITLE_UNKNOWN;
+    size_t length = strlen(own);
+    return strncmp(name, own, length) == 0 && strcmp(name + length, ANDROID_TITLE_PROCESS) == 0
+        ? ANDROID_TITLE_RUNNING : ANDROID_TITLE_ENDED;
 }
 
 static bool android_learn_pid(NkProcessHandle *process) {
@@ -3200,6 +3833,12 @@ bool nk_platform_is_process_running(NkProcessHandle *process) {
     char path[NK_MAX_PATH];
     int value = 0;
     if (android_launch_file(serial, "exit", path, sizeof(path)) && android_read_int(path, &value)) {
+        /* It recorded its end, which it does last. After a stop, a process that is still
+           there all the same gets the kill too: nobody would look at it again. */
+        if (process->stop_requested && android_learn_pid(process) &&
+            android_title_state(process->process_id) == ANDROID_TITLE_RUNNING) {
+            (void)kill((pid_t)process->process_id, SIGKILL);
+        }
         process->cached_exit_code = value;
         process->has_cached_exit = true;
         process->is_active = false;
@@ -3216,9 +3855,20 @@ bool nk_platform_is_process_running(NkProcessHandle *process) {
             return false;
         }
     }
-    /* After a stop each look sends the kill, so a pid learned late is not missed. */
-    if (kill((pid_t)process->process_id, process->stop_requested ? SIGKILL : 0) == 0 ||
-        errno == EPERM) return true;
+    /* Android reuses a process number, so one that answers is the title only by its name
+       (#5574). After a stop each look sends the kill, so a pid learned late is not missed; it
+       goes to no process but the title. Android may start the activity of a killed process
+       again, in a new process and with the same launch: the ".stop" file is left first, so
+       that process ends itself before it loads the game, as one that was stopped before it
+       existed does. */
+    AndroidTitleState state = android_title_state(process->process_id);
+    if (state != ANDROID_TITLE_ENDED) {
+        if (state == ANDROID_TITLE_RUNNING && process->stop_requested) {
+            (void)android_refuse_start(process);
+            (void)kill((pid_t)process->process_id, SIGKILL);
+        }
+        return true;
+    }
     /* Gone. It may have recorded its status between the first check and now. */
     if (android_launch_file(serial, "exit", path, sizeof(path)) && android_read_int(path, &value)) {
         process->cached_exit_code = value;
@@ -3264,6 +3914,12 @@ void nk_platform_terminate_process(NkProcessHandle *process) {
     if (!process || !process->is_active) return;
     process->stop_requested = true;   /* nk_platform_is_process_running sends the kill */
     (void)nk_platform_wait_process(process, 1000);
+    if (process->is_active && process->process_id > 0 &&
+        android_title_state(process->process_id) == ANDROID_TITLE_UNKNOWN) {
+        __android_log_print(ANDROID_LOG_ERROR, "nakagawa",
+                            "TITLE_STOP_REFUSED pid=%d: could not check that this process is "
+                            "the game, so it was not stopped", process->process_id);
+    }
 }
 
 void nk_platform_close_process(NkProcessHandle *process) {
@@ -3283,6 +3939,7 @@ void nk_platform_close_process(NkProcessHandle *process) {
     process->has_cached_exit = false;
     process->cached_exit_code = 0;
     process->stop_requested = false;
+    process->stop_forced_ms = 0u;
 }
 
 /* stdout and stderr of an app process go nowhere; copy them, line by line, to the system log
@@ -3787,6 +4444,11 @@ bool nk_platform_os_error_is_held(int os_error) {
     return false;
 }
 
+bool nk_platform_os_error_is_open_elsewhere(int os_error) {
+    (void)os_error;
+    return false;
+}
+
 void nk_platform_pause(unsigned int milliseconds) {
     struct timespec left = {(time_t)(milliseconds / 1000u),
                             (long)(milliseconds % 1000u) * 1000000L};
@@ -3907,8 +4569,9 @@ bool nk_platform_spawn_relayed_process(const char *executable_path,
         free(pipe_ends);
         return false;
     }
-    bool ok = posix_child_spawn(executable_path, argv, envp, working_directory, NULL, fds[1],
-                                NK_PROCESS_PRIORITY_NORMAL, lock ? lock->fd : -1, -1, out_process);
+    /* A game, so it ends with its launcher (posix_game_spawn). */
+    bool ok = posix_game_spawn(executable_path, argv, envp, working_directory, NULL, fds[1],
+                               lock ? lock->fd : -1, out_process);
     close(fds[1]);
     if (!ok) {
         close(fds[0]);

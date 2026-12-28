@@ -178,6 +178,16 @@ else ifeq ($(CASE),kernel-misc)
 CASE_ID = 67
 else ifeq ($(CASE),sysclock-null)
 CASE_ID = 195
+# 214: #3429's NULL-output cells over more clocks (probe.c, run_sysclock_more).
+else ifeq ($(CASE),sysclock-more)
+CASE_ID = 214
+# 237: WARNING: HANGS THE PSP at its ptr-both-null call (#3429, boot 292). It is refused below
+# without SYSCLOCK_RISK_HANGS_PSP=1; never add it to a group of cases.
+else ifeq ($(CASE),sysclock-risk)
+CASE_ID = 237
+# 238: #3363's Memory Stick size and free space (probe.c, run_ms_free), read-only.
+else ifeq ($(CASE),ms-free)
+CASE_ID = 238
 else ifeq ($(CASE),vfpu-compare)
 CASE_ID = 68
 else ifeq ($(CASE),vfpu-transcendental-corpus)
@@ -439,6 +449,17 @@ CASE_ID = 192
 # context only; each cell's window saved and restored, every 256-byte granule checksummed.
 else ifeq ($(CASE),ge-transfer-mirror)
 CASE_ID = 201
+# 210: #2808's GE family cells (probe_ge_sample.c): culling, scissor, index buffers, vertex
+# formats, swizzled, wide-index and DXT textures, the drawing area's edge and the depth planes.
+else ifeq ($(CASE),ge-family)
+CASE_ID = 210
+# 215: what the family cells left open (probe_ge_sample.c): the row steps of long sloped lines, a
+# drawing region that does not start at 0, flat triangles cut by the depth planes, PRIM type 7.
+else ifeq ($(CASE),ge-family-edges)
+CASE_ID = 215
+# 217: how the corners of triangles and sprites are rounded to sixteenths of a pixel (probe_ge_sample.c).
+else ifeq ($(CASE),ge-corner-grid)
+CASE_ID = 217
 # 280: #5676 and #3311's texture cache cells (probe_ge_sample.c): when a rewritten texture, palette
 # or picture shows, in the same list and the next, and which texels stay old. Game context only.
 else ifeq ($(CASE),ge-tex-cache)
@@ -723,6 +744,11 @@ endif
 # These carry an import block in their C source or in probe_hle_harness.h, which includes the SDK's pspimport.s.
 ifneq ($(filter ge-signal-handlers hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-rtc-callback hle-thread-time-calls-sdk6 hle-unload-armed,$(CASE)),)
 CFLAGS += -Wa,-I$(shell psp-config --pspsdk-path)/include
+endif
+ifeq ($(CASE),sysclock-risk)
+ifneq ($(SYSCLOCK_RISK_HANGS_PSP),1)
+$(error CASE=sysclock-risk hangs the PSP (issue 3429, boot 292); its other results are measured. To build it anyway, set SYSCLOCK_RISK_HANGS_PSP=1)
+endif
 endif
 ifeq ($(CASE),dma-size-matrix-cell)
 ifeq ($(strip $(DMAC_SIZE_REQUEST)),)
@@ -1204,6 +1230,16 @@ OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE overlap cells: the same source as the sample-point cells, case 153.
 else ifeq ($(CASE),ge-overlap)
 TARGET = $(BUILD_DIR)/ge_overlap
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+# The GE family cells: the same source as the sample-point cells, case 210.
+else ifeq ($(CASE),ge-corner-grid)
+TARGET = $(BUILD_DIR)/ge_corner_grid
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),ge-family-edges)
+TARGET = $(BUILD_DIR)/ge_family_edges
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),ge-family)
+TARGET = $(BUILD_DIR)/ge_family
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE multi-CLUT mip cells: the same source as the sample-point cells, case 154.
 else ifeq ($(CASE),ge-clut-mip)

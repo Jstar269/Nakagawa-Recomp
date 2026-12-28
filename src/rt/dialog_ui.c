@@ -13,6 +13,7 @@
  * and questions, one press per pad sample and the cancel rule are new here.
  */
 #include "dialog_ui.h"
+#include "../ui/nk_ui_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -52,9 +53,9 @@ void savelist_overlay_open(SaveListOverlay *l, SaveListMode mode, const SaveList
 /* The question a choice must pass first, or NULL when Cross chooses at once: loading changes
  * nothing on the Memory Stick, and neither does saving to a row that holds no save. */
 static const char *savelist_question(const SaveListOverlay *l) {
-    if (l->mode == SAVELIST_MODE_DELETE) return "Delete this save data?";
+    if (l->mode == SAVELIST_MODE_DELETE) return NK_UI_STR(RUNTIME_SAVES_ASK_DELETE);
     if (l->mode == SAVELIST_MODE_SAVE && l->rows[l->cursor].exists)
-        return "Overwrite this save data?";
+        return NK_UI_STR(RUNTIME_SAVES_ASK_OVERWRITE);
     return NULL;
 }
 
@@ -161,11 +162,20 @@ int savelist_overlay_result(const SaveListOverlay *l, int *row) {
 
 static SaveListOverlay s_list;
 static int s_msg_no_cancel;      /* the open message dialog refuses Circle */
-static int s_msg_shown;          /* the current Yes/No question was presented whole */
+static int s_msg_shown;          /* the current message was presented whole */
 static uint32_t s_unseen_msg_pad; /* held before presentation, until released */
 static int s_draw_failed;        /* a present failed to draw an open dialog (#3507) */
 static uint64_t s_question;      /* sr_dialog_ui_question while a dialog waits */
-static int s_confirm_shown;      /* 1 once the current SAVELIST_OVERLAY_CONFIRM was presented */
+static int s_list_shown;         /* the list's rows or its question, whichever is up, was presented */
+static int s_shown_choice;       /* dialog_choice() at the last present that drew the dialog */
+static int s_shown_top;          /* dialog_top() at that present */
+static int s_on_window;          /* the window still shows a dialog, open or not */
+
+/* What the open dialog marks: a message's or a question's button, or the list's row. */
+static int dialog_choice(void) {
+    if (sr_msgdialog_overlay_active()) return sr_msgdialog_overlay_view()->cursor;
+    return s_list.status == SAVELIST_OVERLAY_CONFIRM ? s_list.confirm.cursor : s_list.cursor;
+}
 
 /* The open message's lines (#5931), and the hold that keeps them moving. */
 #define SCROLL_HOLD_DELAY 20     /* vblanks a direction is held before it repeats */
@@ -182,7 +192,7 @@ static void list_idle(void) {
     const uint32_t held = s_list.pad_prev;
     savelist_overlay_reset(&s_list);
     s_list.pad_prev = held;
-    s_confirm_shown = 0;
+    s_list_shown = 0;
 }
 
 int sr_dialog_ui_msg_open(const uint16_t *text, int error_mode, uint32_t error_code,
@@ -204,7 +214,7 @@ int sr_savelist_overlay_open_request(SaveListMode mode, const SaveListEntry *row
     if (s_draw_failed) return 0;
     if (!sr_msgdialog_overlay_host()) return 0;
     if (s_list.status != SAVELIST_OVERLAY_IDLE || sr_msgdialog_overlay_active()) return 0;
-    s_confirm_shown = 0;
+    s_list_shown = 0;
     savelist_overlay_open(&s_list, mode, rows, count, focus);
     s_question++;
     return s_list.status == SAVELIST_OVERLAY_OPEN;
@@ -229,8 +239,25 @@ int sr_dialog_ui_active(void) {
     return sr_msgdialog_overlay_active() || sr_savelist_overlay_active();
 }
 
-int sr_dialog_ui_msg_awaiting_draw(void) {
+static int msg_question_unseen(void) {
     return !s_msg_shown && sr_msgdialog_overlay_active() && sr_msgdialog_overlay_view()->yesno;
+}
+
+int sr_dialog_ui_msg_awaiting_draw(void) {
+    return msg_question_unseen() || (s_list.status == SAVELIST_OVERLAY_CONFIRM && !s_list_shown);
+}
+
+/* Where the open dialog starts: the first line of a message that scrolls (#5931), or the list's
+ * top row, which a finger moves without the cursor (#5933). */
+static int dialog_top(void) {
+    if (sr_msgdialog_overlay_active()) return s_msg_top;
+    return s_list.status == SAVELIST_OVERLAY_OPEN ? savelist_first_row(&s_list) : 0;
+}
+
+int sr_dialog_ui_awaiting_draw(void) {
+    if (!sr_dialog_ui_active()) return s_on_window;
+    if (!(sr_msgdialog_overlay_active() ? s_msg_shown : s_list_shown)) return 1;
+    return dialog_choice() != s_shown_choice || dialog_top() != s_shown_top;
 }
 
 void sr_dialog_ui_msg_lines(const DialogUiLines *lines) {
@@ -302,14 +329,15 @@ void sr_dialog_ui_scroll_held(uint32_t held, uint8_t stick_y) {
  * be presented at least once before Yes (or moving to Yes) can be accepted, so a burst of queued
  * events cannot commit a delete or overwrite before the confirmation was ever shown (#3507). */
 static void savelist_session_press(MsgDialogKey key) {
-    if (s_list.status == SAVELIST_OVERLAY_CONFIRM && !s_confirm_shown &&
+    if (s_list.status == SAVELIST_OVERLAY_CONFIRM && !s_list_shown &&
         key != MSGDIALOG_KEY_CANCEL)
         return;
     const SaveListStatus before = s_list.status;
     (void)savelist_overlay_press(&s_list, key);
-    if (s_list.status != before) s_question++;
-    if (s_list.status != SAVELIST_OVERLAY_CONFIRM || before != SAVELIST_OVERLAY_CONFIRM)
-        s_confirm_shown = 0;
+    if (s_list.status != before) {
+        s_question++;
+        s_list_shown = 0;
+    }
 }
 
 void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
@@ -326,7 +354,7 @@ void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
      * reads as a new press there; a person lets go long before. */
     const uint32_t keep = sr_msgdialog_overlay_active() && s_msg_no_cancel
                               ? ~(uint32_t)MSGDIALOG_BTN_CIRCLE : ~(uint32_t)0;
-    const int unseen = sr_dialog_ui_msg_awaiting_draw();
+    const int unseen = msg_question_unseen();
     s_unseen_msg_pad = unseen ? scripted : s_unseen_msg_pad & scripted;
     if (!unseen && sr_dialog_ui_msg_scrolls()) {
         /* The buttons the scrolling takes never reach the message dialog, not even as held ones:
@@ -358,7 +386,7 @@ void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
 
 void sr_dialog_ui_key(MsgDialogKey key) {
     if (sr_msgdialog_overlay_active()) {
-        if (sr_dialog_ui_msg_awaiting_draw() || (key == MSGDIALOG_KEY_CANCEL && s_msg_no_cancel)) return;
+        if (msg_question_unseen() || (key == MSGDIALOG_KEY_CANCEL && s_msg_no_cancel)) return;
         if (!msg_scroll_key(key)) sr_msgdialog_overlay_key(key);
         return;
     }
@@ -403,46 +431,61 @@ void sr_dialog_ui_scroll(uint64_t question, int first) {
 void sr_dialog_ui_drawn(int drawn) {
     if (drawn) {
         if (sr_msgdialog_overlay_active()) s_msg_shown = 1;
-        if (s_list.status == SAVELIST_OVERLAY_CONFIRM) s_confirm_shown = 1;
+        if (sr_savelist_overlay_active()) s_list_shown = 1;
+        s_shown_choice = dialog_choice();
+        s_shown_top = dialog_top();
+        s_on_window = sr_dialog_ui_active();
         return;
     }
     sr_dialog_ui_abandon("the in-game UI pass drew no dialog");
 }
 
-/* Close whatever is open without a person's answer. Returns its name, or NULL. */
-static const char *close_unanswered(const char *cause) {
-    const int had_msg = sr_msgdialog_overlay_active();
-    const int had_list = sr_savelist_overlay_active();
-    if (had_msg) {
-        if (sr_msgdialog_overlay_view()->yesno && !s_msg_no_cancel) {
-            /* Hand Update the same buttonPressed value as Circle. This host fallback has
-             * no PSP measurement (#3714). */
-            sr_msgdialog_overlay_key(MSGDIALOG_KEY_CANCEL);
-            fprintf(stderr, "sceUtilityMsgDialog: %s; answered NO as Circle (UNMEASURED)\n", cause);
-        } else {
-            sr_msgdialog_overlay_abandon();
-        }
-        s_msg_no_cancel = 0;
+void sr_dialog_ui_shown_whole(void) {
+    if (sr_msgdialog_overlay_active()) {
+        memset(&s_msg_lines, 0, sizeof s_msg_lines);
+        s_msg_top = 0;
+        s_msg_end_shown = 1;
     }
-    if (had_list) sr_savelist_overlay_abandon();
-    return had_msg && had_list ? "message dialog and save list"
-           : had_list          ? "save list"
-           : had_msg           ? "message dialog" : NULL;
+    sr_dialog_ui_drawn(1);
 }
 
 void sr_dialog_ui_unshown(const char *why) {
-    const char *open = close_unanswered("question not shown");
-    if (open)
-        fprintf(stderr, "DIALOG_UI: %s; closing this %s alone, later dialogs are shown\n", why, open);
+    const int had_msg = sr_msgdialog_overlay_active();
+    const int had_list = sr_savelist_overlay_active();
+    if (!had_msg && !had_list) return;
+    if (had_msg && sr_msgdialog_overlay_view()->yesno) {
+        /* Nobody saw the whole question, so nobody said Yes: No, the button Circle gives, also
+         * where the title does not take Circle. This host fallback has no PSP measurement
+         * (#3714, #5899). */
+        sr_msgdialog_overlay_key(MSGDIALOG_KEY_CANCEL);
+        fprintf(stderr, "sceUtilityMsgDialog: question not shown whole; answered NO (UNMEASURED)\n");
+    } else if (had_msg) {
+        sr_msgdialog_overlay_abandon();
+    }
+    if (had_msg) s_msg_no_cancel = 0;
+    if (had_list) sr_savelist_overlay_abandon();
+    s_on_window = 1;   /* the present drew a part of it: the next one takes that off */
+    fprintf(stderr, "DIALOG_UI: %s; closing this %s alone, later dialogs are shown\n", why,
+            had_list ? "save list" : "message dialog");
 }
 
 void sr_dialog_ui_abandon(const char *why) {
-    const char *open = close_unanswered("presenter failed");
+    const int had_msg = sr_msgdialog_overlay_active();
+    const int had_list = sr_savelist_overlay_active();
+    if (had_msg) {
+        /* The next Update finds no answer and gives the unshown one (hle_utility.c,
+         * msg_dialog_unshown_answer), as for a dialog that never opened. */
+        sr_msgdialog_overlay_abandon();
+        s_msg_no_cancel = 0;
+    }
+    if (had_list) sr_savelist_overlay_abandon();
+    s_on_window = 0;   /* the failed present replaced it, or no present can */
     if (!s_draw_failed) {
         s_draw_failed = 1;
-        if (open) {
+        if (had_msg || had_list) {
             fprintf(stderr, "DIALOG_UI: %s; abandoning the open %s and answering later dialogs at once\n",
-                    why, open);
+                    why, had_msg && had_list ? "message dialog and save list"
+                    : had_list              ? "save list" : "message dialog");
         } else {
             fprintf(stderr, "DIALOG_UI: %s; answering dialogs at once\n", why);
         }
@@ -451,11 +494,19 @@ void sr_dialog_ui_abandon(const char *why) {
 
 int sr_dialog_ui_draw_failed(void) { return s_draw_failed; }
 
+int sr_dialog_ui_host_undrawn(int person) {
+    if (dialog_ui_path(getenv("SR_DIALOG_UI"), person, dialog_ui_window_hidden_env(),
+                       dialog_ui_automation_env(), 0) == DIALOG_UI_UNSHOWN)
+        sr_dialog_ui_abandon("this device cannot draw dialogs");
+    return 0;
+}
+
 #if defined(SR_DIALOG_UI_SELFTEST) || defined(SR_HLE_THREAD_SELFTEST)
 void sr_dialog_ui_reset_draw_failed(void) {
     s_draw_failed = 0;
     s_msg_shown = 0;
     s_unseen_msg_pad = 0;
-    s_confirm_shown = 0;
+    s_list_shown = 0;
+    s_on_window = 0;
 }
 #endif

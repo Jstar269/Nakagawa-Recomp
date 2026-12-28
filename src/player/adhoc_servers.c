@@ -83,8 +83,8 @@ const char *nk_adhoc_list_status_text(NkAdhocListStatus status) {
         return "Live list unavailable: this version has no secure web connection.";
     /* The transport looks for libcurl once per run, so both need a restart. */
     case NK_ADHOC_LIST_NO_CLIENT:
-        return "Live list unavailable: Nakagawa couldn't load this device's libcurl. Install it from "
-               "your system's packages, then restart Nakagawa.";
+        return "Live list unavailable: Nakagawa couldn't load libcurl 7.66 or newer. Install or update it "
+               "from your system's packages, then restart Nakagawa.";
     case NK_ADHOC_LIST_LOCAL_CURL:
         return "Live list unavailable: a libcurl file is beside the Nakagawa executable. Remove it, "
                "then restart Nakagawa.";
@@ -318,6 +318,11 @@ NkAdhocListStatus nk_adhoc_list_fetch(PackageHttpOpen transport, void *transport
                  (unsigned long long)response.content_length, NK_ADHOC_LIST_MAX_BYTES);
         return NK_ADHOC_LIST_TOO_LARGE;
     }
+    if (!package_http_type_matches(&response, "application/json")) {
+        if (response.close) response.close(response.context);
+        list_log(log, log_context, "online play: unexpected server list Content-Type");
+        return NK_ADHOC_LIST_MALFORMED;
+    }
     buffer = (char *)malloc(NK_ADHOC_LIST_MAX_BYTES + 1u);
     if (!buffer) {
         if (response.close) response.close(response.context);
@@ -344,6 +349,10 @@ NkAdhocListStatus nk_adhoc_list_fetch(PackageHttpOpen transport, void *transport
         used += got;
     }
     if (response.close) response.close(response.context);
+    if (status == NK_ADHOC_LIST_OK && response.has_content_length && used != response.content_length) {
+        list_log(log, log_context, "online play: server list length mismatch");
+        status = NK_ADHOC_LIST_UNREACHABLE;
+    }
     if (status == NK_ADHOC_LIST_OK) {
         buffer[used] = '\0';
         status = nk_adhoc_list_parse(buffer, used, out, log, log_context);
@@ -500,9 +509,11 @@ static NkAdhocStatusResult parse_status_json(const char *text, size_t len,
             else if (group == NK_ADHOC_TITLE_GROUPS) group = title_group(disc_id, false);
         }
         if (group == NK_ADHOC_TITLE_GROUPS) group = title_group(nk_json_get_string(name), true);
+        const uint32_t marked = marked_json(groups);
+        if (marked > players) result = NK_ADHOC_STATUS_MALFORMED;
         if (result == NK_ADHOC_STATUS_OK && !report_add(out, group, players))
             result = NK_ADHOC_STATUS_MALFORMED;
-        out->nakagawa += marked_json(groups);
+        if (result == NK_ADHOC_STATUS_OK) out->nakagawa += marked;
     }
     nk_json_free(root);
     return result;
@@ -646,18 +657,20 @@ static NkAdhocStatusResult parse_status_xml(const char *text, size_t len,
     XmlText x = {text, text + len};
     size_t depth = 0u; /* open elements */
     uint32_t games = 0u;
+    uint32_t game_players = 0u, game_marked = 0u;
+    char user_name[2u * NK_RELAY_MARKED_NAME_MAX] = {0};
+    size_t user_name_length = 0u;
     bool done = false; /* the root element has closed */
     if (xml_starts(&x, "\xEF\xBB\xBF")) x.at += 3;
     for (;;) {
         XmlTag tag;
         if (depth == level_count) {
-            /* A player's name: looked at for the mark, and passed over. */
+            /* A player's name may be split by comments; classify it at the closing tag. */
             XmlSpan span = {x.at, 0u};
-            char name[2u * NK_RELAY_MARKED_NAME_MAX];
             while (x.at < x.end && *x.at != '<') x.at++;
             span.len = (size_t)(x.at - span.text);
-            if (nk_relay_name_has_mark(name, xml_name(span, name, sizeof(name)))) out->nakagawa++;
-            wipe(name, sizeof(name));
+            user_name_length += xml_name(span, user_name + user_name_length,
+                                         sizeof(user_name) - user_name_length);
         } else {
             xml_skip_space(&x);
         }
@@ -672,6 +685,16 @@ static NkAdhocStatusResult parse_status_xml(const char *text, size_t len,
         if (!xml_tag(&x, &tag)) return NK_ADHOC_STATUS_MALFORMED;
         if (tag.closing) {
             if (depth == 0u || !xml_is(tag.tag, levels[depth - 1u]))
+                return NK_ADHOC_STATUS_MALFORMED;
+            if (depth == level_count) {
+                if (nk_relay_name_has_mark(user_name, user_name_length)) {
+                    game_marked++;
+                    out->nakagawa++;
+                }
+                wipe(user_name, sizeof(user_name));
+                user_name_length = 0u;
+            }
+            if (depth == 2u && game_marked > game_players)
                 return NK_ADHOC_STATUS_MALFORMED;
             done = --depth == 0u;
             continue;
@@ -691,8 +714,13 @@ static NkAdhocStatusResult parse_status_xml(const char *text, size_t len,
                 xml_name(tag.name, name, sizeof(name));
                 if (!report_add(out, title_group(name, true), players))
                     return NK_ADHOC_STATUS_MALFORMED;
+                game_players = players;
+                game_marked = 0u;
             }
         }
+        if (depth == 3u) user_name_length = 0u;
+        if (depth == 1u && tag.empty && game_marked > game_players)
+            return NK_ADHOC_STATUS_MALFORMED;
         if (!tag.empty) depth++;
         else if (depth == 0u) done = true;
     }
@@ -705,6 +733,17 @@ NkAdhocStatusResult nk_adhoc_status_parse(NkAdhocStatusFormat format, const char
     memset(out, 0, sizeof(*out));
     if (!text || len == 0u) return NK_ADHOC_STATUS_MALFORMED;
     if (len > NK_ADHOC_STATUS_MAX_BYTES) return NK_ADHOC_STATUS_TOO_LARGE;
+    /* The JSON reader exposes decoded strings as C strings. Reject NUL before a prefix can
+       become a plausible count or name; a doubled slash is just a literal backslash. */
+    for (size_t i = 0u; i < len; i++) {
+        if (text[i] == '\0') return NK_ADHOC_STATUS_MALFORMED;
+        if (format == NK_ADHOC_STATUS_JSON && text[i] == '\\' && i + 1u < len) {
+            if (i + 5u < len && text[i + 1u] == 'u' &&
+                memcmp(text + i + 2u, "0000", 4u) == 0)
+                return NK_ADHOC_STATUS_MALFORMED;
+            i++;
+        }
+    }
     if (format == NK_ADHOC_STATUS_XML) {
         result = parse_status_xml(text, len, out);
     } else if (format == NK_ADHOC_STATUS_JSON) {
@@ -718,7 +757,10 @@ NkAdhocStatusResult nk_adhoc_status_parse(NkAdhocStatusFormat format, const char
         free(plain);
     }
     if (result != NK_ADHOC_STATUS_OK) memset(out, 0, sizeof(*out));
-    if (out->nakagawa > out->players) out->nakagawa = out->players;
+    if (result == NK_ADHOC_STATUS_OK && out->nakagawa > out->players) {
+        result = NK_ADHOC_STATUS_MALFORMED;
+        memset(out, 0, sizeof(*out));
+    }
     return result;
 }
 
@@ -774,6 +816,9 @@ NkAdhocStatusResult nk_adhoc_status_fetch(PackageHttpOpen transport, void *trans
         wipe((char *)chunk, sizeof(chunk));
     }
     if (response.close) response.close(response.context);
+    if (result == NK_ADHOC_STATUS_OK && response.has_content_length &&
+        used != response.content_length)
+        result = NK_ADHOC_STATUS_UNREACHABLE;
     if (result == NK_ADHOC_STATUS_OK) result = nk_adhoc_status_parse(source->format, buffer, used, out);
     if (buffer) wipe(buffer, used);
     free(buffer);
@@ -824,6 +869,7 @@ void nk_adhoc_counts_answer(NkAdhocCountBoard *board, const NkAdhocStatusSource 
             server->answered = true;
             server->answered_ms = now_ms;
         } else {
+            server->answered = false;
             server->next_ms = now_ms + NK_ADHOC_STATUS_RETRY_MS;
         }
     }

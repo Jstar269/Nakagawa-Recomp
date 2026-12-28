@@ -268,6 +268,9 @@ NkOverlayAction nk_overlay_frame(NkUi *ui, NkOverlayState *state, const NkOverla
     }
     page_scroll(ui, state->turned);
     state->turned = false;
+    if (state->screen == NK_OVERLAY_SCREEN_MARK && !model->can_mark) {
+        state->screen = NK_OVERLAY_SCREEN_MENU;
+    }
     switch (state->screen) {
     case NK_OVERLAY_SCREEN_SETTINGS:
         result = nk_overlay_page_settings(ui, state, model);
@@ -280,6 +283,9 @@ NkOverlayAction nk_overlay_frame(NkUi *ui, NkOverlayState *state, const NkOverla
         break;
     case NK_OVERLAY_SCREEN_PAD_LOST:
         result = nk_overlay_page_pad_lost(ui, state, model);
+        break;
+    case NK_OVERLAY_SCREEN_MARK:
+        result = nk_overlay_page_mark(ui, state, model);
         break;
     case NK_OVERLAY_SCREEN_VRAM:
         result = nk_overlay_page_vram(ui, state, model);

@@ -57,6 +57,7 @@ extern void sr_audio_pause_leave(void);
 extern int sr_audio_pause_script_ready(void);
 extern int sr_audio_host_hold(void);
 extern int sr_audio_host_release(void);
+extern void sr_audio_set_rate(double rate);
 extern int sr_audio_init(void);
 /* Ace Mode's peak=limit (#2137): the host audio backend's true-peak limiter (audio_sdl3.c). */
 extern int sr_audio_set_true_peak_limiter(int on);
@@ -85,6 +86,8 @@ static SrPauseHost s_driver_pause_host = {
     .busy_reason = gui_pause_busy_reason,
     .audio_hold = sr_audio_host_hold,
     .audio_release = sr_audio_host_release,
+    .paused_pass = sr_net_paused_look,
+    .audio_rate = sr_audio_set_rate,
 };
 
 /* A scheduler run that ends without the guest ending it stops at the scheduler's next
@@ -230,6 +233,12 @@ static LONG WINAPI sr_crash_filter(EXCEPTION_POINTERS *ep) {
         fprintf(stderr, "r28=0x%08x r30=0x%08x\n", s_cpu->r[28], s_cpu->r[30]);
         fprintf(stderr, "hi=0x%08x  lo=0x%08x  fcr31=0x%08x\n", s_cpu->hi, s_cpu->lo, s_cpu->fcr31);
     }
+
+    const char *graphics_loss = "";
+    const unsigned graphics_losses = gui_graphics_losses(&graphics_loss);
+    if (graphics_losses)
+        fprintf(stderr, "\nGraphics device lost %u time(s) in this run; the last: %s\n", graphics_losses,
+                graphics_loss);
 
     fprintf(stderr, "\n=== END CRASH REPORT ===\n");
     fflush(stderr);
@@ -1049,6 +1058,7 @@ have_image:;
         s_driver_pause_host.backgrounded = sdl3vk_app_backgrounded;
         s_driver_pause_host.drain = gui_pump;
         s_driver_pause_host.take_away_periods = sdl3vk_take_away_periods;
+        s_driver_pause_host.take_shown = sdl3vk_take_shown;
 #endif
     }
     sr_sched_pause_host = &s_driver_pause_host;

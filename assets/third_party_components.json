@@ -1095,6 +1095,29 @@
         ]
       },
       {
+        "id": "ui-font-noto-sans-kr",
+        "name": "Noto Sans KR (player UI font)",
+        "spdx_id": "OFL-1.1",
+        "upstream_origin": "https://github.com/notofonts/noto-cjk",
+        "upstream_revision": "523d033d6cb47f4a80c58a35753646f5c3608a78",
+        "disposition": "bundled_assets",
+        "notice_file": "Noto-Sans-KR-OFL.txt",
+        "copyright_notices": [
+          "© 2014-2021 Adobe (http://www.adobe.com/)."
+        ],
+        "source_paths": [
+          "assets/fonts/ui/noto-sans-kr/"
+        ],
+        "note": "Font file copied beside the player as assets/fonts/ui/noto-sans-kr/ (assets/fonts/ui/manifest.json; docs/provenance/FONT_ORIGINS.md). It is byte for byte Sans/SubsetOTF/KR/NotoSansKR-Regular.otf of the upstream release Sans2.004. The license text carries no copyright line; the font's name table gives the one above.",
+        "license_texts": [
+          {
+            "file": "assets/fonts/ui/noto-sans-kr/OFL.txt",
+            "copied_from": "notofonts/noto-cjk LICENSE at 523d033d6cb47f4a80c58a35753646f5c3608a78",
+            "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
+          }
+        ]
+      },
+      {
         "id": "launcher-music",
         "name": "Chill lofi inspired (launcher music, ChillLofi.ogg)",
         "spdx_id": "CC0-1.0",

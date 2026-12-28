@@ -181,6 +181,39 @@ bool nk_ach_url_allowed(const char *url) {
     return url != NULL && strncmp(url, prefix, sizeof prefix - 1u) == 0;
 }
 
+static bool copy_whole(char *out, size_t out_size, const char *text) {
+    const int n = out && text ? snprintf(out, out_size, "%s", text) : -1;
+    return n > 0 && (size_t)n < out_size;
+}
+
+bool nk_ach_check_request(char *url, size_t url_size, char *post_data, size_t post_size,
+                          char *content_type, size_t content_type_size) {
+    rc_api_resolve_hash_request_t params;
+    rc_api_request_t request;
+    memset(&params, 0, sizeof params);
+    params.game_hash = "00000000000000000000000000000000";
+    if (rc_api_init_resolve_hash_request(&request, &params) != RC_OK) return false;
+    const bool ok = nk_ach_url_allowed(request.url) && copy_whole(url, url_size, request.url) &&
+                    copy_whole(post_data, post_size, request.post_data) &&
+                    copy_whole(content_type, content_type_size, request.content_type);
+    rc_api_destroy_request(&request);
+    return ok;
+}
+
+bool nk_ach_check_answer_ok(const char *body, size_t size, int http_status) {
+    rc_api_server_response_t answer;
+    rc_api_resolve_hash_response_t found;
+    if (!body || size == 0u || http_status != 200) return false;
+    memset(&answer, 0, sizeof answer);
+    answer.body = body;
+    answer.body_length = size;
+    answer.http_status_code = http_status;
+    const bool ok = rc_api_process_resolve_hash_server_response(&found, &answer) == RC_OK &&
+                    found.response.succeeded;
+    rc_api_destroy_resolve_hash_response(&found);
+    return ok;
+}
+
 bool nk_ach_psp_hash_iso(const char *iso_path, char out_hash[33]) {
     static const char *const paths[] = {
         "PSP_GAME/PARAM.SFO",
@@ -2043,7 +2076,19 @@ bool nk_ach_load_queue_file(NkAch *ach, const char *path, NkAchQueueLoad *out) {
     memset(&report, 0, sizeof report);
     if (out) *out = report;
     if (!ach || !path || !path[0]) return false;
-    if (!nk_platform_file_exists(path)) return true;
+    if (!nk_platform_file_exists(path)) {
+        if (nk_platform_path_missing(path)) return true;
+        /* Not a missing file: the system will not show it (access refused, a link that
+           leads nowhere), or it is no file. It may hold unlocks, and is not this player's
+           to move: it stays as it is, and nothing is saved over it in this run. */
+        report.unreadable = true;
+        report.save_blocked = true;
+        ach_enter(ach);
+        ach->queue_save_blocked = true;
+        ach_leave(ach);
+        if (out) *out = report;
+        return false;
+    }
 
     uint8_t *bytes = NULL;
     size_t size = 0u;

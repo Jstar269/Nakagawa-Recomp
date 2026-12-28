@@ -29,6 +29,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 #define PLAYER_UI_TEST_BUILD 1
@@ -98,6 +99,12 @@ enum {
     PLAYER_UI_TEST_ACTION_KEY_DOWN_TO,
     PLAYER_UI_TEST_ACTION_ANDROID_BUILD_FAILS,
     PLAYER_UI_TEST_ACTION_VPAD,
+    PLAYER_UI_TEST_ACTION_CONTENT_RELEASE,
+    PLAYER_UI_TEST_ACTION_FINISH_ORIGINAL_BUILD,
+    PLAYER_UI_TEST_ACTION_OTHER_LAUNCHER_OFFLINE,
+    PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK,
+    PLAYER_UI_TEST_ACTION_PAD_DOWN_TO,
+    PLAYER_UI_TEST_ACTION_KEY_UP_TO,
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -173,12 +180,15 @@ typedef struct PlayerUiTest {
     bool waiting_for_disc_check;
     /* WAIT_COVER_ART: the same, and until no cover is fetched, read or measured either */
     bool waiting_for_cover_art;
+    /* WAIT_ONLINE_CHECK: until CHECK NOW was taken, no line is still checking, and a frame
+       after that is laid out; wait_layout_frame as for WAIT_DISC_CHECK */
+    bool waiting_for_online_check;
     bool waiting_for_music;      /* WAIT_MUSIC: until the launcher music is in a state */
     int wait_music_state;        /* the PlayerUiMusicState that ends the wait */
     int wait_layout_frame;       /* the frame count when WAIT_LAID_OUT began */
     unsigned down_presses;       /* KEY_DOWN_TO: Down presses so far */
     uint64_t wait_deadline;
-    uint32_t wait_view_mask;
+    uint64_t wait_view_mask;
     bool fake_game_running;
     bool modal_expose_before_render;
     bool window_minimized;   /* WINDOW_MINIMIZED until WINDOW_RESTORED */
@@ -282,6 +292,14 @@ void player_ui_test_hold_removal(SDL_AtomicInt *stop);
    the picker stays open, until the script has picked a file. After PICK_HOLD it is true at once:
    the harness keeps the request open, up to two of them, for a later PICK_HELD to answer. */
 bool player_ui_test_answer_picker(SDL_DialogFileCallback callback, void *userdata);
+/* A picker that opened, kept until a later player_ui_test_answer_open_picker finds the script's
+   answer. As on Android, a second one is refused at once while it is open. */
+void player_ui_test_open_picker(SDL_DialogFileCallback callback, void *userdata, bool disc);
+void player_ui_test_answer_open_picker(void);
+/* A PC has no Android package inbox: the folder that stands for it in this run, or NULL. */
+static inline const char *player_ui_test_package_inbox(void) {
+    return getenv("NK_UI_TEST_PACKAGE_INBOX");
+}
 /* A picked file reached the player's own handling; says whether that ran on the main thread. */
 void player_ui_test_report_pick_taken(const char *what);
 void player_ui_test_delay_screenshot(void);
@@ -295,6 +313,8 @@ bool player_ui_test_disc_fails_slowly(void);
 void player_ui_test_report_unsupported_look(uint32_t wait_ms);
 /* The launch worker starts: whether the launcher held no music stream then. */
 void player_ui_test_report_launch_worker(bool launcher_audio_closed);
+/* What the launch was prepared to start: its package, play mode and cheats. */
+void player_ui_test_report_launch_work(const PlayerLaunchWork *work);
 /* The frame loop dropped a UI action the expose redraw held, because its game or page was
    gone (#4555): the disc ID it named, empty when none, and the developer log's newest line,
    the one the drop wrote (#4782). */
@@ -327,9 +347,12 @@ PackageHttpOpen player_ui_test_adhoc_status_transport(void);
 bool player_ui_test_adhoc_list_no_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
 PackageHttpOpen player_ui_test_news_transport(void);
-/* RetroAchievements (#4760): every request answered from NK_UI_TEST_ACH_DIR's files, never
-   sent; whether that folder is named, so the run lets the client start against them; and the
-   token kept in the run's memory, never in the PC's credential store. */
+/* "Check online features" (#4759): whether its connection to a relay may be opened, and the time
+   one feature gets (NK_UI_TEST_ONLINE_CHECK_LIMIT_MS shortens it). */
+bool player_ui_test_relay_check_allowed(const char *host, unsigned lobby_port);
+uint32_t player_ui_test_online_check_limit_ms(uint32_t limit_ms);
+/* NK_UI_TEST_ACH_DIR enables the client with an in-memory token store. Answers come from
+   its files or the test's server on 127.0.0.1 when NK_UI_TEST_HTTP_PORT is set. */
 PlayerUiTestHttpRequest player_ui_test_achievements_transport(void);
 bool player_ui_test_achievements_from_files(void);
 bool player_ui_test_credential_read(char *username, size_t username_size, char *token,
@@ -468,6 +491,12 @@ static inline bool player_ui_test_answer_picker(SDL_DialogFileCallback callback,
     (void)callback; (void)userdata;
     return false;
 }
+static inline void player_ui_test_open_picker(SDL_DialogFileCallback callback, void *userdata,
+                                              bool disc) {
+    (void)callback; (void)userdata; (void)disc;
+}
+static inline void player_ui_test_answer_open_picker(void) {}
+static inline const char *player_ui_test_package_inbox(void) { return NULL; }
 static inline void player_ui_test_report_pick_taken(const char *what) { (void)what; }
 static inline void player_ui_test_delay_screenshot(void) {}
 static inline const char *player_ui_test_slow_start_text(void) { return NULL; }
@@ -478,6 +507,9 @@ static inline bool player_ui_test_disc_fails_slowly(void) { return false; }
 static inline void player_ui_test_report_unsupported_look(uint32_t wait_ms) { (void)wait_ms; }
 static inline void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
     (void)launcher_audio_closed;
+}
+static inline void player_ui_test_report_launch_work(const PlayerLaunchWork *work) {
+    (void)work;
 }
 static inline void player_ui_test_report_held_action_dropped(const PlayerApp *app,
                                                              const char *disc_id) {
@@ -515,6 +547,12 @@ static inline PackageHttpOpen player_ui_test_adhoc_status_transport(void) { retu
 static inline bool player_ui_test_adhoc_list_no_transport(void) { return false; }
 static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_news_transport(void) { return NULL; }
+static inline bool player_ui_test_relay_check_allowed(const char *host, unsigned lobby_port) {
+    (void)host;
+    (void)lobby_port;
+    return true;
+}
+static inline uint32_t player_ui_test_online_check_limit_ms(uint32_t limit_ms) { return limit_ms; }
 static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {
     return NULL;
 }

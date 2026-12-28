@@ -115,6 +115,15 @@ NkFontStatus nk_font_check_cache(const char *user_data_root,
                                  char *out_message,
                                  size_t message_max_len);
 
+/* Both strings come from the same read. A missing list or a bad font file is not a
+ * manifest problem and leaves message NULL. The player message has static storage. */
+typedef struct {
+    const char *message;
+    char cause[NK_FONT_TEXT_MAX];
+} NkFontManifestProblem;
+NkFontStatus nk_font_check_cache_with_problem(const char *user_data_root, char *out_message,
+                                              size_t message_max_len, NkFontManifestProblem *problem);
+
 /* The verdict for one slot of the cache. OK: the manifest lists the slot and the file checks.
  * NO_MANIFEST: the cache has no manifest. MANIFEST_INVALID: the manifest is unreadable, malformed,
  * another schema, or lists an entry this build does not accept. NOT_LISTED: the manifest is valid
@@ -166,6 +175,9 @@ void nk_font_latin_index_states(const char *user_data_root, const char *project_
  * at <project_root>/font/<slot file> when it validates, else NONE with the reason. */
 void nk_font_slot_states(const char *user_data_root, const char *project_root,
                          NkFontSlotState states[NK_FONT_SLOT_COUNT]);
+void nk_font_slot_states_with_problem(const char *user_data_root, const char *project_root,
+                                      NkFontSlotState states[NK_FONT_SLOT_COUNT],
+                                      NkFontManifestProblem *problem);
 
 /* Name the slot for an accepted verdict (the rule the import flow applies). Returns the
  * slot, or -1 with the reason in reason. */

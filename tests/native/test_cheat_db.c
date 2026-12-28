@@ -1093,8 +1093,7 @@ static void lb_nonblocking(LbSock sock) {
    src/player/main.c, over package_builder_native_transport_get_following): a GET with the host and
    the page's client name, a redirect within the host followed, one to another host handed back
    unfollowed for cheat_db.c to refuse (#5244). The server is pumped from the client's own reads, so no thread,
-   sleep or fixed port is needed. The Content-Type header is sent as a real server sends it, and
-   nothing passes it on: the player's transport does not read it either, so the bytes decide. */
+   sleep or fixed port is needed. */
 
 typedef struct {
     int status;                      /* 200, 302, 404 ... */
@@ -1362,6 +1361,8 @@ static bool lb_get_once(void *context, const char *url, const char *user_agent,
     length = strstr((char *)block, "\r\nContent-Length: ");
     hop->has_content_length = length != NULL && length < end;
     if (hop->has_content_length) hop->content_length = (uint64_t)strtoull(length + 18, NULL, 10);
+    const char *type = strstr((char *)block, "\r\nContent-Type: ");
+    if (type && type < end) sscanf(type + 16, "%95[^\r\n]", hop->media_type);
     srv->lead_size = used - (size_t)(end - (char *)block);
     srv->lead_pos = 0u;
     LB_REQUIRE(srv->lead_size <= sizeof(srv->lead));
@@ -1706,6 +1707,8 @@ static void test_route_over_loopback(const char *root) {
                                   sizeof(kPage) - 1u, -1}};
         const LbReply not_pinned[1] = {{200, NULL, "text/plain; charset=utf-8",
                                         (const unsigned char *)other, db.size, -1}};
+        const LbReply wrong_type[] = {{200, NULL, "text/html",
+                                       (const unsigned char *)db.served, db.size, -1}};
         NkCheatDbSource shorter = sources.sources[0];
         struct {
             const char *name;
@@ -1721,6 +1724,8 @@ static void test_route_over_loopback(const char *root) {
              0u, kNotReached},
             {"no such file", gone, 1u, true, &sources.sources[0], NK_CHEAT_DB_HTTP_STATUS, 1u,
              kNotReached},
+            {"wrong type", wrong_type, 1u, true, &sources.sources[0], NK_CHEAT_DB_NOT_A_DATABASE,
+             1u, "That file isn't a cheat database. Nothing was changed."},
             {"redirect to another host", elsewhere, 2u, true, &sources.sources[0],
              NK_CHEAT_DB_REDIRECT_REFUSED, 1u, kNotReached},
             {"cut short", cut, 1u, true, &sources.sources[0], NK_CHEAT_DB_TRUNCATED, 1u,

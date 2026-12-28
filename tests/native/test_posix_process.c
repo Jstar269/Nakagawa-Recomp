@@ -11,7 +11,7 @@
  * other backend, and only builds where that backend does.
  *
  * The children are this program itself in a child mode (--child-sleep, --child-exit,
- * --child-tree), so the same subtests run wherever the backend does. On Android the app may
+ * --child-tree, --child-fds), so the same subtests run wherever the backend does. On Android the app may
  * run only the programs its APK ships, from the folder its code was loaded from: there they
  * start through nk_platform_spawn_tool, which a test program run from its own folder
  * satisfies, and a program anywhere else must be refused (#360).
@@ -58,6 +58,9 @@ int main(void) {
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <pthread.h>   /* the launcher stand-in that starts its game from a short thread */
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -70,12 +73,21 @@ int main(void) {
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #endif
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/prctl.h>
+#include <sys/ptrace.h>
+#define STOP_TEST_HAS_PTRACE 1
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 static char s_self[NK_MAX_PATH];
+
+/* Subtest 18 looks at every descriptor below this one, and closes those above 2 first. */
+#define FD_TEST_LIMIT 1024
+#define FD_TEST_INPUT "synthetic input\n"
 
 static double elapsed_ms(const struct timespec *a, const struct timespec *b) {
     return (double)(b->tv_sec - a->tv_sec) * 1000.0
@@ -87,9 +99,149 @@ static void pause_ms(long ms) {
     nanosleep(&slice, NULL);
 }
 
+/* Writes two numbers to `path` in one step: a reader never sees half of them. */
+static bool stop_mark(const char *path, long first, long second) {
+    char temp[NK_MAX_PATH];
+    int n = snprintf(temp, sizeof(temp), "%s.tmp", path);
+    if (n <= 0 || (size_t)n >= sizeof(temp)) return false;
+    FILE *f = fopen(temp, "w");
+    if (!f) return false;
+    fprintf(f, "%ld %ld\n", first, second);
+    return fclose(f) == 0 && rename(temp, path) == 0;
+}
+
+/* Waits until something ends this process. The alarm keeps a failed test from leaving it. */
+static int stop_child_stays(void) {
+    alarm(60);
+    for (;;) (void)pause();
+    return 0;
+}
+
+#if defined(__linux__) && !defined(__ANDROID__)
+typedef struct {
+    const char *mode;
+    NkProcessHandle game;
+    bool started;
+} StopLauncherStart;
+
+static void *stop_launcher_start(void *arg) {
+    StopLauncherStart *start = (StopLauncherStart *)arg;
+    char self[NK_MAX_PATH];
+    if (!nk_platform_get_executable_path(self, sizeof(self))) return NULL;
+    const char *game_argv[] = { self, start->mode, NULL };
+    start->started = nk_platform_spawn_process(self, game_argv, NULL, NULL, NULL, &start->game);
+    return NULL;
+}
+
+/* --child-launcher <mark file> [thread] stays|ends|waits */
+static int stop_launcher_main(int argc, char **argv) {
+    const bool from_thread = argc >= 5 && strcmp(argv[3], "thread") == 0;
+    const char *then = argv[argc - 1];
+    StopLauncherStart start;
+    memset(&start, 0, sizeof(start));
+    start.mode = strcmp(then, "waits") == 0 ? "--child-late-exit" : "--child-stays";
+    if (from_thread) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, stop_launcher_start, &start) != 0 ||
+            pthread_join(thread, NULL) != 0) return 81;
+    } else {
+        (void)stop_launcher_start(&start);
+    }
+    if (!start.started || !stop_mark(argv[2], (long)start.game.process_id, 0)) return 82;
+    if (strcmp(then, "waits") == 0) {
+        int code = nk_platform_wait_process(&start.game, -1);
+        nk_platform_close_process(&start.game);
+        return code;
+    }
+    if (strcmp(then, "ends") == 0) {
+        pause_ms(300);
+        return 0;
+    }
+    return stop_child_stays();
+}
+#endif
+
+/* The stop subtests' children (stop_ways_out_subtest). */
+static int stop_child_main(int argc, char **argv) {
+    /* Out of the process group the spawn gave it, into the test's. */
+    if (strcmp(argv[1], "--child-left-group") == 0 && argc >= 3) {
+        if (setpgid(0, getpgid(getppid())) != 0 || !stop_mark(argv[2], (long)getpid(), 0)) return 93;
+        return stop_child_stays();
+    }
+    /* Starts a process that takes a session of its own, so it is outside the group, and that
+       starts another one there. Their numbers go to the named file. */
+    if (strcmp(argv[1], "--child-started-outside") == 0 && argc >= 3) {
+        pid_t outside = fork();
+        if (outside < 0) return 94;
+        if (outside == 0) {
+            if (setsid() < 0) _exit(94);
+            pid_t second = fork();
+            if (second < 0) _exit(94);
+            if (second == 0) _exit(stop_child_stays());
+            if (!stop_mark(argv[2], (long)getpid(), (long)second)) _exit(94);
+            _exit(stop_child_stays());
+        }
+        return stop_child_stays();
+    }
+    /* Stopped, as by SIGSTOP from a terminal or a task manager. */
+    if (strcmp(argv[1], "--child-stopped") == 0 && argc >= 3) {
+        alarm(60);
+        if (!stop_mark(argv[2], (long)getpid(), 0)) return 95;
+        (void)raise(SIGSTOP);
+        for (;;) (void)pause();
+    }
+    /* Starts a grandchild in its own group, records it, and ends at once with code 0. */
+    if (strcmp(argv[1], "--child-leader-exits") == 0 && argc >= 3) {
+        pid_t left = fork();
+        if (left < 0) return 96;
+        if (left == 0) _exit(stop_child_stays());
+        return stop_mark(argv[2], (long)left, 0) ? 0 : 96;
+    }
+    if (strcmp(argv[1], "--child-stays") == 0) return stop_child_stays();
+#if defined(__linux__) && !defined(__ANDROID__)
+    /* A launcher: starts a game, records the game's number and then, by its third argument,
+       "stays" (until it is killed), "ends" (returns without stopping the game) or "waits" (for
+       the game, as the player does for a game started from a shortcut or from Steam; the game
+       ends by itself with code 7). "thread" before it starts the game from a thread that ends
+       at once, as the player's launch worker does. */
+    if (strcmp(argv[1], "--child-launcher") == 0 && argc >= 4) return stop_launcher_main(argc, argv);
+    if (strcmp(argv[1], "--child-late-exit") == 0) {
+        pause_ms(500);
+        return 7;
+    }
+#endif
+#if defined(STOP_TEST_HAS_PTRACE)
+    /* Lets any program trace it (where the system asks for that), then waits. */
+    if (strcmp(argv[1], "--child-traceable") == 0 && argc >= 3) {
+        (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+        if (!stop_mark(argv[2], (long)getpid(), 0)) return 97;
+        return stop_child_stays();
+    }
+    /* Starts a program outside its group that traces it and never takes what it is told, as a
+       crash reporter that hangs. The file gets that program's number and the reason of a
+       refused trace (0: it traces). */
+    if (strcmp(argv[1], "--child-traced-by-own") == 0 && argc >= 3) {
+        const pid_t traced = getpid();
+        (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+        pid_t tracer = fork();
+        if (tracer < 0) return 98;
+        if (tracer == 0) {
+            if (setsid() < 0) _exit(98);
+            const long refused = ptrace(PTRACE_SEIZE, traced, 0, 0) == 0 ? 0 : (long)errno;
+            if (!stop_mark(argv[2], (long)getpid(), refused)) _exit(98);
+            _exit(stop_child_stays());
+        }
+        return stop_child_stays();
+    }
+#endif
+    return -1;
+}
+
 /* The child modes. --child-tree starts a grandchild that sleeps, records its pid in the named
  * file and waits for it, as `sh -c "sleep 60 & echo $! > file; wait"` would. */
 static int child_main(int argc, char **argv) {
+    int stop_child = stop_child_main(argc, argv);
+    if (stop_child >= 0) return stop_child;
     if (strcmp(argv[1], "--child-sleep") == 0 && argc >= 3) {
         pause_ms(atol(argv[2]) * 1000L);
         return 0;
@@ -147,6 +299,22 @@ static int child_main(int argc, char **argv) {
         struct sigaction pipe_action;
         if (sigaction(SIGPIPE, NULL, &pipe_action) != 0) return 93;
         if (pipe_action.sa_handler == SIG_IGN) return 2;
+        return 0;
+    }
+    /* --child-fds checks what the program was given: exactly the standard descriptors named
+       ("012" or "12") and no other, a log on 1 and 2, and with "0" the input's own text. */
+    if (strcmp(argv[1], "--child-fds") == 0 && argc >= 4) {
+        for (int fd = 0; fd < FD_TEST_LIMIT; fd++) {
+            bool expected = fd <= 2 && strchr(argv[2], '0' + fd) != NULL;
+            if ((fcntl(fd, F_GETFD) != -1) != expected) return 80 + (fd < 9 ? fd : 9);
+        }
+        if (argv[3][0]) {
+            char text[sizeof(FD_TEST_INPUT) + 8];
+            ssize_t got = read(STDIN_FILENO, text, sizeof(text));
+            if (got != (ssize_t)strlen(argv[3]) || memcmp(text, argv[3], (size_t)got) != 0)
+                return 90;
+        }
+        if (write(STDOUT_FILENO, "out ", 4) != 4 || write(STDERR_FILENO, "err ", 4) != 4) return 91;
         return 0;
     }
     return 99;
@@ -660,6 +828,107 @@ static void exec_failure_subtest(void) {
     remove(plain);
     rmdir(root);
 }
+
+/* What one spawn of subtest 18 is given, and what it must do. */
+typedef enum {
+    FD_CASE_INPUT,          /* an input and a log: the child runs */
+    FD_CASE_EXEC_FAILURE,   /* the program is missing */
+    FD_CASE_LOG_FAILURE,    /* the log's folder is missing */
+    FD_CASE_NO_INPUT,       /* a log alone: the child runs */
+    FD_CASE_COUNT
+} FdCase;
+
+static void fd_set_read(bool open_fds[FD_TEST_LIMIT]) {
+    for (int fd = 0; fd < FD_TEST_LIMIT; fd++) open_fds[fd] = fcntl(fd, F_GETFD) != -1;
+}
+
+/* One spawn with the descriptors from first_closed to 2 closed (3: none), in a process of its
+ * own: 0, or the number of the check that failed. No assert here, since standard error may be
+ * one of the closed ones. */
+static int fd_case_run(int first_closed, FdCase which, const char *input_path,
+                       const char *log_path, const char *missing_path) {
+    static const char *const environment[] = { "PATH=/usr/bin:/bin", NULL };
+    const bool with_input = which != FD_CASE_NO_INPUT;
+    const char *program = which == FD_CASE_EXEC_FAILURE ? missing_path : s_self;
+    const char *log = which == FD_CASE_LOG_FAILURE ? missing_path : log_path;
+    /* Without an input the child has its parent's own standard input, or none. */
+    const char *argv[] = { program, "--child-fds", with_input || first_closed > 0 ? "012" : "12",
+                           with_input ? FD_TEST_INPUT : "", NULL };
+    bool before[FD_TEST_LIMIT], after[FD_TEST_LIMIT];
+    struct stat input_before, input_after;
+    NkProcessHandle child;
+    int input = -1;
+    for (int fd = first_closed; fd < FD_TEST_LIMIT; fd++) close(fd);
+    if (with_input) {
+        /* The lowest free descriptor: 0, 1 or 2 itself when that one is closed. */
+        input = open(input_path, O_RDONLY | O_CLOEXEC);
+        if (input != first_closed || fstat(input, &input_before) != 0) return 1;
+    }
+    fd_set_read(before);
+    memset(&child, 0, sizeof(child));
+    bool started = with_input
+        ? nk_platform_spawn_tool_with_input(program, argv, environment, input, log, &child)
+        : nk_platform_spawn_tool(program, argv, environment, NULL, log, &child);
+    if (which == FD_CASE_EXEC_FAILURE || which == FD_CASE_LOG_FAILURE) {
+        if (started) return 2;
+        if (child.spawn_error != ENOENT) return 3;
+        if (child.is_active || child.process_id != 0) return 4;
+    } else {
+        if (!started) return 5;
+        int code = nk_platform_wait_process(&child, 10000);
+        nk_platform_close_process(&child);
+        if (code != 0) return code > 0 ? code : 6;
+    }
+    /* The spawner leaves its caller's descriptors as they were, the input included. */
+    fd_set_read(after);
+    if (memcmp(before, after, sizeof(before)) != 0) return 7;
+    if (with_input && (fstat(input, &input_after) != 0 ||
+                       input_after.st_dev != input_before.st_dev ||
+                       input_after.st_ino != input_before.st_ino)) return 8;
+    return 0;
+}
+
+/* 18. A spawn keeps its descriptors apart whichever of 0, 1 and 2 the player was started
+ * without (#5384): the next files opened take those numbers, and the child's redirection must
+ * not land on one still in use, nor the spawner close one that is its caller's. */
+static void standard_descriptor_subtest(void) {
+    static const char *const names[FD_CASE_COUNT] = { "input", "exec failure", "log failure",
+                                                      "no input" };
+    printf("[POSIX_PROCESS_TEST] Subtest 18: spawns with standard descriptors closed\n");
+    fflush(stdout);
+    char root[NK_MAX_PATH];
+    char input[NK_MAX_PATH + 32], log[NK_MAX_PATH + 32], missing[NK_MAX_PATH + 48];
+    int failures = 0;
+    scratch_root(root, sizeof(root), "nk-spawn-fds");
+    snprintf(input, sizeof(input), "%s/input", root);
+    snprintf(log, sizeof(log), "%s/log", root);
+    snprintf(missing, sizeof(missing), "%s/missing/file", root);
+    write_text_file(input, FD_TEST_INPUT);
+    for (int first_closed = 0; first_closed <= 3; first_closed++) {
+        for (int which = 0; which < FD_CASE_COUNT; which++) {
+            char text[64] = "";
+            int status = 0;
+            remove(log);
+            fflush(NULL);
+            pid_t pid = fork();
+            assert(pid >= 0);
+            if (pid == 0) _exit(fd_case_run(first_closed, (FdCase)which, input, log, missing));
+            assert(waitpid(pid, &status, 0) == pid);
+            int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            if (code == 0 && (which == FD_CASE_INPUT || which == FD_CASE_NO_INPUT) &&
+                strcmp(read_text_file(log, text, sizeof(text)), "out err ") != 0) code = 9;
+            if (code != 0) {
+                fprintf(stderr, "[POSIX_PROCESS_TEST] %s, closed from %d (3: none): check %d\n",
+                        names[which], first_closed, code);
+                failures++;
+            }
+        }
+    }
+    assert(failures == 0);
+    remove(input);
+    remove(log);
+    rmdir(root);
+}
 #endif
 
 static bool s_refuse_noreplace;
@@ -932,6 +1201,346 @@ static void drive_without_links_subtest(void) {
 }
 #endif
 
+/* ---- The stop: every way a forced close could miss ------------------------------------- */
+
+/* The two numbers a stop child wrote to `path`; false after 10 s. */
+static bool stop_read_mark(const char *path, long *first, long *second) {
+    for (int i = 0; i < 1000; i++) {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            int got = fscanf(f, "%ld %ld", first, second);
+            fclose(f);
+            if (got == 2) return true;
+        }
+        pause_ms(10);
+    }
+    return false;
+}
+
+/* Whether a process that is not this test's child has ended: gone, or ended and waiting for
+   whoever took it over to take its end. */
+static bool stop_process_ended(pid_t pid) {
+    if (kill(pid, 0) != 0 && errno == ESRCH) return true;
+#if defined(__linux__)
+    char path[64], text[512];
+    snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return true;
+    size_t got = fread(text, 1, sizeof(text) - 1u, f);
+    fclose(f);
+    text[got] = '\0';
+    const char *state = strrchr(text, ')');
+    return state && (state[2] == 'Z' || state[2] == 'X');
+#else
+    return false;
+#endif
+}
+
+/* Whether `pid` ended within `ms`. It is killed here whatever the answer, so a failed case
+   leaves nothing behind. */
+static bool stop_ended_within(pid_t pid, int ms) {
+    bool ended = false;
+    for (int waited = 0; !ended && waited <= ms; waited += 10) {
+        ended = stop_process_ended(pid);
+        if (!ended) pause_ms(10);
+    }
+    if (!ended) (void)kill(pid, SIGKILL);
+    return ended;
+}
+
+/* Each case says its own result, so one run shows every case that fails; the test fails at
+   its end when any did. */
+static int s_stop_cases_failed;
+
+static void stop_case(const char *what, bool passed) {
+    printf("[POSIX_PROCESS_TEST] STOP_CASE %s: %s\n", what, passed ? "PASS" : "FAIL");
+    fflush(stdout);
+    if (!passed) s_stop_cases_failed++;
+}
+
+static void stop_started_outside_case(const char *root, bool with_pidfd) {
+    char mark[NK_MAX_PATH];
+    long first = 0, second = 0;
+    NkProcessHandle game;
+    in_dir(mark, root, with_pidfd ? "outside" : "outside-by-number");
+    memset(&game, 0, sizeof(game));
+    assert(spawn_self("--child-started-outside", mark, &game));
+    assert(stop_read_mark(mark, &first, &second) && first > 0 && second > 0);
+    assert(getpgid((pid_t)first) != (pid_t)game.process_id);   /* outside the game's group */
+    assert(getpgid((pid_t)second) != (pid_t)game.process_id);
+    nk_platform_terminate_process(&game);
+    bool game_ended = !game.is_active;
+    bool first_ended = stop_ended_within((pid_t)first, 2000);
+    bool second_ended = stop_ended_within((pid_t)second, 2000);
+    nk_platform_close_process(&game);
+    stop_case(with_pidfd ? "what the child started outside its group ends too"
+                         : "what the child started outside its group ends too, without pidfds",
+              game_ended && first_ended && second_ended);
+    assert(unlink(mark) == 0);
+}
+
+static void stop_ways_out_subtest(void) {
+    char root[NK_MAX_PATH], mark[NK_MAX_PATH];
+    long first = 0, second = 0;
+    struct timespec t0, t1;
+    NkProcessHandle game, other;
+    scratch_root(root, sizeof(root), "nk-stop");
+
+    /* 19. A game that left its process group: the group's signal finds nobody, so the game
+     * itself is signalled too. Failing before: it ran on after the stop. */
+    printf("[POSIX_PROCESS_TEST] Subtest 19: a stop ends a child that left its process group\n");
+    fflush(stdout);
+    in_dir(mark, root, "left-group");
+    memset(&game, 0, sizeof(game));
+    assert(spawn_self("--child-left-group", mark, &game));
+    assert(stop_read_mark(mark, &first, &second) && first == (long)game.process_id);
+    assert(getpgid((pid_t)game.process_id) == getpgrp());
+    assert(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+    nk_platform_terminate_process(&game);
+    assert(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+    /* Asked, not forced: it ended on the request, and it is reaped. */
+    bool left_group_ended = !game.is_active && !nk_platform_is_process_running(&game) &&
+                            elapsed_ms(&t0, &t1) < 1500.0 &&
+                            kill((pid_t)game.process_id, 0) != 0 && errno == ESRCH;
+    if (!left_group_ended) {
+        int status = 0;
+        (void)kill((pid_t)game.process_id, SIGKILL);
+        (void)waitpid((pid_t)game.process_id, &status, 0);
+    }
+    stop_case("a child that left its process group", left_group_ended);
+    nk_platform_close_process(&game);
+    assert(unlink(mark) == 0);
+
+    /* 20. What the game started outside its group, and what that started, ends with it: found
+     * by their parents before the first signal. Failing before: both ran on. */
+#if defined(__linux__)
+    printf("[POSIX_PROCESS_TEST] Subtest 20: a stop ends what the child started outside its group\n");
+    fflush(stdout);
+    stop_started_outside_case(root, true);
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+    /* The same where the system has no pidfds: each is taken by its number and start time. */
+    nk_platform_test_set_no_pidfd(true);
+    stop_started_outside_case(root, false);
+    nk_platform_test_set_no_pidfd(false);
+#else
+    printf("[POSIX_PROCESS_TEST] Subtest 20 without pidfds: NOT_RUN (built without the "
+           "platform's stop seam; tools.test_native_host_backends builds with it)\n");
+#endif
+#else
+    printf("[POSIX_PROCESS_TEST] Subtest 20: NOT_RUN (this system has no /proc to ask who "
+           "started whom)\n");
+#endif
+
+    /* 21. A stopped game is continued, so it acts on the request at once and is not left
+     * waiting for the forced close. Failing before: the request stayed pending for the whole
+     * two seconds, and only the forced close ended it. */
+    printf("[POSIX_PROCESS_TEST] Subtest 21: a stop ends a stopped child on the request\n");
+    fflush(stdout);
+    in_dir(mark, root, "stopped");
+    memset(&game, 0, sizeof(game));
+    assert(spawn_self("--child-stopped", mark, &game));
+    assert(stop_read_mark(mark, &first, &second));
+    bool is_stopped = false;
+    for (int i = 0; i < 1000 && !is_stopped; i++) {
+        int status = 0;
+        is_stopped = waitpid((pid_t)game.process_id, &status, WUNTRACED | WNOHANG) ==
+                         (pid_t)game.process_id && WIFSTOPPED(status);
+        if (!is_stopped) pause_ms(10);
+    }
+    assert(is_stopped);
+    assert(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+    nk_platform_terminate_process(&game);
+    assert(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+    stop_case("a stopped child ends on the request", !game.is_active && elapsed_ms(&t0, &t1) < 1500.0);
+    nk_platform_close_process(&game);
+    assert(unlink(mark) == 0);
+
+#if defined(STOP_TEST_HAS_PTRACE)
+    /* 22. A game traced by a program it started, which left the group and never takes what
+     * it is told (a crash reporter that hangs): the request stops in that program, and the
+     * forced close leaves a game that has ended but cannot be reaped. The program ends with
+     * the game's other processes, and the game's end is seen. Failing before: the game
+     * counted as running for as long as that program lived. */
+    printf("[POSIX_PROCESS_TEST] Subtest 22: a stop ends a child traced by a program it started\n");
+    fflush(stdout);
+    in_dir(mark, root, "traced-by-own");
+    memset(&game, 0, sizeof(game));
+    assert(spawn_self("--child-traced-by-own", mark, &game));
+    assert(stop_read_mark(mark, &first, &second) && first > 0);
+    if (second != 0) {
+        printf("[POSIX_PROCESS_TEST] Subtest 22: NOT_RUN (this system refused the trace: %s)\n",
+               strerror((int)second));
+        (void)kill((pid_t)first, SIGKILL);
+        nk_platform_terminate_process(&game);
+    } else {
+        nk_platform_terminate_process(&game);
+        bool game_ended = !game.is_active;
+        bool tracer_ended = stop_ended_within((pid_t)first, 2000);
+        if (!game_ended) {
+            /* Let go of it, so the failed case leaves nothing behind. */
+            int status = 0;
+            (void)waitpid((pid_t)game.process_id, &status, 0);
+        }
+        stop_case("a child traced by a program it started", game_ended && tracer_ended);
+    }
+    nk_platform_close_process(&game);
+    assert(unlink(mark) == 0);
+
+    /* 23. A game traced by a program that is not the game's (somebody's debugger) and that
+     * does not take the game's end: after the forced close the game has ended, though it
+     * cannot be reaped while that program holds on. It counts as ended, with no exit status.
+     * Failing before: it counted as running for as long as the debugger stayed. */
+    printf("[POSIX_PROCESS_TEST] Subtest 23: a child that ended under another program's trace "
+           "counts as ended\n");
+    fflush(stdout);
+    in_dir(mark, root, "traceable");
+    memset(&game, 0, sizeof(game));
+    assert(spawn_self("--child-traceable", mark, &game));
+    assert(stop_read_mark(mark, &first, &second));
+    int told[2];
+    assert(pipe(told) == 0);
+    const pid_t tracer = fork();
+    assert(tracer >= 0);
+    if (tracer == 0) {
+        int refused = ptrace(PTRACE_SEIZE, (pid_t)game.process_id, 0, 0) == 0 ? 0 : errno;
+        close(told[0]);
+        if (write(told[1], &refused, sizeof(refused)) != (ssize_t)sizeof(refused)) _exit(2);
+        close(told[1]);
+        _exit(stop_child_stays());
+    }
+    close(told[1]);
+    int trace_refused = -1;
+    assert(read(told[0], &trace_refused, sizeof(trace_refused)) == (ssize_t)sizeof(trace_refused));
+    close(told[0]);
+    if (trace_refused != 0) {
+        printf("[POSIX_PROCESS_TEST] Subtest 23: NOT_RUN (this system refused the trace: %s)\n",
+               strerror(trace_refused));
+        nk_platform_terminate_process(&game);
+    } else {
+        nk_platform_terminate_process(&game);
+        bool counted_ended = !game.is_active && !nk_platform_is_process_running(&game) &&
+                             nk_platform_wait_process(&game, 0) == -1;
+        /* Still the tracer's to let go of: this is the state the stop found. */
+        int status = 0;
+        bool held_back = waitpid((pid_t)game.process_id, &status, WNOHANG) == 0;
+        assert(kill(tracer, SIGKILL) == 0);
+        assert(waitpid(tracer, &status, 0) == tracer);
+        assert(waitpid((pid_t)game.process_id, &status, 0) == (pid_t)game.process_id);
+        stop_case("a child that ended under another program's trace counts as ended",
+                  counted_ended && held_back && WIFSIGNALED(status));
+    }
+    if (trace_refused != 0) {
+        int status = 0;
+        assert(kill(tracer, SIGKILL) == 0 && waitpid(tracer, &status, 0) == tracer);
+    }
+    nk_platform_close_process(&game);
+    assert(unlink(mark) == 0);
+#else
+    printf("[POSIX_PROCESS_TEST] Subtests 22 and 23: NOT_RUN (the traced children are staged "
+           "with Linux's ptrace)\n");
+#endif
+
+    /* 24. A number that was given to another program is not signalled. The first child has
+     * ended and is reaped; its handle then carries the number of another running program,
+     * which leads a group, as a number given out again would. Failing before: the stop
+     * signalled that program's group and ended it. */
+    printf("[POSIX_PROCESS_TEST] Subtest 24: a stop leaves another program with the number alone\n");
+    fflush(stdout);
+    memset(&game, 0, sizeof(game));
+    memset(&other, 0, sizeof(other));
+    assert(spawn_self("--child-exit", "0", &game));
+    assert(nk_platform_wait_process(&game, 10000) == 0 && !game.is_active);
+    assert(spawn_self("--child-sleep", "30", &other));
+    game.process_id = other.process_id;
+    game.native_handle = other.native_handle;
+    nk_platform_terminate_process(&game);
+    pause_ms(200);
+    stop_case("another program that has the number is left alone",
+              nk_platform_is_process_running(&other));
+    nk_platform_close_process(&game);
+    nk_platform_terminate_process(&other);
+    assert(!other.is_active);
+    nk_platform_close_process(&other);
+
+    /* 25. What a child that has ended left behind in its group still ends with a stop, as
+     * before: the group keeps the number, so it is still that group's. */
+    printf("[POSIX_PROCESS_TEST] Subtest 25: a stop ends what a child that ended left in its group\n");
+    fflush(stdout);
+    in_dir(mark, root, "leader-exits");
+    memset(&game, 0, sizeof(game));
+    assert(spawn_self("--child-leader-exits", mark, &game));
+    assert(stop_read_mark(mark, &first, &second) && first > 0);
+    assert(nk_platform_wait_process(&game, 10000) == 0 && !game.is_active);
+    assert(kill((pid_t)first, 0) == 0);
+    nk_platform_terminate_process(&game);
+    bool left_ended = stop_ended_within((pid_t)first, 2000);
+    nk_platform_close_process(&game);
+    stop_case("what a child that ended left in its group", left_ended);
+    assert(unlink(mark) == 0);
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    /* 26. A game ends with its launcher, however the launcher goes, so it never plays on
+     * unseen. The launcher here is this program again; it starts the game as the player does.
+     * Failing before: the game ran on after its launcher was killed or had ended.
+     * The game is started from a thread that ends at once in one case: the system's
+     * parent-death signal follows the thread that started the child, so a game tied to that
+     * thread would end with it, half a second into its run. */
+    printf("[POSIX_PROCESS_TEST] Subtest 26: a game ends with its launcher\n");
+    fflush(stdout);
+    static const char *const launcher_cases[][3] = {
+        { "stays", NULL, "a game ends when its launcher is killed" },
+        { "thread", "stays", "a game started from a short thread runs on, and ends when its "
+                             "launcher is killed" },
+        { "ends", NULL, "a game ends when its launcher ends without stopping it" },
+    };
+    for (size_t i = 0; i < sizeof(launcher_cases) / sizeof(launcher_cases[0]); i++) {
+        const char *launcher_argv[] = { s_self, "--child-launcher", mark, launcher_cases[i][0],
+                                        launcher_cases[i][1], NULL };
+        const bool killed = strcmp(launcher_argv[launcher_cases[i][1] ? 4 : 3], "stays") == 0;
+        NkProcessHandle launcher;
+        in_dir(mark, root, "launcher");
+        memset(&launcher, 0, sizeof(launcher));
+        assert(nk_platform_spawn_tool(s_self, launcher_argv, NULL, NULL, NULL, &launcher));
+        assert(stop_read_mark(mark, &first, &second) && first > 0);
+        bool ran_on = true;
+        if (killed) {
+            /* Well past the end of the thread that started it. */
+            pause_ms(700);
+            ran_on = !stop_process_ended((pid_t)first);
+            assert(kill((pid_t)launcher.process_id, SIGKILL) == 0);
+        }
+        (void)nk_platform_wait_process(&launcher, 10000);
+        assert(!launcher.is_active);
+        nk_platform_close_process(&launcher);
+        bool game_ended = stop_ended_within((pid_t)first, 3000);
+        stop_case(launcher_cases[i][2], ran_on && game_ended);
+        assert(unlink(mark) == 0);
+    }
+    /* A launcher that waits for its game, as the player does for a game started from a
+     * shortcut or from Steam, is the game's launcher all the same: the game plays to its own
+     * end. It did before this change too. */
+    {
+        const char *launcher_argv[] = { s_self, "--child-launcher", mark, "waits", NULL };
+        NkProcessHandle launcher;
+        in_dir(mark, root, "launcher");
+        memset(&launcher, 0, sizeof(launcher));
+        assert(nk_platform_spawn_tool(s_self, launcher_argv, NULL, NULL, NULL, &launcher));
+        assert(stop_read_mark(mark, &first, &second) && first > 0);
+        stop_case("a game whose launcher waits for it plays to its own end",
+                  nk_platform_wait_process(&launcher, 10000) == 7);
+        nk_platform_close_process(&launcher);
+        assert(unlink(mark) == 0);
+    }
+#else
+    printf("[POSIX_PROCESS_TEST] Subtest 26: NOT_RUN (a game is tied to its launcher's life by "
+           "Linux's parent-death signal; an Android title is another app process, and macOS has "
+           "no such signal)\n");
+#endif
+
+    assert(rmdir(root) == 0);
+    assert(s_stop_cases_failed == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strncmp(argv[1], "--child-", 8) == 0) return child_main(argc, argv);
     assert(nk_platform_get_executable_path(s_self, sizeof(s_self)));
@@ -1160,7 +1769,10 @@ int main(int argc, char **argv) {
     log_rotation_subtest();
 #if !defined(__ANDROID__)
     exec_failure_subtest();
+    standard_descriptor_subtest();
 #endif
+
+    stop_ways_out_subtest();
 
     printf("[POSIX_PROCESS_TEST] ALL POSIX PROCESS TESTS PASSED!\n");
     return 0;

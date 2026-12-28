@@ -775,6 +775,10 @@ class Sdl3vkLinkDependencyTests(unittest.TestCase):
         missing = [name for name in called
                    if not re.search(rf"^\w[\w \t*]*\b{name}\s*\([^;{{]*\{{", linked, re.MULTILINE)]
         self.assertEqual(missing, [], "gui.c calls these in the dialog renderer selftest's build, which has no body for them")
+        # overlay_host.c is linked for its fonts and drawing, without the pages and the input reader.
+        self.assertEqual(
+            sorted(set(re.findall(r"\bnk_overlay_host_(?:open|opened_by_touch|event|draw|build|close)\s*\(", built))), [],
+            "a menu's own calls need the pages, which that test does not link")
 
     def test_compiled_lines_follow_the_conditionals(self) -> None:
         text = ("#ifdef A\na\n#elif defined(B)\nb\n#else\nc\n#endif\n"
@@ -4282,9 +4286,10 @@ class SharedBuildFileTests(unittest.TestCase):
             self.assertEqual(Path(source).read_bytes(), b"new font")
             replace(source, target)
 
-        with mock.patch.object(self.build_profile.os, "replace", side_effect=look_then_replace) as moved:
+        with mock.patch.object(self.build_profile.os, "replace", side_effect=look_then_replace) as moved, \
+                mock.patch.object(self.build_profile.os, "fsync", wraps=os.fsync) as flushed:
             self.build_profile.put_in_place(self.shared, b"new font")
-        self.assertEqual(moved.call_count, 1)
+        self.assertEqual((flushed.call_count, moved.call_count), (1, 1))
         self.assertEqual(self.shared.read_bytes(), b"new font")
         self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
 
@@ -4332,14 +4337,13 @@ class SharedBuildFileTests(unittest.TestCase):
         # Make takes a font as done once its PGF is there: the licence text and the manifest
         # another build copies with it must be there first.
         rules = (ROOT / "mk" / "housekeeping.mk").read_text(encoding="utf-8").splitlines()
-        converters = [index for index, line in enumerate(rules) if "tools/ttf2pgf.py \"$" in line]
+        converters = [line for line in rules if "tools/ttf2pgf.py \"$" in line]
         self.assertEqual(len(converters), 3)
-        for index in converters:
-            self.assertIn("put_in_place('$(PROJECT_FONT_GENERATED_DIR_PY)/", rules[index - 1])
-            self.assertIn("-OFL.txt'", rules[index - 1])
+        for line in converters:
+            self.assertRegex(line, r'--licence-output "\$\(PROJECT_FONT_GENERATED_DIR_PY\)/[^"]*-OFL\.txt"')
         converter = (ROOT / "tools" / "ttf2pgf.py").read_text(encoding="utf-8")
-        self.assertLess(converter.index("put_in_place(args.manifest, manifest)"),
-                        converter.index("put_in_place(args.output, conversion.image)"))
+        writer = converter.split("def _write_outputs(", 1)[1].split("\ndef ", 1)[0]
+        self.assertLess(writer.index("put_in_place(path, data)"), writer.index("put_in_place(output, image)"))
 
 
 class Sdl3MakeFragmentTests(unittest.TestCase):

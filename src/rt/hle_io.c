@@ -14,6 +14,7 @@
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "../core/nk_shared_helpers.h"
 #include "nk_memstick_layout.h" /* the card's size, shared with the launcher (#5716) */
+#include "../ui/nk_ui_text.h"
 #include <stddef.h> /* offsetof (FILE_RENAME_INFO, #3743) */
 
 typedef struct HleDevctlRefusal {
@@ -580,8 +581,7 @@ static uint32_t io_read_payload(CpuState *s) {
                 if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed)) {
                     fprintf(stderr, "SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED: sceIoRead "
                             "(0x80010005)\n");
-                    gui_toast("Disc read error", "The game couldn't read a protected file on the "
-                              "disc. Details are in the log.");
+                    gui_toast(NK_UI_STR(RUNTIME_TOAST_DISC_READ), NK_UI_STR(RUNTIME_TOAST_DISC_READ_TEXT));
                 }
                 return 0x80010005u;
             }
@@ -823,25 +823,25 @@ void sr_mods_start(void) {
     iso_mods_state(&mods);
     char text[192];
     if (mods.off == ISO_MODS_OFF_ONLINE) {
-        gui_toast(SR_MODS_OFF_HEAD, "With Online play or Local play on, everyone plays the original game.");
+        gui_toast(SR_MODS_OFF_HEAD, NK_UI_STR(RUNTIME_MODS_OFF_ONLINE));
     } else if (mods.off == ISO_MODS_OFF_RECORDING) {
-        gui_toast(SR_MODS_OFF_HEAD, "This start records or replays the game, so it runs without mods.");
+        gui_toast(SR_MODS_OFF_HEAD, NK_UI_STR(RUNTIME_MODS_OFF_RECORDING));
     } else if (mods.off == ISO_MODS_OFF_STATES) {
-        gui_toast(SR_MODS_OFF_HEAD, "This start saves or loads states, so the game runs without mods.");
+        gui_toast(SR_MODS_OFF_HEAD, NK_UI_STR(RUNTIME_MODS_OFF_STATES));
     } else if (mods.off == ISO_MODS_OFF_NO_FOLDER) {
-        gui_toast(SR_MODS_OFF_HEAD, "SR_MODS_DIR names no folder, so the game runs without mods.");
+        gui_toast(SR_MODS_OFF_HEAD, NK_UI_STR(RUNTIME_MODS_OFF_NO_FOLDER));
     } else if (mods.off) {
-        gui_toast(SR_MODS_OFF_HEAD, "This start checks the game as it is, so it runs without mods.");
+        gui_toast(SR_MODS_OFF_HEAD, NK_UI_STR(RUNTIME_MODS_OFF_CHECK));
     } else if (mods.failed) {
-        gui_toast(SR_MODS_OFF_HEAD, "The disc's folders can't all be read, so the game runs without mods.");
+        gui_toast(SR_MODS_OFF_HEAD, NK_UI_STR(RUNTIME_MODS_OFF_UNREAD));
     } else if (mods.left_out > 1u) {
-        snprintf(text, sizeof(text), "%u mods can't be used. The log says why.", mods.left_out);
-        gui_toast("Mods left out", text);
+        snprintf(text, sizeof(text), NK_UI_STR(RUNTIME_MODS_LEFT_OUT_FORMAT), mods.left_out);
+        gui_toast(NK_UI_STR(RUNTIME_MODS_LEFT_OUT_HEAD), text);
     } else if (mods.left_out) {
         /* A reason is short; a folder's name can be any length. */
         if (strlen(mods.first_left_out) > 60u) snprintf(text, sizeof(text), "%s.", mods.first_reason);
         else snprintf(text, sizeof(text), "%.60s: %s.", mods.first_left_out, mods.first_reason);
-        gui_toast("Mod left out", text);
+        gui_toast(NK_UI_STR(RUNTIME_MOD_LEFT_OUT_HEAD), text);
     }
 }
 
@@ -849,9 +849,9 @@ void sr_mods_start(void) {
 static void io_mod_lost_note(void) {
     char mod[256], text[192];
     if (!iso_mods_lost(mod)) return;
-    snprintf(text, sizeof(text), "%.60s was changed or removed while the game runs. Start the game again.",
-             strlen(mod) > 60u ? "A mod" : mod);
-    gui_toast("Mod file missing", text);
+    snprintf(text, sizeof(text), NK_UI_STR(RUNTIME_MOD_LOST_FORMAT),
+             strlen(mod) > 60u ? NK_UI_STR(RUNTIME_MOD_UNNAMED) : mod);
+    gui_toast(NK_UI_STR(RUNTIME_MOD_LOST_HEAD), text);
 }
 
 /* iso_read for the read loops above: from the bytes fetched ahead when they cover the request. */

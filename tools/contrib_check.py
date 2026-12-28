@@ -199,11 +199,21 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
         recipes=("$(PLAYER_UI_TEST_EXE)",),
         defines=("NK_PLAYER_UI_REGRESSION_TEST",),
     ),
-    # The package builder's test reaches a test-only hook that the header declares
-    # under the same define its build sets.
+    # Both reach the platform file's stop seam, a child that can't be ended (#5756), which
+    # nk_platform.h declares under the defines that their builds set.
+    "tests/native/test_launch_resolution.c": StrictUnit(
+        recipes=("native-core-tests",),
+        defines=("NK_LAUNCH_TEST_SEAMS", "NK_PLATFORM_STOP_TEST_SEAM"),
+    ),
+    "tests/native/test_player_state.c": StrictUnit(
+        recipes=("player-state-test-bin",),
+        defines=("NK_TITLE_MANIFEST_TEST_SEAMS", "NK_SAVES_TEST_SEAMS", "NK_PLAYER_STATE_TEST_SEAMS"),
+    ),
+    # The package builder's test reaches a test-only hook and the platform's stop seam, which the
+    # headers declare under the defines its build sets.
     "tests/native/test_package_builder.c": StrictUnit(
         recipes=("package-builder-test-bin",),
-        defines=("NK_PLAYER_UI_REGRESSION_TEST",),
+        defines=("NK_PLAYER_UI_REGRESSION_TEST", "NK_PLATFORM_STOP_TEST_SEAM"),
     ),
     # The RA bridge uses pinned player-only rcheevos headers. Those include roots come from
     # the player recipe, not the generic native-core include set.
@@ -608,6 +618,7 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "git_history": {"objects": ()},
     "hst_doctor": {"gpu_dir": ()},
     "installer": {"folder": ()},
+    "library_build": {"mock.patch.object(Path, 'glob', return_value=iter(()))": ()},  # a folder that can't be listed
     "library_sweep": {"manifest_dir": ()},
     "nk_cli_progress": {"Path(folder)": ()},
     "player_package_determinism": {"root": ()},

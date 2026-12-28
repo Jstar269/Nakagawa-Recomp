@@ -179,7 +179,9 @@ static void run_probe(NkLaunchSession *session, const char *report_path, char *o
                       size_t observed_cap) {
     FILE *report;
     size_t got;
-    assert(nk_launch_start(session) == NK_OK);
+    NkResult started = nk_launch_start(session);
+    if (started != NK_OK) fprintf(stderr, "[LAUNCH_TEST] child start: %s\n", session->last_error);
+    assert(started == NK_OK);
     assert(nk_launch_wait(session, -1) == 0);
     nk_launch_stop(session);
     report = fopen(report_path, "rb");
@@ -387,11 +389,15 @@ static int write_launch_environment_probe(void) {
     const char *code_capture = getenv("SR_CODE_CAPTURE");
     const char *boot_path = getenv("SR_BOOT_PATH");
     const char *adhoc_enabled = getenv("SR_ADHOC_ENABLED");
+    const char *offline = getenv("SR_OFFLINE_FILE");
     const char *adhoc_name_mark = getenv("SR_ADHOC_NAME_MARK");
     const char *adhoc_server = getenv("SR_ADHOC_SERVER");
     const char *adhoc_offset = getenv("SR_ADHOC_PORT_OFFSET");
     const char *adhoc_off_file = getenv("SR_ADHOC_OFF_FILE");
     const char *local_play_host = getenv("SR_LOCAL_PLAY_HOST");
+    const char *adhoc_build = getenv("SR_ADHOC_BUILD");
+    const char *cross_play = getenv("SR_ADHOC_CROSS_PLAY");
+    const char *room_tag = getenv("SR_ADHOC_ROOM_TAG");
     char nickname_utf8[512];
     const char *nickname = probe_env_utf8("SR_NICKNAME", nickname_utf8, sizeof(nickname_utf8));
     const char *cheats = getenv("SR_CHEATS");
@@ -440,11 +446,15 @@ static int write_launch_environment_probe(void) {
                      "SR_BOOT_PATH=%s\n"
                      "SR_NICKNAME=%s\n"
                      "SR_ADHOC_ENABLED=%s\n"
+                     "SR_OFFLINE_FILE=%s\n"
                      "SR_ADHOC_NAME_MARK=%s\n"
                      "SR_ADHOC_SERVER=%s\n"
                      "SR_ADHOC_PORT_OFFSET=%s\n"
                      "SR_ADHOC_OFF_FILE=%s\n"
                      "SR_LOCAL_PLAY_HOST=%s\n"
+                     "SR_ADHOC_BUILD=%s\n"
+                     "SR_ADHOC_CROSS_PLAY=%s\n"
+                     "SR_ADHOC_ROOM_TAG=%s\n"
                      "SR_CHEATS=%s\n"
                      "SR_CHEATS_FILE=%s\n",
                      iso ? iso : "<unset>",
@@ -488,17 +498,27 @@ static int write_launch_environment_probe(void) {
                      boot_path ? boot_path : "<unset>",
                      nickname ? nickname : "<unset>",
                      adhoc_enabled ? adhoc_enabled : "<unset>",
+                     offline ? offline : "<unset>",
                      adhoc_name_mark ? adhoc_name_mark : "<unset>",
                      adhoc_server ? adhoc_server : "<unset>",
                      adhoc_offset ? adhoc_offset : "<unset>",
                      adhoc_off_file ? adhoc_off_file : "<unset>",
                      local_play_host ? local_play_host : "<unset>",
+                     adhoc_build ? adhoc_build : "<unset>",
+                     cross_play ? cross_play : "<unset>",
+                     room_tag ? room_tag : "<unset>",
                      cheats ? cheats : "<unset>",
                      cheats_file ? cheats_file : "<unset>") >= 0;
     if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
     if (fprintf(f, "SR_PAUSE_IN_BACKGROUND=%s\n",
                 pause_in_background ? pause_in_background : "<unset>") < 0)
         ok = 0;
+    static const char *const recording[] = {"SR_RECORD", "SR_RECORD_PLAYED", "SR_DETERMINISTIC_CLOCK",
+                                            "SR_REPLAY_CHECKPOINT_EVERY", "SR_REPLAY", "SR_SAVESTATE_DIR"};
+    for (size_t i = 0; i < sizeof(recording) / sizeof(recording[0]); i++) {
+        const char *value = getenv(recording[i]);
+        if (fprintf(f, "%s=%s\n", recording[i], value ? value : "<unset>") < 0) ok = 0;
+    }
     if (fprintf(f, "SR_WINDOW_REQUIRED=%s\n", window_required ? window_required : "<unset>") < 0)
         ok = 0;
     if (fclose(f) != 0) ok = 0;
@@ -514,14 +534,13 @@ static int write_launch_environment_probe(void) {
 #endif
     }
 #if !defined(_WIN32) && !defined(_WIN64)
-    /* Subtest 21 sets NK_LAUNCH_TEST_OUTLIVE_STOP so the probe outlives nk_launch_stop: it
-     * leaves the process group the stop signals, says so in "<path>.ready", and ends with code
-     * 9 once <path> exists. */
+    /* Subtest 21 sets NK_LAUNCH_TEST_OUTLIVE_STOP for the probe that outlives nk_launch_stop:
+     * it says in "<path>.ready" that it runs, and ends with code 9 once <path> exists. The
+     * test names it to the platform's seam, so no stop reaches it. */
     const char *outlive_stop = getenv("NK_LAUNCH_TEST_OUTLIVE_STOP");
     if (outlive_stop != NULL) {
         char ready[1100];
         snprintf(ready, sizeof(ready), "%s.ready", outlive_stop);
-        if (setpgid(0, getpgid(getppid())) != 0) return 5;
         FILE *mark = fopen(ready, "wb");
         if (mark == NULL || fclose(mark) != 0) return 5;
         const struct timespec nap = { 0, 10000000L };
@@ -555,6 +574,17 @@ static bool test_child_exited(int pid, unsigned timeout_ms) {
     /* The POSIX stop path reaps the child before it returns. */
     (void)timeout_ms;
     return kill((pid_t)pid, 0) != 0 && errno == ESRCH;
+#endif
+}
+
+/* Milliseconds on a clock that only goes forward, for the stop tests. */
+static uint64_t test_stop_clock_ms(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec now;
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
 #endif
 }
 
@@ -735,7 +765,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_upscale;
     char *old_upscale = capture_environment_value("SR_PRESENT_UPSCALE", &had_upscale);
     set_environment_value("SR_PRESENT_UPSCALE", "fsr1");
-    /* Nor an inherited movie upscaler: authentic runs it off, an enhanced session keeps it. */
+    /* Nor an inherited movie upscaler: authentic runs it off, an enhanced session follows the setting. */
     bool had_movie;
     char *old_movie = capture_environment_value("SR_MOVIE_UPSCALE", &had_movie);
     set_environment_value("SR_MOVIE_UPSCALE", "anime4k");
@@ -806,6 +836,15 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_local_play_host;
     char *old_local_play_host = capture_environment_value("SR_LOCAL_PLAY_HOST", &had_local_play_host);
     set_environment_value("SR_LOCAL_PLAY_HOST", "192.168.77.5/24");
+    bool had_adhoc_build;
+    char *old_adhoc_build = capture_environment_value("SR_ADHOC_BUILD", &had_adhoc_build);
+    set_environment_value("SR_ADHOC_BUILD", "poisoned-build");
+    bool had_cross_play;
+    char *old_cross_play = capture_environment_value("SR_ADHOC_CROSS_PLAY", &had_cross_play);
+    set_environment_value("SR_ADHOC_CROSS_PLAY", "poisoned-switch");
+    bool had_room_tag;
+    char *old_room_tag = capture_environment_value("SR_ADHOC_ROOM_TAG", &had_room_tag);
+    set_environment_value("SR_ADHOC_ROOM_TAG", "1");
 
     /* The enhanced build launches or nothing does (docs/ENHANCEMENT_CONTRACT.md
        section 9): with no packages/<disc>-enhanced-<id>, neither the developer
@@ -872,6 +911,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     session.config.resolution_scale = 2;
     session.config.present_scaling = NK_PRESENT_SCALING_INTEGER;
     session.config.present_upscale = NK_PRESENT_UPSCALE_FSR1;  /* the setting; authentic still exports off */
+    assert(session.config.movie_upscale == NK_MOVIE_UPSCALE_OFF);
+    session.config.movie_upscale = NK_MOVIE_UPSCALE_FSR1;      /* likewise */
     session.config.low_latency = true;                         /* the same */
     session.config.hdr_nits = 200;
     session.config.fps_cap = 30;
@@ -1160,6 +1201,33 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(!nk_launch_adhoc_off_path("", helper, sizeof(helper)) && helper[0] == '\0');
         assert(!nk_launch_adhoc_off_path(session.boot_event_file_path, helper, 8u) &&
                helper[0] == '\0');
+        /* A long boot-event path still names the off marker in the child. */
+        char ordinary[NK_MAX_PATH];
+        snprintf(ordinary, sizeof(ordinary), "%s", session.boot_event_file_path);
+        size_t length = strlen(root);
+        assert(length < 500u);
+        memcpy(session.boot_event_file_path, root, length);
+        while (length < 501u) {
+            session.boot_event_file_path[length++] = sep;
+            size_t part = 501u - length < 100u ? 501u - length : 100u;
+            memset(session.boot_event_file_path + length, 'x', part);
+            length += part;
+        }
+        session.boot_event_file_path[length] = '\0';
+        /* The launcher writes the game's output to that file, so its folder is there. */
+        char long_folder[NK_MAX_PATH];
+        snprintf(long_folder, sizeof(long_folder), "%s", session.boot_event_file_path);
+        *strrchr(long_folder, sep) = '\0';
+        if (nk_platform_mkdir_p(long_folder)) {
+            run_probe(&session, report_path, observed, sizeof(observed));
+            snprintf(expected_off, sizeof(expected_off), "SR_ADHOC_OFF_FILE=%s.online-off\n",
+                     session.boot_event_file_path);
+            assert(strstr(observed, expected_off) != NULL);
+        } else {
+            printf("[LAUNCH_TEST] a boot-event path of 501 bytes: NOT_RUN (this host makes no "
+                   "folder that deep, as Windows without long paths)\n");
+        }
+        snprintf(session.boot_event_file_path, sizeof(session.boot_event_file_path), "%s", ordinary);
     }
     {
         char expected[NK_MAX_PATH * 2 + 64];
@@ -1190,6 +1258,27 @@ static void test_no_iso_child_environment(const char *test_executable,
                  "%s", "192.168.1.20");
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_ADHOC_NAME_MARK=0\n") != NULL);
+        /* Go offline (#4959): the game gets the name of the launcher's file, never an inherited one,
+           and with the switch on Online play and Local play stay out of it, whatever the session
+           says. */
+        bool had_offline;
+        char *old_offline = capture_environment_value("SR_OFFLINE_FILE", &had_offline);
+        set_environment_value("SR_OFFLINE_FILE", "inherited/go-offline");
+        assert(nk_offline_use_file("this/launcher/go-offline") && !nk_offline());
+        assert(strstr(observed, "SR_LOCAL_PLAY_HOST=192.168.1.20/24\n") != NULL);
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_OFFLINE_FILE=this/launcher/go-offline\n") &&
+               strstr(observed, "SR_ADHOC_ENABLED=1\n"));
+        session.config.offline = true;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_ADHOC_ENABLED=0\n"));
+        assert(strstr(observed, "SR_ADHOC_SERVER=\n") && strstr(observed, "SR_LOCAL_PLAY_HOST=\n"));
+        assert(strstr(observed, "SR_ADHOC_OFF_FILE=\n"));
+        session.config.offline = false;
+        assert(nk_offline_use_file(NULL));
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_OFFLINE_FILE=\n"));
+        restore_environment_value("SR_OFFLINE_FILE", old_offline, had_offline);
         session.config.online_play_name_mark = false;
         session.config.local_play_host[0] = '\0';
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
@@ -1209,12 +1298,45 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
         assert(strstr(observed, "SR_ADHOC_SERVER=192.168.1.20\n") != NULL);
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=192.168.1.20/24\n") != NULL);
+        /* The room tag's build (#4952), for Online play and Local play alike and for no other launch.
+           This session is no package, so its build is not known (test_player_state.c launches
+           packages). */
+        assert(strstr(observed, "SR_ADHOC_BUILD=unknown\n") != NULL);
+        /* "Play with PSP and PPSSPP players" (#4952): on as prepare_session leaves it, and off. */
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=1\n") != NULL);
+        /* The build is sent only when the answered card named it: not as prepare_session leaves it,
+           and an inherited 1 is masked. */
+        assert(strstr(observed, "SR_ADHOC_ROOM_TAG=0\n") != NULL);
+        session.config.adhoc_room_tag = true;
+        session.config.adhoc_cross_play = false;
         snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
                  "192.168.1.0/24");                                 /* the subnet, not a device */
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
                  "%s", "192.168.1.0");
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=0\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_ROOM_TAG=1\n") != NULL);
+        {
+            /* With the switch off a package built before it does not start; with it on, or with Online
+               play and Local play off, the switch keeps nothing from starting. */
+            char kept[NK_MAX_PATH + 8];
+            assert(snprintf(kept, sizeof(kept), "%s.kept", session.executable_path) < (int)sizeof(kept));
+            assert(rename(session.executable_path, kept) == 0);
+            write_file(session.executable_path, "an older runtime: it names SR_ADHOC_CROSS and SR_CHEATS_" "FILE");
+            for (int off = 0; off < 3; off++) {
+                session.config.adhoc_cross_play = off == 1;
+                session.config.online_play = off != 2;
+                session.last_error[0] = '\0';
+                assert(nk_launch_start(&session) != NK_OK);   /* the last two: it is no program */
+                assert((strstr(session.last_error, "\"Play with PSP and PPSSPP players\" is off, but this game's "
+                                                   "package was built before that switch existed") != NULL) == (off == 0));
+            }
+            assert(remove(session.executable_path) == 0 && rename(kept, session.executable_path) == 0);
+            session.config.adhoc_cross_play = false;
+            session.config.online_play = true;
+        }
+        session.config.adhoc_cross_play = true;
         snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
                  "8.8.8.8/24");                                     /* not a home network */
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
@@ -1229,6 +1351,10 @@ static void test_no_iso_child_environment(const char *test_executable,
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_ADHOC_ENABLED=0\n") != NULL);
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_BUILD=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_ROOM_TAG=0\n") != NULL);
+        session.config.adhoc_room_tag = false;
         session.config.online_play = true;
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
                  "%s", "socom.cc");
@@ -1352,9 +1478,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_ACE=v1;af=8;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off\n") != NULL);
     assert(strstr(observed, "SR_TEX_REPLACE=\n") != NULL);
     assert(strstr(observed, "fixture-pack-folder") == NULL);
-    /* An enhanced session follows the setting, and keeps the inherited movie upscaler. */
+    /* An enhanced session follows the settings, not the parent's anime4k. */
     assert(strstr(observed, "SR_PRESENT_UPSCALE=fsr1\n") != NULL);
-    assert(strstr(observed, "SR_MOVIE_UPSCALE=anime4k\n") != NULL);
+    assert(strstr(observed, "SR_MOVIE_UPSCALE=fsr1\n") != NULL);
     assert(strstr(observed, "SR_HDR=200\n") != NULL);
     assert(strstr(observed, "SR_LOW_LATENCY=on\n") != NULL);
     {
@@ -1408,6 +1534,33 @@ static void test_no_iso_child_environment(const char *test_executable,
     session.config.reduce_motion = NK_REDUCE_MOTION_SYSTEM;
     session.config.render_scale_not_kept = false;
     session.config.confirm_button = NK_CONFIRM_BUTTON_SOUTH;
+    /* A run a person plays is recorded (#4969) with cheats and online play off, and inherited
+       replay and save-state switches, which the runtime refuses beside it, never reach it. */
+    {
+        assert(nk_launch_runtime_records_play(session.executable_path));
+        snprintf(session.config.record_path, sizeof(session.config.record_path), "played.nkrec");
+        const bool had_online_play = session.config.online_play;
+        assert(session.config.cheats);
+        session.config.online_play = false;
+        assert(nk_launch_start(&session) != NK_OK &&
+               strstr(session.last_error, "A recorded run needs cheats and online play off") != NULL);
+        session.config.cheats = false;
+        session.config.online_play = true;
+        assert(nk_launch_start(&session) != NK_OK);
+        session.config.online_play = false;
+        set_environment_value("SR_REPLAY", "poisoned-parent-replay");
+        set_environment_value("SR_SAVESTATE_DIR", "poisoned-parent-states");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_RECORD=played.nkrec\nSR_RECORD_PLAYED=1\nSR_DETERMINISTIC_CLOCK=1\n"
+                                "SR_REPLAY_CHECKPOINT_EVERY=3600\nSR_REPLAY=<unset>\nSR_SAVESTATE_DIR=<unset>\n") != NULL);
+        restore_environment_value("SR_REPLAY", NULL, false);
+        restore_environment_value("SR_SAVESTATE_DIR", NULL, false);
+        session.config.record_path[0] = '\0';
+        session.config.cheats = true;
+        session.config.online_play = had_online_play;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_RECORD=<unset>\nSR_RECORD_PLAYED=<unset>\nSR_DETERMINISTIC_CLOCK=<unset>\n") != NULL);
+    }
     /* The acceptance checkpoint is evidence: an Enhanced or Ace line refuses to launch it. */
     session.config.headless_accept_presented_frames = 3u;
     assert(nk_launch_start(&session) != NK_OK);
@@ -1433,6 +1586,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         write_file(session.executable_path, "an older runtime: it names SR_CHEATS_FIL and SR_CHEATS, never the file's variable"
                    " (" NK_OUTPUT_RELAY_VERSION ")");
         assert(!nk_launch_runtime_reads_cheats(session.executable_path));
+        assert(!nk_launch_runtime_records_play(session.executable_path));
         assert(nk_launch_start(&session) != NK_OK);
         assert(strstr(session.last_error, "built before cheats existed") != NULL &&
                strstr(session.last_error, "Rebuild the package to use cheats, or turn cheats off") != NULL);
@@ -1455,8 +1609,9 @@ static void test_no_iso_child_environment(const char *test_executable,
        are on; with them off it names nothing. */
     snprintf(session.config.cheats_file, sizeof(session.config.cheats_file), "named-cheats.ini");
 
-    /* Either an enhanced build or Ace Mode alone is enough to follow the upscale setting
+    /* Either an enhanced build or Ace Mode alone is enough to follow the upscale settings
        (an enhancement package or Ace, not both): one launch with each. */
+    session.config.movie_upscale = NK_MOVIE_UPSCALE_ANIME4K;
     for (int only = 0; only < 2; only++) {
         if (only == 0) {
             snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id),
@@ -1478,6 +1633,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, only == 0 ? "SR_ACE=off\n"
                                           : "SR_ACE=v1;af=8;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off\n") != NULL);
         assert(strstr(observed, "SR_PRESENT_UPSCALE=fsr1\n") != NULL);
+        assert(strstr(observed, "SR_MOVIE_UPSCALE=anime4k\n") != NULL);
         assert(strstr(observed, "SR_LOW_LATENCY=on\n") != NULL);
         assert(strstr(observed, only == 0 ? "SR_CHEATS=1\n" : "SR_CHEATS=0\n") != NULL);
         assert(strstr(observed, only == 0 ? "SR_CHEATS_FILE=named-cheats.ini\n" : "SR_CHEATS_FILE=\n") != NULL);
@@ -2154,6 +2310,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_adhoc_off);
     restore_environment_value("SR_ADHOC_OFF_FILE", old_adhoc_off_file, had_adhoc_off_file);
     restore_environment_value("SR_LOCAL_PLAY_HOST", old_local_play_host, had_local_play_host);
+    restore_environment_value("SR_ADHOC_BUILD", old_adhoc_build, had_adhoc_build);
+    restore_environment_value("SR_ADHOC_CROSS_PLAY", old_cross_play, had_cross_play);
+    restore_environment_value("SR_ADHOC_ROOM_TAG", old_room_tag, had_room_tag);
     free(old_adhoc_off_file);
     restore_environment_value("SR_CHEATS", old_cheats, had_cheats);
     restore_environment_value("SR_CHEATS_FILE", old_cheats_file, had_cheats_file);
@@ -3091,6 +3250,9 @@ static bool relay_test_write_output(void) {
                                              (unsigned long long)n);
                 }
             }
+            /* What the pause menu's Mark a problem writes, among the output that is cut later. */
+            const char *mark = getenv("NK_LAUNCH_TEST_OUTPUT_MARK");
+            if (mark && *mark) fprintf(stderr, "%s\n", mark);
             if (ferror(stderr)) return false;
             events = false;
             continue;
@@ -3645,6 +3807,27 @@ static void test_bounded_game_output(const char *test_executable, const char *ba
     (void)relay_test_assert_cut(run_path, &run, true, false, &gap_end, &kept);
     assert(kept == NK_LAUNCH_RUN_LOG_GAP_EVENTS);
 
+    /* A problem marked in the part that is left out stays: the report reads it from this file.
+       Failing before: the player saw that the moment was marked, and the report had no mark. */
+    set_environment_value("NK_LAUNCH_TEST_OUTPUT_MARK",
+                          "SR_MARK: problem=video utc=2026-12-28T10:00:00Z run_ms=10000 vblank=600 "
+                          "mode=authentic");
+    relay_test_run(&session, run_path, (uint64_t)40u * 1024u * 1024u, false,
+                   (int64_t)20 * 1024 * 1024, 3u, &run);
+    restore_environment_value("NK_LAUNCH_TEST_OUTPUT_MARK", NULL, false);
+    (void)relay_test_assert_cut(run_path, &run, false, false, &gap_end, &kept);
+    assert(kept == 3u && run.report.left_out_events == 0u);
+    assert(relay_test_file_holds(run_path, "SR_MARK: problem=video ", &count) && count == 1u);
+
+    /* A mark only quotes. One that names an event is no event: the reader gets the three real ones.
+       Failing before: a mark with window_ready in it told the launcher that the window was up. */
+    set_environment_value("NK_LAUNCH_TEST_OUTPUT_MARK",
+                          "SR_MARK BOOT_EVENT phase=window_ready backend=sdl");
+    relay_test_run(&session, run_path, (uint64_t)1024u * 1024u, false, (int64_t)512 * 1024, 3u, &run);
+    restore_environment_value("NK_LAUNCH_TEST_OUTPUT_MARK", NULL, false);
+    assert(run.lines.stop_seen && run.lines.probe_events == 2u && run.lines.lines == 3u);
+    assert(relay_test_file_holds(run_path, "SR_MARK BOOT_EVENT phase=window_ready ", &count) && count == 1u);
+
     /* A process the game left running still holds the pipe after the game exits: the final
        read waits only as long as it is given, says the output did not reach its end, and
        keeps what arrived. */
@@ -3893,6 +4076,61 @@ static void test_launch_stop_functionality(const char *test_executable, const ch
     nk_launch_stop(&session);
     assert(session.is_running == false);
 
+    /* A child the host would not end keeps its session: the launcher goes on following it, and a
+     * later stop can still end it. Failing before: the session was marked stopped and its handle
+     * closed while the child ran on. */
+    {
+        NkProcessHandle real;
+        assert(nk_launch_prepare_session(&session, &game, root) == NK_OK);
+        assert(nk_launch_start(&session) == NK_OK);
+        child_pid = session.process.process_id;
+        native_test_make_unstoppable(&session.process, &real);
+        bool stopped = nk_launch_stop(&session);
+        bool followed = session.is_running && nk_launch_is_running(&session);
+        native_test_make_stoppable(&session.process, &real);
+        bool alive = !test_child_exited(child_pid, 0);
+        session.is_running = true;
+        /* A stop that is pending only looks (#5952); asking again is what ends it. */
+        assert(session.stop_pending && !nk_launch_stop(&session));
+        assert(nk_launch_stop_again(&session));
+        assert(!session.is_running && test_child_exited(child_pid, 5000));
+        assert(!stopped && followed && alive);
+    }
+
+    /* While the end is pending, the looks force it again by themselves, about once a second:
+     * a child the stop missed ends without anyone asking again. A look never waits for it, and
+     * a look made before the second is over only looks. Failing before: the looks only looked,
+     * so this child ran on until the 20 s below were over. */
+    {
+        NkProcessHandle real;
+        assert(nk_launch_prepare_session(&session, &game, root) == NK_OK);
+        assert(nk_launch_start(&session) == NK_OK);
+        child_pid = session.process.process_id;
+        native_test_make_unstoppable(&session.process, &real);
+        assert(!nk_launch_stop(&session) && session.stop_pending);
+        native_test_make_stoppable(&session.process, &real);
+        const uint64_t stop_returned = test_stop_clock_ms();
+        uint64_t longest_look = 0u;
+        bool ended = false, early_look_only_looked = true;
+        while (!ended && test_stop_clock_ms() - stop_returned < 20000u) {
+            const uint64_t before = test_stop_clock_ms();
+            ended = !nk_launch_is_running(&session);
+            const uint64_t after = test_stop_clock_ms();
+            if (after - before > longest_look) longest_look = after - before;
+            if (ended && after - stop_returned < NK_PLATFORM_FORCE_AGAIN_MS / 2u) {
+                early_look_only_looked = false;
+            }
+            if (!ended) nk_platform_pause(10u);
+        }
+        const uint64_t took = test_stop_clock_ms() - stop_returned;
+        assert(ended && !session.is_running && !session.stop_pending);
+        assert(early_look_only_looked && took >= NK_PLATFORM_FORCE_AGAIN_MS / 2u);
+        assert(longest_look < 500u);
+        assert(test_child_exited(child_pid, 5000));
+        assert(nk_launch_stop(&session) && session.process.native_handle == NULL);
+        printf("[LAUNCH_TEST] a pending stop was forced again by the looks after %u ms; the "
+               "longest look took %u ms\n", (unsigned)took, (unsigned)longest_look);
+    }
 #if !defined(_WIN32) && !defined(_WIN64)
     /* 5b. #5952: a child that outlives the stop stays the session's, with its handle, until it
      * is gone, and its own exit code is the session's. Failing before: is_running is false
@@ -3910,6 +4148,7 @@ static void test_launch_stop_functionality(const char *test_executable, const ch
         for (int i = 0; i < 1000 && nk_platform_path_missing(ready); ++i) (void)nanosleep(&nap, NULL);
         assert(!nk_platform_path_missing(ready));
         child_pid = session.process.process_id;
+        nk_platform_test_set_unstoppable(child_pid);
         nk_launch_stop(&session);
         assert(session.is_running && session.stop_pending);
         assert(session.process.process_id == child_pid);
@@ -3919,6 +4158,7 @@ static void test_launch_stop_functionality(const char *test_executable, const ch
         assert(nk_launch_start(&session) == NK_ERROR_ALREADY_EXISTS);
         write_file(release, "end");
         assert(nk_launch_wait(&session, 20000) == 9);
+        nk_platform_test_set_unstoppable(0);
         assert(!session.is_running && !session.stop_pending && session.exit_code == 9);
         nk_launch_stop(&session);
         assert(session.process.native_handle == NULL && session.exit_code == 9);
@@ -4359,6 +4599,13 @@ static void test_non_ascii_user_data_root(const char *base, char sep) {
     NkFontStatus font_status = nk_font_check_cache(root, font_message,
                                                    sizeof(font_message));
     assert(font_status == NK_FONT_STATUS_INVALID);
+    assert(!strcmp(font_message, "The list of your imported fonts is damaged. Select Remove "
+                                 "imported fonts, then import them again."));
+    FILE *cache = nk_fopen_utf8(manifest, "rb");
+    assert(cache && nk_font_check_cache_latin_index_file(root, 0, cache, font_message,
+                                                        sizeof(font_message)) ==
+                    NK_FONT_SLOT_CHECK_MANIFEST_INVALID);
+    assert(fclose(cache) == 0);
     assert(strstr(font_message, "is malformed") != NULL);
     assert(strstr(font_message, "unreadable") == NULL);
     snprintf(pgf, sizeof(pgf), "%s%cnkjpn.pgf", font_dir, sep);
@@ -4525,6 +4772,84 @@ static void test_keep_run_log(const char *base, char sep) {
         remove(lock_file);
     }
     test_rmdir(log_dir);
+}
+
+/* The problem marks in the part a keep cuts stay in the kept log, whole and in order, before the
+ * tail (#3404): the pause menu said that the report lists them. */
+static void test_keep_run_log_marks(const char *base, char sep) {
+#define MARK_LINE(kind, frame) "SR_MARK: problem=" kind " utc=2026-11-02T12:05:09Z run_ms=20000 " \
+                               "vblank=" frame " mode=authentic\n"
+    static char run[40000];
+    static char text[40000];
+    char events[700];
+    char log_dir[700];
+    char last[800];
+    char prev[800];
+    char kept[800];
+    char lock_file[820];
+    printf("[LAUNCH_TEST] Subtest 22b: a cut run keeps its problem marks\n");
+    fflush(stdout);
+    snprintf(events, sizeof(events), "%s%crun-marks.events", base, sep);
+    snprintf(log_dir, sizeof(log_dir), "%s%crun-marks", base, sep);
+    snprintf(last, sizeof(last), "%s%cgame-TEST00001-last.txt", log_dir, sep);
+    snprintf(prev, sizeof(prev), "%s%cgame-TEST00001-prev.txt", log_dir, sep);
+
+    /* One mark first, one across the 16 KiB the keep reads at a time, lines that only mention a
+       mark or are too long to be one, a mark the cut lands in, and one in the kept tail. */
+    size_t used = (size_t)snprintf(run, sizeof(run), "%sguest says %s", MARK_LINE("audio", "1"),
+                                   MARK_LINE("other", "90"));
+    used += (size_t)snprintf(run + used, sizeof(run) - used, "SR_MARK: problem=audio %0300d\n", 0);
+    while (used < 16384u - 20u) run[used++] = 'x';
+    run[used++] = '\n';
+    used += (size_t)snprintf(run + used, sizeof(run) - used, "%s", MARK_LINE("video", "2"));
+    assert(used > 16384u);
+    used += (size_t)snprintf(run + used, sizeof(run) - used, "frame\n%s", MARK_LINE("input", "3"));
+    const size_t cut = used;
+    used += (size_t)snprintf(run + used, sizeof(run) - used, "tail\n%slast line\n",
+                             MARK_LINE("other", "4"));
+    write_file(events, run);
+    assert(nk_launch_keep_run_log_in(events, log_dir, "TEST00001", (uint64_t)(used - cut) + 10u,
+                                     kept, sizeof(kept)));
+    assert(read_small_file(last, text, sizeof(text)) > 0);
+    static const char expected[] =
+        "[nakagawa] problem marks in the cut part: 3; the last 3 are kept here\n"
+        MARK_LINE("audio", "1") MARK_LINE("video", "2") MARK_LINE("input", "3")
+        "tail\n" MARK_LINE("other", "4") "last line\n";
+    const char *body = strchr(text, '\n');
+    assert(strncmp(text, "[nakagawa] the first ", 21) == 0 && body != NULL);
+    assert(strcmp(body + 1, expected) == 0);
+
+    /* More marks than a cut keeps: the newest are kept, and the count says how many there were. */
+    const unsigned marks = NK_LAUNCH_RUN_LOG_MARKS_MAX + 3u;
+    used = 0;
+    for (unsigned i = 0; i < marks; ++i) {
+        used += (size_t)snprintf(run + used, sizeof(run) - used,
+                                 "SR_MARK: problem=audio n=%u\r\n", i);
+    }
+    used += (size_t)snprintf(run + used, sizeof(run) - used, "0123456789\nend\n");
+    write_file(events, run);
+    assert(nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 10u, kept, sizeof(kept)));
+    assert(read_small_file(last, text, sizeof(text)) > 0);
+    char line[120];
+    snprintf(line, sizeof(line), "problem marks in the cut part: %u; the last %u are kept here\n",
+             marks, NK_LAUNCH_RUN_LOG_MARKS_MAX);
+    body = strstr(text, line);
+    assert(body != NULL);
+    body += strlen(line);
+    for (unsigned i = 3u; i < marks; ++i) {
+        int length = snprintf(line, sizeof(line), "SR_MARK: problem=audio n=%u\r\n", i);
+        assert(strncmp(body, line, (size_t)length) == 0);
+        body += length;
+    }
+    assert(strcmp(body, "end\n") == 0);
+
+    remove(events);
+    remove(last);
+    remove(prev);
+    snprintf(lock_file, sizeof(lock_file), "%s.lock", last);
+    remove(lock_file);
+    test_rmdir(log_dir);
+#undef MARK_LINE
 }
 
 #if defined(NK_LAUNCH_TEST_SEAMS)
@@ -7699,7 +8024,7 @@ static void test_memstick_reading_owners_asks_at_every_receipt(const char *base)
             assert(nk_memstick_savedata_bring_in(root, slots[0], &offer) == NK_MEMSTICK_COLLISION_COPIED);
         }
         AskedLook counter = {0u};
-        const NkMemstickChangedLook look = {NULL, asked_look_stop, &counter};
+        const NkMemstickChangedLook look = {NULL, asked_look_stop, &counter, NULL};
         NkMemstickGameUnits units;
         assert(nk_memstick_look_game_units(root, &game, 1u, 0u, &look, &units, error, sizeof(error)) ==
                NK_MEMSTICK_OWNERSHIP_OK);
@@ -13017,6 +13342,7 @@ int main(int argc, char **argv) {
 #endif
 
     test_keep_run_log(base, sep);
+    test_keep_run_log_marks(base, sep);
     test_keep_run_log_publish_safety(argv[0], base, sep);
 
     test_launcher_display_choice();
