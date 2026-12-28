@@ -290,6 +290,8 @@ int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {
     *present_out = 0;
     return 1;
 }
+/* No disc here, so no file patches: files=patch is reported as never run. */
+int sr_file_patches_start(int wanted) { (void)wanted; return 0; }
 
 /* --- Perf stubs (perf.c) --- */
 void     sr_perf_init(void) {}
@@ -305,7 +307,9 @@ void     sr_perf_shutdown(void) {}
 /* Execution-share counters (perf.c owns the real ones; only the symbols are needed here). */
 int sr_exec_tier;
 uint64_t sr_exec_interp_instructions;
+uint64_t sr_exec_aot_instructions;
 void sr_exec_tier_switch(int tier) { sr_exec_tier = tier; }
+const char *sr_exec_entry_reason(void) { return "not-measured"; }
 unsigned sr_exec_interp_entry(uint32_t entry_pc) { (void)entry_pc; return 0u; }
 void sr_exec_interp_exit(int returned_to_aot, int call_return, unsigned previous_run) {
     (void)returned_to_aot; (void)call_return; (void)previous_run;

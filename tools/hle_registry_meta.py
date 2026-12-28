@@ -2647,8 +2647,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_umd_io_console_model",
             "docs/HARDWARE_ORACLE.md (PSP-UMDIO-001: io-dopen-0000..0005)",
+            "PSPAutotests tests/io/directory/directory.expected (recorded on a PSP): a missing folder, named relative to the current one, answers 0x80010002",
+            "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
         ],
-        "limitation": "the measured cells establish results and close outcomes for six fixed UMD/disc path calls only; directory contents/order, MS0 paths and general error precedence remain unmeasured (#341)",
+        "limitation": "the measured cells establish results and close outcomes for six fixed UMD/disc path calls only, and the recording a missing Memory Stick folder; a missing folder on another device and a name that is a file answer an unmeasured error, and directory contents/order and general error precedence remain unmeasured (#341)",
     },
     "h_CreateThread": {
         "status": "partial",
@@ -2691,9 +2693,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): an ms0 file reports mode 0x21ff attr 0x0020 and its size, a directory mode 0x11ff attr 0x0010, bytes [0..63] are written and st_private is left untouched",
+            "PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): the ms0 volume root returns 0x80010016",
+            "PSP-3000 6.61, probe case hle-io-names (#5619, #5622): an ms0 folder or file named with a slash at the end returns 0x80010016",
             "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
+            "tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places",
         ],
-        "limitation": "only the Memory Stick host leg is held to the recorded shape; the PSP's ctime/atime/mtime are written as zero, the ms0 volume root (0x80010016 on a PSP) and the disc, data-archive and flash0 legs have no recorded stat cell, and the SceIoStat pointer is not validated (#341)",
+        "limitation": "only the Memory Stick host leg is held to the recorded shape; the PSP's ctime/atime/mtime are written as zero, the disc, data-archive and flash0 legs have no recorded stat cell, and the SceIoStat pointer is not validated (#341)",
     },
     "h_IoDread": {
         "status": "partial",
@@ -2871,8 +2876,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_IoChdir": {
         "status": "partial",
-        "evidence": ["tests/native/hle_thread_selftest.c:test_io_async_and_path_imports"],
-        "limitation": "the modeled current directory is per-thread and resolves contained Memory Stick paths; PSP behavior for other devices is not established",
+        "evidence": [
+            "PSPAutotests tests/io/cwd/cwd.expected (recorded on a PSP): on ms0, '.', '..' and repeated slashes are resolved, and a missing folder is an error",
+            "tests/native/hle_thread_selftest.c:test_io_async_and_path_imports",
+            "tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places",
+        ],
+        "limitation": "the modeled current directory is per-thread; the disc and the unpacked files take the Memory Stick's rule for '.' and '..', and PSP behavior for other devices, and for a path that climbs above its device, is not established",
     },
     "h_IoSync": {
         "status": "partial",
@@ -3102,7 +3111,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # accepted and refused reserve shapes listed in docs/HARDWARE_ORACLE.md.
     "h_AudioSRCChReserve": {
         "status": "partial",
-        "limitation": "the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the upper sample-count bound reuses the Output2 range 17..4111, channel counts other than 1, 2 and 4 take the code measured for 4, both unmeasured (#339); the nine sample rates from 8000 to 48000 Hz, 0 as 44100 Hz, and 0x8026000a for any other rate follow PSPAutotests tests/audio/output2/reserve.expected and frequency.expected (49ed32cd, corroboration only) (#5650)",
+        "limitation": "the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the other channel counts return 0x80000104 as PSPAutotests tests/audio/output2/reserve.expected records (49ed32cd, corroboration only) (#5800); the upper sample-count bound reuses the Output2 range 17..4111, unmeasured (#339); the nine sample rates from 8000 to 48000 Hz, 0 as 44100 Hz, and 0x8026000a for any other rate follow PSPAutotests tests/audio/output2/reserve.expected and frequency.expected (49ed32cd, corroboration only) (#5650)",
     },
     "h_AudioSRCChRelease": {
         "status": "partial",
@@ -3110,7 +3119,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_AudioSRCOutputBlocking": {
         "status": "partial",
-        "limitation": "returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the NULL or unreadable buffer result, which follows the regular output, are both unmeasured; the host mixer runs at 44100 Hz, so a block at any other rate passes through a band-limited converter and keeps its source-rate pacing (#339)",
+        "limitation": "returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the unreadable buffer result, which follows the regular output, are both unmeasured; a NULL buffer returns 0 once the queued samples have played, as PSPAutotests tests/audio/sceaudio/output.expected records (49ed32cd, corroboration only) (#5800); the host mixer runs at 44100 Hz, so a block at any other rate passes through a band-limited converter and keeps its source-rate pacing (#339)",
     },
     # sceVaudio* (#286): played through the SRC slot above. No PSP measurement; the
     # behaviour follows the public reference named at h_VaudioChReserve.

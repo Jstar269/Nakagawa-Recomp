@@ -1520,6 +1520,7 @@ void sr_perf_test_force_report(void) {
 
 int sr_exec_tier;
 uint64_t sr_exec_interp_instructions;
+uint64_t sr_exec_aot_instructions;
 
 static struct {
     uint64_t tier_start_ns;
@@ -1588,6 +1589,10 @@ void sr_exec_idle(uint64_t started_ns) {
         if (s_exec.tier_start_ns < started_ns) exec_accrue(started_ns);
         s_exec.tier_start_ns = now;
     }
+}
+
+const char *sr_exec_entry_reason(void) {
+    return s_exec.pending_reason == SR_PERF_INTERP_STALE_BLOCK ? "stale_block" : "dispatch_miss";
 }
 
 unsigned sr_exec_interp_entry(uint32_t entry_pc) {
@@ -1732,7 +1737,7 @@ void sr_exec_share_report(void) {
             "interp_entries=%llu entries_dispatch_miss=%llu "
             "entries_stale_block=%llu exits_aot_handoff=%llu exits_call_return=%llu "
             "exits_other=%llu interp_instructions=%llu interp_entry_points=%u "
-            "miss_targets=%u entry_points_overflow=%llu\n",
+            "miss_targets=%u entry_points_overflow=%llu",
             share, ms(aot_ns), ms(interp_ns), ms(s_exec.idle_ns),
             (unsigned long long)entries,
             (unsigned long long)s_exec.entries[SR_PERF_INTERP_DISPATCH_MISS],
@@ -1742,6 +1747,16 @@ void sr_exec_share_report(void) {
             (unsigned long long)s_exec.exits_other,
             (unsigned long long)sr_exec_interp_instructions, s_exec.points,
             s_exec.miss_points, (unsigned long long)s_exec.points_overflow);
+#if PERF_AOT_INSTRUCTIONS
+    const uint64_t instructions = sr_exec_aot_instructions + sr_exec_interp_instructions;
+    char instruction_share[32] = "none";
+    if (instructions)
+        snprintf(instruction_share, sizeof instruction_share, "%.6f",
+                 (double)sr_exec_interp_instructions / (double)instructions);
+    fprintf(stderr, " aot_instructions=%llu interp_instruction_share=%s",
+            (unsigned long long)sr_exec_aot_instructions, instruction_share);
+#endif
+    fputc('\n', stderr);
     fflush(stderr);
     const char *seeds_path = getenv("SR_MISS_SEEDS");
     if (seeds_path && seeds_path[0]) exec_write_miss_seeds(seeds_path);
@@ -1770,6 +1785,10 @@ void sr_exec_share_report(void) {
             (unsigned long long)s_exec.exits_other,
             (unsigned long long)sr_exec_interp_instructions, s_exec.points,
             s_exec.miss_points, (unsigned long long)s_exec.points_overflow);
+#if PERF_AOT_INSTRUCTIONS
+    fprintf(out, "  \"aot_instructions\": %llu,\n  \"interp_instruction_share\": %s,\n",
+            (unsigned long long)sr_exec_aot_instructions, instructions ? instruction_share : "null");
+#endif
     exec_write_ranked_entries(out);
     fclose(out);
 }

@@ -365,10 +365,10 @@ static float host_chip_width(float logical_w, float most) {
 }
 
 static void host_notice_layout(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f,
-                               float logical_w) {
+                               float logical_w, int fill_above) {
     NkUiLayout fill = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
                              sizing(NK_UI_SIZE_GROW, 0.0f), 0.0f);
-    if (nk_ui_begin_container(ui, ACE_UI_ID_HOST_FILL, &fill, NULL)) nk_ui_end_container(ui);
+    if (fill_above && nk_ui_begin_container(ui, ACE_UI_ID_HOST_FILL, &fill, NULL)) nk_ui_end_container(ui);
     NkUiLayout row = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
                             sizing(NK_UI_SIZE_FIT, 0.0f), 0.0f);
     row.align_x = NK_UI_ALIGN_START;
@@ -376,6 +376,62 @@ static void host_notice_layout(NkUi *ui, const NkUiTheme *theme, const AceUiFram
     host_notice_chip(ui, theme, f, host_chip_width(logical_w, ACE_UI_HOST_NOTICE_WIDTH),
                      ACE_UI_HOST_NOTICE_LINES, 1);
     nk_ui_end_container(ui);
+}
+
+static NkUiTextStyle caption_type(uint32_t colour) {
+    NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_HEADING, colour);
+    words.wrap = false;
+    return words;
+}
+
+/* Line number `line` of the caption from *p, wrapped to `inner` as it is drawn; *rest is what is left
+ * of the cue's own line, in `one`. NULL when there are no more words. */
+static const char *caption_line(NkUi *ui, const char **p, char one[256], const char **rest,
+                                const NkUiTextStyle *words, float inner, int line) {
+    while (!(*rest)[0]) {
+        if (!(*p)[0]) return NULL;
+        const size_t n = strcspn(*p, "\n");
+        snprintf(one, 256u, "%.*s", (int)n, *p);
+        *p += n + ((*p)[n] == '\n');
+        *rest = one;
+    }
+    return words_line(ui, rest, words, inner, line + 1 == ACE_UI_CAPTION_LINES);
+}
+
+/* A movie caption: its lines in one chip, each wrapped between its words to `inner`. */
+static void caption_chip(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f, float inner) {
+    NkUiLayout chip = layout(NK_UI_LAYOUT_COLUMN, sizing(NK_UI_SIZE_FIT, 0.0f),
+                             sizing(NK_UI_SIZE_FIT, 0.0f), 2.0f);
+    chip.padding_left = chip.padding_right = NK_UI_SPACE_4;
+    chip.padding_top = chip.padding_bottom = NK_UI_SPACE_2;
+    chip.align_x = NK_UI_ALIGN_CENTER;
+    NkUiStyle style = chip_style(theme, f->high_contrast, 1.0f);
+    if (!nk_ui_begin_container(ui, ACE_UI_ID_CAPTION, &chip, &style)) return;
+    const NkUiTextStyle words = caption_type(theme->paper);
+    char one[256];
+    const char *p = f->caption, *rest = "";
+    for (int line = 0; line < ACE_UI_CAPTION_LINES; line++) {
+        const char *shown = caption_line(ui, &p, one, &rest, &words, inner, line);
+        if (!shown) break;
+        nk_ui_text(ui, ACE_UI_ID_CAPTION_TEXT + (NkUiId)line, shown, &words);
+    }
+    nk_ui_end_container(ui);
+}
+
+/* The width a caption's words wrap to in a window with room for them. */
+static float caption_inner(float logical_w) { return logical_w - 2.0f * NK_UI_SPACE_4 - 2.0f * NK_UI_SPACE_4; }
+
+/* The caption at the bottom centre, over the render notice. */
+static void caption_layout(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f, float logical_w) {
+    NkUiLayout fill = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
+                             sizing(NK_UI_SIZE_GROW, 0.0f), 0.0f);
+    if (nk_ui_begin_container(ui, ACE_UI_ID_CAPTION_FILL, &fill, NULL)) nk_ui_end_container(ui);
+    caption_chip(ui, theme, f, caption_inner(logical_w));
+    NkUiLayout gap = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
+                            sizing(NK_UI_SIZE_FIXED, NK_UI_SPACE_2), 0.0f);
+    if (f->host_notice && f->host_notice[0] &&
+        nk_ui_begin_container(ui, ACE_UI_ID_HOST_FILL, &gap, NULL))
+        nk_ui_end_container(ui);
 }
 
 /* The toast's glyphs when it has no badge picture, drawn from the UI's own shapes in a 48 x 48
@@ -1249,6 +1305,10 @@ static void top_chip(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f, cons
 /* The launch notice. Its words are a list: it wraps between its items onto as many lines as it
  * needs, each no wider than `width`, and past `lines` it counts the rest ("and N more") instead of
  * cutting them. */
+static int notice_lines(float logical_h) {
+    return logical_h < ACE_UI_NOTICE_LOW_H ? ACE_UI_NOTICE_LINES_LOW : ACE_UI_NOTICE_LINES;
+}
+
 static void notice_chip(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f, float width, int lines) {
     NkUiLayout chip = layout(NK_UI_LAYOUT_COLUMN, sizing(NK_UI_SIZE_FIT, 0.0f),
                              sizing(NK_UI_SIZE_FIT, 0.0f), 2.0f);
@@ -1279,7 +1339,7 @@ typedef struct {
     float x, y, w, h;
 } NoteBox;
 
-#define PAD_NOTES (TOP_CHIPS + 2)
+#define PAD_NOTES (TOP_CHIPS + 3)
 #define NOTE_GAP NK_UI_SPACE_1   /* beside a zone or another note */
 typedef struct {
     NoteBox bounds;                                  /* where notes may be */
@@ -1367,9 +1427,14 @@ static int words_line_count(const NkUi *ui, const char *text, const NkUiTextStyl
     return n;
 }
 
-typedef enum { NOTE_LAUNCH, NOTE_TOAST, NOTE_HOST } NoteKind;
+static int ends_in_ellipsis(const char *text) {
+    const size_t n = strlen(text);
+    return n >= 3u && memcmp(text + n - 3u, "\xE2\x80\xA6", 3u) == 0;
+}
 
-/* The size a wrapping note is drawn at for `width` (the launch notice's lines, the others' chip)
+typedef enum { NOTE_LAUNCH, NOTE_TOAST, NOTE_HOST, NOTE_CAPTION } NoteKind;
+
+/* The size a wrapping note is drawn at for `width` (the launch notice's and the caption's lines, the others' chip)
  * and at most `lines`: the same paddings, gaps and types as the chips above. Returns whether all of
  * its words show. */
 static int note_size(NkUi *ui, NoteKind kind, const AceUiFrame *f, float width, int lines, NoteBox *box) {
@@ -1397,6 +1462,20 @@ static int note_size(NkUi *ui, NoteKind kind, const AceUiFrame *f, float width, 
         if (f->host_toast_detail && f->host_toast_detail[0]) words += caption_h + 2.0f;
         box->w = width;
         box->h = (words > ACE_UI_HOST_TOAST_ICON ? words : ACE_UI_HOST_TOAST_ICON) + 2.0f * NK_UI_SPACE_3;
+    } else if (kind == NOTE_CAPTION) {
+        const NkUiTextStyle words = caption_type(0u);
+        char one[256];
+        const char *p = f->caption, *rest = "", *shown;
+        float wide = 0.0f;
+        int n = 0;
+        for (; n < lines && (shown = caption_line(ui, &p, one, &rest, &words, width, n)) != NULL; n++) {
+            const float w = nk_ui_text_width(ui, shown, &words);
+            if (w > wide) wide = w;
+            if (ends_in_ellipsis(shown) && !ends_in_ellipsis(one)) whole = 0;
+        }
+        if (p[0]) whole = 0;
+        box->w = wide + 2.0f * NK_UI_SPACE_4 + 1.0f;
+        box->h = (float)n * nk_ui_line_height(ui, &words) + (float)(n - 1) * 2.0f + 2.0f * NK_UI_SPACE_2;
     } else {
         const float inner = width - 2.0f * NK_UI_SPACE_3;
         const int n = words_line_count(ui, f->host_notice, &caption, inner, lines, &whole);
@@ -1426,8 +1505,9 @@ static float note_fit(NkUi *ui, const NoteRoom *r, NoteKind kind, const AceUiFra
         NoteBox at;
         const int whole = note_size(ui, kind, f, w, allowed, &at);
         if ((!whole && cut_width > 0.0f) || at.w > r->bounds.w) continue;
-        at.x = kind == NOTE_HOST ? r->bounds.x : r->bounds.x + r->bounds.w - at.w;
-        at.y = kind == NOTE_HOST ? r->bounds.y + r->bounds.h - at.h : r->bounds.y;
+        at.x = kind == NOTE_HOST ? r->bounds.x
+             : r->bounds.x + (kind == NOTE_CAPTION ? 0.5f : 1.0f) * (r->bounds.w - at.w);
+        at.y = kind == NOTE_HOST || kind == NOTE_CAPTION ? r->bounds.y + r->bounds.h - at.h : r->bounds.y;
         if (!note_place(r, 0, &at)) continue;
         *box = at;
         *used = allowed;
@@ -1450,8 +1530,8 @@ static float note_fit(NkUi *ui, const NoteRoom *r, NoteKind kind, const AceUiFra
 
 /* Where every note goes, and the width and lines a wrapping one is drawn with. */
 typedef struct {
-    NoteBox chip[TOP_CHIPS], host, last;      /* last: the toast, or the launch notice */
-    float half, host_width, last_width;
+    NoteBox chip[TOP_CHIPS], host, last, caption;   /* last: the toast, or the launch notice */
+    float half, host_width, last_width, caption_width;
     int host_lines, last_lines;
 } NotePlan;
 
@@ -1486,6 +1566,7 @@ static uint64_t note_key(const NkUi *ui, const AceUiFrame *f, const NkUiScale *s
     key = key_bytes(key, shown, sizeof(shown));
     for (int i = 0; i < TOP_CHIPS; i++) key = key_text(key, chips[i].words);
     key = key_text(key_text(key_text(key, f->host_notice_head), f->host_notice), f->host_notice_hint);
+    key = key_text(key, f->caption);
     if (show_toast) key = key_text(key_text(key_text(key, f->host_toast_head), f->host_toast), f->host_toast_detail);
     if (show_notice) key = key_text(key_text(key, f->notice_head), f->notice);
     return key ? key : 1u;
@@ -1551,22 +1632,29 @@ static void note_plan(NkUi *ui, const AceUiFrame *f, const NkUiScale *scale, con
                                     &plan->host_lines, &plan->host);
         note_take(&room, &plan->host);
     }
+    /* A movie's caption: at the bottom centre, or the free place nearest to it. */
+    if (f->caption && f->caption[0]) {
+        int lines;
+        plan->caption_width = note_fit(ui, &room, NOTE_CAPTION, f, caption_inner(scale->logical_w),
+                                       ACE_UI_CAPTION_LINES, ACE_UI_CAPTION_LINES, &lines, &plan->caption);
+        note_take(&room, &plan->caption);
+    }
     if (show_toast) {
         plan->last_width = note_fit(ui, &room, NOTE_TOAST, f,
                                     host_chip_width(scale->logical_w, ACE_UI_HOST_TOAST_WIDTH),
                                     ACE_UI_HOST_TOAST_LINES, ACE_UI_HOST_TOAST_PAD_LINES,
                                     &plan->last_lines, &plan->last);
     } else if (show_notice) {
-        plan->last_width = note_fit(ui, &room, NOTE_LAUNCH, f, half, ACE_UI_NOTICE_LINES,
-                                    ACE_UI_NOTICE_LINES, &plan->last_lines, &plan->last);
+        const int most = notice_lines(scale->logical_h);
+        plan->last_width = note_fit(ui, &room, NOTE_LAUNCH, f, half, most, most, &plan->last_lines, &plan->last);
     }
 }
 
 /* `kept` holds the plan between presents; NULL makes it anew. */
 static void pad_notes(NkUi *ui, AceUiNotes *kept, const NkUiTheme *theme, const AceUiFrame *f,
                       const NkUiScale *scale, const TopChip chips[TOP_CHIPS], int show_notice, int show_toast) {
-    const int show_host = f->host_notice && f->host_notice[0];
-    int shown = show_host || show_notice || show_toast;
+    const int show_host = f->host_notice && f->host_notice[0], show_caption = f->caption && f->caption[0];
+    int shown = show_host || show_notice || show_toast || show_caption;
     for (int i = 0; i < TOP_CHIPS; i++) shown |= chips[i].words != NULL;
     if (!shown || scale->logical_w <= 0.0f || f->pixel_w <= 0) return;
     NotePlan made;
@@ -1596,6 +1684,10 @@ static void pad_notes(NkUi *ui, AceUiNotes *kept, const NkUiTheme *theme, const 
         else notice_chip(ui, theme, f, plan->last_width, plan->last_lines);
         nk_ui_end_container(ui);
     }
+    if (show_caption && note_begin(ui, scale, TOP_CHIPS + 2, &plan->caption)) {
+        caption_chip(ui, theme, f, plan->caption_width);
+        nk_ui_end_container(ui);
+    }
 }
 
 /* The most room the toast takes: its icon slot, or its eyebrow, `lines` title lines and detail. */
@@ -1608,12 +1700,12 @@ static float host_toast_height(int lines) {
 }
 
 /* The launch notice's room, its list wrapped to `width` as it is drawn. */
-static float notice_height(NkUi *ui, const AceUiFrame *f, float width) {
+static float notice_height(NkUi *ui, const AceUiFrame *f, float width, int lines) {
     const NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_CAPTION, 0u);
     const char *rest = f->notice;
     float height = 2.0f * NK_UI_SPACE_2 + nk_ui_type(NK_UI_TYPE_LABEL_S, 0u).line_height;
-    for (int line = 0; line < ACE_UI_NOTICE_LINES && rest[0]; line++) {
-        (void)nk_ui_list_line(ui, &rest, &words, width, line + 1 == ACE_UI_NOTICE_LINES);
+    for (int line = 0; line < lines && rest[0]; line++) {
+        (void)nk_ui_list_line(ui, &rest, &words, width, line + 1 == lines);
         height += words.line_height + 2.0f;
     }
     return height;
@@ -1686,7 +1778,8 @@ static void ace_ui_layout_frame(NkUi *ui, AceUiNotes *kept, const AceUiFrame *f,
             if (right_h > room) show_toast = 0;
         }
         if (show_notice && !show_toast) {
-            right_h = notice_height(ui, f, (scale.logical_w - 2.0f * NK_UI_SPACE_4) * 0.5f);
+            right_h = notice_height(ui, f, (scale.logical_w - 2.0f * NK_UI_SPACE_4) * 0.5f,
+                                    notice_lines(scale.logical_h));
             if (right_h > room) show_notice = 0;
         }
         if (!show_toast && !show_notice) right_h = 0.0f;
@@ -1727,7 +1820,7 @@ static void ace_ui_layout_frame(NkUi *ui, AceUiNotes *kept, const AceUiFrame *f,
             host_toast_layout(ui, theme, f, scale.logical_w, toast_lines);
         } else if (show_notice) {
             /* The keyboard leaves the chips one line's room. */
-            notice_chip(ui, theme, f, room * 0.5f, keyboard_open ? 1 : ACE_UI_NOTICE_LINES);
+            notice_chip(ui, theme, f, room * 0.5f, keyboard_open ? 1 : notice_lines(scale.logical_h));
         }
         nk_ui_end_container(ui);
     }
@@ -1752,8 +1845,11 @@ static void ace_ui_layout_frame(NkUi *ui, AceUiNotes *kept, const AceUiFrame *f,
                                  sizing(NK_UI_SIZE_GROW, 0.0f), 0.0f);
         if (nk_ui_begin_container(ui, ACE_UI_ID_FILL, &fill, NULL)) nk_ui_end_container(ui);
         keyboard_layout(ui, theme, f->keyboard, scale.logical_w, scale.logical_h, f->high_contrast);
-    } else if (f->host_notice && f->host_notice[0]) {
-        host_notice_layout(ui, theme, f, scale.logical_w);
+    } else {
+        const int caption = f->caption && f->caption[0];
+        if (caption) caption_layout(ui, theme, f, scale.logical_w);
+        if (f->host_notice && f->host_notice[0])
+            host_notice_layout(ui, theme, f, scale.logical_w, !caption);
     }
     nk_ui_end_container(ui);
 }
@@ -1776,6 +1872,7 @@ int ace_ui_frame_wants(const AceUiFrame *f) {
            (f->host_toast && f->host_toast[0] && f->host_toast_alpha > 0.0f) ||
            (f->keyboard && f->keyboard->status == OSK_OVERLAY_OPEN) ||
            dialog_open(f) || save_list_open(f) ||
+           (f->caption && f->caption[0]) ||
            (f->host_notice && f->host_notice[0]) || f->touch_pad != NULL;
 }
 

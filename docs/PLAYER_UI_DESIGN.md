@@ -1122,8 +1122,10 @@ LOADING SPEED, LATE PAD SAMPLING, SOFT SHADOWS, FAST FORWARD SPEED (2X, 3X, 4X, 
 it has no Off) and SMOOTH LINES. Loading speed offers Automatic, Short waits (Ace) and Off.
 Automatic works in Enhanced or Ace without an Ace package. Older game packages need rebuilding to use Automatic.
 Short waits requires Ace and a package with declared loading waits. On the page of a game in Ace, WIDER CULLING and
-SOFT SHADOWS stay listed when that game's own package has none, and the row's sentence says so (#4964). On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
-REMOVE TEXTURE PACK are the last rows of Picture.
+SOFT SHADOWS stay listed when that game's own package has none, and the row's sentence says so (#4964).
+On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL), ADD A TEXTURE PACK (.ZIP) and, with a pack chosen,
+REMOVE TEXTURE PACK are the last rows of Picture. The pack's name and count are on the row it came through; the other
+one reads None. While a .zip is added its row shows the progress, and its button is CANCEL, on every game's page.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
 option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library
 row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
@@ -1182,8 +1184,8 @@ or ACE, top right, 3 s, a cut with Reduce motion) and the readout (top left) are
 never in the readout's corner. A second the host could not keep up with ends the readout in GPU LIMITED or PC LIMITED,
 in `warning` (the rule is docs/ENHANCEMENT_CONTRACT.md section 10.3). The notice and the caption list the parts that
 are on, joined by middle dots. A list too long for one line wraps between its parts, never inside one, and never ends
-in an ellipsis: the notice takes up to eleven lines, each at most half the window wide (one line while the on-screen
-keyboard is open), and the caption takes the lines its card has room for above RESUME. Where a list is longer than
+in an ellipsis: the notice takes up to twelve lines, eleven in a low window, each at most half the window wide (one
+line while the on-screen keyboard is open), and the caption takes the lines its card has room for above RESUME. Where a list is longer than
 that, its last line counts the parts it leaves out ("and 9 more"). With every part on, the notice shows them all in
 every window, and the caption shows them all in the default 960 x 544 game window and any taller one
 (`ace-ui-selftest`, `nk-ui-overlay-screens-selftest`).

@@ -576,7 +576,23 @@ function: the dispatcher reaches them only as a miss, which stops the run.
 - in the JSON only, `ranked_entries`: up to 64 interpreter entry PCs, the one that cost the most
   interpreted instructions first, each with its `instructions`, its `entries` and whether a dispatch
   miss reached it (`miss`). An instruction counts to the innermost interpreter run on its own thread,
-  so the ranking names the functions worth translating first (#2809).
+  so the ranking names the functions worth translating first (#2809);
+- in a `PERF_AOT_INSTRUCTIONS=1` build only, at the end of the same line: `aot_instructions`, the guest
+  instructions generated code ran, and `interp_instruction_share`, interpreter instructions over both.
+  `SR_PERF` is not needed. A default build does not count them, so its line has neither field.
+
+**Stop at the first interpreter entry (#3910).** `SR_STOP_AT_FLOOR=1` ends the run with exit status 1
+before the interpreter floor runs its first instruction, and prints why:
+
+```text
+INTERP_FLOOR_STOP: entry=0x00010028 reason=dispatch_miss ra=0x00010014 uid=0x0; stopped by SR_STOP_AT_FLOOR
+```
+
+`reason` is `dispatch_miss` or `stale_block`, as in the report; a longjmp continuation, which the floor
+runs by design, counts as `dispatch_miss` there and here. A run that reaches its end with the switch on
+entered the floor nowhere on that route, and its line says `interp_entries=0`. The switch says nothing
+about the per-instruction VFPU fallback: generated code calls that helper without leaving its function,
+so it is no floor entry, its instructions count as generated, and `SR_PERF` counts them under `vfpu`.
 
 **Feeding misses back into analysis (#1848).** `miss_targets` counts guest addresses the dispatcher
 reached with no registered body. Setting `SR_MISS_SEEDS=<file>` makes the runtime also write those
@@ -732,9 +748,9 @@ overlay, 2,283 entries stay stubs and the package's codegen takes about 2,000 s 
 against 5,644 stubs and 9,698 s without the withdrawal. Remembering a failed walk across entries in codegen is the open follow-up; until
 then the time is the cost of the conservative rule, not a hang.
 
-The share is a time share. It overstates the interpreter's share of instructions, because the
-interpreter is slower per instruction. The exact instruction share still needs a
-`PERF_AOT_INSTRUCTIONS=1` build with `SR_PERF=1`. Time is charged to the tier that is running. A
+`interp_time_share` is a time share. It overstates the interpreter's share of instructions, because the
+interpreter is slower per instruction. The exact instruction share needs a
+`PERF_AOT_INSTRUCTIONS=1` build. Time is charged to the tier that is running. A
 dispatch reads the clock only when the tier changes, and a guest thread's tier is saved across
 scheduler switches. HLE work called from AOT code counts as AOT time.
 
@@ -1776,7 +1792,7 @@ desktop, and at any host speed:
 | --- | --- | --- |
 | Audio queue depth and the waits of `sceAudioOutput*Blocking` | Follow a model that plays 44100 frames a second of guest time from the first push, whether the host has an output device, none, or a mixer that is full or behind. The host mixer only follows: it may drop or pad, never feeds back | The host mixer's depth; no device means open-loop pacing |
 | Host mixer drops | Logged with counts: `audio: host mixer queue is full ...` on the first drop and each time the count doubles, and `AUDIOSTAT_HOST_DROPPED: pushes=<n> frames=<n>` at exit. A host mixer that ran dry logs `audio: host mixer underrun ...` the same way, counted in `underruns=` of `AUDIOSTAT_HOST` | Same |
-| Memory Stick capacity and free space (`sceIoDevctl` `0x02425818`, the savedata size calls) | A fixed, project-chosen (not measured) size: 65535 clusters of 64 sectors of 512 bytes (one cluster short of 2 GiB, so a signed 32-bit byte count stays positive, #3363). The free space is that size minus the clusters (32 KiB) the files under the Memory Stick folder occupy, so saves the run writes use space. Once 512 MiB are in use it stays at 1.5 GiB, until the 32 GiB card behind it has less than that free (#5615). The host volume is not read | The same, with the host volume's free space when that is smaller |
+| Memory Stick capacity and free space (`sceIoDevctl` `0x02425818`, the savedata size calls) | A fixed, project-chosen (not measured) size: 65535 clusters of 64 sectors of 512 bytes (one cluster short of 2 GiB, so a signed 32-bit byte count stays positive, #3363). The free space is that size minus the clusters (32 KiB) the files under the Memory Stick folder occupy, so saves the run writes use space. Once 512 MiB are in use it stays at 1.5 GiB, until the 32 GiB card behind it has less than that free (#5615). Every question counts the files. The host volume is not read | The same, with the host volume's free space when that is smaller. A count answers further questions for up to 2 seconds, unless the game changes its files first; so a file another program adds or removes can show that much later (#5892) |
 | WLAN MAC address and OpenPSID on fresh user data | Derived from a seed, never random, and not saved: the MAC is unicast with the locally administered bit set (no console's own address is), the OpenPSID is non-zero. The seed is `SR_IDENTITY_SEED`, default `nakagawa-deterministic-profile-v1`. An identity already in the user data is used as it is | Random, saved on first use |
 
 None of these hides a failure: a host disk that really is full still fails the write with a host
@@ -2491,6 +2507,10 @@ the storing pc (`arg0`), the store address (`arg1`), the width and a known bit (
 0 to 7, then bit 8 set when every covered byte had a known earlier value) and the stored value
 (`arg3`). `watch` fires at the first change, which may be the first write seen. Use
 `checkpoint:31:N:0` to stop at a later one. The `SR_WATCH:` stderr line is unchanged.
+
+A movie caption that starts (kind 37, `media` class; [movie captions](ENHANCEMENT_CONTRACT.md#1026-movie-captions-captionson))
+carries the cue's number in the caption file, from 1 (`arg0`), the decoded picture it starts at (`arg1`) and the
+decoder's guest address (`arg2`), never the words.
 
 A mode check is arithmetic on the event being recorded. It never sleeps, yields, takes a lock,
 reads the environment or touches the heap. The only extra host work is the one bundle write at

@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **596** (declared in `recomp.h`: 511)
-- reach class: emitter-reached 97, production-runtime-only 457, selftest-only 0, address-only 6, none 36
-- provenance class of the home definition: declared-only 1, project_authored_attested 87, upstream_derived 508
+- helpers: **599** (declared in `recomp.h`: 513)
+- reach class: emitter-reached 98, production-runtime-only 459, selftest-only 0, address-only 6, none 36
+- provenance class of the home definition: declared-only 1, project_authored_attested 89, upstream_derived 509
 
 ## Helpers
 
@@ -71,6 +71,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `dispatch_resume_from_host` | `rt/recomp.c` | yes | none | `rt/recomp.c`: upstream_derived |
 | `dispatch_run_interp` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_semantic_boundary_name` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `dispatch_stop_at_floor` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_tail_step` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_try` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_try_with_boundary` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
@@ -336,8 +337,8 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_cpu_for_callbacks` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sr_cpu_link_clear` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_ctrl_live_buttons` | `rt/hle_input.c` | yes | production-runtime-only | `rt/hle_input.c`: upstream_derived |
-| `sr_dcache_all_notify_gpu` | `rt/hle_cache_dma.c` | yes | emitter-reached (direct) | `rt/hle_cache_dma.c`: upstream_derived |
-| `sr_dcache_line_notify_gpu` | `rt/hle_cache_dma.c` | yes | emitter-reached (direct) | `rt/hle_cache_dma.c`: upstream_derived |
+| `sr_dcache_all_notify_gpu` | `rt/harness_stubs.c`, `rt/hle_cache_dma.c` | yes | emitter-reached (direct) | `rt/harness_stubs.c`: project_authored_attested; `rt/hle_cache_dma.c`: upstream_derived |
+| `sr_dcache_line_notify_gpu` | `rt/harness_stubs.c`, `rt/hle_cache_dma.c` | yes | emitter-reached (direct) | `rt/harness_stubs.c`: project_authored_attested; `rt/hle_cache_dma.c`: upstream_derived |
 | `sr_display_advance_vcount` | `rt/hle_route.c` | yes | production-runtime-only | `rt/hle_route.c`: upstream_derived |
 | `sr_display_bounds_field` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_display_note_gpu_present` | `rt/hle_display.c` | yes | production-runtime-only | `rt/hle_display.c`: upstream_derived |
@@ -362,6 +363,8 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_exit_request_stop_due` | `rt/gui.c`, `rt/hle.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/hle.c`: upstream_derived |
 | `sr_exp2_approx` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_exp2_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_file_patch_register` | `rt/hle_data.c` | yes | emitter-reached (direct) | `rt/hle_data.c`: upstream_derived |
+| `sr_file_patches_start` | `rt/hle_data.c` | yes | production-runtime-only | `rt/hle_data.c`: upstream_derived |
 | `sr_fixed_var_imports_register` | `rt/hle_kernel_module.c` | yes | emitter-reached (direct) | `rt/hle_kernel_module.c`: upstream_derived |
 | `sr_ge_vram_read_prepare` | `rt/ge.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
 | `sr_ge_vram_write_commit` | `rt/ge.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |

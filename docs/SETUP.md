@@ -201,7 +201,9 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1016-smooth-far-textures-host-mip-chains).
 - **Texture packs (Texture pack).** Experimental. A part of Enhanced and Ace, off by default and in no graphics preset. On a
   game's Enhanced page, **Texture pack folder** picks the folder of a pack you made or downloaded for that game (a folder
-  that holds a `textures.zip` is read from that ZIP), and turns **Texture pack** on for it; the row shows the folder's name and how many textures it lists. Packs use the
+  that holds a `textures.zip` is read from that ZIP), and turns **Texture pack** on for it; the row shows the folder's name and how many textures it lists.
+  **Add a texture pack (.zip)** takes a pack's ZIP instead and keeps a checked copy under
+  `texture-packs/<disc ID>` in the data folder ([how it works](YOUR_OWN_GAMES.md#texture-packs)). Packs use the
   layout PSP emulators read (a `textures.ini` and hash-named PNG files), and Nakagawa ships none. A pack whose folder,
   ZIP or `textures.ini` cannot be read, or whose `[games]` section lists other games only, is refused with the reason,
   before it is stored and again before each launch, where **Play without the pack** starts that run without it. An image the pack lists that is missing or does not decode is
@@ -1131,7 +1133,7 @@ For automated or pre-loaded runs that require installed game data:
   record (`<saves>/.nakagawa-claims/<DISC_ID>.json`, #2744). The runtime
   writes into it, names only, the savedata game names of saves the game wrote
   (never one it only read) and the `ms0:` files
-  outside `PSP/SAVEDATA` that the game creates. Unset or empty, nothing is
+  outside `PSP/SAVEDATA` that the game creates or renames from its own. Unset or empty, nothing is
   recorded.
 - Legacy hierarchical trees under `fs/` are no longer listed or auto-migrated;
   a read-open miss may import a legacy flat `fs/` file once into the unified

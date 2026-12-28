@@ -15,12 +15,23 @@ int iso_init(void);
 /* Resolve a guest path to a physical LBA or opaque multi-extent token and
  * total byte size. Tokens last until the image changes. Returns 0 on success. */
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size);
+/* 1 when the path names a folder on the disc, also with a slash at the end, or the root
+ * ("disc0:/"); 0 for a file or a name that is not there. The folder's entries are not read. */
+int iso_is_folder(const char *guest_path);
 /* Write the one spelling of a raw sector extent ("disc0:/sce_lbn0x<LBN>_size0x<SIZE>", lower
  * case, no leading zeros) that a disc path names. Returns 1, or 0 for any other path. */
 int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size);
 /* Read from lba*2048 + offset, or from the logical offset in a split file.
  * Returns bytes read, zero at EOF or -1 on error. Raw sectors stay physical. */
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes);
+
+/* Bytes laid over the disc image (docs/ENHANCEMENT_CONTRACT.md section 9.6.1). Once set, every
+ * iso_read passes what it read through `overlay`: `at` is the first byte's position in the image
+ * (sector * 2048 + offset), so a file, a raw sector read and a named extent see the same bytes.
+ * It may run on any thread that reads, one call at a time. The image file is never written.
+ * NULL removes it, and so does opening another image. */
+typedef void (*IsoOverlay)(uint64_t at, uint8_t *dst, uint32_t bytes);
+void iso_set_overlay(IsoOverlay overlay);
 
 /* Return the first physical LBA for stat. It does not imply that later
  * sections are contiguous. Pass the original lookup token to iso_read. */

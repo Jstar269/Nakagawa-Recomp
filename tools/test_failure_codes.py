@@ -1122,6 +1122,10 @@ _CARD_WITHOUT_STEP = {
         "the profile writer's reason or a fallback; the step depends on the cause",
     ("player_take_texpack_folder_pick", "TEXTURE_PACK_PICKER_FAILED"):
         "the folder picker did not open; the other pickers' cards say to try again",
+    ("player_take_texpack_zip_pick", "TEXTURE_PACK_PICKER_FAILED"):
+        "the .zip's picker did not open, as for the folder's",
+    ("texpack_card", "TEXTURE_PACK_REFUSED"):
+        "some refusals only say what the .zip is, such as a pack for a different game",
     ("android_file_refused", "ANDROID_FILE_FAILED"):
         "some refusals only say what the file is, such as one for a different game",
     ("player_removal_failed", "REMOVE_FAILED"):

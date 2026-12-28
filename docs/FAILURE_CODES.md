@@ -267,7 +267,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `N3DS_EXPORT_STOCK_ONLY` | route | Build for 3DS: an enhanced or Ace build was asked for. A 3DS build makes the unchanged game only. |
 | `N3DS_MEMORY_BUDGET_EXCEEDED` | route | Build for 3DS: the program, the game's memory and the working memory together are more than a New 3DS gives a program. No files are written for the SD card. |
 | `N3DS_PSP_64M_RAM_REQUIRED` | route | Build for 3DS: the game asks for the 64 MB of memory of a later PSP. A 3DS build has room for 32 MB. Refused before anything is compiled. |
-| `TEXTURE_PACK_REFUSED` | player | The texture pack chosen for the game was not kept or not used: its folder or `textures.ini` cannot be read, its `[games]` section lists other games only or more than 64, its path is not a full UTF-8 path under 512 bytes, or 256 games already have one. A game whose stored pack no longer reads is never started with it: **Play without the pack** starts that run without it and keeps the choice. |
+| `TEXTURE_PACK_REFUSED` | player | The texture pack chosen for the game was not kept or not used: its folder or `textures.ini` cannot be read, its `[games]` section lists other games only or more than 64, its path is not a full UTF-8 path under 512 bytes, or 256 games already have one. A pack's .zip is also refused when it is damaged, in a form Nakagawa doesn't read, has an unsafe file name, holds no pack or doesn't fit in the free space (the details name the reader's `ZIP_...` code), and a pack added from a .zip is not changed while a game runs. A game whose stored pack no longer reads is never started with it: **Play without the pack** starts that run without it and keeps the choice. |
 | `PACKAGE_AMBIENT_ENHANCEMENT` | route | An enhancement setting from the environment would change the package; it must be explicit. |
 | `PACKAGE_BUILD_FAILED` | route, player | The package build failed; the problem report's reason gives the tool's message. |
 | `PACKAGE_BUILD_INCOMPLETE` | route | The build finished without every file the package needs. |
@@ -498,7 +498,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `SWEEP_REPORT_INVALID` | library | A sweep run's report has no failure class. |
 | `SWEEP_ROUTE_FAILED` | library | A sweep run wrote no report. |
 | `SWEEP_TIME_BUDGET` | library | A sweep run ended at its time budget. |
-| `TEXTURE_PACK_PICKER_FAILED` | player | The folder picker for choosing a game's texture pack could not open, or returned a folder too deep to read. |
+| `TEXTURE_PACK_PICKER_FAILED` | player | The folder or file picker for choosing a game's texture pack could not open, or returned a path too deep to read. |
 | `TITLE_SETTINGS_FULL` | player | A game's play setting was not saved: the list of per-game settings is full, even after the settings of discs no longer in the library were dropped. Nothing was changed. |
 | `TITLE_TIME_BUDGET` | library | A library build ended at the title's time budget; `failed_stage` names the stage that was running. |
 | `TOOLS_IN_USE` | player | The build tools are in use and cannot be removed now. |
