@@ -188,6 +188,26 @@ env:
     echo "::error::nk-apt-install: installing ${missing[*]} failed on every attempt" >&2
     exit 1
 
+  # One CMake for every Linux job that runs it (#5440); the images ship different releases. This
+  # installs the wheel that tools/requirements-lock.txt pins, hashes checked by pip, and puts its
+  # binary first on PATH for the job's later steps. It fails, never falls back to the image's CMake.
+  # Run as: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+  NK_CMAKE_INSTALL: |
+    set -euo pipefail
+    lock="$RUNNER_TEMP/cmake.txt"
+    awk -v RS='' '/^cmake==/' tools/requirements-lock.txt > "$lock"
+    version=$(sed -n 's/^cmake==\([0-9.]*\) .*/\1/p' "$lock")
+    test -n "$version"
+    python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+      --target "$RUNNER_TEMP/wheel" -r "$lock"
+    bin="$RUNNER_TEMP/wheel/cmake/data/bin"
+    actual=$("$bin/cmake" --version | sed -n 1p)
+    if [ "$actual" != "cmake version $version" ]; then
+      echo "::error::Expected CMake $version, got $actual" >&2
+      exit 1
+    fi
+    echo "$bin" >> "$GITHUB_PATH"
+
 jobs:
   classify:
     name: Classify change
@@ -871,6 +891,10 @@ jobs:
           sudo rm -rf "$archives/partial" "$archives/lock"
           sudo chmod -R a+rX "$archives"
 
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
       # enables what their headers offer) and of the whole build recipe. The recipe is
@@ -1114,6 +1138,10 @@ jobs:
         # The same hashed lock the Python tooling job installs.
         run: python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt
 
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
       # Each lane runs its units in one unittest process, in a checkout of its own (a worktree of
       # this one), as each shard of the Python tooling job does, so a module that edits tracked
       # files never shares a tree with another lane. The planner's exit status stops the step
@@ -1246,6 +1274,10 @@ jobs:
           # The cache action runs as the runner user; make the root-owned .deb files readable.
           sudo rm -rf "$archives/partial" "$archives/lock"
           sudo chmod -R a+rX "$archives"
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
@@ -1528,6 +1560,10 @@ jobs:
           # The checkout itself is not installed: the tests import from tools/, and
           # building it would fetch an unhashed setuptools (Scorecard PinnedDependencies).
 
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
       - name: Enforce tools mypy baseline
         # The baseline reads the whole tools/ tree, not a shard's modules, so one shard
         # runs it. Shard 0 is in every shard list (tools/ci_paths.py python_shards).
@@ -1759,6 +1795,10 @@ jobs:
         with:
           path: ${{ runner.temp }}/apt-archives
           key: ${{ steps.apt-archives.outputs.key }}
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
@@ -2937,6 +2977,10 @@ jobs:
           sudo rm -rf "$archives/partial" "$archives/lock"
           sudo chmod -R a+rX "$archives"
 
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
       # enables what their headers offer) and of the whole build recipe. The recipe is
@@ -3553,6 +3597,16 @@ jobs:
           test -x "$gradle_bin/gradle"
           echo "$gradle_bin" >> "$GITHUB_PATH"
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+
+      - name: Install the pinned CMake
+        # For Gradle's fetchNativeDeps, which runs the cmake on PATH. The native build uses the SDK's.
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
       # #3545: Gradle's dependency store (the plugins and libraries the build downloads, never a
       # build output) is kept between runs, so a run that restores it asks the public Maven
       # repositories only for what it lacks. Before, every attempt downloaded the whole set, and
@@ -3695,11 +3749,6 @@ jobs:
       # so an x86-only or glibc-only reference in the runtime or the generated C stayed unseen
       # until a device build. The showcase PRXs are built here from source with PSPDEV, by the
       # same step and lock as native_tools; the packages are not kept, and nothing runs them.
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15.3"
-
       - name: Install PSPDEV from the checked-in lock
         run: |
           read -r PSPDEV_URL PSPDEV_SHA256 < <(python3 - <<'PY'
