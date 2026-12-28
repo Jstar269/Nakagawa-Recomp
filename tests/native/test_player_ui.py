@@ -14926,7 +14926,8 @@ class NativePlayerUiTests(unittest.TestCase):
                             self.assertEqual(last["games"], frames[0]["games"])
                             self.assertEqual(kept, saves)
                         else:
-                            self.assertEqual(trail[asked:],
+                            # On a slow drive the card of the running removal shows too, with no control on it.
+                            self.assertEqual([focus for focus in trail[asked:] if focus != "0"],
                                              [self.NO_BACKUP_BACK, self.NO_BACKUP_DELETE], trail)
                             self.assertEqual(last["next_route"], "1", trail)
                             self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1)
