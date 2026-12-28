@@ -5571,6 +5571,52 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual([view for view, _ in self.screens(run)][-3:],
                          ["psp_fonts", "error", "psp_fonts"], run["stdout"])
 
+    CHOOSE_FONTS = ("WAIT_LAID_OUT=60000", "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN",
+                    "WAIT_LAID_OUT=60000")
+
+    def test_current_font_picker_error_is_reported(self) -> None:
+        run = self.run_player("psp-fonts", (*self.CHOOSE_FONTS, "PICK_FAIL=No portal",
+                                            "WAIT_LAID_OUT=60000"))
+        self.assertIn("The font picker could not open: No portal", str(run["stderr"]))
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+
+    def test_late_font_picker_reply_after_back(self) -> None:
+        """#4651: neither a document nor a picker error belongs to Settings after Back."""
+        for reply in ("PICK_FAIL=No portal", "PICK_FILES=content://example/ltn0.pgf"):
+            with self.subTest(reply=reply):
+                run = self.run_player(
+                    "psp-fonts", (*self.CHOOSE_FONTS, "KEY_ESCAPE", "WAIT_VIEW=settings,60000",
+                                  reply, "WAIT_LAID_OUT=60000"), wait_background=True)
+                self.assertIn("pick_file answered", str(run["stdout"]))
+                self.assertEqual(self.screens(run)[-1][0], "settings")
+                self.assertNotIn("FONT_NOT_IMPORTED", str(run["stderr"]))
+                self.assertNotIn("No portal", str(run["stderr"]))
+                self.assertIn("PICK_DROPPED: a late font picker reply", str(run["stderr"]))
+
+    def test_font_picker_replaced_before_the_reply_is_taken(self) -> None:
+        """The first answer arrives as the launcher opens the second picker."""
+        run = self.run_player(
+            "psp-fonts", ("PICK_HOLD", *self.CHOOSE_FONTS, "PICK_HOLD",
+                          "KEY_RETURN", "PICK_HELD=0:content://example/old.pgf",
+                          "WAIT_LAID_OUT=60000", "PICK_HELD=1:", "WAIT_LAID_OUT=60000"))
+        self.assertIn("pick_held request=1 answered", str(run["stdout"]))
+        self.assertEqual(self.picks_dropped(run, "font"), 1, run["stderr"])
+        self.assertNotIn("FONT_NOT_IMPORTED", str(run["stderr"]))
+
+    def test_of_two_open_font_pickers_only_the_newer_answer_is_used(self) -> None:
+        """#4651: a late callback cannot replace a newer list, even on the same page."""
+        for order, answers in self.PICK_ORDERS.items():
+            with self.subTest(order=order):
+                run = self.run_player(
+                    "psp-fonts", ("PICK_HOLD", *self.CHOOSE_FONTS, "PICK_HOLD", "KEY_RETURN",
+                                  "WAIT_LAID_OUT=60000",
+                                  answers.format("content://example/old.pgf", "content://example/new.pgf"),
+                                  "WAIT_LAID_OUT=60000"), wait_background=True)
+                self.assertIn("pick_held request=1 answered", str(run["stdout"]))
+                self.assertEqual(self.picks_dropped(run, "font"), 1, run["stderr"])
+                self.assertIn("FONT_NOT_IMPORTED: new.pgf", str(run["stderr"]))
+                self.assertNotIn("FONT_NOT_IMPORTED: old.pgf", str(run["stderr"]))
+
     def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
         """#4031: Android's picker answers Choose font files with several content://
         documents, and the launcher imported only the first. The regression build answers
@@ -6415,6 +6461,23 @@ class NativePlayerUiTests(unittest.TestCase):
                         "TEST00006/PSP/SAVEDATA/NEWERSAVE/PARAM.SFO": self.save_sfo()})
                     self.assertEqual(self.picks_dropped(run, "save"), 1, run["stderr"])
 
+    def test_save_pick_owner_at_handoff_and_at_use(self) -> None:
+        """#4651: keep the page and request current, but give the pick another game's identity."""
+        with tempfile.TemporaryDirectory(prefix="save-owner-") as folder:
+            picked = Path(folder) / "TEST00005_SLOT"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo())
+            for stage in ("take", "use"):
+                with self.subTest(stage=stage):
+                    run = self.next_ui_run(
+                        "library", ("WAIT_LAID_OUT=60000", *self.ADD_SAVE,
+                                    f"PICK_HELD=0:{picked}", "WAIT_LAID_OUT=60000"),
+                        dedicated_data_root=True, save_fixture={},
+                        env_extra={"NK_UI_TEST_SAVE_PICK_OTHER_GAME": stage})
+                    self.assertIn("pick_held request=0 answered", str(run["stdout"]))
+                    self.assertEqual("pick_taken what=save" in str(run["stdout"]), stage == "use")
+                    self.assertEqual(run["save_fixture"], {})
+
     def test_a_late_save_picker_answer_adds_nothing_to_another_games_page(self) -> None:
         """#4651: Add a save is asked for one game and answered when another game's Saves page is
         showing, with no request of its own. Nothing is added to either."""
@@ -6687,8 +6750,8 @@ class NativePlayerUiTests(unittest.TestCase):
                         ("WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN",
                          "WAIT_LAID_OUT=60000", *ask, "WAIT_LAID_OUT=60000", "WAIT_LAID_OUT=60000",
                          "KEY_F12", "WAIT_VIEW=developer_log,60000", "WAIT_LAID_OUT=60000",
-                         "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_VIEW=library,60000",
-                         "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000"),
+                         "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                         "ASSERT_VIEW=library", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000"),
                         dedicated_data_root=True, save_fixture=fixture,
                         settings={"developer_mode": True})
                     frames = run["frames"]
@@ -11587,6 +11650,16 @@ class NativePlayerUiTests(unittest.TestCase):
             settings: dict[str, object] = {
                 **self.LIBRARY_ENHANCED, "title_play": {"TEST00005": {"mode": "enhanced"}}}
             stored = "texture-packs/TEST00005/textures.zip"
+            with self.subTest("late reply after Back"):
+                run = self.next_ui_run(
+                    "library", (*title_open, *walk, "PICK_HOLD", "PAD_SOUTH", "WAIT_LAID_OUT=60000",
+                                "KEY_ESCAPE", "WAIT_LAID_OUT=60000", f"PICK_HELD=0:{pack}",
+                                "WAIT_LAID_OUT=60000"),
+                    settings=settings, wait_background=True, dedicated_data_root=True)
+                self.assertIn("PICK_DROPPED: a late texture pack picker reply", str(run["stderr"]))
+                files = run["dedicated_files"]
+                assert isinstance(files, list)
+                self.assertNotIn(stored, files)
             add = (*title_open, *walk, "PAD_SOUTH", "WAIT_MS=200", f"PICK_FILE={pack}",
                    "WAIT_MS=1500")
             for width, height, text_size in ((1280, 720, 100), (960, 540, 150)):

@@ -3765,27 +3765,21 @@ typedef struct {
 static void sched_record_deadlock_stop(void) {
     /* When the launcher relays this process's output (#3750), the line goes to stderr, in
        order with the rest, and the launcher writes the file. */
-    bool relayed = nk_shared_output_relayed_env();
-    FILE *events = NULL;
-    if (relayed) {
-        events = stderr;
-    } else {
-#if defined(_WIN32)
-        const wchar_t *path = _wgetenv(L"SR_BOOT_EVENT_FILE");
-        events = path && *path ? _wfopen(path, L"ab") : NULL;
-#else
-        const char *path = getenv("SR_BOOT_EVENT_FILE");
-        events = path && *path ? fopen(path, "ab") : NULL;
-#endif
+    if (nk_shared_output_relayed_env()) {
+        nk_shared_relayed_stop(SCHED_GUEST_DEADLOCK_BOUNDARY, 3382u);
+        return;
     }
+#if defined(_WIN32)
+    const wchar_t *path = _wgetenv(L"SR_BOOT_EVENT_FILE");
+    FILE *events = path && *path ? _wfopen(path, L"ab") : NULL;
+#else
+    const char *path = getenv("SR_BOOT_EVENT_FILE");
+    FILE *events = path && *path ? fopen(path, "ab") : NULL;
+#endif
     if (!events) return;
-    if (relayed) nk_shared_relayed_event_begin(events);
     fprintf(events, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
             SCHED_GUEST_DEADLOCK_BOUNDARY, 3382u);
-    if (relayed)
-        fflush(stderr);
-    else
-        fclose(events);
+    fclose(events);
 }
 
 static SchedEndState sched_classify_end(void) {

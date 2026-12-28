@@ -848,7 +848,9 @@ containing `PARAM.SFO`; it can be a backup stored outside `SAVEDATA`. A save tha
 can't be read, is refused with the error card before anything is copied or replaced, because no game could load it or
 save over it (#2577). The player copies the selected folder into
 `PSP/SAVEDATA` for the game. On Experimental Android,
-ADD A SAVE asks for a folder picker, but the on-device round trip is not verified. A save of the same name
+ADD A SAVE asks for a folder picker, but the on-device round trip is not verified. On desktop, leaving Saves
+discards a late reply. The game must still own the request when the folder arrives and when the page uses it.
+A save of the same name
 already there asks "A save named *name* is already here. Replace it?" with CANCEL (first focus) and REPLACE
 (`DANGER`). Back answers a question with Cancel; with no question up, Back closes the card.
 
@@ -1217,7 +1219,9 @@ Short waits requires Ace and a package with declared loading waits. On the page 
 SOFT SHADOWS stay listed when that game's own package has none, and the row's sentence says so (#4964).
 On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL), ADD A TEXTURE PACK (.ZIP) and, with a pack chosen,
 REMOVE TEXTURE PACK are the last rows of Picture. The pack's name and count are on the row it came through; the other
-one reads None. While a .zip is added its row shows the progress, and its button is CANCEL, on every game's page.
+one reads None. Only one folder picker opens at a time. The folder goes to the game that asked, even after
+a page change, unless the game left the library. Leaving the page discards a late .zip choice.
+While a .zip is added its row shows the progress, and its button is CANCEL, on every game's page.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
 option (LOADING SPEED and TEXTURE PACK, #5067; SHARP GAME TEXT, SHARPER MOVIES, LOW LATENCY and HDR OUTPUT) carries an
 EXPERIMENTAL tag the same way, and the panel repeats it. A library row with just On and Off uses the shared switch. A game
@@ -1551,7 +1555,8 @@ privacy line (on this device only, paths as `%USERPROFILE%`), then the whole log
 cut to the card's width, in a box that scrolls: it opens on the newest lines and follows new ones while it shows the
 end, and the wheel, a drag, Page Up and Page Down (the pad's triggers; a page is the box less one line) scroll it.
 Under it, COPY, SAVE, LAYOUT INSPECTOR: OFF (or ON) and CLOSE (primary, focused first), with the last notice beside
-them. Esc or F12 closes it. The layout inspector is Clay's own (`nk_ui_set_layout_debug`): a panel down the right of
+them. Esc or F12 closes it. While the log covers Bring In, Replace or Other Name, keys go to the log.
+The question stays open. The layout inspector is Clay's own (`nk_ui_set_layout_debug`): a panel down the right of
 every launcher screen that lists the layout and outlines the element under the pointer, until it is turned off or
 developer mode ends. The screens keep their width, so the panel covers their right side.
 

@@ -44579,6 +44579,11 @@ static void test_play_mode_texpack_settings(void) {
     assert(strcmp(app->texpack_pick_disc, "TEST95002") == 0);
     player_app_cancel_texpack_pick(app);
     assert(app->texpack_pick_disc[0] == '\0');
+    /* #4651: a reply after Cancel is ignored, even in the developer log. */
+    size_t before = player_dev_log_count(app);
+    assert(!player_app_take_texpack_pick(app, good));
+    assert(player_dev_log_count(app) == before);
+    assert(player_settings_title_pack(&app->settings, "TEST95002") == NULL);
     app->request_texpack_folder_picker = false;
     player_app_begin_texpack_pick(app);
     assert(strcmp(app->texpack_pick_disc, "TEST95002") == 0);
@@ -44586,6 +44591,8 @@ static void test_play_mode_texpack_settings(void) {
     app->game_count = 1;
     assert(!player_app_take_texpack_pick(app, good));
     assert(player_settings_title_pack(&app->settings, "TEST95002") == NULL);
+    assert(dev_log_contains(app, "texture pack picked for TEST95002, which is no longer"));
+    assert(app->texpack_pick_disc[0] == '\0');
     app->game_count = 3;
     player_app_open_title_enhanced(app, 0);
 
@@ -66612,8 +66619,6 @@ static int run_player_state_test(int argc, char **argv) {
            talkative game pushes out of the kept log: it comes after the log's first part, and 70
            more events and the latest part follow it (#3750). */
         {
-            enum { FLOOD_LINE = 4096, FLOOD_BLOCK = 256 * FLOOD_LINE };
-            static char flood[FLOOD_BLOCK];
             char report_text[PLAYER_ERROR_DETAILS_MAX + 4096];
             memset(flood, 'x', sizeof(flood));
             for (size_t end = FLOOD_LINE; end <= sizeof(flood); end += FLOOD_LINE)

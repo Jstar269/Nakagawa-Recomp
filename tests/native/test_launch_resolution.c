@@ -44,6 +44,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3225,6 +3226,36 @@ static bool relay_test_leave_holder(const char *pid_path) {
     return ok;
 }
 
+/* #4253: race each event against a burst of newline-free stdout. */
+static void relay_test_flood(void *arg) {
+    atomic_uint *round = arg;
+    char block[256];
+    memset(block, 'x', sizeof(block));
+    for (unsigned n = 1; n <= NK_LAUNCH_RUN_LOG_GAP_EVENTS; n++) {
+        while (atomic_load(round) != 2 * n - 1) {}
+        for (int i = 0; i < 32; i++) {
+            assert(fwrite(block, 1, sizeof(block), stdout) == sizeof(block));
+            assert(fflush(stdout) == 0);
+        }
+        atomic_store(round, 2 * n);
+    }
+}
+
+static void relay_test_race(void) {
+    NkThread *thread;
+    atomic_uint round = 0;
+    assert(nk_platform_thread_start(&thread, relay_test_flood, &round));
+    for (unsigned n = 1; n <= NK_LAUNCH_RUN_LOG_GAP_EVENTS; n++) {
+        char id[16];
+        snprintf(id, sizeof(id), "%u", n);
+        atomic_store(&round, 2 * n - 1);
+        if (n % 2) nk_shared_timing_run_observed(true, "TEST", "1", "a", id, "c", "d");
+        else nk_shared_relayed_stop("race", n);
+        while (atomic_load(&round) != 2 * n) {}
+    }
+    nk_platform_thread_join(thread);
+}
+
 static bool relay_test_write_output(void) {
     /* What the runtime's main does first (driver.c). */
     nk_shared_output_relay_prepare();
@@ -3249,6 +3280,7 @@ static bool relay_test_write_output(void) {
     for (uint64_t at = 0u; at < total || (events && at == events_at);) {
         if (events && at == events_at) {
             if (fflush(stdout) != 0) return false;
+            if (getenv("NK_LAUNCH_TEST_OUTPUT_RACE")) relay_test_race();
             /* Through the runtime's writer, as a game's events reach the launcher. */
             for (uint64_t n = 1u; n <= event_count; n++) {
                 if (n == event_count) {
@@ -3280,6 +3312,7 @@ static bool relay_test_write_output(void) {
 
 typedef struct {
     unsigned lines;
+    unsigned race_events;
     unsigned probe_events;
     unsigned edge_events;
     bool stop_seen;
@@ -3290,6 +3323,16 @@ static void relay_test_take_line(void *context, const char *line, size_t length)
     assert(strlen(line) == length);
     seen->lines++;
     if (strncmp(line, "BOOT_EVENT phase=probe-flood n=", 31u) == 0) seen->probe_events++;
+    if (strstr(line, "phase=timing_package") || strstr(line, "boundary=race ")) {
+        char expected[256];
+        unsigned n = ++seen->race_events;
+        snprintf(expected, sizeof(expected), n % 2 ?
+                 "BOOT_EVENT phase=timing_package mode=timing "
+                 "disc_id=TEST disc_version=1 executable_sha256=a declaration_id=%u "
+                 "declaration_sha256=c symbol_map_sha256=d" :
+                 "BOOT_EVENT phase=stop reason=semantic-boundary boundary=race issue=%u", n);
+        assert(strcmp(line, expected) == 0);
+    }
     /* The edge run's events, each once and in order. */
     if (strncmp(line, RELAY_EDGE_PREFIX, sizeof(RELAY_EDGE_PREFIX) - 1u) == 0) {
         assert(strtoul(line + sizeof(RELAY_EDGE_PREFIX) - 1u, NULL, 10) ==
@@ -3889,6 +3932,36 @@ static void test_bounded_game_output(const char *test_executable, const char *ba
     restore_environment_value("NK_LAUNCH_TEST_OUTPUT_MARK", NULL, false);
     assert(run.lines.stop_seen && run.lines.probe_events == 2u && run.lines.lines == 3u);
     assert(relay_test_file_holds(run_path, "SR_MARK BOOT_EVENT phase=window_ready ", &count) && count == 1u);
+
+    /* Run once whole and once with every event between the retained head and tail.
+       Read the actual file back through the same exact-line check as the queue. */
+    set_environment_value("NK_LAUNCH_TEST_OUTPUT_RACE", "1");
+    assert(NK_EVENT_LINE_MAX == NK_LAUNCH_OUTPUT_LINE_MAX);
+    for (int cut = 0; cut <= 1; cut++) {
+        uint64_t bytes = (cut ? 17u : 3u) * 1024u * 1024u;
+        relay_test_run(&session, run_path, bytes, true, 2 * 1024 * 1024, 0, &run);
+        assert(run.lines.race_events == NK_LAUNCH_RUN_LOG_GAP_EVENTS);
+        assert(run.report.dropped_lines == 0 && run.report.left_out_events == 0);
+        assert((run.report.left_out_bytes > 0) == cut);
+        FILE *file = fopen(run_path, "rb");
+        assert(file);
+        RelayTestLines seen = {0};
+        char line[NK_LAUNCH_OUTPUT_LINE_MAX + 2];
+        bool start = true;
+        while (fgets(line, sizeof(line), file)) {
+            size_t length = strlen(line);
+            bool end = line[length - 1] == '\n';
+            if (strstr(line, "BOOT_EVENT")) {
+                assert(start && end);
+                line[--length] = '\0';
+                relay_test_take_line(&seen, line, length);
+            }
+            start = end;
+        }
+        assert(!ferror(file) && fclose(file) == 0);
+        assert(seen.race_events == NK_LAUNCH_RUN_LOG_GAP_EVENTS);
+    }
+    restore_environment_value("NK_LAUNCH_TEST_OUTPUT_RACE", NULL, false);
 
     /* A process the game left running still holds the pipe after the game exits: the final
        read waits only as long as it is given, says the output did not reach its end, and

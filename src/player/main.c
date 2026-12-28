@@ -2014,6 +2014,11 @@ static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
                                                               sizeof(text));
     SDL_UnlockSpinlock(&s_save_reply_lock);
     if (state == PLAYER_PICK_REPLY_NONE) return;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* #4651: change only the owner, before either of the two ownership checks. */
+    const char *other = app->game_count > 1 ? getenv("NK_UI_TEST_SAVE_PICK_OTHER_GAME") : NULL;
+    if (other && strcmp(other, "take") == 0) app->saves_pick_game = player_game_identity(&app->games[1]);
+#endif
     /* A reply that is not used still ends the page's wait for it: under the developer log (F12)
        the page is still there, and would take no other press than Back. */
     const bool used = player_app_pick_accept(app, PLAYER_PICK_SAVE, serial,
@@ -2023,6 +2028,10 @@ static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
     if (!used) return;
     if (state == PLAYER_PICK_REPLY_PICKED) {
         (void)snprintf(app->saves_picked, sizeof(app->saves_picked), "%s", text);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        if (other && strcmp(other, "use") == 0) app->saves_pick_game = player_game_identity(&app->games[1]);
+        player_ui_test_report_pick_taken("save");
+#endif
         app->saves_pick_ready = true;
     } else if (state == PLAYER_PICK_REPLY_FAILED) {
         fprintf(stderr, "[PLAYER] The folder picker could not open: %s\n", text);

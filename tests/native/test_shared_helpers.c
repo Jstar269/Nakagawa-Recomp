@@ -334,7 +334,7 @@ static void test_boot_events(void) {
           "a longer event is refused by name on stderr");
     fclose(console);
 
-    char contents[2300];
+    char contents[2300] = "";
     FILE *file = nk_fopen_utf8(path, "rb");
     CHECK(file != NULL, "boot event writer creates append file");
     if (file) {
@@ -348,6 +348,20 @@ static void test_boot_events(void) {
                   strncmp(longest + NK_EVENT_LINE_MAX + 1u, refused_start,
                           sizeof(refused_start) - 1u) == 0,
               "the event file has the longest record whole and the longer one refused by name");
+    }
+    /* #4253: direct timing appends once without a blank line. */
+    nk_shared_timing_run_observed(false, "TEST", "1", "a", "b", "c", "d");
+    nk_shared_timing_run_observed(true, long_message, "1", "a", "b", "c", "d");
+    file = nk_fopen_utf8(path, "rb");
+    CHECK(file != NULL, "read the appended timing records");
+    if (file) {
+        char line[NK_EVENT_LINE_BUFFER_BYTES];
+        CHECK(fseek(file, (long)strlen(contents), SEEK_SET) == 0 &&
+                  fgets(line, sizeof(line), file) && strstr(line, "BOOT_EVENT phase=timing_package") == line &&
+                  fgets(line, sizeof(line), file) && strstr(line, "BOOT_EVENT phase=event_not_written "
+                      "reason=too_long") == line && fgetc(file) == EOF,
+              "direct timing and an oversized record each take one line");
+        fclose(file);
     }
     CHECK(remove_test_file(path) == 0, "boot event test file cleanup succeeds");
     clear_boot_event_path();
@@ -470,6 +484,20 @@ static void test_boot_event_is_one_write(void) {
               "nothing follows the event");
         fclose(stream);
     }
+    /* Timing goes straight to stderr. One datagram must include both line ends. */
+    int saved = dup(STDERR_FILENO);
+    CHECK(saved >= 0 && dup2(pair[1], STDERR_FILENO) >= 0, "capture timing writes");
+    setenv(NK_OUTPUT_RELAY_ENV, NK_OUTPUT_RELAY_VERSION, 1);
+    nk_shared_timing_run_observed(false, "TEST", "1", "a", "b", "c", "d");
+    unsetenv(NK_OUTPUT_RELAY_ENV);
+    CHECK(dup2(saved, STDERR_FILENO) >= 0, "restore stderr");
+    close(saved);
+    static const char timing[] = "\nBOOT_EVENT phase=timing_package mode=stock disc_id=TEST "
+        "disc_version=1 executable_sha256=a declaration_id=b declaration_sha256=c symbol_map_sha256=d\n";
+    char packet[sizeof(timing)];
+    CHECK(recv(pair[0], packet, sizeof(packet), MSG_DONTWAIT) == (ssize_t)sizeof(timing) - 1 &&
+              memcmp(packet, timing, sizeof(timing) - 1u) == 0,
+          "relayed timing is one write including the leading newline");
     close(pair[0]);
     close(pair[1]);
 
