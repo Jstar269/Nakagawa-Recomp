@@ -1182,7 +1182,7 @@ class PublicCiWiringTests(unittest.TestCase):
         commit = "4efb4a0d95e8187a77f2574d197e6843e483c5bf"
         tools = textwrap.dedent("""\
             gcc() { [[ $# == 1 && $1 == -dumpfullversion ]] || return 63; echo 13.3.0; }
-            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo 'cmake version 3.31.6'; }
+            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo 'cmake version 4.5.2'; }
         """)
         for job in ("native_tools", "c_coverage"):
             with self.subTest(job=job), tempfile.TemporaryDirectory(prefix="SDL3 cache ") as tmp:
@@ -1209,7 +1209,7 @@ class PublicCiWiringTests(unittest.TestCase):
                 self.assertEqual(len(exported), 3)
                 recipe = (Path(tmp) / "build-sdl3.sh").read_bytes()
                 recipe_hash = hashlib.sha256(b"clang cmake\n" + recipe).hexdigest()[:16]
-                published = f"sdl3-v2-{version}-{commit}-gcc13.3.0-cmake3.31.6-{recipe_hash}"
+                published = f"sdl3-v2-{version}-{commit}-gcc13.3.0-cmake4.5.2-{recipe_hash}"
                 self.assertEqual(exported[2], f"NK_SDL3_KEY={published}")
                 self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(), [f"key={published}"])
 
@@ -2146,6 +2146,7 @@ _NATIVE_EVERY_PART = (
     "Key the native apt packages",
     "Restore the native apt package cache",
     "Install native test dependencies",
+    "Install the pinned CMake",
     "Key the pinned SDL3 install",
     "Restore the pinned SDL3 install",
     "Install the pinned SDL3 into the Linux prefix",
@@ -2576,13 +2577,13 @@ class AndroidBuildWiringTests(unittest.TestCase):
         (tools/nk_cli.py ANDROID_TITLE_API, no higher than the app's minSdk), against the SDL3 the
         APK just built, and requires tools/test_android_build.py's library checks to run."""
         block = _ci_job_blocks()["android_build"]
-        names = ["Build the Android launcher APK for arm64-v8a",
-                 "Keep the debug APK for installing on a phone", "Set up Python",
+        names = ["Set up Python", "Install the pinned CMake", "Build the Android launcher APK for arm64-v8a",
+                 "Keep the debug APK for installing on a phone",
                  "Install PSPDEV from the checked-in lock",
                  "Build the showcase packages for arm64 Android",
                  "Check the showcase title libraries"]
         positions = [_ci_step_index(block, name) for name in names]
-        self.assertEqual(positions, sorted(positions), "the showcase steps follow the APK and its upload")
+        self.assertEqual(positions, sorted(positions), "Python installs CMake before Gradle and builds the showcase after")
         # PSPDEV comes from the same checked-in lock, by the same step, as in native_tools. A
         # step's lines run to the next step, so the next step's leading comments are left out.
         def pspdev(job: str) -> list[str]:
@@ -4346,6 +4347,7 @@ class CoverageWiringTests(unittest.TestCase):
         "Key the native apt packages",
         "Restore the native apt package cache",
         "Install native test dependencies",
+        "Install the pinned CMake",
         "Key the pinned SDL3 install",
         "Restore the pinned SDL3 install",
         "Build pinned SDL3 for headless Linux runtime",
@@ -6419,6 +6421,75 @@ _APT_STUBS = {
 }
 
 
+class CmakePinTests(unittest.TestCase):
+    """#5440: every Linux job of ci.yml that runs CMake installs the one pinned release first."""
+
+    STEP = "Install the pinned CMake"
+    #: Each job that runs cmake, itself or through Gradle or a Python test, and a step the pin must precede.
+    FIRST_USE: ClassVar[dict[str, str]] = {
+        "quick_c_compile": "Key the pinned SDL3 install",
+        "quick_python": "Run the Python tests selected for the change",
+        "quick_player_ui": "Key the pinned SDL3 install",
+        "python_tools": "Enforce tools mypy baseline",
+        "native_tools": "Key the pinned SDL3 install",
+        "c_coverage": "Key the pinned SDL3 install",
+        "android_build": "Build the Android launcher APK for arm64-v8a",
+    }
+
+    def test_dependabot_watches_the_cmake_pin(self) -> None:
+        lock = (ROOT / "tools/requirements-lock.txt").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"(?m)^cmake==([\d.]+) ", lock), ["4.5.2"])
+        config = (ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
+        pip = config.split("package-ecosystem: pip")[1].split("schedule:")[0]
+        self.assertIn('directories: ["/", "/tools"]', pip)
+
+    def test_only_a_verified_cmake_reaches_path(self) -> None:
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        helper = _workflow_env_value("ci.yml", "NK_CMAKE_INSTALL")
+        # Stand in for pip. Require the whole CMake stanza including the hashes.
+        stub = r"""
+            python() {
+              [[ "$*" == *"-m pip install "*"--require-hashes"* ]] || return 1
+              diff -u <(sed -n '/^cmake==/,/^$/p' tools/requirements-lock.txt | sed '/^$/d') "${!#}" || return 1
+              [[ "$CASE" != hash ]] || return 1
+              bin="$RUNNER_TEMP/wheel/cmake/data/bin"
+              mkdir -p "$bin"
+              printf '#!/bin/sh\necho "cmake version %s"\n' "$CASE" > "$bin/cmake"
+              chmod +x "$bin/cmake"
+            }
+        """
+        for case in ("4.5.2", "3.31.6", "hash"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="CMake pin ") as tmp:
+                path = Path(tmp) / "path"
+                env = os.environ | {"CASE": case, "RUNNER_TEMP": _bash_path(Path(tmp)), "GITHUB_PATH": _bash_path(path)}
+                done = subprocess.run([bash, "-c", stub + helper], env=env, cwd=ROOT, capture_output=True, text=True,
+                                      timeout=60, check=False)
+                if case == "4.5.2":
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(path.read_text().strip(), f"{env['RUNNER_TEMP']}/wheel/cmake/data/bin")
+                else:
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertFalse(path.exists())
+
+    def test_every_job_that_runs_cmake_installs_the_pin_first(self) -> None:
+        blocks = _workflow_job_blocks("ci.yml")
+        for job, first_use in self.FIRST_USE.items():
+            with self.subTest(job=job):
+                step = _uncommented("\n".join(_ci_step(blocks[job], self.STEP) or []))
+                self.assertIn('run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install', step)
+                self.assertNotIn("if:", step)
+                self.assertNotIn("continue-on-error", step)
+                self.assertLess(_ci_step_index(blocks[job], self.STEP), _ci_step_index(blocks[job], first_use))
+        # A job that starts to run cmake itself needs the step too. This reads the workflow only, so it
+        # cannot see a cmake that make, Gradle or a Python test starts.
+        for job, block in blocks.items():
+            if re.search(r"(?m)(^|[\s(;&|])cmake (-|\\$)", _uncommented("\n".join(block))):
+                with self.subTest(runs_cmake=job):
+                    self.assertIn(job, self.FIRST_USE)
+
+
 class AptInstallHelperTests(unittest.TestCase):
     """The workflow's one apt helper (NK_APT_INSTALL), run as the steps run it, against stubs.
 
@@ -7856,6 +7927,7 @@ class QuickTierJobTests(CiRunHarness):
         "Key the native apt packages",
         "Restore the native apt package cache",
         "Install native test dependencies",
+        "Install the pinned CMake",
         "Key the pinned SDL3 install",
         "Restore the pinned SDL3 install",
         "Build pinned SDL3 for headless Linux runtime",

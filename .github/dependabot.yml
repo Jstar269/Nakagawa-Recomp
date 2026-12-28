@@ -45,7 +45,7 @@ updates:
     # safety behavior -- and must not hide inside a routine group.
 
   - package-ecosystem: pip
-    directory: /
+    directories: ["/", "/tools"]
     schedule:
       interval: monthly
       time: "05:00"

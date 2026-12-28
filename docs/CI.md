@@ -847,6 +847,21 @@ any workflow switches apt's signature check off: `--allow-unauthenticated`,
 as a flag or setting, a `trusted` source option with any value, or an `AllowInsecure*`,
 `AllowDowngradeToInsecure*` or `AllowUnauthenticated` setting.
 
+### The pinned CMake
+
+The hosted images ship different CMake releases, so the seven Linux jobs of `ci.yml` that run CMake
+(`quick_c_compile`, `quick_python`, `quick_player_ui`, `python_tools`, `native_tools`, `c_coverage` and
+`android_build`) first install one exact release and put it first on `PATH`
+([#5440](https://github.com/Jstar269/nakagawa-recomp/issues/5440)). The two Python jobs need it because
+some of their tests configure and build with CMake, and the Android job because Gradle's `fetchNativeDeps`
+runs the `cmake` on `PATH`. `NK_CMAKE_INSTALL` installs the `cmake` wheel from
+`tools/requirements-lock.txt` with pip's hash checks and checks the binary's version.
+Dependabot checks that lock monthly. Update the PyPI artifact list and license record with the pin.
+The SDL3 and SDL3_ttf cache keys include the CMake version, so an update rebuilds both once.
+
+The pin does not cover the Windows jobs, the other workflows or the Android native build, which uses the
+Android SDK's CMake.
+
 ### Android launcher build
 
 The `android_build` job (#360) runs whenever the native gates do (`run_native`), beside
@@ -3044,8 +3059,8 @@ WSL distro and every runner container; a fine-grained token scoped to this repos
 with only those permissions is the intended form.
 
 The pool's image matches what the hosted Ubuntu 24.04 jobs rely on (the native apt
-packages, Python 3.15.3 in the tool cache, CMake 3.31.6 so the SDL3 caches match, and
-the CodeQL bundle the pinned CodeQL action uses). Its
+packages, Python 3.15.3 in the tool cache, and the CodeQL bundle the pinned CodeQL action
+uses; [CMake comes from the workflow](#the-pinned-cmake)). Its
 build files and supervisor are kept in the maintainer's workspace, not in this
 repository, because nobody else can run them.
 
