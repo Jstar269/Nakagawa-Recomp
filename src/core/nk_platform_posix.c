@@ -1311,6 +1311,12 @@ static bool layout_old_in_use(NkUserDataLayout *out) {
 }
 #endif
 
+#if defined(__ANDROID__)
+static void android_data_dir_unset(void) {
+    fprintf(stderr, "[PLAYER] The app's data folder is not known: NK_ANDROID_DATA_DIR is not set\n");
+}
+#endif
+
 static bool resolve_posix_path(NkPathType type, char *out_path, size_t max_len) {
     if (!out_path || max_len == 0) return false;
     if (s_app_data_dir_override[0]) {
@@ -1321,7 +1327,12 @@ static bool resolve_posix_path(NkPathType type, char *out_path, size_t max_len) 
     /* No HOME or XDG folders on Android: the per-user folders are in the app's private files
        folder, which the activity names in NK_ANDROID_DATA_DIR, laid out as an override is. */
     const char *android_root = getenv("NK_ANDROID_DATA_DIR");
-    if (!android_root || !android_root[0]) return false;
+    if (!android_root || !android_root[0]) {
+        /* The player's card does not name the variable; the log does, once. */
+        static pthread_once_t said = PTHREAD_ONCE_INIT;
+        (void)pthread_once(&said, android_data_dir_unset);
+        return false;
+    }
     return resolve_rooted_path(android_root, type, '/', out_path, max_len);
 #else
     return layout_old_in_use(NULL) ? resolve_old_layout_path(type, out_path, max_len)
@@ -1515,6 +1526,11 @@ FILE *nk_platform_open_regular_file(const char *path) {
     FILE *file = fdopen(fd, "rb");
     if (!file) close(fd);
     return file;
+}
+
+/* No share modes here: a writer stops no open. */
+FILE *nk_platform_open_regular_file_shared(const char *path) {
+    return nk_platform_open_regular_file(path);
 }
 
 bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
@@ -1896,8 +1912,12 @@ bool nk_platform_path_exceeds_limit(const char *path, bool is_directory) {
 
 /* A POSIX spawn has no security-product refusal the player can tell apart. */
 NkSpawnBlock nk_platform_spawn_block(int os_error) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    return nk_launch_test_spawn_block(os_error);
+#else
     (void)os_error;
     return NK_SPAWN_BLOCK_NONE;
+#endif
 }
 
 bool nk_platform_describe_os_error(int os_error, char *out, size_t out_size) {
@@ -2144,7 +2164,7 @@ bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
         memset(out_process, 0, sizeof(*out_process));
-        out_process->spawn_error = EACCES;
+        out_process->spawn_error = nk_launch_test_spawn_error(EACCES);
         return false;
     }
 #endif
@@ -2159,7 +2179,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
         memset(out_process, 0, sizeof(*out_process));
-        out_process->spawn_error = EACCES;
+        out_process->spawn_error = nk_launch_test_spawn_error(EACCES);
         return false;
     }
 #endif
@@ -2265,7 +2285,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
     memset(out_process, 0, sizeof(*out_process));
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (!nk_launch_test_spawn_allowed(executable_path)) {
-        out_process->spawn_error = EACCES;
+        out_process->spawn_error = nk_launch_test_spawn_error(EACCES);
         return false;
     }
 #endif
@@ -3179,6 +3199,18 @@ bool nk_platform_os_error_is_disk_full(int os_error) {
 
 bool nk_platform_os_error_is_path_too_long(int os_error) {
     return os_error == ENAMETOOLONG;
+}
+
+bool nk_platform_os_error_is_held(int os_error) {
+    (void)os_error;
+    return false;
+}
+
+void nk_platform_pause(unsigned int milliseconds) {
+    struct timespec left = {(time_t)(milliseconds / 1000u),
+                            (long)(milliseconds % 1000u) * 1000000L};
+    while (nanosleep(&left, &left) != 0 && errno == EINTR) {
+    }
 }
 
 bool nk_platform_find_system_ui_font(char *out_path, size_t out_len) {

@@ -225,8 +225,7 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
                      finished ? NK_UI_STR(BUILD_PACKAGE_BUILT)
                      : model->built ? NK_UI_STR(BUILD_CHECKING) : NK_UI_STR(BUILD_BUILDING_PACKAGE),
                      finished ? theme->ready : theme->accent_dark);
-    nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title_line, NK_UI_STR(BUILD_PACKAGE_BUILD)),
-                    NK_UI_TYPE_TITLE, theme->paper);
+    scr_flow_title(ui, safe_text(model->title_line, NK_UI_STR(BUILD_PACKAGE_BUILD)), inner);
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
                                      NK_UI_SPACE_2);

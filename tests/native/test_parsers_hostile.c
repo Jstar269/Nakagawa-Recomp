@@ -1302,6 +1302,7 @@ static void test_hostile_pbp_package(const char *test_dir) {
     memset(&meta, 0, sizeof(meta));
     assert(nk_iso_inspect(path, &meta) == NK_ERROR_INVALID_ISO);
     assert(strcmp(meta.boundary_code, "PBP_HEADER_TRUNCATED") == 0);
+    assert(strstr(meta.error_message, "Use a complete copy of the file.") != NULL); /* #4886 */
 
     printf("[HOSTILE_TEST] PBP subtest 4: descending section offsets\n"); fflush(stdout);
     snprintf(path, sizeof(path), "%s%cpbp-descending.iso", test_dir, nk_platform_path_separator());
@@ -2763,6 +2764,7 @@ static void test_iso_readers_refuse_device_paths(const char *test_dir) {
         assert(nk_iso_inspect(device, &meta) == NK_ERROR_INVALID_ISO);
         assert(strcmp(meta.boundary_code, "DISC_PATH_IS_DEVICE") == 0);
         assert(strstr(meta.error_message, "names a Windows device") != NULL);
+        assert(strstr(meta.error_message, "Choose a disc image file instead.") != NULL);
 
         NkIsoExecutableReport report;
         assert(nk_iso_classify_executables(device, &report) == NK_ERROR_INVALID_ISO);
