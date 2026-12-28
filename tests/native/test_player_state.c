@@ -33300,9 +33300,10 @@ static void test_versioned_library(PlayerApp *app) {
 #if !defined(_WIN32)
             if (geteuid() != 0) {
                 /* The directory still allows rotation over a file we cannot read. */
-                assert(chmod(bak, 0) == 0 && access(bak, R_OK) != 0);
+                int kept = open(bak, O_RDONLY | O_CLOEXEC);
+                assert(kept >= 0 && fchmod(kept, 0) == 0 && access(bak, R_OK) != 0);
                 NkResult result = nk_library_save(&library, path);
-                assert(chmod(bak, 0600) == 0);
+                assert(fchmod(kept, 0600) == 0 && close(kept) == 0);
                 assert(result == NK_ERROR_IO);
                 assert(nk_platform_get_file_size(bak) == NK_LIBRARY_MAX_BYTES + 1);
                 assert(versioned_bytes_equal(path, primary, sizeof(primary) - 1u));

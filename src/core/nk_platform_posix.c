@@ -4741,17 +4741,15 @@ bool nk_platform_process_id_running(int process_id) {
     return errno == EPERM;
 }
 
-NkLeftBehindResult nk_platform_remove_left_behind_file(const char *path) {
-    if (!path || !path[0]) {
-        errno = EINVAL;
-        return NK_LEFT_BEHIND_FAILED;
-    }
+/* The file `name` of the open folder `dir`: whatever is put in the folder's own place meanwhile,
+   every step below stays in the folder that was opened. */
+static NkLeftBehindResult remove_left_behind_in(int dir, const char *name) {
     struct stat named;
-    if (lstat(path, &named) != 0) {
+    if (fstatat(dir, name, &named, AT_SYMLINK_NOFOLLOW) != 0) {
         return errno == ENOENT ? NK_LEFT_BEHIND_GONE : NK_LEFT_BEHIND_FAILED;
     }
     if (!S_ISREG(named.st_mode)) return NK_LEFT_BEHIND_NOT_PLAIN;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT) return NK_LEFT_BEHIND_GONE;
         if (errno == ELOOP) return NK_LEFT_BEHIND_NOT_PLAIN;
@@ -4773,16 +4771,42 @@ NkLeftBehindResult nk_platform_remove_left_behind_file(const char *path) {
     /* Holding the lock, unlink the name only while it still names the file checked. */
     NkLeftBehindResult result = NK_LEFT_BEHIND_REMOVED;
     struct stat again;
-    if (lstat(path, &again) != 0) {
+    if (fstatat(dir, name, &again, AT_SYMLINK_NOFOLLOW) != 0) {
         result = errno == ENOENT ? NK_LEFT_BEHIND_GONE : NK_LEFT_BEHIND_FAILED;
     } else if (again.st_dev != opened.st_dev || again.st_ino != opened.st_ino ||
                !S_ISREG(again.st_mode)) {
         result = NK_LEFT_BEHIND_NOT_PLAIN;
-    } else if (unlink(path) != 0) {
+    } else if (unlinkat(dir, name, 0) != 0) {
         result = errno == ENOENT ? NK_LEFT_BEHIND_GONE : NK_LEFT_BEHIND_FAILED;
     }
     int saved = errno;
     close(fd);
+    errno = saved;
+    return result;
+}
+
+NkLeftBehindResult nk_platform_remove_left_behind_file(const char *path) {
+    const char *slash = path ? strrchr(path, '/') : NULL;
+    const char *name = slash ? slash + 1 : path;
+    if (!name || !name[0]) {
+        errno = EINVAL;
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    char folder[NK_MAX_PATH] = ".";
+    if (slash) {
+        size_t length = slash == path ? 1u : (size_t)(slash - path); /* "/name" lies in "/" */
+        if (length >= sizeof(folder)) {
+            errno = ENAMETOOLONG;
+            return NK_LEFT_BEHIND_FAILED;
+        }
+        memcpy(folder, path, length);
+        folder[length] = '\0';
+    }
+    int dir = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return errno == ENOENT ? NK_LEFT_BEHIND_GONE : NK_LEFT_BEHIND_FAILED;
+    NkLeftBehindResult result = remove_left_behind_in(dir, name);
+    int saved = errno;
+    close(dir);
     errno = saved;
     return result;
 }

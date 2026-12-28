@@ -67,6 +67,7 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -3641,6 +3642,21 @@ static void test_left_behind_run_files(const char *root, char sep, int dead_pid)
     assert(removed == 1u && in_use == 0u && failed == 0u);
     assert(!relay_test_exists(held_path));
     assert(!nk_launch_remove_left_behind_run_files("", own, &removed, &in_use, &failed));
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* Every step stays in the folder the path names: here that is the current one, one that is
+       not there, and a path that names no file in it. A pipe is no file a launcher left. */
+    char here[PATH_MAX];
+    assert(getcwd(here, sizeof(here)) != NULL && chdir(dir) == 0);
+    write_file("alone.events", "");
+    assert(nk_platform_remove_left_behind_file("alone.events") == NK_LEFT_BEHIND_REMOVED);
+    assert(!relay_test_exists("alone.events"));
+    assert(nk_platform_remove_left_behind_file("no-such-folder/x.events") == NK_LEFT_BEHIND_GONE);
+    assert(nk_platform_remove_left_behind_file("./") == NK_LEFT_BEHIND_FAILED);
+    assert(mkfifo("pipe.events", 0600) == 0);
+    assert(nk_platform_remove_left_behind_file("pipe.events") == NK_LEFT_BEHIND_NOT_PLAIN);
+    assert(unlink("pipe.events") == 0 && chdir(here) == 0);
+#endif
 
     if (file_link) assert(remove(link_path) == 0);
     /* The folder link itself, never what it leads to: a junction is removed as a folder, a
