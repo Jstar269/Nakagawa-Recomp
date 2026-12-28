@@ -719,6 +719,7 @@ an installed build never asks, and no setting turns the question off. Prompt bar
 
 Asked once (#5840; when it opens: [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The setup asks it in its
 UPDATES step: YES enables checks at startup and checks now, NO leaves them off, BACK returns to the previous step.
+A setup started later in the run that showed the welcome page leaves it out.
 A player whom the setup has not asked gets it over the library, but never in the run that showed the welcome page. There
 it has the Stop game card's shape: the title "Tell me when a newer version is out?", one `BODY_S` line in `paper`
 ("Nakagawa checks GitHub when it starts. You can turn this off in Settings."), then YES (primary, the first focus) and
@@ -1510,8 +1511,9 @@ GAME chooses and checks the disc. BUILD GAME copies the files and queues the bui
 The game's tools question comes before LOOK. BACK never queues the same request again.
 LOOK sets the library default, the game's Ace switch where available and text size.
 CONTROLS appears with a controller and offers setup for an unknown one. NAME groups the nickname
-and game language. Omit answered nickname and update questions and their chips. Android can ask for
-build notifications instead during a build. PLAY shows progress, the ready game or how to build later.
+and game language. A nickname or update question answered before this setup is left out, chip included. BACK passes
+by an update question answered in this setup. Android can ask for build notifications instead during a build. PLAY shows
+progress, the ready game or how to build later.
 Leaving for the library keeps the build running. Developer mode and PSP fonts live in Settings.
 
 The left rail below is a design that is not built:

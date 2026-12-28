@@ -2620,6 +2620,8 @@ bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t userna
 bool player_ui_nk_nickname_open(const PlayerUiNk *player);
 /* True while "Tell me when a newer version is out?" is on screen (#5840). */
 bool player_ui_nk_update_question_open(const PlayerUiNk *player);
+/* True while the build queue's page is on screen, over a setup page too (#6152). */
+bool player_ui_nk_queue_open(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);

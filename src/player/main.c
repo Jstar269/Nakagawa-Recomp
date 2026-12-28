@@ -2002,6 +2002,10 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     if (use_next_ui && (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                         event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) &&
         player_ui_skip_start(player_ui_opening(next_ui))) return true;
+    /* The build queue opened over a setup page hears keys and buttons before that page does. */
+    if (use_next_ui && player_ui_nk_queue_open(next_ui) &&
+        (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))
+        return player_ui_nk_handle_event(next_ui, player_back_as_escape(app, next_ui, event, &escape));
     if (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_CONTROLS &&
         event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
         (event->gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH || event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST)) {
@@ -4521,7 +4525,10 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_UPDATE_QUESTION) {
         const bool yes = action->choice_index == 1;
         player_app_update_question_answer(app, yes);
-        if (app->active_view == VIEW_SETUP_WIZARD) player_app_wizard_next(app);
+        if (app->active_view == VIEW_SETUP_WIZARD) {
+            app->wizard.updates_answered = true;
+            player_app_wizard_next(app);
+        }
         /* The check at start, now. A check already made in this run keeps its result. */
         if (yes && app->update.phase == PLAYER_UPDATE_IDLE) {
             app->update.from_start = true;
@@ -4545,6 +4552,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         app->settings.welcome_done = true;
         (void)player_app_persist_settings(app);
         if (action->choice_index == 0) player_app_start_setup_wizard(app);
+        else app->update_question_held = true;   /* nor in a setup started later in this run */
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_START_WIZARD) {
@@ -9437,6 +9445,11 @@ static void player_note_data_layout(PlayerApp *app) {
 static void player_run_init(PlayerRun *run) {
     memset(run, 0, sizeof(*run));
     player_app_init(&run->app);
+    /* Here, because a shortcut starts its game without opening the window. */
+    SDL_Locale **locales = SDL_GetPreferredLocales(NULL);
+    if (locales && locales[0])
+        run->app.settings.device_language = player_device_language(locales[0]->language, locales[0]->country);
+    SDL_free(locales);
     run->app.vulkan_missing =
         player_vulkan_missing(nk_platform_host_kind(), getenv("NK_ANDROID_VULKAN_1_1"));
     run->app.news_available = player_ui_test_news_transport() != NULL ||
@@ -10533,10 +10546,6 @@ static int player_open_window(PlayerRun *run) {
         player_show_start_failure(run, NK_UI_STR(ADAPTER_START_SDL_FAILED));
         return 1;
     }
-    SDL_Locale **locales = SDL_GetPreferredLocales(NULL);
-    if (locales && locales[0])
-        run->app.settings.device_language = player_device_language(locales[0]->language, locales[0]->country);
-    SDL_free(locales);
     /* SDL keeps the display awake from video start. The launcher is a menu that can stay open
        for hours, so the display and the PC may sleep as the system says (#3750); a game keeps
        the display awake only while it is played (sdl3vk_set_play_paused). */
@@ -11458,14 +11467,14 @@ static void player_build_host_tick(PlayerRun *run) {
                  app->wizard.extraction_complete && !strcmp(app->build_session.disc_id, app->inspecting_game.disc_id);
     if (setup) {
         bool running = now.running;
-        if (!running) app->wizard.updates = false;
-        else if (!app->wizard.notifications) {
+        if (!running && !app->wizard.updates_answered) app->wizard.updates = false;
+        else if (running && !app->wizard.notifications) {
             app->wizard.notifications = true;
             app->wizard.updates = player_host_setup_notifications(false);
         }
         if (app->wizard.step == WIZARD_STEP_UPDATES) {
             if (running && app->wizard.updates) player_host_setup_notifications(true);
-            app->wizard.updates = false;
+            app->wizard.updates_answered = app->wizard.updates;
             player_app_wizard_next(app);
         }
     }
@@ -12361,7 +12370,8 @@ int main(int argc, char *argv[]) {
             run.interactive_window && !run.app.launch_headless, run.user_library_count > 0,
             run.app.settings_found || run.app.settings.welcome_done,
             run.app.settings.nickname_asked || strcmp(run.app.settings.nickname, NK_NICKNAME_DEFAULT));
-        if (run.test_view && !strcmp(run.test_view, "first-start") && !run.app.settings.nickname_asked)
+        if (run.test_view && !strcmp(run.test_view, "first-start") && !run.app.settings.nickname_asked &&
+            !run.app.settings.welcome_done)
             opening->welcome = true;
     }
     if (code == PLAYER_RUN_CONTINUE) code = player_capture_screenshot(&run);

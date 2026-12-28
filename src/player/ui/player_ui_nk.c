@@ -5233,6 +5233,11 @@ PlayerOpening *player_ui_opening(PlayerUiNk *player) {
     return &player->opening;
 }
 
+bool player_ui_nk_queue_open(const PlayerUiNk *player) {
+    return player != NULL && player->ready &&
+           nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_QUEUE;
+}
+
 bool player_ui_nk_at_library_root(const PlayerUiNk *player) {
     return player != NULL && player->ready &&
            nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY &&

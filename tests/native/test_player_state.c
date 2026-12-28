@@ -33585,15 +33585,20 @@ static void test_play_mode_settings(void) {
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_LIBRARY &&
                app->settings.enhanced.library == PLAYER_PLAY_ENHANCED);
         assert(!player_app_title_cull_on(app, 2));
-        assert(!app->games[2].enhancement_package_id[0] && !app->games[2].enhancement_hook_only);
+        /* The first build is the timing package, which runs the stock code too: Ace later needs
+           no second one (#6152). */
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !app->games[2].enhancement_hook_only);
         assert_cull_build_matches_line(app, 2);
         player_app_cycle_title_play_mode(app, 2);                     /* -> Authentic */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_AUTHENTIC);
-        assert(!player_app_title_cull_on(app, 2) && !app->games[2].enhancement_package_id[0]);
+        assert(!player_app_title_cull_on(app, 2) &&
+               strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         assert_cull_build_matches_line(app, 2);
         player_app_cycle_title_play_mode(app, 2);                     /* -> Enhanced */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_ENHANCED);
-        assert(!player_app_title_cull_on(app, 2) && !app->games[2].enhancement_package_id[0]);
+        assert(!player_app_title_cull_on(app, 2) &&
+               strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         assert_cull_build_matches_line(app, 2);
         /* The session's 60 FPS switch runs a title on Enhanced as Ace (player_play_apply_logic_60),
            so its line carries the title's cull=on and the build carries the culling package
@@ -33605,7 +33610,7 @@ static void test_play_mode_settings(void) {
                !app->games[2].enhancement_hook_only);
         assert_cull_build_matches_line(app, 2);
         player_app_set_experimental_60hz_session(app, false);
-        assert(!app->games[2].enhancement_package_id[0]);
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         player_app_cycle_title_play_mode(app, 2);                     /* -> Ace */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_ACE);
         assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz+fixture-cull") == 0);
@@ -50679,13 +50684,20 @@ static int run_player_state_test(int argc, char **argv) {
             for (int bit = 0; bit < 3; bit++) {
                 if (!(mask & (1 << bit))) continue;
                 player_app_wizard_next(wiz);
-                assert(wiz->wizard.step == WIZARD_STEP_CONTROLS + bit);
+                assert(wiz->wizard.step == (WizardStep)(WIZARD_STEP_CONTROLS + bit));
                 /* The setup draws the name's page itself, and passing it answers the question. */
                 assert(!player_app_nickname_prompt_visible(wiz));
                 if (wiz->wizard.step == WIZARD_STEP_NAME) wiz->settings.nickname_asked = false;
             }
             player_app_wizard_next(wiz);
             assert(wiz->wizard.step == WIZARD_STEP_PLAY && (!wiz->wizard.name || wiz->settings.nickname_asked));
+            if (wiz->wizard.updates) {
+                /* Back passes a question by that was answered; its chip stays. */
+                wiz->wizard.updates_answered = true;
+                player_app_wizard_back(wiz);
+                assert(wiz->wizard.step < WIZARD_STEP_UPDATES && wiz->wizard.updates);
+                wiz->wizard.updates_answered = false;
+            }
             while (wiz->wizard.step > WIZARD_STEP_LOOK) player_app_wizard_back(wiz);
             player_app_wizard_back(wiz);
             assert(wiz->wizard.step == WIZARD_STEP_INSPECT_VERIFY);

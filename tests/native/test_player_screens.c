@@ -11796,7 +11796,15 @@ static void test_opening(void) {
     CHECK(o.page == PLAYER_OPEN_WELCOME && !o.moving, "cut immediately when ready");
     nk_ui_begin(ui, 8.1);
     (void)draw_flow_case(ui, FLOW_WELCOME);
-    CHECK(nk_ui_end(ui), "welcome before setup");
+    {
+        static const char *const words[] = {"ADD A GAME", "TRY A DEMO", "LOOK AROUND"};
+        const NkUiDrawList *welcome = nk_ui_end(ui);
+        CHECK(welcome, "welcome before setup");
+        for (uint32_t i = 0; welcome && i < 3u; i++) {
+            CHECK(draw_text_is(welcome, NK_UI_ID(NK_UI_ID_SCREEN_WELCOME, 0x10u + i), words[i]),
+                  "each welcome button says what it does");
+        }
+    }
     o.welcome = false;
     for (int step = 0; step < 3; step++) {
         int choose = step != 1;

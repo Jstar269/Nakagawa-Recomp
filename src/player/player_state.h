@@ -1167,6 +1167,7 @@ typedef struct {
     WizardStep step;
     bool setup_copy, skip_build, waiting_tools, mapping;
     bool controls, name, updates, notifications;
+    bool updates_answered;  /* Back passes that step by; its chip stays */
     ErrorState build_error;
     bool iso_selected;
     bool font_confirmed;

@@ -4841,8 +4841,8 @@ static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     /* Never a build the package builder would refuse: the title page says why. */
     if (logic_60 && enhancement->cull_conflict) cull = false;
     /* The timing package also contains the stock instructions. Keep an existing stock
-       package or developer layout, and the separate, independently selected culling variants. */
-    if (enhancement->available && !logic_60 && !enhancement->cull_available &&
+       package or developer layout, and the build that Wider culling asks for. */
+    if (enhancement->available && !logic_60 && !cull &&
         title_page_can_build_here(nk_platform_host_kind())) {
         char root[NK_MAX_PATH], path[NK_MAX_PATH], key[PLAYER_DISC_ID_KEY_LEN];
         if (player_app_data_root(app, root, sizeof(root)) && player_disc_id_key(game->disc_id, key)) {
@@ -22185,7 +22185,7 @@ static void wizard_move(PlayerApp *app, int direction) {
         step += direction;
     } while ((step == WIZARD_STEP_CONTROLS && !app->wizard.controls) ||
              (step == WIZARD_STEP_NAME && !app->wizard.name) ||
-             (step == WIZARD_STEP_UPDATES && !app->wizard.updates));
+             (step == WIZARD_STEP_UPDATES && (!app->wizard.updates || app->wizard.updates_answered)));
     app->wizard.step = step < WIZARD_STEP_LOOK ? WIZARD_STEP_INSPECT_VERIFY : (WizardStep)step;
     if (step == WIZARD_STEP_PLAY && app->wizard.build_error.error_code[0]) {
         app->last_error = app->wizard.build_error;

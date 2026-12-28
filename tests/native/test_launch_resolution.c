@@ -1070,6 +1070,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     /* An enhanced session (prepare copies the id from the entry) turns 60 Hz on. */
     snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id),
              "fixture-60hz");
+    session.config.timing_enabled = true;
     session.config.developer_mode = true;
     session.config.reduce_motion = NK_REDUCE_MOTION_OFF;
     session.config.render_scale_not_kept = true;
@@ -1348,6 +1349,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     restore_environment_value("SR_CODE_CAPTURE", old_code_capture, had_code_capture);
     free(old_code_capture);
     session.enhancement_package_id[0] = '\0';
+    session.config.timing_enabled = false;
     /* An offset past 65535 keeps Online play off for the launch, file and all. */
     session.config.online_play_port_offset = 70000u;
     run_probe(&session, report_path, observed, sizeof(observed));
@@ -1413,6 +1415,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     /* Either an enhanced build or Ace Mode alone is enough to follow the upscale setting
        (an enhancement package or Ace, not both): one launch with each. */
     for (int only = 0; only < 2; only++) {
+        session.config.timing_enabled = only == 0;
         if (only == 0) {
             snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id),
                      "fixture-60hz");
@@ -1449,6 +1452,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id), "%s",
                  hook_only ? "fixture-cull" : "fixture-60hz+fixture-cull");
         session.enhancement_hook_only = hook_only != 0;
+        session.config.timing_enabled = !hook_only;
         set_environment_value("SR_EXPERIMENTAL_60HZ", "1");
         assert(nk_launch_start(&session) == NK_OK);
         child_exit = nk_launch_wait(&session, -1);
@@ -1463,6 +1467,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, hook_only ? "SR_EXPERIMENTAL_60HZ=0\n"
                                           : "SR_EXPERIMENTAL_60HZ=1\n") != NULL);
     }
+    session.config.timing_enabled = false;
     session.enhancement_package_id[0] = '\0';
     session.enhancement_hook_only = false;
 

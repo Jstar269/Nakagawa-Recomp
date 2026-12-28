@@ -13894,7 +13894,8 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(steps=steps):
                 run, _, requests, _ = self.update_question_run(
                     *(("KEY_RIGHT", "WAIT_MS=100") * steps), "KEY_RETURN_HOLD",
-                    "WAIT_MS=800", "KEY_RETURN_REPEAT", "KEY_RETURN_REPEAT", "WAIT_MS=200", settings={})
+                    "WAIT_MS=800", "KEY_RETURN_REPEAT", "KEY_RETURN_REPEAT", "WAIT_MS=200",
+                    settings={"welcome_done": False})
                 trail = self.focus_trail(run)
                 self.assertIn(str(0x67000010), trail)
                 self.assertNotIn(self.NICKNAME_KEY_Q, trail)
@@ -13904,8 +13905,24 @@ class NativePlayerUiTests(unittest.TestCase):
                 settings = run["settings"]
                 self.assertTrue(settings["welcome_done"])
                 self.assertFalse(settings["update_question_asked"])
-        again = self.update_question_run("WAIT_MS=800", settings={"welcome_done": True, "nickname_asked": True})[0]
-        self.assertTrue(self.update_question_open_at_the_end(again))
+                again = self.update_question_run("WAIT_MS=800", settings=settings)[0]
+                self.assertTrue(self.update_question_open_at_the_end(again))
+
+    def test_a_setup_started_after_looking_around_leaves_the_question_out(self) -> None:
+        """#6152: LOOK AROUND, then a disc: that setup has no UPDATES step.
+        Failing before: the run that showed the welcome page asked after all, in the setup."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            disc = Path(tmp) / "test.iso"
+            create_test_iso_with_executables(disc, build_plain_mips_elf(), disc_id="UCUS98701",
+                                             title="Synthetic Disc")
+            run = self.update_question_run(
+                *(("KEY_RIGHT", "WAIT_MS=100") * 2), "KEY_RETURN", "WAIT_LAID_OUT=5000", f"DROP_FILE={disc}",
+                "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000", settings={"welcome_done": False}, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})[0]
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["view"], "wizard")
+        page = re.findall(r"page_text (.*)", str(run["stdout"]))[-1]
+        self.assertRegex(page, r"1 +GAME 2 +LOOK 3 +NAME 4 +PLAY ")
 
     def test_update_question_stays_down_where_it_does_not_belong(self) -> None:
         """#5840: not with Check at start on, a game running, no way to check (Android), nor in
@@ -15411,6 +15428,20 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["wizard_step"], "select_game")
         self.assertEqual(frames[-1]["developer_mode"], "0", "Skip turns developer mode back off")
 
+    def test_back_in_the_build_queue_leaves_the_setup_page_alone(self) -> None:
+        """#6152: the progress ring opens the build queue over a setup page, and Back closes it.
+        Failing before: Back went to the setup's page before, and the queue stayed open."""
+        wait = "WAIT_LAID_OUT=5000"
+        for back in ("KEY_ESCAPE", "PAD_EAST"):
+            with self.subTest(back=back):
+                run = self.run_player("wizard-step-name", (
+                    wait, f"MOUSE_ON={0x0F07}", "MOUSE_DOWN", "MOUSE_UP", wait, back, wait), width=960, height=540)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual({frame["wizard_step"] for frame in frames}, {"name"})
+                routes = [route for route, _ in itertools.groupby(frame["next_route"] for frame in frames)]
+                self.assertEqual((len(routes), routes[-1]), (3, routes[0]), routes)
+
     def test_wizard_skip_build_and_back(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             disc = Path(tmp) / "test.iso"
@@ -15426,13 +15457,14 @@ class NativePlayerUiTests(unittest.TestCase):
                         # The name's row opens the editor; Done comes back to the row.
                         f"MOUSE_ON={self.SETTINGS_NICKNAME}", "TOUCH_DOWN", "TOUCH_UP", wait, "TEXT=Kai",
                         "PAD_START", wait, f"MOUSE_ON={0x4304}", "TOUCH_DOWN", "TOUCH_UP", wait,
-                        "KEY_RIGHT", "KEY_RETURN",
+                        "KEY_RIGHT", "KEY_RETURN", wait, "KEY_ESCAPE", wait,
                     ), width=w, height=h, settings={"text_size": pct})
                     frames, settings = run["frames"], run["settings"]
                     assert isinstance(frames, list) and isinstance(settings, dict)
                     steps = [step for step, _ in itertools.groupby(f["wizard_step"] for f in frames)]
+                    # Back from PLAY passes the answered question by.
                     self.assertEqual(steps, ["select_game", "inspect_verify", "look", "name",
-                                             "look", "name", "updates", "play"])
+                                             "look", "name", "updates", "play", "name"])
                     self.assertEqual(settings["game_language"], 0)
                     self.assertEqual(settings["nickname"], "Kai")
                     self.assertTrue(settings["nickname_asked"] and settings["update_question_asked"])
