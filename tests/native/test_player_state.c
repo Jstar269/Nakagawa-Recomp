@@ -45619,6 +45619,16 @@ static void test_enhanced_package_variants(void) {
     assert(nk_launch_validate_runtime_package(root, &stock, &info, reason,
                                               sizeof(reason)) == NK_RUNTIME_PACKAGE_STALE);
     assert(strstr(reason, "authentic package folder is an enhanced build") != NULL);
+    /* So is a build with a private code patch (#2639). */
+    g_fixture_codegen_options_written = "{\"cheat_stock_sha256\":\"00\"}";
+    g_fixture_codegen_options_canonical = g_fixture_codegen_options_written;
+    write_runtime_package_fixture_variant(
+        root, disc_id, "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
+        "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL, NULL, 0, false, NULL, NULL);
+    g_fixture_codegen_options_written = g_fixture_codegen_options_canonical = NULL;
+    assert(nk_launch_validate_runtime_package(root, &stock, &info, reason,
+                                              sizeof(reason)) == NK_RUNTIME_PACKAGE_STALE);
+    assert(strstr(reason, "authentic package folder is an enhanced build") != NULL);
     write_runtime_package_fixture_variant(
         root, disc_id, "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
         "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL, NULL, 0, false,

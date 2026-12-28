@@ -2112,6 +2112,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_OVERLAY_MENU_VRAM_RUNNING "VRAM viewer \xC2\xB7 not in a room"
 #define NK_UI_EN_OVERLAY_MENU_PROFILE "Profile"
 #define NK_UI_EN_OVERLAY_MENU_QUIT "Quit to library"
+#define NK_UI_EN_OVERLAY_CHEATS_HELD_FORMAT "Line %lu: %s."
 #define NK_UI_EN_OVERLAY_CONTROLS_EYEBROW "Game paused \xC2\xB7 Controls"
 #define NK_UI_EN_OVERLAY_CONTROLS_EYEBROW_RUNNING "Game still running \xC2\xB7 Controls"
 #define NK_UI_EN_OVERLAY_CONTROLS_TITLE "Controls"

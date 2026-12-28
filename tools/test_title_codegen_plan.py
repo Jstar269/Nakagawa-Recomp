@@ -1993,10 +1993,21 @@ class TitleCodegenPlanTests(unittest.TestCase):
             manifest_path = root / "manifest.json"
             manifest_path.write_text(json.dumps(self.synthetic))
             out = root / "variant"
-            title_codegen_plan.build_package(
-                self.synthetic, manifest_path=manifest_path, game_elf=elf, aot_stage=True,
-                output_dir=out, cheat_patch=patch, python_command=sys.executable,
-            )
+            key_for_build = title_codegen_plan._cache_key_for_build
+            recorded = {}
+
+            def keep_options(**given):
+                key, options, digests = key_for_build(**given)
+                recorded.update(options)
+                return key, options, digests
+
+            with mock.patch.object(title_codegen_plan, "_cache_key_for_build", keep_options):
+                title_codegen_plan.build_package(
+                    self.synthetic, manifest_path=manifest_path, game_elf=elf, aot_stage=True,
+                    output_dir=out, cheat_patch=patch, python_command=sys.executable,
+                )
+            # The build's options say that it is patched: that keeps it out of the authentic folder.
+            self.assertEqual(recorded["cheat_stock_sha256"], hashlib.sha256(stock).hexdigest())
             generated = (out / "synthetic_recomp.c").read_text()
             self.assertIn("sr_cheats_register_patch();", generated)
             self.assertIn("sr_exec_span_register(0x0880400cu, 0x08804014u)", generated)
@@ -2016,6 +2027,11 @@ class TitleCodegenPlanTests(unittest.TestCase):
                         output_dir=root / "bad", cheat_patch=patch,
                     )
                 self.assertEqual(elf.read_bytes(), stock)
+            with self.assertRaisesRegex(title_codegen_plan.PackageRouteError, "standalone host build"):
+                title_codegen_plan.build_package(
+                    self.synthetic, manifest_path=manifest_path, game_elf=elf, output_dir=root / "ace",
+                    cheat_patch=patch, enhancement_package_path=manifest_path,
+                )
 
     def test_extra_spans(self) -> None:
         manifest = copy.deepcopy(self.synthetic)

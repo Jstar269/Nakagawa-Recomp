@@ -147,7 +147,7 @@ report SKIP with the printed reason, while a missing PSPDEV toolchain does not.
 
 Current fail-closed limits are deliberate:
 
-- the analyzer accepts at most one explicit extra executable span;
+- the manifest accepts up to 64 disjoint extra executable spans with exclusive ends;
 - an explicit span is written in guest addresses, and the analyzer refuses one for an
   image that `GAME_BASE` relocates (a fixed-address or base-zero image takes it as
   written); and

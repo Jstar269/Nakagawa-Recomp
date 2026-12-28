@@ -388,8 +388,12 @@ NkOverlayAction nk_overlay_page_cheats(NkUi *ui, NkOverlayState *state, const Nk
     nk_ui_text(ui, MENU_ID(0x001202u), nk_ui_text_break(ui, row.name, &body, width), &body);
     if (row.refused_line || row.held) {
         body.rgba = theme->warning;
-        snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_CHEATS_ROW_REASON_FORMAT),
-                 (unsigned long)(row.refused_line ? row.refused_line : row.held_line), row.reason);
+        if (row.refused_line)
+            snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_CHEATS_ROW_REASON_FORMAT),
+                     (unsigned long)row.refused_line, row.reason);
+        else   /* a hold's cause is a sentence of its own ("its pointer leads to ...") */
+            snprintf(text, sizeof(text), NK_UI_STR(OVERLAY_CHEATS_HELD_FORMAT),
+                     (unsigned long)row.held_line, row.reason);
         nk_ui_text(ui, MENU_ID(0x001203u), nk_ui_text_break(ui, text, &body, width), &body);
     }
     unsigned flags = NK_UI_BUTTON_GROW | NK_UI_BUTTON_SMALL;

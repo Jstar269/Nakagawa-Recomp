@@ -1011,6 +1011,7 @@ static void frame_budget(NkCheatSet *set) {
                        (unsigned long)NK_CHEATS_MAX_FRAME_WRITES, (unsigned long)NK_CHEATS_MAX_FRAME_BYTES,
                        (unsigned long)NK_CHEATS_MAX_FRAME_CODES);
                 c->over_limit = true;
+                c->held = false;
                 if (set->over_limit++ == 0u) set->over_limit_line = c->file_line;
                 continue;
             }
@@ -1026,6 +1027,10 @@ bool nk_cheats_toggle(NkCheatSet *set, size_t index) {
     Cheat *c = &set->cheats[index];
     if (c->refused_line && !c->over_limit) return false;
     c->enabled = !c->enabled;
+    if (c->held) {   /* the last frame's cause says nothing about a cheat that is off */
+        c->held = false;
+        c->reason[0] = '\0';
+    }
     frame_budget(set);
     return true;
 }

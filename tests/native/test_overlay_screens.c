@@ -196,6 +196,13 @@ static bool cheat_row(size_t index, NkCheatInfo *row) {
     return true;
 }
 
+static bool held_cheat_row(size_t index, NkCheatInfo *row) {
+    (void)index;
+    *row = (NkCheatInfo){.name = "Coins", .state = NK_CHEAT_ON, .held = true, .held_line = 4,
+                         .reason = "its pointer leads to 0x00000008, outside user memory"};
+    return true;
+}
+
 static void test_menu(void) {
     NkUi *ui = overlay_ui(1280, 800, 1.0f);
     NkOverlayModel model = base_model(1280.0f, 800.0f);
@@ -236,6 +243,8 @@ static void test_menu(void) {
     (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_DOWN);
     (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
     CHECK(frame_has_text(ui, &state, &model, "Line 7 of the file writes"), "code refusal details");
+    model.cheat_info = held_cheat_row;
+    CHECK(frame_has_text(ui, &state, &model, "Line 4: its pointer leads to"), "a hold's cause reads as a sentence");
     nk_overlay_close(&state);
     CHECK(!state.open, "closing clears the overlay");
     nk_ui_destroy(ui);
