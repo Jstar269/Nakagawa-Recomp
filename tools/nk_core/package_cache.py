@@ -1035,6 +1035,15 @@ def source_tree_digest(
     return digest.hexdigest()
 
 
+def source_build_identity(source_root: Path | str) -> tuple[str, str, str, str]:
+    """The digests the player compares with a built package's to call it outdated: runtime sources, analyzer, code
+    generator and planner. ``nk_title_manifest_source_build_identity`` computes them from a source tree. A Windows ZIP
+    holds its tree packed, so the packer writes them into the ZIP's unpack list (#4266)."""
+    tools = Path(source_root) / "tools"
+    return (source_tree_digest(source_root), analyzer_sources_sha256(tools),
+            sha256_file(tools / "codegen.py"), sha256_file(tools / "title_codegen_plan.py"))
+
+
 def _compiler_executable(
     selected: str,
     env: Mapping[str, str],

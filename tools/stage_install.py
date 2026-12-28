@@ -88,6 +88,14 @@ entries sorted by path, all dated ``SOURCE_DATE_EPOCH`` (the source commit's
 time unless set), with fixed permissions, no extra fields and no comment.
 Links, absolute or parent-relative names and Git metadata (a `.git` entry,
 which the source export rewrites on every run) are refused.
+The ZIP of a stage that carries the build tools (``prereqs/bundle-inventory.txt``)
+holds most of ``source/`` and ``prereqs/`` in two ZIPs of their own, ``source.zip``
+and ``prereqs/build-tools.zip``, so that unpacking the download takes seconds
+(#4266). ``prereqs/unpack-list.txt`` names every file of the two folders with its
+size and SHA-256: the player unpacks them once, when a build first needs them, and
+checks each file against it. What the library reads, the licence texts and every
+page a reader can open, with all it links, stay outside. The stage itself stays
+whole; the installer is built from it.
 
 ``--portable-tar`` writes the Linux archive (``nakagawa-recomp-<version>-linux-x64.tar.gz``)
 from a stage made on Linux, with the same checks, reference audit and record (#306):
@@ -124,6 +132,7 @@ import argparse
 from array import array
 from datetime import datetime, timezone
 import gzip
+import hashlib
 import io
 import itertools
 import json
@@ -144,7 +153,7 @@ import sys
 import tempfile
 import tarfile
 import time
-from typing import Callable, Iterator, NamedTuple, NoReturn, Sequence
+from typing import Callable, Iterable, Iterator, NamedTuple, NoReturn, Sequence
 import zipfile
 import zlib
 
@@ -155,7 +164,7 @@ if str(ROOT / "tools") not in sys.path:
 import build_profile  # noqa: E402
 import lint_docs  # noqa: E402
 import make_app_icon  # noqa: E402
-from nk_core.package_cache import sha256_file  # noqa: E402
+from nk_core.package_cache import sha256_file, source_build_identity  # noqa: E402
 from nk_powershell import powershell_env, powershell_exe  # noqa: E402
 import package_notices  # noqa: E402
 import publish_audit  # noqa: E402
@@ -1167,6 +1176,64 @@ def _stage_tree(stage: Path) -> tuple[list[tuple[str, Path]], list[str]]:
     return sorted(files, key=lambda item: order(item[0])), sorted(empty, key=order)
 
 
+#: The file that says a stage carries the build tools, so its ZIP holds them and the source tree packed (#4266).
+BUNDLE_INVENTORY = "prereqs/bundle-inventory.txt"
+#: What the player itself reads in the two folders before a build unpacks them: the library's enhancements, and the
+#: tool list and licence texts the Third-party notices page shows. The documentation is for a reader to open.
+_UNPACKED_FOLDERS = ("source/docs/", "source/assets/enhancements/", "prereqs/notices/")
+_UNPACKED_FILES = ("source/assets/prereq_manifest.json", "prereqs/installed.json")
+_PAGE_SUFFIXES = (".md", ".html")
+
+
+def files_outside_the_packs(stage: Path, names: Iterable[str]) -> set[str]:
+    """Which of a layout's files stay unpacked in its Windows ZIP (#4266).
+
+    Everything but ``source/`` and ``prereqs/``, what the player reads there itself, and each file a page that stays
+    out links, as well as the files directly in a folder it links: no link of a page a reader can open leads nowhere.
+    """
+    names = set(names)
+    packs = tuple(publish_audit.ARTIFACT_PACKS.values())
+    outside = {name for name in names if not name.startswith(packs) or name.startswith(_UNPACKED_FOLDERS)
+               or name in _UNPACKED_FILES}
+    # The notices are other projects' pages: they stay whole, and what they link is their own.
+    pages = [name for name in outside if name.endswith(_PAGE_SUFFIXES) and not name.startswith("prereqs/")]
+    while pages:
+        for target in lint_docs.linked_files(stage / pages.pop()):
+            if not target.is_relative_to(stage):
+                continue
+            linked = target.relative_to(stage).as_posix()
+            added = ({linked} if linked in names else {name for name in names if name.rpartition("/")[0] == linked}) - outside
+            outside |= added
+            pages += [name for name in added if name.endswith(_PAGE_SUFFIXES)]
+    return outside
+
+
+def _packed_zip(files: Sequence[tuple[str, Path]], date_time) -> bytes:
+    """A ZIP of ``files`` under their names, with the entry form of the release ZIP."""
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as archive:
+        for name, path in files:
+            archive.writestr(_zip_info(name, date_time, directory=False), path.read_bytes())
+    return packed.getvalue()
+
+
+def _packed_contents(stage: Path, files: Sequence[tuple[str, Path]], date_time) -> dict[str, Path | bytes]:
+    """What the ZIP of a stage that carries the build tools holds (#4266): the files that stay outside, the two
+    archives with the others, the unpack list, and a ``SHA256SUMS.txt`` over all of these."""
+    pins = {name: publish_audit.ArtifactPin("", path.stat().st_size, sha256_file(path)) for name, path in files
+            if name != SUMS_NAME}
+    outside = files_outside_the_packs(stage, pins)
+    own = {pack: _packed_zip([(name, path) for name, path in files if name.startswith(folder) and name not in outside],
+                             date_time)
+           for pack, folder in publish_audit.ARTIFACT_PACKS.items()}
+    own[publish_audit.ARTIFACT_UNPACK_LIST] = publish_audit.artifact_unpack_list(
+        pins, source_build_identity(stage / "source"))
+    held = {name: pins[name] for name in outside}
+    held.update((name, publish_audit.artifact_pin(name, data)) for name, data in own.items())
+    own[SUMS_NAME] = publish_audit.artifact_sums(held)
+    return {name: path for name, path in files if name in outside} | own
+
+
 def write_sha256sums(stage: Path) -> int:
     """Rewrite ``SHA256SUMS.txt`` over every other file in ordinal path order; return the count."""
     files, _ = _stage_tree(stage)
@@ -1476,16 +1543,28 @@ def original_input_files(inputs: Sequence[Path]) -> list[tuple[int, Path]]:
     return found
 
 
+def _packed_files(archive: zipfile.ZipFile) -> Iterator[tuple[str, bytes]]:
+    for info in archive.infolist():
+        if not info.is_dir():
+            yield info.filename, archive.read(info)
+
+
+def _with_packed_files(files: Iterable[tuple[str, bytes]]) -> Iterator[tuple[str, bytes]]:
+    """``files``, and after each archive of the packed Windows ZIP (#4266) the files inside it."""
+    for name, data in files:
+        yield name, data
+        if name in publish_audit.ARTIFACT_PACKS:
+            with zipfile.ZipFile(io.BytesIO(data)) as inner:
+                yield from _packed_files(inner)
+
+
 def _package_files(package: Path) -> Iterator[tuple[str, bytes]]:
     """Each file of a package folder, ZIP, APK or ``.tar.gz``, by its name in the package."""
     if package.is_dir():
-        for name, path in _stage_tree(package)[0]:
-            yield name, path.read_bytes()
+        yield from _with_packed_files((name, path.read_bytes()) for name, path in _stage_tree(package)[0])
     elif zipfile.is_zipfile(package):
         with zipfile.ZipFile(package) as archive:
-            for info in archive.infolist():
-                if not info.is_dir():
-                    yield info.filename, archive.read(info)
+            yield from _with_packed_files(_packed_files(archive))
     else:
         with tarfile.open(package, mode="r:gz") as tar:
             for member in tar:
@@ -1760,7 +1839,8 @@ def write_portable_zip(stage: Path, zip_path: Path, *, source_date_epoch: int,
     ``SHA256SUMS.txt`` is rewritten first and ``bin/runtime-manifest.json`` is
     verified (``verify_runtime`` replaces that check; tests pass their own).
     Entries carry no root folder, the layout ``ZipFile.CreateFromDirectory``
-    produced for v0.0.1: one per file and one per empty folder. The summary
+    produced for v0.0.1: one per file and one per empty folder. A stage that
+    carries the build tools is written packed (``_packed_contents``, #4266). The summary
     names the source commit from the stage's ``toolchain.json``, which must be
     ``expected_commit`` when that is given. The closed ZIP must match the
     independently approved reference before it is promoted, and hold no run of
@@ -1774,19 +1854,25 @@ def write_portable_zip(stage: Path, zip_path: Path, *, source_date_epoch: int,
     write_sha256sums(stage)
     files, empty = _stage_tree(stage)
     date_time = _zip_date_time(source_date_epoch)
-    entries = [(name, path) for name, path in files] + [(name, None) for name in empty]
+    held: dict[str, Path | bytes] = dict(files)
+    if (stage / BUNDLE_INVENTORY).is_file():
+        held = _packed_contents(stage, files, date_time)
+    entries: list[tuple[str, Path | bytes | None]] = [*held.items(), *((name, None) for name in empty)]
     entries.sort(key=lambda item: item[0].encode("utf-8"))
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     total = 0
     try:
         with zipfile.ZipFile(partial, "w", allowZip64=True) as archive:
-            for name, path in entries:
-                if path is None:
+            for name, content in entries:
+                if content is None:
                     archive.writestr(_zip_info(name, date_time, directory=True), b"")
                     continue
-                size = path.stat().st_size
-                with path.open("rb") as source, \
-                        archive.open(_zip_info(name, date_time, directory=False, size=size), "w") as output:
+                size = len(content) if isinstance(content, bytes) else content.stat().st_size
+                info = _zip_info(name, date_time, directory=False, size=size)
+                if name in publish_audit.ARTIFACT_PACKS:
+                    info.compress_type = zipfile.ZIP_STORED  # its files are compressed already
+                with (io.BytesIO(content) if isinstance(content, bytes) else content.open("rb")) as source, \
+                        archive.open(info, "w") as output:
                     shutil.copyfileobj(source, output, 1 << 20)
                 total += size
         _audit_and_promote(partial, zip_path, prepared)
@@ -1795,7 +1881,8 @@ def write_portable_zip(stage: Path, zip_path: Path, *, source_date_epoch: int,
     return {
         "zip": str(zip_path),
         "zip_bytes": zip_path.stat().st_size,
-        **_portable_summary(stage, zip_path, files, empty, total, source_date_epoch, prepared.source_commit),
+        **_portable_summary(held[SUMS_NAME], zip_path, len(held), empty, total, source_date_epoch,
+                            prepared.source_commit),
     }
 
 
@@ -1875,16 +1962,16 @@ def _audit_and_promote(partial: Path, out: Path, prepared: _PortableInputs, tar_
     os.replace(partial, out)
 
 
-def _portable_summary(stage: Path, out: Path, files: list, empty: list, total: int,
+def _portable_summary(sums: Path | bytes, out: Path, files: int, empty: list, total: int,
                       source_date_epoch: int, source_commit: str) -> dict:
     return {
         "sha256": sha256_file(out),
-        "files": len(files),
+        "files": files,
         "empty_folders": len(empty),
         "unpacked_bytes": total,
         "source_date_epoch": source_date_epoch,
         "source_commit": source_commit,
-        "sha256sums_sha256": sha256_file(stage / SUMS_NAME),
+        "sha256sums_sha256": hashlib.sha256(sums).hexdigest() if isinstance(sums, bytes) else sha256_file(sums),
         "zlib": zlib.ZLIB_RUNTIME_VERSION,
     }
 
@@ -1992,7 +2079,8 @@ def write_portable_tar(stage: Path, tar_path: Path, *, source_date_epoch: int,
         "tar_bytes": tar_path.stat().st_size,
         "root_folder": root,
         "executable_files": programs,
-        **_portable_summary(stage, tar_path, files, empty, total, source_date_epoch, prepared.source_commit),
+        **_portable_summary(stage / SUMS_NAME, tar_path, len(files), empty, total, source_date_epoch,
+                            prepared.source_commit),
     }
 
 
@@ -2121,7 +2209,7 @@ def stage_release_docs(layout: Path, version: str) -> list[str]:
     (layout / "START HERE.txt").write_text(
         f"Nakagawa Recomp {version}\n\n"
         f"To check your download, open docs\\{notes}.\n"
-        "Extract the whole ZIP into a new folder. This can take a few minutes.\n"
+        "Extract the whole ZIP into a new folder.\n"
         "Open the bin folder and run nakagawa_player.exe.\n"
         "To play a PSP game, you need your own copy.\n",
         encoding="utf-8", newline="\r\n",

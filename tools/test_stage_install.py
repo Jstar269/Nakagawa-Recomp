@@ -2370,6 +2370,148 @@ def _reference_pins(fixture: Path, pins: Path) -> Path:
     return pins
 
 
+class PackedZipTests(unittest.TestCase):
+    """The ZIP of a stage that carries the build tools holds them and the source tree packed (#4266)."""
+
+    PAGES = {
+        "README.md": "[setup](source/docs/SETUP.md) [site](https://example.org) [up](../elsewhere.md)\n",
+        "docs/SETUP.md": "[tool](../source/tools/nk_cli.py)\n",
+        "source/docs/SETUP.md": "[credits](../CREDITS.md#top) [gone](../missing.md)\n",
+        "source/CREDITS.md": "[clay](third_party/clay/)\n",
+        "source/tools/README.md": "[not linked](private.py)\n",
+        "prereqs/notices/a/README.html": '<a href="../../python/python.exe">its own link</a>\n',
+    }
+    OUTSIDE = {"README.md", "docs/SETUP.md", "source/docs/SETUP.md", "source/CREDITS.md", "prereqs/notices/a/README.html",
+               "source/tools/nk_cli.py", "source/third_party/clay/clay.h", "source/third_party/clay/LICENSE",
+               "source/assets/enhancements/games/A.json", "source/assets/prereq_manifest.json", "prereqs/installed.json",
+               "toolchain.json", "bin/nakagawa_player.exe", "bin/assets/music/m.ogg", "bin/runtime-manifest.json"}
+    INSIDE = {"source.zip": {"source/Makefile", "source/src/rt/a.c", "source/third_party/clay/tests/t.c",
+                             "source/assets/music/LICENSE", "source/tools/README.md", "source/tools/private.py",
+                             *(f"source/tools/{name}.py" for name in
+                               ("analyze", "analyze_cfg", "codegen", "title_codegen_plan"))},
+              "prereqs/build-tools.zip": {"prereqs/bundle-inventory.txt", "prereqs/python/python.exe",
+                                          "prereqs/msys64/ucrt64/bin/gcc.exe"}}
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.stage = self._stage("a")
+
+    def _stage(self, name: str, *, mtime: float = 1_700_000_000) -> Path:
+        stage = self.root / name / "stage"
+        for path in sorted(self.OUTSIDE.union(*self.INSIDE.values()), reverse=name != "a"):
+            target = stage / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = _STAGE_FILES["toolchain.json"] if path == "toolchain.json" else f"synthetic {path}\n".encode()
+            target.write_bytes(self.PAGES[path].encode() if path in self.PAGES else data)
+            os.utime(target, (mtime, mtime))
+        return stage
+
+    def _write(self, stage: Path, name: str = "out.zip", **kwargs) -> dict:
+        summary: dict = stage_install.write_portable_zip(
+            stage, self.root / name, source_date_epoch=_EPOCH, verify_runtime=_no_runtime_check,
+            artifact_reference=_reference_pins(stage, self.root / f"{name}.json"), **kwargs)
+        return summary
+
+    def test_each_file_is_in_the_zip_once_and_what_a_reader_opens_is_outside(self):
+        self._write(self.stage)
+        with zipfile.ZipFile(self.root / "out.zip") as archive:
+            self.assertEqual(set(archive.namelist()),
+                             {*self.OUTSIDE, *self.INSIDE, "prereqs/unpack-list.txt", "SHA256SUMS.txt"})
+            for info in archive.infolist():
+                self.assertEqual(info.date_time, (2026, 10, 1, 0, 0, 0), info.filename)
+                # The two archives are compressed already: stored, so nothing is unpacked twice to read them.
+                self.assertEqual(info.compress_type,
+                                 zipfile.ZIP_STORED if info.filename in self.INSIDE else zipfile.ZIP_DEFLATED, info.filename)
+            for pack, names in self.INSIDE.items():
+                with archive.open(pack) as stream, zipfile.ZipFile(stream) as inner:
+                    self.assertEqual(inner.namelist(), sorted(names))
+                    for info in inner.infolist():
+                        self.assertEqual((info.date_time, info.compress_type, info.external_attr >> 16, info.extra),
+                                         ((2026, 10, 1, 0, 0, 0), zipfile.ZIP_DEFLATED, 0o100644, b""), info.filename)
+                        self.assertEqual(inner.read(info), (self.stage / info.filename).read_bytes())
+
+    def test_no_link_of_a_page_outside_leads_nowhere(self):
+        self._write(self.stage)
+        unpacked = self.root / "unpacked"
+        with zipfile.ZipFile(self.root / "out.zip") as archive:
+            archive.extractall(unpacked)
+        checked = 0
+        for page in unpacked.rglob("*.md"):
+            for target in stage_install.lint_docs.linked_files(page):
+                if (self.stage / target.relative_to(unpacked.parent if target.parent == self.root else unpacked)).exists():
+                    self.assertTrue(target.exists(), f"{page.name} links {target}")
+                    checked += 1
+        self.assertEqual(checked, 4)
+        self.assertTrue((unpacked / "source/third_party/clay/clay.h").is_file())
+
+    def test_the_list_names_every_file_of_the_two_whole_folders(self):
+        self._write(self.stage)
+        with zipfile.ZipFile(self.root / "out.zip") as archive:
+            head, *rows = archive.read("prereqs/unpack-list.txt").decode("utf-8").splitlines()
+        self.assertEqual(head, "nakagawa-unpack-list 1 " + " ".join(
+            stage_install.source_build_identity(self.stage / "source")))
+        listed = {row.split(" ", 2)[2]: tuple(row.split(" ", 2)[:2]) for row in rows}
+        self.assertEqual(list(listed), sorted(listed, key=lambda name: name.encode("utf-8")))
+        whole = {name: name for name in self.OUTSIDE.union(*self.INSIDE.values()) if name.startswith(("source/", "prereqs/"))}
+        whole["source/assets/music/m.ogg"] = "bin/assets/music/m.ogg"  # --assets-once keeps it in bin/ alone
+        self.assertEqual(listed, {name: (hashlib.sha256((self.stage / path).read_bytes()).hexdigest(),
+                                         str((self.stage / path).stat().st_size)) for name, path in whole.items()})
+
+    def test_the_stage_stays_whole_and_the_checksums_cover_what_the_zip_holds(self):
+        before = {path.relative_to(self.stage).as_posix() for path in self.stage.rglob("*") if path.is_file()}
+        summary = self._write(self.stage)
+        after = {path.relative_to(self.stage).as_posix() for path in self.stage.rglob("*") if path.is_file()}
+        # The installer is built from the stage and checks it against this list.
+        self.assertEqual(after, before | {"SHA256SUMS.txt"})
+        staged = (self.stage / "SHA256SUMS.txt").read_text(encoding="utf-8")
+        self.assertEqual({line.split("  ", 1)[1] for line in staged.splitlines()}, before)
+        with zipfile.ZipFile(self.root / "out.zip") as archive:
+            sums = archive.read("SHA256SUMS.txt")
+            self.assertEqual({line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in sums.decode().splitlines()},
+                             {name: hashlib.sha256(archive.read(name)).hexdigest() for name in archive.namelist()
+                              if name != "SHA256SUMS.txt"})
+            self.assertEqual(summary["files"], len(archive.namelist()))
+            self.assertEqual(summary["unpacked_bytes"], sum(info.file_size for info in archive.infolist()))
+        self.assertEqual(summary["sha256sums_sha256"], hashlib.sha256(sums).hexdigest())
+
+    def test_two_builds_are_byte_identical(self):
+        self._write(self.stage, "one.zip")
+        self._write(self._stage("b", mtime=1_800_000_000), "two.zip")
+        self.assertEqual((self.root / "one.zip").read_bytes(), (self.root / "two.zip").read_bytes())
+
+    def test_game_bytes_inside_an_archive_are_found_by_their_file_name(self):
+        disc = self.root / "disc.iso"
+        disc.write_bytes(random.Random(4266).randbytes(9000))
+        self._write(self.stage, original_bytes=[disc])
+        leaking = self.stage / "source/src/rt/a.c"
+        leaking.write_bytes(b"int a;" + disc.read_bytes()[1000:1064] + b"int b;")
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_FOUND.*\n(.*\n)?  'source/src/rt/a.c' at offset 6"):
+            self._write(self.stage, "leak.zip", original_bytes=[disc])
+        self.assertFalse((self.root / "leak.zip").exists())
+        # The same through --scan-package on a folder the ZIP was unpacked to.
+        self._write(self.stage, "leak.zip")
+        with zipfile.ZipFile(self.root / "leak.zip") as archive:
+            archive.extractall(self.root / "unpacked")
+        with self.assertRaisesRegex(stage_install.InstallError, "'source/src/rt/a.c' at offset 6"):
+            stage_install.scan_original_bytes(self.root / "unpacked", stage_install.original_input_files([disc]))
+
+    def test_the_linux_archive_and_a_stage_without_the_tools_stay_as_they_were(self):
+        names = {path.relative_to(self.stage).as_posix() for path in self.stage.rglob("*") if path.is_file()}
+        out = self.root / _TAR_NAME
+        stage_install.write_portable_tar(self.stage, out, source_date_epoch=_EPOCH, verify_runtime=_no_runtime_check,
+                                         executable=lambda _path: False,
+                                         artifact_reference=_reference_pins(self.stage, self.root / "tar.json"))
+        with tarfile.open(out) as tar:
+            root = _TAR_NAME.removesuffix(".tar.gz") + "/"
+            self.assertEqual({info.name.removeprefix(root) for info in tar if info.isfile()}, names | {"SHA256SUMS.txt"})
+        (self.stage / "prereqs/bundle-inventory.txt").unlink()
+        self._write(self.stage, "plain.zip")
+        with zipfile.ZipFile(self.root / "plain.zip") as archive:
+            self.assertEqual(set(archive.namelist()), names - {"prereqs/bundle-inventory.txt"} | {"SHA256SUMS.txt"})
+
+
 class OriginalBytesTests(unittest.TestCase):
     """A finished package that holds a run of a game's own bytes is refused by file name (#3907).
 
