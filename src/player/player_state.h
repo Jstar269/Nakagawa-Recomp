@@ -4280,13 +4280,17 @@ bool player_app_build_queue_held(const PlayerApp *app);
 bool player_app_rebuild_queue_paused_path(const PlayerApp *app, char *out, size_t out_size);
 /* The game's place in the queue, from 1 (the one building, or the next), and
    the number of games waiting or building in *out_total; 0 when it is not
-   waiting or building. */
+   waiting or building. Both count the games the queue screen lists and no
+   others (player_app_build_queue_entry_game): a waiting game that left the
+   library, or is still to be added again, has no place and is not counted.
+   While the library did not load, every game that waits is counted. */
 int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int *out_total);
-/* The library's queue line has something to show: games wait or build. */
+/* The library's queue line has something to show: games it counts wait or build
+   (player_app_build_queue_place), or the queue waits for games to be added again. */
 bool player_app_build_queue_has_waiting(const PlayerApp *app);
-/* The library's queue line offers Queue: games wait or build, and the queue screen has one
-   to list. It has none while the library is not loaded, or while only games to be added
-   again wait. */
+/* The library's queue line offers Queue: the queue screen has a game to list, the ones
+   player_app_build_queue_place counts. It has none while the library is not loaded, or
+   while only games that are not in the library wait. */
 bool player_app_build_queue_offers_screen(const PlayerApp *app);
 /* The library index of the game of queue entry `entry` while the queue still builds it: the
    one building or one that waits, whose game is in the library; else -1. The queue screen

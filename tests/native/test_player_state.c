@@ -14542,6 +14542,73 @@ static void test_queue_case_open_card(const char *root) {
     puts("[PLAYER_STATE_TEST] an open card keeps its place while the queue and builds wait PASS");
 }
 
+/* The games the queue screen lists: the rule player_ui_nk.c's player_ui_queue_list uses. */
+static int queue_case_rows(const PlayerApp *app) {
+    int rows = 0;
+    for (int i = 0; i < app->rebuild_queue.count; ++i) {
+        if (player_app_build_queue_entry_game(app, i) >= 0) rows++;
+    }
+    return rows;
+}
+
+/* Review 2026-12-27, finding 4: the queue is paused, and a game that waits leaves the library.
+   A paused queue keeps the entry (the same file added again is built), but the library's line
+   counted it, Queue led to a screen with no game and no Resume, and the game behind it stood
+   at "2 of 2". The line's count, the screen's rows, a game's place and Queue now come from
+   one rule: a game that builds or waits and is in the library. */
+static void test_queue_case_paused_line(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 2);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    const GameRecord first = app->games[queue_case_game(app, 0)];
+    char text[96];
+    bool offers = true;
+    int total = -1, place;
+    for (int i = 0; i < 2; ++i) assert(player_app_build_queue_add(app, queue_case_game(app, i)));
+    assert(player_app_build_queue_pause(app));
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "The build queue is paused. 2 games are waiting.") == 0 &&
+           queue_case_rows(app) == 2 && player_app_build_queue_offers_screen(app));
+
+    /* The first one leaves the library: one game waits, and it is the first of one. */
+    assert(player_app_remove_game(app, queue_case_game(app, 0)));
+    player_app_rebuild_queue_step(app);
+    assert(queue->count == 2);   /* kept for the same file */
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    place = player_app_build_queue_place(app, queue_check_ids[1], &total);
+    printf("[PLAYER_STATE_TEST] paused, one of two queued games removed: line \"%s\", rows %d, "
+           "place %d of %d, expected 1 game, 1 row, 1 of 1\n", text, queue_case_rows(app), place,
+           total);
+    assert(strcmp(text, "The build queue is paused. 1 game is waiting.") == 0 && !offers);
+    assert(queue_case_rows(app) == 1 && place == 1 && total == 1);
+    assert(player_app_rebuild_banner_visible(app) && player_app_build_queue_offers_screen(app));
+
+    /* The other one leaves too: nothing is shown as waiting, so no line and no Queue. */
+    assert(player_app_remove_game(app, queue_case_game(app, 1)));
+    player_app_rebuild_queue_step(app);
+    place = player_app_build_queue_place(app, queue_check_ids[1], &total);
+    printf("[PLAYER_STATE_TEST] paused, every queued game removed: line shown %d, Queue offered "
+           "%d, rows %d, total %d, expected 0 0 0 0\n", player_app_rebuild_banner_visible(app),
+           player_app_build_queue_offers_screen(app), queue_case_rows(app), total);
+    assert(!player_app_rebuild_banner_visible(app) && !player_app_build_queue_offers_screen(app));
+    assert(!player_app_build_queue_has_waiting(app) && queue_case_rows(app) == 0 && place == 0 &&
+           total == 0);
+
+    /* The first file is added again: it waits as before, and Resume builds it. */
+    assert(queue->active && queue->count == 2 && player_app_add_game(app, &first));
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "The build queue is paused. 1 game is waiting.") == 0);
+    assert(player_app_rebuild_banner_visible(app) && player_app_build_queue_offers_screen(app) &&
+           queue_case_rows(app) == 1 &&
+           player_app_build_queue_place(app, queue_check_ids[0], &total) == 1 && total == 1);
+    assert(player_app_build_queue_resume(app));
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    queue_case_finish_build(app, true);
+    assert(!queue->active);
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] a paused queue counts and lists the same games PASS");
+}
+
 static void test_queue_case_moved_disc(const char *root, QueueMoveCase scenario) {
     static const char sha1[] = "0123456789012345678901234567890123456789";
     static const char other_sha1[] = "9876543210987654321098765432109876543210";
@@ -14690,6 +14757,7 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_removed_game(root);
     test_queue_case_second_image_moved(root);
     test_queue_case_open_card(root);
+    test_queue_case_paused_line(root);
     for (int scenario = MOVED_UNHASHED; scenario <= MOVED_OTHER_IMAGE; ++scenario)
         test_queue_case_moved_disc(root, (QueueMoveCase)scenario);
     restore_environment_value("PATH", old_path, had_path);
@@ -26310,6 +26378,39 @@ static void test_waiting_games_outlive_a_damaged_library(PlayerApp *app) {
     player_app_rebuild_queue_step(app);
     assert(queue->active && queue->count == 1 &&
            strcmp(queue->entries[0].disc_id, "TEST55841") == 0 && queue->entries[0].awaits_game);
+
+    /* Review 2026-12-27, finding 4: the library did not load, only the second game is added
+       again, and the queue is paused. One game is there to build: the line counts one, and it
+       is the first of one. Failing before: "2 games are waiting", and it stood at 2 of 2. */
+    damaged_library_with_a_queue(app, path, bak, queued, queue_path, sizeof(queue_path));
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "The build queue is paused. 2 games are waiting.") == 0);
+    seed_entry(&entry, "TEST55842", "Synthetic Second");
+    assert(player_app_add_game(app, &entry) && !app->library_not_loaded);
+    assert(player_app_build_queue_pause(app));
+    int total = -1;
+    int place = player_app_build_queue_place(app, "TEST55842", &total);
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    printf("[PLAYER_STATE_TEST] paused, one of two games added again: line \"%s\", place %d of "
+           "%d, expected 1 game and 1 of 1\n", text, place, total);
+    assert(strcmp(text, "The build queue is paused. 1 game is waiting.") == 0 && !offers);
+    assert(place == 1 && total == 1 && player_app_build_queue_offers_screen(app));
+    assert(player_app_build_queue_entry_game(app, 0) < 0 &&
+           player_app_build_queue_entry_game(app, 1) >= 0);
+    /* It is removed while the queue is paused: only the game to add again is left, and the
+       line says what the queue waits for. Failing before: "2 games are waiting", and Queue
+       led to a screen with no game and no Resume. */
+    second = player_app_find_game_by_disc_id(app, "TEST55842");
+    assert(second >= 0 && player_app_remove_game(app, second));
+    player_app_rebuild_queue_step(app);
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    printf("[PLAYER_STATE_TEST] paused, that game removed again: line \"%s\", Queue offered %d, "
+           "expected the line about games not in the library and 0\n", text,
+           player_app_build_queue_offers_screen(app));
+    assert(strcmp(text, NK_UI_STR(ADAPTER_BUILD_QUEUE_AWAITS_GAMES)) == 0 && !offers);
+    assert(player_app_rebuild_banner_visible(app) && !player_app_build_queue_offers_screen(app));
+    assert(player_app_build_queue_place(app, "TEST55842", &total) == 0 && total == 0);
+    assert(queue->count == 2 && player_app_build_queue_resume(app));
 
     versioned_remove(queue_path);
     versioned_remove(path);

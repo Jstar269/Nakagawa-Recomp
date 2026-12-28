@@ -2772,9 +2772,11 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         }
         model.now_s = player_app_reduce_motion(app) ? 0.0 : now_s;
         {
+            /* The games the queue screen lists behind this build, by its rule. */
             int waiting = 0;
             for (int i = 0; app->rebuild_queue.active && i < app->rebuild_queue.count; ++i) {
-                if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING) waiting++;
+                if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING &&
+                    player_app_build_queue_entry_game(app, i) >= 0) waiting++;
             }
             if (waiting > 0) {
                 if (waiting == 1) {

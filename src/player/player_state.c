@@ -24276,6 +24276,18 @@ static bool player_rebuild_queue_awaits_all(const PlayerApp *app) {
     return awaits;
 }
 
+/* What the queue shows of itself comes from this one rule: the count on the library's line, a
+   game's place, the queue screen's rows (player_app_build_queue_entry_game), Queue and, with
+   the rows, Resume. A game is shown while it builds or waits and is in the library. A waiting
+   game that left the library is not: a paused queue keeps its entry, for the same file added
+   again, and a running one drops it at its next step. While the library did not load nobody
+   can say which games are gone, so each one that waits counts (#5584); the queue screen is
+   not offered then. */
+static bool player_rebuild_entry_shown(const PlayerApp *app, const PlayerRebuildEntry *entry) {
+    return (entry->state == PLAYER_REBUILD_PENDING || entry->state == PLAYER_REBUILD_ACTIVE) &&
+           (app->library_not_loaded || player_rebuild_entry_game(app, entry) >= 0);
+}
+
 /* The queue goes on, or a paused one still finishes the build that runs. One that waits
    for a library that did not load, or only for games to be added again, goes on no more
    than a paused one. */
@@ -24343,10 +24355,11 @@ size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t ou
     } else if (player_app_build_queue_has_waiting(app) &&
                (app->outdated.count == 0 || app->outdated.banner_dismissed)) {
         /* Paused (the person's Pause, or a build could not start): nothing
-           builds until Resume. Resume does nothing for games to be added again. */
+           builds until Resume. Resume does nothing for games to be added again, and
+           only they are left when the line has no game to count. */
         int total = 0;
         (void)player_app_build_queue_place(app, "", &total);
-        if (!app->library_not_loaded && player_rebuild_queue_awaits_all(app)) {
+        if (total == 0) {
             written = snprintf(out, out_size, "%s", NK_UI_STR(ADAPTER_BUILD_QUEUE_AWAITS_GAMES));
         } else if (total == 1) {
             written = snprintf(out, out_size, "The build queue is paused. 1 game is waiting.");
@@ -24893,15 +24906,19 @@ static bool player_rebuild_waiting(const PlayerRebuildEntry *entry) {
 bool player_app_build_queue_has_waiting(const PlayerApp *app) {
     if (!app || !app->rebuild_queue.active) return false;
     for (int i = 0; i < app->rebuild_queue.count; i++) {
-        if (player_rebuild_waiting(&app->rebuild_queue.entries[i])) return true;
+        const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
+        /* A game the line counts, or one it says the queue waits for. */
+        if (player_rebuild_entry_shown(app, entry) ||
+            (entry->state == PLAYER_REBUILD_PENDING && entry->awaits_game)) return true;
     }
     return false;
 }
 
 bool player_app_build_queue_offers_screen(const PlayerApp *app) {
-    return player_app_build_queue_has_waiting(app) && !app->library_not_loaded &&
-           (player_rebuild_active_index(&app->rebuild_queue) >= 0 ||
-            !player_rebuild_queue_awaits_all(app));
+    int total = 0;
+    if (!app || app->library_not_loaded) return false;
+    (void)player_app_build_queue_place(app, "", &total);
+    return total > 0;
 }
 
 int player_app_build_queue_entry_game(const PlayerApp *app, int entry) {
@@ -24932,7 +24949,8 @@ int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int 
            nothing moves past it, so it is always first. */
         int active = player_rebuild_active_index(&app->rebuild_queue);
         int selected = player_rebuild_selected(app, disc_id);
-        if (active >= 0) {
+        if (active >= 0 &&
+            player_rebuild_entry_shown(app, &app->rebuild_queue.entries[active])) {
             total = 1;
             if (active == selected) {
                 place = 1;
@@ -24940,7 +24958,8 @@ int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int 
         }
         for (int i = 0; i < app->rebuild_queue.count; i++) {
             const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
-            if (entry->state != PLAYER_REBUILD_PENDING) continue;
+            if (entry->state != PLAYER_REBUILD_PENDING ||
+                !player_rebuild_entry_shown(app, entry)) continue;
             total++;
             if (i == selected) place = total;
         }
