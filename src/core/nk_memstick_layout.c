@@ -4376,7 +4376,7 @@ static bool move_stage_choice(const NkMemstickPaths *paths, const NkMemstickPlan
     if (!move_scratch_directory(paths->migration, swap->scratch)) return false;
     if (layout_join(swap->scratch, "save", swap->copy) &&
         unit_publish(source, choice.digest, swap->scratch, "save", paths->migration,
-                     choice.kind) == NK_MEMSTICK_COLLISION_COPIED) return true;
+                     choice.kind, NULL) == NK_MEMSTICK_COLLISION_COPIED) return true;
     (void)nk_platform_remove_tree(swap->scratch, NULL);
     return false;
 }
