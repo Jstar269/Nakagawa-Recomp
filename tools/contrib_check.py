@@ -78,6 +78,7 @@ import sys
 import tempfile
 import threading
 import time
+import warnings
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -2259,29 +2260,35 @@ def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[s
 #: An import statement at the start of a line, for text that is not valid Python on its own:
 #: ``import a.b as c, d`` or ``from .a import b, c`` (a parenthesised name list may span lines).
 _IMPORT_STATEMENT = re.compile(
-    r"^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
+    r"(?:^|[;:])[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
 
 
 def _imported_names(text: str) -> list[tuple[str, list[str]]]:
     """``(module, names)`` for each import in *text*: ``("", ["a.b", "d"])`` for ``import a.b as c, d``
-    and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Python's parser finds them; text that it
-    refuses is searched line by line."""
+    and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Python's parser finds them, also in the
+    strings, because a test can hand code to another Python; text that it refuses is searched line by
+    line."""
 
     def names(listing: str) -> list[str]:
         cleaned = re.sub(r"#[^\n]*", " ", listing).replace("(", " ").replace(")", " ").replace("\\", " ")
         return [item.split()[0] for item in cleaned.split(",") if item.split()]
 
     try:
-        tree = ast.parse(text)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # an odd escape in a string of code
+            tree = ast.parse(text)
     except (SyntaxError, ValueError):
-        return [(match[1], names(match[2])) if match[3] is None else ("", names(match[3]))
-                for match in _IMPORT_STATEMENT.finditer(text)]
+        listed = [(match[1], names(match[2])) if match[3] is None else ("", names(match[3]))
+                  for match in _IMPORT_STATEMENT.finditer(text)]
+        return [entry for entry in listed if entry[1]]
     found: list[tuple[str, list[str]]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found.append(("", [alias.name for alias in node.names]))
         elif isinstance(node, ast.ImportFrom):
             found.append(("." * node.level + (node.module or ""), [alias.name for alias in node.names]))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "import" in node.value:
+            found.extend(_imported_names(node.value))
     return found
 
 

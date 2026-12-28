@@ -738,6 +738,15 @@ class TestImportedHelperSelection(unittest.TestCase):
                 found = contrib_check._imported_names(written)
                 self.assertEqual([names for module, names in found if module == "tools"],
                                  [["other", "test_shared"] if "other" in written else ["test_shared"]])
+        # Code that a test hands to another Python counts too.
+        for written in ("CODE = \"import sys; sys.path.insert(0, 'tools'); import maker; print(maker.answer)\"\n",
+                        'CODE = """\nimport sys\nimport maker\n"""\n',
+                        'CODE = dedent("""\n    from tools import maker\n    print({value} {value})\n    """)\n'):
+            with self.subTest(written=written):
+                self.assertIn("maker", [name for _, names in contrib_check._imported_names(written) for name in names])
+        reader = ROOT / "tools" / "test_app_identity.py"
+        self.assertIn(str(ROOT / "tools" / "build_installer.py"), contrib_check._import_targets(
+            ROOT / "tools", reader, reader.read_text(encoding="utf-8")))
         with tempfile.TemporaryDirectory() as scratch:
             root = self._root(scratch)
             (root / "tools/test_shared.py").write_text(dedent("""\
