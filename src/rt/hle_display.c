@@ -1052,6 +1052,11 @@ static void display_after_present(uint32_t armed_vcount) {
     }
 }
 
+static int s_fbdiag = -1;
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_fbdiag(int on) { s_fbdiag = on; }
+#endif
+
 static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
     static int first_present = 1;
     uint32_t addr = A0;
@@ -1128,9 +1133,9 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
      * the one the GE just drew into. A mismatch means the presented framebuffer holds
      * stale/empty VRAM (black screen) while the real scene sits in another buffer. */
     {
-        static int fbd = -1;
-        if (fbd < 0) { const char *e = getenv("SR_FBDIAG"); fbd = e ? 1 : 0; }
-        if (fbd) {
+        if (s_fbdiag < 0) s_fbdiag = getenv("SR_FBDIAG") != NULL;
+        if (s_fbdiag) {
+            ge_thread_gate(GE_THREAD_WAIT_STATE);
             uint32_t ge_fb = ge_framebuffer();
             if (ge_fb && ge_fb != s_framebuf)
                 fprintf(stderr, "FRAMEBUF MISMATCH: presented=0x%08x ge_draw_target=0x%08x\n", s_framebuf, ge_fb);
