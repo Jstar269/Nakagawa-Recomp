@@ -255,10 +255,12 @@ ifeq ($(NK_TARGET_OS),android)
 # headers and libraries are the NDK sysroot's, which CC already searches.
 ANDROID_SDL3_INCLUDE ?=
 ANDROID_SDL3_LIBDIR ?=
+# nk_file_there(path): the path when the file is there. $(wildcard) alone splits it at a space.
+nk_file_there = $(wildcard $(subst $() $(),\ ,$(subst \,/,$(1))))
 SDL3_DIR := $(ANDROID_SDL3_INCLUDE)
 SDL3_PROVIDER := android
-SDL3_VERSION := $(if $(wildcard $(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h),$(strip $(shell "$(PYTHON)" -c "import re, sys; t = open(sys.argv[1], encoding='utf-8').read(); v = [re.search(r'define SDL_%s_VERSION\s+(\d+)' % k, t) for k in ('MAJOR', 'MINOR', 'MICRO')]; print('.'.join(m.group(1) for m in v) if all(v) else '')" "$(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h")),)
-SDL3_ERROR := $(if $(SDL3_VERSION),$(if $(wildcard $(ANDROID_SDL3_LIBDIR)/libSDL3.so),,NK_TARGET=android needs ANDROID_SDL3_LIBDIR naming the folder that holds the APK's libSDL3.so (got '$(ANDROID_SDL3_LIBDIR)')),NK_TARGET=android needs ANDROID_SDL3_INCLUDE naming the folder that holds SDL3/SDL_version.h (got '$(ANDROID_SDL3_INCLUDE)'))
+SDL3_VERSION := $(if $(call nk_file_there,$(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h),$(strip $(shell "$(PYTHON)" -c "import re, sys; t = open(sys.argv[1], encoding='utf-8').read(); v = [re.search(r'define SDL_%s_VERSION\s+(\d+)' % k, t) for k in ('MAJOR', 'MINOR', 'MICRO')]; print('.'.join(m.group(1) for m in v) if all(v) else '')" "$(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h")),)
+SDL3_ERROR := $(if $(SDL3_VERSION),$(if $(call nk_file_there,$(ANDROID_SDL3_LIBDIR)/libSDL3.so),,NK_TARGET=android needs ANDROID_SDL3_LIBDIR naming the folder that holds the APK's libSDL3.so (got '$(ANDROID_SDL3_LIBDIR)')),NK_TARGET=android needs ANDROID_SDL3_INCLUDE naming the folder that holds SDL3/SDL_version.h (got '$(ANDROID_SDL3_INCLUDE)'))
 SDL3_DLL :=
 SDL3_INC_FLAGS := $(if $(ANDROID_SDL3_INCLUDE),-I"$(ANDROID_SDL3_INCLUDE)",)
 SDL3_LDFLAGS := $(if $(ANDROID_SDL3_LIBDIR),-L"$(ANDROID_SDL3_LIBDIR)",)

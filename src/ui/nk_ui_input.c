@@ -567,7 +567,7 @@ NkUiPromptStyle nk_ui_input_prompt_style(const NkUiInput *input) {
     if (input->pad_count > 0u) {
         return nk_ui_prompt_style_for_family(input->pad_families[input->pad_count - 1u]);
     }
-    return NK_UI_PROMPT_KEYCAPS;
+    return input->pad_first ? NK_UI_PROMPT_LETTERS_A_SOUTH : NK_UI_PROMPT_KEYCAPS;
 }
 
 bool nk_ui_input_touch_active(const NkUiInput *input) {
