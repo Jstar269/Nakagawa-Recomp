@@ -5291,7 +5291,7 @@ static void test_movie_captions_psmf_player(void) {
         CHECK(guest_mpeg_import(AV_NID_CHANGE_PLAY_MODE, AV_PLAYER, 3u, 1u, 0, 0) == 0 &&
                   pause_step(PAUSE_BUF_B, 64u, &pts) && pts == av_video_pts(1) && caption_at(PAUSE_BUF_B, next),
               "movie-captions: a paused picture keeps its cue in another buffer");
-        CHECK(guest_mpeg_import(AV_NID_CHANGE_PLAY_MODE, AV_PLAYER, 0u, 1u, 0, 0, 0) == 0 &&
+        CHECK(guest_mpeg_import(AV_NID_CHANGE_PLAY_MODE, AV_PLAYER, 0u, 1u, 0, 0) == 0 &&
                   pause_step(GUEST_BUF, 64u, &pts) && pts == av_video_pts(2) && caption_at(GUEST_BUF, next) &&
                   pause_step(first, 64u, &pts) && pts == av_video_pts(3) && caption_at(first, NULL) &&
                   caption_at(GUEST_BUF, next), "movie-captions: resume ends the cue on picture 3 only");
