@@ -64,7 +64,7 @@ the rows with those dispositions.
   function, another NID of the same handler, an unused variable, a recipe that only echoes and a
   comment earn nothing. The ledger does not judge what an assertion compares, does not follow a NID
   through a coroutine or a callback, and does not prove that the recipe runs the binary it builds.
-- Measured VFPU oracle rows that no census form cites yet: `PSP-VFPU-CONSTANTS-001`, `PSP-VFPU-MFVMTV-001`, `PSP-VFPU-PREFIX-002`, `PSP-VFPU-ROUNDSEP-001`, `PSP-VFPU-UNMODELED-001`. Their forms keep the class
+- Measured VFPU oracle rows that no census form cites yet: `PSP-VFPU-CONSTANTS-001`, `PSP-VFPU-MFVMTV-001`, `PSP-VFPU-PREFIX-002`, `PSP-VFPU-PREFIX-003`, `PSP-VFPU-ROUNDSEP-001`, `PSP-VFPU-UNMODELED-001`. Their forms keep the class
   their census row gives until the census links them.
 
 At run time `sr_syscall` logs one line the first time each `unverified` NID with a handler is
