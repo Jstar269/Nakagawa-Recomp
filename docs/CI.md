@@ -1432,8 +1432,8 @@ manual run of `ci.yml` only. Start that run on `main` or on a branch with a comm
 - **Not required.** `ci_required` neither needs nor reads it. A nightly run, and a list of accepted findings that
   makes a new one fail, are still open in #2575.
 
-On 28 December 2026 the job's two scripts read 198 sources in about 10 minutes on four local cores and listed 49
-findings of cppcheck and 137 of clang-tidy. No hosted run has measured the job yet.
+On 28 December 2026 the job's two scripts read 201 sources in about 10 minutes on four local cores and listed 47
+findings of cppcheck and 142 of clang-tidy. No hosted run has measured the job yet.
 
 ## Local readiness before opening a pull request
 
