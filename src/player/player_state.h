@@ -1673,6 +1673,8 @@ struct PlayerApp {
     bool local_network_ask;
     bool local_network_refused;
     uint64_t launch_time_ms;
+    bool exit_pending;
+    uint64_t exit_time_ms;
     uint64_t boot_event_read_offset;
     /* A named boundary before first_frame, while the title process can still be alive. */
     char startup_stop[sizeof(((GameRecord *)0)->last_startup_stop)];
@@ -4127,6 +4129,7 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
                                  const NkAndroidInboxReport *report, bool disc_id_shared,
                                  PlayerAndroidInboxNotice *out);
 void player_launch_work_run(PlayerLaunchWork *work);
+bool player_app_can_finish_launch(const PlayerApp *app, const PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
 /* Frees what player_app_launch_begin gave the work, for a work that never reaches
    player_app_launch_finish (a launch dropped at shutdown). Safe to call twice. */
@@ -4192,6 +4195,9 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
 #define PLAYER_GAME_START_NOTE_MS 5000u
 #define PLAYER_GAME_START_TIMEOUT_MS 15000u
 bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms);
+/* Frame poll: defer the monitor's end card while another error is open,
+ * preserving the time the child first reported its exit. */
+bool player_app_poll_game_session(PlayerApp *app, uint64_t now_ms);
 
 /* For a caller that waited for the game itself (the command line's launches): finish reading
  * the ended game's output, so its run file is complete and every boot event read (#3750).

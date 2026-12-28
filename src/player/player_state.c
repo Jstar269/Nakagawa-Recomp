@@ -11670,6 +11670,10 @@ static void player_app_settle_save_backup(PlayerApp *app, const GameRecord *game
     app->save_backup_notice[0] = '\0';
 }
 
+bool player_app_can_finish_launch(const PlayerApp *app, const PlayerLaunchWork *work) {
+    return app->active_view != VIEW_ERROR || work->session.is_running;
+}
+
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (!app || !work) return false;
     if (work->check_older_save) {
@@ -11832,6 +11836,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
 
     app->is_game_running = true;
     app->launch_time_ms = 0;
+    app->exit_pending = false;
     if (app->launch_session.output_unbounded) {
         player_dev_log_add(app, "runtime",
                            "this game's log has no size limit while it runs: its package was built "
@@ -13370,6 +13375,22 @@ bool player_app_take_ace_offer(PlayerApp *app, int game_index) {
     if (!player_app_title_play_store(app, &entry)) return false;
     maybe_persist_settings(app);
     return entry.mode != PLAYER_PLAY_ACE;
+}
+
+bool player_app_poll_game_session(PlayerApp *app, uint64_t now_ms) {
+    if (!app || !app->is_game_running) return false;
+    if (app->active_view == VIEW_ERROR) {
+        /* The attached relay waits for its reader when full. Keep taking late
+           output too, but leave the card and the run's final save notice alone. */
+        if (!app->launch_time_ms) app->launch_time_ms = now_ms;
+        player_read_boot_events(app, true);
+        if (!app->exit_pending && !nk_launch_is_running(&app->launch_session)) {
+            app->exit_pending = true;
+            app->exit_time_ms = now_ms;
+        }
+        return false;
+    }
+    return player_app_monitor_game_session(app, app->exit_pending ? app->exit_time_ms : now_ms);
 }
 
 bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {

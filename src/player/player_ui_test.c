@@ -3771,6 +3771,13 @@ void player_ui_test_package_gate_wait(const GameRecord *game) {
     }
 }
 
+void player_ui_test_package_handoff(const GameRecord *game, bool removing, bool joined) {
+    if (!s_ui_test_package_gate || strcmp(s_ui_test_package_gate_disc, game->disc_id) != 0) return;
+    printf("[PLAYER_UI_TEST] package_handoff disc=%s removing=%d joined=%d\n",
+           game->disc_id, removing, joined);
+    if (removing) SDL_SetAtomicInt(&s_ui_test_release_removal, 1);
+}
+
 void player_ui_test_package_gate_release(void) {
     if (s_ui_test_package_gate) SDL_SignalSemaphore(s_ui_test_package_gate);
 }
@@ -4066,6 +4073,7 @@ void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
     const char *hold = getenv("NK_UI_TEST_REMOVE_HOLD_MS");
     if (!hold || !hold[0]) return;
     const bool scripted = strcmp(hold, "until-release") == 0;
+    player_ui_test_package_gate_release();
     const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
     while (!SDL_GetAtomicInt(stop) &&
            (scripted ? !SDL_GetAtomicInt(&s_ui_test_removal_released) : SDL_GetTicks() < end))

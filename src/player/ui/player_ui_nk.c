@@ -5244,6 +5244,7 @@ static void player_ui_find_open(PlayerUiNk *player, bool from_keyboard) {
 
 /* Clears and closes the box; focus goes back to FIND. */
 static void player_ui_find_close(PlayerUiNk *player) {
+    player->text_box_press = false; /* even a reopen in the same event batch is a new box */
     player->find_open = false;
     player->find_query[0] = '\0';
     player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
@@ -5384,6 +5385,7 @@ static const char *player_ui_nickname_trimmed(const char *text, char *out, size_
 
 static void player_ui_nickname_close(PlayerUiNk *player) {
     volatile char *text = player->nickname_text;
+    player->text_box_press = false;
     player->nickname_open = false;
     player->nickname_is_server = false;
     player->nickname_is_local_play = false;
@@ -5606,8 +5608,6 @@ bool player_ui_nk_take_secret(PlayerUiNk *player, const SDL_Event *event) {
     }
 }
 
-/* A tap or click beside the card of "Add this game build?" closes it, as Back does. The press
-   that opened the question began before it, so it never counts. */
 /* Whether (x, y) is on the text box the page shows: the find box's, or the nickname editor's. */
 static bool player_ui_on_text_box(const PlayerUiNk *player, float x, float y) {
     NkUiRect box;
@@ -5624,6 +5624,14 @@ static bool player_ui_keyboard_waits_for_tap(void) {
     return nk_platform_host_kind() == NK_HOST_ANDROID;
 }
 
+static void player_ui_start_text_input(SDL_Window *window) {
+    if (!SDL_StartTextInput(window)) return;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (SDL_GetHintBoolean(SDL_HINT_ENABLE_SCREEN_KEYBOARD, false))
+        puts("[PLAYER_UI_TEST] screen_keyboard_start");
+#endif
+}
+
 static void player_ui_text_box_pointer(PlayerUiNk *player, const NkUiEvent *event) {
     const bool on_box = player_ui_on_text_box(player, event->x, event->y);
     if (event->down && !player->pointer_down) {
@@ -5631,12 +5639,14 @@ static void player_ui_text_box_pointer(PlayerUiNk *player, const NkUiEvent *even
     } else if (!event->down && player->pointer_down) {
         if (player->text_box_press && on_box && player_ui_keyboard_waits_for_tap()) {
             (void)SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "1");
-            (void)SDL_StartTextInput(player->window);
+            player_ui_start_text_input(player->window);
         }
         player->text_box_press = false;
     }
 }
 
+/* A tap or click beside the card of "Add this game build?" closes it, as Back does. The press
+   that opened the question began before it, so it never counts. */
 static void player_ui_add_build_pointer(PlayerUiNk *player, const NkUiEvent *event) {
     const bool pressed = event->down && !player->pointer_down;
     const bool released = !event->down && player->pointer_down;
@@ -7406,10 +7416,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         /* SDL's text input is on while the find box or the nickname editor is on the
            screen, so typing (and an input method's text) reaches it; off otherwise, or a
            phone's keyboard would stay up over another page. */
+        player->text_box_press = false; /* a page over the editor also ends a press */
         player->find_text_input = text_input;
         if (player->find_text_input) {
             if (player_ui_keyboard_waits_for_tap()) (void)SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
-            (void)SDL_StartTextInput(window);
+            player_ui_start_text_input(window);
         } else {
             (void)SDL_StopTextInput(window); /* hides the keyboard a tap brought */
             if (player_ui_keyboard_waits_for_tap()) (void)SDL_ResetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
@@ -7517,6 +7528,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         unsigned page = screen * 4u + (player->nickname_open ? 2u : 0u) +
                         (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open ? 1u : 0u);
         if (screen != player->press_screen) {
+            player->text_box_press = false;
             nk_ui_cancel_press(player->ui);
             nk_ui_input_end_repeat(&player->input.input);
             player->press_screen = screen;
