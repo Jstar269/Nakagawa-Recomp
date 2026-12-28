@@ -3556,7 +3556,7 @@ void nk_platform_setup_standard_streams(const char *fallback_log_name) {
     attach_standard_streams(fallback_log_name);
     /* The Windows CRT has no line buffering: _IOLBF is full buffering, so a file or pipe got
        nothing until 4 KiB had piled up or the program exited, and player-output.txt stayed
-       empty while the player ran (#1303). Unbuffered, each printf reaches it as one write. */
+       empty while the player ran (#1303). Unbuffered, each printf reaches it at once. */
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 }

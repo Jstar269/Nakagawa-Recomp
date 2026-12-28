@@ -452,11 +452,56 @@ static void test_event_line_format(void) {
           "the refused event's line cannot be read as that event");
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+/* The next message waiting in the pipe is exactly this text. */
+static bool pipe_message_is(HANDLE reader, const char *expected) {
+    char record[256];
+    DWORD waiting = 0;
+    DWORD got = 0;
+    return PeekNamedPipe(reader, NULL, 0, NULL, &waiting, NULL) && waiting > 0 &&
+           ReadFile(reader, record, sizeof(record), &got, NULL) && got == strlen(expected) &&
+           memcmp(record, expected, got) == 0;
+}
+#endif
+
 /* #4253: an event reaches its stream in one write, so nothing another writer sends to the same
    pipe lands inside it. */
 static void test_boot_event_is_one_write(void) {
 #if defined(_WIN32) || defined(_WIN64)
-    printf("SKIP: the one-write boot event cases need a datagram pair and fork\n");
+    /* A message pipe keeps every write apart. Both an even and an odd length: failing before, the
+       Windows C runtime sent an unbuffered stream's odd last byte, the line end, on its own. */
+    char name[64];
+    snprintf(name, sizeof(name), "\\\\.\\pipe\\nk-one-write-%lu", test_process_id());
+    HANDLE reader = CreateNamedPipeA(name, PIPE_ACCESS_INBOUND,
+                                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE |
+                                         PIPE_REJECT_REMOTE_CLIENTS,
+                                     1, 0, 65536, 0, NULL);
+    HANDLE writer = CreateFileA(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(reader != INVALID_HANDLE_VALUE && writer != INVALID_HANDLE_VALUE, "message pipe opens");
+    if (reader == INVALID_HANDLE_VALUE || writer == INVALID_HANDLE_VALUE) return;
+    FILE *stream = _fdopen(_open_osfhandle((intptr_t)writer, _O_BINARY), "wb");
+    CHECK(stream != NULL, "message stream opens");
+    clear_boot_event_path();
+    for (int buffered = 0; stream && buffered < 2; buffered++) {
+        CHECK(setvbuf(stream, NULL, buffered ? _IOFBF : _IONBF, buffered ? 4096u : 0u) == 0,
+              "stream buffering is set");
+        for (int odd = 0; odd < 2; odd++) {
+            if (buffered) (void)fputs("held text", stream);
+            emit_boot_event(stream, 17u, "BOOT_EVENT phase=%s", odd ? "one_write" : "one_writes");
+            if (buffered) {
+                CHECK(pipe_message_is(reader, "held text"),
+                      "what the stream held is written before the event");
+            }
+            CHECK(pipe_message_is(reader, odd ? "BOOT_EVENT phase=one_write t_ns=17\n"
+                                              : "BOOT_EVENT phase=one_writes t_ns=17\n"),
+                  "the event, its timestamp and its line end are one write");
+            DWORD waiting = 1;
+            CHECK(PeekNamedPipe(reader, NULL, 0, NULL, &waiting, NULL) && waiting == 0,
+                  "nothing follows the event");
+        }
+    }
+    if (stream) fclose(stream);
+    CloseHandle(reader);
 #else
     enum { EVENTS = 2000 };
     int pair[2];
