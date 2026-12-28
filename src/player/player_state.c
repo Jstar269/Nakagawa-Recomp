@@ -14237,7 +14237,7 @@ static void player_saves_zip_step_error(char *error, size_t error_size, const ch
                        zerr->entry[0] ? "." : "");
 }
 
-/* The same while an archive or its files are written. */
+/* The same while an archive's files are unpacked. */
 static void player_saves_zip_error(char *error, size_t error_size, const char *lead,
                                    const NkZipError *zerr) {
     player_saves_zip_step_error(error, error_size, lead, zerr, PLAYER_SAVES_STEP_WRITE);
@@ -14925,8 +14925,12 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
                    : nk_zip_write_folder(folder, part, dos_date, dos_time, &entries, &bytes, &zerr);
     if (status != NK_ZIP_OK) {
         *why = player_saves_archive_reason(&zerr);
+        /* ZIP_IO is the archive that could not be written, or a save that could not be read
+           (nk_zip.h): each has its own advice. */
         if (!player_saves_path_too_long(folder, zerr.entry, error, error_size))
-            player_saves_zip_error(error, error_size, "The saves could not be backed up.", &zerr);
+            player_saves_zip_step_error(error, error_size, "The saves could not be backed up.", &zerr,
+                                        zerr.output == NK_ZIP_OUTPUT_OK ? PLAYER_SAVES_STEP_READ
+                                                                        : PLAYER_SAVES_STEP_WRITE);
         player_dev_log_add(app, "saves", "backup of %s refused: %s %s", folder,
                            nk_zip_status_code(status), zerr.entry);
         return PLAYER_SAVES_FAILED;

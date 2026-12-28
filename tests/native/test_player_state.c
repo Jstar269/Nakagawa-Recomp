@@ -18418,6 +18418,22 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(nk_zip_test_calls(NK_ZIP_SEAM_SYNC_FAIL) == 1u);
     assert(saves_test_backups(app) == before);
     assert(saves_test_entries_containing(backups, ".part") == 0u);
+    /* What could not be written is the backup, so the advice is the one for writing, on a PC and
+       on Android. */
+    for (int phone = 0; phone < 2; ++phone) {
+        const NkHostKind here = nk_platform_host_kind();
+        const NkHostKind host = phone ? NK_HOST_ANDROID : here;
+        nk_zip_test_fail(NK_ZIP_SEAM_SYNC_FAIL, 1u);
+        nk_platform_test_set_host_kind(host);
+        const PlayerSavesResult unwritten = player_app_back_up_saves(
+            app, 0, "20261105-100150", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
+            sizeof(error));
+        nk_platform_test_set_host_kind(here);
+        assert(unwritten == PLAYER_SAVES_FAILED);
+        assert(strstr(error, player_saves_step(host, PLAYER_SAVES_STEP_WRITE)) != NULL);
+        assert(strstr(error, player_saves_step(host, PLAYER_SAVES_STEP_READ)) == NULL);
+        assert(saves_test_backups(app) == before);
+    }
     nk_zip_test_fail(NK_ZIP_SEAM_SYNC_FAIL, 1u);
     assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                             sizeof(error)));
@@ -18460,6 +18476,26 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                             sizeof(error)));
     assert(saves_test_has_text(data_bin, "changed bytes") && app->game_count == 2);
+    /* Review of the joined tree, finding 6: what could not be read is the save folder, so the
+       advice is the one for reading, on a PC and on Android. Failing before: the one for writing,
+       which on Android says to check the free space. */
+    for (int phone = 0; phone < 2; ++phone) {
+        const NkHostKind here = nk_platform_host_kind();
+        const NkHostKind host = phone ? NK_HOST_ANDROID : here;
+        nk_platform_test_set_host_kind(host);
+        const PlayerSavesResult unread = player_app_back_up_saves(
+            app, 0, "20261105-100520", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
+            sizeof(error));
+        nk_platform_test_set_host_kind(here);
+        assert(unread == PLAYER_SAVES_FAILED);
+        if (!strstr(error, player_saves_step(host, PLAYER_SAVES_STEP_READ)))
+            fprintf(stderr, "a save folder that can't be read: %s\n", error);
+        assert(strstr(error, "The saves could not be backed up.") != NULL);
+        assert(strstr(error, player_saves_step(host, PLAYER_SAVES_STEP_READ)) != NULL);
+        assert(strstr(error, player_saves_step(host, PLAYER_SAVES_STEP_WRITE)) == NULL);
+        assert(saves_test_has_text(data_bin, "changed bytes"));
+        assert(saves_test_backups(app) == before);
+    }
     nk_zip_test_fail(NK_ZIP_SEAM_LIST_FAIL, 0u);
 
     /* #5900: a file that appears or goes during the backup is a change as well, by name. */
