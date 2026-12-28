@@ -41,11 +41,11 @@
     },
     {
       "embedded": "psp_tnl_vert.inc",
-      "embedded_sha256": "d94673a6e58c51ce3f61867d88ba88148e119bb9bde6af6653a5ec611f31963a",
+      "embedded_sha256": "3527c06e2997d985b7a90ca021beca1e05da5152a4a48bd9a50617667ebbca3b",
       "source": "shaders/psp_tnl.vert",
-      "source_sha256": "11cd3f29db45c81e8711cb1db51b78833c1014974a5f95c4d9bc74b074f75a0d",
-      "spirv_bytes": 49772,
-      "spirv_sha256": "e0394b0c31578c5edc37601c08061fe0fb9b782568580596eee500bbedf6da05",
+      "source_sha256": "e1dcd22d7848f8ebb05e341656b640a5fa367bd1b8ca4647e47cbb09ba68498b",
+      "spirv_bytes": 52388,
+      "spirv_sha256": "2d936e4d8c2086e4215b3388c9f8b2ccd83696796423bdcc39882f8f69b37423",
       "stage": "vert"
     },
     {

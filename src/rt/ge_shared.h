@@ -108,6 +108,7 @@ typedef struct {
      * PPSSPP's accessor masks. The GPU backend reads these on flush("xfersrc") to know
      * which guest range is about to be read. */
     uint32_t xf_src, xf_srcw, xf_dst, xf_dstw, xf_spos, xf_dpos, xf_size;
+    float last_uv[2], last_normal[3];   /* vertex inputs before scaling, reversal or skinning */
 } GeState;
 
 /* Mip levels are sampled (#1373) when TEXFILTER's minification field names a mipmap filter
@@ -385,6 +386,26 @@ static inline float line_end_grid(float from_centre, float centre) {
  * The PSP's reciprocal table has not been measured. */
 static inline float ge_corner_rw(float w) {
     return ge_bits_float((ge_float_bits(1.0f / w) + 0x40u) & ~0x7Fu);
+}
+
+/* pspautotests gpu/depth/transformprecision. Keep 16 significant bits at each step.
+ * The viewport add aligns both operands before cancellation (ge_float24.c). The
+ * truncated reciprocal matches w = 1 and 3. Other divisors are not measured here. */
+static inline float ge_f24(float x) {
+    return ge_bits_float(ge_float_bits(x) & ~255u);
+}
+
+static inline float ge_mapped_depth(float z, float w, float scale, float centre) {
+    const float ndc = ge_f24(ge_f24(z) * ge_f24(1.0f / ge_f24(w)));
+    const float scaled = ge_f24(ndc * scale);
+    const float bit = ge_pow2(ge_exponent(fmaxf(fabsf(scaled), fabsf(centre))) - 16);
+    return ge_f24((truncf(scaled / bit) + truncf(centre / bit)) * bit);
+}
+
+/* The depth with all that the PSP cuts off, for a renderer that compares it (g_ge_whole_depth). */
+static inline float ge_whole_depth(float z, float w, float scale, float centre) {
+    const float inv_w = 1.0f / w, ndc = z * inv_w, scaled = ndc * scale;
+    return scaled + centre;
 }
 
 /* ---- What a PSP interpolates over a triangle, in whole numbers (PSP-GE-EXACT-006, #6099) ----
@@ -997,6 +1018,9 @@ typedef struct GeGpuHooks {
 /* The span of physical RAM addresses [lo, hi) that holds a backend's colour targets in main RAM:
  * empty (hi 0) when it has none. Only the thread that runs GE lists reads or writes it. */
 extern uint32_t g_ge_ram_lo, g_ge_ram_hi;
+/* 1 while the backend's depth buffer keeps more than the PSP's 16 bits (depth=32, ENHANCEMENT_CONTRACT.md 10.20): a 3D
+ * vertex then has ge_whole_depth, else ge_mapped_depth. The backend sets it. */
+extern int g_ge_whole_depth;
 
 /* ---- GPU transform and lighting (#318) ----------------------------------------------------
  *
@@ -1055,6 +1079,7 @@ typedef struct GeTnlParams {
     float spec_exp;                        /* the specular power, as light_vertex uses it */
     uint32_t separate;                     /* 1: the highlight is added after the texture */
     GeTnlLight light[GE_TNL_LIGHTS];
+    uint32_t whole_depth;                  /* g_ge_whole_depth */
 } GeTnlParams;
 
 /* A PRIM for tnl_prim: `refs` holds `nrefs` vertex references in PRIM order, `tri` holds
@@ -1163,6 +1188,7 @@ typedef struct GeMotionVtx {
 #define GE_MOTION_PRIM_FLAT       0x04u   /* a triangle takes its last vertex's colour: flat shading. A clear sprite has it too */
 #define GE_MOTION_PRIM_FOG        0x08u   /* fog is on */
 #define GE_MOTION_PRIM_INDEXED    0x10u   /* the vertex type has an index format */
+#define GE_MOTION_PRIM_WHOLE_DEPTH 0x20u  /* depth is ge_whole_depth, not ge_mapped_depth */
 
 /* GeMotionPrim.state_class: clear mode alone, or the fragment units that are on. */
 #define GE_MOTION_CLASS_BLEND     0x01u

@@ -305,9 +305,19 @@ static void check_run_records(const char *path, const GeState *initial, const Ge
     run.end_addr = 0u;                                          /* a count with no end recorded */
     assert(!loads_with_run(path, bytes, size, runs_at, 0u, &run));
 
-    /* The same fixture as version 2 wrote it: the old magic and version, no run records. */
     uint8_t *old = (uint8_t *)malloc((size_t)size);
     assert(old);
+    /* A capture made before #5691 has no vertex inputs at the end of either state. */
+    const uint32_t prefix = offsetof(GeState, last_uv);
+    memcpy(old, bytes, 68 + prefix);
+    memcpy(old + 16, &prefix, sizeof prefix);
+    memcpy(old + 68 + prefix, bytes + 68 + sizeof(GeState), prefix);
+    write_file(path, old, 68 + 2 * prefix, bytes + lists_at, size - lists_at);
+    assert(ge_capture_load(path, &f));
+    assert(f.initial_state.last_normal[2] == 1 && !memcmp(&f.final_state, final, prefix));
+    ge_capture_free(&f);
+
+    /* The same fixture without run records. */
     memcpy(old, bytes, (size_t)size);
     old[7] = '2';
     old[8] = 2;

@@ -8831,7 +8831,7 @@ static void pri_vtx(PriList *p, uint32_t rgba, float u, float v, float x, float 
     p->vaddr += PRI_SPAN(1);
 }
 
-/* In transform mode identity matrices and a 1:1 viewport put a vertex where through mode does. */
+/* Keep pixel positions inside the clip planes as in aal_begin. */
 static void pri_state(PriList *p) {
     StpList *l = &p->l;
     const int transform = p->transform;
@@ -8841,7 +8841,9 @@ static void pri_state(PriList *p) {
         stp_emit(l, 0x3A + 2u * m, 0);
         for (int k = 0; k < 4 * rows; k++) stp_emit(l, 0x3B + 2u * m, tfz_f24(k / rows == k % rows ? 1.0f : 0.0f));
     }
-    stp_emit(l, 0x42, tfz_f24(1.0f)); stp_emit(l, 0x43, tfz_f24(1.0f)); stp_emit(l, 0x44, 0);
+    stp_emit(l, 0x3E, 0); stp_emit(l, 0x3F, tfz_f24(1.0f / 4096));
+    stp_emit(l, 0x3E, 5); stp_emit(l, 0x3F, tfz_f24(1.0f / 4096));
+    stp_emit(l, 0x42, tfz_f24(4096)); stp_emit(l, 0x43, tfz_f24(4096)); stp_emit(l, 0x44, 0);
     stp_emit(l, 0x45, tfz_f24(2048.0f)); stp_emit(l, 0x46, tfz_f24(2048.0f)); stp_emit(l, 0x47, 0);
     stp_emit(l, 0x4C, 2048u << 4); stp_emit(l, 0x4D, 2048u << 4);
     stp_emit(l, 0x48, tfz_f24(1.0f)); stp_emit(l, 0x49, tfz_f24(1.0f));
@@ -10559,7 +10561,7 @@ enum {
     TNLC_LIGHT_POINT, TNLC_LIGHT4_MATUPD, TNLC_LIGHT_SKIN, TNLC_OFFSET_VIEWPORT,
     TNLC_NEAR_CROSS, TNLC_SPECULAR, TNLC_FLAT, TNLC_TEXGEN, TNLC_LIGHT_SUBNORMAL,
     TNLC_SPECULAR_FRACTION, TNLC_LIGHT4_POW, TNLC_LIGHT4_SPOT, TNLC_STENCIL_FAN, TNLC_STENCIL_OWN_FAN, TNLC_TEX_OWN,
-    TNLC_FAR_WORLD,
+    TNLC_FAR_WORLD, TNLC_CARRY,
 };
 
 /* The colour a cell draws over. The far-world cell has no clear: a full-screen clear would put
@@ -10717,6 +10719,43 @@ static uint32_t tnlp_build(const TnlCell *c) {
         TNLP_W(&L, 0x01, clear_vtx);
         TNLP_W(&L, 0x04, (6u << 16) | 2u);
         TNLP_W(&L, 0xD3, 0);
+    }
+
+    if (c->kind == TNLC_CARRY) {
+        /* pspautotests gpu/clipping/xycull, vertices/carry and depth/transformprecision.
+         * A rejected triangle leaves the UV and normal for a bare one at depth 16. */
+        const float id[] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
+        const float proj[] = {3,0,0,0, 0,3,0,0, 0,0,3,0, 0,0,2.25f,3};
+        tnlp_matrix(&L, 0x3a, id, 12);
+        tnlp_matrix(&L, 0x3c, id, 12);
+        tnlp_matrix(&L, 0x3e, proj, 16);
+        const float scale = 65535.0f * 16;
+        const float vp[] = {80, 80, scale, 2048, 2048, -0.75f * scale, 1, 1, 0, 0};
+        for (uint32_t k = 0; k < 10; k++) TNLP_W(&L, 0x42 + k, tnlp_f24(vp[k]));
+        TNLP_W(&L, 0x4c, (2048 - 240) << 4);
+        TNLP_W(&L, 0x4d, (2048 - 136) << 4);
+        TNLP_W(&L, 0x51, 0);
+        const float z = 3000.0f / 67108864;   /* w = 3, recorded 1024 at 64 times this scale */
+        const float seed[][8] = {{0,0, 0,0,1, 1.25f,0,z}, {0,0, 0,0,1, 2,0,z},
+                                 {0.4375f,0, 0,0.6f,0.8f, 1.25f,0.75f,z}};
+        const float bare[][3] = {{0,0,z}, {0.75f,0,z}, {0,0.75f,z}};
+        memcpy(SR_HOST(TNLP_VTX), seed, sizeof seed);
+        memcpy(SR_HOST(TNLP_VTX + sizeof seed), bare, sizeof bare);
+        TNLP_W(&L, 0x10, (TNLP_VTX >> 8) & 0x000f0000u);
+        TNLP_W(&L, 0x01, TNLP_VTX & 0xffffff);
+        TNLP_W(&L, 0x55, 0xffffff);
+        TNLP_W(&L, 0x12, 0x1e3);
+        TNLP_W(&L, 0x04, 0x30003);
+        memset(SR_HOST(TNLP_TEX), 0, 256);
+        MEM_W32(TNLP_TEX + 3 * 4, 0xff0000ffu);
+        sr_gpu_vram_dirty(TNLP_TEX, 256);
+        const uint32_t state[] = {0x1e000001, 0xa0000000 | (TNLP_TEX & 0xffffff), 0xa8040008, 0xb8000303,
+            0xc0000000, 0xc2000000, 0xc3000003, 0xc6000000, 0xc7000101, 0xc9000000, 0xcb000000,
+            0x17000001, 0x18000001, 0x53000000, 0x54000000, 0x56ffffff, 0x5c000000, 0x5f000000,
+            0x63000000, 0x64000000, 0x653f8000, 0x8f000000, 0x90ffffff, 0x23000001, 0xd6000010,
+            0x12000180, 0x04030003, 0x0f000000, 0x0c000000};
+        memcpy(L.dl + L.n, state, sizeof state);
+        return TNLP_LIST;
     }
 
     /* Matrices: a perspective camera looking at the origin from +z. */
@@ -11077,6 +11116,7 @@ static int tnlp_run(const TnlCell *c, int mode, TnlpOut *out, unsigned long long
 static int coherence_run_tnl_parity(void) {
     const TnlCell cells[] = {
         { "static-list-ztest", TNLC_STATIC, 1 },
+        { "carry-xy-depth", TNLC_CARRY, 1 },
         { "strip-cull0", TNLC_STRIP_CULL0, 1 },
         { "strip-cull1", TNLC_STRIP_CULL1, 1 },
         { "fan-index16", TNLC_FAN_IDX16, 1 },
@@ -11145,6 +11185,17 @@ static int coherence_run_tnl_parity(void) {
         }
         /* The runs leave the cell's state: at 1x a textured triangle keeps ge.c's T&L (hook_tnl_prim). */
         const int want_gpu = c->gpu && s_vs_tnl != VK_NULL_HANDLE && !(s_scale == 1 && s_ge->tex_enable);
+        if (c->kind == TNLC_CARRY) {
+            const size_t at = 146 * TNLP_STRIDE + 250;
+            const uint16_t depth = s_depth32 ? 51u : 16u;     /* the whole depth, or a PSP's */
+            if ((cpu.color[at] & 0xffffff) != 0xcc || cpu.depth[at] != depth ||
+                cpu.color[at + 100] != tnlc_background(c->kind) || t_gpu > 1) {
+                fprintf(stderr, "gpu coherence selftest [carry-xy-depth]: colour %08x depth %u outside %08x taken %llu\n",
+                        cpu.color[at], cpu.depth[at], cpu.color[at + 100], t_gpu);
+                ok = 0;
+                continue;
+            }
+        }
         const int route_ok = want_gpu ? t_gpu > 0 : t_gpu == 0;
         if (cdiff || zdiff || !route_ok || !drawn) {
             fprintf(stderr, "gpu coherence selftest [tnl-parity/%s]: FAIL colour_diff=%zu depth_diff=%zu "

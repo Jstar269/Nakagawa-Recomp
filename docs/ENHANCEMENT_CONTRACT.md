@@ -3109,13 +3109,17 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
 - **What the guest reads.** Depth crosses to and from guest memory at 16 bits. An upload of guest depth stores step /
   65535, the value a draw at that step stores (`depth_unorm`), so a draw at that step passes EQUAL against it. A
   readback rounds each value to the nearest step (`depth_texel`), as the 16-bit attachment's conversion does. The
-  step stored at a pixel is the same with the key on and off: a test whose answer the key changes compares two
-  values of one step, and the value it keeps lies in that step either way, while a draw the lean passes writes no
+  step a 2D draw stores at a pixel is the same with the key on and off: a test whose answer the key changes compares
+  two values of one step, and the value it keeps lies in that step either way, while a draw the lean passes writes no
   depth. So a depth readback, depth read as a texture through guest memory, and the software renderer when a draw
   falls back to it see the same 16-bit depth, except for a value near half way between two steps: Vulkan leaves the
   precision of a 16-bit attachment's conversion to the driver, so such a value may land in the other step with the
   key off (lavapipe stores 17/32 of a step as the lower step), while `depth_texel` rounds it to the nearest. The
-  colour is what changes.
+  colour is what changes. A 3D draw's step can change too. With the key off a vertex's depth keeps 16 significant bits
+  at each step of the transform, as on the PSP (#5691). The key compares the part that cuts off, so with it on a
+  vertex keeps its whole depth (`g_ge_whole_depth`), in `ge.c`, the motion tap and `psp_tnl.vert` alike. With the
+  usual depth scale of half the range the two lay at most 2 steps apart in 20 million random camera depths. A larger
+  scale widens that.
 - **The software renderer** (`src/rt/ge.c`) keeps its 16-bit depth. It is the PSP's model and the renderer of the
   fallback paths, so a frame it draws z-fights as on the PSP; this feature is a property of the Vulkan renderer's host
   buffer.
@@ -5046,10 +5050,11 @@ The feature of section 10.20 (#2051). How it tests is described there; this entr
   ways section 10.20 lists for each depth test: z-fighting surfaces show the nearer one, a draw that writes no depth
   with LEQUAL or GEQUAL can pass about a quarter step behind, and further on a steep surface, an EQUAL pass on a
   different surface can fail, and a coplanar surface that writes depth can speckle.
-- **VRAM bytes:** the colour bytes of those pixels differ, in the frames a present commits. The depth bytes do not:
-  the step stored at every pixel is the one the 16-bit buffer stores (section 10.20).
-- **Readbacks:** a colour readback, save picture or screenshot that covers those pixels differs the same way. A depth
-  readback, and depth read through guest memory, is unchanged.
+- **VRAM bytes:** the colour bytes of those pixels differ, in the frames a present commits. The depth bytes of 2D
+  draws do not: the step stored at every pixel is the one the 16-bit buffer stores. Those of 3D draws can be some
+  steps apart (section 10.20).
+- **Readbacks:** a colour readback, save picture or screenshot that covers those pixels differs the same way, and so do a
+  depth readback and depth read through guest memory where a 3D draw wrote it.
 - **Timing:** unchanged. The GE timing model (`SR_GE_TIMING=1`) charges depth-tested spans whatever the host
   buffer's format. The larger buffer and its readbacks are host GPU time and memory (section 10.20).
 - **I/O speed:** unchanged.

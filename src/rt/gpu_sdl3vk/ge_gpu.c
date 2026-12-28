@@ -257,7 +257,7 @@ static const uint32_t k_tnl_vert_spv[] =
 ;
 /* psp_tnl.vert reads GeTnlParams as P_WORDS 32-bit words and GeTnlVtx as the vertex layout
  * pipe_create gives it. */
-_Static_assert(sizeof(GeTnlParams) == 272u * 4u, "psp_tnl.vert P_WORDS");
+_Static_assert(sizeof(GeTnlParams) == 273u * 4u, "psp_tnl.vert P_WORDS");
 _Static_assert(sizeof(GeTnlVtx) == 72u, "psp_tnl.vert vertex layout");
 _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
                GEGPU_PRESENT_SHOWN == 1 && GEGPU_PRESENT_WINDOW_CLOSED == 0,
@@ -15886,6 +15886,7 @@ static int gegpu_init_parts(void) {
         }
     }
     ace_hud_set_depth_float(s_depth32);
+    g_ge_whole_depth = s_depth32;
     /* The host twin (#2050): the launch line's twin=on asks for full colour. SR_GPU_TWIN_COLOR is
      * the developer override and wins when it is set: =1 full colour, =native the twin with
      * native colour (the identity selftests), =off or =0 no twin. It is an Ace Mode feature: in
@@ -16422,6 +16423,7 @@ void gegpu_shutdown(void) {
 /* Releases every object gegpu_init's steps make, once the device has retired its work: at
  * shutdown, and after an init that failed part way (a handle never made is skipped). */
 static void gegpu_release(void) {
+    g_ge_whole_depth = 0;   /* ge.c draws alone from here: the PSP's depth */
     for (int i = 0; i < MAX_WING; i++) wing_release(&s_wings[i]);
     if (s_cnt_wide_present)
         fprintf(stderr, "gegpu: Fill presented %lu pictures, %lu of them with black wings\n",

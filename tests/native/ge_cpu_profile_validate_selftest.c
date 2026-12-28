@@ -4310,11 +4310,11 @@ static void aal_texture(uint32_t addr, uint32_t wl, uint32_t hl, uint32_t tfilte
     W(0x1E, 1u);
 }
 
-/* An 8888 target at AAL_FB, every unit off, antialiasing on (aa), and in transform mode identity
- * matrices with a viewport that puts drawing coordinates where through mode puts them. */
+/* Keep the same drawing coordinates as through mode. Scale down in the projection
+ * and back up in the viewport so the vertices stay inside the X/Y planes. */
 static void aal_begin(int aa) {
     static const float identity43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
-    static const float identity44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    static const float proj[16] = { 1.0f/4096, 0, 0, 0, 0, 1.0f/4096, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     s_pc = LIST_WIDE;
     s_wide_vc = WIDE_VERTS;
     W(0x10, 0x080000u);
@@ -4337,12 +4337,12 @@ static void aal_begin(int aa) {
     W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0u); W(0x4B, 0u);
     if (s_aal_transform) {
         W(0x1C, 1u);
-        W(0x42, f24(1.0f)); W(0x43, f24(1.0f)); W(0x44, 0u);
+        W(0x42, f24(4096.0f)); W(0x43, f24(4096.0f)); W(0x44, 0u);
         W(0x45, f24(2048.0f)); W(0x46, f24(2048.0f)); W(0x47, 0u);
         W(0x4C, 2048u << 4); W(0x4D, 2048u << 4);
         matrix(0x3A, 0x3B, identity43, 12);
         matrix(0x3C, 0x3D, identity43, 12);
-        matrix(0x3E, 0x3F, identity44, 16);
+        matrix(0x3E, 0x3F, proj, 16);
         W(0x12, AAL_VT);
     } else {
         W(0x12, AAL_VT | (1u << 23));
@@ -7230,7 +7230,7 @@ static void build_motion_list(int flags, int frame) {
     wide_matrix(0x3E, ident44, 16);
     W(0x42, f24(240.0f));
     W(0x43, f24(-136.0f));
-    W(0x44, f24(-16000.0f));
+    W(0x44, f24(-16001.0f));
     W(0x45, f24(2048.0f));
     W(0x46, f24(2048.0f));
     W(0x47, f24(32768.0f));
@@ -7493,7 +7493,7 @@ static int motion_hook_wing_sprite(uint32_t fb, int x0, int x1, const GeVtx *p0,
 static void motion_hook_flush(const char *reason) { (void)reason; }
 static void motion_hook_vram_dirty(uint32_t addr, uint32_t bytes) { (void)addr; (void)bytes; }
 
-static const float k_motion_viewport[6] = { 240.0f, -136.0f, -16000.0f, 2048.0f, 2048.0f, 32768.0f };
+static const float k_motion_viewport[6] = { 240.0f, -136.0f, -16001.0f, 2048.0f, 2048.0f, 32768.0f };
 
 /* The store after frame `frame` of the list: the PRIMs, references, triangles and decisions. */
 static void motion_expect_store(const MotionTapFrame *f, int flags, int frame) {
@@ -7734,18 +7734,21 @@ static void test_ge_motion_tap(void) {
     motion_expect_store(f, MS_UNNAMED, 0);
 
     /* Two frames, matched, and frame B built at t = 1 against what ge.c handed over for it: the
-     * list with the transform-mode sprites (MS_SPRITE3D), that list again with Fill on, and the
-     * list as it is, which the checks after the loop use. With Fill on the stand-in also takes
-     * the wing hooks, and no primitive may be current during a wing copy. */
+     * list with the transform-mode sprites (MS_SPRITE3D), that list again with Fill on, once more
+     * with the whole depth of the 32-bit depth buffer (g_ge_whole_depth), and the list as it is,
+     * which the checks after the loop use. With Fill on the stand-in also takes the wing hooks, and
+     * no primitive may be current during a wing copy. */
     MotionMatchFrame ma, mb;
     MotionMatchParams params;
     MotionMatchResult match;
     MotionTapView vb;
     int32_t pair[8];
     const MotionBuildResult *res = motion_build_result(build);
-    unsigned checked = 0, fans = 0;
-    static const struct { int flags, wing; } runs[3] = { { MS_SPRITE3D, 0 }, { MS_SPRITE3D, 64 }, { 0, 0 } };
-    for (int run = 0; run < 3; run++) {
+    unsigned checked = 0, fans = 0, parts = 0;
+    static const struct { int flags, wing, whole; } runs[4] = {
+        { MS_SPRITE3D, 0, 0 }, { MS_SPRITE3D, 64, 0 }, { MS_SPRITE3D, 0, 1 }, { 0, 0, 0 },
+    };
+    for (int run = 0; run < 4; run++) {
         const int rflags = runs[run].flags, sprite3d = (rflags & MS_SPRITE3D) != 0;
         const uint32_t nlisted = sprite3d ? 6u : 5u;
         hooks.wing_tri = runs[run].wing ? motion_hook_wing_tri : NULL;
@@ -7756,6 +7759,7 @@ static void test_ge_motion_tap(void) {
             ge_wide_note_display(MOTION_VRAM);
         }
         ge_set_gpu_hooks(&hooks);
+        g_ge_whole_depth = runs[run].whole;
         motion_tap_frame_reset(fa);
         motion_tap_frame_reset(fb);
         s_motion_store = fa;
@@ -7768,6 +7772,7 @@ static void test_ge_motion_tap(void) {
         motion_run(rflags, 1, on);
         ge_motion_tap_set(NULL);
         ge_set_gpu_hooks(NULL);
+        g_ge_whole_depth = 0;
         if (runs[run].wing) {
             expect(s_motion_wing_calls > 0u && s_motion_wing_current == 0u, "motion_tap",
                    "Fill copied primitives into a wing, and no wing copy was taken for the primitive it copies");
@@ -7800,12 +7805,13 @@ static void test_ge_motion_tap(void) {
          * moved. The dropped transform-mode sprite did not move either, so it is nothing. */
         expect(res->built == (sprite3d ? 8u : 7u) && res->copied == 2u, "motion_tap",
                "the moving primitives are built, two are B's own");
-        checked = fans = 0;
+        checked = fans = parts = 0;
         for (unsigned i = 0; i < s_motion_nseen && i < 64u; i++) {
             const MotionSeen *s = &s_motion_seen[i];
             MotionBuiltVert sub[3], out[3];
             expect(s->current, "motion_tap", "every primitive of frame B has a source");
             if (!s->current) continue;
+            for (int c = 0; c < s->n; c++) parts += s->v[c].z != floorf(s->v[c].z);
             const int kind = motion_build_prim(build, s->cur.tri, 1.0f, out, NULL);
             if (s->cur.kind == MOTION_CUR_FAN) {
                 expect(kind == MOTION_ITEM_COPY_B, "motion_tap", "a still near-clipped triangle's pieces are B's own");
@@ -7832,6 +7838,7 @@ static void test_ge_motion_tap(void) {
         }
         expect(checked == (sprite3d ? 8u : 7u) && fans == 2u && res->t1_mismatch == 0u && res->why == 0u, "motion_tap",
                "every moving primitive was compared at t = 1");
+        expect((parts != 0u) == runs[run].whole, "motion_tap", "only the whole depth has parts of a step in this list");
     }
     /* Halfway: the quad's first vertex at clip x 0.25 + 0.1875, screen x 345; the sprite's
      * corners at 301.5 and 342: pixels 301 to 341. */

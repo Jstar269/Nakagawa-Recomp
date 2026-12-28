@@ -131,6 +131,22 @@ static double corner_rw_ref(double w) {
     return ldexp(floor(m * 131072.0 + 0.5), e - 17);
 }
 
+/* The same depth worked out a second way (pspautotests gpu/depth/transformprecision). */
+static double depth_cut(double x) {
+    int e;
+    const double m = frexp(x, &e);
+    return ldexp(trunc(m * 65536), e - 16);
+}
+
+static double depth_ref(const MotionTapPrim *p, double z, double w) {
+    const double ndc = depth_cut(depth_cut(z) * depth_cut(1 / depth_cut(w)));
+    const double a = depth_cut(ndc * p->viewport[2]), b = p->viewport[5];
+    int e;
+    frexp(fmax(fabs(a), fabs(b)), &e);
+    const double bit = ldexp(1, e - 16);
+    return depth_cut((trunc(a / bit) + trunc(b / bit)) * bit);
+}
+
 /* What ge.c hands to the rasterizer for a vertex reference: project_corner_cvtx, or the through-mode
  * vertex as load_vtx leaves it. */
 static void ge_vertex(const MotionTapPrim *p, const GeMotionVtx *r, GeVtx *o) {
@@ -145,11 +161,11 @@ static void ge_vertex(const MotionTapPrim *p, const GeMotionVtx *r, GeVtx *o) {
         o->fog = 1.0f;
     } else {
         float inv_w = 1.0f / r->clip[3];
-        float ndcz = r->clip[2] * inv_w, corner = (float)corner_rw_ref(r->clip[3]);
+        float corner = (float)corner_rw_ref(r->clip[3]);
         const float from_x = r->clip[0] * corner * p->viewport[0], from_y = r->clip[1] * corner * p->viewport[1];
         o->x = corner_ref(from_x, p->viewport[3]) - p->offset[0];
         o->y = corner_ref(from_y, p->viewport[4]) - p->offset[1];
-        float sz = ndcz * p->viewport[2] + p->viewport[5];
+        float sz = (float)depth_ref(p, r->clip[2], r->clip[3]);
         o->z = sz < 0.0f ? 0.0f : sz > 65535.0f ? 65535.0f : sz;
         o->rw = inv_w;
         o->u = r->u * inv_w;
@@ -434,7 +450,7 @@ static void expect_screen(const char *cell, const MotionTapPrim *p, const double
         y = from_y + (double)p->viewport[4] - (double)p->offset[1];
         to_x = (double)corner_ref(from_x, p->viewport[3]) - (double)p->offset[0];
         to_y = (double)corner_ref(from_y, p->viewport[4]) - (double)p->offset[1];
-        z = c[2] * rw * (double)p->viewport[2] + (double)p->viewport[5];
+        z = depth_ref(p, c[2], c[3]);
         z = z < 0.0 ? 0.0 : z > 65535.0 ? 65535.0 : z;
     }
     expect_snapped(cell, "x", x, to_x, o->x);
