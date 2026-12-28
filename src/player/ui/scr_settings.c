@@ -427,13 +427,21 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                                PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, SET_ID_TEXT + 0x13u,
                                PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
                                PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, rows, result);
-            /* Last, so the rows above keep their places beside the other card's (#5339). */
+            /* These two last, so the rows above keep their places beside the other card's (#5339). */
             if (settings_row(ui, 18u, PLAYER_UI_ID_SETTINGS_PERFORMANCE, NK_UI_STR(SETTINGS_PERFORMANCE),
                              NK_UI_STR(SETTINGS_PERFORMANCE_SENTENCE),
                              model->performance_mode ? NK_UI_STR(SETTINGS_ON_OPTIONS)
                                                      : NK_UI_STR(SETTINGS_OFF_OPTIONS),
                              false, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_PERFORMANCE);
+            }
+            /* Not on Android, which pauses a game by itself when the app is left. */
+            if (player_ui_host_is_pc(model->host) &&
+                settings_row(ui, 19u, PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND,
+                             NK_UI_STR(SETTINGS_PAUSE_IN_BACKGROUND),
+                             NK_UI_STR(SETTINGS_HELP_PAUSE_IN_BACKGROUND), NULL,
+                             model->pause_in_background, rows)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_PAUSE_IN_BACKGROUND);
             }
             nk_ui_end_container(ui);
         }
@@ -532,8 +540,11 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             {PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_ID_SETTINGS_CONTROLLER},
             {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, PLAYER_UI_ID_SETTINGS_UPDATES},
             {PLAYER_UI_ID_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC},
+            {PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN},
         };
-        for (size_t i = 0u; i < sizeof(beside) / sizeof(beside[0]); ++i) {
+        size_t rows = sizeof(beside) / sizeof(beside[0]);
+        if (!player_ui_host_is_pc(model->host)) rows--;   /* the last row is not there */
+        for (size_t i = 0u; i < rows; ++i) {
             nk_ui_focus_beside(ui, beside[i][0], 0u, beside[i][1]);
             nk_ui_focus_beside(ui, beside[i][1], beside[i][0], 0u);
         }
@@ -564,6 +575,8 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
              PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET}
         };
         NkUiFlowRow flow;
+        const NkUiId last_game_row = player_ui_host_is_pc(model->host)
+            ? PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND : PLAYER_UI_ID_SETTINGS_PERFORMANCE;
         if (nk_ui_flow_begin(ui, &flow, SET_ID_ACTIONS, &layout, column)) {
             for (size_t i = 0u; i < sizeof(actions) / sizeof(actions[0]); ++i) {
                 if (actions[i].op == PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE &&
@@ -582,7 +595,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                 /* Left and Right stay on this row: the cards' last rows end just above it. */
                 if (nk_ui_button_between(ui, actions[i].id, actions[i].label,
                                          actions[i].flags | NK_UI_BUTTON_ROW,
-                                         under_game ? PLAYER_UI_ID_SETTINGS_PERFORMANCE : 0u, 0u)) {
+                                         under_game ? last_game_row : 0u, 0u)) {
                     *result = settings_op(actions[i].op);
                 }
             }

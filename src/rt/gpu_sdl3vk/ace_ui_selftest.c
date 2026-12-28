@@ -883,7 +883,7 @@ static void dialog_check(NkUi *ui, const AceUiFrame *f, const char *what) {
               f->pixel_h, f->display_scale, other[0], other[2], box[0], box[2]);
     /* What a finger can tap (#5933): each button, and nothing else in the window. */
     DialogHitMap hits;
-    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL);
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL, NULL);
     CHECK(hits.rows == 0, "%s: a question gave rows to tap", what);
     dialog_target_check(&hits, box, DIALOG_TAP_YES, what);
     if (second) dialog_target_check(&hits, other, DIALOG_TAP_NO, what);
@@ -910,7 +910,7 @@ static void save_list_check(NkUi *ui, const AceUiFrame *f, const char *what) {
     const int want = l->count < ACE_UI_SAVE_LIST_ROWS ? l->count : ACE_UI_SAVE_LIST_ROWS;
     int shown = 0;
     DialogHitMap hits;
-    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, l);
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, l, NULL);
     CHECK(hits.rows == l->count && dialog_hit_target(&hits, panel[0] + 2, panel[1] + 2) == DIALOG_TAP_NONE,
           "%s: the list's size or a tap on its heading is wrong", what);
     for (int i = 0; i < ACE_UI_SAVE_LIST_ROWS + 1; i++) {
@@ -1065,6 +1065,39 @@ static int dialog_read(NkUi *ui, AceUiFrame *f, const char *text, const char *wh
     return panels;
 }
 
+/* Where a finger drags a long message (#6014): the panel over its buttons, a line at a time.
+ * MUTANT: the lines' distance is left at 0 -- no line is that far under the last one. */
+static void dialog_drag_check(NkUi *ui, const AceUiFrame *f, int total, const char *what) {
+    float density = 1.0f;
+    const NkUiDrawList *list = build(ui, f, &density);
+    int panel[4], button[4], box[4], before[4] = {0, 0, 0, 0}, shown = 0;
+    if (!modal_panel(list, ACE_UI_ID_DIALOG, f, density, panel, what)) return;
+    CHECK(element_bounds(list, ACE_UI_ID_DIALOG_BUTTON, button), "%s: no button", what);
+    while (shown < ACE_UI_DIALOG_LINES && element_bounds(list, ACE_UI_ID_DIALOG_TEXT + (NkUiId)shown, box))
+        shown++;
+    const DialogUiLines lines = { f->dialog_top, shown, total };
+    DialogHitMap hits;
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL, &lines);
+    CHECK(shown > 0 && hits.rows == total && hits.first == f->dialog_top && hits.shown == shown,
+          "%s at %dx%d@%.2f: a finger drags %d of %d from %d", what, f->pixel_w, f->pixel_h,
+          f->display_scale, hits.shown, hits.rows, hits.first);
+    CHECK(hits.text[0] == panel[0] && hits.text[2] == panel[2] && hits.text[1] == panel[1] &&
+              hits.text[3] == button[1],
+          "%s at %dx%d@%.2f: the text to drag is [%d,%d,%d,%d]", what, f->pixel_w, f->pixel_h,
+          f->display_scale, hits.text[0], hits.text[1], hits.text[2], hits.text[3]);
+    for (int i = 0; i < shown; i++) {
+        (void)element_bounds(list, ACE_UI_ID_DIALOG_TEXT + (NkUiId)i, box);
+        CHECK(box[1] >= hits.text[1] && box[3] <= hits.text[3] &&
+                  (!i || fabsf((float)(box[1] - before[1]) - hits.line) <= 1.0f),
+              "%s at %dx%d@%.2f: line %d is not %.2f px under the last one, on the text to drag", what,
+              f->pixel_w, f->pixel_h, f->display_scale, i, (double)hits.line);
+        memcpy(before, box, sizeof(before));
+    }
+    const DialogUiLines whole = { 0, shown, shown };
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL, &whole);
+    CHECK(!hits.rows && hits.text[2] == 0, "%s: a message that shows whole can be dragged", what);
+}
+
 /* #5931: long and empty messages, in the smallest windows and at 100% and 150% display scale.
  * MUTANT: ACE_UI_DIALOG_LINES 10 -- the 12 lines scroll.
  * MUTANT: message_break cuts instead of breaking between characters -- the kana lose text.
@@ -1102,6 +1135,9 @@ static void cell_dialog_long(void) {
             CHECK(dialog_read(ui, &f, s_lines_60, "a question of 60 lines") > 1, "60 lines fit one panel");
             dialog_open_utf8(s_lines_60, 0u);
             (void)dialog_read(ui, &f, s_lines_60, "a notice of 60 lines");
+            for (f.dialog_top = 0; f.dialog_top <= 7; f.dialog_top += 7)
+                dialog_drag_check(ui, &f, 60, "a long message to drag");
+            f.dialog_top = 0;
             dialog_open_utf8(s_kana, 0x10u);
             (void)dialog_read(ui, &f, s_kana, "a Japanese question without spaces");
             dialog_open_utf8("", 0x10u);
@@ -1154,6 +1190,8 @@ static void cell_dialog_chips(void) {
                 f.host_toast_detail = "25 points";
                 f.host_toast_alpha = 1.0f;
             }
+            int toast_shown = -1;
+            f.host_toast_shown = &toast_shown;
             for (int k = 0; k < 4; k++) {
                 char what[96];
                 float density = 1.0f;
@@ -1182,6 +1220,9 @@ static void cell_dialog_chips(void) {
                 CHECK(k == 3 || sizes[s].h < 100 || !(mix & 16u) ||
                           element_bounds(list, ACE_UI_ID_HOST_TOAST, chip),
                       "%s at %dx%d@%.2f: the toast does not show", what, sizes[s].w, sizes[s].h, sizes[s].scale);
+                CHECK(toast_shown == element_bounds(list, ACE_UI_ID_HOST_TOAST, chip),
+                      "%s at %dx%d@%.2f: the toast is reported %s", what, sizes[s].w, sizes[s].h, sizes[s].scale,
+                      toast_shown ? "shown, and it is not there" : "not shown, and it is there");
             }
         }
     }
@@ -1258,14 +1299,14 @@ static void cell_dialogs(void) {
             save_list_open_rows(SAVELIST_MODE_LOAD, 20, 0);
             float page_density = 1.0f;
             DialogHitMap page;
-            ace_ui_dialog_hits(&page, build(ui, &f, &page_density), f.pixel_w, f.pixel_h, &s_save_list);
+            ace_ui_dialog_hits(&page, build(ui, &f, &page_density), f.pixel_w, f.pixel_h, &s_save_list, NULL);
             s_save_list.page = page.shown;
             for (int first = 0; first < 20 && page.shown; first += page.shown) {
                 savelist_overlay_scroll(&s_save_list, first);
                 save_list_check(ui, &f, "a list a finger scrolled");
                 float density = 1.0f;
                 DialogHitMap hits;
-                ace_ui_dialog_hits(&hits, build(ui, &f, &density), f.pixel_w, f.pixel_h, &s_save_list);
+                ace_ui_dialog_hits(&hits, build(ui, &f, &density), f.pixel_w, f.pixel_h, &s_save_list, NULL);
                 for (int r = 0; r < hits.shown; r++)
                     reached |= 1u << (dialog_hit_target(&hits, (hits.row[r][0] + hits.row[r][2]) / 2,
                                                         (hits.row[r][1] + hits.row[r][3]) / 2) - DIALOG_TAP_ROW);
@@ -1679,6 +1720,254 @@ static void cell_touch_pad(void) {
     nk_ui_destroy(ui);
 }
 
+/* ---- the notes beside the touch pad (#5939) -------------------------------------------------- */
+
+static const TouchPadCase k_note_cases[] = {
+    {1280, 720, 2.0f, {.x = 0.0f, .y = 0.0f, .w = 1280.0f, .h = 720.0f}, "small phone"},
+    {2400, 1080, 2.75f, {.x = 110.0f, .y = 0.0f, .w = 2290.0f, .h = 1080.0f}, "phone, camera left"},
+    {2400, 1080, 2.75f, {.x = 0.0f, .y = 0.0f, .w = 2290.0f, .h = 1080.0f}, "phone, camera right"},
+    {2208, 1840, 2.625f, {.x = 0.0f, .y = 0.0f, .w = 2208.0f, .h = 1840.0f}, "foldable"},
+    {2560, 1600, 2.0f, {.x = 0.0f, .y = 0.0f, .w = 2560.0f, .h = 1600.0f}, "tablet"},
+};
+
+static const struct { NkUiId id; const char *name; } k_notes[] = {
+    {ACE_UI_ID_READOUT, "readout"}, {ACE_UI_ID_LOGIC, "slowed-logic warning"},
+    {ACE_UI_ID_CHEATS, "cheats marker"}, {ACE_UI_ID_NOTICE, "launch notice"},
+    {ACE_UI_ID_HOST_TOAST, "toast"}, {ACE_UI_ID_HOST_NOTICE, "render notice"},
+};
+#define NOTE_COUNT (sizeof(k_notes) / sizeof(k_notes[0]))
+#define NOTE_TOP_CHIPS 0x07u
+#define NOTE_ALL_TOAST 0x37u    /* everything that can show at once: the toast takes the launch notice's place */
+#define NOTE_ALL_LAUNCH 0x2Fu
+
+/* The notes in `mask` (bits of k_notes), at the longest their texts get. */
+static AceUiFrame frame_notes(const TouchPadCase *c, NkTouchPadView *view, unsigned mask) {
+    AceUiFrame f = frame_touch_pad(c, view, 0u, 128, 128);
+    if (mask & 1u) f.readout = "\xE2\x96\xB2 87%  26 FPS  PC LIMITED";
+    if (mask & 2u) f.logic_notice = k_logic;
+    if (mask & 4u) f.cheats_marker = k_cheats;
+    if (mask & 8u) {
+        f.notice_head = "Enhanced";
+        f.notice = "16x filtering \xC2\xB7 crisp keyboard \xC2\xB7 speed readout \xC2\xB7 smooth motion";
+        f.notice_alpha = 1.0f;
+    }
+    if (mask & 16u) {
+        f.host_toast_head = "Achievement unlocked";
+        f.host_toast = "Finish the first cup without a single retry";
+        f.host_toast_detail = "25 points";
+        f.host_toast_unlock = 1;
+        f.host_toast_alpha = 1.0f;
+    }
+    if (mask & 32u) {
+        f.host_notice_head = k_host_head;
+        f.host_notice = k_host_words;
+        f.host_notice_hint = k_host_hint;
+    }
+    return f;
+}
+
+static const NkUiDrawList *build_at_text_size(NkUi *ui, const AceUiFrame *f, int pct) {
+    NkUiViewport vp;
+    ace_ui_viewport(f, &vp);
+    vp.text_size_pct = pct;
+    nk_ui_set_viewport(ui, &vp);
+    nk_ui_begin(ui, f->now_s);
+    ace_ui_layout(ui, f);
+    return nk_ui_end(ui);
+}
+
+/* Whether any run of the list ends in an ellipsis: words that do not show. */
+static int notes_cut(const NkUiDrawList *list) {
+    for (uint32_t i = 0; i < list->ncmd; i++) {
+        const NkUiDrawCmd *c = &list->cmd[i];
+        if (c->kind != NK_UI_DRAW_TEXT) continue;
+        const NkUiTextRun *run = (const NkUiTextRun *)c->custom;
+        if (run->length >= 3u && memcmp(run->text + run->length - 3u, "\xE2\x80\xA6", 3u) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Each note of the mask is drawn, whole, inside the pad's area, and meets no zone and no other
+ * note. `crowded`: more than fits beside the zones, so a note may lie over them. */
+static void notes_check(NkUi *ui, const TouchPadCase *c, unsigned mask, int pct, int crowded) {
+    NkTouchPadView view;
+    AceUiFrame f = frame_notes(c, &view, mask);
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+    int box[NOTE_COUNT][4];
+    nk_touch_zones(&view.area, z);
+    const NkUiDrawList *list = build_at_text_size(ui, &f, pct);
+    CHECK(list != NULL, "%s, notes 0x%x at %d %%: the frame was dropped", c->name, mask, pct);
+    if (!list) return;
+    CHECK(crowded || !notes_cut(list), "%s, notes 0x%x at %d %%: words are cut", c->name, mask, pct);
+    for (size_t n = 0; n < NOTE_COUNT; n++) {
+        if (!(mask & (1u << n))) continue;
+        const int found = element_bounds(list, k_notes[n].id, box[n]);
+        const int *b = box[n];
+        CHECK(found, "%s, notes 0x%x at %d %%: no %s", c->name, mask, pct, k_notes[n].name);
+        if (!found) return;
+        CHECK((float)b[0] >= c->area.x && (float)b[1] >= c->area.y &&
+              (float)b[2] <= c->area.x + c->area.w && (float)b[3] <= c->area.y + c->area.h,
+              "%s, notes 0x%x at %d %%: the %s (%d,%d)-(%d,%d) leaves the pad's area", c->name, mask,
+              pct, k_notes[n].name, b[0], b[1], b[2], b[3]);
+        if (crowded) continue;
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++)
+            CHECK((float)b[0] >= z[i].x + z[i].w || (float)b[2] <= z[i].x ||
+                  (float)b[1] >= z[i].y + z[i].h || (float)b[3] <= z[i].y,
+                  "%s, notes 0x%x at %d %%: the %s (%d,%d)-(%d,%d) meets zone %d (%.0f,%.0f)-(%.0f,%.0f)",
+                  c->name, mask, pct, k_notes[n].name, b[0], b[1], b[2], b[3], i, (double)z[i].x,
+                  (double)z[i].y, (double)(z[i].x + z[i].w), (double)(z[i].y + z[i].h));
+        for (size_t m = 0; m < n; m++)
+            if (mask & (1u << m))
+                CHECK(!rects_meet(b, box[m]), "%s, notes 0x%x at %d %%: the %s and the %s overlap",
+                      c->name, mask, pct, k_notes[n].name, k_notes[m].name);
+    }
+}
+
+static void notes_beside_touch_pad(const NkUiTextBackend *text) {
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = text;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "notes: nk_ui_create failed");
+    if (!ui) return;
+    for (size_t k = 0; k < sizeof(k_note_cases) / sizeof(k_note_cases[0]); k++) {
+        const TouchPadCase *c = &k_note_cases[k];
+        const int small = k == 0, tablet = k + 1u == sizeof(k_note_cases) / sizeof(k_note_cases[0]);
+        for (int pct = 100; pct <= 150; pct += 50) {
+            for (size_t n = 0; n < NOTE_COUNT; n++) notes_check(ui, c, 1u << n, pct, 0);
+            notes_check(ui, c, NOTE_TOP_CHIPS, pct, 0);
+            /* Together they are one column where a place takes it: on a phone, at 100 %. */
+            if (k == 1 && pct == 100) {
+                NkTouchPadView view;
+                AceUiFrame f = frame_notes(c, &view, NOTE_TOP_CHIPS);
+                int b[3][4] = {{0}};
+                const NkUiDrawList *list = build_at_text_size(ui, &f, pct);
+                for (int n = 0; list && n < 3; n++) (void)element_bounds(list, k_notes[n].id, b[n]);
+                CHECK(b[0][0] == b[1][0] && b[1][0] == b[2][0] && b[1][1] > b[0][3] && b[2][1] > b[1][3],
+                      "%s: the chips at %d,%d %d,%d and %d,%d are not a column", c->name, b[0][0], b[0][1],
+                      b[1][0], b[1][1], b[2][0], b[2][1]);
+            }
+            /* Everything at once: at 150 % too much for all but a tablet, and with a toast for a
+             * small phone at any size. */
+            const int crowded = pct > 100 && !tablet;
+            notes_check(ui, c, NOTE_ALL_TOAST, pct, crowded || small);
+            notes_check(ui, c, NOTE_ALL_LAUNCH, pct, crowded);
+        }
+    }
+    /* No place beside the zones: the note is over the picture's top middle, whole. */
+    {
+        static const TouchPadCase tiny = {640, 420, 1.0f, {.x = 0.0f, .y = 0.0f, .w = 640.0f, .h = 420.0f},
+                                          "tiny"};
+        NkTouchPadView view;
+        AceUiFrame f = frame_notes(&tiny, &view, 32u);
+        int b[4] = {0, 0, 0, 0};
+        const NkUiDrawList *list = build_at_text_size(ui, &f, 150);
+        CHECK(list && element_bounds(list, ACE_UI_ID_HOST_NOTICE, b), "tiny: no render notice");
+        CHECK(b[1] <= 20 && abs(b[0] + b[2] - 640) <= 3 && !notes_cut(list),
+              "tiny: the render notice (%d,%d)-(%d,%d) is not whole at the top middle", b[0], b[1],
+              b[2], b[3]);
+    }
+    /* Without the pad the notes are where they were: the corners. */
+    {
+        NkTouchPadView view;
+        AceUiFrame f = frame_notes(&k_note_cases[1], &view, 0x31u);
+        int left[4] = {0, 0, 0, 0}, right[4] = {0, 0, 0, 0}, foot[4] = {0, 0, 0, 0};
+        float density = 1.0f;
+        f.touch_pad = NULL;
+        const NkUiDrawList *list = build(ui, &f, &density);
+        const int edge = (int)(16.0f * density + 0.5f);
+        CHECK(list && element_bounds(list, ACE_UI_ID_READOUT, left) &&
+              element_bounds(list, ACE_UI_ID_HOST_TOAST, right) &&
+              element_bounds(list, ACE_UI_ID_HOST_NOTICE, foot), "no pad: a note is missing");
+        CHECK(abs(left[0] - edge) <= 1 && abs(left[1] - edge) <= 1 &&
+              abs(right[2] - (2400 - edge)) <= 1 && abs(right[1] - edge) <= 1 &&
+              abs(foot[0] - edge) <= 1 && abs(foot[3] - (1080 - edge)) <= 1,
+              "no pad: the readout (%d,%d), the toast (%d,%d) or the render notice (%d,%d) left its corner",
+              left[0], left[1], right[2], right[1], foot[0], foot[3]);
+    }
+    nk_ui_destroy(ui);
+}
+
+/* The places kept between presents: the second present of the same notes measures only what drawing
+ * them needs, and a present that differs in one thing is drawn as one laid out anew. */
+static unsigned s_measured;
+static NkUiTextSize text_measure_counted(void *user, int font, int px, const char *s, size_t n) {
+    s_measured++;
+    return text_measure_shaped(user, font, px, s, n);
+}
+
+static const NkUiDrawList *build_kept(NkUi *ui, AceUiNotes *notes, const AceUiFrame *f) {
+    NkUiViewport vp;
+    ace_ui_viewport(f, &vp);
+    nk_ui_set_viewport(ui, &vp);
+    nk_ui_begin(ui, f->now_s);
+    ace_ui_layout_kept(ui, notes, f);
+    return nk_ui_end(ui);
+}
+
+static void cell_notes_kept(void) {
+    static const NkUiTextBackend counted = {NULL, text_measure_counted, text_shape, text_raster};
+    static const char *const k_changes[] = {
+        "nothing", "readout", "logic", "cheats", "host head", "host words", "host hint", "toast head", "toast",
+        "toast detail", "no toast", "launch head", "launch words", "camera side", "window", "density", "fade",
+        "size on the glass"};
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &counted;
+    NkUi *ui = nk_ui_create(&config), *anew = nk_ui_create(&config);
+    AceUiNotes *notes = ace_ui_notes_create();
+    CHECK(ui && anew && notes, "kept notes: nothing to lay out with");
+    if (!ui || !anew || !notes) return;
+    for (int launch = 0; launch < 2; launch++) {
+        for (size_t c = 0; c < sizeof(k_changes) / sizeof(k_changes[0]); c++) {
+            TouchPadCase at = k_note_cases[1];
+            const unsigned mask = launch ? NOTE_ALL_LAUNCH : NOTE_ALL_TOAST;
+            NkTouchPadView view;
+            AceUiFrame f = frame_notes(&at, &view, mask);
+            s_measured = 0;
+            CHECK(build_kept(ui, notes, &f) != NULL, "kept notes: the frame was dropped");
+            const unsigned first = s_measured;
+            if (c == 13) at.area.x = 0.0f;
+            if (c == 14) { at.w = 2208; at.h = 1840; at.area.w = 2098.0f; at.area.h = 1840.0f; }
+            if (c == 15) at.scale = 2.0f;
+            if (c == 17) at.area.per_mm = PER_MM(1.5f);   /* the pad is smaller and sits lower (#5859) */
+            f = frame_notes(&at, &view, mask);
+            if (c == 1) f.readout = "100%";
+            if (c == 2) f.logic_notice = "Slow";
+            if (c == 3) f.cheats_marker = NULL;
+            if (c == 4) f.host_notice_head = NULL;
+            if (c == 5) f.host_notice = "Short.";
+            if (c == 6) f.host_notice_hint = NULL;
+            if (c == 7) f.host_toast_head = NULL;
+            if (c == 8) f.host_toast = "Done";
+            if (c == 9) f.host_toast_detail = NULL;
+            if (c == 10) f.host_toast_alpha = 0.0f;
+            if (c == 11) f.notice_head = "A heading that is wider than each of the lines of the list";
+            if (c == 12) f.notice = "16x filtering";
+            if (c == 16) f.notice_alpha = f.host_toast_alpha = 0.5f;
+            s_measured = 0;
+            const NkUiDrawList *kept = build_kept(ui, notes, &f);
+            const unsigned again = s_measured;
+            const NkUiDrawList *fresh = build_kept(anew, NULL, &f);
+            CHECK(kept && fresh, "kept notes, %s: the frame was dropped", k_changes[c]);
+            if (!kept || !fresh) continue;
+            if (c == 0 || c == 16)
+                CHECK(again * 2u < first, "kept notes, %s: %u measurements, %u for the first present", k_changes[c],
+                      again, first);
+            int same = kept->ncmd == fresh->ncmd;
+            for (uint32_t i = 0; same && i < kept->ncmd; i++)
+                same = kept->cmd[i].element_id == fresh->cmd[i].element_id &&
+                       memcmp(kept->cmd[i].bounds, fresh->cmd[i].bounds, sizeof(kept->cmd[i].bounds)) == 0;
+            CHECK(same, "kept notes, another %s (%s): not as laid out anew", k_changes[c], launch ? "launch notice" : "toast");
+        }
+    }
+    ace_ui_notes_destroy(notes);
+    nk_ui_destroy(anew);
+    nk_ui_destroy(ui);
+}
+
 /* ---- gpu ------------------------------------------------------------------------------------- */
 
 typedef struct {
@@ -1869,6 +2158,12 @@ static void barrier(VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkA
 
 /* What the last present says became of its open dialog (ace_ui_record, #3507, #5931). */
 static DialogUiReport s_dialog_report;
+/* A list of another AceUi's, recorded after the pass in the same present, as the menu over a running
+ * game is (#5853), and whether it drew. NULL: none. */
+static AceUi *s_over_ui;
+static const NkUiDrawList *s_over_list;
+static float s_over_density;
+static int s_over_drew;
 
 /* One present: clear to the "game frame" colour, the pass, read back. Returns the pass's result. */
 static int present(AceUi *ui, const AceUiFrame *f, int w, int h, uint32_t slot) {
@@ -1894,6 +2189,7 @@ static int present(AceUi *ui, const AceUiFrame *f, int w, int h, uint32_t slot) 
     t.image_index = 0;
     t.swapchain_gen = 1;
     int drew = ace_ui_record(ui, &t, f, &s_dialog_report, NULL);
+    s_over_drew = s_over_ui ? ace_ui_record_list(s_over_ui, &t, s_over_list, s_over_density) : 0;
     barrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2023,6 +2319,21 @@ static NkUiTtf *fonts_open(const char *root) {
 static int box_inside(const int inner[4], const int outer[4]) {
     return inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] &&
            inner[3] <= outer[3];
+}
+
+/* With the block glyphs, whose runs are wider than any font's here, and the launcher's fonts. */
+static void cell_notes_beside_touch_pad(const char *fonts_root) {
+    notes_beside_touch_pad(&k_shaped);
+#if defined(NK_UI_WITH_SDL_TTF)
+    NkUiTtf *ttf = fonts_root ? fonts_open(fonts_root) : NULL;
+    if (ttf) {
+        NkUiTextBackend ttf_text = nk_ui_ttf_backend(ttf);
+        notes_beside_touch_pad(&ttf_text);
+        nk_ui_ttf_destroy(ttf);
+    }
+#else
+    (void)fonts_root;
+#endif
 }
 
 #if !defined(ACE_UI_SELFTEST_S1)
@@ -2667,6 +2978,16 @@ static void cell_gpu_touch_pad(const char *dir, const NkUiTextBackend *text) {
                 touch_pad_picture(ui, text, c,
                                   NK_PSP_BTN_CROSS_BIT | NK_PSP_BTN_UP_BIT | NK_PSP_BTN_START_BIT,
                                   220, 40, "_held", frame_colour, dir);
+            if (k == 1) {
+                NkTouchPadView view;
+                AceUiFrame f = frame_notes(c, &view, NOTE_ALL_TOAST);
+                char path[600];
+                CHECK(present(ui, &f, c->w, c->h, 0) == 1, "the notes beside the pad did not draw");
+                check_outside(text, &f, c->w, c->h, frame_colour, "notes beside the pad");
+                snprintf(path, sizeof(path), "%s%sace_ui_selftest_touch_notes.ppm", dir ? dir : "", dir ? "/" : "");
+                write_ppm(path, c->w, c->h);
+                printf("ace-ui-selftest: the notes beside the touch pad written to %s\n", path);
+            }
             ace_ui_destroy(ui);
         }
         gpu_close();
@@ -2751,6 +3072,44 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
         snprintf(path, sizeof(path), "%s%sace_ui_selftest.ppm", dir ? dir : "", dir ? "/" : "");
         write_ppm(path, w, h);
         printf("ace-ui-selftest: gpu frame written to %s\n", path);
+        /* The menu over a running game (#5853): a list laid out elsewhere, drawn by an AceUi of its
+         * own over the first one's frame. Here it is the render notice's chip over the readout's
+         * present: both show, the same list again for the next present too, and no list draws nothing. */
+        {
+            AceUiFrame under, over;
+            memset(&under, 0, sizeof(under));
+            under.pixel_w = w;
+            under.pixel_h = h;
+            under.display_scale = 1.0f;
+            over = under;
+            under.readout = "100%  30 FPS";
+            over.host_notice_head = k_host_head;
+            over.host_notice = k_host_words;
+            NkUiConfig config;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_OVERLAY;
+            config.text = text;
+            NkUi *pages = nk_ui_create(&config);
+            s_over_ui = ace_ui_create(&init, error, sizeof(error));
+            CHECK(pages && s_over_ui, "the menu's own UI: %s", error);
+            if (pages && s_over_ui) {
+                s_over_list = NULL;
+                CHECK(present(ui, &under, w, h, 0) == 1 && !s_over_drew, "no list drew something");
+                CHECK(pixel(w, 24, h - 24) == frame_colour, "no list changed the image");
+                s_over_list = build(pages, &over, &s_over_density);
+                for (int again = 0; again < 2; again++) {
+                    CHECK(present(ui, &under, w, h, 0) == 1 && s_over_drew == 1,
+                          "the list did not draw over the in-game UI (present %d)", again);
+                    CHECK(pixel(w, 22, 22) != frame_colour && pixel(w, 24, h - 24) != frame_colour,
+                          "the present lacks the in-game UI or the list over it (present %d)", again);
+                    CHECK(pixel(w, w / 2, h / 2) == frame_colour, "the list changed the frame outside it");
+                }
+            }
+            ace_ui_destroy(s_over_ui);
+            s_over_ui = NULL;
+            s_over_list = NULL;
+            nk_ui_destroy(pages);
+        }
         /* An authentic run's render notice alone (#2151): its chip covers the bottom left; the
          * rest of the frame, the top corners and the safe area stay the game's. Hidden again,
          * the pass draws nothing and the frame is the game's everywhere. */
@@ -3040,6 +3399,8 @@ int main(int argc, char **argv) {
     cell_dialog_long();
     cell_dialog_chips();
     cell_touch_pad();
+    cell_notes_beside_touch_pad(fonts);
+    cell_notes_kept();
 #if !defined(ACE_UI_SELFTEST_S1)
     cell_notice_every_part(fonts);
     cell_toast_online_refusal(fonts);

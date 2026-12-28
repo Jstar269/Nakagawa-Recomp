@@ -1548,6 +1548,7 @@ static const char *const k_part_wideshape_words[] = {"adaptive", "16:9", "21:9",
 static const int k_part_ffspeed_values[] = {2, 0, 4, 5, 6, 8};
 static const char *const k_part_ffspeed_labels[] = {"2x", "3x", "4x", "5x", "6x", "8x"};
 static const char *const k_part_ffspeed_words[] = {"2", "3", "4", "5", "6", "8"};
+static const char *const k_part_lines_words[] = {"smooth", "off"};
 
 static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"af", "Texture filtering",
@@ -1664,6 +1665,12 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* Presentation speed (#2579, contract 10.15): the guest's clock keeps its own time. */
     {"ffspeed", NK_UI_STR(ADAPTER_FAST_FORWARD_SPEED), NK_UI_STR(ADAPTER_FAST_FORWARD_DESCRIPTION),
      6, k_part_ffspeed_values, k_part_ffspeed_labels, k_part_ffspeed_words, 0, false},
+    /* A guest-visible item (contract 11.3.14): every present commits the frame, its lines included, to
+       guest VRAM. Off by default and in no preset until its "nothing worse" runs exist (11.2 item 4),
+       with its own off switch in the library and each title (item 2). */
+    {"lines", "Smooth lines",
+     "Ace only. Above 1x, slanted lines are drawn without steps. Save pictures show it too.",
+     2, k_part_switch_values, k_part_switch_labels, k_part_lines_words, 0, true},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -1739,6 +1746,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->fullscreen = false;
     settings->launcher_fullscreen = false;
     settings->vsync = true;
+    settings->pause_in_background = false;
     settings->graphics_preset = PLAYER_PRESET_CUSTOM;
     settings->performance_mode = false;
     settings->fps_cap = -1;
@@ -2491,6 +2499,11 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         app->settings.vsync = vsync_val;
     }
 
+    bool background_val = false;
+    if (nk_json_get_bool(nk_json_obj_get(root, "pause_in_background"), &background_val)) {
+        app->settings.pause_in_background = background_val;
+    }
+
     NkJsonNode *fs_node = nk_json_obj_get(root, "fullscreen");
     bool fs_val = false;
     if (fs_node && nk_json_get_bool(fs_node, &fs_val)) {
@@ -3023,6 +3036,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"performance_mode\": %s,\n", app->settings.performance_mode ? "true" : "false");
     fprintf(f, "  \"fps_cap\": %d,\n", app->settings.fps_cap);
     fprintf(f, "  \"vsync\": %s,\n", app->settings.vsync ? "true" : "false");
+    fprintf(f, "  \"pause_in_background\": %s,\n",
+            app->settings.pause_in_background ? "true" : "false");
     fprintf(f, "  \"fullscreen\": %s,\n", app->settings.fullscreen ? "true" : "false");
     fprintf(f, "  \"launcher_fullscreen\": %s,\n",
             app->settings.launcher_fullscreen ? "true" : "false");
@@ -3201,8 +3216,8 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    badge, Finer patches (which changes GE timing, section 11.3.7), Short loads (which changes
    guest timing, section 11.3.10), the fast-forward speed (10.15), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
-   reach the guest and stay off by default, 11.3.3) or 32-bit depth (it reaches the guest and
-   stays off by default, 11.3.12): those stay the library's and each game's own
+   reach the guest and stay off by default, 11.3.3), 32-bit depth (it reaches the guest and
+   stays off by default, 11.3.12) or Smooth lines (the same, 11.3.14): those stay the library's and each game's own
    (sound covers Clean pitched sound and Unclipped sound, 10.22).
    docs/PLAYER_UI_DESIGN.md lists the same values, and test_graphics_presets checks that every
    other part is -1, so a new part needs a choice. */
@@ -3211,7 +3226,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
-    X(WIDE_SHAPE, -1) X(FF_SPEED, -1)
+    X(WIDE_SHAPE, -1) X(FF_SPEED, -1) X(LINES, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -3788,6 +3803,12 @@ void player_app_toggle_vsync(PlayerApp *app) {
     if (!app) return;
     app->settings.vsync = !app->settings.vsync;
     graphics_preset_row_edited(app);
+    maybe_persist_settings(app);
+}
+
+void player_app_toggle_pause_in_background(PlayerApp *app) {
+    if (!app) return;
+    app->settings.pause_in_background = !app->settings.pause_in_background;
     maybe_persist_settings(app);
 }
 
@@ -4684,12 +4705,12 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         /* The upscaler travels as SR_PRESENT_UPSCALE (player_play_present_upscale), which the
            launcher exports for every session; the runtime's SR_ACE line has no such key. Stick,
-           load, depth, ssaa, peak, texpack, pad, shadow, texscale, smart2d and cull come last, in
+           load, depth, ssaa, peak, texpack, pad, shadow, texscale, smart2d, lines and cull come last, in
            the Ace line's own order (src/rt/ace.c), whatever the enum's. */
         if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
-            p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_CULL) continue;
+            p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_LINES || p == PLAYER_PART_CULL) continue;
         /* The fast-forward speed travels as SR_FAST_FORWARD_SPEED (player_play_fast_forward_speed). */
         if (p == PLAYER_PART_FF_SPEED) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
@@ -4778,6 +4799,10 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
                                                    play->part[PLAYER_PART_WIDE_SHAPE]))) {
             return false;
         }
+    }
+    /* Smooth lines are an Ace item (contract 11.3.14): lines=smooth just before cull. */
+    if (play->mode == PLAYER_PLAY_ACE && play->part[PLAYER_PART_LINES] == 1) {
+        if (!launch_line_append_on(out, cap, &used, PLAYER_PART_LINES)) return false;
     }
     if (play->mode == PLAYER_PLAY_ACE && play->part[PLAYER_PART_CULL] == 1) {
         if (!launch_line_append_on(out, cap, &used, PLAYER_PART_CULL)) return false;
@@ -10032,6 +10057,15 @@ void player_launch_work_run(PlayerLaunchWork *work) {
             printf("[PLAYER] %s was built before Picture shape existed: Widescreen follows the "
                    "window. Rebuild the game to use the chosen shape.\n", game->disc_id);
         }
+        if (strstr(session->config.ace_spec, ";lines=") &&
+            !nk_launch_runtime_reads_smooth_lines(session->executable_path)) {
+            /* The same for a game built before smooth lines. */
+            ace.part[PLAYER_PART_LINES] = 0;
+            (void)player_play_launch_line(&ace, session->config.ace_spec,
+                                          sizeof(session->config.ace_spec));
+            printf("[PLAYER] %s was built before Smooth lines existed: its lines are drawn as before. "
+                   "Rebuild the game to use them.\n", game->disc_id);
+        }
         work->play_mode = ace.on ? ace.mode : PLAYER_PLAY_AUTHENTIC;
         if (ace.on && ace.ssaa_lowered) {
             printf("[PLAYER] Supersampling 4x runs at 2x at render scale %dx: 4x anyway is not "
@@ -10994,6 +11028,7 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     config->present_scaling = settings->present_scaling;
     config->fps_cap = settings->fps_cap;
     config->vsync = settings->vsync;
+    config->pause_in_background = settings->pause_in_background;
     config->fullscreen = settings->fullscreen;
     config->master_volume = settings->master_volume;
     config->developer_mode = settings->developer_mode;

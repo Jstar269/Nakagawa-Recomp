@@ -139,6 +139,11 @@ bool nk_launch_runtime_reads_wide_shape(const char *executable_path) {
     return launch_runtime_names(executable_path, "wide" "shape");
 }
 
+/* The runtime's own start line for the part (src/rt/ace.c): the key's name alone is too common a word. */
+bool nk_launch_runtime_reads_smooth_lines(const char *executable_path) {
+    return launch_runtime_names(executable_path, "ACE_MODE: lines " "smooth");
+}
+
 /* <user_data_root>/cheats/cheat.db, the cheat database Settings downloads or imports
    (src/player/cheat_db.h). */
 static bool launch_cheat_database_path(const char *user_data_root, char *out_path, size_t out_size) {
@@ -1717,6 +1722,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.fps_cap = -1;
     session->config.fullscreen = false;
     session->config.vsync = true;
+    session->config.pause_in_background = false;
     session->config.benchmark_mode = false;
     session->config.gui_mode = false;
     session->config.master_volume = 100;
@@ -2933,6 +2939,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         if (authentic) envp[env_count++] = "SR_MOVIE_UPSCALE=off";
     }
     envp[env_count++] = env_vsync;
+    /* Always set, as the display settings are, so an inherited value never pauses a game. */
+    envp[env_count++] = session->config.pause_in_background ? "SR_PAUSE_IN_BACKGROUND=1"
+                                                            : "SR_PAUSE_IN_BACKGROUND=0";
     envp[env_count++] = env_fs;
     envp[env_count++] = env_fullscreen;
     /* A game the player starts needs its window: with no presenter to open one, the runtime

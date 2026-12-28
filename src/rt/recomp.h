@@ -2670,7 +2670,7 @@ int      gui_interactive(void);                  /* 1 when a person is at a real
 int      gui_dialog_host(void);
 /* A short message from the runtime itself, for the person at the window: `head` (a caption)
  * over `text` (one or two sentences), in the top-right toast the player's own messages use, for
- * 3 s. For a refusal the game is told about with a PSP error (a refused save, a protected disc
+ * 3 s from its first shown picture. For a refusal the game is told about with a PSP error (a refused save, a protected disc
  * file that could not be read; #4850, #4948, #4939); the caller's own log line stays the record.
  * Any thread may call it. The SDL3/Vulkan presenter shows it, making the in-game UI on first use;
  * a run that cannot show it (hidden, headless, the GDI or offscreen presenter, no UI) says so in
@@ -2680,6 +2680,14 @@ void     gui_toast(const char *head, const char *text);
  * that would change the game, must not be switched on then (#5841). The refusal is logged by that
  * name and the player is told. 0, with nothing said, otherwise (hle_network.c). */
 int      sr_net_refuses_during_session(const char *what);
+/* 1 while the game is in a room of Online play or Local play, from the moment it asks for one until
+ * it leaves or the lobby is lost: the others would wait for a game that stops (#5853). 0 for a game
+ * that only looks for rooms, and for an ad hoc group with neither feature on. */
+int      sr_net_in_room(void);
+/* 1 once no room can follow the last one: the online session is over, or its lobby is lost. 0 in a
+ * room and between two: a game leaves the lobby's group for the match's by itself, and the others wait
+ * for it there. */
+int      sr_net_rooms_over(void);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2740,13 +2748,15 @@ typedef enum {
     SR_PAUSE_REFUSED_AUTOMATION,
     SR_PAUSE_REFUSED_KEYBOARD,
     SR_PAUSE_REFUSED_DIALOG,      /* the message dialog or the save list is open in the window */
-    SR_PAUSE_REFUSED_STOPPING
+    SR_PAUSE_REFUSED_STOPPING,
+    SR_PAUSE_MENU_OVER_GAME       /* no pause: the menu opened and the game goes on (game_goes_on) */
 } SrPauseVerdict;
 typedef enum {
     SR_PAUSE_SRC_USER = 1,
     SR_PAUSE_SRC_PAD_LOST,
     SR_PAUSE_SRC_SCRIPT,
-    SR_PAUSE_SRC_BACKGROUND
+    SR_PAUSE_SRC_BACKGROUND,
+    SR_PAUSE_SRC_FOCUS_LOST       /* the player went to another window (SR_PAUSE_IN_BACKGROUND) */
 } SrPauseSource;
 /* An interval of host time, [start_ns, end_ns), the app was away (SrPauseHost.take_away_periods). */
 typedef struct SrAwayPeriod {
@@ -2783,6 +2793,19 @@ typedef struct SrPauseHost {
      * supplies only one gets neither called. */
     int (*audio_hold)(void);
     int (*audio_release)(void);
+    /* The menu over a running game (#5853). While game_goes_on answers 1, a person's request and a
+     * lost controller stop nothing: menu_open shows the menu instead (1 when it is open, 0 when it
+     * cannot be shown, which refuses the request), and guest time, sound and the network go on.
+     * menu_frame then follows each of the scheduler's window pumps, about 60 a second while the
+     * game runs; it does nothing while that menu is closed. All three or none. An app in the
+     * background and a scripted pause still stop the game. */
+    int (*game_goes_on)(void);
+    int (*menu_open)(SrPauseSource source);
+    void (*menu_frame)(void);
+    /* 1 while an online session is open (sr_hle_net_online_session): a pause the player going to
+     * another window asked for just before it (SR_PAUSE_SRC_FOCUS_LOST, #5865) is then dropped,
+     * without a menu. NULL: never. */
+    int (*online_session)(void);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the
@@ -2793,6 +2816,10 @@ int          gui_pause_busy_reason(void);
 void         gui_pause_enter(void);
 SrPauseFrame gui_pause_frame(void);
 void         gui_pause_leave(void);
+/* The same menu over a running game (SrPauseHost.menu_open and menu_frame).
+ * menu_frame asks for a pause in the menu's place once sr_net_rooms_over answers 1. */
+int          gui_running_menu_open(SrPauseSource source);
+void         gui_running_menu_frame(void);
 /* A player quit request notifies the guest's registered exit callback (src/rt/hle.c, #1392).
  * sr_exit_request_quit returns 1 while the guest has its bounded window to call
  * sceKernelExitGame, 0 when the player should exit now; sr_exit_request_expired is 1 once that
@@ -2802,6 +2829,10 @@ void         gui_pause_leave(void);
 int      sr_exit_request_quit(void);
 int      sr_exit_request_expired(void);
 int      sr_exit_request_stop_due(void);
+/* 1 while the game has an ad hoc session open over Online play or Local play, in a room, between
+ * two or hosting one: a pause would keep the others waiting or log this player out
+ * (src/rt/hle_network.c). */
+int      sr_hle_net_online_session(void);
 SrPauseVerdict sched_pause_request(SrPauseSource source);
 int      sched_pause_active(void);
 /* The source of the pause requested or open now (the presenter opens on the controller

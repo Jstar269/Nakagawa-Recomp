@@ -95,11 +95,11 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   texture pack rows are the last rows of Picture.
 - **Render scale while you play.** In an Enhanced or Ace game on the Vulkan renderer, pause and open **Settings**:
   **Render scale** changes the internal resolution, 1x to 4x, with no restart. You see it when you resume: the paused
-  picture stays as it was. The game keeps the scale you picked: it starts with it next time, and its Enhanced options
-  page shows it as **Render scale**, where **Library** goes back to the Resolution row's or the graphics preset's. With
-  **Performance mode** on, a game starts at 1x and a scale you pick while you play lasts until you close the game. If
-  the graphics card cannot make the larger pictures, the scale stays as it was and the row says to try a lower one. An
-  Authentic game has no such row
+  picture stays as it was. In a room, where the game goes on behind the menu, you see it at once. The game keeps the
+  scale you picked: it starts with it next time, and its Enhanced options page shows it as **Render scale**, where
+  **Library** goes back to the Resolution row's or the graphics preset's. With **Performance mode** on, a game starts at
+  1x and a scale you pick while you play lasts until you close the game. If the graphics card cannot make the larger
+  pictures, the scale stays as it was and the row says to try a lower one. An Authentic game has no such row
   ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
 - **Loading speed.** Under **Settings > Enhanced > Advanced**, choose **Automatic** to fast-forward through
   detected silent disc loads. You can set it for the library or override it for one game. It works in Enhanced
@@ -217,6 +217,12 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   declared and draws as before. The launch line carries `shadow=soft`. It changes the frames the game can read back
   ([section 11.3.13](ENHANCEMENT_CONTRACT.md#11313-soft-shadows-shadowsoft-not-yet-admitted)); the rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1023-soft-shadows).
+- **Smooth lines.** A part of Ace only, off by default and in no graphics preset: Settings > Enhanced offers it as
+  **Smooth lines** (On or Off), for the library or for one game. At a render scale above 1x it draws a slanted line as
+  one straight strip, one PSP pixel wide, instead of a stair of squares; horizontal and vertical lines stay as they are.
+  The launch line carries `lines=smooth`. It changes the frames the game can read back
+  ([section 11.3.14](ENHANCEMENT_CONTRACT.md#11314-smooth-lines-linessmooth)); the rules are in
+  [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1027-smooth-lines-linessmooth).
 - **Unclipped sound.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
   offers it as **Unclipped sound** (On or Off), for the library or for one game, and the launch line carries it as
   `peak=limit`. Some games add up more sound than the PSP's 16-bit mix can hold, and the PSP cuts the peaks off;

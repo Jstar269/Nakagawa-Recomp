@@ -195,6 +195,7 @@ struct NkUi {
     NkUiId container_ids[64];   /* the open containers, outermost first */
     float wheel_notches;
     float stick_push;           /* the right stick's last NK_UI_EV_SCROLL */
+    NkUiNavDir move_ended;      /* this frame's up or down move that found no control */
     bool scroll_moving;
     /* The laid containers the player's wheel, stick, drag or a drag's momentum moved in this
        frame's nk_ui_begin (nk_ui_scrolled_by_player). */
@@ -396,6 +397,9 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             if (focused != 0u) {
                 nk_ui_bind_activations(ui, i, focused);
                 ui->focused = focused;
+                ui->move_ended = NK_UI_DIR_NONE;
+            } else if (event->dir == NK_UI_DIR_UP || event->dir == NK_UI_DIR_DOWN) {
+                ui->move_ended = event->dir;
             }
             nk_ui_consume_event(ui, i);
         } else if (event->type == NK_UI_EV_CYCLE) {
@@ -879,6 +883,7 @@ void nk_ui_begin(NkUi *ui, double now_s) {
         ui->event_count = first_spatial;
     }
     ui->pointer_sent = false;
+    ui->move_ended = NK_UI_DIR_NONE;
     nk_ui_update_focus_from_events(ui);
     now_s = isfinite(now_s) ? now_s : NK_UI_STILL_TIME_S;
     /* Clay's time-based layout and scrolling advance by the time since the last
@@ -1980,6 +1985,10 @@ void nk_ui_focus_ring(NkUi *ui, NkUiId id, float corner_radius) {
     }
 }
 
+void nk_ui_last_frame_unseen(NkUi *ui) {
+    if (ui != NULL) ++ui->ring_generation; /* a new ring, which Clay shows at once */
+}
+
 const NkUiTheme *nk_ui_theme(const NkUi *ui) {
     return ui != NULL ? &ui->theme : nk_ui_theme_n1();
 }
@@ -2820,6 +2829,10 @@ double nk_ui_wait_s(const NkUi *ui, double now_s, double idle_s) {
         wait = wake - now_s;
     }
     return wait < 0.0 ? 0.0 : wait < idle_s ? wait : idle_s;
+}
+
+NkUiNavDir nk_ui_move_ended(const NkUi *ui) {
+    return ui != NULL ? ui->move_ended : NK_UI_DIR_NONE;
 }
 
 NkUiId nk_ui_focused(const NkUi *ui) {

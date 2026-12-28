@@ -1009,6 +1009,10 @@ have_image:;
         s_driver_pause_host.enter = gui_pause_enter;
         s_driver_pause_host.frame = gui_pause_frame;
         s_driver_pause_host.leave = gui_pause_leave;
+        s_driver_pause_host.game_goes_on = sr_net_in_room;   /* the menu over the running game (#5853) */
+        s_driver_pause_host.menu_open = gui_running_menu_open;
+        s_driver_pause_host.menu_frame = gui_running_menu_frame;
+        s_driver_pause_host.online_session = sr_hle_net_online_session;
 #ifdef SR_SDL3VK
         s_driver_pause_host.backgrounded = sdl3vk_app_backgrounded;
         s_driver_pause_host.drain = gui_pump;

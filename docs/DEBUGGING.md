@@ -69,6 +69,19 @@ elsewhere). An owed wait is an update that reached its wait a period or more aft
 follows, whatever made it late; the existing `PERF_ATTRIB vblank_late` lines say which phase the
 late latches were in. Nothing here changes when a VBLANK is delivered.
 
+In a run with a 60 FPS game logic package a second line, `PERF_UPDATE_WAITS` (#4656), counts the
+logic updates by the first VBLANK wait that blocked in each. `on_time` waited for the VBLANK after its
+boundary. `overrun` had crossed a VBLANK the game had already been handed, so its own work was too
+long; `owed` had crossed one that was due but that only the wait itself delivered; `both` had crossed
+some of each. The last three waited for another VBLANK although one had come. `no_wait`
+reached the next update with no wait that blocked (`vblank_wait_test_first` skipped it, or it was
+refused), and `owed_multi` counts the updates of `owed` and `both` whose wait delivered two or more.
+`updates` is the sum of the first five. The line comes once a second (`scope=second`), at the end of
+each route window (`scope=window-<n>`, see [the route windows](#route-load-windows-and-same-run-ab-2574))
+and at the end of the run (`scope=run`). For the count of one match, give the route's steps that
+begin and end the match as a window. A pause or fast forward inside a window moves the VBLANKs under
+the updates, so leave both out of it.
+
 The CSV's `fps` and `present_submits` columns count presents, re-presents of one finished frame
 included. `new_frames` counts new game frames as the overlay does: a present of a framebuffer other
 than the previous present's, or of one the GE drew to (a clear-only draw counts), blitted into or the
@@ -1191,8 +1204,8 @@ for the drawing), and a person answers them:
   successfully, and input from before that is discarded. A message too long for the window is
   drawn smaller, down to the size of the controls line, and then scrolls with Up, Down and the
   left stick; "More below" says that more follows, and Yes and No stay in view. Yes is taken only
-  once the end was shown: until then Cross on Yes moves on. No and Circle always answer. A question
-  without text shows its two buttons. In a small window the readout, the notices and, last, the
+  once the end was shown: until then Cross on Yes moves on. No, Circle and Cross on OK always
+  answer. A question without text shows its two buttons. In a small window the readout, the notices and, last, the
   cheats marker give way to the question.
 - **A dialog that cannot be shown.** When the display works but the window is too small for the
   dialog, or the UI fonts cannot draw one of a question's characters, that dialog alone is closed:
@@ -1210,8 +1223,9 @@ for the drawing), and a person answers them:
   chooses it, as a tap opens a game in the launcher; an overwrite or a delete is still asked about.
   A tap acts as the finger lifts from the thing it went down on, on the picture in the window: a
   finger that slid off, or was down before that picture, does nothing, and nor does a tap beside. A
-  drag scrolls a list longer than the rows shown, and the cursor stays among the rows shown. A mouse
-  click answers nothing.
+  drag scrolls a list longer than the rows shown, and the cursor stays among the rows shown. A drag on
+  the text of a message that scrolls moves it up and down, and a tap on OK or Yes moves on to its end
+  before it answers. A mouse click answers nothing.
 - **A choice acts on the list as it was shown.** If the game rewrites its parameter block or
   its save list while the list is open, the dialog finishes cancelled and nothing is loaded,
   saved or deleted; stderr names it. A cancel is always a cancel.
@@ -2124,6 +2138,7 @@ scan: they are excluded from `presenting` and never counted as a stall.
 | `SR_VIDEOREC_FFMPEG=PATH` | Absolute path of the FFmpeg a recording uses; default: the first absolute `PATH` entry that holds it |
 | `SR_DEVELOPER_MODE=0\|1` | Developer mode (the launcher exports its setting): `F3`'s profile HUD and the pause menu's VRAM viewer and Profile page |
 | `SR_REDUCE_MOTION=on\|off\|system` | The launcher's Reduce motion choice (it always exports one): `on` makes the pause overlay's transitions cuts, `off` lets them ease, and `system` (the launcher's Automatic), unset or anything else follows Windows' Animation effects as the overlay draws. On Android the launcher sends `on` or `off` for Automatic too, from Remove animations as the game starts |
+| `SR_PAUSE_IN_BACKGROUND=0\|1` | The launcher's Pause in background setting (it always exports one): `1` opens the pause menu once the player has been in another window for 400 ms. Never while the game has an Online or Local play session open (in a room or between two); it opens when that ends if the player is still away. Never in an automated, recorded or hidden-window run, or on Android; default: off |
 | `SR_NOVBPACE=0\|1` | Vblank pacing mode: unset, empty, or "0" = paced (default); "1" = turbo. Any other value fails closed at startup |
 | `SR_DETERMINISTIC_CLOCK=0\|1` | Guest time as a function of the guest's work, never the host clock (#2037). `1` = on; unset, empty or `0` = off. `1` with `SR_NOVBPACE=0`, or any other value, fails closed at startup |
 | `SR_DETERMINISTIC_SLICE_US=N` | Guest microseconds the deterministic clock charges per scheduler boundary: 1..100000, default 100 |
@@ -3278,10 +3293,11 @@ retail title is private: keep it out of the repository and every upload.
    could not be made for want of memory: the same chip then says "Out of graphics memory" once per run, and the run
    prints `RENDER_NOTICE: gpu_memory is shown over the picture until hidden` (#3783).
    The runtime also says some refusals the game is told about only by a PSP error (a refused save, a protected
-   disc file it could not read) in a short message in the game window's top-right toast, for 3 s (`gui_toast`,
-   #4850, #4948, #4939). Each prints `TOAST: shown: <caption>: <text>`, or
-   `TOAST: not shown (<reason>): <caption>: <text>` in a window that draws no in-game message (GDI, offscreen) or
-   cannot make the in-game UI.
+   disc file it could not read) in a short message in the game window's top-right toast, for 3 s from its first shown
+   picture (`gui_toast`, #4850, #4948, #4939, #5925). Each prints `TOAST: shown: <caption>: <text>`, or
+   `TOAST: not shown (<reason>): <caption>: <text>` in a window that draws no in-game message (GDI, offscreen),
+   cannot make the in-game UI or drew it in none of 600 presents. A message that a game's own dialog leaves no room
+   waits until that dialog closes.
 5. Check what the GPU renderer hands to the software rasterizer: while the GPU GE runs, `gegpu_fallback_counts`
    counts each primitive drawn by `ge.c` instead, and each synchronous readback that took, by reason, always.
    After each accepted present `gui_present` steps the rule in `src/core/nk_shared_helpers.h`

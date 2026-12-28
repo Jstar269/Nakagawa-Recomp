@@ -678,6 +678,10 @@ NkUiId nk_ui_focused(const NkUi *ui);
    row would leave the pointer and lose its click, and a drag would be pulled back. Focus that
    nk_ui_focus gives while a control is held down is scrolled into view at the release too. */
 bool nk_ui_pointer_held(const NkUi *ui);
+/* The up or down move of this frame's nk_ui_begin that found no control that way, else
+   NK_UI_DIR_NONE. A card whose words scroll above its buttons scrolls by it, so the arrow keys
+   and a D-pad reach them too, not only the wheel, a drag and the right stick (#6056). */
+NkUiNavDir nk_ui_move_ended(const NkUi *ui);
 /* Whether something floats over rect (logical px) in the last frame: it declared a modal card
    (nk_ui_begin_modal), or an overlay (nk_ui_begin_overlay) laid out over any part of rect.
    Read after nk_ui_end. */
@@ -686,6 +690,9 @@ bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect);
    (nk_ui_scroll_in_motion) and none waits for the next frame to bring the focus into view
    (a move, or a layout that moved the focused control). Read after nk_ui_end. */
 bool nk_ui_scroll_settled(const NkUi *ui);
+/* The host shows the next frame in place of the last one. The focus ring is then drawn where that one
+   puts it: it does not glide there from a place nobody saw. */
+void nk_ui_last_frame_unseen(NkUi *ui);
 /* Focuses control id. Id 0 drops the focus, and what the active scope
    remembers, so the frame ends on the scope's default control. The control is
    brought into view, except on a page that is opening (nk_ui_open_page). */

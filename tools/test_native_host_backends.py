@@ -1187,15 +1187,66 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;\n            return 1;", notice,
                       "notice failure fallback does not clear the menu layer to transparent and go on")
 
-        enter = _function_body(gui, "void gui_pause_enter(void) {")
-        create = enter.index("nk_overlay_host_create(")
-        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", enter[create:enter.index(";", create)])
+        # Both menus load the pages in one place: the pause, and the menu over a running game (#5853).
+        load = _function_body(gui, "static void gui_pause_pages_load(void) {")
+        create = load.index("nk_overlay_host_create(")
+        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", load[create:load.index(";", create)])
+        self.assertIn("gui_pause_pages_load();", _function_body(gui, "void gui_pause_enter(void) {"))
+        self.assertEqual(gui.count("    gui_pause_pages_load();\n"), 2)
 
         route = _function_body(gui, "static void gui_pause_input(const void *event, void *user) {")
         opened = route.index("if (nk_overlay_host_is_open(s_pause_host)) {")
         after_host = route.index("        return;\n    }\n", opened)
         self.assertIn("if (pause_bare_key_resumes(ev, nk_overlay_confirm_east())) s_pause_resume = 1;",
                       route[after_host:])
+
+    def test_both_pause_menus_show_every_row_of_the_page_model(self) -> None:
+        """The pause and the menu over a running game (#5853) show what gui_pause_model gives them.
+
+        No self-test builds that function, and a row whose lines a merge of gui.c drops is gone from
+        both menus without an error. So every field of NkOverlayModel is set there, once, but for those
+        the page host sets itself, and both menus take the model from there.
+        MUTANT: drop one model.render_scale line -- the first check names the field.
+        """
+        rt = ROOT / "src" / "rt"
+
+        def code(*parts: str) -> str:
+            text = rt.joinpath(*parts).read_text(encoding="utf-8")
+            return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+
+        header, host, gui = code("overlay", "nk_overlay.h"), code("overlay", "overlay_host.c"), code("gui.c")
+        end = header.index("} NkOverlayModel;")
+        members = header[header.rindex("typedef struct", 0, end):end].partition("{")[2]
+        fields = re.findall(r"(\w+)\s*(?:\[[^\]]*\]\s*)?;", members)
+        self.assertIn("render_scale", fields)
+        self.assertEqual(len(fields), members.count(";"), "a field of NkOverlayModel is not read here")
+
+        model = _function_body(gui, "static NkOverlayModel gui_pause_model(void) {")
+        for field in fields:
+            if re.search(rf"\bmodel->{field} = ", host):
+                continue   # the page host's own: the layout's size, and whether a pad is connected
+            with self.subTest(field=field):
+                given = re.findall(rf"\bmodel\.{field} = |&model\.{field}\b", model)
+                self.assertEqual(len(given), 1, f"gui_pause_model must set {field} once")
+        # What says that the game runs on (#5853), and the Render scale row (#3391): the scale in force, a
+        # refused change's note, and who keeps it.
+        for line in ("model.running = s_running_menu != 0;",
+                     "model.render_scale = gegpu_render_scale_row();",
+                     "model.render_scale_note = s_pause_render_scale_note;",
+                     "model.render_scale_saved = gui_pause_render_scale_saved();"):
+            self.assertIn(line, model)
+
+        for menu, head, show in (
+            ("the pause", "static int gui_pause_compose(int w, int h, int rgba) {", "nk_overlay_host_draw("),
+            ("the menu over a running game", "static const NkUiDrawList *gui_running_pages_build(float *density) {",
+             "nk_overlay_host_build("),
+        ):
+            with self.subTest(menu=menu):
+                pages = gui[gui.index(head):]
+                pages = pages[:pages.index("\n}\n")]
+                shown = pages.index(show)
+                self.assertIn("model = gui_pause_model();", pages[:shown])
+                self.assertIn("&model", pages[shown:pages.index(";", shown)])
 
 
 class NativeHostSetupGuardTests(unittest.TestCase):

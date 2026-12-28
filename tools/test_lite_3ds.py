@@ -4,6 +4,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,28 @@ import hle_sources  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = shutil.which("gcc")
+
+
+def _code(path: str) -> str:
+    """The file's C code without comments and string literals."""
+    text = (ROOT / path).read_text(encoding="utf-8")
+    return re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"', " ", text, flags=re.S)
+
+
+class LiteLinkTests(unittest.TestCase):
+    def test_presenter_defines_every_gui_function_the_driver_uses(self) -> None:
+        """mk/lite_3ds.mk links driver.c with lite_present.c in place of gui.c, and no hosted
+        job builds that link."""
+        recipe = (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
+        self.assertIn("src/platform/n3ds/lite_present.c", recipe)
+        self.assertNotIn("src/rt/gui.c", recipe)
+        driver = _code("src/rt/driver.c")
+        variables = set(re.findall(r"\b(gui_\w+)\s*=[^=]", driver))
+        used = set(re.findall(r"\bgui_\w+", driver)) - variables
+        defined = set(re.findall(r"^(?!static\b)[A-Za-z_][\w \t*]*?\b(gui_\w+)\([^;{}]*\)\s*\{",
+                                 _code("src/platform/n3ds/lite_present.c"), flags=re.M))
+        self.assertIn("gui_init", used)
+        self.assertEqual(sorted(used - defined), [], "undefined in the New 3DS link")
 
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")

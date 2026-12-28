@@ -94,7 +94,8 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 Fonts are SIL OFL 1.1 files in `assets/fonts/ui/`, registered in eight slots (`NK_UI_FONT_*`); every face falls
 back to Geist and then Noto Sans JP. Noto Sans JP, most of the set's bytes, is read only when a text first holds a
 character no face already read has (`nk_ui_ttf_add_font_deferred`, #4027); that text waits for it, so it draws with
-the face from its first frame, and a library of Latin names never reads it. Sizes are logical px; tracking is CSS
+the face from its first frame, and a library of Latin names never reads it. When its first copy cannot be read then,
+the next folder's is (#5934). Sizes are logical px; tracking is CSS
 letter-spacing (it follows every character).
 
 | Role (`NK_UI_TYPE_*`) | Face | Size / line | Tracking | Use |
@@ -1009,9 +1010,12 @@ switch colours and draws the 4 px white focus ring between 2 px black keylines. 
 Choices with more states, including Automatic, keep their buttons.
 
 The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fullscreen, Scaling, Play mode,
-Auto save backups (Off or 1–20 backups per game) and Performance mode. LAUNCHER AND SOUND contains Game volume, Launcher
-fullscreen, Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page
-music, then the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
+Auto save backups (Off or 1–20 backups per game), Performance mode and Pause in background (#5865,
+`pause_in_background` in `settings.json`, off by default, not shown on Android). The last opens the pause menu when the
+player goes to another window, one on a second screen included, but never while the game is in an Online or Local
+play session, in a room or looking for one; when that ends and the player is still away, it opens then. LAUNCHER AND SOUND contains Game volume, Launcher fullscreen,
+Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page music, then
+the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
 (see [network use](SETUP.md#network-use)). Left and Right go to the row beside in the other card, which each
 row names (`nk_ui_focus_beside`): a name that wraps at a larger text size sets the two cards' rows unevenly, and
 the page may have scrolled that row out of view, yet the move never lands on the row above or on the top bar.
@@ -1054,8 +1058,8 @@ PICTURE contains TEXTURE FILTERING; WIDESCREEN; SHARPER ENLARGING; TEXTURE PACK;
 SMOOTH FAR TEXTURES; TEXTURE SCALING; SMART 2D FILTER; 32-BIT DEPTH; CRISP SYSTEM TEXT. MOTION contains SMOOTH MOTION and the
 existing global FRAME PACING control. SOUND contains CLEAN PITCHED SOUND and UNCLIPPED SOUND. CONTROLS contains
 STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT and GAME BADGE. ADVANCED contains FINER PATCHES, WIDER CULLING,
-LOADING SPEED, LATE PAD SAMPLING, SOFT SHADOWS and FAST FORWARD SPEED (2X, 3X, 4X, 5X, 6X and 8X; 3X in a new file, so
-it has no Off). Loading speed offers Automatic, Short waits (Ace) and Off.
+LOADING SPEED, LATE PAD SAMPLING, SOFT SHADOWS, FAST FORWARD SPEED (2X, 3X, 4X, 5X, 6X and 8X; 3X in a new file, so
+it has no Off) and SMOOTH LINES. Loading speed offers Automatic, Short waits (Ace) and Off.
 Automatic works in Enhanced or Ace without an Ace package. Older game packages need rebuilding to use Automatic.
 Short waits requires Ace and a package with declared loading waits. On the page of a game in Ace, WIDER CULLING and
 SOFT SHADOWS stay listed when that game's own package has none, and the row's sentence says so (#4964). On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
@@ -1159,7 +1163,7 @@ second draw of each render op and its GPU memory stay off unless asked for. Wher
 1, the normal scaling filter stays, as for the part. `fsr1-selftest` reports the pass's cost at each of these sizes
 (`docs/SETUP.md`). No preset sets frame pacing, the play mode, SMOOTH MOTION, WIDESCREEN, TEXTURE FILTERING, CLEAN
 PITCHED SOUND, FINER PATCHES, STICK DEAD ZONE, LOADING SPEED, WIDER CULLING, LATE PAD SAMPLING, SOFT SHADOWS, UNCLIPPED
-SOUND, TEXTURE SCALING, the SMART 2D FILTER, 32-BIT DEPTH, the SPEED READOUT or
+SOUND, TEXTURE SCALING, the SMART 2D FILTER, 32-BIT DEPTH, SMOOTH LINES, the SPEED READOUT or
 the GAME BADGE: they change timing, framing, input, sound, guest-visible output or the HUD, or have no measured cost on
 low-end GPUs, so they stay the library's and each game's. FULL 32-BIT COLOUR stays out of every preset but ULTRA for
 the same reason: its cost (a second draw of each render op and the twin's GPU memory) is not measured on any GPU, so
@@ -1413,7 +1417,9 @@ step says the privacy promise once. The left rail below is a design that is not 
   `line_strong` edge, radius 16, 26/28/22 px padding, 14 px gap.
 - The card (`nk_ui_dialog_begin`, also every flow card and the in-game overlay's) is a Clay floating element,
   centred on the area it opens in: it moves nothing on the page, draws over it, and takes the pointer, so nothing
-  under it is hovered or clicked (`test_modal_card_floats`).
+  under it is hovered or clicked (`test_modal_card_floats`). Held to less than 260 px of height, it takes 14 px
+  above and 12 px below its content and an 8 px gap instead (`nk_ui_dialog_space`), so the room goes to the words and
+  the buttons.
 - Order: a status eyebrow in its colour with marker ("▲ CONTROLLER DISCONNECTED · GAME PAUSED"), a `TITLE` that says
   what happened in plain words, a `BODY` `muted` paragraph that says what to do, an optional detail box (ground
   fill, `line`, radius 10, `DATA` lines for paths or codes), then the button row: the recommended action first as
@@ -1430,6 +1436,14 @@ step says the privacy promise once. The left rail below is a design that is not 
 Drawn by the runtime over the frozen game frame under the `scrim` while the game is paused
 (`src/rt/overlay/`, hosted by the pause presenter in `src/rt/gui.c`). No top bar and no waves: one card centred
 16 px from the edges, and the prompt bar along the bottom. The card is the error dialog's (`nk_ui_dialog_begin`).
+
+A game's window opens at 960 x 544 pixels, which is 480 x 272 logical px at a 200 % display scale, so every page must
+work there with a keyboard or a pad's D-pad alone (#6056). A page taller than its card scrolls, never shrinks its text. On a page
+that is read (Controls, Profile and the two dialogs) the buttons stay in view under what scrolls, and an up or down
+move that finds no button scrolls it; the prompt bar then says SCROLL on the first two. Another page opens at its
+top, already scrolled to its focus in its first picture. `test_a_small_window_reaches_everything` in
+`tests/native/test_overlay_screens.c` walks every page at 100, 150 and 200 % and requires each text whole at some step
+and the control in focus whole at every step.
 
 - Menu (480 px card): `GAME PAUSED` eyebrow in `muted`, the game's name in `TITLE` (two lines at most, else
   "Paused"), the disc ID in `DATA` `muted`, then a full-width column of buttons: RESUME (primary, 52 px, the
@@ -1448,11 +1462,13 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
   Vulkan renderer; its description says what it saves, or why the last start was refused, and while it is on how
   many files it has saved, why it stopped when it did, and how many textures that change every frame it no longer
   saves. A `FOOTNOTE` says the changes apply now and last until the game closes; the player's Settings keep the
-  saved values. BACK. With all seven rows in a 960 x 600 window BACK starts below the card's edge; focusing it scrolls
+  saved values. A description takes as many lines as it needs; in a card narrower than 580 px inside, it goes under
+  the label and the control, across the row. BACK. With all seven rows in a 960 x 600 window BACK starts below the card's edge; focusing it scrolls
   to it, and Esc goes back from any row.
-- Controls (640 px, or 880 px in two side-by-side tables when the window is under 720 px high and there are more
-  than six rows): a PSP / KEYBOARD / CONTROLLER header in `EYEBROW` and 38 px rows (34 px when split) with `line`
-  dividers; an unbound control shows an em dash. The rows describe the mapping in force: the window's own key
+- Controls (640 px, or 880 px in two side-by-side tables when the window is under 720 px high, there are more
+  than six rows and each binding's cell keeps 120 px): a PSP / KEYBOARD / CONTROLLER header in `EYEBROW` and 38 px rows
+  (34 px in a window under 720 px high, 26 px in a card under 260 px, which leaves out the title the eyebrow already
+  gives) with `line` dividers; a binding longer than its cell goes on in the next line, and an unbound control shows an em dash. The rows describe the mapping in force: the window's own key
   table and the input profile, with the pad's buttons named for its family (A, B, X, Y and LB for an Xbox-style
   pad, Cross and L1 for a PlayStation-style one, the position for an unknown pad), the prompt bar's rule. A
   `FOOTNOTE` points at the player's Settings for remapping. BACK.
@@ -1467,6 +1483,11 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
   in progress the dialog says so ("The game is saving") and offers RESUME and BACK only.
 - Controller disconnected (560 px): `▲ CONTROLLER DISCONNECTED · GAME PAUSED` in `warning` and what to do; once a
   pad is back, `● CONTROLLER CONNECTED · GAME PAUSED` in `ready`. RESUME (primary) and PAUSE MENU.
+- In a room of Online play or Local play the game goes on behind these pages (#5853). They lie over its moving
+  picture, under the same `scrim`, and say `GAME STILL RUNNING` instead of `GAME PAUSED`. RESUME is BACK TO GAME,
+  PAUSE MENU is MENU, and the menu's prompt bar says "The game keeps running while you're in a room." (at the end of
+  the card, where the bar has no room for it). An entry that
+  needs a paused game is disabled and says so in its label: `VRAM VIEWER · NOT IN A ROOM`.
 - Input: Esc and the pad's east face button go back a page and resume from the menu; F1 and the pad's Start
   resume from any page. Guide resumes from anywhere. The back action on the controller dialog goes to the menu,
   never into the game. The east face button here is not the controller's physical Back/View button.
@@ -1662,14 +1683,14 @@ The gates:
    1280 x 800, 1920 x 1200 at 150% and 960 x 600, from synthetic fixture titles only. Compare them with the
    design boards before review.
 4. The in-game overlay's pages have their own gates: `mingw32-make nk-ui-overlay-screens-selftest` (flow, focus,
-   fit at those three sizes, and `tests/fixtures/nk_ui/overlay.golden`; rewrite it with
+   fit at those three sizes and at 960 x 544 at 100, 150 and 200%, and `tests/fixtures/nk_ui/overlay.golden`; rewrite it with
    `build/test_overlay_screens --write-goldens`) and `mingw32-make nk-ui-overlay-host-selftest` (the runtime host on
    SDL3_ttf, the bundled fonts and real key events). `mingw32-make nk-ui-overlay-screens-capture
-   NK_UI_CAPTURE_DIR=<dir>` saves every overlay page, the developer pages included, at those three sizes, drawn as
+   NK_UI_CAPTURE_DIR=<dir>` saves every overlay page, the developer pages included, at all six, drawn as
    the overlay host draws them, for review by eye.
    - The Controls page lays its rows out in two tables side by side on a window under 720 px tall, so all ten
-     show at once. One scrolling list would hide rows that a controller reaches only by focusing them, and the
-     rows are read, not chosen.
+     show at once. A window too narrow for both shows one, which up and down scroll: the rows are read, not chosen, so
+     none takes the focus.
 
 ## Loose ends in the code
 

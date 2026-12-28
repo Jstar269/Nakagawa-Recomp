@@ -130,7 +130,8 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_SMART2D] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_DEPTH] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_WIDE_SHAPE] = ENHANCED_WORDS(k_enhanced_wideshape_labels),
-    [PLAYER_PART_FF_SPEED] = ENHANCED_WORDS(k_enhanced_ffspeed_labels)};
+    [PLAYER_PART_FF_SPEED] = ENHANCED_WORDS(k_enhanced_ffspeed_labels),
+    [PLAYER_PART_LINES] = ENHANCED_WORDS(k_enhanced_switch_labels)};
 #undef ENHANCED_WORDS
 /* The most words any part has, for the stays-put test's steps. */
 enum { ENHANCED_MAX_WORDS = 6 };
@@ -841,7 +842,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             settings.enhanced_rows[i].tag =
                 part == PLAYER_PART_CULL || part == PLAYER_PART_STICK ||
                 part == PLAYER_PART_PAD ||
-                part == PLAYER_PART_SHADOW ? "Ace only" : NULL;
+                part == PLAYER_PART_SHADOW || part == PLAYER_PART_LINES ? "Ace only" : NULL;
             /* As player_enhanced_part_experimental names them (test_player_state.c pins it). */
             settings.enhanced_rows[i].experimental =
                 part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
@@ -5301,9 +5302,9 @@ static const struct {
     {"SOUND", 2, {PLAYER_PART_SAS, PLAYER_PART_PEAK}},
     {"CONTROLS", 1, {PLAYER_PART_STICK}},
     {"ON-SCREEN", 2, {PLAYER_PART_READOUT, PLAYER_PART_NOTICE}},
-    {"ADVANCED", 6,
+    {"ADVANCED", 7,
      {PLAYER_PART_TESS, PLAYER_PART_CULL, PLAYER_PART_LOAD, PLAYER_PART_PAD,
-      PLAYER_PART_SHADOW, PLAYER_PART_FF_SPEED}}};
+      PLAYER_PART_SHADOW, PLAYER_PART_FF_SPEED, PLAYER_PART_LINES}}};
 
 /* The tab a part is on, by that table; -1 for a part on none. */
 static int enhanced_tab_of(int part) {
@@ -5778,6 +5779,8 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN, "minus lowers the automatic save backup count"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP,
          PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, "plus raises the automatic save backup count"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND,
+         PLAYER_UI_SETTINGS_TOGGLE_PAUSE_IN_BACKGROUND, "Pause in background is turned on and off"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER,
          PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER, "Open data folder shows the data folder"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_OPEN_LOGS, PLAYER_UI_SETTINGS_OPEN_LOGS,
@@ -6241,7 +6244,9 @@ static void test_settings_pages(void) {
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_SMART2D) == 0x4687u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_DEPTH) == 0x4688u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_WIDE_SHAPE) == 0x4689u &&
-              PLAYER_PART_COUNT >= 23,
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FF_SPEED) == 0x468Au &&
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LINES) == 0x468Bu &&
+              PLAYER_PART_COUNT >= 25,
           "the part rows' ids: 13 in the first range, the rest in the second, in part order");
     /* Every part's row, on the tab that shows it: the select button steps the part, Left and
        Right set the value before and after the one marked, and a click on a value sets that
@@ -15563,12 +15568,13 @@ static void test_settings_main_opens_at_top(int w, int h, int pct) {
    name that wraps at a larger text size (and sets the two cards' rows unevenly) never
    sends a move to the row above or below: from Scaling, Right is Menu sounds and Left comes
    back to Scaling. */
-static NkUiId settings_main_move(int w, int h, int pct, NkUiId from, NkUiNavDir dir) {
+static NkUiId settings_main_move_on(bool android, int w, int h, int pct, NkUiId from, NkUiNavDir dir) {
     NkUiTextBackend text = screen_test_text_backend();
     PlayerUiSettingsModel model;
     NkUi *ui = settings_main_ui(w, h, pct, &model, &text, NULL);
     NkUiId to = 0u;
     if (!ui) return 0u;
+    if (android) model.host = NK_HOST_ANDROID;
     nk_ui_focus(ui, from);
     for (int frame = 0; frame < 2; ++frame) {
         nk_ui_begin(ui, 0.0);
@@ -15584,21 +15590,32 @@ static NkUiId settings_main_move(int w, int h, int pct, NkUiId from, NkUiNavDir 
     return to;
 }
 
-/* Up from a page button under the GAME card is the card's last row, Performance mode, and Down
-   from that row is a page button: no walk passes the row by (#5339). */
+static NkUiId settings_main_move(int w, int h, int pct, NkUiId from, NkUiNavDir dir) {
+    return settings_main_move_on(false, w, h, pct, from, dir);
+}
+
+/* Up from a page button under the GAME card is the card's last row, Pause in background, or on
+   Android, which has no such row, Performance mode; and Down reaches both in turn: no walk passes
+   one of them by (#5339, #5865). */
 static void test_settings_main_last_row_is_reached(int w, int h, int pct) {
     static const NkUiId buttons[] = {PLAYER_UI_ID_SETTINGS_DONE, PLAYER_UI_ID_SETTINGS_ONLINE};
-    for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
-        const NkUiId up = settings_main_move(w, h, pct, buttons[i], NK_UI_DIR_UP);
-        if (up != PLAYER_UI_ID_SETTINGS_PERFORMANCE) {
-            fprintf(stderr, "FAIL: %dx%d at %d%%: Up from 0x%X gave 0x%X, not Performance mode\n", w, h,
-                    pct, (unsigned)buttons[i], (unsigned)up);
-            ++failures;
+    for (int android = 0; android < 2; ++android) {
+        const NkUiId last = android ? PLAYER_UI_ID_SETTINGS_PERFORMANCE : PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND;
+        for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
+            const NkUiId up = settings_main_move_on(android != 0, w, h, pct, buttons[i], NK_UI_DIR_UP);
+            if (up != last) {
+                fprintf(stderr, "FAIL: %dx%d at %d%%%s: Up from 0x%X gave 0x%X, not the last row 0x%X\n", w, h,
+                        pct, android ? " on Android" : "", (unsigned)buttons[i], (unsigned)up, (unsigned)last);
+                ++failures;
+            }
         }
+        CHECK(settings_main_move_on(android != 0, w, h, pct, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN,
+                                    NK_UI_DIR_DOWN) == PLAYER_UI_ID_SETTINGS_PERFORMANCE,
+              "Down from Auto save backups is Performance mode");
     }
-    CHECK(settings_main_move(w, h, pct, PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN, NK_UI_DIR_DOWN) ==
-              PLAYER_UI_ID_SETTINGS_PERFORMANCE,
-          "Down from Auto save backups is Performance mode");
+    CHECK(settings_main_move(w, h, pct, PLAYER_UI_ID_SETTINGS_PERFORMANCE, NK_UI_DIR_DOWN) ==
+              PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND,
+          "Down from Performance mode is Pause in background");
 }
 
 static void test_settings_main_rows_stay_level(int w, int h, int pct) {
@@ -15610,6 +15627,8 @@ static void test_settings_main_rows_stay_level(int w, int h, int pct) {
         {PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_ID_SETTINGS_CONTROLLER, "Play mode and Controls"},
         {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, PLAYER_UI_ID_SETTINGS_UPDATES, "Auto save backups + and Updates"},
         {PLAYER_UI_ID_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC, "Performance mode and Launcher music"},
+        {PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN,
+         "Pause in background and Music volume"},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
         const NkUiId right = settings_main_move(w, h, pct, rows[i].game, NK_UI_DIR_RIGHT);
@@ -15657,6 +15676,7 @@ static const struct {
     {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN, NK_UI_STR(SETTINGS_HELP_SAVE_BACKUPS)},
     {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, NK_UI_STR(SETTINGS_HELP_SAVE_BACKUPS)},
     {PLAYER_UI_ID_SETTINGS_PERFORMANCE, NK_UI_STR(SETTINGS_PERFORMANCE_SENTENCE)},
+    {PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND, NK_UI_STR(SETTINGS_HELP_PAUSE_IN_BACKGROUND)},
     {PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, NK_UI_STR(SETTINGS_HELP_GAME_VOLUME)},
     {PLAYER_UI_ID_SETTINGS_VOLUME_UP, NK_UI_STR(SETTINGS_HELP_GAME_VOLUME)},
     {PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN, NK_UI_STR(SETTINGS_HELP_LAUNCHER_FULLSCREEN)},
@@ -15982,6 +16002,54 @@ static void test_focus_ring_shows_whole(void) {
             nk_ui_destroy(ui);
         }
     }
+}
+
+/* #5865: Pause in background ends the GAME card, whole and inside it at every text size, with its
+   name beside its switch; Android has no such row. */
+static void test_settings_main_pause_in_background(int w, int h, int pct) {
+    const NkUiId row = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x00014Cu);
+    const NkUiId game = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000024u);
+    const NkUiId id = PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    float density = 1.0f;
+    NkUi *ui = settings_main_ui(w, h, pct, &model, &text, &density);
+    CHECK(ui != NULL, "create the Settings page for Pause in background");
+    if (!ui) return;
+    for (int on = 0; on < 2; ++on) {
+        const NkUiDrawList *draw = NULL;
+        NkUiRect card = {0}, line = {0}, name = {0}, button = {0}, above = {0};
+        char words[48] = "";
+        model.pause_in_background = on != 0;
+        nk_ui_focus(ui, id);
+        for (int frame = 0; frame < 3; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &model);
+            draw = end_frame(ui);
+        }
+        CHECK(nk_ui_element_rect(ui, game, &card) && nk_ui_element_rect(ui, row, &line) &&
+                  nk_ui_element_rect(ui, row + 1u, &name) && nk_ui_element_rect(ui, id, &button) &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_PERFORMANCE, &above),
+              "Pause in background is laid out");
+        /* Larger text wraps the name, and a wrapped line drops the space it broke at. */
+        CHECK(draw_text_of(draw, row + 2u, words, sizeof(words)) &&
+                  (strcmp(words, "Pause in background") == 0 ||
+                   (pct > 100 && strcmp(words, "Pause inbackground") == 0)),
+              "Pause in background shows its whole name");
+        CHECK(line.y >= above.y + above.h && line.y + line.h <= card.y + card.h + 0.01f &&
+                  name.x + name.w <= button.x && button.x + button.w <= card.x + card.w &&
+                  name.h <= line.h + 0.01f,
+              "Pause in background fits its card below Performance mode");
+        check_switch(draw, id, on != 0, false, density);
+    }
+    model.host = NK_HOST_ANDROID;
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &model);
+        CHECK(!find_command(end_frame(ui), row + 2u, NK_UI_DRAW_TEXT, 0u),
+              "Android does not show Pause in background");
+    }
+    nk_ui_destroy(ui);
 }
 
 /* #4530: a switch takes the place of a button and changes nothing else about the page. Every
@@ -16324,13 +16392,13 @@ static void test_title_play_then_fonts(void) {
    for the top bar's SETTINGS tab, whose Confirm would close the page. */
 static void test_settings_main_walk_back_keeps_the_row(int w, int h, int pct) {
     static const NkUiNavDir walk[] = {NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN,
-                                      NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_UP,
+                                      NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN,
                                       NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP,
-                                      NK_UI_DIR_UP, NK_UI_DIR_UP};
+                                      NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP};
     NkUiTextBackend text = screen_test_text_backend();
     PlayerUiSettingsModel model;
     NkUi *ui = settings_main_ui(w, h, pct, &model, &text, NULL);
-    NkUiId seen[16] = {0};
+    NkUiId seen[18] = {0};
     size_t n = 0;
     CHECK(ui != NULL, "create the Settings page to walk");
     if (!ui) return;
@@ -16351,10 +16419,11 @@ static void test_settings_main_walk_back_keeps_the_row(int w, int h, int pct) {
     nk_ui_begin(ui, 0.0);
     PlayerUiAction action = player_ui_screen_settings(ui, &model);
     (void)end_frame(ui);
-    const bool below = seen[6] == PLAYER_UI_ID_SETTINGS_DONE || seen[6] == PLAYER_UI_ID_SETTINGS_ONLINE ||
-                       seen[6] == PLAYER_UI_ID_SETTINGS_NOTICES;
-    if (!below || seen[13] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
-        seen[14] != PLAYER_UI_ID_SETTINGS_VOLUME_DOWN || seen[15] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
+    const bool below = seen[7] == PLAYER_UI_ID_SETTINGS_DONE || seen[7] == PLAYER_UI_ID_SETTINGS_ONLINE ||
+                       seen[7] == PLAYER_UI_ID_SETTINGS_NOTICES;
+    if (!below || seen[5] != PLAYER_UI_ID_SETTINGS_PERFORMANCE ||
+        seen[6] != PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND || seen[15] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
+        seen[16] != PLAYER_UI_ID_SETTINGS_VOLUME_DOWN || seen[17] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
         !settings_op_is(action, PLAYER_UI_SETTINGS_CYCLE_RESOLUTION)) {
         fprintf(stderr, "FAIL: %dx%d at %d%%: walk down and back, Right, Left, Confirm:", w, h, pct);
         for (size_t i = 0; i < n; ++i) fprintf(stderr, " %X", (unsigned)seen[i]);
@@ -16965,6 +17034,7 @@ static void test_settings_main_page_keeps_its_shape(void) {
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         test_settings_main_opens_at_top(sizes[i].w, sizes[i].h, sizes[i].pct);
         test_settings_main_rows_stay_level(sizes[i].w, sizes[i].h, sizes[i].pct);
+        test_settings_main_pause_in_background(sizes[i].w, sizes[i].h, sizes[i].pct);
         test_settings_main_last_row_is_reached(sizes[i].w, sizes[i].h, sizes[i].pct);
         test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, false);
         test_settings_switch_held_press(sizes[i].w, sizes[i].h, sizes[i].pct, true);

@@ -1090,6 +1090,7 @@ static struct {
     int abandoned_scans;     /* scans given up at their timeout whose answer the lobby may still
                                 send (this project's, after abandoned_joins: PPSSPP's scan has no
                                 timeout) */
+    int lobby_lost;          /* the lobby connection is gone; it does not come back in this session */
     int lobby_lost_reported; /* logged dead-lobby warning once for this session */
     int stock_only_refused;  /* this session never connects (adhoc_stock_only_refusal) */
     unsigned error_events;   /* ALREADY_CONNECTED events still to deliver */
@@ -1165,6 +1166,12 @@ static void adhoc_fill_nickname(uint8_t out[128]) {
         sreg_note_placeholder_read(node, "sceNetAdhocctlInit (online login)");
     }
 }
+
+/* recomp.h. From Init to Term, whatever the group: only the game's ad hoc thread keeps the lobby
+ * login alive, so a game paused between two groups is logged out as idle (nk_adhoc_lan_host.c),
+ * and its data streams can outlive its group. A room this device hosts opens in Init and closes
+ * with the session. */
+int sr_hle_net_online_session(void) { return s_adhocctl.online_active; }
 
 static void adhoc_close_sockets_and_matching(void);
 static void adhoc_detach_transport_slots(void);
@@ -1497,6 +1504,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                             s_adhocctl.request == ADHOCCTL_REQ_SCAN;
         const int had_work = pending || s_adhocctl.state != 0;
         adhocctl_set_lobby_group(0);
+        s_adhocctl.lobby_lost = 1;
         s_adhocctl.abandoned_joins = 0; /* as PPSSPP's killAdhocctlClient (proAdhoc.cpp:1351-1352) */
         s_adhocctl.abandoned_scans = 0;
         if (!s_adhocctl.lobby_lost_reported) {
@@ -1631,6 +1639,7 @@ static void adhocctl_teardown(void) {
     s_adhocctl.online_active = 0;
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
+    s_adhocctl.lobby_lost = 0;
     s_adhocctl.lobby_lost_reported = 0;
     s_adhocctl.thread_uid = 0u;
     s_adhocctl.state = 0;
@@ -1692,6 +1701,12 @@ int sr_net_refuses_during_session(const char *what) {
     adhoc_stock_only_toast();
     return 1;
 }
+
+/* recomp.h. adhocctl_set_lobby_group is the one place that changes it. */
+int sr_net_in_room(void) { return s_adhocctl.lobby_group; }
+
+/* recomp.h. A lost lobby leaves the session open, but nothing joins a room until the next Init. */
+int sr_net_rooms_over(void) { return !s_adhocctl.online_active || s_adhocctl.lobby_lost; }
 
 /* PPSSPP-derived, not PSP-measured: attach NkAdhocTransport and log in using profile MAC/nick. */
 #ifndef __3DS__
@@ -1849,6 +1864,7 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
     adhocctl_set_lobby_group(0);
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
+    s_adhocctl.lobby_lost = 0;
     s_adhocctl.lobby_lost_reported = 0;
     s_adhocctl.state = 0;
     s_adhocctl.request = ADHOCCTL_REQ_NONE;

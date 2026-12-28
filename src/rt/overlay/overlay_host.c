@@ -86,7 +86,9 @@ static bool overlay_fonts_from_working_folder(void) {
 }
 
 /* The design system's eight font slots, from the first folder that has the face: the
-   player's, the runtime's own, then (a test build only) the working directory. The roots are
+   player's, the runtime's own, then (a test build only) the working directory. The Japanese
+   face, read later, keeps every folder's copy, so a copy that cannot be read then is passed
+   over for the next (#5934). The roots are
    UTF-8 (SDL's base path, the launcher's SR_UI_ROOT), so the probe reads them as UTF-8, as
    SDL_LoadFile does; a narrow fopen would read them in the ANSI code page and miss a
    non-ASCII folder. Every face falls back to Geist for Latin and to Noto Sans JP for Japanese
@@ -104,8 +106,9 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
         bool added = false;
         size_t r;
         unreadable[0] = '\0';
-        for (r = 0; r < search_count && !added; ++r) {
+        for (r = 0; r < search_count && (!added || font == NK_UI_FONT_CJK); ++r) {
             const char *candidate = path;
+            bool taken;
             if (r == root_count) {
                 candidate = relative;
             } else if (!join(roots[r], relative, path, sizeof(path))) {
@@ -113,9 +116,10 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
             }
             if (!nk_platform_file_exists(candidate)) continue;
             /* The Japanese face is read when a text first needs it (#4027). */
-            added = font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
+            taken = font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
                                            : nk_ui_ttf_add_font(ttf, font, candidate);
-            if (!added && unreadable[0] == '\0') {
+            added = added || taken;
+            if (!taken && unreadable[0] == '\0') {
                 snprintf(unreadable, sizeof(unreadable), "%s", candidate);
             }
         }
@@ -452,29 +456,22 @@ bool nk_overlay_confirm_east(void) {
     return choice != NULL && strcmp(choice, "east") == 0;
 }
 
-bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float display_scale,
-                          float pixels_per_point, const NkOverlayCanvas *canvas,
-                          NkOverlayModel *model, NkOverlayAction *action) {
-    int pixel_w = 0;
-    int pixel_h = 0;
+/* The most layouts one picture takes: a page's first brings the focused control into view for
+   the one after it, and that one's own place can move it once more. */
+#define HOST_SETTLE_FRAMES 3
+
+/* One laid-out frame of the open pages for an image of pixel_w x pixel_h; NULL when it could
+   not be laid out. */
+static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixel_h,
+                                      float display_scale, float pixels_per_point,
+                                      const NkOverlayCanvas *canvas, NkOverlayModel *model,
+                                      NkOverlayAction *action, float *density) {
     NkUiScale scale;
     NkUiPrefs prefs;
     NkUiEvent repeats[8];
     size_t repeat_count;
     const NkUiDrawList *list;
-    NkOverlayScreen before;
     double now_s;
-    if (action != NULL) *action = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
-    if (host == NULL || renderer == NULL || model == NULL || !host->state.open) return false;
-    if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) || pixel_w <= 0 || pixel_h <= 0) {
-        return false;
-    }
-    if (host->bound != renderer) {
-        nk_overlay_host_unbind(host);
-        host->backend = nk_ui_sdlr_create(renderer, &host->text);
-        if (host->backend == NULL) return false;
-        host->bound = renderer;
-    }
     host->viewport.pixel_w = pixel_w;
     host->viewport.pixel_h = pixel_h;
     host->viewport.display_scale = display_scale > 0.0f ? display_scale : 1.0f;
@@ -498,7 +495,7 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
                                                              : host->viewport.display_scale) /
                                         scale.density);
     nk_ui_set_viewport(host->ui, &host->viewport);
-    nk_ui_sdlr_set_scale(host->backend, scale.density);
+    *density = scale.density;
     now_s = (double)SDL_GetTicksNS() / 1e9;
     repeat_count = nk_ui_input_poll(&host->input.input, now_s, repeats,
                                     sizeof(repeats) / sizeof(repeats[0]));
@@ -513,22 +510,71 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
         model->logical_height = canvas->logical_h;
     }
     model->pad_connected = nk_ui_input_pad_connected(&host->input.input);
-    before = host->state.screen;
-    nk_ui_begin(host->ui, now_s);
-    {
-        NkOverlayAction chosen = nk_overlay_frame(host->ui, &host->state, model);
+    for (int layouts = 1;; ++layouts) {
+        const NkOverlayScreen before = host->state.screen;
+        const bool opening = host->page_frames < 2;
+        NkOverlayAction chosen;
+        nk_ui_begin(host->ui, now_s);
+        chosen = nk_overlay_frame(host->ui, &host->state, model);
         if (action != NULL) *action = chosen;
+        list = nk_ui_end(host->ui);
+        /* Focus moves by the rectangles of the frame before, so a page needs two frames
+           drawn before it can be navigated, and a focus to give back lands on the next. */
+        if (host->state.screen != before) {
+            host->page_frames = 0;
+            return list;
+        }
+        if (host->page_frames < 2) ++host->page_frames;
+        /* A page that opens is not shown before it has scrolled to its focus: its first picture
+           would have the focused entry below the card's edge (#6056). */
+        if (!opening || list == NULL || chosen.kind != NK_OVERLAY_ACT_NONE ||
+            layouts >= HOST_SETTLE_FRAMES || nk_ui_scroll_settled(host->ui)) {
+            return list;
+        }
+        nk_ui_last_frame_unseen(host->ui);
     }
-    list = nk_ui_end(host->ui);
-    /* Focus moves by the rectangles of the frame before, so a page needs two frames
-       drawn before it can be navigated, and a focus to give back lands on the next. */
-    if (host->state.screen != before) {
-        host->page_frames = 0;
-    } else if (host->page_frames < 2) {
-        ++host->page_frames;
+}
+
+bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float display_scale,
+                          float pixels_per_point, const NkOverlayCanvas *canvas,
+                          NkOverlayModel *model, NkOverlayAction *action) {
+    int pixel_w = 0;
+    int pixel_h = 0;
+    float density = 1.0f;
+    const NkUiDrawList *list;
+    if (action != NULL) *action = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
+    if (host == NULL || renderer == NULL || model == NULL || !host->state.open) return false;
+    if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) || pixel_w <= 0 || pixel_h <= 0) {
+        return false;
     }
+    if (host->bound != renderer) {
+        nk_overlay_host_unbind(host);
+        host->backend = nk_ui_sdlr_create(renderer, &host->text);
+        if (host->backend == NULL) return false;
+        host->bound = renderer;
+    }
+    list = host_frame(host, pixel_w, pixel_h, display_scale, pixels_per_point, canvas, model,
+                      action, &density);
     if (list == NULL) return false;
+    nk_ui_sdlr_set_scale(host->backend, density);
     return nk_ui_sdlr_render_changes(host->backend, list);
+}
+
+const NkUiDrawList *nk_overlay_host_build(NkOverlayHost *host, int pixel_w, int pixel_h,
+                                          float display_scale, float pixels_per_point,
+                                          NkOverlayModel *model, NkOverlayAction *action,
+                                          float *density) {
+    if (action != NULL) *action = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
+    if (host == NULL || model == NULL || density == NULL || !host->state.open || pixel_w <= 0 ||
+        pixel_h <= 0) {
+        return NULL;
+    }
+    return host_frame(host, pixel_w, pixel_h, display_scale, pixels_per_point, NULL, model, action,
+                      density);
+}
+
+const NkUiTextBackend *nk_overlay_host_text(const NkOverlayHost *host) {
+    return host != NULL ? &host->text : NULL;
 }
 
 NkOverlayCanvas nk_overlay_canvas_for(int window_w, int window_h, float display_scale) {

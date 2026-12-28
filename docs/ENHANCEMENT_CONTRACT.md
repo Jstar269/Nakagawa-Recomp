@@ -747,8 +747,8 @@ declares.
   a scheduler service point. A VBLANK whose time has passed but that still waits for service is not in the count
   yet. The update then waits, the wait delivers that VBLANK before the thread registers, and the thread waits for
   the next one (`sched_vblank_block`, PSP-DISPLAY-002), as before the site. The runs do not
-  separate those updates from updates whose own guest and GE work overran the period; putting the rest down to
-  either needs a measurement that counts each case.
+  separate those updates from updates whose own guest and GE work overran the period. The `PERF_UPDATE_WAITS`
+  line ([`DEBUGGING.md`](DEBUGGING.md), #4656) counts each case for a match; no run of the title has recorded it yet.
 - **Package 17.0.0-pre1** (#5600, #5612) adds no site to 16.0.0-pre1 and gives options to two gated calls.
   - S1084, the guide who talks to the player outside a match (`gate_30hz_alt`), declares `runs_on_press` and
     `follows_gate`. Before, a CROSS that fell on an update the gate skips was lost, so the greeting after New Game took
@@ -1067,13 +1067,13 @@ section 10.16), `stick` (the title's stick dead zone, 1 to 126, section 11.3.11)
 sections 10.15.1 and 11.3.10), `depth` (`32` or `off`, section 10.20), `ssaa` (`2`, `4` or `off`, section 10.21), `peak` (`limit` or `off`,
 section 10.22), `glyphs` (`on` or `off`, sections 10.13 and 11.3.5), `texpack` (`on` or `off`, section 11.3.4),
 `shadow` (`soft` or `off`, sections 10.23 and 11.3.13), `texscale` (`2` to `6` or `off`) and `smart2d` (`on` or
-`off`, both sections 10.10 and 11.3.3) and `cull` (`on` or `off`, section 11.3.6) are the other keys a
+`off`, both sections 10.10 and 11.3.3), `lines` (`smooth` or `off`, sections 10.27 and 11.3.14) and `cull` (`on` or `off`, section 11.3.6) are the other keys a
 line may leave out: a missing `mips`, `stick`, `load`, `depth`, `ssaa`, `peak`, `glyphs`, `texpack`, `shadow`,
-`texscale`, `smart2d` or
-`cull` is off by default, `stick=<counts>`, `load=fast`, `shadow=soft` and `cull=on` need `tier=ace` (`mips=on`, `depth=32`,
+`texscale`, `smart2d`, `lines` or
+`cull` is off by default, `stick=<counts>`, `load=fast`, `shadow=soft`, `lines=smooth` and `cull=on` need `tier=ace` (`mips=on`, `depth=32`,
 `ssaa=2|4`, `peak=limit`, `glyphs=on`, `texpack=on`, `texscale=2..6` and `smart2d=on` do not), the launcher writes
 `;mips=on` for an Enhanced or Ace
-launch with that part on, `;load=fast`, `;shadow=soft` and `;cull=on` only for an Ace launch with that part on,
+launch with that part on, `;load=fast`, `;shadow=soft`, `;lines=smooth` and `;cull=on` only for an Ace launch with that part on,
 `;depth=32` for an Enhanced or Ace launch with the 32-bit depth part on,
 `;ssaa=2` or `;ssaa=4` for an Enhanced or Ace launch with supersampling on (the factor after section 10.21's 4x
 guard), `;peak=limit` for an Enhanced or Ace
@@ -1082,7 +1082,7 @@ launch with the Texture pack part on for a title that has a pack, and `;texscale
 Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on, and no launcher writes
 `glyphs` (section 11.3.5) yet: a line that carries it is written by hand. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
-`texscale` and then `smart2d` after `shadow`, and `cull` last, so a line with
+`texscale` and then `smart2d` after `shadow`, `lines` just before `cull`, and `cull` last, so a line with
 them off is the line without them, byte for byte. No environment variable switches a part the line carries:
 `SR_GLYPHS`, `SR_TEX_SCALE` and `SR_SMART_2D`, which once did, are retired, and a run started with one of them set to
 anything stops at once with a line that names the key (sections 10.10 and 10.13). The launcher exports all three
@@ -1198,6 +1198,8 @@ the device is created with no feature outside Ace.
 - **Depth:** `depth=32` gives the Vulkan renderer a 32-bit float depth buffer, which changes which surface wins
   where two lie within one 16-bit depth step, in the frames a present commits to guest VRAM. The depth the guest
   reads stays 16-bit and unchanged. It is a guest-visible item, not yet admitted. Its entry is section 11.3.12.
+- **Lines:** `lines=smooth` (Ace only) draws a sloped line as one strip at a render scale above 1x, in the frames a
+  present commits to guest VRAM. It is a guest-visible item. Its entry is section 11.3.14.
 
 ### 10.4. Stamps and Evidence
 
@@ -1513,7 +1515,7 @@ that builds one clip-space matrix per camera and tests object bounds against it.
     "wide": "off", "smooth": "off", "sas": "off", "tess": "off", "cull": "off",
     "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
-    "texscale": "off", "smart2d": "off", "depth": "off"
+    "texscale": "off", "smart2d": "off", "depth": "off", "lines": "off"
   },
   "title_play": {
     "ULUS10000": {"mode": "ace", "af": "8", "texpack": "on"},
@@ -3092,8 +3094,9 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
 - **What the guest sees.** What it sees in any run at the scale in force (section 10.3): above 1x a present commits
   the top-left device pixel of each guest pixel. The change itself writes no guest memory. A surface the GPU drew and
   the game has not read yet is carried across, and a read after the change gives the bytes a read before it would
-  have. Guest logic, the generated code, the package key and the guest timing model are unchanged; the game is paused
-  while it happens.
+  have. Guest logic, the generated code, the package key and the guest timing model are unchanged. No guest code runs
+  while it happens. In a pause the game stands anyway. In a room the menu lies over the running game (#5853): there the
+  change is made between two of the game's time slices, on the thread that draws, and the game sees one long frame.
 - **How it is done.** Everything queued finishes first. Then every object whose size follows the scale is made new
   beside the one in use: the render targets and depth buffers with their host twins, Fill's wing canvases, the
   snapshot images, the staging and readback buffers and, on the interlock path, the shader-depth buffer. Each
@@ -3116,7 +3119,7 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   draws 4x. A run started at 3x or 4x keeps the factor it started with (2x from a plain 4x) at every scale where it
   fits; a scale at which not even 2x fits is refused. Sharp game text drops its rebuilt glyphs and builds them at the
   new scale; at 1x it waits. A part the start could not give (sharp game text in a run started at 1x) stays off until
-  the next start.
+  the next start. Smooth lines need nothing made at the start, so they follow the scale (section 10.27).
 - **Kept for the game.** The runtime writes `BOOT_EVENT phase=render_scale scale=<n>` for each change that took. The
   player stores the scale as the title's own (`"render_scale"` in its `"title_play"` entry, section 10.9), which wins
   over the graphics preset's and the Resolution row's in that title's Enhanced and Ace launches. Picking the library's
@@ -3140,6 +3143,46 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   glyphs after each change, `nk-ui-overlay-screens-selftest` the row, `gui-present-selftest` the event a change that
   took writes and a refused one does not, with the sentence for each refusal, and the player's
   `test_play_mode_render_scale` what is kept. No title has been run with it, and only lavapipe has run it.
+
+### 10.27. Smooth Lines (`lines=smooth`)
+
+The renderer draws a line as the PSP's own pixels, so above 1x a sloped line is a stair of squares
+([#5871](https://github.com/Jstar269/nakagawa-recomp/issues/5871)). With `lines=smooth`, an Ace part, a sloped line is
+one strip instead (`line_strip` in `src/rt/gpu_sdl3vk/ge_gpu.c`). Section 11.3.14 is what the guest can observe.
+
+- **Shape.** Two triangles around the segment between the line's two ends (on the PSP's 1/16 grid), square across both
+  ends and one PSP pixel wide measured across the line. The PSP's own line is one pixel wide along x or y, which at
+  45 degrees is 0.71 across, so a slanted strip covers up to 1.41 times the PSP's area.
+- **Values.** Colour, depth, fog and the texture coordinate run from end to end along the strip, with the perspective
+  division a triangle has, and are constant across it. The texel is the nearest one, as before: a line that is filtered
+  linearly is still `ge.c`'s.
+- **Every pixel once.** A segment that starts where the one before it ended, in the same GE state, is joined to it. The
+  two share the corner's mitre, or, past a right angle, its inner point, with a triangle on the outer side; a chain that
+  returns to its first point is joined there too. So a blended chain draws no device pixel twice. Two exceptions
+  overlap: a corner that turns back so sharply that a segment is shorter than the corner's reach (0.5 tan(turn / 2)
+  pixels), and a chain whose vertices the renderer had to submit half-way. A closed chain longer than one submission
+  is the second kind.
+- **Horizontal and vertical lines** of a pixel or more keep their squares, so they stay sharp and in place, and a strip
+  that meets one leaves out what its squares cover. Where a horizontal line meets a vertical one, both are the PSP's
+  pixels, and its own rule can draw the corner's twice. A shorter step inside a curve is part of the curve's strip.
+- **Lines that keep the PSP's pixels.** By state, a line drawn for something other than its picture: a clear-mode line
+  and an antialiased one (both `ge.c`'s), one that writes no colour or only some channels (a depth-only line), a blend
+  that keeps the destination, a stencil or colour test, a texture in VRAM (a copy of drawn pixels), and a texture with
+  one linear and one nearest filter. By the line: one that draws at most one pixel and has nothing that goes on from it
+  (a plotted pixel), one with an end more than 4096 pixels off, and one whose depth leaves 16 bits.
+- **At 1x**, in Authentic and in Enhanced, no line changes. At 1x the run reports the part unavailable ("the render
+  scale is 1x"). A change of the render scale in the pause menu (section 10.25) turns the part on above 1x, and off at 1x
+  ("the render scale was changed to 1x"); the pause menu's list of parts and the report follow. Supersampling at a
+  render scale of 1 (section 10.21) keeps the squares too.
+- **Cost.** 10,000 lines on lavapipe at scale 4, lines and device readback together, with the part off and on: opaque
+  separate lines 132 and 46 ms, opaque chains 84 and 52 ms, blended 5650 lines on the interlock path 183 and 102 ms
+  (chains 120 and 104 ms). On the snapshot path blended chains take 927 and 749 ms, and blended separate lines 449 and
+  542 ms: a strip touches more PSP pixels than the squares, so more lines wait for the one before them. No GPU has been
+  measured.
+- **Tests.** `gpu-coherence-selftest`'s `smooth-lines` checks 96 directions against the exact rectangle at every device
+  pixel, chains (eight of them random) by counting draws per pixel, the values along a line, and that each state above
+  draws the same bytes as without the part. It repeats them after changes of the render scale in the same run, and
+  checks what the run then says of the part. `ace-selftest` and `test_play_mode_lines_settings` check the key and the settings.
 
 ## 11. Guest-Visible Items
 
@@ -3680,6 +3723,26 @@ A section 9 transform admitted under this section by its own entry, as section 1
   For example, starting at a VBLANK, 17 ms of work overruns one period and the ordinary wait takes the update to
   the second edge (about 33.4 ms). With 35 ms of work it takes the update to the third edge (about 50.1 ms).
   If dispatch or interrupts are disabled, the stock call returns `CAN_NOT_WAIT` without blocking.
+- **Counted, not inferred (#4716).** `test_flip_wait_cost_is_counted` in `hle-thread-selftest` runs 12 updates of the
+  same work with each wait on the runtime's own scheduler, controller and display calls. Each update reads its pad,
+  works, sets its frame for the next VBLANK (`sync` 1) and waits. The work ends with the crossed VBLANKs delivered
+  to the title, or with them still pending. The controller samples handed to the reads are counted too, in the test.
+
+  | Work of an update | Crossed VBLANKs | Wait first: periods, frames shown | Test first: periods, frames shown |
+  | --- | --- | --- | --- |
+  | 10 ms | none | 12, 12 | 12, 12 |
+  | 17 ms | delivered | 24, 12 | 12, 12 |
+  | 17 ms | pending | 24, 12 | 24, 12 |
+  | 35 ms | delivered | 36, 12 | 25, 12 |
+  | 35 ms | pending | 36, 12 | 36, 12 |
+  | 20 ms, then 10 ms | delivered | 18, 12 | 12, 6 |
+  | 20 ms, then 10 ms | pending | 18, 12 | 18, 12 |
+
+  So a late update costs a wait-first loop one period, and costs a test-first loop one only while the VBLANK is
+  pending. A late update by itself loses no frame. A skipped wait can: in the 20 and 10 ms row the short update after it
+  sets its own frame before the VBLANK that would have shown the late one's, and that frame is never shown. These are
+  the runtime's counts on a synthetic guest, not a PSP measurement. A title that sets its frame after the wait, or
+  with `sync` 0, is not covered, and which of these a retail title does is unmeasured.
 - **What does not change.** Never more than one update per VBLANK, and so never more than 59.94 updates a second: a
   skip needs the title's own VBLANK count to have reached 1 since the loop last cleared it, and a second visit in the
   same logic update always waits. Each update still advances the game by the 60 Hz step, so game time per update is
@@ -3690,7 +3753,8 @@ A section 9 transform admitted under this section by its own entry, as section 1
 - **What the guest can observe.**
   - Guest registers and memory: at a skipped call `$v0` is 0, as the call returns. No memory is written; the counter is
     only read.
-  - VRAM bytes: the transform writes no VRAM. After a skip, drawing can start before the next VBLANK.
+  - VRAM bytes: the transform writes no VRAM. After a skip, drawing can start before the next VBLANK, and a frame set
+    with `sync` 1 can be replaced before it is shown (the table above).
     The effect on visible frame pacing in a retail match remains unverified.
   - Readbacks: unchanged.
   - Timing the guest can measure: on a skipped wait the thread blocks for 1 us instead of until the next VBLANK start,
@@ -4166,8 +4230,8 @@ so the pad sample it reads is younger when its frame reaches the screen.
   next read, a read of two or more buffers can return an extra sample (a read of one returns the newest).
   The planner judges lateness by the deadline alone. In package 16.0.0-pre1 a held overrun can skip the flip wait
   when the counter shows a delivered edge. With delivery still pending and the counter zero, a permitted wait
-  blocks until the following edge (section 11.3.2.8). Both can be late. The verdict alone cannot establish
-  whether an update or a displayed frame was lost.
+  blocks until the following edge (section 11.3.2.8, which counts periods and shown frames for each). Both can be
+  late. The verdict alone cannot establish whether an update or a displayed frame was lost.
 - **VRAM bytes:** unchanged for the same input. A frame can show input from up to one period later than without it.
 - **Readbacks:** unchanged.
 - **Timing:** differs. A held update starts later in its period, by the hold, so the guest's system time read at its
@@ -4505,3 +4569,31 @@ The feature of section 10.23 (#1732). How it draws is described there; this entr
   Real cast shadows are a separate, scene-level layer (section 10.23, "Next layer").
 - **Tier:** Ace (one title). **Default:** off, and in no graphics preset.
 - **Nothing worse (section 11.2, item 4):** not shown. The tests are synthetic.
+
+#### 11.3.14. Smooth Lines (`lines=smooth`)
+
+The feature of section 10.27 (#5871). How it draws is described there; this entry is what the guest can observe.
+
+- **Status: guest-visible, admitted by the owner on 2026-12-24 as an opt-in part, before the runs of section 11.2,
+  item 4.** Until those runs exist with Hot Shots Tennis and LittleBigPlanet, it stays off by default and in no graphics
+  preset. Each present commits the frame it shows to guest VRAM, so a frame with a smoothed line is the frame the guest
+  keeps. Its key, its library and per-title settings and this entry are in place (items 2, 3 and 6). It is not a
+  render-scale change under section 11.1: a strip does not move the picture toward the 1x picture.
+- **Key and off switch.** `lines=smooth` or `lines=off` on the launch line (section 10.1), an optional key: a line
+  without it reads as off, `lines=smooth` is refused unless the line carries `tier=ace`, and any other value refuses the
+  line. The player has a library setting and a per-title setting, "Smooth lines" (`"lines"`), each able to turn it off
+  alone; an unknown value in a settings file reads as off. The line carries `;lines=smooth` only for an Ace launch with the
+  part on. A game built before the key would refuse the whole line, so the player leaves the key out for it and says so.
+- **Never silent.** A run with it on prints `ACE_MODE: lines smooth (...)`, naming the committed frame as changed, and the
+  report carries `lines`. A run at 1x, or without the Vulkan renderer, reports it unavailable with the reason.
+- **What it changes:** the pixels of sloped lines, and those beside them, in the frame a present commits at a render scale
+  above 1x, and the depth those pixels hold. Section 10.27 lists the lines it leaves alone.
+- **VRAM bytes:** differ in those frames, colour and depth, at and beside those lines. At 1x nothing differs.
+- **Readbacks:** differ the same way, for a GE or display readback, save picture or screenshot that covers them, and for a
+  render-to-texture pass that draws a sloped line. A readback keeps the top-left device pixel of each guest pixel, so a
+  guest pixel the strip only partly covers can hold the line or what is under it.
+- **Timing:** differs in host time only (section 10.27, "Cost"). Not measured on a title. The GE timing model, the VBLANK
+  schedule and the media clocks are unchanged.
+- **I/O speed:** unchanged.
+- **Tier:** Ace. **Default:** off, and in no graphics preset.
+- **Nothing worse (section 11.2, item 4):** not shown yet. The tests are synthetic; no title has been run with it.
