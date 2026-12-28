@@ -486,6 +486,15 @@ class AdmitPathsTest(unittest.TestCase):
         self.assertEqual(git(fixture.authority, "rev-parse", "HEAD"), before)
         self.assertEqual(git(fixture.pr, "branch", "--list", "admit/*"), "")
 
+    def test_new_forms_titles_and_packages_need_no_admission(self):
+        for path, raw in test_provenance_ledger.DeclarationRuleTests.FILES.items():
+            with self.subTest(path=path):
+                fixture = _Fixture(self)
+                fixture.add(path, raw.decode() + "\n")
+                with self.assertRaises(AdmitError) as caught:
+                    fixture.admit(path)
+                self.assertEqual(caught.exception.code, "ADMISSION_NOT_NEEDED")
+
     def test_a_page_the_documentation_class_rule_admits_needs_no_admission(self) -> None:
         """The same for a new page the documentation class rule covers (#3275). A page it refuses,
         such as one the index does not list (``test_documentation_path_end_to_end``), keeps the

@@ -4584,6 +4584,124 @@ RULE_GOOD_MD = (
 ).encode("utf-8")
 
 
+class DeclarationRuleTests(unittest.TestCase):
+    """Synthetic examples for the owner's decision on #5197 and the limits in #3565."""
+
+    FORM = ".github/ISSUE_TEMPLATE/widget_report.yml"
+    TITLE = "assets/titles/TEST00001.json"
+    ACE = "assets/enhancements/test00001-widget.json"
+    FORM_BYTES = (
+        b"name: Widget\ndescription: Report a problem\nlabels:\n  - bug\nbody:\n"
+        b"  - type: markdown\n    attributes:\n      value: |\n"
+        b"        See [issues](https://github.com/Jstar269/Nakagawa-Recomp/issues).\n"
+        b"  - type: input\n    attributes:\n      label: Version\n"
+    )
+    TITLE_BYTES = json.dumps({
+        "schema_version": 1, "id": "widget", "display_name": "Widget", "kind": "retail",
+        "disc": {"id": "TEST00001", "region": "NA", "revision_policy": "exact-disc-id"},
+        "executable": {"base": 0, "entry": 0, "bss_metadata_source": "elf", "extra_executable_spans": []},
+        "modules": [], "filesystem": {"data_root": "", "memory_stick_root": "build/widget", "device_prefixes": []},
+        "hle_profile": "widget", "feature_requirements": [], "verification_profile": "widget",
+    }).encode()
+    ACE_BYTES = json.dumps({
+        "schema_version": 1, "id": "widget", "display_name": "Widget", "version": "1.0.0",
+        "category": "guest_memory_code_hook", "target_title_id": "widget", "game_version": "1.00",
+        "executable_sha256": "a" * 64, "capabilities": ["widen_visibility"],
+        "sites": [{"id": "toy", "function": "widget", "insn_offset": 0, "stock_digest": "b" * 64,
+                   "transform": "clip_x_widen", "clip_register": "v0", "clip_offsets": [640, 448]}],
+        "published_package": 1, "disc_id": "TEST00001", "disc_version": "1.00",
+        "digest_scheme": "hmac-sha256-executable-key-v1", "site_map": {"widget": "0x08800000"},
+    }).encode()
+    FILES = {FORM: FORM_BYTES, TITLE: TITLE_BYTES, ACE: ACE_BYTES}
+
+    def refused(self, path, data, reason, **others):
+        blobs = {path: data, **others}
+        self.assertFalse(provenance_ledger.rule_admits_new_file(path, blobs))
+        self.assertIn(reason, provenance_ledger.rule_refusal_for_new_file(path, blobs) or "")
+
+    def test_paths_and_bytes(self):
+        for path, raw in self.FILES.items():
+            with self.subTest(path=path):
+                self.assertIsNone(provenance_ledger.rule_refusal_for_new_file(path, self.FILES))
+                self.assertTrue(provenance_ledger.rule_admits_new_file(path, self.FILES))
+                self.assertTrue(provenance_ledger.rule_admits_new_file(path, {path: raw.ljust(65536)}))
+                self.assertIn("does not carry", provenance_ledger.rule_refusal_for_new_file(path, {}))
+                self.refused(path, raw.ljust(65537), "65536")
+                self.refused(path, raw + b"\xff", "UTF-8")
+                self.refused(path, raw, "collides", **{path.upper(): raw})
+                self.refused(path.replace("/", "/sub/", 1), raw, "path")
+        for name in ("config", "Report", "two__words", "issue-form", "secret"):
+            self.refused(self.FORM.replace("widget_report", name), self.FORM_BYTES, "name")
+        self.refused("assets/titles/TEST00002.json", self.TITLE_BYTES, "disc")
+        self.refused("assets/titles/widget.json", self.TITLE_BYTES, "name")
+        self.refused("assets/enhancements/other.json", self.ACE_BYTES, "name")
+        self.refused("assets/enhancements/test00002-widget.json", self.ACE_BYTES, "disc")
+
+    def test_issue_form(self):
+        path = ".github/ISSUE_TEMPLATE/test_report.yml"
+        self.assertEqual(provenance_ledger._class_for(path, None, {path: self.FORM_BYTES})[0],
+                         "reviewed_configuration")
+        for kind in (b"input", b"textarea", b"checkboxes", b"dropdown"):
+            raw = self.FORM_BYTES.replace(b"input", kind).replace(b"\n  - bug", b' ["bug"]')
+            self.assertTrue(provenance_ledger.rule_admits_new_file(path, {path: raw}))
+        self.refused(self.FORM, b"name: Report\ndescription: Widget\nbody: missing\n", "body")
+        for old, new, reason in (
+            (b"Widget", b"Copyright", "notice"), (b"Widget", b"\x00", "control"),
+            (b"name:", b"unknown:", "key"), (b"name:", b"name: One\nname:", "duplicate"),
+            (b"type: input", b"type: script", "type"),
+            (b"type: input", b"id: input", "type"), (b"label:", b" label:", "indent"),
+            (b"Widget", b"&tag Widget", "YAML"), (b"Widget", b'"\\x41"', "YAML"),
+            (b"Widget", b"a" * 201, "base64"), (b"Widget", b"//example.org", "link"),
+            (b"Recomp/", b"Recomp-other/", "link"), (b"Recomp/", b"Recomp/../", "link"),
+            (b"Widget", b'"[go](mailto:test@example.org)"', "link"),
+        ):
+            with self.subTest(new=new):
+                self.refused(self.FORM, self.FORM_BYTES.replace(old, new), reason)
+
+    def test_experimental_package(self):
+        raw = json.dumps({
+            "schema_version": 1, "id": "widget", "display_name": "Widget", "version": "1.0.0",
+            "category": "guest_memory_code_hook", "target_title_id": "widget", "status": "experimental",
+            "experimental_reason": "Widget", "executable_sha256": "a" * 64, "capabilities": ["milestone_skip"],
+            "hooks": [{"symbol": "widget", "type": "pre_call"}],
+        }).encode()
+        self.assertTrue(provenance_ledger.rule_admits_new_file(self.ACE, {self.ACE: raw}))
+
+    def test_declaration_schema_constraints(self):
+        from json_schema_subset import DeclarationValidator, SchemaViolation
+
+        for schema, value in (({"oneOf": [True, True]}, 1), ({"anyOf": [False]}, 1),
+                              ({"contains": {"const": 1}}, [2]), ({"multipleOf": 4}, 3),
+                              ({"dependentRequired": {"a": ["b"]}}, {"a": 1})):
+            with self.subTest(schema=schema), self.assertRaises(SchemaViolation):
+                DeclarationValidator(schema).validate(value)
+
+    def test_json_checks_use_the_trusted_checkout(self):
+        for path, name in ((self.TITLE, "title_manifest"), (self.ACE, "enhancement_package")):
+            raw = self.FILES[path]
+            fake = {f"assets/{name}.schema.json": b"{}", f"tools/{name}.py": b"raise AssertionError"}
+            with self.subTest(path=path):
+                self.refused(path, b'{"id":"widget",' + raw[1:], "duplicate")
+                self.refused(path, b'{"extra":1,' + raw[1:], "schema", **fake)
+                self.refused(path, raw.replace(b"Widget", b"a " * 257), "512")
+                self.refused(path, raw.replace(b"Widget", b"a" * 201), "base64")
+                self.refused(path, raw.replace(b"Widget", b"a" * 200 + b"\\u0061"), "base64")
+        self.refused(self.TITLE, self.TITLE_BYTES.replace(b'"base": 0', b'"load_address": 4, '
+                     b'"load_address_evidence": "provisional", "base": 0'), "validator")
+        self.refused(self.ACE, self.ACE_BYTES.replace(b"0x08800000", b"0x08800001"), "validator")
+        self.refused(self.ACE, self.ACE_BYTES.replace(b"[640, 448]", b"[641, 448]"), "schema")
+        package = json.loads(self.ACE_BYTES)
+        for key in ("published_package", "disc_id", "disc_version", "digest_scheme", "site_map"):
+            del package[key]
+        package.update(capabilities=["disc_file_patch"], sites=[], data_files=[{
+            "id": "toy", "format": "byte_ranges", "path": "PSP_GAME/USRDIR/toy.bin", "stock_size": 1,
+            "sha256": "b" * 64, "patched_sha256": "c" * 64, "ranges": [{"offset": 0, "bytes_hex": "01"}],
+        }])
+        self.refused(self.ACE, json.dumps(package).encode(), "published")
+        package["data_files"][0]["ranges"][0]["offset"] = 1
+        self.refused(self.ACE, json.dumps(package).encode(), "validator")
+
+
 class DocumentationClassRuleTests(unittest.TestCase):
     """The trusted documentation class rule (owner decision 2026-11-30, #3275).
 

@@ -5382,6 +5382,26 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
         self.assertIn("POLICY_SUBSTITUTION", self._fatal(self._attest(head, start, None)))
 
 
+class DeclarationRuleAttestationTests(_PolicyDeltaV4Fixture):
+    def test_only_qualifying_additions_leave_the_delta(self):
+        examples = test_provenance_ledger.DeclarationRuleTests
+        files = examples.FILES
+        head = self._change("qualified", self.base, files, include=files)
+        self.assertEqual(self._keys(self.base, head)[1], "none")
+        self._land(head, self.base, None)
+        generated = json.loads((self.outside / "generated" / verifier.LEDGER_OUTPUT_NAME).read_bytes())
+        classes = {row["path"]: row["classification"] for row in generated["entries"]}
+        self.assertEqual(classes[examples.TITLE], "public_factual_metadata")
+        self.assertEqual(classes[examples.FORM], "reviewed_configuration")
+        self.assertEqual(classes[examples.ACE], "reviewed_configuration")
+        for index, path in enumerate(files):
+            with self.subTest(path=path):
+                bad = {**files, path: b"{}"}
+                head = self._change(f"bad-{index}", self.base, bad, include=files)
+                self.assertNotEqual(self._keys(self.base, head)[1], "none")
+                self.assertIn("POLICY_SUBSTITUTION", self._fatal(self._attest(head, self.base, None)))
+
+
 class DocumentationClassRuleAttestationTests(_PolicyDeltaV4Fixture):
     """The hosted attestation applies the trusted documentation class rule (owner decision 2026-11-30, #3275).
 
