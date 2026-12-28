@@ -1577,6 +1577,21 @@ GE_SIGNAL_CASES = tuple(case for case, _count in GE_SIGNAL_ROWS)
 _register_campaign_probe(
     "ge-signal", "PSP-GE-SIGNAL-001", GE_SIGNAL_ROWS,
 )
+# ge-signal-handlers (296, probe.c): #2397, the same three records per cell and a fourth, -act.
+GE_SIGNAL_HANDLER_CELLS = (
+    "ctl", "b01", "b02", "b03", "b01-nocb", "b02-nocb", "b03-nocb", "b02-block", "rjump-al", "rcall-al",
+    "two-b01", "two-b02", "mask-ctl", "mask-b01", "mask-b02", "in-stall", "in-enq", "in-head", "in-deq",
+    "in-cont", "in-cont-b03", "b01-e2", "b03-e0", "b03-e1", "b03-e3", "b08", "old-ctl", "old-b01", "old-b02",
+    "old-b03", "old-b01-nocb", "old-b03-e0", "old-b01-e1", "old-b01-e2", "old-b01-e3", "old-b01-e4", "b00",
+    "b04",
+)
+_register_campaign_probe(
+    "ge-signal-handlers", "PSP-GE-SIGNAL-002",
+    (("gsg-setup", 9),)
+    + tuple((f"gsg-{cell}-{part}", count) for cell in GE_SIGNAL_HANDLER_CELLS
+            for part, count in (*GE_SIGNAL_PARTS, ("act", 16)))
+    + (("gsg-teardown", 12),),
+)
 _register_campaign_probe(
     "kernel-misc", "PSP-KERNEL-MISC-001",
     {"sysclock-wide": 4, "ctrl-sampling-mode": 2, "thread-profiler": 2,
@@ -2056,6 +2071,24 @@ HLE_MODULE_CALLS_EDGE_ROWS = (
     ("me-self-stop-args", 23), ("me-self-stop-refused", 23),
 )
 _register_campaign_probe("hle-module-calls-edge", "PSP-HLE-MODULE-CALLS-002", HLE_MODULE_CALLS_EDGE_ROWS)
+# 292 (#5656): the helper ends its own module, alone and with a second thread of its own asleep.
+HLE_MODULE_SELF_LIVE_ROWS = tuple((row, 27) for row in (
+    "ml-status-beside", "ml-self-0x12", "ml-self-minus-17", "ml-self-args",
+    "ml-self-refused", "ml-self-result-0x44", "ml-self-beside", "ml-self-argp-past-ram",
+))
+_register_campaign_probe("hle-module-self-live", "PSP-HLE-MODULE-SELF-001", HLE_MODULE_SELF_LIVE_ROWS)
+# 246 (#5333): the helper is unloaded while something its module_start armed is still to come.
+HLE_UNLOAD_ARMED_ROWS = tuple((row, 25) for row in (
+    "ua-alarm", "ua-timer", "ua-vblank", "ua-alarm-start-refused", "ua-alarm-own", "ua-timer-own", "ua-vblank-own",
+))
+_register_campaign_probe("hle-unload-armed", "PSP-HLE-UNLOAD-ARMED-001", HLE_UNLOAD_ARMED_ROWS)
+# 247 (#5334): sceRtcRegisterCallback and sceRtcUnregisterCallback.
+HLE_RTC_CALLBACK_ROWS = (
+    ("rc-stubs", 8), ("rc-alarm-state", 2), ("rc-unregister-unknown", 0), ("rc-register", 14), ("rc-slot-form", 5),
+    ("rc-four", 8), ("rc-pending", 14), ("rc-pending-twice", 11), ("rc-wrong-object", 7), ("rc-other-thread", 16),
+    ("rc-deleted", 6),
+)
+_register_campaign_probe("hle-rtc-callback", "PSP-HLE-RTC-CALLBACK-001", HLE_RTC_CALLBACK_ROWS)
 # 244 and 245: the rows of 240 and 241, by a program that declares SDK 6.06 first.
 _register_campaign_probe("hle-thread-time-calls-sdk6", "PSP-HLE-THREAD-TIME-002",
                          (("sdk6-declare", 2), *HLE_THREAD_TIME_ROWS))
@@ -2185,6 +2218,15 @@ _register_campaign_probe("hle-utility-busy", "PSP-HLE-UTILITY-BUSY-001", HLE_UTI
 # hle-libc-pointers (236): kernel addresses of the probe's own memory, #6094 too.
 HLE_LIBC_POINTERS_ROWS = (("libcptr-time", 15), ("libcptr-day", 12), ("libcptr-zone", 12), ("libcptr-module", 4))
 _register_campaign_probe("hle-libc-pointers", "PSP-HLE-LIBC-PTR-001", HLE_LIBC_POINTERS_ROWS)
+# hle-async-pools (291): asking again after a background read was collected (#5868), pool details (#2397).
+HLE_ASYNC_POOLS_ROWS = (
+    ("as-idle", 10), ("as-wait", 14), ("as-poll", 14), ("as-stat1", 14), ("as-stat0", 14), ("as-waitcb", 14),
+    ("as-held", 18), ("as-running", 18), ("as-open", 8), ("as-missing", 10), ("as-close", 9), ("fpl-stride", 12),
+    ("fpl-option", 12), ("fpl-align", 10), ("fpl-order", 8), ("fpl-free", 7), ("fpl-create", 3), ("vpl-create", 12),
+    ("vpl-odd", 12), ("vpl-place", 16), ("vpl-holes", 9), ("vpl-fit", 9), ("vpl-size", 9), ("vpl-free", 5),
+    ("pool-alarm", 7),
+)
+_register_campaign_probe("hle-async-pools", "PSP-HLE-ASYNC-POOLS-001", HLE_ASYNC_POOLS_ROWS)
 
 # hle-adhoc-pdp (207, probe_hle_measure.c): #4740's lone-console ad hoc PDP sockets, built on
 # case 204's two workers. The group is created before the address is read: a PSP has no local
@@ -2991,6 +3033,39 @@ _register_campaign_probe(
     "vfpu-reserved-widths", "PSP-VFPU-RESERVED-001", VFPU_RESERVED_WIDTHS_ROWS,
 )
 
+
+# vfpu-prefix-forms (293, probe_hle_issues.c): the #326 forms that vfpu-prefix-state left out, each without a
+# prefix over three operand sets (<form>-n: two words of flags and 3 x 4 words), then over two sets with eight vpfxs
+# (-s), eight vpfxt (-t) and eight vpfxd or combined (-d) cells (two words of flags and 8 x 4 words).
+VFPU_PREFIX_FORMS = (
+    "vsgn-q", "vbfy1-p", "vbfy1-q", "vbfy2-q", "vsrt1-q", "vsrt2-q", "vsrt3-q", "vsrt4-q", "vfad-p", "vfad-t",
+    "vfad-q", "vavg-p", "vavg-t", "vavg-q", "vocp-p", "vocp-q", "vsocp-s", "vsocp-p", "vwbn-s", "vrcp-q",
+    "vnrcp-q", "vrexp2-q", "vf2h-p", "vf2h-q", "vf2iz-q", "vdet-p", "vsbn-s", "vcrs-t", "vhdp-q", "vscl-q",
+    "vdiv-q", "vcmovt-q-1", "vcmovt-q-6", "vqmul-q", "vcrsp-t", "vrot-q", "vtfm4-q", "vhtfm4-q", "vsge-q",
+    "vslt-q", "vscmp-q", "vt4444-q", "vt5551-q", "vt5650-q", "vh2f-s", "vh2f-p", "vc2i-s", "vuc2i-s", "vus2i-s",
+    "vus2i-p", "vs2i-s", "vs2i-p", "vi2uc-q", "vi2c-q", "vi2us-p", "vi2us-q", "vi2s-p", "vi2s-q", "vi2f-q",
+    "vrndi-s", "vrndi-q", "vrndf1-s", "vrndf1-q", "vrndf2-q", "vrnds-s", "vmmov-q", "vmidt-q", "vmscl-q",
+    "vmmul-q",
+)
+# vfpu-prefix-widths (298): the same rows for the other widths, and for two forms written over an operand (-ds, -dt).
+VFPU_PREFIX_WIDTHS = (
+    "vdiv-t", "vscl-t", "vhdp-p", "vhdp-t", "vdet-t", "vdet-q", "vdot-p", "vdot-t", "vsge-t", "vslt-t",
+    "vscmp-t", "vmin-t", "vmax-t", "vsbn-s-word", "vmov-t", "vabs-t", "vneg-t", "vsat0-t", "vsat1-t", "vidt-p",
+    "vidt-q", "vzero-q", "vone-q", "vrcp-p", "vrcp-t", "vnrcp-t", "vnsin-q", "vrexp2-t", "vsgn-p", "vsgn-t",
+    "vocp-t", "vf2iz-t", "vi2f-t", "vcmovt-t-1", "vcmovt-t-6", "vrndi-p", "vrndi-t", "vrndf1-p", "vrndf1-t",
+    "vrndf2-s", "vsbz-s", "vlgb-s", "vcst-t", "vcst-q", "vrot-p", "vrot-t", "vtfm2-p", "vhtfm2-p", "vtfm3-t",
+    "vhtfm3-t", "vcrsp-t-ds", "vcrsp-t-dt", "vqmul-q-ds", "vqmul-q-dt", "vmmov-p", "vmmov-t", "vmidt-p",
+    "vmidt-t", "vmzero-t", "vmzero-q", "vmone-p", "vmone-q", "vmscl-p", "vmscl-t", "vmmul-p", "vmmul-t",
+)
+_VFPU_PREFIX_TABLES = (
+    ("prefixes-st", 8), ("prefixes-d", 24), ("operands-float", 24), ("operands-compare", 24), ("operands-word", 24))
+VFPU_PREFIX_FORMS_ROWS, VFPU_PREFIX_WIDTHS_ROWS = (
+    (*_VFPU_PREFIX_TABLES, *((f"{form}-{row}", 14 if row == "n" else 34)
+                             for form in forms for row in ("n", "s0", "s1", "t0", "t1", "d0", "d1")))
+    for forms in (VFPU_PREFIX_FORMS, VFPU_PREFIX_WIDTHS))
+_register_campaign_probe("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", VFPU_PREFIX_FORMS_ROWS)
+_register_campaign_probe("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", VFPU_PREFIX_WIDTHS_ROWS)
+
 # ge-sample (109, probe_ge_sample.c): the #282 GE texture sample-point cells. Every draw is
 # emitted on every run, so the stream is fixed-shape: per mapping, primitive (triangle pair
 # or sprite), filter and texture, one `-draw` record (the GE wait outcome, 7 words) and one
@@ -3162,6 +3237,34 @@ CPU_COSTS_CELLS = (
 SCRATCH_COSTS_CELLS = (
     "empty", "load-hit", "load-hit-chase", "scratch-chase", "scratch-load", "scratch-store",
 )
+# cpu-loops (248, the same file): each cell in readings of some 1,500 microseconds; the row's last word is the rounds in
+# one reading.
+CPU_LOOPS_CELLS = (
+    "loop", "nop", "addu-row", "addu-chain", "sll-chain", "rotr-chain", "clz-chain", "ext-chain", "ins-chain",
+    "seb-chain", "bitrev-chain", "movz-chain", "min-chain", "mult-row", "mult-mflo", "mult-mflo-chain",
+    "mult-2nop-mflo", "mult-4nop-mflo", "mult-6nop-mflo", "madd-row", "madd-mflo", "div-mflo",
+    "divu-large-mflo", "div-30nop-mflo", "div-36nop-mflo", "div-42nop-mflo", "jump", "call-return",
+    "branch-taken", "branch-not-taken", "branch-alternates", "likely-taken", "likely-not-taken", "addu-branch",
+    "load-branch", "load-row", "load-chain", "load-use", "load-1nop-use", "load-2nop-use", "byte-load-use",
+    "unaligned-load", "store-row", "store-load", "miss-chain", "miss-row", "miss-store-row",
+    "miss-load-store-row", "uncached-load-row", "uncached-load-chain", "uncached-load-words",
+    "uncached-store-row", "uncached-store-words", "uncached-8stores-load", "edram-miss-row", "edram-miss-chain",
+    "edram-uncached-load-row", "edram-uncached-load-chain", "edram-uncached-store-row", "code-near", "code-far",
+    "fpu-add-row", "fpu-add-chain", "fpu-mul-row", "fpu-mul-chain", "fpu-div-row", "fpu-div-chain",
+    "fpu-div-20nop", "fpu-div-30nop", "fpu-sqrt-row", "fpu-sqrt-chain", "fpu-mov-row", "fpu-to-int-row",
+    "fpu-to-int-to-float-chain", "fpu-compare-row", "fpu-compare-branch", "mtc1-row", "mfc1-row", "mfc1-use",
+    "fpu-load-row", "fpu-load-1nop-add", "fpu-store-row", "vnop", "vadd-s-row", "vadd-s-chain", "vadd-t-chain",
+    "vadd-q-row", "vadd-q-chain", "vadd-q-prefixed-row", "vmul-q-row", "vmul-q-chain", "vdot-q-row",
+    "vdot-q-chain", "vhdp-q-chain", "vfad-q-chain", "vscl-q-row", "vscl-q-chain", "vmax-q-row", "vcrsp-t-row",
+    "vcrsp-t-chain", "vqmul-q-row", "vqmul-q-chain", "vtfm3-t-row", "vtfm3-t-chain", "vtfm4-q-row",
+    "vtfm4-q-chain", "vmmul-t-row", "vmmul-q-row", "vmmul-q-chain", "vdiv-s-row", "vdiv-s-chain",
+    "vdiv-s-20nop", "vdiv-q-row", "vsqrt-s-row", "vsqrt-s-chain", "vrcp-s-row", "vrcp-s-chain", "vrcp-q-row",
+    "vrsq-s-row", "vrsq-s-chain", "vsin-s-row", "vsin-s-chain", "vasin-s-row", "vexp2-s-row", "vlog2-s-row",
+    "vrot-q-row", "vi2f-q-row", "vf2in-q-row", "vmov-q-row", "vmov-q-chain", "vmidt-q-row", "viim-s-row",
+    "vcmp-vcmovt-q", "vcmp-branch", "lv-q-row", "lv-q-use", "sv-q-row", "lv-s-row", "sv-s-row", "mtv-row",
+    "mfv-row", "mfv-use", "vadd-s-mfv", "call-thread-id", "call-system-time", "call-signal-poll-sema",
+    "call-writeback-64", "call-writeback-all",
+)
 COSTS_DELAYS_US = (1, 2, 5, 10, 20, 50, 100, 150, 200, 210, 250, 300, 400, 500, 700, 1000)
 THREAD_COSTS_CELLS = (
     "signal-poll", "empty", "thread-life", "switch-sema", "switch-sema-vfpu", "switch-wakeup",
@@ -3196,6 +3299,23 @@ _register_campaign_probe("cpu-costs", "PSP-CPU-COSTS-001", CPU_COSTS_ROWS)
 _register_campaign_probe("thread-costs", "PSP-THREAD-COSTS-001", THREAD_COSTS_ROWS)
 _register_campaign_probe("scratch-costs", "PSP-CPU-COSTS-002", SCRATCH_COSTS_ROWS)
 _register_campaign_probe("wait-kinds", "PSP-WAIT-KINDS-001", WAIT_KINDS_ROWS)
+_register_campaign_probe("cpu-loops", "PSP-CPU-COSTS-003", _costs_rows(CPU_LOOPS_CELLS))
+
+# io-times (299, probe_hle_issues.c): #6092, in hle_run's order; the rows of times, then the others with their words.
+IO_TIMES_READS = (
+    "read-512", "read-2048", "read-4096", "read-16384", "read-32768", "read-65536", "read-131072", "read-262144",
+    "random-512", "random-4096", "random-32768", "random-65536", "same-512", "same-4096", "odd-place-2048",
+    "odd-place-65536", "odd-buffer-2048", "odd-buffer-65536", "flash-512", "flash-4096", "flash-65536",
+    "flash-random-4096",
+)
+IO_TIMES_CALLS = ("call-open", "call-lseek", "call-close", "call-getstat", "call-open-missing", "async-call-65536",
+                  "async-done-65536")
+_register_campaign_probe(
+    "io-times", "PSP-IO-TIMES-001",
+    {"card": 8, **dict.fromkeys(("write-open", "write-4096", "write-16384", "write-65536", "write-close"), 8),
+     **dict.fromkeys(IO_TIMES_READS + IO_TIMES_CALLS, 8), "share": 4, "wait-state": 9, "two-readers": 7,
+     "clock-333": 3, "read-333-4096": 8, "read-333-65536": 8, "clock-restored": 3, "remove": 3},
+)
 
 # hle-font-calls (250) and hle-font-faults (251), probe_hle_measure.c: the eight sceLibFont calls of #6094,
 # asked of a game's font library. A row has as many words as its kind: an open 9, a code 6, a font's
@@ -4239,6 +4359,51 @@ _register_campaign_probe(
     "at3-calls", "PSP-AT3-004", {case: (2 if case == "at3-calls-load" else 16) for case in AT3_CALLS_CASES},
 )
 
+# at3-starts (295, probe.c): #5634 and #5685, in run_at3_starts' order; k_a3s_plays' names and decode counts, then
+# k_a3s_fits' names.
+AT3_STARTS_PLAYS = (
+    ("w-f8-1024", 8), ("w-f8-0", 8), ("w-f4", 8), ("w-f12-1024-1208", 8), ("w-f12-1208-1024", 8),
+    ("w-f12-1024-1024", 8), ("w-f12-1024-2500", 8), ("w-f12-2500-1024", 8), ("w-f12-0-1208", 8),
+    ("w-f12-1024-0", 8), ("w-f12-500-1024", 8), ("w-f12-1024-500", 8), ("w-f16-1024-1208", 8), ("w-f8-500", 8),
+    ("w-none", 8), ("k-f8-1024", 2), ("k-f4", 2), ("k-f12-1024-1208", 2), ("k-f8-500", 2), ("l-f8-1024", 15),
+    ("l-f8-0", 15), ("l-f4", 15), ("l-f12-1024-1208", 15), ("l-f12-1208-1024", 15), ("s-f8-1024", 23),
+    ("s-f4-0", 23), ("s-f4-1024", 23), ("s-f12-1024", 23), ("s-f12-1208", 23), ("p-f8-2048", 7), ("p-f4", 7),
+    ("p-f12-2048-2232", 7), ("p-f12-2232-2048", 7), ("p-l-f8-2048", 12), ("p-l-f4", 12),
+    ("p-l-f12-2048-2232", 12),
+)
+AT3_STARTS_FITS = (
+    "f8-1024", "f8-0", "f4", "f12-1024-1208", "f12-1208-1024",
+    "f12-1024-2500", "f12-2500-1024", "f12-0-1208", "f12-1024-0", "p-f8-2048",
+    "p-f4", "p-f12-2048-2232", "p-f12-2232-2048",
+)
+_register_campaign_probe(
+    "at3-starts", "PSP-AT3-005",
+    {"at3-starts-load": 3, "at3-starts-ref": 7,
+     **{f"at3-starts-{play}-{part}": 16 for play, decodes in AT3_STARTS_PLAYS
+        for part in ("open", *(f"d{n:02d}" for n in range(decodes)))},
+     **{f"at3-starts-fit-{shape}": 7 for shape in AT3_STARTS_FITS}},
+)
+
+# at3-refusals (297, probe.c): #5930, #5634 and #5685, in run_at3_refusals' order; k_a3r_pieces, then k_a3r_plays'
+# names, decode counts and whether the cell sets a second buffer.
+AT3_REFUSALS_PIECES = (8, 12, 20, 43, 44, 51, 52, 60, 68, 76, 100, 135, 136, 143, 144, 145, 447, 448, 1055, 1056)
+AT3_REFUSALS_PLAYS = (
+    ("r-riff-f1", 12, False), ("r-riff-f3", 12, False), ("r-riff-head", 12, False), ("r-riff-1", 12, False),
+    ("r-riff-more", 12, False), ("r-riff-s", 17, False), ("r-data-f1", 13, False), ("r-data-f1-short", 12, False),
+    ("t-loop", 20, True), ("t-marked", 20, True), ("t-none", 16, False), ("t-lower", 20, True),
+    ("t-raise", 20, True), ("e-loop", 22, False), ("b-none", 9, False), ("b-i0-1024", 9, False),
+    ("b-z0-1024", 9, False), ("b-z0-955", 9, False), ("b-z0-954", 9, False), ("b-z0-500", 9, False),
+    ("b-i0-500", 9, False), ("b-z1-1024", 9, False), ("b-z3-1024", 9, False), ("b-i3-1024", 9, False),
+)
+_register_campaign_probe(
+    "at3-refusals", "PSP-AT3-006",
+    {"at3-refusals-load": 3, "at3-refusals-ref": 7,
+     **{f"at3-refusals-piece-{size}": 8 for size in AT3_REFUSALS_PIECES},
+     "at3-refusals-kept": 16,
+     **{f"at3-refusals-{play}-{part}": (12 if part == "after" else 16) for play, decodes, second in AT3_REFUSALS_PLAYS
+        for part in ("open", *(("second",) if second else ()), *(f"d{n:02d}" for n in range(decodes)), "after")}},
+)
+
 # audio-chan (223, probe.c): #6094, in run_audio_chan's order.
 AUDIO_CHAN_CASES = tuple(f"audio-chan-{cell}" for cell in ("free", "config", "volume", "len", "busy", "time", "end"))
 _register_campaign_probe("audio-chan", "PSP-HLE-AUDIO-CHAN-001", dict.fromkeys(AUDIO_CHAN_CASES, 16))
@@ -4885,7 +5050,8 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-null-out-pointers", "hle-audio-src", "hle-timer-order", "hle-savedata-getsize",
     "hle-savedata-nodata",
     "hle-io-trunc", "hle-thread-time-calls", "hle-module-calls", "hle-module-calls-edge",
-    "hle-thread-time-calls-sdk6", "hle-module-calls-sdk6",
+    "hle-thread-time-calls-sdk6", "hle-module-calls-sdk6", "hle-module-self-live",
+    "hle-unload-armed", "hle-rtc-callback",
     # The movie cases: SKIP where a library is not there or a call before did not return.
     "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
@@ -4903,12 +5069,14 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
                                    "hle-io-open-cells", "hle-io-names", "cpu-edges", "hle-intr-order", "cpu-costs",
-                                   "thread-costs", "scratch-costs", "wait-kinds", "hle-font-calls",
+                                   "thread-costs", "scratch-costs", "wait-kinds", "cpu-loops", "io-times",
+                                   "hle-font-calls",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",
                                    "vfpu-wider-ops",
-                                   "vfpu-reserved-widths"})
+                                   "vfpu-reserved-widths",
+                                   "vfpu-prefix-forms", "vfpu-prefix-widths"})
 
 #: hle-kernel-pool-bounds fixed-pool (create, delete) cell pairs.
 HLE_POOL_BOUNDS_FPL_PAIRS = (
@@ -4986,6 +5154,47 @@ GE_EXACT_RAW: dict[str, tuple[tuple[str, int], ...]] = {
     "ge-exact-raster": (*((f"fogs-{n}", 4) for n in range(4)), ("gour-span", 56), ("gour-tri0", 64),
                         ("gour-tri1", 64), ("gourw", 4), ("persp0", 64), ("persp1", 64)),
 }
+
+
+# ge-exact-prims (290, the same file, PSP-GE-EXACT-008): raw cells only, so its stream has one shape. Each head has the
+# draws made, the guard words written and the list's words (clear mode: the depth values changed) as its last three.
+GE_EXACT_PRIMS: dict[str, tuple[tuple[str, int], ...]] = {
+    # A strip of two quads: before the state change, after it, and with the change between PRIM and PRIM type 7.
+    **{f"nx-{change}": (("", 3),) for change in (
+        "none", "lit-amb", "lit-dif", "lit-dir", "lit-one", "lit-off", "lit-on", "mat-amb", "mat-emi", "mat-dif", "mat-src",
+        "fog-end", "fog-slope", "fog-col", "fog-on", "fog-off", "tex-size", "tex-small", "tex-shift", "tex-scale",
+        "tex-map", "tex-mtx", "tex-addr", "tex-on", "tex-off", "to-flat", "to-smooth", "lit-flat")},
+    # Mirrored 2D pictures and their controls, by scale: 20 on 30, 4 on 6, 8 on 12, 16 on 12, 12 on 14, 8 on 4.
+    **{f"{kind}{scale}": (("", 8),) for kind in (
+        "mir-u", "fwd-u", "swp-u", "tmir-u", "tfwd-u", "mir-v", "fwd-v", "tmir-v") for scale in range(6)},
+    **{f"{kind}{scale}": (("", 8),) for kind in ("xmir-u", "xfwd-u", "xtmir-u", "xmir-v") for scale in (0, 3)},
+    **{f"turn-{scale}": (("", 8),) for scale in range(5)},
+    # Lines, two windows of 16x16 pixels a record.
+    "ln-thru-a": (("", 24),), "ln-thru-b": (("", 16),), "ln-xf-a": (("", 24),), "ln-xf-b": (("", 16),),
+    # Clear mode: colour (-c) and depth (-z) of 20 states.
+    **{f"cl-{kind}": (("-c", 40), ("-z", 20)) for kind in ("line", "point", "spr", "tri")},
+}
+_register_campaign_probe(
+    "ge-exact-prims", "PSP-GE-EXACT-008",
+    {**{name: count for cell, records in GE_EXACT_PRIMS.items()
+        for name, count in ((cell, 8), *((f"{cell}{part}-{n}", 64) for part, rows in records for n in range(rows)))},
+     "vram-restore": 2},
+)
+
+
+# ge-depth-views (294, the same file, PSP-GE-DEPTHMAP-001): each cell numbers the pixels or texels of 16 KiB of VRAM and
+# records where the numbers lie: 25 words, then the places of 128 of them.
+GE_DEPTH_VIEW_CELLS: tuple[str, ...] = (
+    "cpu-v2", "cpu-v4", "cpu-v6",
+    "dz-565", "dz-5551", "dz-4444", "dz-8888", "dz-565-w256", "dz-8888-w256", "dz-8888-b13",
+    *(f"tx-{texel}{order}-v{view}" for texel in ("565", "8888") for order in ("", "-s") for view in (0, 2, 4, 6)),
+    "dz-565-v2", "dz-8888-v2", "dz-8888-v6", "fb-8888-v2", "fb-565-v2", "fb-8888-v6", "fb-565-v6",
+)
+_register_campaign_probe(
+    "ge-depth-views", "PSP-GE-DEPTHMAP-001",
+    {"vram": 2, **{name: count for cell in GE_DEPTH_VIEW_CELLS for name, count in ((cell, 25), (f"{cell}-at", 64))},
+     "vram-restore": 2},
+)
 
 
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.

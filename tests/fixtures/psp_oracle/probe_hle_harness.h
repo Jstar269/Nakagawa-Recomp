@@ -25,7 +25,16 @@
 /* What the helper's own thread does, if module_start makes one. */
 #define MC_THREAD_NONE 0u
 #define MC_THREAD_SLEEPS 1u
-#define MC_THREAD_STOPS_ITSELF 2u
+#define MC_THREAD_STOPS_ITSELF 2u        /* sceKernelStopUnloadSelfModuleWithStatus */
+#define MC_THREAD_SELF_STOPS 3u          /* sceKernelSelfStopUnloadModule */
+#define MC_THREAD_KIND 0xFFu
+#define MC_THREAD_BESIDE 0x100u          /* and module_start makes a second thread first, which sleeps */
+/* What module_start leaves armed (hle-unload-armed, #5333): self_argp is then an McArm. */
+#define MC_ARM_ALARM 0x200u
+#define MC_ARM_VTIMER 0x400u
+#define MC_ARM_VBLANK 0x800u
+#define MC_ARM_ANY (MC_ARM_ALARM | MC_ARM_VTIMER | MC_ARM_VBLANK)
+#define MC_VBLANK_SUBS 16u
 
 /* The block module_start gets. Every pointer is the probe's memory, which outlives the helper. */
 typedef struct {
@@ -40,6 +49,18 @@ typedef struct {
     int *self_status;        /* never NULL when the call is made */
 } McBlock;
 
+/* The probe's memory too. */
+typedef struct {
+    uint32_t due_us;
+    void *handler;           /* the probe's own function; NULL: the one in the helper's code */
+    uint32_t *count;         /* the handler's argument: the word it counts in */
+    uint32_t object;         /* back: the alarm, the timer or the number of the VBLANK handler */
+    uint32_t rc[3];
+    uint32_t armed_at;
+    uint32_t code;           /* back: where the helper's own handlers are, and their size in words */
+    uint32_t code_words;
+} McArm;
+
 enum {
     MC_W_START, MC_W_START_COUNT, MC_W_START_ARGS, MC_W_START_ARGP, MC_W_START_FIRST,
     MC_W_START_TID, MC_W_START_PRIO, MC_W_START_STACK, MC_W_START_ATTR, MC_W_START_MODID,
@@ -49,6 +70,7 @@ enum {
     MC_W_SELF_RETURN, MC_W_SELF_AFTER,
     MC_W_SET_STOP_RESULT,    /* the probe writes these two; module_stop reads them */
     MC_W_SET_STOP_DELAY,
+    MC_W_BESIDE,             /* the second thread */
     MC_WORDS
 };
 
