@@ -634,6 +634,9 @@ static void seed_from_init(const char *trace_path, CpuState *s) {
         if (strncmp(buf, "# init", 6) != 0)
             continue;
         found = 1;
+        /* The trace writer names only registers that are not zero (src/ref/interp.cpp), so an
+         * FCR31 it leaves out was 0, not the thread-entry word. */
+        s->fcr31 = 0u;
         char *tok = strtok(buf + 6, " \t\n");
         while (tok) {
             char *eq = strchr(tok, '=');
