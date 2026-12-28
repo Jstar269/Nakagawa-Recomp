@@ -41248,7 +41248,9 @@ static bool older_saves_seam(void *context) {
 
 /* The folder of the `i`th game. */
 static void older_saves_many_slot(char out[16], int i) {
-    snprintf(out, 16, "OLD%05d", (i * 7) % OLDER_SAVES_MANY + 1); /* not in name order */
+    /* Disc IDs as games have them, four letters and five digits: a start's choices are kept by
+       that key. Not in name order. */
+    snprintf(out, 16, "OLDS%05d", (i * 7) % OLDER_SAVES_MANY + 1);
 }
 
 /* #5919: forty games' old folders hold a save newer than the move, and the launcher finds them
@@ -41373,12 +41375,30 @@ static void test_older_saves_found_after_the_window(void) {
     }
     assert(nk_platform_remove_tree(fresh, NULL));
 
-    /* PLAY before there is an answer: the launch looks in this game's folder alone. */
+    /* PLAY before there is an answer, for a game whose texture pack is gone: the pack's card
+       comes first, and its "Play without the pack" is the start that looks in this game's
+       folder alone (review 2026-12-27, finding 9: the choice was set on the worker by hand
+       here, so a start that lost it on the way would have passed). */
+    char pack[NK_MAX_PATH], ini[NK_MAX_PATH + 32];
+    const PlayerPlayMode library_mode = app->settings.enhanced.library;
+    app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+    snprintf(pack, sizeof(pack), "%s%colder-save-pack", native_test_get_root(),
+             nk_platform_path_separator());
+    assert(nk_platform_mkdir_p(pack));
+    snprintf(ini, sizeof(ini), "%s%ctextures.ini", pack, nk_platform_path_separator());
+    write_text_file(ini, "[options]\nhash = quick\n");
+    assert(player_app_set_title_pack(app, 5, pack));
+    assert(nk_platform_remove_tree(pack, NULL)); /* its drive is gone */
     PlayerLaunchWork *work = (PlayerLaunchWork *)malloc(sizeof(*work));
-    assert(work && player_app_launch_begin(app, 5, work));
+    assert(work && !player_app_launch_begin(app, 5, work));
+    assert(!strcmp(app->last_error.error_code, "TEXTURE_PACK_REFUSED") &&
+           !strcmp(player_error_retry_label(&app->last_error), "Play without the pack"));
+    assert(player_app_retry_from_error(app) && app->request_launch &&
+           app->request_launch_index == 5);
+    assert(player_app_launch_begin(app, 5, work));
     assert(work->check_older_save && work->hold_for_older_save &&
            !strcmp(work->older_save.slot, slots[5]));
-    work->without_pack = true; /* an earlier card of this start had "Play without the pack" */
+    assert(work->without_pack); /* the pack's card had "Play without the pack" */
     seam = (OlderSavesSeam){0u, 0u};
     work->older_save.stop = older_saves_seam;
     work->older_save.stop_context = &seam;
@@ -41397,8 +41417,18 @@ static void test_older_saves_found_after_the_window(void) {
     assert(app->last_error.launch_choices.without_pack);
     assert(player_app_retry_from_error(app) && app->request_launch &&
            app->request_launch_index == 5);
-    assert(player_app_launch_begin(app, 5, work) && !work->check_older_save);
+    /* The start Play anyway asked for has that answer: begun without it, it would be refused
+       for the pack again, and the player would be back at the card already answered. */
+    bool begun = player_app_launch_begin(app, 5, work);
+    printf("[PLAYER_STATE_TEST] Play anyway after Play without the pack: begun %d, without "
+           "pack %d, looks for an older save %d (%s), expected 1 1 0\n", begun,
+           begun && work->without_pack, begun && work->check_older_save,
+           begun ? "no card" : app->last_error.error_code);
+    assert(begun && !work->check_older_save);
+    assert(work->without_pack);
     player_launch_work_release(work);
+    player_app_clear_title_pack(app, 5);
+    app->settings.enhanced.library = library_mode;
     /* The launcher closes during the look: no start, no card, no claim. */
     player_app_set_view(app, VIEW_LIBRARY);
     app->last_error.error_code[0] = '\0';
