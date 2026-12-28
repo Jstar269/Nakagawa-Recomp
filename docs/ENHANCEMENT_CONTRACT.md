@@ -2611,9 +2611,10 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   start with one line that names `glyphs=on` and exits 1, as an invalid `SR_NOVBPACE` does, so a script that set it
   is told rather than silently losing the part.
 - **Which draws.** A sprite primitive that maps one texel to one pixel (the smart 2D test of section 10.10, either
-  direction) over a rectangle of whole texels, each side 4 to 64 texels, inside a cached texture that has one level,
-  is not a render target and lies in main RAM, in 4444, 8888 or an indexed 4-bit or 8-bit format. Text drawn as
-  triangles, magnified or minified, from a page in VRAM, with a mip chain, or in 5650, 5551 or a block-compressed
+  direction) over a rectangle of whole texels, each side 4 to 64 texels, inside a cached texture in main RAM
+  that is not a render target, in 4444, 8888 or an indexed 4-bit or 8-bit format. The texture has one level or
+  a mip chain whose constant mode selects level 0 alone. Text drawn as triangles, magnified or minified, from
+  a page in VRAM, with other mip levels in use, or in 5650, 5551 or a block-compressed
   format keeps the game's own picture, byte for byte. The refusals are named: `vram`, `format`, `mip`, `scale`,
   `size`, `empty`, `colour`, `hard_edge`, `downsample` and `memory`, and two that guard callers other than the GE
   path, which has no such formats: `reversed` (a 4-bit buffer with its nibbles swapped, as sceFont keeps one) and
@@ -3769,6 +3770,7 @@ pixel's own place, so a small texture shown very large is a smooth gradient and 
 exception to the rule above: it moves the picture off the 1x picture's steps, by less than a sixteenth of the difference of
 the two texels each way. The guest can read it: a readback returns the top-left device sample, which holds the
 finer blend. Its off switches are 1x and Authentic. The color test compares the PSP's texel in either mode.
+Textures whose mip levels share a sheet keep the PSP's sixteenths even above 1x and with Texture filtering on.
 
 Enhanced does not cut a smooth vertex colour above 1x, with no key of its own. A PSP, and Authentic at every render scale, cuts it to
 whole steps of 255; so does Enhanced at 1x. Above 1x Enhanced keeps the fraction, because a texture function that doubles the

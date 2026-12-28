@@ -79,6 +79,7 @@ layout(location = 3) noperspective out vec4  v_color;
 layout(location = 4) flat out uvec4 v_uvbox;
 layout(location = 6) flat out vec2 v_vtxa;
 layout(location = 5) noperspective out vec3 v_highlight;
+layout(location = 7) flat out uvec4 v_plane[3];
 
 precise gl_Position;
 
@@ -357,6 +358,7 @@ void main() {
                        1.0);
     v_uv    = vec2(uw, vw);
     v_rw    = inv_w;
+    v_plane[2].w = 1u;   /* no CPU planes on this path */
     v_fog   = fog;
     v_color = vec4(div_rn(float(clamp8(r)), 255.0), div_rn(float(clamp8(g)), 255.0),
                    div_rn(float(clamp8(b)), 255.0), div_rn(float(clamp8(a)), 255.0));

@@ -269,7 +269,7 @@ _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
  * edge clamp above 1x (uv_edge_box); an axis whose low end exceeds its high end is free. A triangle
  * under F_LODFRAG carries its level of detail there instead (tri_lod_box), so the shaders take the
  * 16 bytes as raw bits. */
-typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba, highlight; float box[4]; } GpuVert;
+typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba, highlight; float box[4]; uint32_t plane[4]; } GpuVert;
 
 /* fragment push constants (must match psp.frag PC block; 128 bytes = the guaranteed
  * VK minimum maxPushConstantsSize) */
@@ -2885,7 +2885,7 @@ static void pipe_note_create(const PipeKey *k, int rmw, uint64_t ns) {
 
 /* ---- discard-free pipelines (SR_GPU_KILL_VARIANTS=1, #2578) ----------------------------------
  *
- * Every pipeline's fragment module holds psp.frag's four discards, and a module that may discard
+ * Every pipeline's fragment module holds psp.frag's five discards, and a module that may discard
  * keeps many GPUs from finishing the depth test and write before the shader, also for the draws
  * whose state can never take one. With the switch on, such a draw (frag_may_kill says which) uses a
  * second module with no discard in it. Any other value of the switch, and none, keeps every
@@ -2985,6 +2985,15 @@ static int alpha_test_may_fail(uint32_t atest) {
     }
 }
 
+/* The GpuVert at `at` of `buf`, for a pipe_make pipeline without T&L. One texture plane per vertex (tri_uvq): the first
+ * vertex reads all three as flat attributes. The other two fetch unused words up to two vertices past the draw, so
+ * every such buffer has two to spare. */
+static void bind_vertices(VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize at) {
+    const VkDeviceSize offsets[3] = { at, at + sizeof(GpuVert), at + 2 * sizeof(GpuVert) };
+    const VkBuffer buffers[3] = { buf, buf, buf };
+    vkCmdBindVertexBuffers(cmd, 0, 3, buffers, offsets);
+}
+
 /* Can the fragment shader discard a fragment of a draw with these constants, whatever its vertices
  * and texels are? Decided from the PSP state alone, test by test in ge.c's order; anything not
  * proven harmless answers 1.
@@ -2996,6 +3005,7 @@ static int alpha_test_may_fail(uint32_t atest) {
  *    stencil-fail op keeps the stencil (op 0); any other op stores.
  *  - Logic operations never drop a fragment, but such a batch reads its destination in a way of its
  *    own and keeps the ordinary module.
+ *  - A level of detail per fragment, transform mode: lod_span_q drops what clipping adds to a triangle.
  * The depth test is the pipeline's in both modules. */
 static int frag_may_kill(const PushPC *pc, const PipeKey *k) {
     const uint32_t flags = (uint32_t)pc->cfg[0] >> 8;
@@ -3006,6 +3016,7 @@ static int frag_may_kill(const PushPC *pc, const PipeKey *k) {
     }
     if ((flags & F_STENCIL) && ((uint32_t)pc->bl[2] & 7u) != 1u && ((uint32_t)pc->bl[3] & 7u) == 0u) return 1;
     if (((uint32_t)pc->bl[0] >> 28) & 1u) return 1;   /* BL_LOGIC */
+    if ((flags & (F_PERSP | F_LODFRAG)) == (F_PERSP | F_LODFRAG)) return 1;
     return 0;
 }
 
@@ -3053,14 +3064,19 @@ static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPi
     VkSpecializationInfo rmw_spec = { 3, rmw_entries, sizeof(rmw_consts), &rmw_consts };
     if (rmw) st[1].pSpecializationInfo = &rmw_spec;
 
-    VkVertexInputBindingDescription bind = { 0, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
-    VkVertexInputAttributeDescription at[6] = {
+    VkVertexInputBindingDescription bind[3];
+    for (uint32_t i = 0; i < 3; i++)
+        bind[i] = (VkVertexInputBindingDescription){ i, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
+    VkVertexInputAttributeDescription at[9] = {
         { 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
         { 1, 0, VK_FORMAT_R32G32_SFLOAT,       16 },
         { 2, 0, VK_FORMAT_R32_SFLOAT,          24 },
         { 3, 0, VK_FORMAT_R8G8B8A8_UNORM,      28 },
         { 4, 0, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, box) },
         { 5, 0, VK_FORMAT_R8G8B8A8_UNORM,      (uint32_t)offsetof(GpuVert, highlight) },
+        { 6, 0, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, plane) },
+        { 7, 1, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, plane) },
+        { 8, 2, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, plane) },
     };
     /* GeTnlVtx for psp_tnl.vert */
     VkVertexInputBindingDescription tbind = { 0, sizeof(GeTnlVtx), VK_VERTEX_INPUT_RATE_VERTEX };
@@ -3074,9 +3090,9 @@ static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPi
         { 6, 0, VK_FORMAT_R32_UINT,            (uint32_t)offsetof(GeTnlVtx, param) },
     };
     VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-    vi.vertexBindingDescriptionCount = 1;
-    vi.pVertexBindingDescriptions = k->tnl ? &tbind : &bind;
-    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : 6u;
+    vi.vertexBindingDescriptionCount = k->tnl ? 1u : 3u;
+    vi.pVertexBindingDescriptions = k->tnl ? &tbind : bind;
+    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : 9u;
     vi.pVertexAttributeDescriptions = k->tnl ? tat : at;
 
     VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
@@ -3888,6 +3904,8 @@ static int rmw_shader_depth(const Batch *b) {
     const uint32_t flags = (uint32_t)b->pc.cfg[0] >> 8;
     if (!b->key.zwrite) return 0;
     if (((uint32_t)b->pc.cfg[1] & 7u) != 1u) return 1;
+    /* lod_span_q rejects fragments outside the original triangle after clipping. */
+    if ((flags & (F_PERSP | F_LODFRAG)) == (F_PERSP | F_LODFRAG)) return 1;
 #if SR_GPU_DSTREAD_MUTANT != 6
     if ((flags & F_CTEST) && !ctest_passes_all(b)) return 1;
 #endif
@@ -4413,9 +4431,8 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
             else s_cpu_profile_stats.descriptor_bind_redundant++;
         }
         if (bound_tnl != (int)b->key.tnl) {
-            vkCmdBindVertexBuffers(s_cmd, 0, 1, b->key.tnl ? &s_cmd_slot->tbuf : &s_cmd_slot->vbuf,
-                                   b->key.tnl ? &r->tvertex_offset
-                                              : twin ? &r->twin_vertex_offset : &r->vertex_offset);
+            if (b->key.tnl) vkCmdBindVertexBuffers(s_cmd, 0, 1, &s_cmd_slot->tbuf, &r->tvertex_offset);
+            else bind_vertices(s_cmd, s_cmd_slot->vbuf, twin ? r->twin_vertex_offset : r->vertex_offset);
             bound_tnl = (int)b->key.tnl;
         }
         if (b->key.tnl)
@@ -9997,6 +10014,7 @@ static void put_vert(float x, float y, float z, float rw, float u, float v, floa
     o->x = ge_corner_snap(x, rw); o->y = ge_corner_snap(y, rw); o->z = z; o->rw = rw;
     o->u = u; o->v = v; o->fog = fog;
     memcpy(o->box, s_uv_box, sizeof o->box);
+    o->plane[3] = 0;
     uint32_t cr = (uint32_t)(r < 0 ? 0 : r > 255 ? 255 : r);
     uint32_t cg = (uint32_t)(g < 0 ? 0 : g > 255 ? 255 : g);
     uint32_t cb = (uint32_t)(b < 0 ? 0 : b > 255 ? 255 : b);
@@ -12726,11 +12744,36 @@ static int highlight_mask_partial(void) {
     return write_mask_partial(s_ge, &m);
 }
 
+/* Flat attributes come from the first vertex. Inside the triangle the signed 15-bit values
+ * plus 15 fractional bits fit in a word, so the shader can do the plane arithmetic modulo 2^32. */
+static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
+    out[2].plane[3] = 1u;   /* cut to sixteenths, even in through mode */
+    if (!persp || !ge_uvq_measured(a, b, c, (float)s_ge->tex_w, (float)s_ge->tex_h)) return;
+    const long long ax = (long long)(out[0].x * 16), ay = (long long)(out[0].y * 16);
+    const long long bx = (long long)(out[1].x * 16), by = (long long)(out[1].y * 16);
+    const long long cx = (long long)(out[2].x * 16), cy = (long long)(out[2].y * 16);
+    const long long area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+    if (!area) return;
+    const GeTriGrid grid = area > 0 ? ge_tri_grid(ax, ay, bx, by, cx, cy, area)
+                                    : ge_tri_grid(ax, ay, cx, cy, bx, by, -area);
+    const GeUvq p = area > 0 ? ge_uvq(&grid, a, b, c) : ge_uvq(&grid, a, c, b);
+    const GePlane planes[] = { p.u, p.v, p.q };
+    for (int i = 0; i < 3; i++) {
+        out[i].plane[0] = (uint32_t)planes[i].at;
+        out[i].plane[1] = (uint32_t)planes[i].dx;
+        out[i].plane[2] = (uint32_t)planes[i].dy;
+    }
+    out[0].plane[3] = (uint32_t)-ilogb(p.su);
+    out[1].plane[3] = (uint32_t)-ilogb(p.sv);
+    out[2].plane[3] = 2u;
+}
+
 static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
     { const GeVtx *vv[3] = { A, B, C };
       if (!hook_finite(vv, 3)) return cpu_profile_hook_leave(1); }
+    const int projected = persp && C->proj;
     int proj_reason = -1;
     GeVtx proj[3];
     if (__builtin_expect(C->proj, 0) && persp && s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr) {
@@ -12821,6 +12864,12 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
         for (uint32_t i = first; i < first + 3u; i++) memcpy(s_tvcpu[i].box, s_uv_box, sizeof s_uv_box);
         memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     }
+    if (!projected && (((uint32_t)b.pc.cfg[0] >> 8) & F_TEX)) {
+        tri_uvq(&s_vcpu[first], A, B, C, persp);
+        if (s_tvcpu)
+            for (uint32_t i = first; i < first + 3u; i++)
+                memcpy(s_tvcpu[i].plane, s_vcpu[i].plane, sizeof s_vcpu[i].plane);
+    }
     cpu_profile_vertex_done(vertex_started, 3);
     append(&b, first, 3);
     if (!s_wing_dst) {   /* a wing canvas draw is not the target's: no count, no HUD box */
@@ -12892,6 +12941,9 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     }
     /* Let hook_tri see which triangles interpolate different highlights. */
     if (p->params->separate && highlight_mask_partial()) return 0;
+    /* At 1x a textured triangle takes ge.c's whole-number planes, made from its three corners (tri_uvq). A vertex stage
+     * sees one corner at a time. */
+    if (s_scale == 1 && s_ge->tex_enable) return 0;
     const uint32_t nv = p->ntri * 3u;
     if (!nv || nv > MAX_TNL_VERTS) return 0;
     if (!s_tnl_ready && !tnl_alloc()) {
@@ -15469,11 +15521,10 @@ static void start_pass(const StartObjs *o, int rmw) {
     vkCmdBeginRenderPass(o->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     const VkViewport vp = { 0, 0, (float)FB_W, (float)FB_H, 0.0f, 1.0f };
     const float zero[4] = { 0 };
-    const VkDeviceSize at = 0;
     vkCmdSetViewport(o->cmd, 0, 1, &vp);
     vkCmdSetScissor(o->cmd, 0, 1, &rbi.renderArea);
     vkCmdSetBlendConstants(o->cmd, zero);
-    vkCmdBindVertexBuffers(o->cmd, 0, 1, &o->vb, &at);
+    bind_vertices(o->cmd, o->vb, 0);
     vkCmdBindDescriptorSets(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &o->tex_set, 0, NULL);
     vkCmdBindDescriptorSets(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1,
                             rmw ? &o->rmw_set : &o->snap_set, 0, NULL);
@@ -15496,7 +15547,7 @@ static int start_render(StartObjs *o) {
         !make_view(o->col, rgba, VK_IMAGE_ASPECT_COLOR_BIT, &o->col_v) ||
         !make_view(o->dep, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &o->dep_v) ||
         !make_buffer((START_W * START_H + START_PX) * 4u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &o->up, &o->up_m, &o->up_p) ||
-        !make_buffer(6u * START_CELLS * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &o->vb, &o->vb_m, &o->vb_p) ||
+        !make_buffer((6u * START_CELLS + 2u) * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &o->vb, &o->vb_m, &o->vb_p) ||
         !make_buffer(START_PX * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &o->back, &o->back_m, &o->back_p))
         return 0;
     /* These sets go back to their pools before a target or a palette asks for one. */
@@ -15936,7 +15987,8 @@ static int gegpu_init_parts(void) {
         SubmitSlot *slot = &s_submit[i];
         VKC(vkAllocateCommandBuffers(s_dev, &cbi, &slot->cmd));
         VKC(vkCreateFence(s_dev, &fci, NULL, &slot->fence));
-        if (!make_buffer((VkDeviceSize)VERT_ARENA_VERTS * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        /* Two spare vertices at the end of the ring (bind_vertices). */
+        if (!make_buffer((VkDeviceSize)(VERT_ARENA_VERTS + 2u) * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                          &slot->vbuf, &slot->vbuf_mem, (void **)&slot->vmap)) return 0;
         if (s_xfer_ring_bytes &&
             !make_buffer(s_xfer_ring_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,

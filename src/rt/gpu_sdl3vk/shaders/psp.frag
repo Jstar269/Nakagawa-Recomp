@@ -37,6 +37,7 @@ layout(location = 4) flat in uvec4 v_uvbox;  /* raw bits: edge clamp range (ge_g
                                                 triangle's level of detail (ge_gpu.c tri_lod_box) */
 layout(location = 6) flat in vec2 v_vtxa;    /* vertex A of that triangle, in guest pixels */
 layout(location = 5) noperspective in vec3 v_highlight;   /* ge.c GeVtx::highlight, 0 for most draws */
+layout(location = 7) flat in uvec4 v_plane[3];
 
 #ifndef SR_DST_INTERLOCK
 layout(location = 0) out vec4 o_color;
@@ -194,13 +195,21 @@ int lod_log16(float f) {
 float lod_span_q(float scale) {
     ivec2 px = ivec2(gl_FragCoord.xy) / int(scale);
     int ref = (px.x & ~3) + 1;
+    ivec2 a = ivec2(v_vtxa * 16.0);
+    ivec2 b = ivec2(bitfieldExtract(int(v_uvbox.x), 0, 17), bitfieldExtract(int(v_uvbox.y), 0, 17));
+    ivec2 c = ivec2(bitfieldExtract(int(v_uvbox.z), 0, 17),
+                    bitfieldExtract(int((v_uvbox.z >> 17) | (v_uvbox.y >> 26) << 15), 0, 17));
+    ivec3 x = ivec3(a.x, b.x, c.x), y = ivec3(a.y, b.y, c.y), dx = x.yzx - x, dy = y.yzx - y;
+    ivec3 e = dx * (px.y * 16 + 8 - y) - dy * (ref * 16 + 8 - x);
+    /* Clipping a triangle to the viewport can add a sample on a sloping edge.
+     * At 1x check its centre against the original edges, including the top-left rule. */
+    if (scale == 1.0) {
+        ivec3 here = e - 16 * (px.x - ref) * dy;
+        for (int i = 0; i < 3; i++)
+            if (uint(here[i]) >= 0xFF800000u || (here[i] == 0 && (dy[i] > 0 || (dy[i] == 0 && dx[i] < 0))))
+                discard;
+    }
     if (px.x > ref) {
-        ivec2 a = ivec2(v_vtxa * 16.0);
-        ivec2 b = ivec2(bitfieldExtract(int(v_uvbox.x), 0, 17), bitfieldExtract(int(v_uvbox.y), 0, 17));
-        ivec2 c = ivec2(bitfieldExtract(int(v_uvbox.z), 0, 17),
-                        bitfieldExtract(int((v_uvbox.z >> 17) | (v_uvbox.y >> 26) << 15), 0, 17));
-        ivec3 x = ivec3(a.x, b.x, c.x), y = ivec3(a.y, b.y, c.y), dx = x.yzx - x, dy = y.yzx - y;
-        ivec3 e = dx * (px.y * 16 + 8 - y) - dy * (ref * 16 + 8 - x);
         const uvec3 neg = uvec3(0xFF800000u);
         int left = int(bitfieldExtract(v_uvbox.y, 17, 9));   /* the scissor's first column */
         if (ref < left || any(greaterThanEqual(uvec3(e), neg))) {
@@ -309,6 +318,31 @@ ivec4 sheet_level(vec2 uv, int level, bool linear) {
     return linear ? ct_bilinear(p, sz, cm, off, 1, lim, 0) : ct_texel(ivec2(floor(p)), sz, cm, off, 1, lim, 0);
 }
 
+/* ge_uvq_at cuts the product to whole 1/4096 texels before converting to float.
+ * The plane scale is a power of two, passed as a right shift. */
+float plane_coord(uint hi, uint lo, uint shift) {
+    if (shift >= 32u) return float(hi >> min(shift - 32u, 31u));
+    return ldexp(float(hi), 32 - int(shift)) + float(lo >> shift);
+}
+
+/* Keep the original varyings for derivatives and LOD. */
+vec2 triangle_uv() {
+    uvec2 p = uvec2(gl_FragCoord.xy * 16.0);
+    uvec3 at = uvec3(v_plane[0].x, v_plane[1].x, v_plane[2].x);
+    uvec3 dx = uvec3(v_plane[0].y, v_plane[1].y, v_plane[2].y);
+    uvec3 dy = uvec3(v_plane[0].z, v_plane[1].z, v_plane[2].z);
+    ivec3 uvq = ivec3(at + p.x * dx + p.y * dy) >> 15;
+    /* Divide 2^36 by q in two parts so this works without shaderInt64. */
+    uint q = uint(max(uvq.z, 1));
+    uint top = (1u << 20) / q;
+    uint tail = (((1u << 20) - top * q) << 16) / q;
+    uvec2 mag = uvec2(abs(uvq.xy)), hi, lo;
+    umulExtended(mag, uvec2((top << 16) | tail), hi, lo);
+    hi += mag * (top >> 16);
+    vec2 texel = vec2(plane_coord(hi.x, lo.x, v_plane[0].w), plane_coord(hi.y, lo.y, v_plane[1].w));
+    return vec2(sign(uvq.xy)) * texel / 4096.0;
+}
+
 void main() {
     int flags = pc.cfg.x >> 8;
     int fbfmt = (flags >> 10) & 3;
@@ -363,6 +397,10 @@ void main() {
             vec4 uvbox = lod_tri ? vec4(1.0, 1.0, 0.0, 0.0) : uintBitsToFloat(v_uvbox);
             if (uvbox.x <= uvbox.z) uv.x = clamp(uv.x, uvbox.x, uvbox.z);
             if (uvbox.y <= uvbox.w) uv.y = clamp(uv.y, uvbox.y, uvbox.w);
+            if (v_plane[2].w != 0u && ((pc.bl.x >> 30) & 1) == 0) {
+                uv = rscale == 1 && v_plane[2].w == 2u ? triangle_uv() : exact_snap(uv);
+                uv = trunc(uv * 16.0) / 16.0;
+            }
             vec2 uv_raw = uv;
             vec2 uv_ct = ct_snap(uv);   /* the coordinate the color test's exact texel takes */
             uv = floor(uv * 4096.0 + vec2(0.5)) / 4096.0;

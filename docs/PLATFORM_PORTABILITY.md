@@ -612,8 +612,8 @@ first proof. A later asynchronous transfer must preserve the same generations. S
 
 **Measured: the GE shader needs no OpenGL version of its own.** `gl_shader_source` in
 `tools/shader_embed.py` rewrites the declarations of the Vulkan renderer's `psp.vert` and `psp.frag`
-into GLSL 3.30 core and GLSL ES 3.00, and gives both a `bitfieldExtract`, which they lack; no line of
-the GE's arithmetic changes. `GeShaderOnGlTests` in `tools/test_gl_present.py` runs 57 display-list cells
+into GLSL 3.30 core and GLSL ES 3.00, and gives both a `bitfieldExtract`, an `umulExtended` and an `ldexp`,
+which they lack; no line of the GE's arithmetic changes. `GeShaderOnGlTests` in `tools/test_gl_present.py` runs 57 display-list cells
 on each API, through the software GE and through `GeGpuHooks` into OpenGL, and compares every colour and
 depth pixel. On Mesa llvmpipe:
 
@@ -625,7 +625,7 @@ depth pixel. On Mesa llvmpipe:
   4 pixels, and the slope mode's blend of two mip levels.
 - The other 8 cells are 8888 too. Interpolated colours and depths differ by up to one code, a modulate, decal
   or blend texture function by up to two, and a perspective-correct nearest texture takes the neighbouring
-  texel at 10 of 41,178 pixels.
+  texel at 1 of 41,178 pixels.
 - All 65,536 depth values pass OpenGL's -1 to 1 clip space into a D16 image and back, and OpenGL ES 3.0
   reads them through a pass that packs them into RGBA8. `EXT_clip_control` is not needed for them.
 
@@ -636,7 +636,8 @@ The cells also leave out fixed-function blending, constant mip levels, a level o
 render targets as textures, partial write masks, lines, points and render scales above 1.
 
 On OpenGL a `flat` varying comes from a triangle's last vertex, on Vulkan from its first. The shader reads
-the position of vertex A from one, so an OpenGL renderer submits a triangle as B, C, A.
+the position of vertex A from one, so an OpenGL renderer submits a triangle as B, C, A. The triangle's three
+texture planes are `flat` too: on Vulkan each vertex holds one, here that last vertex holds all three.
 
 One graphics card has run them, before the two level-of-detail cells were added and the shader took that
 level per span and filtered textures itself: on Windows, an NVIDIA RTX 3080 with driver 621.47 passed the

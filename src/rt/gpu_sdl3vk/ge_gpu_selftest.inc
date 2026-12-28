@@ -7588,6 +7588,7 @@ static int coherence_run_mip_sheet(void) {
         { "odd sizes, blended",      4u, MSH_ODD, 3u, 0u, 0xF9u, 0x006u, 0u, 0.0f, 0 },
         { "odd sizes, slope",        4u, MSH_ODD, 3u, 2u, 0xF0u, 0x004u, 0u, 0.5f, 0 },
         { "odd sizes, constant",     4u, MSH_ODD, 3u, 1u, 0x20u, 0x004u, 0u, 0.0f, 0 },
+        { "constant, linear",        4u, MSH_ODD, 3u, 1u, 0x20u, 0x105u, 0u, 0.0f, 0 },
         { "odd sizes, CLUT8",        4u, MSH_ODD, 5u, 0u, 0u, 0x004u, 0u, 0.0f, 0 },
         { "more levels",             7u, MSH_MANY, 3u, 0u, 0x40u, 0x004u, 0u, 0.0f, 0 },
         { "more levels, blended",    7u, MSH_MANY, 3u, 0u, 0x40u, 0x007u, 0u, 0.0f, 0 },
@@ -10996,7 +10997,8 @@ static int coherence_run_tnl_parity(void) {
                 if (d > swmax) swmax = d;
             }
         }
-        const int want_gpu = c->gpu && s_vs_tnl != VK_NULL_HANDLE;
+        /* The runs leave the cell's state: at 1x a textured triangle keeps ge.c's T&L (hook_tnl_prim). */
+        const int want_gpu = c->gpu && s_vs_tnl != VK_NULL_HANDLE && !(s_scale == 1 && s_ge->tex_enable);
         const int route_ok = want_gpu ? t_gpu > 0 : t_gpu == 0;
         if (cdiff || zdiff || !route_ok || !drawn) {
             fprintf(stderr, "gpu coherence selftest [tnl-parity/%s]: FAIL colour_diff=%zu depth_diff=%zu "
@@ -22065,6 +22067,8 @@ static int coherence_run_kill_variants(void) {
         { {"zr-above",      KV_XTRI, {0x1e000000u, 0xd6008001u, 0xd700ffffu}}, KV_DROPS },
         { {"zr-clear-below", KV_XTRI, {0xd3000301u, 0xd6000000u, 0xd7007fffu}}, KV_DROPS },
         { {"zr-through",    KV_SPRITE, {0xd6000000u, 0xd7007fffu}}, KV_KEEPS },      /* through mode has no range */
+        /* A level of detail per fragment: lod_span_q drops what clipping adds to a triangle. */
+        { {"mip-lod",       KV_XTRI, {0xc2010000u, 0xc6000004u, 0xa1700000u, 0xa9080010u, 0xb9000103u}}, KV_COULD },
 #undef KV_SPRITE
 #undef KV_XTRI
     };
@@ -32333,6 +32337,7 @@ int gegpu_ace_af_selftest(void) {
     }
     g->vtype &= ~through;
     if (ok) ok = ace_af_pixels(0) && ace_af_pixels(1);
+    if (ok) ok = coherence_run_mip_sheet();
     if (ok) printf("gpu ace selftest: PASS af=%d through-mode exact, transformed linear filtered, "
                    "nearest kept, a slanted surface smoother\n", s_ace_af);
     return ok;

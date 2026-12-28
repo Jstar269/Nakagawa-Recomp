@@ -68,8 +68,7 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   one uber fragment shader (`shaders/psp.frag`: texfunc 0-7 + RGBA/double bits, alpha
   test, fog, minz/maxz discard, clear mode), pipelines cached per
   blend/depth/cull/write-mask key, dynamic viewport/scissor/blend-constants, vertices
-  pre-snapped to the 28.4 grid, noperspective interpolation of (u·rw, v·rw, rw) to
-  match the software inner loop exactly.
+  pre-snapped to the 28.4 grid. The first vertex carries the texture planes at 1x.
 - Targets at different addresses may share guest bytes. At most one of them owes a byte to guest VRAM, and
   among the colour targets it holds the newest pixels there (#3972). `vram_box_settle` asks who that is
   before a box is drawn over, copied by a block transfer or shown, and writes that target back (#5936). A
@@ -137,10 +136,10 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   texture function over a flat colour and a nearest-filtered texture. A linear-filtered or mipmapped
   texel, an interpolated vertex colour and a fog factor can still be a step away, and the mask can
   then show that as a larger difference.
-- What varies over a triangle can be one step away from `ge.c`, which takes a PSP's own steps (`ge_plane` and `ge_uvq` in
-  `ge_shared.h`, #6099): a smooth colour, whose steps a PSP rounds down to 1/1024, by one; and where w changes, the texel,
-  because a PSP holds u/w, v/w and 1/w in 15 bits, for up to 3.3 % of the pixels of a texture 1024 texels wide. Here both
-  are interpolated in floating point. Corners and the colours along a line are the same in both.
+- At 1x triangles transformed on the CPU use the same integer texture planes as `ge.c`, within the range that
+  `ge_uvq_measured` in `ge_shared.h` allows. A textured draw keeps ge.c's T&L there, because the planes need a
+  triangle's three corners. Higher scales still interpolate in floating point.
+  A smooth colour can differ by one because the software renderer rounds its steps down to 1/1024.
 - A smooth vertex colour is cut to whole steps, as `ge.c` and a PSP cut it, where `psp_exact(scale)` says so: in Authentic always, in
   Enhanced at 1x. In Enhanced above 1x it is not cut, because a texture function that doubles the colour would show every other step
   alone (`vertex-colour`, `colour-modes`).

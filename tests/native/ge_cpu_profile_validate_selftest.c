@@ -3491,49 +3491,44 @@ static void test_ge_interpolation_psp(void) {
     }
 }
 
-/* Where the PSP's 15-bit rule was not measured the texel stays the exact one (ge_shared.h ge_uvq_measured): a triangle whose w are 1, 100
- * and 1, and one whose u lie below 0. The rule would be more than a texel off on the first, and has no bits for the second.
- * The corners lie a thirty-second outside whole pixels, away from the middle, so the grid puts them on the whole pixels. */
+/* Synthetic checks of case 289 (ge_shared.h GePlane says how far it is measured). At equal w the largest absolute u
+ * leaves just whole texels in the 15-bit plane. Through mode skips the plane, but
+ * both paths cut towards zero to sixteenths before rounding down. */
 static void test_ge_interpolation_outside(void) {
-    static const struct { const char *what; float w[3], u[3], v[3]; } cells[2] = {
-        { "w from 1 to 100", { 1.0f, 100.0f, 1.0f }, { 0.0f, 1.0f, 0.25f }, { 0.0f, 0.5f, 1.0f } },
-        { "u below 0", { 1.0f, 2.0f, 3.0f }, { -0.875f, -0.125f, -0.5f }, { 0.0f, 0.5f, 1.0f } },
-    };
-    static const double px[3] = { 0.0, 64.0, 0.0 }, py[3] = { 0.0, 0.0, 64.0 };
+    GeVtx a = { .rw = 1.0f }, b = { .rw = 1.0f / 1000.0f }, c = { .rw = 1.0f };
+    expect(ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "w from 1 to 1000");
+    b.rw = 0.0005f;
+    expect(!ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "unmeasured w ratio");
+    b.rw = 1.0f; b.u = -25600.0f; b.v = 25600.0f;
+    expect(ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "100 textures in either direction");
+    /* The pu-100 row spans u = 100 to 101. */
+    b.u = 101.0f * 256.0f;
+    expect(ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "far edge of pu-100");
+    b.u += 1.0f;
+    expect(!ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "beyond pu-100");
+    const GeTriGrid grid = ge_tri_grid(300, 10, 500, 400, 20, 200, 147200);
+    expect(grid.first == 1, "interpolation_outside", "start opposite the middle corner on the left");
     uint32_t *tex = (uint32_t *)SR_HOST(IP_TEX);
     const uint32_t *fb = (const uint32_t *)SR_HOST(0x04100000u);
     for (uint32_t i = 0; i < 256u * 256u; i++) tex[i] = 0xFF000000u | i;     /* red and green name the texel */
-    for (int t = 0; t < 2; t++) {
+    for (int through = 0; through < 2; through++) {
         ip_begin();
         W(0x1E, 1u); W(0xC0, 0u); W(0xC2, 0u); W(0xC3, 3u); W(0xA0, IP_TEX & 0x00FFFFFFu);
         W(0xA8, ((IP_TEX >> 8) & 0x000F0000u) | 256u); W(0xB8, 8u | (8u << 8)); W(0xC6, 0u); W(0xC7, 0u); W(0xC8, 0u);
         W(0xC9, 0x103u); W(0xCB, 0u); W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0u); W(0x4B, 0u); W(0x50, 0u);
-        ip_transform();
+        if (!through) ip_transform();
         for (int k = 0; k < 3; k++) {
-            const float z = cells[t].w[k], x = (float)px[k] - 0.03125f, y = (float)py[k] - 0.03125f;
-            ip_vert(cells[t].u[k], cells[t].v[k], 0xFFFFFFFFu, (x / 128.0f - 1.0f) * z, (y / 128.0f - 1.0f) * z, z);
+            const float x = k == 1 ? 64.0f : 0.0f, y = k == 2 ? 64.0f : 0.0f;
+            if (through) ip_vert(-0.03125f, -1.0625f, 0xFFFFFFFFu, x, y, 0);
+            else ip_vert(-25344.75f / 256, -1.03125f / 256, 0xFFFFFFFFu, x / 128 - 1, y / 128 - 1, 1);
         }
         ip_prim(3u, 0u);
         ip_run();
-        unsigned seen = 0, wrong = 0;
-        for (uint32_t y = 0; y < 64u; y++)
-            for (uint32_t x = 0; x + y < 63u; x++) {
-                const double b = ((double)x + 0.5) / 64.0, c = ((double)y + 0.5) / 64.0, share[3] = { 1.0 - b - c, b, c };
-                double u = 0.0, v = 0.0, q = 0.0;
-                for (int k = 0; k < 3; k++) {
-                    const double rw = share[k] / (double)cells[t].w[k];
-                    u += rw * (double)cells[t].u[k]; v += rw * (double)cells[t].v[k]; q += rw;
-                }
-                u = u / q * 256.0; v = v / q * 256.0;
-                const double fu = u - floor(u), fv = v - floor(v);
-                if (fu < 0.02 || fu > 0.98 || fv < 0.02 || fv > 0.98) continue;     /* a float may fall on either side */
-                seen++;
-                const uint32_t want = ((uint32_t)(int)floor(u) & 255u) | ((uint32_t)(int)floor(v) & 255u) << 8;
-                wrong += (fb[y * 512u + x] & 0xFFFFFFu) != want;
-            }
-        char text[128];
-        snprintf(text, sizeof text, "%s: %u of %u texels are not the exact ones", cells[t].what, wrong, seen);
-        expect(seen > 1500u && wrong == 0u, "interpolation_outside", text);
+        unsigned wrong = 0;
+        for (int y = 0; y < 63; y++)
+            for (int x = 0; x + y < 63; x++)
+                wrong += (fb[y * 512 + x] & 0xFFFFFFu) != (through ? 0xFE00u : 0xFF00u);
+        expect(!wrong, "interpolation_outside", through ? "negative through coordinates" : "negative equal-w plane");
     }
 }
 

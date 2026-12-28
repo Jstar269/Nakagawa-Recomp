@@ -5141,6 +5141,11 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
                     iv_dy = (iv_dy - fv * irw_dy) * inv_rw;
                 } else { u = iu; fv = iv; }
                 if (uvq_on) ge_uvq_at(&uvq, x * 16ll + 8, y * 16ll + 8, &u, &fv);
+                /* Cut towards zero before the sampler rounds down (case 289, ge_shared.h GePlane). */
+                if (!proj) {
+                    u = truncf(u * 16.0f) * (1.0f / 16.0f);
+                    fv = truncf(fv * 16.0f) * (1.0f / 16.0f);
+                }
                 rho2 = tex_footprint_rho2(iu_dx, iv_dx, iu_dy, iv_dy);
             }
             int r, g, b, a;

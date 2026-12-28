@@ -380,32 +380,45 @@ static inline float line_end_grid(float from_centre, float centre) {
     return floorf((truncf(from_centre / bit) * bit + centre) * 16.0f) / 16.0f;
 }
 
-/* 1/w as the corner of a triangle takes it: to the nearest of 17 significant bits. Measured with w 3 (a corner lands a
- * sixteenth nearer to the centre, as 1/3 is a little less in 17 bits), 2.5, 1.25 and 4 (no shift): PSP-GE-EXACT-006, persp0
- * and persp1. How many bits it is beyond that is not measured: 13, 21 and 25 say the same of these four. */
+/* Screen placement, PSP-GE-EXACT-006. Only the w = 3 corner moves a sixteenth towards
+ * the centre. Rounding 1/w to 17 bits reproduces those eight corners, as do 21 bits.
+ * The PSP's reciprocal table has not been measured. */
 static inline float ge_corner_rw(float w) {
     return ge_bits_float((ge_float_bits(1.0f / w) + 0x40u) & ~0x7Fu);
 }
 
 /* ---- What a PSP interpolates over a triangle, in whole numbers (PSP-GE-EXACT-006, #6099) ----
- * Positions are in sixteenths of a pixel. Each attribute starts at the leftmost corner (of two, the upper one) and takes
+ * Positions are in sixteenths of a pixel. Each attribute starts at an end of the long edge and takes
  * one step per pixel across and one down. A step is not exact, so a pixel far from that corner can be one lower.
  *   - A colour's steps are rounded down to 1/1024. All 1,567 pixels of the measured triangle, wound both ways, and the six
  *     ramps agree. A value below 0 is 0.
  *   - u/w, v/w and 1/w are held in 15 bits, counted from the top bit of the largest of the three corners, and cut off; their
  *     steps have 11 bits more, cut towards 0. The value at a pixel is cut to the 15 bits again, and 1/w is inverted before
- *     it multiplies. That gives 8,180 of the 8,192 texel numbers of persp1 and all 8,192 of persp0; exact arithmetic misses
- *     1,027 of persp1. The other 12 are one texel off, and why is not known.
- * Which corner is the start: both triangles of persp1 want the leftmost one, and one of them has another as its upper one.
- * Not measured: w that differ by more than a factor of 4, and texture coordinates below 0 or past the texture's size.
- * There ge_uvq_measured says no, and the exact arithmetic stays. */
+ *     it multiplies. Case 289 reaches equal w, ratios up to 1000 and coordinates 100 textures outside [0,1].
+ * Beyond that and for projected textures we keep the floating-point interpolation.
+ * Case 289 is the probe ge-exact-steps, PSP-GE-EXACT-007. Its record is not in docs/HARDWARE_ORACLE.md, so what rests on it
+ * alone counts as not measured: which end of the long edge a plane starts at, this wider range, and the cut of a coordinate
+ * to sixteenths towards 0 (ge.c raster_tri). */
 typedef struct GePlane { uint64_t at, dx, dy; } GePlane;   /* two's complement: a product may wrap, the sum does not */
 typedef struct GeTriGrid { long long x[3], y[3], area2; double inv; int first; } GeTriGrid;   /* area2 > 0 */
 
+/* Case 289. Start at the left end if the middle corner is on the right. Only one measured triangle
+ * has it on the left. For a horizontal edge take its left corner. */
 static inline GeTriGrid ge_tri_grid(long long ax, long long ay, long long bx, long long by, long long cx, long long cy, long long area2) {
     GeTriGrid g = { { ax, bx, cx }, { ay, by, cy }, area2, 1.0 / (double)area2, 0 };
-    for (int i = 1; i < 3; i++)
-        if (g.x[i] < g.x[g.first] || (g.x[i] == g.x[g.first] && g.y[i] < g.y[g.first])) g.first = i;
+    int top = 0, bottom = 0;
+    for (int i = 1; i < 3; i++) {
+        if (g.y[i] < g.y[top]) top = i;
+        if (g.y[i] > g.y[bottom]) bottom = i;
+    }
+    const int mid = 3 - top - bottom;
+    if (g.y[mid] == g.y[top]) g.first = g.x[mid] < g.x[top] ? mid : top;
+    else if (g.y[mid] == g.y[bottom]) g.first = g.x[mid] < g.x[bottom] ? mid : bottom;
+    else {
+        /* Positive winding puts the middle corner on the right if it follows the top. */
+        const int right = (top + 1) % 3 == mid;
+        g.first = (right ? g.x[top] <= g.x[bottom] : g.x[top] >= g.x[bottom]) ? top : bottom;
+    }
     return g;
 }
 
@@ -454,7 +467,7 @@ static inline int ge_line_colour(int from, int to, long long along, long long le
 #define GE_UVQ_STEP_BITS 11
 typedef struct GeUvq { GePlane u, v, q; double su, sv; } GeUvq;
 static inline GePlane ge_uvq_plane(const GeTriGrid *g, float a, float b, float c, int *e) {
-    *e = ge_exponent(fmaxf(a, fmaxf(b, c)));                     /* none is negative (ge_uvq_measured) */
+    *e = ge_exponent(fmaxf(fabsf(a), fmaxf(fabsf(b), fabsf(c))));
     const float scale = ge_pow2(15 - *e);
     const int v[3] = { (int)(a * scale), (int)(b * scale), (int)(c * scale) };
     return ge_plane(g, v, GE_UVQ_STEP_BITS, 0);
@@ -462,9 +475,16 @@ static inline GePlane ge_uvq_plane(const GeTriGrid *g, float a, float b, float c
 static inline int ge_uvq_measured(const GeVtx *a, const GeVtx *b, const GeVtx *c, float tex_w, float tex_h) {
     const GeVtx *v[3] = { a, b, c };
     const float lo = fminf(a->rw, fminf(b->rw, c->rw)), hi = fmaxf(a->rw, fmaxf(b->rw, c->rw));
-    if (!(lo > 0.0f) || lo == hi || hi > 4.0f * lo) return 0;
-    for (int i = 0; i < 3; i++)
-        if (v[i]->proj || !(v[i]->u >= 0.0f) || !(v[i]->v >= 0.0f) || !(v[i]->u <= tex_w * v[i]->rw) || !(v[i]->v <= tex_h * v[i]->rw)) return 0;
+    if (hi > 1000.0f * lo) return 0;
+    for (int i = 0; i < 3; i++) {
+        /* Keep the plane inputs within ge_exponent's range before converting to integers. */
+        if (!(v[i]->rw >= 0x1p-101f && v[i]->rw < 0x1p100f) ||
+            fabsf(v[i]->u) >= 0x1p100f || fabsf(v[i]->v) >= 0x1p100f) return 0;
+        /* Case 289's pu-100 runs from 100 to 101 repeats. */
+        const float low = -100.0f * v[i]->rw, high = 101.0f * v[i]->rw;
+        if (v[i]->proj || !(v[i]->u >= tex_w * low && v[i]->u <= tex_w * high) ||
+            !(v[i]->v >= tex_h * low && v[i]->v <= tex_h * high)) return 0;
+    }
     return 1;
 }
 static inline GeUvq ge_uvq(const GeTriGrid *g, const GeVtx *a, const GeVtx *b, const GeVtx *c) {
@@ -477,7 +497,8 @@ static inline GeUvq ge_uvq(const GeTriGrid *g, const GeVtx *a, const GeVtx *b, c
     r.sv = ldexp(1.0, ev - eq - 24);
     return r;
 }
-/* The quotient is cut, never rounded up to the next texel: 12 bits below the texel's are kept. */
+/* Case 289 indicates a 16-bit texture reciprocal. Rounding to nearest trades five
+ * known misses in persp1 for five others. Keep the previous division until measured. */
 static inline void ge_uvq_at(const GeUvq *p, long long x16, long long y16, float *u, float *v) {
     const long long q = ge_plane_at(&p->q, x16, y16, GE_UVQ_STEP_BITS);
     /* The quotient of whole numbers this small never rounds up to a whole number in a double. */
