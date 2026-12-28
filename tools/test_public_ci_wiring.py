@@ -8804,8 +8804,8 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
     def test_a_target_that_is_not_stale_still_resolves_or_fails(self) -> None:
         """#5781 is about a pull request that closed or moved on, and nothing else: a run of no pull request, bad
         input, an API error and a dispatch that names a closed pull request must fail as before."""
-        closed = self.PULL | {"state": "closed", "closed_at": "2026-12-22T20:42:30Z"}
-        dispatch = {"event": "workflow_dispatch", "payload": {"inputs": {"pull_request_number": 7}}}
+        closed: dict[str, Any] = self.PULL | {"state": "closed", "closed_at": "2026-12-22T20:42:30Z"}
+        dispatch: dict[str, object] = {"event": "workflow_dispatch", "payload": {"inputs": {"pull_request_number": 7}}}
         unmapped = "does not map to exactly one open PR"
         source = "did not identify an exact source repository, branch, and head SHA"
         broken: dict[str, tuple[dict[str, object], str]] = {
@@ -8836,7 +8836,8 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
             "dispatch names a closed one": (dispatch | {"get": closed}, "pull request 7 is not open"),
             "dispatch refused": (dispatch | {"get": 404}, "status 404"),
         }
-        good = {"wake": self._wake_case(listed=[self.PULL], get=self.PULL), "dispatch": dispatch | {"get": self.PULL}}
+        good: dict[str, dict[str, object]] = {
+            "wake": self._wake_case(listed=[self.PULL], get=self.PULL), "dispatch": dispatch | {"get": self.PULL}}
         out = self._run_resolve({name: case for name, (case, _) in broken.items()} | good)
         for name, (_, message) in broken.items():
             with self.subTest(broken=name):
@@ -9881,7 +9882,7 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
         real_git = betterleaks_canary.run_git
         for wrong_commit, label, expected in (("HEAD", "exception-added-by-the-head", "99, got 0"),
                                               (None, "exception-from-the-base", "0, got 99")):
-            def git(args: list[str], wrong: str | None = wrong_commit, **options: Any) -> subprocess.CompletedProcess:
+            def git(args: list[str], wrong: str | None = wrong_commit, **options: Any) -> Any:
                 if args[0] != "show":
                     return real_git(args, **options)
                 if wrong is None:
