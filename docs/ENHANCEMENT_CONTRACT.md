@@ -1689,9 +1689,10 @@ to v0.1.0 Authentic drew at the Resolution row's scale. When a file without the 
 - The library, when its default is Authentic. A game that follows it loses the values of its own, which never ran. A
   game in Enhanced or Ace keeps what it used until now, as values of its own. The graphics preset becomes Custom, as a
   preset would bring its own scale and parts.
-- Each game that chose Authentic itself, whatever the library's default. When the library stays in Enhanced with a
-  graphics preset, the moved game takes the preset's Scaling, VSync and Game fullscreen in place of the player's own
-  rows: a game has no values of its own for them.
+- Each game that chose Authentic itself keeps an explicit choice of Enhanced. It inherits the new library's scale
+  and parts wherever they match, so later edits to those library settings also apply to it. When the library stays in
+  Enhanced with a graphics preset, the moved game takes the preset's Scaling, VSync and Game fullscreen in place of
+  the player's own rows. A game has no values of its own for them.
 
 One thing does come on: Tab and F9 fast-forward a moved game (section 10.15), which they never do in Authentic.
 Performance mode holds a moved game at 1x while it is on, like every game; the scale it keeps is the one that was

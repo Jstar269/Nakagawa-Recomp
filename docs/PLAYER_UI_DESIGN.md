@@ -670,7 +670,7 @@ gone. What a running game holds back stays held back, with the same reasons; clo
 
 ### Quit Nakagawa? (built)
 
-Back (Esc, Backspace, the pad's east button, the mouse's back button or Android's Back) goes back one page. In the
+Back (Esc, Backspace, the pad's Back action, the mouse's back button or Android's Back) goes back one page. In the
 library there is none, so it asks (#5343), which a controller can answer where the host's box cannot be. The Stop
 game card's shape: the title "Quit Nakagawa?" with no body text, then CANCEL (the first focus), LEAVE FULLSCREEN
 (only in full screen) and QUIT (danger). A window and Android have CANCEL and QUIT. While a game runs, one `BODY_S`
@@ -1560,12 +1560,12 @@ and the control in focus whole at every step.
   the card, where the bar has no room for it). An entry that
   needs a paused game is disabled and says so in its label: `VRAM VIEWER · NOT IN A ROOM`.
   The open menu waits through the same two seconds as Pause in background before pausing.
-- Input: Esc and the pad's east face button go back a page and resume from the menu; F1 and the pad's Start
+- Input: Esc and the pad's Back action go back a page or resume from the menu. F1 and the pad's Start
   resume from any page. Guide resumes from anywhere. The back action on the controller dialog goes to the menu,
-  never into the game. The east face button here is not the controller's physical Back/View button.
+  never into the game. Back uses east by default and south when Menu select is Right. Back/View is separate.
 - Without SDL3_ttf or the bundled fonts, the runtime shows the frozen frame under the scrim (C9b's overlay) and
-  displays a fallback notice if it fits. It logs why the menu is unavailable. Esc, F1, Guide and the pad's east
-  face button resume.
+  displays a fallback notice if it fits. It logs why the menu is unavailable. Esc, F1, Guide and the pad's Back
+  action resume.
 
 ## States
 

@@ -2227,8 +2227,12 @@ static bool play_settings_move_scaled_authentic(PlayerSettings *settings) {
         PlayerTitlePlay *t = &settings->title_play[i];
         if (t->mode == PLAYER_PLAY_AUTHENTIC) {
             t->mode = PLAYER_PLAY_ENHANCED;
-            t->render_scale = scale;
-            for (int p = 0; p < PLAYER_PART_COUNT; p++) t->part[p] = 0;
+            /* Keep the explicit mode, but only override what differs from the new library.
+               When the library moves too, it supplies this scale and every part is off. */
+            t->render_scale = library || player_settings_library_render_scale(settings) == scale ? 0 : scale;
+            for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+                t->part[p] = library || player_settings_library_part(settings, p) == 0 ? -1 : 0;
+            }
             moved = true;
         } else if (library && t->mode == PLAYER_PLAY_LIBRARY) {
             /* Its own values waited for Enhanced; it follows the library's off now. */
@@ -2580,8 +2584,8 @@ static bool present_scaling_valid(int scaling) {
  * save, which keeps the original as settings.json.v<n>.bak first. */
 typedef void (*PlayerSettingsMigration)(PlayerSettings *settings, const NkJsonNode *root);
 
-/* The largest settings.json the reader accepts. */
-#define PLAYER_SETTINGS_MAX_BYTES (1024 * 1024)
+/* The reader and writer must agree, including after migration of a full library. */
+#define PLAYER_SETTINGS_MAX_BYTES (4 * 1024 * 1024)
 #define PLAYER_NEWS_AREA_VERSION 1
 
 static void settings_migrate_v1_to_v2(PlayerSettings *settings, const NkJsonNode *root) {
@@ -3280,6 +3284,10 @@ void player_app_remember_picker_folder(PlayerApp *app, const char *picked, bool 
     (void)player_app_persist_settings(app);
 }
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+int g_player_state_test_settings_padding;
+#endif
+
 NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     if (!app) return NK_ERROR_GENERIC;
 
@@ -3418,12 +3426,22 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"nickname_asked\": %s,\n", app->settings.nickname_asked ? "true" : "false");
     fprintf(f, "  \"master_volume\": %d\n", app->settings.master_volume);
     fprintf(f, "}\n");
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    fprintf(f, "%*s", g_player_state_test_settings_padding, "");
+#endif
 
     /* The durable replace is nk_platform's: the bytes put on the disk, then the file moved
        over settings.json (nk_platform_sync_file, nk_rename_utf8). A write, sync or close
        that failed leaves settings.json as it was: a short or unsynced temporary file is
        never renamed over it (audit 2026-11-17). */
     bool written = !ferror(f) && fflush(f) == 0;
+    if (written) {
+        const int64_t bytes = nk_ftell64(f);
+        if (bytes > PLAYER_SETTINGS_MAX_BYTES)
+            fprintf(stderr, "[PLAYER] Settings exceed the %d MiB limit. The previous file was kept.\n",
+                    PLAYER_SETTINGS_MAX_BYTES / (1024 * 1024));
+        written = bytes > 0 && bytes <= PLAYER_SETTINGS_MAX_BYTES;
+    }
     if (written) written = nk_platform_sync_file(f);
     if (fclose(f) != 0) written = false;
     if (!written) {
@@ -13244,7 +13262,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         }
         if (events) fclose(events);
     }
-    /* The whole run's output stays in the logs folder as game-<disc>-last.txt
+    /* The bounded run log stays in the logs folder as game-<disc>-last.txt
        (#1303); the error card and Copy details name that file. Without it, the
        run keeps its cache file, its only output, whether it failed or not
        (#4450). */
