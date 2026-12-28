@@ -30341,10 +30341,10 @@ bool player_app_build_package_preflight(PlayerApp *app, int game_index,
     }
     if (!game->iso_path[0] || source_size < 0 ||
         !nk_platform_file_exists(game->iso_path)) {
+        const char *problem = nk_android_disc_error(game->iso_path);
         snprintf(message, sizeof(message),
                  "SOURCE_ISO_MISSING: the library source ISO is unavailable at %.700s.",
                  game->iso_path[0] ? game->iso_path : "the saved library path");
-        const char *problem = nk_android_disc_error(game->iso_path);
         player_package_preflight_set_blocker(
             preflight, "DISC_SFO", message,
             problem ? problem : "The original disc image is missing. Put it back or add the disc again.");

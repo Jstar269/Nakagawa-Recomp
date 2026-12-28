@@ -2415,7 +2415,8 @@ int main(int argc, char **argv) {
             subprocess.run(["cc", "-D__ANDROID__", "-ffunction-sections", "-Wl,--gc-sections",
                             "-Isrc/core", "-Isrc/player", "-Isrc/rt", "-x", "c", "-",
                             "src/core/nk_shared_helpers.c", "src/core/nk_json.c", "src/player/setup_staging.c",
-                            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "-o", str(exe)],
+                            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "src/rt/iso_mods.c", "src/rt/perf.c",
+                            "-pthread", "-o", str(exe)],
                            cwd=ROOT, input=code, text=True, check=True)
             subprocess.run([str(exe), str(image)], check=True)
 
@@ -3065,6 +3066,7 @@ int main(int argc, char **argv) {
             return posix[begin:posix.index(end, begin)]
 
         code = (cut("static long long posix_elapsed_ms(", "/* There is no single-instance guard on POSIX yet")
+                + cut("static JNIEnv *android_thread_env(", "\n}\n") + "\n}\n"
                 + cut("void nk_platform_file_lock_drop(", "\n}\n") + "\n}\n"
                 + cut("/* A duplicate of the launcher's locked", "static bool android_launch_file(")
                 + cut("/* LauncherActivity.StickLock: the title of", "\nvoid nk_platform_close_process("))

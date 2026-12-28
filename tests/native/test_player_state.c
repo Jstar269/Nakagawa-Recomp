@@ -66722,6 +66722,8 @@ static int run_player_state_test(int argc, char **argv) {
            talkative game pushes out of the kept log: it comes after the log's first part, and 70
            more events and the latest part follow it (#3750). */
         {
+            enum { FLOOD_LINE = 4096, FLOOD_BLOCK = 256 * FLOOD_LINE };
+            static char flood[FLOOD_BLOCK];
             char report_text[PLAYER_ERROR_DETAILS_MAX + 4096];
             memset(flood, 'x', sizeof(flood));
             for (size_t end = FLOOD_LINE; end <= sizeof(flood); end += FLOOD_LINE)

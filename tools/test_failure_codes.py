@@ -1642,7 +1642,8 @@ class StopBoundaryTests(unittest.TestCase):
         # The scheduler names a deadlock end the same way, with its issue (#3382).
         sched = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
         deadlock = re.findall(r'#define SCHED_GUEST_DEADLOCK_BOUNDARY\s+"([a-z0-9-]+)"', sched)
-        deadlock_issue = re.findall(r'SCHED_GUEST_DEADLOCK_BOUNDARY, (\d+)u\);', sched)
+        # Its relayed form (#4253) and the event file's carry the same number.
+        deadlock_issue = sorted(set(re.findall(r'SCHED_GUEST_DEADLOCK_BOUNDARY, (\d+)u\);', sched)))
         self.assertEqual((len(deadlock), len(deadlock_issue)), (1, 1))
         recorded[deadlock[0]] = deadlock_issue[0]
         names |= set(recorded)
