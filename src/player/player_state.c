@@ -19211,7 +19211,7 @@ static void player_removal_record_backups(const char *disc, const char *stamp, s
         return;
     }
     memset(&game, 0, sizeof(game));
-    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.disc_id, sizeof(game.disc_id), "%.*s", (int)sizeof(game.disc_id) - 1, disc);
     const bool listed = player_app_save_backup_folder(&game, folder, sizeof(folder)) &&
                         nk_platform_list_files(folder, player_removal_backup_found, &list);
     text[listed && list.count >= backups && list.ok ? list.used : used] = '\0';
