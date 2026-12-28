@@ -1614,6 +1614,51 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         self.assertEqual(again["archive_sha256"], result["archive_sha256"])
         self.assertEqual(verify_source_archive(manifest, archive_path), result)
 
+    def test_mingw_sources_share_compression_but_keep_each_package(self) -> None:
+        # #5994, maintainer decision of 28 December. Only the Git pack repeats.
+        shared = hashlib.shake_256(b"synthetic Git pack").digest(128 * 1024)
+        packages = {f"mingw-w64-{part}": (f"{part}.src.tar.zst", part.encode() + shared + b"COPYING")
+                    for part in ("crt", "headers", "winpthreads")}
+
+        def add_artifacts(data: dict) -> None:
+            for name in packages:
+                data["artifacts"].append({**data["artifacts"][1], "id": name, "source": name})
+
+        manifest = self.bundle_manifest(extra_sources=packages, edit=add_artifacts)
+        path = self.root / "sources.zip"
+        result = stage_sources(manifest, path, self.root / "cache", allow_http=True)
+        self.assertEqual(result["source_count"], 5)
+        self.assertLess(result["archive_bytes"], 2 * len(shared))
+        with zipfile.ZipFile(path) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        packed = files.pop("sources/mingw-w64.tar.xz")
+        notice = files["sources/SOURCES.txt"].decode()
+        members = dict(packages.values())
+        with tarfile.open(fileobj=io.BytesIO(packed), mode="r:xz") as inner:
+            self.assertEqual(inner.getnames(), list(members))
+            for filename, body in members.items():
+                self.assertIn(f"{filename}\n  In: mingw-w64.tar.xz\n", notice)
+                stream = inner.extractfile(filename)
+                if stream is None:
+                    self.fail(filename)
+                self.assertEqual(stream.read(), body)
+        again = stage_sources(manifest, self.root / "again" / path.name, self.root / "cache", allow_http=True)
+        self.assertEqual(again, result)
+
+        for case, replacement in (
+            ("missing", self._tar({k: v for k, v in members.items() if k != "headers.src.tar.zst"}, "w:xz")),
+            ("changed", self._tar({**members, "crt.src.tar.zst": b"CRT" + shared + b"COPYING"}, "w:xz")),
+            ("extra", self._tar({**members, "extra": b"x"}, "w:xz")),
+            ("truncated", packed[:-10]),
+        ):
+            with self.subTest(case=case):
+                with zipfile.ZipFile(path, "w") as archive:
+                    for name, body in files.items():
+                        archive.writestr(name, body)
+                    archive.writestr("sources/mingw-w64.tar.xz", replacement)
+                with self.assertRaisesRegex(PrerequisiteFetchError, "SOURCE_ARCHIVE_INVALID"):
+                    verify_source_archive(manifest, path)
+
     def test_source_archive_refuses_unsafe_outputs_and_changed_archives(self) -> None:
         manifest = self.bundle_manifest()
         cache = self.root / "cache"

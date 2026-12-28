@@ -742,6 +742,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Publication audit (self-consistency) failed.' 
 
 ### Bundled prerequisite licensing policy
 
+As agreed in [#5994](https://github.com/Jstar269/Nakagawa-Recomp/issues/5994#issuecomment-8146487959),
+the source ZIP keeps the complete `mingw-w64-crt`, `mingw-w64-headers` and `mingw-w64-winpthreads` packages.
+Unpack `mingw-w64.tar.xz` inside the ZIP to get all three. Compressing them together saves space because
+they share a Git repository. Use the same liblzma version for both reproducibility runs.
+Both copies of `SOURCES.txt` name the inner archive for each package. Staging checks each original file
+against its pinned size and SHA-256 before packing it. Verification repeats those checks inside the archive.
+
 The policy agreed on [#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285), implemented by the package script above:
 
 - **Corresponding source ships with the release, not as a written offer.** The prerequisite source archive holds, for every bundled prerequisite, the source it was built from: the MSYS2 source package (`*.src.tar.zst`, with the PKGBUILD, the MSYS2 patches and the upstream source tarballs) of each MSYS2 package's pkgbase at the pinned version, the python.org source release of CPython, and the exact source inputs for CPython's Windows runtime libraries (below). It is published next to the ZIP in the same release.
