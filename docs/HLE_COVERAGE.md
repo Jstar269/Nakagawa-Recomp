@@ -25,9 +25,9 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 77 |
-| `ppsspp-derived` | 209 | 88 |
+| `ppsspp-derived` | 210 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 445 | 187 |
+| `synthetic` | 444 | 187 |
 | `unverified` | 21 | 22 |
 | total | 739 | 374 |
 
@@ -212,7 +212,7 @@ a title that translates none has generated code unchanged.
 | `0x26d7a24a` | `sceRtcTickAddHours` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x278c0df5` | `sceKernelWaitThreadEnd` | kernel_thread | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
 | `0x27c4594c` | `sceRtcGetTime_t` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0x27cc57f0` | `sceKernelLibcTime` | kernel_time | `synthetic` | HLE selftest dispatch |
+| `0x27cc57f0` | `sceKernelLibcTime` | kernel_time | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x27e22ec2` | `sceKernelResumeDispatchThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x27eb27b8` | `sceIoLseek` | io | `hardware-measured` | PSP oracle PSP-IO-001 |
 | `0x27f6e642` | `sceFontGetNumFontList` | font | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -436,7 +436,7 @@ a title that translates none has generated code unchanged.
 | `0x71040d5c` | `_sceKernelTryLockLwMutex` | kernel_sync | `unverified` | no recorded evidence; unlinked hardware note |
 | `0x71b19e77` | `sceIoLseekAsync` | io | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x71bc9871` | `sceKernelChangeThreadPriority` | kernel_thread | `synthetic` | HLE selftest dispatch |
-| `0x71ec4271` | `sceKernelLibcGettimeofday` | kernel_time | `synthetic` | HLE selftest dispatch |
+| `0x71ec4271` | `sceKernelLibcGettimeofday` | kernel_time | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x721067f3` | `sceKernelReferTlsplStatus` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0x72189c48` | `sceImposeSetUMDPopup` | utility | `synthetic` | HLE selftest dispatch |
 | `0x730ed8bc` | `sceKernelReferCallbackStatus` | kernel_thread | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_refer_run_and_callback_status_check_their_span` |
@@ -653,7 +653,7 @@ a title that translates none has generated code unchanged.
 | `0xbd11b7c2` | `__sceSasGetGrain` | audio | `synthetic` | HLE selftest dispatch |
 | `0xbd123d9e` | `sceKernelDelaySysClockThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0xbd2bde07` | `sceUmdUnRegisterUMDCallBack` | umd | `synthetic` | HLE selftest dispatch |
-| `0xbd2f1094` | `sceKernelLoadExec` | kernel_module | `synthetic` | HLE selftest dispatch |
+| `0xbd2f1094` | `sceKernelLoadExec` | kernel_module | `ppsspp-derived` | handler comment names PPSSPP |
 | `0xbd681969` | `scePowerGetBusClockFrequencyInt` | power | `hardware-measured` | PSP oracle PSP-HLE-POWER-001 |
 | `0xbda7d894` | `sceUtilityHtmlViewerGetStatus` | utility | `synthetic` | HLE selftest dispatch |
 | `0xbea18f91` | `sceMpegBasePESpacketCopy` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_packet_copy` |

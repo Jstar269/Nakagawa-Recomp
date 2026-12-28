@@ -29900,6 +29900,52 @@ static void test_time_domains_are_coherent(void) {
     (void)rtc1; (void)rtc2;
 }
 
+/* PSP-HLE-LIBC-PTR-001 (one PSP-3000, boot 451), #6094: both libc clocks take a plain and an uncached
+ * address. For one of the kernel's half LibcTime returns 0 and Gettimeofday 1, whichever of its two
+ * pointers it is, and nothing is written. */
+static void test_libc_clocks_refuse_kernel_addresses(void) {
+    const uint32_t tv = FIXTURE_LOW_RAM(0x00200020u), tz = FIXTURE_LOW_RAM(0x00200040u);
+    const uint32_t mark = 0xa5a5a5a5u;
+    static const struct { uint32_t form; int kernel; } forms[] = {
+        {0u, 0}, {0x40000000u, 0}, {0x80000000u, 1}, {0xa0000000u, 1}};
+    reset_fixture();
+    sr_hle_init();
+    s_pace_on = 0;
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    const uint32_t now = sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME);
+    expect(now != 0u && !(now & 0x80000000u), "libc time returns the time for a NULL pointer");
+
+    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+        MEM_W32(tv, mark);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = tv + forms[i].form;
+        const uint32_t got = sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME);
+        expect(got == (forms[i].kernel ? 0u : now) && MEM_R32(tv) == (forms[i].kernel ? mark : now),
+               "libc time writes to a plain and an uncached address and answers 0 for a kernel one (libcptr-time)");
+        for (unsigned zone = 0; zone < 2u; zone++) {
+            for (uint32_t at = 0; at < 8u; at += 4u) {
+                MEM_W32(tv + at, mark);
+                MEM_W32(tz + at, mark);
+            }
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = tv + (zone ? 0u : forms[i].form);
+            cpu.r[5] = tz + (zone ? forms[i].form : 0u);
+            const uint32_t day = sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_GETTIMEOFDAY);
+            unsigned written = 0;
+            for (uint32_t at = 0; at < 8u; at += 4u) {
+                written += (MEM_R32(tv + at) != mark) + (MEM_R32(tz + at) != mark);
+            }
+            expect(forms[i].kernel ? (day == 1u && written == 0u) : (day == 0u && written == 4u),
+                   "gettimeofday fills both records, or answers 1 for a kernel address in either pointer and "
+                   "fills neither (libcptr-day, libcptr-zone)");
+        }
+    }
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0xdeadbeefu;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME) == 0u, "libc time answers 0 for 0xdeadbeef (libcptr-time)");
+}
+
 /* Display clock regression through the production NID registry.  HCOUNT is a
  * scanout observation of the scheduler timeline: query count must not move it,
  * while an explicit guest-time advance must move both current and accumulated
@@ -92912,6 +92958,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_display_narrow_stride_span();
     test_display_get_mode_span();
     test_time_domains_are_coherent();
+    test_libc_clocks_refuse_kernel_addresses();
     test_kernel_import_sweep_sysclock_conversion();
     test_unregistered_batch_sysclock_wide();
     test_kernel_usec_sysclock_conversions();

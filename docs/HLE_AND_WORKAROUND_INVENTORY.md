@@ -1188,14 +1188,18 @@ Semantic handler census: **666** handlers across **29** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
   - Evidence: tests/native/hle_thread_selftest.c:test_delay_advances_unified_timeline
 - **`h_LibcGettimeofday`** (`sceKernel`): `sceKernelLibcGettimeofday` (0x71ec4271)
-  - Limitation: no PSP measurement: the seconds and microseconds come from the RTC clock, the timezone record's shape and the refusal of an unwritable span are the runtime's own
+  - Limitation: plain, uncached and kernel addresses of both records follow a PSP; the values are not from one: the seconds and microseconds come from the RTC clock, and the timezone record's shape and the refusal of an unwritable span in the lower half are the runtime's own
   - Evidence: public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-day, libcptr-zone)
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
+  - Evidence: tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses
   - Evidence: tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free
 - **`h_LibcTime`** (`sceKernel`): `sceKernelLibcTime` (0x27cc57f0)
-  - Limitation: NULL and valid pointers follow the recording; an invalid pointer answers 0x80000103 here where the PSP recorded 0
+  - Limitation: NULL, plain, uncached and kernel addresses follow the recordings; an address in the lower half that is no memory answers 0 here, which is not measured
   - Evidence: PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-time)
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
+  - Evidence: tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses
 - **`h_LoadModule`** (`sceKernel`): `sceKernelLoadModule` (0x977de386)
   - Limitation: a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)

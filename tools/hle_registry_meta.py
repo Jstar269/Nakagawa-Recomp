@@ -3658,18 +3658,22 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-time)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
+            "tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses",
         ],
-        "limitation": "NULL and valid pointers follow the recording; an invalid pointer answers 0x80000103 here where the PSP recorded 0",
+        "limitation": "NULL, plain, uncached and kernel addresses follow the recordings; an address in the lower half that is no memory answers 0 here, which is not measured",
     },
     "h_LibcGettimeofday": {
         "status": "partial",
         "evidence": [
             "public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-day, libcptr-zone)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
+            "tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses",
             "tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free",
         ],
-        "limitation": "no PSP measurement: the seconds and microseconds come from the RTC clock, the timezone record's shape and the refusal of an unwritable span are the runtime's own",
+        "limitation": "plain, uncached and kernel addresses of both records follow a PSP; the values are not from one: the seconds and microseconds come from the RTC clock, and the timezone record's shape and the refusal of an unwritable span in the lower half are the runtime's own",
     },
     # Interrupt-enable predicate: returns 1 when the CPU interrupt state is enabled. The selftest
     # reads it before and after SuspendIntr/ResumeIntr in the production scheduler path.
