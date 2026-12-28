@@ -1324,7 +1324,7 @@ void hle_register_output2_audio_handlers(void) {
  *
  * The mixer is intentionally modest (VAG ADPCM, mono PCM, the measured noise and a
  * simple ADSR), but all successful setters retain the state consumed by later queries or
- * mixing.  Unsupported waveform/ATRAC3 operations return a controlled SAS error instead
+ * mixing.  Unsupported waveform operations return a controlled SAS error instead
  * of fabricating success. */
 #define SAS_VOICES 32
 #define SAS_CORE_BYTES 3616u
@@ -1370,6 +1370,8 @@ void hle_register_output2_audio_handlers(void) {
 #define SAS_ERROR_FX_FEEDBACK   0x80420021u
 #define SAS_ERROR_FX_DELAY      0x80420022u
 #define SAS_ERROR_FX_VOLUME_VAL 0x80420023u
+#define SAS_ERROR_ATRAC_BOUND   0x80420040u
+#define SAS_ERROR_NO_ATRAC      0x80420041u
 #define SAS_ERROR_NOTINIT       0x80420100u
 /* Not one of pspsascore.h's SAS errors: the value __sceSasCoreWithMix returns in raw output mode
  * (PSP-SAS-003, PSP-3000, system software 6.61). */
@@ -1389,6 +1391,7 @@ typedef struct {
     int waits;                    /* keyed on without a source, and no grain has run since */
     int falls;                    /* stopped by a PCM sound: the next grain ends its envelope */
     int paused;                   /* playback pause bit */
+    SasAtrac atrac;
     SasVoiceType type;            /* explicit source kind; never inferred from vag */
     uint32_t vag, vag_size;       /* VAG stream base and byte size */
     uint32_t pos;                 /* byte offset of the next 16-byte block */
@@ -1763,6 +1766,11 @@ static int sas_next_sample(SasVoice *v, int *sample) {
     if (v->type == SAS_VOICE_NOISE) {
         *sample = sas_noise_sample(v);
         return 1;
+    }
+    if (v->type == SAS_VOICE_ATRAC3) {
+        /* A pause fades a copy. It must not advance the shared decoder at a frame edge. */
+        if (s_sas_lookahead && v->bufi >= v->bufn) { *sample = v->prev; return 1; }
+        return hle_atrac_sas_sample(&v->atrac, &v->bufi, &v->bufn, sample);
     }
     if (v->type == SAS_VOICE_PCM) return sas_pcm_sample(v, v->pcm_pos + (uint32_t)v->pcm_stays, sample);
     if (v->type != SAS_VOICE_VAG) return 0;
@@ -2411,6 +2419,7 @@ static void sas_voice_clear_source(SasVoice *v) {
     v->vag = v->vag_size = 0; v->loop_requested = 0; v->loop_start = -1;
     v->pcm = v->pcm_samples = 0; v->pcm_loop_start = -1;
     v->noise = 0;
+    v->atrac = (SasAtrac){0};
     sas_voice_restart(v);
 }
 
@@ -2424,6 +2433,7 @@ static uint32_t h_SasSetVoice(CpuState *s) {
     if (given == 0 || ((uint32_t)given & 15u) != 0) return SAS_ERROR_ADPCM_SIZE;
     e = sas_any_voice_for(A0, A1, &v);
     if (e) return e;
+    if (v->type == SAS_VOICE_ATRAC3) return SAS_ERROR_ATRAC_BOUND;
     if (loop != 0 && loop != 1) return SAS_ERROR_LOOP_MODE;
     const uint32_t size = given < 0 ? 1u : (uint32_t)given;   /* 1: less than a block */
     if (!A2 || !sr_guest_span_readable(A2, size)) return SAS_ERROR_ADDRESS;
@@ -2460,6 +2470,7 @@ static uint32_t h_SasSetVoicePCM(CpuState *s) {
     if (samples <= 0 || samples > 0x10000) return SAS_ERROR_PCM_SIZE;
     e = sas_any_voice_for(A0, A1, &v);
     if (e) return e;
+    if (v->type == SAS_VOICE_ATRAC3) return SAS_ERROR_ATRAC_BOUND;
     if (loop_start >= samples) return SAS_ERROR_LOOP_MODE;
     if (loop_start < 0) loop_start = -1;
     if (!A2 || !sr_guest_span_readable(A2, (uint32_t)samples * 2u)) return SAS_ERROR_ADDRESS;
@@ -2583,6 +2594,13 @@ static uint32_t h_SasSetKeyOn(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     if (e) return e;
     if (v->paused || v->keyed) return SAS_ERROR_INVALID_STATE;
+    if (v->type == SAS_VOICE_ATRAC3) {
+        if (v->atrac.started && !v->on) return 0;   /* PSP-SAS-004: no replay after release */
+        for (int i = 0; i < SAS_VOICES; i++) {
+            if (s_sasv[i].on && s_sasv[i].atrac.id == v->atrac.id)
+                return hle_unmodelled_stop("__sceSasSetKeyOn", "SAS ATRAC decoder already playing");
+        }
+    }
     v->keyed = 1;
     if (v->on && !v->delay) { s_sas_old[A1] = *v; v->old_fades = 1; }   /* sas_mix_fade */
     if (v->type == SAS_VOICE_OFF) { v->waits = 1; return 0; }   /* nothing to play yet */
@@ -2803,9 +2821,37 @@ static uint32_t h_SasCoreWithMix(CpuState *s) {
     sas_mix_stateful(A1, 1, left_gain, right_gain); return 0;
 }
 
-/* The public API exposes triangular/square and ATRAC3 voices, but the current runtime has
- * no source-owned implementation for those codecs. Refuse them after validating the core
- * and voice instead of routing them through h_ok and claiming success. */
+/* PSP-SAS-004: a context can be bound more than once, a voice cannot. */
+static uint32_t h_SasSetVoiceATRAC3(CpuState *s) {
+    SasVoice *v; uint32_t e = sas_any_voice_for(A0, A1, &v);
+    if (e) return e;
+    if (v->type == SAS_VOICE_ATRAC3) return SAS_ERROR_ATRAC_BOUND;
+    SasAtrac source;
+    e = hle_atrac_sas_bind(&source, A2);
+    if (e) return e;
+    sas_voice_clear_source(v);
+    v->type = SAS_VOICE_ATRAC3;
+    v->atrac = source;
+    return 0;
+}
+
+static uint32_t h_SasConcatenateATRAC3(CpuState *s) {
+    SasVoice *v; uint32_t e = sas_any_voice_for(A0, A1, &v);
+    if (e) return e;
+    if (v->type != SAS_VOICE_ATRAC3) return SAS_ERROR_NO_ATRAC;
+    return hle_atrac_sas_queue(&v->atrac, A2, A3);
+}
+
+static uint32_t h_SasUnsetATRAC3(CpuState *s) {
+    SasVoice *v; uint32_t e = sas_any_voice_for(A0, A1, &v);
+    if (e) return e;
+    if (v->type != SAS_VOICE_ATRAC3) return SAS_ERROR_NO_ATRAC;
+    sas_voice_clear_source(v);
+    sas_voice_data_ended(v);
+    return 0;
+}
+
+/* Square and triangular waves still have no source. */
 static uint32_t h_SasUnsupportedVoice(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     (void)v;
@@ -2844,8 +2890,8 @@ void hle_register_sas_handlers(void) {
     sr_hle_register(0xd5ebbbcd, "__sceSasSetSteepWave", h_SasUnsupportedVoice);
     sr_hle_register(0xa232cbe6, "__sceSasSetTrianglarWave", h_SasUnsupportedVoice);
     sr_hle_register(0xe1cd9561, "__sceSasSetVoicePCM", h_SasSetVoicePCM);
-    sr_hle_register(0x4aa9ead6, "__sceSasSetVoiceATRAC3", h_SasUnsupportedVoice);
-    sr_hle_register(0x7497ea85, "__sceSasConcatenateATRAC3", h_SasUnsupportedVoice);
-    sr_hle_register(0xf6107f00, "__sceSasUnsetATRAC3", h_SasUnsupportedVoice);
+    sr_hle_register(0x4aa9ead6, "__sceSasSetVoiceATRAC3", h_SasSetVoiceATRAC3);
+    sr_hle_register(0x7497ea85, "__sceSasConcatenateATRAC3", h_SasConcatenateATRAC3);
+    sr_hle_register(0xf6107f00, "__sceSasUnsetATRAC3", h_SasUnsetATRAC3);
     sr_hle_register(0x07f58c24, "__sceSasGetAllEnvelopeHeights", h_SasGetAllEnvelopeHeights);
 }

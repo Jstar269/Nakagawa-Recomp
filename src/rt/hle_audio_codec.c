@@ -649,6 +649,7 @@ static int atrac_set_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t bufSi
     }
     (void)atrac_reset_decoder(a);
     a->decodeFailureReported = 0;
+    a->sasToken = 0;
     a->at3FirstFramePending = 1;
     a->at3SkipApplied = 0;
     if (oldStreamWindow) free(oldStreamWindow);
@@ -794,8 +795,8 @@ static void atrac_ensure_decoder(Atrac *a) {
                 (int)(a - s_atrac), a->codecType, a->channels, a->bytesPerFrame);
 }
 
-/* Decode host_frame, or `frame` when given, only for the history it leaves in the decoder. */
-static int atrac_decode_for_history(Atrac *a, const uint8_t *frame) {
+/* Decode one frame into host_pcm. Warm-up callers use only the decoder history. */
+static int atrac_decode_to_host(Atrac *a, const uint8_t *frame) {
     int n = 0;
     if (!frame) frame = a->host_frame;
     return a->codecType == ATRAC_CODEC_AT3
@@ -823,7 +824,7 @@ static void atrac_prime_new_stream(Atrac *a) {
         a->leadSamples < ATRAC_SAMPLES_PER_FRAME || !atrac_decoder_ready(a) ||
         !atrac_copy_linear_frame(a, a->dataByteOffset))
         return;
-    if (atrac_decode_for_history(a, NULL) < 0) {
+    if (atrac_decode_to_host(a, NULL) < 0) {
         (void)atrac_reset_decoder(a);
         fprintf(stderr, "ATRAC_WARM_UP: ATRAC3+ ID %u: the first frame does not decode; the track "
                         "starts without it\n", (unsigned)(a - s_atrac));
@@ -839,10 +840,10 @@ static int atrac_warm_up(Atrac *a) {
             if (a->bufferValidBytes < a->bytesPerFrame) return 0;
             if (a->at3FirstFramePending && a->at3PrimeValid) {   /* frame 0 comes first */
                 a->at3PrimeValid = 0;
-                if (atrac_decode_for_history(a, a->at3PrimeFrame) < 0) return -1;
+                if (atrac_decode_to_host(a, a->at3PrimeFrame) < 0) return -1;
             }
             if (!atrac_stream_window_peek(a, a->host_frame, a->bytesPerFrame)) return -1;
-            if (atrac_decode_for_history(a, NULL) < 0) return -1;
+            if (atrac_decode_to_host(a, NULL) < 0) return -1;
             atrac_consume_frame(a);
         }
         return 1;
@@ -853,7 +854,7 @@ static int atrac_warm_up(Atrac *a) {
     if ((uint64_t)atrac_frame_offset(a, target) + a->bytesPerFrame > a->size) return 0;
     for (uint32_t f = atrac_warm_frame(a, a->posSample - a->at3SkipApplied); f < target; f++)
         if (!atrac_copy_linear_frame(a, atrac_frame_offset(a, f)) ||
-            atrac_decode_for_history(a, NULL) < 0)
+            atrac_decode_to_host(a, NULL) < 0)
             return -1;
     a->linearWarmPending = 0;
     return 1;
@@ -1156,7 +1157,7 @@ static uint32_t atrac_set_new(uint32_t buf, uint32_t readSize, uint32_t bufSize,
  * Written: buffer, bufferByte, secondBuffer, secondBufferByte, state, numChan, sampleSize, codec,
  * dataOff, fileDataEnd and loopNum, which map one to one onto the runtime's state. Not modelled,
  * and left as they are: the sample-domain fields (decodePos, endSample, loopStart, loopEnd,
- * firstValidSample, numSkipFrames), and the streaming cursors (curFileOff, streamDataByte, streamOff,
+ * firstValidSample, numSkipFrames), and the streaming cursors (curFileOff,
  * secondStreamOff, curBuffer), whose PSP meaning differs from the runtime's ring view.
  * Read back: loopNum, before every call on the ID, as PPSSPP's UpdateContextFromPSPMem does; a
  * game may keep its own loop count there. PPSSPP also takes back a state the game writes; this
@@ -1175,6 +1176,8 @@ static uint32_t atrac_set_new(uint32_t buf, uint32_t readSize, uint32_t bufSize,
 #define ATRAC_CTX_DATA_OFF 0x1cu
 #define ATRAC_CTX_FILE_DATA_END 0x24u
 #define ATRAC_CTX_LOOP_NUM 0x28u
+#define ATRAC_CTX_STREAM_BYTES 0x2cu
+#define ATRAC_CTX_STREAM_OFF 0x30u
 #define ATRAC_CTX_BUFFER 0x38u
 #define ATRAC_CTX_SECOND_BUFFER 0x3cu
 #define ATRAC_CTX_BUFFER_BYTE 0x40u
@@ -1197,12 +1200,113 @@ static void atrac_ctx_push(const Atrac *a) {
     MEM_W32(info + ATRAC_CTX_DATA_OFF, a->dataByteOffset);
     MEM_W32(info + ATRAC_CTX_FILE_DATA_END, a->fileSize);
     MEM_W32(info + ATRAC_CTX_LOOP_NUM, (uint32_t)a->loopNum);
+    /* audio/atrac/sas and sasstream: the caller adds streamOff to buffer after binding. */
+    const uint32_t off = atrac_streamed_state(a) ? a->bufferPos : a->dataByteOffset;
+    MEM_W32(info + ATRAC_CTX_STREAM_OFF, off);
+    MEM_W32(info + ATRAC_CTX_STREAM_BYTES, a->size > off ? a->size - off : 0);
     MEM_W32(info + ATRAC_CTX_BUFFER, a->buf);
     MEM_W32(info + ATRAC_CTX_SECOND_BUFFER, a->secondBuf);
     MEM_W32(info + ATRAC_CTX_BUFFER_BYTE, a->bufferMaxSize);
     MEM_W32(info + ATRAC_CTX_SECOND_BUFFER_BYTE, a->secondBufSize);
     MEM_W32(a->ctxAddr + ATRAC_CTX_ID, (uint32_t)(a - s_atrac));
 }
+/* PSP-SAS-004. Binding leaves the context alone. The caller sets state 0x10 and uses
+ * secondBuffer as a one-entry queue (pspautotests 49ed32cd audio/atrac/sasstream). */
+static int atrac_sas_state(uint32_t id) {
+    return id < 8 && s_atrac[id].used && s_atrac[id].sasToken && s_atrac[id].ctxAddr &&
+           MEM_R8(s_atrac[id].ctxAddr + ATRAC_CTX_INFO + ATRAC_CTX_STATE) == 0x10;
+}
+
+uint32_t hle_atrac_sas_bind(SasAtrac *v, uint32_t ctx) {
+    static uint32_t next;
+    for (Atrac *a = s_atrac; a < s_atrac + 8; a++) {
+        if (!ctx || !a->used || a->ctxAddr != ctx) continue;
+        if (!a->sasToken) a->sasToken = ++next;
+        *v = (SasAtrac){.id = a, .token = a->sasToken};
+        return 0;
+    }
+    return hle_unmodelled_stop("__sceSasSetVoiceATRAC3", "unknown context 0x%08x", ctx);
+}
+
+uint32_t hle_atrac_sas_queue(SasAtrac *v, uint32_t addr, uint32_t size) {
+    const Atrac *a = v->id;
+    if (!a->used || !a->ctxAddr || a->sasToken != v->token)
+        return hle_unmodelled_stop("__sceSasConcatenateATRAC3", "the track changed");
+    const uint32_t info = a->ctxAddr + ATRAC_CTX_INFO;
+    if (MEM_R32(info + ATRAC_CTX_SECOND_BUFFER) != UINT32_MAX) return 0x80420042u;
+    MEM_W32(info + ATRAC_CTX_SECOND_BUFFER, addr);
+    MEM_W32(info + ATRAC_CTX_SECOND_BUFFER_BYTE, size);
+    return 0;
+}
+
+/* A split frame stays in the ID's staging buffer until the next part arrives.
+ * Starvation supplies silence to the mixer without ending the envelope. */
+int hle_atrac_sas_sample(SasAtrac *v, int *pos, int *count, int *sample) {
+    Atrac *a = v->id;
+    const uint32_t info = a->ctxAddr + ATRAC_CTX_INFO;
+    if (!a->used || !a->ctxAddr || a->sasToken != v->token || !atrac_decoder_ready(a) ||
+        !a->bytesPerFrame || a->channels != 1 || MEM_R8(info + ATRAC_CTX_STATE) != 0x10) {
+        hle_unmodelled_stop("__sceSasCore", "SAS ATRAC needs the bound mono track in state 0x10");
+        return 0;
+    }
+    if (*pos >= *count) {
+        const int first = !v->started;
+        if (first) {
+            static int noted;
+            if (a->codecType == ATRAC_CODEC_AT3PLUS && !noted) {
+                noted = 1;
+                fputs("SAS_ATRAC3PLUS: using ATRAC3 timing with the plus decoder delay (unmeasured)\n", stderr);
+            }
+            v->addr = MEM_R32(info + ATRAC_CTX_BUFFER);
+            v->left = MEM_R32(info + ATRAC_CTX_STREAM_BYTES);
+            if (v->addr == a->buf) {
+                uint32_t off = atrac_streamed_state(a) ? a->bufferPos : a->dataByteOffset;
+                if (off > a->size) {
+                    hle_unmodelled_stop("__sceSasCore", "missing SAS ATRAC data");
+                    return 0;
+                }
+                v->addr += off;
+            }
+            MEM_W32(info + ATRAC_CTX_BUFFER, 0);
+            v->started = 1;
+            if (atrac_reset_decoder(a) < 0) {
+                hle_unmodelled_stop("__sceSasCore", "SAS ATRAC decoder reset failed");
+                return 0;
+            }
+        }
+        while (v->filled < a->bytesPerFrame) {
+            if (!v->left) {
+                v->addr = MEM_R32(info + ATRAC_CTX_SECOND_BUFFER);
+                if (!v->addr) return 0;   /* explicit end */
+                if (v->addr == UINT32_MAX) {
+                    *sample = *pos = *count = 0;
+                    return 1;
+                }
+                v->left = MEM_R32(info + ATRAC_CTX_SECOND_BUFFER_BYTE);
+                MEM_W32(info + ATRAC_CTX_SECOND_BUFFER, UINT32_MAX);
+            }
+            if (!v->addr || !sr_guest_span_readable(v->addr, v->left)) {
+                hle_unmodelled_stop("__sceSasCore", "unreadable SAS ATRAC buffer");
+                return 0;
+            }
+            uint32_t n = a->bytesPerFrame - v->filled;
+            if (n > v->left) n = v->left;
+            for (uint32_t i = 0; i < n; i++) a->host_frame[v->filled++] = MEM_R8(v->addr + i);
+            v->addr += n;
+            v->left -= n;
+        }
+        v->filled = 0;
+        if (atrac_decode_to_host(a, NULL) < 0) {
+            atrac_report_decode_failure(a);
+            return 0;
+        }
+        *count = atrac_samples_per_frame(a);
+        *pos = first ? (a->at3FactDelay + atrac_decoder_delay(a) - 1u) % (uint32_t)*count : 0;
+    }
+    *sample = a->host_pcm[*pos];
+    return 1;
+}
+
 static void atrac_ctx_clear(uint32_t addr) {
     for (uint32_t off = 0; off < ATRAC_CTX_SIZE; off += 4u) MEM_W32(addr + off, 0u);
 }
@@ -1235,7 +1339,7 @@ static Atrac *atrac_of(uint32_t id) {
  * context address with it (hle_utility.c, and the selftest's partition reset in hle.c). */
 void hle_atrac_context_reset(void) {
     s_atrac_ctx_uid = 0u;
-    for (unsigned i = 0; i < 8u; i++) s_atrac[i].ctxAddr = 0u;   /* their block is gone too */
+    for (unsigned i = 0; i < 8u; i++) s_atrac[i].ctxAddr = s_atrac[i].sasToken = 0u;
 }
 /* The calls that change an ID's state publish it to its context before they return: the ID is
  * their first argument, read before the call's work. */
@@ -1281,7 +1385,7 @@ static uint32_t h_AtracGetContextAddress(CpuState *s) {
  * the HLE refuses before touching the context. */
 static uint32_t atrac_set_existing_body(uint32_t id, uint32_t buf, uint32_t readSize,
                                         uint32_t bufSize, int mono, const char *call) {
-    Atrac *a = atrac_of(id);
+    Atrac *a = atrac_sas_state(id) ? &s_atrac[id] : atrac_of(id);
     if (!a) return ATRAC_ERROR_BAD_ATRACID;
     if (readSize > bufSize) return ATRAC_ERROR_INCORRECT_READ_SIZE;
     if (!buf || readSize < 44u || !sr_guest_span_readable(buf, bufSize) || atrac_piece_too_short(buf, readSize))
@@ -1401,7 +1505,11 @@ static uint32_t h_AtracSetAA3HalfwayBufferAndGetID(CpuState *s) {
     return atrac_aa3_refuse(A0, A1, A2, A3, "SetAA3HalfwayBufferAndGetID");
 }
 static uint32_t h_AtracReleaseAtracID(CpuState *s) {
-    Atrac *a = atrac_of(A0);
+    if (atrac_sas_state(A0)) return ATRAC_ERROR_BAD_ATRACID;
+    Atrac *a = A0 < 8 && s_atrac[A0].used ? &s_atrac[A0] : NULL;
+    /* sasstream releases the ID after the guest writes NO_DATA. */
+    if (a && !(a->sasToken && a->ctxAddr && MEM_R8(a->ctxAddr + ATRAC_CTX_INFO + ATRAC_CTX_STATE) == 1))
+        a = atrac_of(A0);
     if (!a) return ATRAC_ERROR_BAD_ATRACID;
     atrac_release_decoder(a);
     atrac_stream_window_free(a);
@@ -1871,6 +1979,7 @@ static uint32_t atrac_decode_data(CpuState *s) {
     return 0;
 }
 static uint32_t h_AtracDecodeData(CpuState *s) {
+    if (atrac_sas_state(A0)) return 0x80630040u;
     const uint32_t id = A0;
     return atrac_published(id, atrac_decode_data(s));
 }
@@ -1990,6 +2099,7 @@ static uint32_t h_AtracSetSecondBuffer(CpuState *s) {
  * (#3703, plain ATRAC3); getsoundsample.expected and getremainframe.expected record the same for two
  * of them (ATRAC3+), and the other two follow for ATRAC3+, INFERRED. */
 static uint32_t h_AtracGetNextSample(CpuState *s) {
+    if (atrac_sas_state(A0)) return 0x80630040u;
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
     if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
     if (!A1 || !sr_guest_span_writable(A1, 4u)) return 0x80000103u;   /* ILLEGAL_ADDR */
@@ -2018,6 +2128,7 @@ static uint32_t h_AtracGetNextSample(CpuState *s) {
     return 0;
 }
 static uint32_t h_AtracGetRemainFrame(CpuState *s) {
+    if (atrac_sas_state(A0)) return 0x80630040u;
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
     if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
     if (!A1 || !sr_guest_span_writable(A1, 4u)) return 0x80000103u;

@@ -608,7 +608,18 @@ typedef struct {
     int host_frame_cap;           /* allocated size of host_frame */
     int16_t *host_pcm;            /* decode output staging, channels*2048 */
     uint32_t ctxAddr;             /* guest context from _sceAtracGetContextAddress (#322), 0 = none */
+    uint32_t sasToken;            /* identifies this track across ID reuse */
 } Atrac;
+
+typedef struct {
+    Atrac *id;                    /* static slot, owned by sceAtrac */
+    uint32_t token, addr, left, filled;
+    int started;
+} SasAtrac;
+
+uint32_t hle_atrac_sas_bind(SasAtrac *voice, uint32_t ctx);
+uint32_t hle_atrac_sas_queue(SasAtrac *voice, uint32_t addr, uint32_t size);
+int hle_atrac_sas_sample(SasAtrac *voice, int *pos, int *count, int *sample);
 enum {
     UTILITY_SLOT_NONE = 0, UTILITY_SLOT_SAVEDATA, UTILITY_SLOT_MSG, UTILITY_SLOT_NETCONF,
     UTILITY_SLOT_GAMEDATA, UTILITY_SLOT_GAMESHARING, UTILITY_SLOT_OSK

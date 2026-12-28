@@ -1129,11 +1129,11 @@ class LiveManifestTests(unittest.TestCase):
             0x33D4AB37: "h_SasRevType",
             0x42778A9F: "h_SasInit",
             0x440CA7D8: "h_SasSetVolume",
-            0x4AA9EAD6: "h_SasUnsupportedVoice",
+            0x4AA9EAD6: "h_SasSetVoiceATRAC3",
             0x50A14DFC: "h_SasCoreWithMix",
             0x5F9529F6: "h_SasSetSL",
             0x68A46B95: "h_SasGetEndFlag",
-            0x7497EA85: "h_SasUnsupportedVoice",
+            0x7497EA85: "h_SasConcatenateATRAC3",
             0x74AE582A: "h_SasGetEnvelopeHeight",
             0x76F01ACA: "h_SasSetKeyOn",
             0x787D04D5: "h_SasSetPause",
@@ -1152,7 +1152,7 @@ class LiveManifestTests(unittest.TestCase):
             0xE175EF66: "h_SasGetOutputmode",
             0xE1CD9561: "h_SasSetVoicePCM",
             0xE855BF76: "h_SasSetOutputmode",
-            0xF6107F00: "h_SasUnsupportedVoice",
+            0xF6107F00: "h_SasUnsetATRAC3",
             0xF983B186: "h_SasRevVON",
         }
         sas = {

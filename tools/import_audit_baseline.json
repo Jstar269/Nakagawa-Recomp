@@ -1557,10 +1557,10 @@
     "status": "partial"
   },
   "0x4aa9ead6": {
-    "classification": "controlled_unsupported",
-    "handler": "h_SasUnsupportedVoice",
+    "classification": "dedicated",
+    "handler": "h_SasSetVoiceATRAC3",
     "name": "__sceSasSetVoiceATRAC3",
-    "status": "controlled_unsupported"
+    "status": "partial"
   },
   "0x4ac57943": {
     "classification": "dedicated",
@@ -2299,10 +2299,10 @@
     "status": "partial"
   },
   "0x7497ea85": {
-    "classification": "controlled_unsupported",
-    "handler": "h_SasUnsupportedVoice",
+    "classification": "dedicated",
+    "handler": "h_SasConcatenateATRAC3",
     "name": "__sceSasConcatenateATRAC3",
-    "status": "controlled_unsupported"
+    "status": "partial"
   },
   "0x74ae582a": {
     "classification": "dedicated",
@@ -4748,10 +4748,10 @@
     "status": "partial"
   },
   "0xf6107f00": {
-    "classification": "controlled_unsupported",
-    "handler": "h_SasUnsupportedVoice",
+    "classification": "dedicated",
+    "handler": "h_SasUnsetATRAC3",
     "name": "__sceSasUnsetATRAC3",
-    "status": "controlled_unsupported"
+    "status": "partial"
   },
   "0xf6269b82": {
     "classification": "dedicated",

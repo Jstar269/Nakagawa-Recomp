@@ -46,15 +46,15 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **825** (dedicated **786**, fake_success **3**, controlled_unsupported **36**).
-Semantic handler census: **760** handlers across **32** API families, covering **793** handler-associated NID registrations.
+Registered NIDs: **825** (dedicated **789**, fake_success **3**, controlled_unsupported **33**).
+Semantic handler census: **763** handlers across **32** API families, covering **793** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 25 |
-| `partial` | 708 | 725 |
+| `partial` | 711 | 728 |
 | `compatibility` | 1 | 1 |
-| `controlled_unsupported` | 3 | 7 |
+| `controlled_unsupported` | 3 | 4 |
 | `unreviewed` | 34 | 35 |
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
@@ -84,14 +84,14 @@ Semantic handler census: **760** handlers across **32** API families, covering *
 | `scePsmf` | 0 | 18 | 0 | 0 | 0 | 18 | 18 |
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
 | `sceRtc` | 5 | 30 | 0 | 0 | 0 | 35 | 35 |
-| `sceSas` | 0 | 18 | 0 | 1 | 9 | 28 | 32 |
+| `sceSas` | 0 | 21 | 0 | 1 | 9 | 31 | 32 |
 | `sceSsl` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceUmd` | 0 | 13 | 1 | 0 | 0 | 14 | 14 |
 | `sceUtility` | 0 | 40 | 0 | 0 | 0 | 40 | 40 |
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **708** | **1** | **3** | **34** | **760** | **793** |
+| **Total** | **14** | **711** | **1** | **3** | **34** | **763** | **793** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -207,10 +207,11 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_mono_track_decodes_stereo
 - **`h_AtracGetRemainFrame`** (`sceAtrac`): `sceAtracGetRemainFrame` (0x9ae849a7)
-  - Limitation: all-data, halfway and streamed counts are source-tested, and a context with no data answers 0x80630010 as recorded; the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here
+  - Limitation: all-data, halfway and streamed counts are source-tested, and a context with no data answers 0x80630010 as recorded; a bound SAS track in state 0x10 answers 0x80630040. The low-level API is separate and the recorded code 0x80630031 is not produced here
   - Evidence: PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): -1 with all data in memory, the frames left otherwise, 0x80630005 for an unused id
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
 - **`h_AtracGetSecondBufferInfo`** (`sceAtrac`): `sceAtracGetSecondBufferInfo` (0x83e85ea0)
   - Limitation: the not-needed, unused-id and no-data cells and the recorded positions and sizes of tracks looping in their middle are pinned; the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here
   - Evidence: PSPAutotests tests/audio/atrac/second/getinfo.expected (e37443a6, recorded on a PSP): 0x80630022 with 0 and 0 when no second buffer is needed, 0x80630005 for an unused id
@@ -237,9 +238,10 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): 0 inside the budget, 0x80000022 beyond it with the ids that fit, 0x80000021 while an id is in use
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
 - **`h_AtracReleaseAtracID`** (`sceAtrac`): `sceAtracReleaseAtracID` (0x61eb33f5)
-  - Limitation: 0 for an id in use and 0x80630005 otherwise; a release while another thread decodes is not measured
+  - Limitation: 0x80630005 for an unused id or a SAS track in state 0x10. Release during a decode is unmeasured.
   - Evidence: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): a released id is handed out again
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
 - **`h_AtracSetAA3DataAndGetID`** (`sceAtrac`): `sceAtracSetAA3DataAndGetID` (0x5622b7c1)
   - Limitation: no AA3 track plays: a well-formed one is refused with 0x80630006 and a malformed one with its own code, and no id is kept; nothing here is measured
   - Evidence: public ABI (PSPSDK pspatrac3.h)
@@ -2825,6 +2827,10 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/rtc/arithmetic.expected (2ed7c9c5, recorded on a PSP): checkRtcTickAddYears
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-addyears-y10000-plus-0, rtc-addyears-y10000-plus-1, rtc-addyears-y10000-minus-1, rtc-addyears-y10001-minus-2)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
+- **`h_SasConcatenateATRAC3`** (`sceSas`): `__sceSasConcatenateATRAC3` (0x7497ea85)
+  - Limitation: Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
 - **`h_SasCoreWithMix`** (`sceSas`): `__sceSasCoreWithMix` (0x50a14dfc)
   - Limitation: this status covers the measured cells only: PSP-SAS-003 is one acceptance-eligible launch on a PSP-3000 (system software 6.61, game context) of the probe built from 3872796c, 204 cells and the done record all PASS, and it calls __sceSasCoreWithMix once per cell on a core of grain 256 initialised fresh, over caller PCM (i - 256) * 97 in shorts 0..511; the selftest replays those calls and asserts the published words in the three windows the probe reads: with no voice keyed, (0x1000, 0x1000) returns 0 and leaves the buffer unchanged, (0x800, 0x800) returns 0 and halves it (0x9f00 becomes 0xcf80), and (0, -0x1000), (0x2000, 0x3000) and (0x7fffffff, 0x80000000) return 0x80420018 and leave it untouched (sas-mix-w-zero-neg-calls, sas-mix-w-over-calls, sas-mix-w-extreme-calls); with voice 0 keyed at 0x1000, (0, 0) returns 0 and leaves the voice alone (0x06fe) and (0x1000, 0x1000) adds it to the caller's PCM (0x9f61 + 0x06fe = 0xa65f); in raw output mode (1), (0x1000, 0x1000) returns 0x80000004 and leaves the buffer untouched (sas-mix-w-raw-unity-calls); the handler accepted every gain and mixed in raw mode until #2807; it now refuses a gain below 0 or above 0x1000 on either side, then raw mode, and reports the first refusal of each kind in a process by name; the record measures that rule only in part, since of its four bounds a cell isolates only the right side's lower one (sas-mix-w-zero-neg-calls), the over and extreme cells being out of range on both sides, and its one raw-mode cell uses good gains; the rest of the rule follows a capture of 2026-11-26 on the same console that is CAPTURED, not measured, and no manifest record (one boot, one run of a probe extension that is not in the public tree; docs/HARDWARE_ORACLE.md, PSP-SAS-003 extension capture 2026-11-26), which test_sas_core_with_mix_capture_20261126_cells and test_sas_core_with_mix_capture_20261126_voice_advance replay by argument: each bound alone is refused with 0x80420018 ((-1, 0x1000), (0x1000, -1), (0x1001, 0x1000), (0x1000, 0x1001) and six more pairs with one bad side), the gain check answers before the raw-mode check (in raw mode (0x2000, 0x3000) and (0, -0x1000) return 0x80420018, and (0x800, 0x800) and (0, 0) return 0x80000004), raw mode set through the SetOutputmode export is refused like raw mode set at init, a refused call of either kind leaves voices that are playing where they were while an accepted one advances them one grain, and each side's sample becomes the floor of the sample times the gain over 4096, odd samples included; unmeasured and not captured: the order of the gain and raw-mode checks against the core, address and dispatch checks, the XMB context and other consoles; they are not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003: sas-mix-*)
@@ -2914,10 +2920,18 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002: sas-adsr-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs
+- **`h_SasSetVoiceATRAC3`** (`sceSas`): `__sceSasSetVoiceATRAC3` (0x4aa9ead6)
+  - Limitation: Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
 - **`h_SasSetVolume`** (`sceSas`): `__sceSasSetVolume` (0x440ca7d8)
   - Limitation: this status covers the measured cells only: in PSP-SAS-003 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 3872796c) __sceSasSetVolume sets voice 0 of a fresh core of grain 256, which plays a flat VAG held at the envelope's top, and the probe reads the grain after four warm-up grains; the selftest replays those calls and asserts the published words: with no volume set after the core's init every plane peaks at 0x06fe (output mode 0 and raw mode 1), 0 on all four sides is silent, 0x800 gives 0x037f, (0, 0, 0x1000, 0x1000) in raw mode leaves the dry planes 0 and the send planes at 0x06fe, -0x1000 on any side returns 0 and plays that side inverted, +0x1001 and -0x1001 on any side return 0x80420018 and keep the previous volume (0x800, so 0x037f on every plane), and a second init of the core after it restores 0x06fe; the handler already answered all of these, so #2807 changes no code here; the inverted value is 0xf901, the volume first and then the envelope; other volumes, the core and voice-index refusals, a call on a sounding voice, the XMB context and other consoles are unmeasured and not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003: sas-mix-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_volume_cells
+- **`h_SasUnsetATRAC3`** (`sceSas`): `__sceSasUnsetATRAC3` (0xf6107f00)
+  - Limitation: Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
 - **`h_SslEnd`** (`sceSsl`): `sceSslEnd` (0x191cdeff)
   - Limitation: PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken
   - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
@@ -3229,7 +3243,7 @@ Semantic handler census: **760** handlers across **32** API families, covering *
 
 - **`h_MpegGetPcmAu`** (`sceMpeg`): `sceMpegGetPcmAu` (0x8c1e027d)
 - **`h_MpegGetUserdataAu`** (`sceMpeg`): `sceMpegGetUserdataAu` (0x01977054)
-- **`h_SasUnsupportedVoice`** (`sceSas`): `__sceSasSetVoiceATRAC3` (0x4aa9ead6), `__sceSasConcatenateATRAC3` (0x7497ea85), `__sceSasSetTrianglarWave` (0xa232cbe6), `__sceSasSetSteepWave` (0xd5ebbbcd), `__sceSasUnsetATRAC3` (0xf6107f00)
+- **`h_SasUnsupportedVoice`** (`sceSas`): `__sceSasSetTrianglarWave` (0xa232cbe6), `__sceSasSetSteepWave` (0xd5ebbbcd)
 <!-- END GENERATED HLE STATUS CENSUS -->
 
 ```text

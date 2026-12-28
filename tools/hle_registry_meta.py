@@ -454,8 +454,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): a released id is handed out again",
             "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
+            "tests/native/hle_thread_selftest.c:test_sas_atrac3_322",
         ],
-        "limitation": "0 for an id in use and 0x80630005 otherwise; a release while another thread decodes is not measured",
+        "limitation": "0x80630005 for an unused id or a SAS track in state 0x10. Release during a decode is unmeasured.",
     },
     "h_AtracSetData": {
         "status": "partial",
@@ -534,8 +535,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): -1 with all data in memory, the frames left otherwise, 0x80630005 for an unused id",
             "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
             "tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream",
+            "tests/native/hle_thread_selftest.c:test_sas_atrac3_322",
         ],
-        "limitation": "all-data, halfway and streamed counts are source-tested, and a context with no data answers 0x80630010 as recorded; the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here",
+        "limitation": "all-data, halfway and streamed counts are source-tested, and a context with no data answers 0x80630010 as recorded; a bound SAS track in state 0x10 answers 0x80630040. The low-level API is separate and the recorded code 0x80630031 is not produced here",
     },
     "h_AtracGetSoundSample": {
         "status": "partial",
@@ -2390,12 +2392,20 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "limitation": "decode mode is validated and retained; skip mode fails closed because its queue/timestamp effect is not measured (#302)",
     },
-    # SAS waveform/ATRAC3 entry points whose source codecs are not implemented
-    # by this runtime. They validate the core/voice identity and return the
-    # documented invalid-state error instead of fabricating success.
+    **{
+        handler: {
+            "status": "partial",
+            "evidence": [
+                "docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)",
+                "tests/native/hle_thread_selftest.c:test_sas_atrac3_322",
+            ],
+            "limitation": "Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).",
+        }
+        for handler in ("h_SasSetVoiceATRAC3", "h_SasConcatenateATRAC3", "h_SasUnsetATRAC3")
+    },
     "h_SasUnsupportedVoice": {
         "status": "controlled_unsupported",
-        "description": "SAS waveform/ATRAC3 voice entry points without implemented codecs; returns PSP_SAS_ERROR_INVALID_STATE (0x80420016, pspsascore.h).",
+        "description": "SAS waveform voice entry points without implemented codecs; returns PSP_SAS_ERROR_INVALID_STATE (0x80420016, pspsascore.h).",
     },
     # The SAS envelope setters that PSP-SAS-002 (sas-adsr) measures and this runtime reproduces (#2807).
     # The record also names __sceSasSetSimpleADSR, __sceSasGetEnvelopeHeight and __sceSasCore; they stay

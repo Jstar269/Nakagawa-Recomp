@@ -66972,6 +66972,104 @@ static uint32_t sas_voice_call(CpuState *cpu, uint32_t nid, uint32_t core, uint3
     return sr_syscall(cpu, nid);
 }
 
+/* PSP-SAS-004 (#322), and pspautotests audio/atrac/sasstream for the empty slot and release.
+ * The bridge supplies the sample values. The PSP record supplies the positions and answers. */
+static void test_sas_atrac3_322(void) {
+    enum { BIND = 0x4aa9ead6u, ADD = 0x7497ea85u, UNSET = 0xf6107f00u, CORE = SAS_MIX_CORE };
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    CpuState cpu;
+    sas_mix_cell_begin(&cpu);
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    for (int run = 0; run < 5; run++) {
+        const int split = run == 1 || run == 2, late = run == 2, plus = run == 4;
+        const TksTrack t = tks_build(!plus, 1u, run == 3 ? 955u : 0u, 0, 0, 0);
+        const uint32_t cut = split ? t.data + 8u * t.align + t.align / 2u : t.size;
+        const uint32_t part = TK_FILE + cut;
+        expect(tks_reference(&t, split), "#322: decode the synthetic frames");
+        if (!run) {
+            /* DecodeData drops a warm-up frame on this branch. Give it silent pre-roll
+             * before the exact frames SAS will play, so both start with empty history. */
+            uint32_t size = td_build_at3_mono(TK_RING, TKS_FRAMES + 1u);
+            uint8_t *data = &g_mem[TK_RING - 0x08000000u + t.data];
+            memset(data, 0, t.align);
+            data[0] = 0xa0;
+            memcpy(data + t.align, &g_mem[TK_FILE - 0x08000000u + t.data], t.size - t.data);
+            uint32_t ref = tk_call(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TK_RING, size, 0, 0);
+            expect(!td1096_decode(ref, TK_PCM, TK_OUT, TK_OUT + 4, TK_OUT + 8) && MEM_R32(TK_OUT) == 955 &&
+                   !tk_call(NID_SCE_ATRAC_RELEASE_ID, ref, 0, 0, 0), "#322: DecodeData reference");
+            td24c_wr32(TK_FILE + t.data - 16u, 2048u);   /* SAS ignores the fact count */
+        }
+        const uint32_t id = tk_open(cut);
+        const uint32_t ctx = tk_call(NID_SCE_ATRAC_GET_CONTEXT_ADDRESS, id, 0, 0, 0);
+        int ok = id < 8 && ctx >= 0x08a00000u && ctx < 0x0a000000u && !sas_mix_init(&cpu, 0);
+        expect(ok, "#322: SAS and ATRAC context");
+        if (!ok) break;
+        expect(tk_call(BIND, CORE, 32, ctx, 0) == 0x80420010u &&
+               tk_call(ADD, CORE, 0, part, 1) == 0x80420041u &&
+               tk_call(UNSET, CORE, 0, 0, 0) == 0x80420041u, "#322: bad voice and unbound voice");
+        expect(!tk_call(BIND, CORE, 1, ctx, 0) && !sas_mix_init(&cpu, 0) &&
+               tk_call(UNSET, CORE, 1, 0, 0) == 0x80420041u, "#322: init removes the binding");
+        MEM_W8(ctx + 0x95, 0x10);
+        expect(tk_call(BIND, CORE, 0, ctx, 0) == 0, "#322: bind ATRAC3");
+        expect(tk_call(BIND, CORE, 0, ctx, 0) == 0x80420040u &&
+               sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0x80420040u &&
+               sas_mix_set_voice_pcm(&cpu) == 0x80420040u, "#322: bound voice refuses replacement");
+        MEM_W32(ctx + 0xb8, TK_RING + MEM_R32(ctx + 0xb0));
+        MEM_W32(ctx + 0xbc, UINT32_MAX);
+        expect(!tk_call(BIND, CORE, 1, ctx, 0) && !tk_call(UNSET, CORE, 1, 0, 0),
+               "#322: a second binding leaves the first alone");
+        expect(td1096_decode(id, TK_PCM + 0x2000, TK_OUT, TK_OUT + 4, TK_OUT + 8) == 0x80630040u &&
+               MEM_R32(TK_OUT) == 0xdeadbeefu &&
+               tk_call(TK_REMAIN, id, TK_OUT, 0, 0) == 0x80630040u &&
+               tk_call(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id, TK_OUT, 0, 0) == 0x80630040u,
+               "#322: state 0x10 reserves the decoder");
+        ok = !sas_adsr_set_rates(&cpu, SAS_ADSR_EVERYTHING, 0x40000000, 0, 0, 0x400000) &&
+             !sas_adsr_key_on(&cpu);
+        unsigned pos = 0, start = split * t.spf + (t.lead - 1u) % t.spf;
+        const unsigned grains = plus ? 164u : run == 3 ? 6u : 92u;   /* key off during the delay track */
+        for (unsigned g = 0; ok && g < grains; g++) {
+            if (split && g == (late ? 40u : 0u))
+                expect(!tk_call(ADD, CORE, 0, part, t.size - cut) && MEM_R32(ctx + 0xbc) == part &&
+                       MEM_R32(ctx + 0xc4) == t.size - cut && tk_call(ADD, CORE, 0, part, 1) == 0x80420042u,
+                       "#322: one queued buffer");
+            if (!run && (g == 6 || g == 10)) ok = !sas_set_pause(&cpu, CORE, 1, g == 6);
+            ok = ok && !sas_mix_core(&cpu) && !MEM_R32(ctx + 0xb8) && !(sas_mix_end_flag(&cpu) & 1);
+            const int pause = !run && g >= 6 && g < 10;
+            if (pause && g == 6) continue;   /* fade */
+            for (unsigned i = 0; ok && i < SAS_MIX_GRAIN; i++) {
+                unsigned at = start + pos - 33u;
+                /* Late refill phase is a mixer result, not measured to the sample. */
+                int wait = late && (g < 40 || (g == 40 && i == 0)) && at >= 8u * t.spf;
+                int sample = !pause && !wait && pos >= 33 && at < TKS_FRAMES * t.spf ? s_tks_ref[at][0] : 0;
+                ok = sas_mix_short(2 * i) == sample && sas_mix_short(2 * i + 1) == sample;
+                if (!run && pos >= 34 && pos < 34 + 955)
+                    ok = ok && sample == (int16_t)MEM_R16(TK_PCM + 4 * (pos - 34));
+                if (!ok) fprintf(stderr, "#322 run %d grain %u sample %u: got %d expected %d\n",
+                                 run, g, i, sas_mix_short(2 * i), sample);
+                if (!pause && !wait) pos++;
+            }
+        }
+        expect(ok && sas_adsr_height(&cpu) == 0x40000000 && sas_adsr_key_on(&cpu) == 0x80420016u,
+               "#322: 33 zeros, every sample across pause or cut, then silence with the key down");
+        expect(!sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, CORE, 0) && !sas_mix_core(&cpu) &&
+               !sas_adsr_height(&cpu) && (sas_mix_end_flag(&cpu) & 1) && !sas_adsr_key_on(&cpu) &&
+               !sas_mix_core(&cpu) && (sas_mix_end_flag(&cpu) & 1), "#322: key-on after release stays ended");
+        if (!run) {
+            expect(!tk_call(ADD, CORE, 0, TK_FILE + 1, 0), "#322: unaligned, zero length");
+            MEM_W32(ctx + 0xbc, UINT32_MAX);
+            expect(!tk_call(ADD, CORE, 0, TK_FILE, UINT32_MAX), "#322: queue takes size -1");
+        }
+        expect(!tk_call(UNSET, CORE, 0, 0, 0) && tk_call(NID_SCE_ATRAC_RELEASE_ID, id, 0, 0, 0) == 0x80630005u,
+               "#322: unset leaves state 0x10");
+        MEM_W8(ctx + 0x95, 1);
+        expect(!tk_call(NID_SCE_ATRAC_RELEASE_ID, id, 0, 0, 0), "#322: release after leaving SAS state");
+    }
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
 /* Pause, then resume, voice 0 and say whether each returned 0 with the flag the PSP read. */
 static int sas_pause_resume_voice0(CpuState *cpu, uint32_t core) {
     return sas_set_pause(cpu, core, 1u, 1u) == 0u && sas_pause_flag(cpu, core) == 1u &&
@@ -101461,6 +101559,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_band_limited_resampling();
     test_sas_end_flags_refresh_per_cycle();
     test_sas_reinit_is_a_fresh_init();
+    test_sas_atrac3_322();
     test_sas_pause_flags_and_paused_voice();
     test_sas_key_on_refused_while_the_key_is_down();
     test_sas_key_on_before_the_source_is_noted_once();

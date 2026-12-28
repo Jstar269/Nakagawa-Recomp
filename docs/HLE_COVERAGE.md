@@ -27,8 +27,8 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | `hardware-measured` | 64 | 81 |
 | `ppsspp-derived` | 244 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 497 | 195 |
-| `unverified` | 20 | 22 |
+| `synthetic` | 500 | 195 |
+| `unverified` | 17 | 22 |
 | total | 825 | 386 |
 
 The VFPU census also lists 298 forms the runtime refuses at the
@@ -357,7 +357,7 @@ a title that translates none has generated code unchanged.
 | `0x492b5e4b` | `sceMpegBaseCscInit` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_csc` |
 | `0x4a719fb2` | `sceKernelFreeTlspl` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0x4a9e5e29` | `sceUmdWaitDriveStatCB` | umd | `synthetic` | conformance cells and HLE selftest dispatch |
-| `0x4aa9ead6` | `__sceSasSetVoiceATRAC3` | audio | `unverified` | no recorded evidence |
+| `0x4aa9ead6` | `__sceSasSetVoiceATRAC3` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x4ac57943` | `sceKernelRegisterExitCallback` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0x4aecd179` | `sceUtilityGamedataInstallUpdate` | utility | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
 | `0x4b1b5e82` | `sceRtcCheckValid` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -480,7 +480,7 @@ a title that translates none has generated code unchanged.
 | `0x745a7b7a` | `sceVideocodecSetMemory` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_context_words` |
 | `0x74829b76` | `sceKernelReceiveMsgPipe` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x748cbed9` | `sceKernelQueryModuleInfo` | kernel_module | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0x7497ea85` | `__sceSasConcatenateATRAC3` | audio | `unverified` | no recorded evidence |
+| `0x7497ea85` | `__sceSasConcatenateATRAC3` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x74ae582a` | `__sceSasGetEnvelopeHeight` | audio | `synthetic` | HLE selftest dispatch |
 | `0x74b21701` | `sceFontPixelToPointH` | font | `synthetic` | HLE selftest dispatch |
 | `0x75156e8f` | `sceKernelResumeThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
@@ -886,7 +886,7 @@ a title that translates none has generated code unchanged.
 | `0xf475845d` | `sceKernelStartThread` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xf5478233` | `sceMp3ReleaseMp3Handle` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceMp3 block: derived-translated from PPSSPP at a pinned revision; registry notes name PPSSPP |
 | `0xf5ce1134` | `sceUtilityHtmlViewerShutdownStart` | utility | `ppsspp-derived` | registry notes name PPSSPP |
-| `0xf6107f00` | `__sceSasUnsetATRAC3` | audio | `unverified` | no recorded evidence |
+| `0xf6107f00` | `__sceSasUnsetATRAC3` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xf6269b82` | `sceUtilityOskInitStart` | utility | `synthetic` | HLE selftest dispatch |
 | `0xf6414a71` | `sceKernelFreeFpl` | kernel_memory | `hardware-measured` | PSP oracle PSP-HLE-KERNEL-STATUS-001 |
 | `0xf64910f0` | `sceUtilityUnloadUsbModule` | utility | `synthetic` | HLE selftest dispatch |
