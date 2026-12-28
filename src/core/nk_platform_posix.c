@@ -3362,6 +3362,108 @@ static bool s_android_log_thread_running;
 #define NK_ANDROID_LOG_MAX_BYTES (1L << 20)
 #define NK_ANDROID_LOG_KEEP 4u
 
+/* The run log the launcher named (#3750) keeps growing in length, because the launcher reads it
+   by offset while the game appends to it, but not on the disk: beyond its first
+   NK_ANDROID_RUN_LOG_HEAD_BYTES and its last NK_ANDROID_RUN_LOG_TAIL_BYTES (what
+   nk_launch_keep_run_log keeps: NK_LAUNCH_RUN_LOG_MAX_BYTES) its blocks are given back and read
+   as zeros. Blocks with a line the launcher takes (BOOT_EVENT, SEMANTIC_BOUNDARY) stay, up to
+   NK_ANDROID_RUN_LOG_EVENT_BLOCKS of them, since the launcher may read only once the game ends. */
+#define NK_ANDROID_RUN_LOG_HEAD_BYTES ((int64_t)1 << 20)
+#define NK_ANDROID_RUN_LOG_TAIL_BYTES ((int64_t)16 << 20)
+#define NK_ANDROID_RUN_LOG_EVENT_BLOCKS 1024u
+#define NK_ANDROID_RUN_LOG_STEP_BYTES ((int64_t)64 << 10)
+#define NK_ANDROID_RUN_LOG_BLOCK ((int64_t)4096)
+/* fallocate's flags (linux/falloc.h), named here so no kernel header is needed. */
+#define NK_FALLOC_FL_KEEP_SIZE 0x01
+#define NK_FALLOC_FL_PUNCH_HOLE 0x02
+/* Everything before this offset is settled: given back, or kept for good. */
+static int64_t s_android_run_log_settled;
+static unsigned s_android_run_log_event_blocks;
+static bool s_android_run_log_events_dropped;
+
+/* Mark the blocks of data[at, at + STEP) that hold part of an event line or the newline before
+   it (the launcher's reader needs that newline: a line it joins after zeros is no line). The
+   launcher takes no line longer than 1023 bytes, so one block on either side is enough. */
+static void android_run_log_mark_events(const char *data, size_t size, bool *keep) {
+    static const char *const marks[] = { "BOOT_EVENT", "SEMANTIC_BOUNDARY: " };
+    const size_t block = (size_t)NK_ANDROID_RUN_LOG_BLOCK;
+    const size_t blocks = (size_t)(NK_ANDROID_RUN_LOG_STEP_BYTES / NK_ANDROID_RUN_LOG_BLOCK);
+    for (size_t m = 0; m < sizeof(marks) / sizeof(marks[0]); ++m) {
+        const size_t length = strlen(marks[m]);
+        const char *from = data;
+        while ((from = memchr(from, marks[m][0], size - (size_t)(from - data))) != NULL) {
+            size_t first = (size_t)(from - data);
+            size_t last = first;
+            if (size - first < length || memcmp(from, marks[m], length) != 0) {
+                ++from;
+                continue;
+            }
+            while (first > 0 && data[first] != '\n') --first;
+            while (last + 1u < size && data[last] != '\n') ++last;
+            for (size_t b = first / block; b <= last / block; ++b) {
+                if (b >= 1u && b <= blocks) keep[b - 1u] = true;
+            }
+            from += length;
+        }
+    }
+}
+
+/* Give back what lies between the head and the tail of the run log. False (with errno) when the
+   file system refuses or a read fails. Called with the lock held. */
+static bool android_run_log_trim(int fd) {
+    static char data[NK_ANDROID_RUN_LOG_STEP_BYTES + 2 * NK_ANDROID_RUN_LOG_BLOCK];
+    enum { BLOCKS = (int)(NK_ANDROID_RUN_LOG_STEP_BYTES / NK_ANDROID_RUN_LOG_BLOCK) };
+    struct stat info;
+    if (fstat(fd, &info) != 0) return false;
+    if (s_android_run_log_settled < NK_ANDROID_RUN_LOG_HEAD_BYTES) {
+        s_android_run_log_settled = NK_ANDROID_RUN_LOG_HEAD_BYTES;
+    }
+    while (s_android_run_log_settled + NK_ANDROID_RUN_LOG_STEP_BYTES <=
+           (int64_t)info.st_size - NK_ANDROID_RUN_LOG_TAIL_BYTES) {
+        const int64_t start = s_android_run_log_settled;
+        bool keep[BLOCKS + 1] = { false };
+        size_t got = 0;
+        while (got < sizeof(data)) {
+            ssize_t n = pread(fd, data + got, sizeof(data) - got,
+                              (off_t)(start - NK_ANDROID_RUN_LOG_BLOCK + (int64_t)got));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return false;
+            if (n == 0) { errno = EIO; return false; }   /* the tail lies beyond: never the end */
+            got += (size_t)n;
+        }
+        android_run_log_mark_events(data, sizeof(data), keep);
+        for (int b = 0; b < BLOCKS; ++b) {
+            if (!keep[b]) continue;
+            if (s_android_run_log_event_blocks < NK_ANDROID_RUN_LOG_EVENT_BLOCKS) {
+                ++s_android_run_log_event_blocks;
+                continue;
+            }
+            keep[b] = false;
+            if (!s_android_run_log_events_dropped) {
+                s_android_run_log_events_dropped = true;
+                __android_log_print(ANDROID_LOG_WARN, s_android_log_tag,
+                                    "NK_RUN_LOG_EVENTS_DROPPED: the run log already keeps %u "
+                                    "blocks of events; older ones leave the file from here on",
+                                    NK_ANDROID_RUN_LOG_EVENT_BLOCKS);
+            }
+        }
+        keep[BLOCKS] = true;   /* ends the last run */
+        for (int b = 0; b < BLOCKS; ++b) {
+            int end = b;
+            while (!keep[end]) ++end;
+            if (end == b) continue;
+            if (syscall(SYS_fallocate, fd, NK_FALLOC_FL_PUNCH_HOLE | NK_FALLOC_FL_KEEP_SIZE,
+                        (off_t)(start + b * NK_ANDROID_RUN_LOG_BLOCK),
+                        (off_t)((end - b) * NK_ANDROID_RUN_LOG_BLOCK)) != 0) {
+                return false;
+            }
+            b = end;
+        }
+        s_android_run_log_settled = start + NK_ANDROID_RUN_LOG_STEP_BYTES;
+    }
+    return true;
+}
+
 static void android_log_line(const char *line) {
     __android_log_write(ANDROID_LOG_INFO, s_android_log_tag, line);
     pthread_mutex_lock(&s_android_log_lock);
@@ -3382,7 +3484,21 @@ static void android_log_line(const char *line) {
                                 s_android_log_path[0] ? s_android_log_path : "the run log",
                                 strerror(error));
         }
-        if (s_android_log_path[0] && s_android_log_bytes >= NK_ANDROID_LOG_MAX_BYTES) {
+        if (!s_android_log_path[0] && s_android_log_bytes >= NK_ANDROID_RUN_LOG_STEP_BYTES) {
+            s_android_log_bytes = 0;
+            if (!android_run_log_trim(fileno(s_android_log_file))) {
+                /* No bound can be kept here, so the file stops growing instead (#3750). */
+                int error = errno;
+                __android_log_print(ANDROID_LOG_ERROR, s_android_log_tag,
+                                    "NK_RUN_LOG_STOPPED (%s): the run log cannot give its middle "
+                                    "back; output goes to the system log only", strerror(error));
+                fprintf(s_android_log_file, "[nakagawa] OUTPUT_STOPPED: this file could not be "
+                        "kept within its size limit (%s); the rest of this run's output is only "
+                        "in the system log\n", strerror(error));
+                fclose(s_android_log_file);
+                s_android_log_file = NULL;
+            }
+        } else if (s_android_log_path[0] && s_android_log_bytes >= NK_ANDROID_LOG_MAX_BYTES) {
             fclose(s_android_log_file);
             if (!nk_platform_rotate_log_files(s_android_log_path, NK_ANDROID_LOG_KEEP)) {
                 __android_log_print(ANDROID_LOG_ERROR, s_android_log_tag,
@@ -3478,10 +3594,14 @@ bool nk_platform_host_startup(const char *log_tag) {
     if (log_tag && log_tag[0]) snprintf(s_android_log_tag, sizeof(s_android_log_tag), "%s", log_tag);
     const char *log_path = getenv("NK_ANDROID_LOG_FILE");
     if (log_path && log_path[0]) {
-        FILE *file = fopen(log_path, "ae");
+        FILE *file = fopen(log_path, "a+e");   /* read too: the trim looks for event lines */
         pthread_mutex_lock(&s_android_log_lock);
         s_android_log_file = file;
         s_android_log_path[0] = '\0';
+        s_android_log_bytes = 0;
+        s_android_run_log_settled = 0;
+        s_android_run_log_event_blocks = 0;
+        s_android_run_log_events_dropped = false;
         pthread_mutex_unlock(&s_android_log_lock);
     }
     /* O_CLOEXEC: a child the runtime starts keeps no copy of the pipe's own write end, which would
