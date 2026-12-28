@@ -208,6 +208,81 @@ static bool player_saves_recover(char *error, size_t error_size);
 static void player_app_finish_removal(PlayerApp *app);
 static bool player_path_within(const char *path, const char *root);
 
+/* Where a path of the library whose last `names` names begin with `top` is in the data folder as it is
+   now. False for any other path, and for one that is there already. */
+static bool player_data_path_now(const char *stored, const char *data, const char *top, unsigned names,
+                                 char out[NK_MAX_PATH]) {
+    const char *at = stored + strlen(stored);
+    const size_t length = strlen(top);
+    unsigned found = 0u;
+    while (at > stored && found < names) {
+        --at;
+        if (*at == '/' || *at == '\\') ++found;
+    }
+    if (found < names) return false;
+    ++at;
+    if (strncmp(at, top, length) != 0 || (at[length] != '/' && at[length] != '\\') ||
+        strstr(at, "..") != NULL) return false;
+    const int n = snprintf(out, NK_MAX_PATH, "%s%c%s", data, nk_platform_path_separator(), at);
+    if (n < 0 || n >= NK_MAX_PATH) return false;
+    for (char *c = out + strlen(data); *c; ++c) {
+        if (*c == '/' || *c == '\\') *c = nk_platform_path_separator();
+    }
+    return strcmp(out, stored) != 0;
+}
+
+/* Whether the image at iso_path is the record's disc, by its size and the ID and version in it. */
+static bool player_image_is_of(const GameRecord *record, const char *iso_path) {
+    IsoInspectResult found;
+    if (record->iso_size_bytes == 0u || !nk_platform_file_exists(iso_path) ||
+        nk_platform_get_file_size(iso_path) != (int64_t)record->iso_size_bytes) return false;
+    memset(&found, 0, sizeof(found));
+    return iso_inspect_file(iso_path, &found) && found.success &&
+           strcmp(found.disc_version, record->disc_version) == 0 &&
+           nk_iso_library_key_match(found.disc_id, found.disc_key_version, found.legacy_disc_id,
+                                    record->disc_id, record->disc_key_version) != NK_ISO_KEY_NO_MATCH;
+}
+
+/* The library has full paths, also of the discs and the unpacked files that Nakagawa keeps in its data
+   folder. When that folder was moved, as a portable copy is, the same disc at the same place in it is
+   the record's: its new paths go into the library once. Nothing else is looked for, so a disc that lay
+   anywhere else, one that is still where the library says, and one that differs keep their record. */
+static void player_library_follow_data_folder(PlayerApp *app) {
+    char data[NK_MAX_PATH], now[NK_MAX_PATH];
+    NkLibraryMove *moves = NULL;
+    int count = 0;
+    if (!nk_platform_get_path(NK_PATH_DATA, data, sizeof(data))) return;
+    for (int i = 0; i < app->library.count; ++i) {
+        const GameRecord *game = &app->library.entries[i];
+        const char *iso_path = NULL;
+        char prepared_root[NK_MAX_PATH] = "";
+        /* The data folder is asked first, so no drive or server elsewhere is waited for without need. */
+        if (player_data_path_now(game->iso_path, data, "discs", 3u, now) &&
+            player_image_is_of(game, now) && !nk_platform_file_exists(game->iso_path)) iso_path = now;
+        if (game->assets_staged &&
+            (!player_data_path_now(game->prepared_root, data, "games", 2u, prepared_root) ||
+             !player_stage_tree_is_of(prepared_root, game->disc_id, game->disc_version,
+                                      game->iso_size_bytes) ||
+             nk_platform_dir_exists(game->prepared_root))) prepared_root[0] = '\0';
+        if (!iso_path && !prepared_root[0]) continue;
+        NkLibraryMove *grown = (NkLibraryMove *)realloc(moves, ((size_t)count + 1u) * sizeof(*moves));
+        if (!grown) break;
+        moves = grown;
+        NkLibraryMove *move = &moves[count++];
+        snprintf(move->disc_id, sizeof(move->disc_id), "%s", game->disc_id);
+        snprintf(move->was, sizeof(move->was), "%s", game->iso_path);
+        snprintf(move->iso_path, sizeof(move->iso_path), "%s", iso_path ? iso_path : game->iso_path);
+        snprintf(move->prepared_root, sizeof(move->prepared_root), "%s",
+                 prepared_root[0] ? prepared_root : game->prepared_root);
+        fprintf(stderr, "[PLAYER] LIBRARY_FOLLOWED: %s: the data folder was moved; its %s there again\n",
+                game->disc_id, iso_path ? "disc is" : "unpacked files are");
+    }
+    if (count > 0 && nk_library_commit_moves(&app->library, moves, count, NULL) != NK_OK)
+        fprintf(stderr, "[PLAYER] LIBRARY_FOLLOWED: the library could not be saved; the next start tries "
+                        "again\n");
+    free(moves);
+}
+
 void player_app_init(PlayerApp *app) {
     if (!app) return;
     memset(app, 0, sizeof(*app));
@@ -230,6 +305,7 @@ void player_app_init(PlayerApp *app) {
     nk_library_init(&app->library);
     NkResult lib_res = nk_library_load(&app->library, NULL);
     if (lib_res == NK_OK && app->library.count > 0) {
+        player_library_follow_data_folder(app);
         player_app_sync_library(app);
     }
     player_app_note_library_load(app, lib_res);

@@ -1424,14 +1424,17 @@ settings, create an empty file named `portable.txt` in the same folder as `nakag
   `portable.txt` marker aside. Remove the explicit data-root option from the launch command if you used one.
   Neither action copies your data. Check **About** before saving; the profiles are separate.
 - **About** shows the data folder in use and says when it is the portable one.
+- You can move the whole program folder, also to another drive letter, while the player is closed. The library has
+  full paths, so at its next start the player looks for what is missing in `data` as it is now: the discs Nakagawa
+  keeps there (a compressed image it expanded, a converted package, a homebrew program) and the files it unpacked
+  from a disc. It takes only the same disc, at the same place in `data`, with the same size, disc ID and version, and
+  saves the new paths. It looks nowhere else: when a disc image of your own has another path now, add it again.
 - When updating without a data-root override, close both players and back up the entire portable data folder first.
   Unpack the new version separately, then copy `portable.txt` and the whole `data` folder beside the new executable
   before launching it. If you use an explicit data root, verify it in **About** and back up that root instead.
-  The copied library can still point into the old install. Re-add affected images from the paths you plan to
-  keep. If re-adding a supported disc preserves its old staging path, run
-  `nakagawa_player.exe --stage-only --iso="<retained image>" --user-data-root="<new data root>"` from the new
-  install and check that the printed `STAGED_ROOT` is under the new data folder. Keep the old install until you
-  verify that both disc images and staged inputs resolve outside it.
+  The copied library points into the old install as long as that is there. Once you have deleted or moved the old
+  install, the next start finds everything in the new `data` folder as above. Move a disc image of your own out of
+  the old install first, and add it again from its new place.
 
 ### Start a game from another launcher
 

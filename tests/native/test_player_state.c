@@ -28375,6 +28375,195 @@ static void test_homebrew_backup_in_its_own_folder(void) {
     free(app);
 }
 
+/* A library entry for the image at `relative` below `data`, with its size; the image is written for
+   `image_id` when that is given. */
+static void moved_copy_entry(NkLibrary *library, const char *data, const char *relative,
+                             const char *disc_id, const char *image_id, size_t modules,
+                             const char *title) {
+    NkGameEntry entry;
+    char folder[NK_MAX_PATH * 3];
+    seed_entry(&entry, disc_id, title);
+    snprintf(entry.disc_version, sizeof(entry.disc_version), "1.00");
+    stick_test_path(folder, sizeof(folder), data, relative);
+    assert(strlen(folder) < sizeof(entry.iso_path));
+    memcpy(entry.iso_path, folder, strlen(folder) + 1u);
+    if (image_id) {
+        *strrchr(folder, nk_platform_path_separator()) = '\0';
+        assert(nk_platform_mkdir_p(folder));
+        write_input_class_iso(entry.iso_path, image_id, false, modules);
+        entry.iso_size_bytes = (uint64_t)nk_platform_get_file_size(entry.iso_path);
+    } else {
+        entry.iso_size_bytes = 1234u;
+    }
+    assert(nk_library_add_or_update(library, &entry) == NK_OK);
+}
+
+static NkGameEntry *moved_copy_find(NkLibrary *library, const char *title) {
+    for (int i = 0; i < library->count; ++i) {
+        if (strcmp(library->entries[i].title_name, title) == 0) return &library->entries[i];
+    }
+    assert(!"the entry is in the library");
+    return NULL;
+}
+
+/* The files that setup unpacked for the game: its folder below data, as the entry has it. */
+static void moved_copy_stage(NkGameEntry *entry, const char *data) {
+    char relative[64], root[NK_MAX_PATH * 3], record[256];
+    snprintf(relative, sizeof(relative), "games/%s", entry->disc_id);
+    stick_test_path(root, sizeof(root), data, relative);
+    assert(strlen(root) < sizeof(entry->prepared_root));
+    memcpy(entry->prepared_root, root, strlen(root) + 1u);
+    entry->assets_staged = true;
+    snprintf(record, sizeof(record), "nakagawa-staged-title 1\ndisc_id=%s\ndisc_version=1.00\n"
+             "iso_size=%llu\ndata_root=\nassets=1\naudio=0\nvisual=0\nlayout=0\n", entry->disc_id,
+             (unsigned long long)entry->iso_size_bytes);
+    stick_test_file(root, "EXTRACTED/staging-record.txt", record);
+}
+
+static bool moved_copy_is_at(NkLibrary *library, const char *title, const char *data,
+                             const char *relative) {
+    char path[NK_MAX_PATH * 3];
+    stick_test_path(path, sizeof(path), data, relative);
+    const bool same = strcmp(moved_copy_find(library, title)->iso_path, path) == 0;
+    if (!same) fprintf(stderr, "%s is at %s\n", title, moved_copy_find(library, title)->iso_path);
+    return same;
+}
+
+/* A portable copy that was moved to another drive or folder finds the discs that Nakagawa keeps in it,
+   and the files it unpacked: each entry gets its new paths once. Only the same disc counts, by its size,
+   ID and version; one that is still where the library says, or that lay outside the copy, stays as it
+   is. Failing before: the library kept the full paths, so every such game was missing its disc until it
+   was added again. */
+static void test_moved_copy_finds_its_discs(void) {
+    static const char disc[] = "discs/ULUS10041/ULUS10041.0123456789abcdef.cso.iso";
+    static const char first[] = "discs/ULES00006/ULES00006.1111111111111111.cso.iso";
+    static const char second[] = "discs/ULES00006/ULES00006.2222222222222222.zso.iso";
+    static const char resized[] = "discs/ULES00002/ULES00002.9999999999999999.cso.iso";
+    static const char other[] = "discs/ULES00003/ULES00003.3333333333333333.cso.iso";
+    static const char newer[] = "discs/ULES00004/ULES00004.4444444444444444.cso.iso";
+    static const char absent[] = "discs/ULES00005/ULES00005.5555555555555555.cso.iso";
+    static const char windows[] = "discs/ULES00008/ULES00008.8888888888888888.chd.iso";
+    static const char elsewhere[] = "isos/ULES00007/own.iso";
+    char base[NK_MAX_PATH], one[NK_MAX_PATH * 2], two[NK_MAX_PATH * 2], three[NK_MAX_PATH * 2];
+    char from[NK_MAX_PATH * 2], to[NK_MAX_PATH * 2], source[NK_MAX_PATH * 2], path[NK_MAX_PATH * 3];
+    char iso[NK_MAX_PATH], key[NK_MAX_DISC_ID_LEN], relative[128];
+    uint8_t program[128];
+    printf("[PLAYER_STATE_TEST] Subtest: a moved portable copy finds its discs again\n");
+    removal_test_path(base, sizeof(base), native_test_get_root(), "moved-copy", NULL, NULL);
+    stick_test_path(one, sizeof(one), base, "one/data");
+    stick_test_path(two, sizeof(two), base, "two/data");
+    stick_test_path(three, sizeof(three), base, "three/data");
+    assert(nk_platform_mkdir_p(one) && nk_platform_set_app_data_dir_override(one));
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    NkLibrary *saved = (NkLibrary *)calloc(1, sizeof(*saved));
+    assert(app && saved);
+    nk_library_init(&app->library);
+    memset(program, 0, sizeof(program));
+    build_synthetic_mips_elf(program);
+    memset(program + 64, 0, 4); /* the program declares no module info */
+    program[84] ^= 9u;
+    stick_test_path(source, sizeof(source), base, "picked/COOL");
+    homebrew_stick_version(app, source, "Homebrew", program, iso, key);
+    snprintf(relative, sizeof(relative), "discs/%s/%s.iso", key, key);
+    moved_copy_find(&app->library, "Homebrew")->iso_size_bytes = (uint64_t)nk_platform_get_file_size(iso);
+
+    moved_copy_entry(&app->library, one, disc, "ULUS10041", "ULUS10041", 1u, "Imported");
+    snprintf(moved_copy_find(&app->library, "Imported")->content_sha1, 41u,
+             "0123456789abcdef0123456789abcdef01234567");
+    snprintf(moved_copy_find(&app->library, "Imported")->content_crc32, 9u, "01234567");
+    moved_copy_stage(moved_copy_find(&app->library, "Imported"), one);
+    /* Two images of one disc ID, neither ever hashed. */
+    moved_copy_entry(&app->library, one, first, "ULES00006", "ULES00006", 2u, "First image");
+    moved_copy_entry(&app->library, one, second, "ULES00006", "ULES00006", 3u, "Second image");
+    /* The player's own disc, outside, with files that setup unpacked into the copy. */
+    moved_copy_entry(&app->library, base, "elsewhere/own.iso", "ULES00001", "ULES00001", 0u, "Outside");
+    moved_copy_stage(moved_copy_find(&app->library, "Outside"), one);
+    /* The copy was on Windows before. */
+    moved_copy_entry(&app->library, one, windows, "ULES00008", "ULES00008", 4u, "From Windows");
+    snprintf(moved_copy_find(&app->library, "From Windows")->iso_path, NK_MAX_PATH, "%s",
+             "Q:\\Nakagawa\\bin\\data\\discs\\ULES00008\\ULES00008.8888888888888888.chd.iso");
+    /* The player's own disc again, gone, and the same in a folder of the copy where Nakagawa keeps none. */
+    moved_copy_entry(&app->library, one, elsewhere, "ULES00007", "ULES00007", 5u, "Own folder");
+    stick_test_path(path, sizeof(path), base, elsewhere);
+    memcpy(moved_copy_find(&app->library, "Own folder")->iso_path, path, strlen(path) + 1u);
+    /* What is at the same place in the copy is not the disc of the entry: another size, another game,
+       another version; or nothing is there. */
+    moved_copy_entry(&app->library, base, resized, "ULES00002", NULL, 0u, "Another size");
+    moved_copy_entry(&app->library, base, other, "ULES00003", NULL, 0u, "Another game");
+    moved_copy_entry(&app->library, base, newer, "ULES00004", NULL, 0u, "Another version");
+    moved_copy_entry(&app->library, one, absent, "ULES00005", NULL, 0u, "Nowhere");
+    const char *const places[] = {resized, other, newer};
+    static const char *const ids[] = {"ULES00002", "ULES00099", "ULES00004"};
+    static const char *const titles[] = {"Another size", "Another game", "Another version"};
+    for (size_t i = 0u; i < 3u; ++i) {
+        stick_test_file(one, places[i], "");
+        stick_test_path(path, sizeof(path), one, places[i]);
+        write_input_class_iso(path, ids[i], false, i);
+        if (i > 0u) moved_copy_find(&app->library, titles[i])->iso_size_bytes =
+                        (uint64_t)nk_platform_get_file_size(path);
+    }
+    snprintf(moved_copy_find(&app->library, "Another version")->disc_version, 16u, "1.01");
+    stick_test_path(path, sizeof(path), one, "library.json");
+    assert(nk_library_save(&app->library, path) == NK_OK);
+    const int count = app->library.count;
+    free(app);
+
+    /* The copy goes to another place. */
+    stick_test_path(from, sizeof(from), base, "one");
+    stick_test_path(to, sizeof(to), base, "two");
+    assert(nk_rename_utf8(from, to) == 0 && nk_platform_set_app_data_dir_override(two));
+    stick_test_path(path, sizeof(path), two, "library.json");
+    for (unsigned start = 0u; start < 2u; ++start) {
+        app = (PlayerApp *)calloc(1, sizeof(*app));
+        assert(app);
+        player_app_init(app);
+        assert(nk_library_load(saved, path) == NK_OK && saved->count == count);
+        NkLibrary *const both[] = {&app->library, saved};
+        for (size_t i = 0u; i < 2u; ++i) {
+            assert(both[i]->count == count);
+            assert(moved_copy_is_at(both[i], "Imported", two, disc) &&
+                   moved_copy_is_at(both[i], "Homebrew", two, relative) &&
+                   moved_copy_is_at(both[i], "First image", two, first) &&
+                   moved_copy_is_at(both[i], "Second image", two, second) &&
+                   moved_copy_is_at(both[i], "From Windows", two, windows));
+            assert(moved_copy_is_at(both[i], "Outside", base, "elsewhere/own.iso") &&
+                   moved_copy_is_at(both[i], "Own folder", base, elsewhere) &&
+                   moved_copy_is_at(both[i], "Another size", base, resized) &&
+                   moved_copy_is_at(both[i], "Another game", base, other) &&
+                   moved_copy_is_at(both[i], "Another version", base, newer) &&
+                   moved_copy_is_at(both[i], "Nowhere", one, absent));
+            assert(native_test_path_within(moved_copy_find(both[i], "Imported")->prepared_root, two) &&
+                   native_test_path_within(moved_copy_find(both[i], "Outside")->prepared_root, two));
+            /* The rest of the entry stays. */
+            assert(strcmp(moved_copy_find(both[i], "Imported")->content_sha1,
+                          "0123456789abcdef0123456789abcdef01234567") == 0);
+        }
+        const int game = player_app_find_game_by_disc_id(app, "ULUS10041");
+        assert(game >= 0 && nk_platform_file_exists(app->games[game].iso_path));
+        /* The second start finds everything in place and does not write. */
+        if (start == 0u) stick_test_set_time(two, "library.json", 1600000000);
+        else assert(stick_test_time(two, "library.json") == 1600000000);
+        free(app);
+    }
+
+    /* A second copy beside the first: its library still names discs that are there, so it stays. */
+    app = (PlayerApp *)calloc(1, sizeof(*app));
+    assert(app);
+    stick_test_file(three, disc, "");
+    stick_test_path(path, sizeof(path), three, disc);
+    write_input_class_iso(path, "ULUS10041", false, 1u);
+    stick_test_path(path, sizeof(path), three, "library.json");
+    assert(nk_library_save(saved, path) == NK_OK && nk_platform_set_app_data_dir_override(three));
+    player_app_init(app);
+    assert(moved_copy_is_at(&app->library, "Imported", two, disc));
+    free(app);
+
+    free(saved);
+    assert(nk_platform_set_app_data_dir_override(NULL));
+    assert(test_remove_tree(base));
+}
+
 /* #2143: an unencrypted homebrew EBOOT.PBP imports as a small private disc image holding its
    program (and icon) under the library key of that image: the same program and title is the
    same game, a different title is another. The folder the package was picked from comes with
@@ -46142,6 +46331,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_homebrew_versions_share_their_stick_folder();
     test_homebrew_backup_holds_what_the_program_wrote();
     test_homebrew_backup_in_its_own_folder();
+    test_moved_copy_finds_its_discs();
     test_saves_two_games_use_and_unrecorded_ones();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_page_list();
