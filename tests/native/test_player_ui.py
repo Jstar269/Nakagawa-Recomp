@@ -6289,11 +6289,14 @@ class NativePlayerUiTests(unittest.TestCase):
         rows_below = ((8 if os.name == "nt" else 7) +
                       len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))
         # Inside the window, but behind the page's foot: a click there would land on the foot, as
-        # it did in the Windows runs of the Cancel test below.
-        hidden = self.next_ui_run("online-settings", laid_out + (f"MOUSE_ON={self.SETTINGS_CHEATS}",),
+        # it did in the Windows runs of the Cancel test below. With both the Discord and the Steam
+        # artwork row Cheats is below the window, and Show news, the row before it, is there.
+        behind = (self.SETTINGS_NEWS if self.DISCORD_ROW_FOCUS and self.STEAM_ART_ROW_FOCUS
+                  else self.SETTINGS_CHEATS)
+        hidden = self.next_ui_run("online-settings", laid_out + (f"MOUSE_ON={behind}",),
                                   settings={"reduce_motion": True}, expect_failure=True, timeout=60,
                                   width=1280, height=720)
-        self.assertIn(f"MOUSE_ON control={self.SETTINGS_CHEATS} scrolled out of sight",
+        self.assertIn(f"MOUSE_ON control={behind} scrolled out of sight",
                       str(hidden["stderr"]))
 
         scroll = ("KEY_DOWN", "WAIT_MS=40") * rows_below + laid_out
