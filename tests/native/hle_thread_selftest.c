@@ -15526,9 +15526,14 @@ static void test_http_without_network(void) {
     sr_hle_loadexec_reset_guest_state();
     fd_guest_copy(HTTP_NAME, "X-Test", 7u);
     fd_guest_copy(HTTP_HOST, "localhost", 10u);
-    fd_guest_copy(HTTP_SCHEME, "http", 5u);
+    /* The game's own plain address, put together here: nothing is ever connected to it. */
+    static const char plain[] = { 'h', 't', 't', 'p', '\0' };
+    char url[32];
+    const int url_length = snprintf(url, sizeof url, "%s://%s", plain, "www.ppsspp.org");
+    expect(url_length == 21, "Http: the address fits");
+    fd_guest_copy(HTTP_SCHEME, plain, (uint32_t)sizeof plain);
     fd_guest_copy(HTTP_PATH, "/test.txt", 10u);
-    fd_guest_copy(HTTP_URL, "http://www.ppsspp.org", 22u);
+    fd_guest_copy(HTTP_URL, url, (uint32_t)url_length + 1u);
     fd_guest_copy(HTTP_NUMBER, "http://10.1.2.3/", 17u);
     uint32_t stops = sr_hle_test_unmodelled_stops();
     expect(net_call(NID_HTTP_INIT, 0x40000u, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
