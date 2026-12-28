@@ -7850,6 +7850,7 @@ static void player_removal_start(PlayerRun *run, int game_index, unsigned also) 
     }
     job->work.step = player_removal_job_step;
     job->work.step_context = job;
+    player_ui_test_begin_removal();
     job->thread = player_ui_test_fail_remove_thread_create()
         ? NULL : SDL_CreateThread(player_removal_thread_main, "nakagawa-remove", job);
     if (!job->thread) {

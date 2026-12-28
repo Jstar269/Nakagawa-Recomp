@@ -4069,6 +4069,11 @@ void player_ui_test_hold_disc_check(void) {
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
 }
 
+/* A package can hand off after the removal before this one was let go: that release is not this one's. */
+void player_ui_test_begin_removal(void) {
+    SDL_SetAtomicInt(&s_ui_test_removal_released, 0);
+}
+
 void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
     const char *hold = getenv("NK_UI_TEST_REMOVE_HOLD_MS");
     if (!hold || !hold[0]) return;
@@ -4078,7 +4083,6 @@ void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
     while (!SDL_GetAtomicInt(stop) && !SDL_GetAtomicInt(&s_ui_test_removal_released) &&
            (scripted || SDL_GetTicks() < end))
         SDL_Delay(1u);
-    SDL_SetAtomicInt(&s_ui_test_removal_released, 0);
 }
 
 /* NK_UI_TEST_SCREENSHOT_DELAY_MS waits before --screenshot draws its frame, so a test can
