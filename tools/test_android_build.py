@@ -2256,6 +2256,169 @@ class Host {
         poll = sdl3vk[sdl3vk.index("static void poll_input_on_this_stack(void *arg) {"):]
         self.assertLess(poll.index("back_key_as_escape(&ev);"), poll.index("if (s_claim_sink) {"))
 
+    def test_disc_document(self) -> None:
+        """Android Storage Access Framework, Access documents > Persist permissions (#5867).
+        Run the host method with fake document descriptors and removable storage."""
+        if not shutil.which("javac"):
+            self.skipTest("needs a JDK")
+        host = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/NakagawaHost.java").read_text()
+        probe = """
+import java.io.*;
+import java.util.*;
+class DiscProbe {
+    static DiscProbe sContext = new DiscProbe();
+    static class Context { static int MODE_PRIVATE = 0; }
+    static class Intent { static int FLAG_GRANT_READ_URI_PERMISSION = 1; }
+    static String saved, state = "phone";
+    static boolean grant, closed;
+    static class Uri {
+        String name;
+        static Uri parse(String s) { Uri u = new Uri(); u.name = s; return u; }
+        String getAuthority() {
+            return name.startsWith("cloud:") ? "cloud.test" : "com.android.externalstorage.documents";
+        }
+    }
+    static class DocumentsContract { static String getDocumentId(Uri u) { return u.name; } }
+    static class StorageManager {}
+    static class StorageVolume {
+        String getUuid() { return "CARD"; }
+        String getState() { return "mounted"; }
+    }
+    static class Environment { static String MEDIA_MOUNTED = "mounted", MEDIA_MOUNTED_READ_ONLY = "ro"; }
+    DiscProbe getSystemService(Class<?> type) { return this; }
+    List<StorageVolume> getStorageVolumes() {
+        return state.equals("absent") ? List.of() : List.of(new StorageVolume());
+    }
+    DiscProbe getSharedPreferences(String name, int mode) { return this; }
+    DiscProbe edit() { return this; }
+    DiscProbe putString(String key, String value) { saved = value; return this; }
+    boolean commit() { return true; }
+    String getString(String key, String fallback) { return saved; }
+    DiscProbe getContentResolver() { return this; }
+    void takePersistableUriPermission(Uri uri, int flags) {
+        assert flags == 1;
+        if (state.equals("temporary")) throw new SecurityException();
+        grant = true;
+    }
+    ParcelFileDescriptor openFileDescriptor(Uri uri, String mode) throws IOException {
+        assert mode.equals("r");
+        if (state.equals("revoked")) throw new SecurityException();
+        if (state.equals("moved") || state.equals("absent")) throw new FileNotFoundException();
+        closed = false;
+        return new ParcelFileDescriptor();
+    }
+    static class ParcelFileDescriptor implements AutoCloseable {
+        long getStatSize() { return 8192; }
+        int getFileDescriptor() { return 7; }
+        int detachFd() { return 7; }
+        public void close() { closed = true; }
+    }
+    static class ErrnoException extends Exception {}
+    static class OsConstants { static int SEEK_END = 2, SEEK_SET = 0; }
+    static class Os {
+        static long lseek(int fd, long offset, int whence) throws ErrnoException {
+            if (state.equals("pipe")) throw new ErrnoException();
+            return whence == 2 ? 8192 : offset;
+        }
+        static int pread(int fd, byte[] b, int at, int count, long pos) { return 1; }
+    }
+    public static void main(String[] args) {
+        String key = "/nk-disc/id.iso", uri = "CARD:game.iso";
+        state = "pipe";
+        assert openDisc(key, "cloud:game.iso", -1) < 0 && closed && !grant;
+        state = "cloud";
+        assert openDisc(key, "cloud:game.iso", -1) == 7 && grant;
+        assert openDisc(key, null, -1) == 7;
+        grant = false;
+        state = "temporary";
+        assert openDisc(key, uri, -1) < 0 && closed && !grant;
+        state = "phone";
+        assert openDisc(key, "primary:game.iso", 99) < 0 && !grant;
+        assert openDisc(key, "primary:game.iso", -1) == 7 && grant;
+        grant = false;
+        state = "card";
+        assert openDisc(key, uri, 99) < 0 && !grant;
+        assert openDisc(key, uri, 8192) == 7 && grant && saved.equals(uri);
+        sContext = new DiscProbe();
+        assert openDisc(key, null, -1) == 7;
+        state = "moved";
+        assert openDisc(key, null, -1) == -2;
+        state = "revoked";
+        assert openDisc(key, null, -1) == -3;
+        state = "absent";
+        assert openDisc(key, null, -1) == -4;
+    }
+"""
+        probe += _java_method(host, "    static int openDisc(") + "\n}"
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "DiscProbe.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run(["java", "-ea", str(source)], check=True)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_disc_document_runtime(self) -> None:
+        """#5867: a synthetic disc from test_iso_parity, through the picker and PSP_ISO reader."""
+        import test_iso_parity as fixtures  # noqa: PLC0415
+
+        posix = (ROOT / "src/core/nk_platform_posix.c").read_text()
+        host = (ROOT / "src/player/player_host.c").read_text()
+        code = r"""
+#include "nk_platform.h"
+#include "nk_shared_helpers.h"
+#include "setup_staging.h"
+#include "iso.h"
+#include <assert.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static int failure;
+static const char *source;
+static char saved[256];
+static char *player_host_document_metadata(const char *uri, int64_t *size, int *refused) {
+    return strdup("Disc.ISO");
+}
+int nk_android_open_disc(const char *key, const char *uri, int64_t size) {
+    if (failure) return failure;
+    if (uri) strcpy(saved, key);
+    assert(!strcmp(key, saved));
+    return open(source, O_RDONLY);
+}
+"""
+        for text, signature in ((host, "bool player_host_disc_document("),
+                                (posix, "FILE *nk_platform_open_regular_file("),
+                                (posix, "const char *nk_android_disc_error(")):
+            code += _between(text, signature, "\n}\n") + "\n}\n"
+        code += r"""
+int main(int argc, char **argv) {
+    source = argv[1];
+    char path[256];
+    failure = -1;
+    assert(!player_host_disc_document("content://test/id", path, sizeof(path)));
+    failure = 0;
+    assert(player_host_disc_document("content://test/id", path, sizeof(path)));
+    assert(nk_disc_document(path) && !strstr(path, "content:"));
+    assert(!nk_fopen_utf8(path, "wb"));
+    setenv("PSP_ISO", path, 1);
+    uint32_t lba, size;
+    assert(!iso_init() && !iso_lookup("disc0:/PSP_GAME/PARAM.SFO", &lba, &size) && size > 20);
+    failure = -2;
+    assert(strstr(nk_android_disc_error(path), "moved"));
+    failure = -3;
+    assert(strstr(nk_android_disc_error(path), "SD card"));
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "disc.iso"
+            fixtures.create_test_iso(image)
+            exe = Path(folder) / "probe"
+            subprocess.run(["cc", "-D__ANDROID__", "-ffunction-sections", "-Wl,--gc-sections",
+                            "-Isrc/core", "-Isrc/player", "-Isrc/rt", "-x", "c", "-",
+                            "src/core/nk_shared_helpers.c", "src/core/nk_json.c", "src/player/setup_staging.c",
+                            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "-o", str(exe)],
+                           cwd=ROOT, input=code, text=True, check=True)
+            subprocess.run([str(exe), str(image)], check=True)
+
     def test_content_uri_copy_runs_on_the_launcher_worker(self) -> None:
         source = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
         disc_route = source.split("static void player_take_picked_file(", 1)[1].split("\n}", 1)[0]
@@ -2267,6 +2430,7 @@ class Host {
         worker = source.split("static int SDLCALL content_import_worker(", 1)[1].split("\n}", 1)[0]
         self.assertIn('SDL_CreateThread(content_import_worker, "content-import", job)', starter)
         document = source.split("static bool content_import_font_document(", 1)[1].split("\n}", 1)[0]
+        self.assertLess(worker.index("player_host_disc_document("), worker.index("player_host_import_content_uri("))
         self.assertIn("player_host_import_content_uri(", worker)
         self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
         self.assertIn("player_host_import_content_uri(", document)
@@ -3375,7 +3539,10 @@ class Host {
         self.assertEqual(statements[6], "if (!imported) report_failed_import();")
         # The perf-counters file (#5088), read once the log is open so the run log says why.
         self.assertEqual(statements[7], "set_perf_counters_default();")
-        self.assertEqual(statements[8], "__wrap_exit(main(argc, argv));")
+        self.assertEqual(statements[8:12], [
+            "#if defined(__ANDROID__)",
+            'if (nk_disc_document(getenv("PSP_ISO")) && iso_init() != 0) __wrap_exit(1);',
+            "#endif", "__wrap_exit(main(argc, argv));"])
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -5651,6 +5818,25 @@ class AndroidPackageExportTests(unittest.TestCase):
                 contextlib.redirect_stderr(output), contextlib.redirect_stdout(output):
             self.assertEqual(self.nk_cli.cmd_build_package(args), 0, output.getvalue())
         return built[0]
+
+    @unittest.skipUnless(hasattr(os, "pread"), "Android uses POSIX descriptors")
+    def test_build_from_disc_document(self) -> None:
+        """#5867: the on-device builder has a library key and the inherited image only."""
+        disc = "ULUS99998"
+        image, _ = self._two_images(disc)
+        expected = self._build_to_its_record(disc, image, "host")
+        key = Path("/nk-disc/" + "a" * 64 + ".iso")
+        library = self.user / "library.json"
+        library.write_text(library.read_text().replace(str(image), str(key)))
+        with image.open("rb") as source, mock.patch.dict(
+                os.environ, NK_ANDROID_DISC=f"{source.fileno()}:{key}"):
+            image.unlink()
+            self.assertEqual(self._build_to_its_record(disc, key, "host"), expected)
+            path = self.nk_cli.disc_path(key)
+            with path.open("rb") as first, path.open("rb") as second:
+                first.seek(16 * 2048 + 1)
+                second.seek(0, os.SEEK_END)
+                self.assertEqual(first.read(5), b"CD001")
 
     def test_an_export_of_another_image_leaves_the_pc_package_accepted(self) -> None:
         """#5956: the player starts the PC's package only while the PC's record is the package's
