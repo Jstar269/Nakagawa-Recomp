@@ -1199,11 +1199,15 @@ static void test_no_iso_child_environment(const char *test_executable,
         char long_folder[NK_MAX_PATH];
         snprintf(long_folder, sizeof(long_folder), "%s", session.boot_event_file_path);
         *strrchr(long_folder, sep) = '\0';
-        assert(nk_platform_mkdir_p(long_folder));
-        run_probe(&session, report_path, observed, sizeof(observed));
-        snprintf(expected_off, sizeof(expected_off), "SR_ADHOC_OFF_FILE=%s.online-off\n",
-                 session.boot_event_file_path);
-        assert(strstr(observed, expected_off) != NULL);
+        if (nk_platform_mkdir_p(long_folder)) {
+            run_probe(&session, report_path, observed, sizeof(observed));
+            snprintf(expected_off, sizeof(expected_off), "SR_ADHOC_OFF_FILE=%s.online-off\n",
+                     session.boot_event_file_path);
+            assert(strstr(observed, expected_off) != NULL);
+        } else {
+            printf("[LAUNCH_TEST] a boot-event path of 501 bytes: NOT_RUN (this host makes no "
+                   "folder that deep, as Windows without long paths)\n");
+        }
         snprintf(session.boot_event_file_path, sizeof(session.boot_event_file_path), "%s", ordinary);
     }
     {
@@ -3182,6 +3186,9 @@ static bool relay_test_write_output(void) {
                                              (unsigned long long)n);
                 }
             }
+            /* What the pause menu's Mark a problem writes, among the output that is cut later. */
+            const char *mark = getenv("NK_LAUNCH_TEST_OUTPUT_MARK");
+            if (mark && *mark) fprintf(stderr, "%s\n", mark);
             if (ferror(stderr)) return false;
             events = false;
             continue;
@@ -3720,6 +3727,18 @@ static void test_bounded_game_output(const char *test_executable, const char *ba
     assert(run.report.dropped_lines == 0u);
     (void)relay_test_assert_cut(run_path, &run, true, false, &gap_end, &kept);
     assert(kept == NK_LAUNCH_RUN_LOG_GAP_EVENTS);
+
+    /* A problem marked in the part that is left out stays: the report reads it from this file.
+       Failing before: the player saw that the moment was marked, and the report had no mark. */
+    set_environment_value("NK_LAUNCH_TEST_OUTPUT_MARK",
+                          "SR_MARK: problem=video utc=2026-12-28T10:00:00Z run_ms=10000 vblank=600 "
+                          "mode=authentic");
+    relay_test_run(&session, run_path, (uint64_t)40u * 1024u * 1024u, false,
+                   (int64_t)20 * 1024 * 1024, 3u, &run);
+    restore_environment_value("NK_LAUNCH_TEST_OUTPUT_MARK", NULL, false);
+    (void)relay_test_assert_cut(run_path, &run, false, false, &gap_end, &kept);
+    assert(kept == 3u && run.report.left_out_events == 0u);
+    assert(relay_test_file_holds(run_path, "SR_MARK: problem=video ", &count) && count == 1u);
 
     /* A process the game left running still holds the pipe after the game exits: the final
        read waits only as long as it is given, says the output did not reach its end, and

@@ -4600,6 +4600,10 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
 /* How long a stopped game's end may stay unseen before the player is told. */
 #define PLAYER_GAME_STOP_OVERDUE_MS 10000u
 bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms);
+/* Whether this frame looks at the running game. While an error card is open its end waits, because the
+   card about it would replace the open one. A game that is being stopped is looked at always: that look
+   is what sees it gone and what tells the player that it would not end (#5756). */
+bool player_app_game_watch_due(const PlayerApp *app);
 
 /* For a caller that waited for the game itself (the command line's launches): finish reading
  * the ended game's output, so its run file is complete and every boot event read (#3750).

@@ -2763,10 +2763,10 @@ static bool launch_is_authentic(const NkLaunchSession *session) {
 #define LAUNCH_RELAY_LINE_SEARCH_BYTES NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES
 /* The pipe is polled this often, so a stop request is seen. */
 #define LAUNCH_RELAY_POLL_MS 50u
-/* The marker line, the BOOT_EVENT lines after it and their newlines. */
+/* The marker line, the BOOT_EVENT lines and the problem marks after it, and their newlines. */
 #define LAUNCH_RELAY_MARKER_MAX 512u
 #define LAUNCH_RELAY_GAP_MAX \
-    (LAUNCH_RELAY_MARKER_MAX + NK_LAUNCH_RUN_LOG_GAP_EVENTS * (NK_LAUNCH_OUTPUT_LINE_MAX + 1u))
+    (LAUNCH_RELAY_MARKER_MAX + 2u * NK_LAUNCH_RUN_LOG_GAP_EVENTS * (NK_LAUNCH_OUTPUT_LINE_MAX + 1u))
 
 /* What the bound needs: a cut leaves the head, the gap, a tail that may run to the next line
    start, and the next write, all within the limit, with room to spare. */
@@ -2776,6 +2776,8 @@ typedef char launch_relay_bound_fits[
      NK_LAUNCH_RUN_LOG_MAX_BYTES) ? 1 : -1];
 
 static const char k_launch_event_prefix[] = "BOOT_EVENT ";
+/* A problem mark of the pause menu (pause_mark_write in src/rt/gui.c, #3404). */
+#define LAUNCH_RUN_LOG_MARK_PREFIX "SR_MARK: "
 
 typedef struct {
     size_t length;
@@ -2810,6 +2812,7 @@ struct NkOutputRelay {
     uint64_t events_dropped;   /* the BOOT_EVENT lines in left-out bytes, every cut together */
     uint64_t events_left_out;  /* of those, the ones not kept after the marker */
     LaunchEventRing gap;       /* the last of them, which follow the marker */
+    LaunchEventRing marks;     /* the last problem marks in left-out bytes, which follow those */
     LaunchEventLine left_out_line;  /* launch_relay_drop_events' line */
     int write_error;
     int read_error;
@@ -2833,6 +2836,7 @@ struct NkOutputRelay {
     unsigned char read_buffer[LAUNCH_RELAY_CHUNK_BYTES];
     unsigned char copy_buffer[LAUNCH_RELAY_CHUNK_BYTES];
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    NkMutex *test_feed;
     char test_path[NK_MAX_PATH];
     NkOutputRelay *test_next;
 #endif
@@ -2920,6 +2924,10 @@ static bool launch_relay_drop_events(NkOutputRelay *relay, uint64_t from, uint64
                 memcmp(line->text, k_launch_event_prefix, prefix) == 0) {
                 relay->events_dropped++;
                 if (!too_long) launch_ring_push(&relay->gap, line->text, line->length);
+            } else if (!skip && !too_long && line->length >= sizeof(LAUNCH_RUN_LOG_MARK_PREFIX) - 1u &&
+                       memcmp(line->text, LAUNCH_RUN_LOG_MARK_PREFIX,
+                              sizeof(LAUNCH_RUN_LOG_MARK_PREFIX) - 1u) == 0) {
+                launch_ring_push(&relay->marks, line->text, line->length);
             }
             line->length = 0u;
             skip = too_long = false;
@@ -3003,8 +3011,9 @@ static bool launch_relay_cut(NkOutputRelay *relay) {
     uint64_t at = relay->head_end;
     if (!launch_relay_write_at(relay, at, marker, (size_t)written)) return false;
     at += (uint64_t)written;
-    for (unsigned i = 0u; i < relay->gap.count; i++) {
-        const LaunchEventLine *line = launch_ring_at(&relay->gap, i);
+    for (unsigned i = 0u; i < relay->gap.count + relay->marks.count; i++) {
+        const LaunchEventLine *line = i < relay->gap.count
+            ? launch_ring_at(&relay->gap, i) : launch_ring_at(&relay->marks, i - relay->gap.count);
         if (!launch_relay_write_at(relay, at, line->text, line->length) ||
             !launch_relay_write_at(relay, at + line->length, "\n", 1u)) return false;
         at += line->length + 1u;
@@ -3099,6 +3108,11 @@ static void launch_relay_line_done(NkOutputRelay *relay) {
 }
 
 static void launch_relay_feed(NkOutputRelay *relay, const unsigned char *data, size_t length) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* The child can have exited while the pipe still holds its last lines. Serialize
+       those with test input, independently of the lock the reader needs to drain. */
+    nk_platform_mutex_lock(relay->test_feed);
+#endif
     for (size_t i = 0u; i < length; i++) {
         unsigned char ch = data[i];
         if (ch == '\n') {
@@ -3112,6 +3126,9 @@ static void launch_relay_feed(NkOutputRelay *relay, const unsigned char *data, s
         }
     }
     launch_relay_write(relay, data, length);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    nk_platform_mutex_unlock(relay->test_feed);
+#endif
 }
 
 static void launch_relay_main(void *argument) {
@@ -3191,6 +3208,14 @@ static NkOutputRelay *launch_relay_create(const char *path, char *error, size_t 
     relay->stream = (uint64_t)existing;
     relay->file_size = (uint64_t)existing;
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    relay->test_feed = nk_platform_mutex_create();
+    if (!relay->test_feed) {
+        snprintf(error, error_size, "No memory for the game's output relay.");
+        fclose(relay->file);
+        nk_platform_mutex_destroy(relay->mutex);
+        free(relay);
+        return NULL;
+    }
     snprintf(relay->test_path, sizeof(relay->test_path), "%s", path);
     relay->test_next = s_test_live_relays;
     s_test_live_relays = relay;
@@ -3213,6 +3238,7 @@ bool nk_launch_test_feed_output(const char *run_file_path, const char *bytes, si
 static void launch_relay_free(NkOutputRelay *relay) {
     if (!relay) return;
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    nk_platform_mutex_destroy(relay->test_feed);
     for (NkOutputRelay **link = &s_test_live_relays; *link; link = &(*link)->test_next) {
         if (*link == relay) {
             *link = relay->test_next;
@@ -4434,8 +4460,7 @@ static bool launch_run_log_recover(const char *last, const char *prev, const cha
     return ok;
 }
 
-/* The problem marks of a run's cut part (pause_mark_write in src/rt/gui.c, #3404). */
-#define LAUNCH_RUN_LOG_MARK_PREFIX "SR_MARK: "
+/* The problem marks of a run's cut part (LAUNCH_RUN_LOG_MARK_PREFIX). */
 typedef struct {
     uint64_t count;                                     /* all of them; the last ones are kept */
     size_t length[NK_LAUNCH_RUN_LOG_MARKS_MAX];

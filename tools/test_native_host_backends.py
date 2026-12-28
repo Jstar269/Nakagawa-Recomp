@@ -1209,6 +1209,16 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("if (pause_bare_key_resumes(ev, nk_overlay_confirm_east())) s_pause_resume = 1;",
                       route[after_host:])
 
+    def test_a_lost_graphics_device_takes_the_running_menus_drawing_with_it(self) -> None:
+        """#5857 with #5853: what draws the menu over a running game outlives the menu, so the
+        recovery must give it back before the device goes, and make it again for an open menu."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        release = _function_body(gui, "static void gui_graphics_release(void) {")
+        self.assertLess(release.index("ace_ui_destroy(s_running_ui);\n    s_running_ui = NULL;"),
+                        release.index("gegpu_shutdown();"))
+        self.assertIn("if (s_running_menu) (void)gui_running_menu_make();",
+                      _function_body(gui, "static int gui_graphics_make(void) {"))
+
     def test_both_pause_menus_show_every_row_of_the_page_model(self) -> None:
         """The pause and the menu over a running game (#5853) show what gui_pause_model gives them.
 

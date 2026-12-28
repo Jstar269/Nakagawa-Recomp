@@ -15903,8 +15903,9 @@ static int gegpu_init_parts(void) {
         if (refused[0] && want_smart2d) ace_feature_unavailable(ACE_FEATURE_SMART2D, refused);
         s_xs_reported = 0;   /* confirmed, and its exit report set, once the renderer is up (below) */
     }
-    /* Smooth lines (line_strip): Ace runs only, and nothing to smooth at the PSP's own resolution. */
-    s_smooth_lines = g_ace_on && ace_effective()->lines;
+    /* Smooth lines (line_strip): Ace runs only, and nothing to smooth at the PSP's own resolution. The
+     * asked-for value: at 1x the effective one is off, also when a lost device brings this run here again. */
+    s_smooth_lines = g_ace_on && ace_requested()->lines;
     if (s_smooth_lines && s_scale < 2) ace_set_lines_scale(s_scale);   /* above 1x: once the renderer is up */
     tex_repl_init(g_ace_on);
     tex_soft_init();

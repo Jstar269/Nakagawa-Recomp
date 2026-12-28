@@ -3795,16 +3795,16 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 /* Its long name would widen every row's button, so it stacks on its own and is
                    not one of the measured rows above. */
                 const WizardRow steam_art_only = {NK_UI_STR(SETTINGS_STEAM_ART),
-                                                  settings_on_off(model->steam_art), ""};
+                                                  settings_online_state(model, model->steam_art), ""};
                 WizardColumn steam_art = scr_wizard_column(ui, &steam_art_only, 1u,
                                                            inner - 32.0f, false);
                 steam_art.stacked = true;
                 steam_art.down = column.down;
-                if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_STEAM_ART, SET_ID_TEXT + 0xBC0u,
-                                     NK_UI_STR(SETTINGS_STEAM_ART),
-                                     settings_on_off(model->steam_art),
-                                     NK_UI_STR(SETTINGS_STEAM_ART_SENTENCE), model->steam_art,
-                                     inner - 32.0f, &steam_art)) {
+                if (scr_wizard_value_state(ui, PLAYER_UI_ID_SETTINGS_STEAM_ART, SET_ID_TEXT + 0xBC0u,
+                                           steam_art_only.name, steam_art_only.value,
+                                           NK_UI_STR(SETTINGS_STEAM_ART_SENTENCE),
+                                           model->steam_art && !model->go_offline, model->go_offline,
+                                           false, inner - 32.0f, &steam_art)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_OPEN_STEAM_ART);
                 }
             }

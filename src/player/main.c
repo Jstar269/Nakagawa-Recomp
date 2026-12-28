@@ -695,6 +695,12 @@ static void content_import_forget_waiting(void) {
 }
 
 static void content_import_shutdown(PlayerApp *app) {
+    /* A finished copy that waits for the library is declined as a finished worker's is, below: that
+       can read the whole file again, which closing waits for only so long. */
+    if (s_import_ready && s_import_ready->lease && !app->declined_content_import) {
+        app->declined_content_import = s_import_ready->lease;
+        s_import_ready->lease = NULL;
+    }
     content_import_forget_waiting();
     PlayerContentImport *job = s_content_import;
     if (!job) return;
@@ -713,7 +719,7 @@ static void content_import_shutdown(PlayerApp *app) {
         return;
     }
     SDL_WaitThread(thread, NULL);
-    if (job->lease) {
+    if (job->lease && !app->declined_content_import) {
         app->declined_content_import = job->lease;
         job->lease = NULL;
     }
@@ -5957,7 +5963,7 @@ static bool player_package_status_start_next(
                 "[PLAYER] Package status for %s is unresolved because its "
                 "worker could not start; use Retry Package Check.\n",
                 job->game.disc_id);
-        if (job->build_session_generation != 0) {
+        if (job->build_session_generation != 0 && app->active_view != VIEW_ERROR) {
             /* Let the user see the unresolved card and retry. Keep the build
                check identity latched so a successful retry still completes
                the normal post-build library transition. */
@@ -5985,8 +5991,11 @@ static void player_package_status_finish(PlayerApp *app,
     if (!app || !job_slot || !*job_slot) return;
     PlayerPackageStatusJob *job = *job_slot;
     /* A result after a build goes into the library, which a removal is changing: it waits, and
-       player_package_status_recover_lost_handoff takes it once the removal is over (#5531). */
-    if (player_app_removal_running(app)) {
+       player_package_status_recover_lost_handoff takes it once the removal is over (#5531).
+       A manual build also changes the view, so wait for the open error card to close. */
+    if (player_app_removal_running(app) ||
+        (app->active_view == VIEW_ERROR && job->build_session_generation &&
+         !player_app_rebuild_queue_owns_build(app))) {
         SDL_SetAtomicInt(&job->handoff_failed, 1);
         return;
     }
@@ -6536,7 +6545,7 @@ static void sync_psn_progress(PlayerApp *app, PlayerPsnJob *job) {
 }
 
 static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
-    if (!psn_job_finished(job)) return;
+    if (app->active_view == VIEW_ERROR || !psn_job_finished(job)) return;
     if (job->thread) {
         SDL_WaitThread(job->thread, NULL);
         job->thread = NULL;
@@ -7996,7 +8005,7 @@ static PlayerLaunchJob *player_launch_job_poll(PlayerApp *app, PlayerLaunchJob *
     app->stick_move_done = (size_t)SDL_GetAtomicInt(&job->move_done);
     app->stick_move_total = (size_t)SDL_GetAtomicInt(&job->move_total);
     if (wait) SDL_SetAtomicInt(&job->move_cancel, 1);
-    if (!wait && SDL_GetAtomicInt(&job->done) == 0) return job;
+    if (!wait && (!SDL_GetAtomicInt(&job->done) || app->active_view == VIEW_ERROR)) return job;
     if (job->thread) SDL_WaitThread(job->thread, NULL);
     app->launch_pending = false;
     app->launch_pending_disc_id[0] = '\0';
@@ -8982,20 +8991,25 @@ static void player_removal_start(PlayerRun *run, int game_index, unsigned also) 
 static void player_removal_poll(PlayerRun *run) {
     PlayerRemovalJob *job = run->removal_job;
     PlayerApp *app = &run->app;
-    char reason[sizeof(((PlayerRemovalWork *)0)->error)];
     if (!job) return;
-    app->removal.phase = (PlayerRemovalPhase)SDL_GetAtomicInt(&job->phase);
-    app->removal.files = (uint32_t)SDL_GetAtomicInt(&job->files);
-    app->removal.percent = SDL_GetAtomicInt(&job->percent);
-    if (!SDL_GetAtomicInt(&job->done)) return;
-    if (job->thread) SDL_WaitThread(job->thread, NULL);
-    bool removed = player_app_removal_finish(app, &job->work, reason, sizeof(reason));
+    if (job->thread) {
+        app->removal.phase = (PlayerRemovalPhase)SDL_GetAtomicInt(&job->phase);
+        app->removal.files = (uint32_t)SDL_GetAtomicInt(&job->files);
+        app->removal.percent = SDL_GetAtomicInt(&job->percent);
+        if (!SDL_GetAtomicInt(&job->done)) return;
+        SDL_WaitThread(job->thread, NULL);
+        job->thread = NULL;
+        /* Release the input lock even when the failure card has to wait. */
+        (void)player_app_removal_finish(app, &job->work, NULL, 0);
+        run->removal_result_undrawn = true;
+        player_ui_nk_removal_ended(run->next_ui);
+    }
+    if (!job->work.ok && app->remove_ask.why == PLAYER_NO_BACKUP_NONE) {
+        if (app->active_view == VIEW_ERROR && run->running) return;
+        player_removal_failed(run, job->work.error);
+    }
     free(job);
     run->removal_job = NULL;
-    run->removal_result_undrawn = true;
-    player_ui_nk_removal_ended(run->next_ui);
-    /* With remove_ask set, the launcher asks whether to go on without a backup (#5807). */
-    if (!removed && app->remove_ask.why == PLAYER_NO_BACKUP_NONE) player_removal_failed(run, reason);
 }
 
 /* Closing stops a removal at its next file. Its game stays in the library, where the next
@@ -12534,8 +12548,9 @@ static void player_frame_events(PlayerRun *run) {
                             finish_disc_check_job(app, &run->disc_check_job);
                         }
                     } else if (event.user.data1 == run->staging_job) {
-                        if (run->staging_job && run->staging_job->completion_handled) {
-                            /* Finished by the frame poll already; a late event changes nothing. */
+                        if (app->active_view == VIEW_ERROR ||
+                            (run->staging_job && run->staging_job->completion_handled)) {
+                            /* The frame poll finishes it after dismissal, or already did. */
                         } else if (event.user.code == PLAYER_STAGING_EVENT_PROGRESS) {
                             sync_staging_progress(app, run->staging_job);
                         } else if (event.user.code == PLAYER_STAGING_EVENT_COMPLETE) {
@@ -12821,7 +12836,7 @@ static void player_frame_requests(PlayerRun *run) {
     }
     /* A staging completion whose event SDL refused (a full queue) is finished here,
        as its COMPLETE event finishes it; otherwise the wizard stayed extracting. */
-    if (staging_job_finished(run->staging_job)) {
+    if (app->active_view != VIEW_ERROR && staging_job_finished(run->staging_job)) {
         sync_staging_progress(app, run->staging_job);
         finish_staging_job(app, run->staging_job);
         player_package_status_queue_game(
@@ -12885,7 +12900,10 @@ static void player_frame_requests(PlayerRun *run) {
             run->package_status_force_requested);
         run->last_package_scan_tick = package_scan_now;
     }
-    player_update_prerequisite_operation(app);
+    /* The build queue goes on behind an open card, and so does its own download; what it has to say
+       waits behind the card (player_app_defer_background_result). */
+    if (app->active_view != VIEW_ERROR || app->prerequisites.from_queue)
+        player_update_prerequisite_operation(app);
     if (!player_app_removal_running(app) && player_app_prereq_take_resume(app)) {
         /* By the title's identity, not its index: the library may have changed during
            the download. On a refusal the card that says why is already open. */
@@ -12942,10 +12960,14 @@ static void player_frame_requests(PlayerRun *run) {
             run->build_check_cache_generation = 0;
             /* The queue's own build: the queue step below retires it (#4485). */
             if (!player_app_rebuild_queue_owns_build(app)) {
+                const bool card_open = app->active_view == VIEW_ERROR;
+                ErrorState open_card;
+                if (card_open) open_card = app->last_error;
                 player_app_set_build_error(
                     app, "package",
                     "Package completed without its library title.",
                     app->build_session.log_file_path);
+                if (card_open) player_app_defer_background_result(app, &open_card);
             }
         }
     } else {
@@ -13011,7 +13033,7 @@ static void player_frame_game_session(PlayerRun *run) {
 
     /* Monitor running game process */
     bool child_exited = false;
-    if (!player_ui_test_game_faked(&run->ui_test)) {
+    if (player_app_game_watch_due(app) && !player_ui_test_game_faked(&run->ui_test)) {
             child_exited = player_app_monitor_game_session(app, SDL_GetTicks());
     }
     (void)child_exited;

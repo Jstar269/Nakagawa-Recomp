@@ -19253,9 +19253,13 @@ static void test_go_offline(void) {
                   PLAYER_UI_ACTION_NONE &&
               activate_flow_button(PLAYER_UI_ID_PREREQ_ACCEPT, FLOW_CONSENT).kind !=
                   PLAYER_UI_ACTION_NONE, "online, the downloads can be chosen");
+    CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_STEAM_ART, FLOW_SETTINGS_ONLINE_STEAM_ART),
+                         PLAYER_UI_SETTINGS_OPEN_STEAM_ART), "online, Steam artwork's row opens its page");
     g_go_offline = true;
     CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_GO_OFFLINE, FLOW_SETTINGS_ONLINE),
                          PLAYER_UI_SETTINGS_TOGGLE_GO_OFFLINE), "and off again");
+    CHECK(activate_flow_button(PLAYER_UI_ID_SETTINGS_STEAM_ART, FLOW_SETTINGS_ONLINE_STEAM_ART).kind ==
+              PLAYER_UI_ACTION_NONE, "offline, it does nothing, as the other online rows do");
     /* An install that failed and can be tried again needs no connection: its reason stays, and
        only the check is off. */
     CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_UPDATE_INSTALL, FLOW_SETTINGS_UPDATE_INSTALL_FAILED),

@@ -4350,6 +4350,8 @@ static void player_game_stop_watch(PlayerApp *app, uint64_t now_ms) {
     if (app->game_stop_since_ms == 0u) app->game_stop_since_ms = now_ms ? now_ms : 1u;
     if (now_ms < app->game_stop_since_ms ||
         now_ms - app->game_stop_since_ms < PLAYER_GAME_STOP_OVERDUE_MS) return;
+    /* Another error card is open: this one comes when that is closed, if the game still runs then. */
+    if (app->active_view == VIEW_ERROR) return;
     app->game_stop_overdue = true;
     fprintf(stderr, "[PLAYER] GAME_STOP_FAILED: game process %d was not seen to end\n",
             app->launch_session.process.process_id);
@@ -7961,19 +7963,6 @@ static bool player_library_drop_game(PlayerApp *app, const GameRecord *game) {
 /* After a game left the library: the cards, and a selection that still names one. */
 static void player_app_sync_removed(PlayerApp *app) {
     player_app_sync_library(app);
-    bool active_entry = false;
-    for (int i = 0; i < app->rebuild_queue.count; ++i) {
-        if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_ACTIVE) active_entry = true;
-    }
-    if (app->rebuild_queue.active && app->rebuild_queue.held && !active_entry &&
-        !app->library_not_loaded && !player_app_build_queue_offers_screen(app)) {
-        /* A held queue with no row has no Resume. End it when the last game leaves. */
-        app->rebuild_queue.active = false;
-        app->rebuild_queue.paused = false;
-        app->rebuild_queue.held = false;
-        app->rebuild_queue.build_generation = 0;
-        (void)player_app_rebuild_queue_save(app);
-    }
     if (app->game_count <= 0) {
         app->selected_game_index = -1;
     } else if (app->selected_game_index >= app->game_count) {
@@ -14755,6 +14744,10 @@ bool player_app_take_ace_offer(PlayerApp *app, int game_index) {
     return entry.mode != PLAYER_PLAY_ACE;
 }
 
+bool player_app_game_watch_due(const PlayerApp *app) {
+    return app && (app->active_view != VIEW_ERROR || app->game_stop != PLAYER_GAME_STOP_NONE);
+}
+
 bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     if (!app || !app->is_game_running) return false;
     if (app->game_stop != PLAYER_GAME_STOP_NONE) {
@@ -14763,7 +14756,12 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
             player_game_stop_watch(app, now_ms);
             return false;
         }
+        /* An error card of something else stays open; what the end has to say waits behind it. */
+        const bool card_open = app->active_view == VIEW_ERROR && !player_game_stop_card_up(app);
+        ErrorState open_card;
+        if (card_open) open_card = app->last_error;
         player_game_stop_finish(app, NULL, 0);
+        if (card_open) player_app_defer_background_result(app, &open_card);
         return true;
     }
     if (app->launch_time_ms == 0) {
@@ -15001,6 +14999,8 @@ static bool player_python_blocked(PlayerApp *app, const PackagePythonCheck *chec
     return true;
 }
 
+static void player_rebuild_queue_settle(PlayerApp *app);
+
 /* BUILD PACKAGE shows the build card; a Rebuild all build (show_build_view
    false) runs behind whatever the user looks at. A build that needs the tool
    download still opens its consent card: only the user can agree to it. A pinned `entry`
@@ -15009,7 +15009,7 @@ static bool player_python_blocked(PlayerApp *app, const PackagePythonCheck *chec
 static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                 bool show_build_view,
                                                 const char *android_apk,
-                                                const PlayerRebuildEntry *entry,
+                                                PlayerRebuildEntry *entry,
                                                 bool from_queue) {
     if (!app) return false;
     /* Also cover non-screen requests, including a queued build or a retry. */
@@ -15121,6 +15121,23 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                  player_data_dir_unavailable_text(nk_platform_host_kind()));
         player_app_set_error(app, "DATA_DIR_UNAVAILABLE", "Data folder not found",
                              unavailable, "Back to library", VIEW_LIBRARY);
+        return false;
+    }
+
+    /* A path can be replaced while paused or downloading tools. Check the actual
+       variant at every PC start, including Retry and a single library image. */
+    bool matches = false;
+    if (!android_apk && nk_title_manifest_aot_package_source_disc(
+            user_data_root, game->disc_id, app->build_session.enhancement_package_id,
+            game->iso_path, &matches) && !matches) {
+        if (from_queue && entry) {
+            entry->state = PLAYER_REBUILD_NO_DISC;
+            entry->image = PLAYER_REBUILD_IMAGE_NO_CARD;
+            player_rebuild_queue_settle(app);
+        } else {
+            player_app_set_build_refusal(app, game, false,
+                "The game's program on this disc has changed. Add the disc again before building.");
+        }
         return false;
     }
 
@@ -16035,7 +16052,7 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
     /* The queue's build when its entry waits on this fetch with no build yet. A pending
        entry for the same game can still be built from its own page, and stays the person's. */
     int active = player_rebuild_active_index(&app->rebuild_queue);
-    const PlayerRebuildEntry *entry = active < 0 ? NULL : &app->rebuild_queue.entries[active];
+    PlayerRebuildEntry *entry = active < 0 ? NULL : &app->rebuild_queue.entries[active];
     bool queued = app->prerequisites.from_queue;
     if (queued && (!app->rebuild_queue.active || !entry || app->rebuild_queue.build_generation ||
                    !player_app_build_session_is_prerequisite_fetch(app) ||
@@ -16047,12 +16064,21 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
     if (!queued && app->prerequisites.pinned) {
         return player_app_start_pinned_build(app, game_index, app->prerequisites.variant);
     }
+    const bool behind_card = queued && app->active_view == VIEW_ERROR;
     bool started = player_app_start_package_build_view(app, game_index, !queued, NULL,
                                                        queued ? entry : NULL, queued);
     /* As the queue's own start does: the build is the queue's from here, so one that ends
        before the queue's next step still reaches the queue, not an error card. */
     if (started && queued && app->build_session.is_building) {
         app->rebuild_queue.build_generation = app->build_session.session_generation;
+    } else if (!started && behind_card && entry->state == PLAYER_REBUILD_ACTIVE) {
+        /* As the queue's own start behind a card: this game failed, with its own Try again, and
+           the queue goes on. */
+        if (app->last_error.retry == PLAYER_ERROR_RETRY_QUEUE)
+            player_retry_failed_entry(&app->last_error, entry);
+        entry->state = PLAYER_REBUILD_FAILED;
+        app->rebuild_queue.build_generation = 0;
+        (void)player_app_rebuild_queue_save(app);
     }
     return started;
 }
@@ -24038,12 +24064,12 @@ static void player_app_saves_copy_free(PlayerApp *copy) {
 bool player_app_saves_work_begin(PlayerApp *app, int game_index, PlayerSavesJob job,
                                  const char *path, bool replace, bool other_name,
                                  PlayerSavesWork *work) {
+    /* Even a request that could not allocate its job restored nothing. */
+    if (app && job == PLAYER_SAVES_JOB_RESTORE)
+        app->saves_restore_written = app->saves_restore_to_write = 0u;
     if (!work) return false;
     memset(work, 0, sizeof(*work));
     work->result = PLAYER_SAVES_FAILED;
-    /* A restore that is refused here restored none, whatever the last one did. */
-    if (app && job == PLAYER_SAVES_JOB_RESTORE)
-        app->saves_restore_written = app->saves_restore_to_write = 0u;
     const char *blocker = player_app_saves_blocker(app, game_index);
     if (blocker) {
         snprintf(work->error, sizeof(work->error), "%s", blocker);
@@ -25035,6 +25061,7 @@ PlayerImportPlace player_app_content_import_place(const PlayerApp *app, PlayerVi
 }
 
 bool player_app_card_may_open(const PlayerApp *app) {
+    if (player_app_page_is_held(app)) return false;   /* its progress and Cancel stay in reach */
     if (app->wizard.is_extracting || app->psn_conversion_active || app->add_build_ask.visible)
         return false;
     switch (app->active_view) {
@@ -30401,17 +30428,20 @@ static void player_rebuild_queue_images_are_back(PlayerApp *app) {
     }
 }
 
-/* This image came into the library. When no entry has it, the game came back from another file
-   than the one that was queued: the queue has nothing to build for it, and its page offers Add
-   to queue again. An entry with this image is the one that is back, and another image of the
-   same disc ID is still waited for (#5983). */
+/* A different path can replace a lone missing image. With distinct images waiting,
+   a third path identifies neither of them. Only release exact matches then (#5983). */
 static void player_rebuild_queue_game_is_back(PlayerApp *app, const char *disc_id,
                                               const char *iso_path) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     const uint64_t image = player_rebuild_image_key(iso_path);
+    uint64_t missing = 0;
     for (int i = 0; i < queue->count; i++) {
-        if (strcmp(queue->entries[i].disc_id, disc_id) == 0 &&
-            (!queue->entries[i].image || queue->entries[i].image == image)) return;
+        const PlayerRebuildEntry *entry = &queue->entries[i];
+        if (strcmp(entry->disc_id, disc_id) != 0) continue;
+        if (!entry->image || entry->image == image) return;
+        if (!entry->awaits_game) continue;
+        if (missing && missing != entry->image) return;
+        missing = entry->image;
     }
     for (int i = 0; i < queue->count; i++) {
         if (strcmp(queue->entries[i].disc_id, disc_id) == 0) queue->entries[i].awaits_game = false;
@@ -30966,8 +30996,6 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     return true;
 }
 
-static void player_rebuild_queue_settle(PlayerApp *app);
-
 static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
     memmove(&queue->entries[index], &queue->entries[index + 1],
             (size_t)(queue->count - index - 1) * sizeof(queue->entries[0]));
@@ -31191,17 +31219,8 @@ static bool player_queue_remove_at(PlayerApp *app, int index) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     player_dev_log_add(app, "rebuild", "%s removed from the build queue", queue->entries[index].disc_id);
     player_rebuild_queue_drop(queue, index);
-    if (!player_app_build_queue_has_waiting(app) ||
-        (queue->held && player_rebuild_active_index(queue) < 0 &&
-         !player_app_build_queue_offers_screen(app))) {
-        /* Nothing waits: the queue ends, and its file goes. */
-        queue->active = false;
-        queue->paused = false;
-        queue->held = false;
-        queue->build_generation = 0;
-        player_dev_log_add(app, "rebuild", "build queue emptied");
-    }
-    (void)player_app_rebuild_queue_save(app);
+    /* A paused request can still be pending while its image is absent from the screen. */
+    player_rebuild_queue_settle(app);
     return true;
 }
 
@@ -31649,14 +31668,6 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         (void)player_app_rebuild_queue_save(app);
         return;
     }
-    if (queue->held && !app->library_not_loaded &&
-        !player_app_build_queue_offers_screen(app)) {
-        queue->active = false;
-        queue->paused = false;
-        queue->held = false;
-        (void)player_app_rebuild_queue_save(app);
-        return;
-    }
     /* Paused: the person's Pause, or a build that could not start. A build
        that ran when Pause came was followed above; no next one starts. A cancelled
        build whose process has not ended yet still owns the session, and a start now
@@ -31768,6 +31779,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         const PlayerView before = app->active_view;
         bool in_setup = player_view_sets_up_disc(before);
         if (!player_app_start_package_build_view(app, index, false, NULL, entry, true)) {
+            if (entry->state == PLAYER_REBUILD_NO_DISC) return;
             if (in_setup && app->active_view == VIEW_ERROR) {
                 (void)player_defer_background_card(app, &app->last_error);
                 app->active_view = before;

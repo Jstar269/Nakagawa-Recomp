@@ -4105,13 +4105,15 @@ def _package_preflight(st):
     if keyed is None:
         raise PackageBuildError(f"ISO identity {metadata.disc_id} no longer matches library entry {disc_id}.")
     metadata = keyed
-    if not _no_decrypt(args):
-        try:
+    try:
+        if _no_decrypt(args):
+            decrypt_tool.renew_decrypted_copies(iso_path, user_root, metadata.disc_id, check_only=True)
+        else:
             with _environment_overrides(_disc_check_environment(args)):
                 _disc_check(iso_path, user_root, metadata.disc_id,
                             lambda line: reporter.log_output(line + "\n", sys.stderr), renew=True)
-        except decrypt_tool.StaleDecryptedCopyError as exc:
-            raise PackageBuildError(str(exc)) from exc
+    except decrypt_tool.StaleDecryptedCopyError as exc:
+        raise PackageBuildError(str(exc)) from exc
     if metadata.qualification_error and not register_local_identity:
         raise PackageBuildError(
             metadata.qualification_error +
@@ -8085,18 +8087,20 @@ def _bringup_inspect(st, locks=None):
         metadata = metadata_for_new_library_record(
             metadata, _bringup_library_records(user_root), registry
         )
-        if _no_decrypt(st.args):
-            print("Nothing on this disc was decrypted (--no-decrypt).")
-        else:
-            try:
-                if locks is not None and not locks.enter_context(
-                        _package_build_lock(user_root, metadata.disc_id.upper())):
-                    raise decrypt_tool.StaleDecryptedCopyError(
-                        PACKAGE_BUILD_LOCKED_MESSAGE.format(disc_id=metadata.disc_id))
+        try:
+            if locks is not None and not locks.enter_context(
+                    _package_build_lock(user_root, metadata.disc_id.upper())):
+                raise decrypt_tool.StaleDecryptedCopyError(
+                    PACKAGE_BUILD_LOCKED_MESSAGE.format(disc_id=metadata.disc_id))
+            if _no_decrypt(st.args):
+                decrypt_tool.renew_decrypted_copies(iso_path, user_root, metadata.disc_id,
+                                                    check_only=True)
+                print("Nothing on this disc was decrypted (--no-decrypt).")
+            else:
                 _disc_check(iso_path, user_root, metadata.disc_id, renew=True)
-            except decrypt_tool.StaleDecryptedCopyError as exc:
-                print(exc, file=sys.stderr)
-                raise
+        except decrypt_tool.StaleDecryptedCopyError as exc:
+            print(exc, file=sys.stderr)
+            raise
         preflight = inspect_compatibility_preflight(
             iso_path, metadata=metadata, runtime_root=user_root
         )
@@ -8111,7 +8115,8 @@ def _bringup_inspect(st, locks=None):
     except Exception as exc:
         elapsed = int((time.perf_counter() - started) * 1000)
         fail_stage(report, "inspect",
-                   getattr(exc, "boundary_code", None) or "INVALID_ISO",
+                   "DISC_FILES_STAGE_FAILED" if isinstance(exc, decrypt_tool.StaleDecryptedCopyError)
+                   else getattr(exc, "boundary_code", None) or "INVALID_ISO",
                    duration_ms=elapsed)
         _write_bringup_report(report, report_path)
         print(_bringup_human_summary(report, no_decrypt=_no_decrypt(st.args)))

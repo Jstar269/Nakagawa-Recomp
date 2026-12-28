@@ -575,6 +575,16 @@ static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixe
         chosen = nk_overlay_frame(host->ui, &host->state, model);
         if (action != NULL) *action = chosen;
         list = nk_ui_end(host->ui);
+        /* A tapped Back or Resume is the next frame's Back, as Esc is, and that frame is due now. */
+        if (nk_ui_take_prompt_back(host->ui)) {
+            NkUiEvent back;
+            memset(&back, 0, sizeof(back));
+            back.type = NK_UI_EV_BACK;
+            back.down = true;
+            nk_ui_push_event(host->ui, &back);
+            host->page_frames = 0;
+            return list;
+        }
         /* Focus moves by the rectangles of the frame before, so a page needs two frames
            drawn before it can be navigated, and a focus to give back lands on the next. */
         if (host->state.screen != before) {
@@ -603,15 +613,6 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     if (host == NULL || renderer == NULL || model == NULL || !host->state.open) return false;
     if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) || pixel_w <= 0 || pixel_h <= 0) {
         return false;
-    }
-    /* A tapped Back or Resume is the next frame's Back, as Esc is, and that frame is due now. */
-    if (nk_ui_take_prompt_back(host->ui)) {
-        NkUiEvent back;
-        memset(&back, 0, sizeof(back));
-        back.type = NK_UI_EV_BACK;
-        back.down = true;
-        nk_ui_push_event(host->ui, &back);
-        host->page_frames = 0;
     }
     if (host->bound != renderer) {
         nk_overlay_host_unbind(host);

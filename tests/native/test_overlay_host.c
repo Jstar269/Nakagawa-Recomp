@@ -364,6 +364,36 @@ static void test_touch_gets_buttons_to_tap(void) {
     CHECK(settle() && g_last.kind == NK_OVERLAY_ACT_RESUME, "touch: a tapped Resume resumes from the menu");
     nk_overlay_host_close(g_host);
 
+    /* The menu over a running game (#5853) is built, not drawn: its Back to game takes a tap too. */
+    {
+        float density = 0.0f;
+        NkOverlayActionKind kind = NK_OVERLAY_ACT_NONE;
+        SDL_Event e;
+        nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+        nk_overlay_host_opened_by_touch(g_host);
+        g_model.running = true;
+        for (int i = 0; i < 3; ++i)
+            (void)nk_overlay_host_build(g_host, 1280, 800, 1.0f, 1.0f, &g_model, &g_last, &density);
+        memset(&e, 0, sizeof(e));
+        e.button.which = SDL_TOUCH_MOUSEID;
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.x = bar_x;
+        e.button.y = bar_y;
+        for (int up = 0; up < 2; ++up) {
+            e.type = up ? SDL_EVENT_MOUSE_BUTTON_UP : SDL_EVENT_MOUSE_BUTTON_DOWN;
+            e.button.down = !up;
+            (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e, 0u);
+            (void)nk_overlay_host_build(g_host, 1280, 800, 1.0f, 1.0f, &g_model, &g_last, &density);
+        }
+        for (int i = 0; i < 4 && kind == NK_OVERLAY_ACT_NONE; ++i) {
+            (void)nk_overlay_host_build(g_host, 1280, 800, 1.0f, 1.0f, &g_model, &g_last, &density);
+            kind = g_last.kind;
+        }
+        CHECK(kind == NK_OVERLAY_ACT_RESUME, "touch: a tapped Back to game leaves the menu over a running game");
+        g_model.running = false;
+        nk_overlay_host_close(g_host);
+    }
+
     /* A pause the finger asked for has the buttons from its first page. */
     nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     nk_overlay_host_opened_by_touch(g_host);

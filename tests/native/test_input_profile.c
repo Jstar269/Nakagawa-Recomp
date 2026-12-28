@@ -4035,8 +4035,7 @@ static void test_versioned_profile_files(void) {
     assert(versioned_bytes_equal(path, newer, strlen(newer)));
     remove(path);
 
-    /* A newer profile over this build's size bound (a later player may allow a
-     * larger one) is kept byte for byte as .unreadable.bak before a save replaces it. */
+    /* The reader cannot establish the version. Keep the original at its own path. */
     {
         const char *large_path = VERSIONED_PROFILE_ROOT "/profile_oversize.json";
         const char *large_backup =
@@ -4052,11 +4051,9 @@ static void test_versioned_profile_files(void) {
         remove(large_backup);
         versioned_write(large_path, large);
         nk_input_profile_file_init_default(&doc);
-        assert(nk_input_profile_file_save(&doc, large_path, diag, sizeof(diag)) == NK_OK);
-        assert(versioned_bytes_equal(large_backup, large, strlen(large)));
-        char *replaced = versioned_read(large_path);
-        assert(replaced != NULL && strstr(replaced, "\"schema_version\": 6,") != NULL);
-        free(replaced);
+        assert(nk_input_profile_file_save(&doc, large_path, diag, sizeof(diag)) == NK_ERROR_IO);
+        assert(versioned_bytes_equal(large_path, large, strlen(large)));
+        assert(!nk_platform_file_exists(large_backup));
         free(large);
         remove(large_backup);
         remove(large_path);

@@ -21422,6 +21422,8 @@ static void back_run(CpuState *cpu, bool off_before_reopen) {
              "state %u)", join_rc, s_adh_events, adh_state());
     expect(join_rc == 0u && s_adh_events == 3u && ADH_AT(2).event == 1 && ADH_AT(2).error == 0u &&
                adh_state() == 1u, msg);
+    expect(sr_net_in_room() && !sr_net_rooms_over(),
+           "back: in the room after the reconnect the game runs on behind the menu, as in the first one");
     const uint32_t old_rc = back_pdp_recv(cpu, pdp);
     snprintf(msg, sizeof(msg), "back: the PDP socket made before the loss stays DISCONNECTED after the new "
              "login (PdpRecv 0x%08x), and is deleted", old_rc);

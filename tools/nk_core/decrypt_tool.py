@@ -231,7 +231,7 @@ def _may_hold_notes(out_dir: Path) -> bool:
 
 
 def renew_decrypted_copies(iso_path: Union[Path, str], user_data_root: Union[Path, str],
-                           disc_id: str) -> None:
+                           disc_id: str, *, check_only: bool = False) -> None:
     """Remove the copies decrypted from another disc with the same ID (#5583).
 
     For the start of a build only: ``decrypt_disc`` then makes them again from this disc.
@@ -240,7 +240,8 @@ def renew_decrypted_copies(iso_path: Union[Path, str], user_data_root: Union[Pat
     record or changed since, and one whose file this disc does not hold. A copy that has a
     record and can't be compared with this disc (its record, the copy or the disc's file can't
     be read) raises ``StaleDecryptedCopyError`` like one that can't be removed: the build
-    stops and never takes it for this disc's.
+    stops and never takes it for this disc's. With ``check_only`` nothing is removed, for a run
+    that may not decrypt: a copy from another disc raises the same error.
     """
     from . import iso_inspect as ii
 
@@ -277,6 +278,10 @@ def renew_decrypted_copies(iso_path: Union[Path, str], user_data_root: Union[Pat
                 if extent is None or \
                         match[1].decode("ascii") == _member_sha256(stream, size, extent):
                     continue
+                if check_only:
+                    raise StaleDecryptedCopyError(
+                        f"{name} was decrypted from another disc image with this disc ID. Run this "
+                        "again without --no-decrypt to make it from this one.")
                 copy.unlink()
             except (OSError, ii.IsoInspectionError) as exc:
                 raise StaleDecryptedCopyError(

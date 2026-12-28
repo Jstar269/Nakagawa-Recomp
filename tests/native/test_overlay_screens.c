@@ -937,7 +937,9 @@ static void test_rooms_over(void) {
 static void test_running_game(void) {
     static const NkOverlayScreen screens[] = {
         NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_SCREEN_SETTINGS, NK_OVERLAY_SCREEN_CONTROLS,
-        NK_OVERLAY_SCREEN_QUIT, NK_OVERLAY_SCREEN_PAD_LOST, NK_OVERLAY_SCREEN_PROFILE
+        NK_OVERLAY_SCREEN_QUIT, NK_OVERLAY_SCREEN_PAD_LOST, NK_OVERLAY_SCREEN_PROFILE,
+        /* Mark a problem: the question, and its answer with the mark written and not. */
+        NK_OVERLAY_SCREEN_MARK, NK_OVERLAY_SCREEN_MARK
     };
     NkUi *ui = overlay_ui(1280, 800, 1.0f);
     NkOverlayModel model = base_model(1280.0f, 800.0f);
@@ -951,6 +953,9 @@ static void test_running_game(void) {
         for (int variant = 0; variant < 2; ++variant) {
             nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
             state.screen = screens[i];
+            state.marked = i + 1u == sizeof(screens) / sizeof(screens[0]);
+            model.can_mark = true;
+            model.mark_written = variant != 0;
             model.saving = model.pad_connected = variant != 0;
             model.title_name = variant != 0 ? "Synthetic Showcase Scene" : NULL;
             model.running = false;

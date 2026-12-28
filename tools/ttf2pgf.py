@@ -3243,8 +3243,10 @@ def _main(argv: list[str]) -> int:
     try:
         _write_outputs(args.output, conversion.image, companions)
     except OSError as exc:
-        for path in (args.output, *(path for path, _ in companions)):
-            path.unlink(missing_ok=True)
+        # A complete earlier font stays: another build may be reading it (#5697).
+        if not companions or not args.output.is_file():
+            for path in (args.output, *(path for path, _ in companions)):
+                path.unlink(missing_ok=True)
         print(f"{CONVERTER_NAME}: cannot write output: {exc}", file=sys.stderr)
         return 1
     digest = hashlib.sha256(conversion.image).hexdigest()

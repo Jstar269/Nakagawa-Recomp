@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -1550,6 +1551,24 @@ class LibraryBuildTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), mine)
                 self.assertIn("EBOOT.elf [OUTPUT_EXISTS]", stderr.getvalue())
                 self.assertIn(why, stderr.getvalue())
+
+    def test_no_decrypt_refuses_the_copies_of_another_dump(self) -> None:
+        """Two dumps with one disc ID: a run that may not decrypt took the first one's program for the second."""
+        folder = self.data / "titles" / "TEST70072" / "decrypted"
+        folder.mkdir(parents=True)
+        containers = [b"~PSP" + bytes([dump]) * 60 for dump in (0, 1)]
+        discs = [self.discs / f"no-decrypt-{dump}.iso" for dump in (0, 1)]
+        for disc, container in zip(discs, containers, strict=True):
+            create_test_iso_with_executables(disc, container, disc_id="TEST70072")
+        elf, copy = build_plain_mips_elf(), folder / "EBOOT.elf"
+        copy.write_bytes(elf)
+        (folder / "EBOOT.elf.source").write_text(
+            f"sha256:{hashlib.sha256(containers[0]).hexdigest()} sha256:{hashlib.sha256(elf).hexdigest()}\n",
+            encoding="ascii")
+        decrypt_tool.renew_decrypted_copies(discs[0], self.data, "TEST70072", check_only=True)
+        with self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError, "from another disc image"):
+            decrypt_tool.renew_decrypted_copies(discs[1], self.data, "TEST70072", check_only=True)
+        self.assertEqual(copy.read_bytes(), elf, "a run without decryption removes nothing")
 
     def test_no_decrypt_decrypts_nothing_and_the_report_says_so(self) -> None:
         """#5957: the bring-up ran its own disc check, whatever --no-decrypt said."""

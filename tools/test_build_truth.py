@@ -4281,9 +4281,10 @@ class SharedBuildFileTests(unittest.TestCase):
             self.assertEqual(Path(source).read_bytes(), b"new font")
             replace(source, target)
 
-        with mock.patch.object(self.build_profile.os, "replace", side_effect=look_then_replace) as moved:
+        with mock.patch.object(self.build_profile.os, "replace", side_effect=look_then_replace) as moved, \
+                mock.patch.object(self.build_profile.os, "fsync", wraps=os.fsync) as flushed:
             self.build_profile.put_in_place(self.shared, b"new font")
-        self.assertEqual(moved.call_count, 1)
+        self.assertEqual((flushed.call_count, moved.call_count), (1, 1))
         self.assertEqual(self.shared.read_bytes(), b"new font")
         self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
 

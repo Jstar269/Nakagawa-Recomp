@@ -2980,6 +2980,9 @@ static bool stop_card_is_up(const PlayerApp *app) {
    still ending (#5952); PLAYER_GAME_STOP_OVERDUE_MS after the first tick that saw it pending,
    the card says that the game could not be stopped, and Stop can be asked again. */
 static bool stop_card_after_wait(PlayerApp *app, uint64_t at) {
+    /* Starting a game from an error card closes that card first (player_app_error_retry). These
+       starts come straight after a run that ended with one. */
+    if (app->active_view == VIEW_ERROR && !stop_card_is_up(app)) player_app_set_view(app, VIEW_LIBRARY);
     bool quiet = app->is_game_running && player_app_game_stopping(app) && !stop_card_is_up(app);
     quiet = quiet && !player_app_monitor_game_session(app, at + 1u) &&
             !player_app_monitor_game_session(app, at + PLAYER_GAME_STOP_OVERDUE_MS) &&
@@ -12958,7 +12961,8 @@ static void queue_run_tool_download(PlayerApp *app, const char *user_root, bool 
 typedef enum {
     QUEUE_START_OK,
     QUEUE_START_NO_CLI,
-    QUEUE_START_LOG_BLOCKED
+    QUEUE_START_LOG_BLOCKED,
+    QUEUE_START_LOG_DISMISS
 } QueueStartCase;
 
 static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
@@ -13014,7 +13018,7 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
         assert(native_test_path_within(cli, native_test_get_root()));
         snprintf(hidden, sizeof(hidden), "%s.hidden", cli);
         assert(nk_rename_utf8(cli, hidden) == 0);
-    } else if (start == QUEUE_START_LOG_BLOCKED) {
+    } else if (start == QUEUE_START_LOG_BLOCKED || start == QUEUE_START_LOG_DISMISS) {
         /* A nonempty directory in place of the log makes the real spawn fail. */
         char logs[NK_MAX_PATH];
         assert(player_app_logs_dir(logs, sizeof(logs)));
@@ -13030,7 +13034,7 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
     if (start != QUEUE_START_OK) {
         assert(queue->active && queue->paused && !app->build_session.is_building);
         assert(queue->entries[1].state == PLAYER_REBUILD_PENDING);
-        assert(app->build_session.is_failed == (start == QUEUE_START_LOG_BLOCKED));
+        assert(app->build_session.is_failed == (start != QUEUE_START_NO_CLI));
         /* On the next frame main applies the builder outcome before stepping
            the queue. A failed spawn must not open a second error card. */
         assert(!player_app_apply_build_outcome(app));
@@ -13449,6 +13453,36 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     queue->build_generation = 0;
     linux_tools_just_installed(app);
     app->prerequisites.from_queue = true;
+    /* Behind an open error card the person's own build waits; the queue's goes on (#5912). */
+    player_app_set_view(app, VIEW_ERROR);
+    app->prerequisites.from_queue = false;
+    assert(!player_app_prereq_take_resume(app) && app->prerequisites.resume_build_pending);
+    app->prerequisites.from_queue = true;
+    assert(player_app_prereq_take_resume(app));
+    {
+        /* One that is refused there, here because a folder has its log's name, is that game's own
+           failure. Failing before: the entry waited again and the whole queue paused. */
+        char logs[NK_MAX_PATH], log_path[NK_MAX_PATH + 64];
+        assert(player_app_logs_dir(logs, sizeof(logs)));
+        snprintf(log_path, sizeof(log_path), "%s%cbuild_%s.log", logs, nk_platform_path_separator(),
+                 app->games[0].disc_id);
+        assert(native_test_path_within(log_path, native_test_get_root()));
+        if (nk_platform_file_exists(log_path)) assert(nk_remove_utf8(log_path) == 0);
+        assert(nk_platform_mkdir_p(log_path));
+        write_tree_file(log_path, "blocker", "fixture");
+        player_app_set_error(app, "OTHER_CARD", "Another card", "It is about something else.",
+                             "Back to library", VIEW_LIBRARY);
+        assert(!player_app_prereq_resume_build(app));
+        assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, "OTHER_CARD") != 0);
+        assert(queue->entries[0].state == PLAYER_REBUILD_FAILED && queue->active && !queue->paused);
+        assert(app->last_error.retry != PLAYER_ERROR_RETRY_QUEUE || app->last_error.retry_failed_entry);
+        assert(test_remove_tree(log_path));
+        memset(&app->last_error, 0, sizeof(app->last_error));
+        queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+        queue->build_generation = 0;
+        linux_tools_just_installed(app);
+        app->prerequisites.from_queue = true;
+    }
     assert(player_app_prereq_take_resume(app));
     assert(player_app_prereq_resume_build(app));
     assert(app->active_view == VIEW_LIBRARY);
@@ -13586,6 +13620,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     test_queue_start_during_setup(app, user_root, false, QUEUE_START_OK);
     test_queue_start_during_setup(app, user_root, false, QUEUE_START_NO_CLI);
     test_queue_start_during_setup(app, user_root, false, QUEUE_START_LOG_BLOCKED);
+    test_queue_start_during_setup(app, user_root, false, QUEUE_START_LOG_DISMISS);
     /* #5056: a build the player started whose builder can't be started offers Try again for
        that game's own image, as its text says. Failing before: Back was the only button. */
     {
@@ -14349,6 +14384,14 @@ static void test_rebuild_all_counts_what_it_builds(PlayerApp *app, const char *u
     write_runtime_package_fixture_with_source_media(
         user_root, app->games[0].disc_id, app->games[0].title_id, SR_CPUSTATE_ABI_VERSION,
         "experimental-ulus99998.exe", FIXTURE_SHA256, NULL, source_media_json);
+    /* These three discs contain the plain ELF, unlike the first disc. */
+    unsigned char elf[88];
+    char digest[65], plain_media[512];
+    build_synthetic_mips_elf(elf);
+    fixture_sha_bytes(elf, sizeof(elf), digest);
+    snprintf(plain_media, sizeof(plain_media),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
+             "\"sha256\":\"%s\"},\"modules\":[]}", digest);
     for (int i = 1; i < 4; i++) {
         GameRecord *game = &app->games[i];
         int length = snprintf(isos[i - 1], sizeof(isos[0]), "%s%ccount-%s.iso", user_root, sep,
@@ -14363,7 +14406,7 @@ static void test_rebuild_all_counts_what_it_builds(PlayerApp *app, const char *u
                                            game->selected_executable, FIXTURE_SHA256);
         write_runtime_package_fixture_with_source_media(
             user_root, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION, "fixture.exe",
-            FIXTURE_SHA256, NULL, source_media_json);
+            FIXTURE_SHA256, NULL, plain_media);
     }
     g_fixture_build_identity = NULL;
     memset(queue, 0, sizeof(*queue));
@@ -14748,6 +14791,32 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
             scan_outdated(app, "9.9.9-test");
         }
     }
+    /* Check the file again when starting, even for one card or after a pause. */
+    for (int all = 0; all < 2; ++all) {
+        for (int swap = 0; swap < 2; ++swap) {
+            memset(queue, 0, sizeof(*queue));
+            app->game_count = swap ? 2 : 1;
+            if (swap) write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", true);
+            scan_outdated(app, "9.9.9-test");
+            bool started = all ? player_app_rebuild_all(app)
+                               : player_app_rebuild_packages(app, NULL, NULL);
+            if (swap) {
+                assert(started && player_app_build_queue_entry_game(app, 0) == second);
+                assert(player_app_build_queue_pause(app));
+                write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", false);
+                assert(player_app_build_queue_resume(app));
+            }
+            player_app_rebuild_queue_step(app);
+            assert(!app->build_session.is_building && !queue->active && queue->count == 1);
+            assert(queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
+        }
+    }
+    /* A manual request for the same replaced file gets the existing refusal card. */
+    assert(!player_app_start_package_build(app, second));
+    assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0 &&
+           strcmp(app->last_error.subject_iso_path, isos[1]) == 0);
+    player_app_set_view(app, VIEW_LIBRARY);
     /* The second card's file is the package's disc again: asked again, it is taken. */
     write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", true);
     assert(player_app_rebuild_all(app));
@@ -16493,14 +16562,12 @@ static void test_queue_case_removed_game(const char *root) {
     snprintf(other.title_name, sizeof(other.title_name), "Synthetic other image");
     write_player_package_preflight_iso(other.iso_path, other.disc_id, other.title_name, false);
 
-    /* New rule: removing the last shown game ends a held queue. The same file can be
-       added again, but that is a new queue and needs no Resume. */
+    /* The same file: it keeps its place. */
     assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
     assert(player_app_build_queue_pause(app));
     assert(player_app_remove_game(app, queue_case_game(app, 0)));
-    assert(!queue->active && !queue->held && !player_app_build_queue_resume(app));
     assert(player_app_add_game(app, &was));
-    assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
+    assert(player_app_build_queue_resume(app));
     player_app_rebuild_queue_step(app);
     assert(queue_case_builds(app, 0));
     assert(strcmp(app->build_session.iso_path, was.iso_path) == 0);
@@ -16896,7 +16963,7 @@ static void test_queue_case_paused_line(const char *root) {
     assert(queue_case_rows(app) == 1 && place == 1 && total == 1);
     assert(player_app_rebuild_banner_visible(app) && player_app_build_queue_offers_screen(app));
 
-    /* The other one leaves too: with no visible game and no Resume, the held queue ends. */
+    /* The other one leaves too: nothing is shown as waiting, so no line and no Queue. */
     assert(player_app_remove_game(app, queue_case_game(app, 1)));
     player_app_rebuild_queue_step(app);
     place = player_app_build_queue_place(app, queue_check_ids[1], &total);
@@ -16906,21 +16973,34 @@ static void test_queue_case_paused_line(const char *root) {
     assert(!player_app_rebuild_banner_visible(app) && !player_app_build_queue_offers_screen(app));
     assert(!player_app_build_queue_has_waiting(app) && queue_case_rows(app) == 0 && place == 0 &&
            total == 0);
-    assert(!queue->active && !queue->held && !queue->paused &&
-           !player_app_build_queue_resume(app));
 
-    /* The first file added again starts a new queue. */
-    assert(player_app_add_game(app, &first));
-    assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
+    /* The first file is added again: it waits as before, and Resume builds it. */
+    assert(queue->active && queue->count == 2 && player_app_add_game(app, &first));
     (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
-    assert(strcmp(text, "Building 1 of 1") == 0);
+    assert(strcmp(text, "The build queue is paused. 1 game is waiting.") == 0);
     assert(player_app_rebuild_banner_visible(app) && player_app_build_queue_offers_screen(app) &&
            queue_case_rows(app) == 1 &&
            player_app_build_queue_place(app, queue_check_ids[0], &total) == 1 && total == 1);
+    assert(player_app_build_queue_resume(app));
     player_app_rebuild_queue_step(app);
     assert(queue_case_builds(app, 0));
     queue_case_finish_build(app, true);
     assert(!queue->active);
+    queue_case_end(app);
+    /* Removing the last visible row must leave the paused request for the absent file. */
+    app = queue_case_begin(root, 2);
+    assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
+    assert(!player_app_build_queue_add(app, queue_case_game(app, 0)));
+    assert(player_app_build_queue_add(app, queue_case_game(app, 1)));
+    assert(player_app_build_queue_pause(app));
+    assert(player_app_remove_game(app, queue_case_game(app, 0)));
+    assert(player_app_build_queue_edit(app, 1, 0));
+    assert(app->rebuild_queue.active && app->rebuild_queue.count == 1);
+    assert(player_app_add_game(app, &first) && player_app_build_queue_resume(app));
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    queue_case_finish_build(app, true);
+    assert(!app->rebuild_queue.active);
     queue_case_end(app);
     puts("[PLAYER_STATE_TEST] a paused queue counts and lists the same games PASS");
 }
@@ -29556,6 +29636,12 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u &&
            summary.unclaimed_count == 0u);
 
+    /* No worker could be allocated for the next request. Its card owns no earlier count. */
+    assert(!player_app_saves_work_begin(s.app, 0, PLAYER_SAVES_JOB_RESTORE, crafted,
+                                        false, false, NULL));
+    player_app_restore_failed_title(s.app, title, sizeof(title));
+    assert(strcmp(title, NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE)) == 0);
+
     /* A claims record that cannot be written leaves the saves restored and says so. */
     char claims[NK_MAX_PATH];
     assert(nk_memstick_claims_file(s.paths.saves, "SVR02744", claims));
@@ -33071,6 +33157,34 @@ static void test_versioned_library(PlayerApp *app) {
     assert(nk_library_save(&library, path) == NK_ERROR_NEWER_SCHEMA);
     assert(!nk_platform_file_exists(path));
     versioned_remove(bak);
+    /* JSON escapes can take a full library over the limit while it is written. */
+    versioned_copy_fixture("tests/fixtures/user_data/v0.0.1/library.json", path);
+    for (int i = 0; i < NK_MAX_GAMES; ++i) {
+        NkGameEntry *game = &library.entries[i];
+        *game = added;
+        snprintf(game->disc_id, sizeof(game->disc_id), "TEST%05d", i);
+        memset(game->iso_path, 1, sizeof(game->iso_path) - 1);
+        memset(game->source_image_path, 1, sizeof(game->source_image_path) - 1);
+    }
+    library.count = NK_MAX_GAMES;
+    assert(nk_library_save(&library, path) == NK_ERROR_IO);
+    assert(versioned_file_equals(path, "tests/fixtures/user_data/v0.0.1/library.json"));
+    assert(!nk_platform_file_exists(bak));
+    library.count = 1;
+    library.entries[0] = added;
+    /* Refuse an oversized primary and refuse rotating over an oversized backup. */
+    for (int backup = 0; backup < 2; ++backup) {
+        const char *large = backup ? bak : path;
+        if (backup) write_text_file(path, "{\"schema_version\":1,\"games\":[]}");
+        FILE *f = fopen(large, "wb");
+        assert(f && fseek(f, NK_LIBRARY_MAX_BYTES, SEEK_SET) == 0);
+        assert(fputc('X', f) == 'X' && fclose(f) == 0);
+        assert(nk_library_save(&library, path) == NK_ERROR_IO);
+        assert(nk_platform_get_file_size(large) == NK_LIBRARY_MAX_BYTES + 1);
+        if (!backup) assert(!nk_platform_file_exists(bak));
+        versioned_remove(path);
+        versioned_remove(bak);
+    }
     printf("[PLAYER_STATE_TEST] library.json: v0.0.1 loads and round-trips, a newer file "
            "and its .bak are kept PASS\n");
     test_preview_library(&library, &reloaded, "v0.0.2", 124000000u);
@@ -33266,8 +33380,9 @@ static void test_waiting_games_outlive_a_damaged_library(PlayerApp *app) {
     assert(place == 1 && total == 1 && player_app_build_queue_offers_screen(app));
     assert(player_app_build_queue_entry_game(app, 0) < 0 &&
            player_app_build_queue_entry_game(app, 1) >= 0);
-    /* New held-queue rule: removing its last shown game ends the queue, even when an older
-       damaged-library entry remains in memory waiting for a game to be added again. */
+    /* It is removed while the queue is paused: only the game to add again is left, and the
+       line says what the queue waits for. Failing before: "2 games are waiting", and Queue
+       led to a screen with no game and no Resume. */
     second = player_app_find_game_by_disc_id(app, "TEST55842");
     assert(second >= 0 && player_app_remove_game(app, second));
     player_app_rebuild_queue_step(app);
@@ -33275,10 +33390,10 @@ static void test_waiting_games_outlive_a_damaged_library(PlayerApp *app) {
     printf("[PLAYER_STATE_TEST] paused, that game removed again: line \"%s\", Queue offered %d, "
            "expected the line about games not in the library and 0\n", text,
            player_app_build_queue_offers_screen(app));
-    assert(!offers && !queue->active && !queue->held && !queue->paused);
-    assert(!player_app_rebuild_banner_visible(app) && !player_app_build_queue_offers_screen(app));
+    assert(strcmp(text, NK_UI_STR(ADAPTER_BUILD_QUEUE_AWAITS_GAMES)) == 0 && !offers);
+    assert(player_app_rebuild_banner_visible(app) && !player_app_build_queue_offers_screen(app));
     assert(player_app_build_queue_place(app, "TEST55842", &total) == 0 && total == 0);
-    assert(queue->count == 2 && !player_app_build_queue_resume(app));
+    assert(queue->count == 2 && player_app_build_queue_resume(app));
 
     versioned_remove(queue_path);
     versioned_remove(path);
@@ -33360,13 +33475,20 @@ static void test_images_of_one_disc_id_come_back_one_by_one(PlayerApp *app) {
         assert(player_app_count_games_with_disc_id(app, "TEST55983") == 2);
     }
 
-    /* A file that is neither image: nothing tells which one it stands for, so both go, as one
-       game added again from another file does. */
+    /* A third path cannot identify either missing image. Both requests survive. */
     damaged_library_with_a_queue(app, path, bak, queued, queue_path, sizeof(queue_path));
     snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", third);
     assert(player_app_add_game(app, &entry));
     player_app_rebuild_queue_step(app);
-    assert(queue->count == 0);
+    assert(queue->active && queue->count == 2 && queue->entries[0].awaits_game &&
+           queue->entries[1].awaits_game && queue_file_has(queue_path, "\"pending\""));
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", first);
+    assert(player_app_add_game(app, &entry));
+    assert(!queue->entries[0].awaits_game && queue->entries[1].awaits_game);
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", second);
+    assert(player_app_add_game(app, &entry));
+    assert(queue->count == 2 && !queue->entries[0].awaits_game && !queue->entries[1].awaits_game);
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", third);
 
     /* An entry without an image, from Rebuild all, builds the first card of the disc ID, so that
        file is its own, and the other image is still waited for. */
@@ -40773,8 +40895,22 @@ static void test_large_settings_round_trip(int count) {
     char *kept = read_text_file(path);
     assert(strcmp(full, kept) == 0);
     free(kept);
-    free(full);
     assert(player_app_persist_settings(app) == NK_OK && !app->settings_save_failed);
+    /* An existing file over the limit cannot be replaced by the fallback defaults. */
+    f = fopen(path, "wb");
+    assert(f && fwrite(full, 1, limit, f) == (size_t)limit &&
+           fputc(' ', f) == ' ' && fclose(f) == 0);
+    for (int pass = 0; pass < 2; pass++) {
+        memset(app, 0, sizeof(*app));
+        assert(player_app_load_settings(app, path) != NK_OK);
+        assert(player_app_persist_settings(app) == NK_ERROR_IO);
+        player_app_settings_notices_join(app, notice, sizeof(notice));
+        assert(strstr(notice, NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)));
+        kept = read_text_file(path);
+        assert(strlen(kept) == (size_t)limit + 1 && !memcmp(kept, full, limit) && kept[limit] == ' ');
+        free(kept);
+    }
+    free(full);
 #endif
     free(first);
     free(app);
@@ -50478,6 +50614,10 @@ static void test_disc_copy_line_and_place(void) {
     assert(PLACE() == PLAYER_IMPORT_OPENS);
     player_app_set_view(app, VIEW_SETTINGS);
     assert(PLACE() == PLAYER_IMPORT_WAITS && player_app_card_may_open(app));
+    /* Its page is held while a save job runs: a card would take its progress and Cancel away. */
+    app->saves_job.running = true;
+    assert(PLACE() == PLAYER_IMPORT_WAITS && !player_app_card_may_open(app));
+    app->saves_job.running = false;
     player_app_set_error(app, "SYNTHETIC", "Synthetic", "Synthetic", "Back", VIEW_LIBRARY);
     assert(PLACE() == PLAYER_IMPORT_WAITS && !player_app_card_may_open(app));
     player_app_set_view(app, VIEW_ACHIEVEMENTS_SIGN_IN);
@@ -65369,6 +65509,43 @@ static int run_player_state_test(int argc, char **argv) {
             assert(player_app_monitor_game_session(rep, 46000));
             assert(raised && !rep->is_game_running && rep->active_view == VIEW_ERROR);
             assert(strcmp(rep->last_error.error_code, "RUNTIME_START_TIMEOUT") == 0);
+
+            /* Another error card is open while the stopped game still runs. The game is looked at
+               all the same: its end is seen, the open card stays, and the card about the game waits
+               behind it. The card that it would not end is not shown behind another one, where it
+               would come up after the game had ended. A game that nobody stopped is not looked at
+               until the card is closed: the card about its end would replace the open one. */
+            player_app_error_recover(rep);
+            assert(player_app_launch_game(rep, 0));
+            assert(player_app_game_watch_due(rep));
+            player_app_set_error(rep, "OTHER_CARD", "Another card", "It is about something else.",
+                                 "Back to library", VIEW_LIBRARY);
+            assert(!player_app_game_watch_due(rep));
+            player_app_error_recover(rep);
+            rep->launch_time_ms = 20000;
+            native_test_make_unstoppable(&rep->launch_session.process, &real);
+            raised = !player_app_monitor_game_session(rep, 35000) && player_app_game_stopping(rep);
+            player_app_set_error(rep, "OTHER_CARD", "Another card", "It is about something else.",
+                                 "Back to library", VIEW_LIBRARY);
+            assert(player_app_game_watch_due(rep));
+            assert(!player_app_monitor_game_session(rep, 35001) &&
+                   !player_app_monitor_game_session(rep, 35001u + PLAYER_GAME_STOP_OVERDUE_MS));
+            assert(rep->is_game_running && !player_app_game_stop_overdue(rep) &&
+                   strcmp(rep->last_error.error_code, "OTHER_CARD") == 0);
+            native_test_make_stoppable(&rep->launch_session.process, &real);
+            rep->launch_session.is_running = true;
+            nk_platform_terminate_process(&rep->launch_session.process);
+            assert(player_app_monitor_game_session(rep, 47000));
+            assert(raised && !rep->is_game_running && rep->active_view == VIEW_ERROR &&
+                   strcmp(rep->last_error.error_code, "OTHER_CARD") == 0);
+            assert_session_released(&rep->launch_session);
+            player_app_error_recover(rep);
+            player_app_rebuild_queue_step(rep);
+            assert(rep->active_view == VIEW_ERROR &&
+                   strcmp(rep->last_error.error_code, "RUNTIME_START_TIMEOUT") == 0);
+            player_app_error_recover(rep);
+            player_app_rebuild_queue_step(rep);
+            assert(rep->active_view != VIEW_ERROR);
             /* A game with no process number yet (Android) is told not to start and counts as
                ended only once that is recorded (#5952):
                tools.test_android_build, test_a_stop_ends_a_title_whose_process_starts_late. */

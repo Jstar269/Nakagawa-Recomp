@@ -1918,8 +1918,9 @@ static int gui_rooms_over(uint64_t now) {
 static int s_picture_shown;
 static int gui_dialog_automation(void);
 static void sr_gui_focus_pause(void) {
-    const char *video = getenv("SR_VIDEOREC_DIR");
-    if (gui_dialog_automation() || (video && video[0])) return;
+    const char *video = getenv("SR_VIDEOREC_DIR"), *record = getenv("SR_RECORD");
+    /* Also a recording that a person plays, whose dialogs wait for them (SR_RECORD_PLAYED). */
+    if (gui_dialog_automation() || (record && record[0]) || (video && video[0])) return;
     if (s_picture_shown && gui_rooms_over(gui_running_now_ns())) {
         const SrPauseVerdict verdict = sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST);
         if (verdict != SR_PAUSE_ACCEPTED && verdict != SR_PAUSE_ALREADY &&
@@ -5580,6 +5581,10 @@ static void gui_graphics_release(void) {
         s_ace_held_keyboard = s_ace_recorded_keyboard = NULL;
     }
     gui_ace_smooth_release();
+    /* What draws the menu over a running game stays after the menu closes (gui_running_menu_make). */
+    ace_ui_destroy(s_running_ui);
+    s_running_ui = NULL;
+    s_running_menu_refused = 0;
     ace_ui_destroy(s_ace_ui);
     s_ace_ui = NULL;
     s_ui_dialog_asked = 0;
@@ -5599,6 +5604,9 @@ static int gui_graphics_make(void) {
                 error[0] ? error : "unknown");
         return 0;
     }
+    /* An open menu is drawn again at once. One that cannot be closes after the next picture, which
+     * went out without it (gui_running_menu_presented). */
+    if (s_running_menu) (void)gui_running_menu_make();
     gui_ace_smooth_init();
     gui_upscale_init();
     if (s_gpu_ge_up && !gegpu_init()) {
@@ -8819,6 +8827,12 @@ static void selftest_focus_pause(void) {
         sync_sdl_input_state();
         selftest_dialog_env(driven[i], NULL);
     }
+    selftest_dialog_env("SR_RECORD", "1");
+    selftest_dialog_env("SR_RECORD_PLAYED", "1");
+    s_stub_pause_request = SDL3VK_PAUSE_REQUEST_FOCUS_LOST;
+    sync_sdl_input_state();
+    selftest_dialog_env("SR_RECORD_PLAYED", NULL);
+    selftest_dialog_env("SR_RECORD", NULL);
     assert(s_stub_focus_retries == 0u);
     s_picture_shown = 0;
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_FOCUS_LOST;

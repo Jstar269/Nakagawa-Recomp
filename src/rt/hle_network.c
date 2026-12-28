@@ -1127,7 +1127,7 @@ static struct {
     int abandoned_scans;     /* scans given up at their timeout whose answer the lobby may still
                                 send (this project's, after abandoned_joins: PPSSPP's scan has no
                                 timeout) */
-    int lobby_lost;          /* the lobby connection is gone; it does not come back in this session */
+    int lobby_lost;          /* the lobby connection is gone, until the game asks for a new one (adhocctl_reconnect_lobby) */
     int lobby_lost_reported; /* the lost lobby was logged, and it has not answered since */
     int stock_only_refused;  /* this session never connects (adhoc_stock_only_refusal) */
     uint32_t streams_reopened; /* the relay client's count, as far as it was logged */
@@ -1510,6 +1510,7 @@ static void adhocctl_reconnect_lobby(void) {
     if (!s_adhoc_relay_client || !nk_relay_client_lobby_dead(s_adhoc_relay_client)) return;
     adhoc_before_new_connection(); /* a new login always looks: none goes out after the turn-off */
     if (nk_relay_client_reconnect(s_adhoc_relay_client) != NK_NET_OK) return;
+    s_adhocctl.lobby_lost = 0;   /* a room can follow, and the game runs on in it (sr_net_rooms_over) */
     adhocctl_set_lobby_group(0);
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;

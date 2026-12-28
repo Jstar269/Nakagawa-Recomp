@@ -766,7 +766,7 @@ static bool player_ui_register_font(NkUiTtf *ttf, int font, const char *path) {
                : nk_ui_ttf_add_font(ttf, font, path);
 }
 
-/* The face from the first folder that has it. The Japanese face, read later, keeps every
+/* The face from the first folder that has it. The Japanese and Korean faces, read later, keep every
    folder's copy, so a copy that cannot be read then is passed over for the next (#5934). */
 static bool player_ui_add_font(NkUiTtf *ttf, int font, const char *base_path,
                                const char *relative_path) {
@@ -774,8 +774,8 @@ static bool player_ui_add_font(NkUiTtf *ttf, int font, const char *base_path,
     bool added = base_path != NULL &&
                  player_ui_join_path(base_path, relative_path, path, sizeof(path)) &&
                  player_ui_file_exists(path) && player_ui_register_font(ttf, font, path);
-    if ((!added || font == NK_UI_FONT_CJK) && player_ui_assets_from_working_folder() &&
-        player_ui_file_exists(relative_path)) {
+    if ((!added || font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN) &&
+        player_ui_assets_from_working_folder() && player_ui_file_exists(relative_path)) {
         added = player_ui_register_font(ttf, font, relative_path) || added;
     }
     return added;
@@ -4361,6 +4361,13 @@ static void player_ui_steam_text_open(PlayerUiNk *player, const char *text);
 static void player_ui_steam_art_op(PlayerUiNk *player, PlayerApp *app, unsigned op) {
     NkSteamArtPage *page = &app->steam_art;
     player->steam_art_note[0] = '\0';
+    if ((op == PLAYER_UI_STEAM_ART_SEARCH || op >= PLAYER_UI_STEAM_ART_GAME_BASE) && nk_offline()) {
+        /* These ask SteamGridDB. */
+        snprintf(player->steam_art_note, sizeof(player->steam_art_note), "%s",
+                 NK_UI_STR(SHARED_OFFLINE_REASON));
+        player->steam_art_note_kind = PLAYER_UI_NOTE_WARNING;
+        return;
+    }
     if (op >= PLAYER_UI_STEAM_ART_PICTURE_BASE) {
         nk_steam_art_page_pick_picture(page, op - PLAYER_UI_STEAM_ART_PICTURE_BASE);
     } else if (op >= PLAYER_UI_STEAM_ART_GAME_BASE) {
@@ -5177,6 +5184,7 @@ void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app) {
     }
 #endif
     if (!SDL_GetAtomicInt(&job->done)) return;
+    if (!player->saves_closing && app->active_view == VIEW_ERROR) return;
     if (job->thread) SDL_WaitThread(job->thread, NULL);
     player->saves_job = NULL;
     if (job->bring_in) {
@@ -5260,19 +5268,21 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
 static void player_ui_saves_work(PlayerUiNk *player, PlayerApp *app, int index, PlayerSavesJob kind,
                                  const char *path, bool replace, bool other_name,
                                  const char *name) {
-    PlayerUiSavesJob *job = player->saves_job ? NULL : (PlayerUiSavesJob *)calloc(1, sizeof(*job));
+    bool available = !player->saves_job;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (getenv("NK_UI_TEST_SAVES_NO_MEMORY")) available = false;
+#endif
+    PlayerUiSavesJob *job = available ? (PlayerUiSavesJob *)calloc(1, sizeof(*job)) : NULL;
     /* It reads in the folders that this writes to. */
     if (kind != PLAYER_SAVES_JOB_BACK_UP || player->saves_list_due) player_ui_nk_stop_older_saves(player);
-    if (!job || !player_app_saves_work_begin(app, index, kind, path, replace, other_name,
-                                             &job->saves)) {
-        PlayerSavesWork *refused = job ? &job->saves : (PlayerSavesWork *)calloc(1, sizeof(*refused));
-        if (refused) {
-            refused->job = kind;
-            (void)snprintf(refused->disc_id, sizeof(refused->disc_id), "%s",
-                           app->games[index].disc_id);
-            player_ui_saves_work_show(player, app, refused, name, PLAYER_SAVES_FAILED);
-        }
-        if (!job) free(refused);
+    if (!player_app_saves_work_begin(app, index, kind, path, replace, other_name,
+                                     job ? &job->saves : NULL)) {
+        /* Reporting an allocation failure cannot depend on another allocation. */
+        PlayerSavesWork fallback = {0};
+        PlayerSavesWork *refused = job ? &job->saves : &fallback;
+        refused->job = kind;
+        (void)snprintf(refused->disc_id, sizeof(refused->disc_id), "%s", app->games[index].disc_id);
+        player_ui_saves_work_show(player, app, refused, name, PLAYER_SAVES_FAILED);
         free(job);
         return;
     }

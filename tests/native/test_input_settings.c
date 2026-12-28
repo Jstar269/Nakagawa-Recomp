@@ -2180,6 +2180,16 @@ static void test_unreadable_profile_is_kept(void) {
     assert(!nk_platform_file_exists(aside));
 
     remove(path);
+    /* The Controls recovery path must not move an oversized profile out of the way. */
+    FILE *large = fopen(path, "wb");
+    assert(large && fseek(large, NK_INPUT_PROFILE_MAX_FILE_BYTES, SEEK_SET) == 0);
+    assert(fputc('X', large) == 'X' && fclose(large) == 0);
+    assert(input_settings_load(&state, path) != NK_OK);
+    assert(input_settings_set_deadzone(&state, NK_PSP_AXIS_ANALOG_X, 3000));
+    assert(input_settings_save_if_dirty(&state) == NK_ERROR_IO);
+    assert(state.unsaved && !nk_platform_file_exists(aside));
+    assert(nk_platform_get_file_size(path) == NK_INPUT_PROFILE_MAX_FILE_BYTES + 1);
+    assert(remove(path) == 0);
     printf("[INPUT_SETTINGS_TEST] Subtest 11b PASSED!\n");
 }
 

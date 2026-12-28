@@ -185,7 +185,7 @@ NkOverlayAction nk_overlay_page_mark(NkUi *ui, NkOverlayState *state, const NkOv
     int kind = NK_OVERLAY_MARK_OTHER;
     if (inner <= 0.0f) return result;
     if (!marked) {
-        nk_ui_eyebrow(ui, DIALOG_ID_EYEBROW, NK_UI_STR(OVERLAY_MARK_EYEBROW));
+        nk_ui_eyebrow(ui, DIALOG_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_MARK_EYEBROW));
         dialog_text(ui, NK_UI_STR(OVERLAY_MARK_TITLE), NK_UI_STR(OVERLAY_MARK_BODY), inner);
         if (mark_choices(ui, &kind)) {
             result = nk_overlay_action(NK_OVERLAY_ACT_MARK_PROBLEM, kind);
@@ -193,16 +193,17 @@ NkOverlayAction nk_overlay_page_mark(NkUi *ui, NkOverlayState *state, const NkOv
             nk_overlay_go(state, NK_OVERLAY_SCREEN_MARK, NK_OVERLAY_ID_MARK_RESUME);
         }
     } else if (model->mark_written) {
-        nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_DOT, NK_UI_STR(OVERLAY_MARK_DONE_EYEBROW),
+        nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_DOT,
+                           NK_OVERLAY_STR(model, OVERLAY_MARK_DONE_EYEBROW),
                            theme->ready);
         dialog_text(ui, NK_UI_STR(OVERLAY_MARK_DONE_TITLE), NK_UI_STR(OVERLAY_MARK_DONE_BODY), inner);
     } else {
         nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_TRIANGLE,
-                           NK_UI_STR(OVERLAY_MARK_FAILED_EYEBROW), theme->warning);
+                           NK_OVERLAY_STR(model, OVERLAY_MARK_FAILED_EYEBROW), theme->warning);
         dialog_text(ui, NK_UI_STR(OVERLAY_MARK_FAILED_TITLE), NK_UI_STR(OVERLAY_MARK_FAILED_BODY), inner);
     }
     if (actions_begin(ui, model)) {
-        if (marked && nk_ui_button(ui, NK_OVERLAY_ID_MARK_RESUME, NK_UI_STR(OVERLAY_BUTTON_RESUME),
+        if (marked && nk_ui_button(ui, NK_OVERLAY_ID_MARK_RESUME, NK_OVERLAY_STR(model, OVERLAY_BUTTON_RESUME),
                                    NK_UI_BUTTON_PRIMARY)) {
             result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);
         }

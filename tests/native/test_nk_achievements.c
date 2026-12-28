@@ -7,6 +7,9 @@
  * user are synthetic. The route test talks to a server of its own on the loopback address
  * (127.0.0.1, a port the system picks). No test here touches the internet (AGENTS.md section 5). */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L   /* symlink and readlink with -std=c99 */
+#endif
 #ifdef _WIN32
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
@@ -1472,7 +1475,7 @@ static void queue_not_shown_case(uint8_t *ram, const char *path, const char *wha
     NkAchQueueLoad report;
     snprintf(aside, sizeof aside, "%s.unreadable", path);
     NkAch *ach = nk_ach_create(&mem, fake_transport, &fake);
-    CHECK(ach != NULL, what);
+    CHECK(ach != NULL, "%s", what);
     if (!ach) return;
     CHECK(!nk_ach_load_queue_file(ach, path, &report) && report.unreadable &&
               !report.kept_aside && report.save_blocked && report.loaded == 0u,

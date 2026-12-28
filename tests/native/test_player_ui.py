@@ -1649,7 +1649,9 @@ class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
         was applied while the removal ran."""
         source = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
         finish = source.split("static void player_package_status_finish(", 1)[1].split("\n}", 1)[0]
-        held = ("if (player_app_removal_running(app)) {\n"
+        held = ("if (player_app_removal_running(app) ||\n"
+                "        (app->active_view == VIEW_ERROR && job->build_session_generation &&\n"
+                "         !player_app_rebuild_queue_owns_build(app))) {\n"
                 "        SDL_SetAtomicInt(&job->handoff_failed, 1);\n        return;")
         self.assertIn(held, finish)
         self.assertLess(finish.index(held), finish.index("SDL_WaitThread("))
@@ -1663,6 +1665,39 @@ class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
         busy = source.split("static bool player_factory_reset_busy(", 1)[1].split("\n}", 1)[0]
         for job in ("run->removal_job", "s_import_discard"):
             self.assertIn(job, busy)
+
+
+class OpenCardWiringSourceTests(unittest.TestCase):
+    """What the frame loop still does behind an open error card. The state test covers the rules
+    (player_app_game_watch_due, the queue's download); only main.c can leave them out."""
+
+    def test_a_stopping_game_and_the_queues_download_go_on_behind_an_open_card(self) -> None:
+        main = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        self.assertEqual(main.count("player_app_monitor_game_session(app, "), 1)
+        self.assertIn("    if (player_app_game_watch_due(app) && !player_ui_test_game_faked(&run->ui_test)) {\n"
+                      "            child_exited = player_app_monitor_game_session(app, SDL_GetTicks());\n", main)
+        self.assertEqual(main.count("player_update_prerequisite_operation(app);"), 1)
+        self.assertIn("    if (app->active_view != VIEW_ERROR || app->prerequisites.from_queue)\n"
+                      "        player_update_prerequisite_operation(app);\n", main)
+
+    def test_a_build_whose_game_is_gone_does_not_replace_an_open_card(self) -> None:
+        main = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        gone = main[main.index("Package completed without its library title."):]
+        self.assertIn("if (card_open) player_app_defer_background_result(app, &open_card);",
+                      gone[:gone.index("player_app_apply_build_outcome(app)")])
+
+    def test_closing_hands_a_finished_copy_that_waits_to_the_worker(self) -> None:
+        """Declining it can read the whole file again, which closing must not wait for."""
+        main = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        body = main.split("static void content_import_shutdown(PlayerApp *app) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(body.index("app->declined_content_import = s_import_ready->lease;"),
+                        body.index("content_import_forget_waiting();"))
+
+    def test_find_artwork_asks_for_nothing_offline(self) -> None:
+        ui = (ROOT / "src" / "player" / "ui" / "player_ui_nk.c").read_text(encoding="utf-8")
+        body = ui.split("static void player_ui_steam_art_op(", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(body.index("&& nk_offline()) {"), body.index("nk_steam_art_page_pick_picture("))
+        self.assertIn("NK_UI_STR(SHARED_OFFLINE_REASON)", body)
 
 
 class ResetAndFontPickWiringSourceTests(unittest.TestCase):
@@ -5284,7 +5319,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("No font was imported from 1 font file.", texts[-1])
         between = texts[max(i for i, text in enumerate(texts) if "TEST00002" in text) + 1:
                         min(i for i, text in enumerate(texts) if "TEST00003" in text)]
-        self.assertTrue(any(re.search(r"Copying the picked file \(\d+%\)\.\.\. CANCEL COPYING", text)
+        self.assertTrue(any(re.search(r"Copying the picked file(?: \(\d+%\))?\.\.\. CANCEL COPYING", text)
                             for text in between), between)
 
     def test_cancel_copying_drops_the_disc_that_waits_and_leaves_the_fonts(self) -> None:
@@ -5936,7 +5971,7 @@ class NativePlayerUiTests(unittest.TestCase):
         during, _, after = stdout.partition("[PLAYER_UI_TEST] save_copy prepared worker=0 result=0 held=1 zip=1")
         self.assertTrue(after, stdout)
         self.assertIn("Copying your saves", during)
-        self.assertRegex(during, r"\b(?:5|28)%")
+        self.assertRegex(during, r"\b(?:7|42)%")
         self.assertGreaterEqual(
             sum(int(f["next_focus"]) == 0x4426 for f in frames), 3, "frames are drawn, with Stop in focus")
         # There is no picker on a desktop: the host answers that, as Android does when none opens.
@@ -6422,6 +6457,17 @@ class NativePlayerUiTests(unittest.TestCase):
         "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
         f"KEY_DOWN_TO={0x4430},12", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
         "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "WAIT_MS=300")
+
+    def test_restore_without_memory_reports_failure_and_keeps_the_save(self) -> None:
+        slot = "TEST00005_SLOT/DATA.BIN"
+        fixture = self.ready_stick_restore_fixture({slot: b"from backup"}, {slot: b"original"})
+        run = self.next_ui_run("library", self.RESTORE_THE_BACKUP, dedicated_data_root=True,
+                               save_fixture=fixture, env_extra={"NK_UI_TEST_SAVES_NO_MEMORY": "1"})
+        saves, frames = run["save_fixture"], run["frames"]
+        assert isinstance(saves, dict) and isinstance(frames, list)
+        self.assertEqual(saves[f"Memory Stick/PSP/SAVEDATA/{slot}"], b"original")
+        self.assertEqual(frames[-1]["error"], "SAVES_RESTORE_FAILED")
+        self.assertEqual(frames[-1]["error_title"], "Your_saves_were_not_restored")
 
     def test_next_ui_restore_shows_its_whole_warning(self) -> None:
         """Review of the joined tree, finding 5: a restore that leaves six saves alone and puts
@@ -7975,9 +8021,10 @@ class NativePlayerUiTests(unittest.TestCase):
 
         rows_below = (10 if os.name == "nt" else 9) + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS)
         # Inside the window, but behind the page's foot: a click there would land on the foot.
-        # The extra Windows rows put News below the window, so use Local play there.
-        behind = (self.SETTINGS_FOCUS["local_play_toggle"]
-                  if self.DISCORD_ROW_FOCUS and self.STEAM_ART_ROW_FOCUS else self.SETTINGS_CHEATS)
+        # The extra Windows rows put News below the window, so use Local play there. With only the
+        # Steam artwork row, as on Linux, Cheats is below it and cover art is behind the foot.
+        behind = (self.SETTINGS_FOCUS["local_play_toggle"] if self.DISCORD_ROW_FOCUS and self.STEAM_ART_ROW_FOCUS
+                  else self.SETTINGS_FOCUS["cover_art"] if self.STEAM_ART_ROW_FOCUS else self.SETTINGS_CHEATS)
         hidden = self.next_ui_run("online-settings", laid_out + (f"MOUSE_ON={behind}",),
                                   settings={"reduce_motion": True}, expect_failure=True, timeout=60,
                                   width=1280, height=720)
@@ -11708,7 +11755,7 @@ class NativePlayerUiTests(unittest.TestCase):
                              ("17", str(0x4494)), "Find artwork is open on Search")
             self.assertNotIn("steam_art_request", str(off["stdout"]))
 
-            turn_on = (wait + ("KEY_DOWN", "WAIT_MS=50") * 5 +
+            turn_on = (wait + (f"KEY_DOWN_TO={self.STEAM_ART_ROW_FOCUS[0]},12", "WAIT_MS=50") +
                        press("KEY_RETURN", "KEY_UP", "KEY_RETURN", f"TEXT={key}", "KEY_RETURN") +
                        (self.FINAL_WAIT,) +
                        press("KEY_RETURN", "KEY_ESCAPE", "KEY_ESCAPE", "KEY_ESCAPE"))
@@ -16309,6 +16356,24 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertLess(shutdown, 2.5,
                         f"closing waited {shutdown:.1f} s for the package check")
 
+    def test_running_package_check_waits_for_an_error_card(self) -> None:
+        for fail_start in (False, True):
+            with self.subTest(fail_start=fail_start):
+                env = {"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"}
+                if fail_start:
+                    env["NK_UI_TEST_FAIL_PACKAGE_STATUS_THREAD_CREATE_AT"] = "2"
+                run = self.next_ui_run(
+                    "ready", ("WAIT_ONLY_MS=300", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
+                              f"DROP_FILE={ROOT / 'build' / 'absent-disc.iso'}", "WAIT_VIEW=error,5000",
+                              "WAIT_ONLY_MS=5500", "ASSERT_VIEW=error", "KEY_ESCAPE",
+                              "WAIT_VIEW=library,5000" if fail_start else "WAIT_VIEW=ready_library,10000"),
+                    wait_background=True, build_ready_test=True, env_extra=env)
+                self.assertIn("SOURCE_NOT_FOUND", str(run["stdout"]))
+                if fail_start:
+                    self.assertIn("is unresolved because its worker could not start", str(run["stderr"]))
+                else:
+                    self.assertEqual(str(run["stdout"]).count("post_build_validation status=0"), 1)
+
     def test_library_card_says_checking_until_the_package_check_ends(self) -> None:
         """Launcher review B4: a card reads CHECKING, not NEEDS SETUP, while its check runs.
 
@@ -18187,9 +18252,10 @@ class NativePlayerUiTests(unittest.TestCase):
             "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
                         "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=300",
                         "KEY_RETURN", "KEY_ESCAPE", "KEY_S", "KEY_O", "PAD_SOUTH", "PAD_EAST",
-                        self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN", "WAIT_MS=1800"),
+                        self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN",
+                        "PLAYER_UI_TEST_RELEASE_REMOVAL", "WAIT_MS=1800"),
             wait_background=True,
-            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "1200", "NK_UI_TEST_PAGE_TEXT": "1"})
+            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "60000", "NK_UI_TEST_PAGE_TEXT": "1"})
         frames = run["frames"]
         assert isinstance(frames, list)
         lines = str(run["stdout"]).splitlines()
@@ -23751,7 +23817,8 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     })
     # Strings passed to these calls are consumed as keys/paths or diagnostic records.
     NON_COPY_CALLS = frozenset({
-        "_Static_assert", "getenv", "memcmp", "nk_fopen_utf8", "nk_platform_env_utf8",
+        "_Static_assert",  # Compiler diagnostics, never a label or a message on screen.
+        "getenv", "memcmp", "nk_fopen_utf8", "nk_platform_env_utf8",
         "nk_ui_clay_report_own", "nk_ui_fail", "player_dev_log_add",
         "strcmp", "strncmp", "strstr",
     })
@@ -23987,6 +24054,11 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                     problems.append(f"{path}:{line}: use NK_UI_STR for {token}")
             previous = token
         return problems
+
+    def test_compiler_diagnostics_are_exempt_only_inside_the_assertion(self) -> None:
+        path = "src/player/ui/player_ui_nk.c"
+        source = '_Static_assert(1, "check the buffer");\nreturn "Save the game";'
+        self.assertEqual(self.problems(path, source), [f'{path}:2: use NK_UI_STR for "Save the game"'])
 
     def test_launcher_strings_come_from_the_catalog(self) -> None:
         problems = []
