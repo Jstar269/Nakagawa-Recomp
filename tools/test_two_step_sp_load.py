@@ -15,14 +15,21 @@ The fixtures run through the depth probe of tools/test_dispatch_call_boundary.py
 compiled and run natively, and with one body left to the interpreter (`--omit-aot`). A mutant
 is applied to a scratch copy of its source, never to the checkout.
 
-RareShapeTests runs three rare shapes of code translated and in the interpreter, and compares
-every register at the end (#5961).
+RareShapeTests runs rare shapes of code translated and in the interpreter, and compares every
+register at the end (#5961). One of them is the load whose two steps lie in two bodies: the
+transfer between them hands the mark of the loaded word on. HandedLoadedWordsTests holds which
+programs the build finds that shape in (handed_loaded_words in tools/codegen.py), and SplitLoadTests
+has a mutant for each part of the way the mark takes.
 """
 
 from __future__ import annotations
 
 import shutil
+import sys
+import types
 import unittest
+import unittest.mock
+from collections.abc import Callable
 from pathlib import Path
 
 try:
@@ -32,6 +39,10 @@ except ModuleNotFoundError:
     import scratch_dir  # type: ignore[no-redef]
     import test_dispatch_call_boundary as boundary  # type: ignore[no-redef]
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codegen
+
 
 ROOT = Path(__file__).resolve().parent.parent
 CC = shutil.which("gcc")
@@ -39,6 +50,7 @@ CC = shutil.which("gcc")
 MUTATED_SOURCES = {
     "codegen.py": ROOT / "tools" / "codegen.py",
     "guest_interp.c": ROOT / "src" / "rt" / "guest_interp.c",
+    "recomp.c": ROOT / "src" / "rt" / "recomp.c",
 }
 
 _A1, _A2, _S0, _S1, _S2, _S3, _T8, _T9, _SP, _V0, _RA = 5, 6, 16, 17, 18, 19, 24, 25, 29, 2, 31
@@ -48,6 +60,7 @@ _SWITCHED = _PROBE_SP - 0x60   # the other stack's $sp each switch below loads
 _F = "--omit-aot=0x00001010"   # F, the body that loads $sp, left to the interpreter
 
 Run = tuple[int, str, dict[str, int]]
+Blocks = dict[str, Callable[[dict[str, int]], list[int]]]
 
 
 def _with_t(body: list[int]) -> tuple[tuple[int, ...], int]:
@@ -316,6 +329,317 @@ class TwoStepSpLoadTests(unittest.TestCase):
             link, codegen_args=(_F,))
 
 
+def _link(blocks: Blocks) -> tuple[tuple[int, ...], dict[str, int]]:
+    """The probe's program with ``blocks`` laid out from 0x1010, F first, and each block's address.
+    A block gives its words from those addresses. Each but F gets a dead `jal` too, which makes it
+    an entry of its own."""
+    at = dict.fromkeys(blocks, boundary._PROBE_BASE)
+    words: list[int] = []
+    for _ in range(2):      # the sizes give the addresses, then the addresses the words
+        words = []
+        for name, block in blocks.items():
+            at[name] = boundary._PROBE_BASE + 4 * (4 + len(words))
+            words += block(at)
+    entries = [word for name in blocks if name != "F" for word in (boundary._jal(at[name]), _NOP)]
+    return boundary._probe_program(words + entries), at
+
+
+def _bne_a0(words: int) -> int:
+    """`bne a0, zero` over ``words`` words, its delay slot included."""
+    return boundary._i(0x05, 4, 0, words)
+
+
+#: F's prologue: its frame, and the other stack's pointer in memory, addressed through a copy of
+#: $sp that the frame walk does not know.
+_OTHER_STACK = [boundary._addiu(_SP, _SP, -0x20), boundary._addiu(_T8, _SP, -0x40),
+                boundary._ori(_T9, _SP, 0), boundary._sw(_T8, 0x10, _T9),
+                boundary._sw(_RA, 0x1C, _SP)]
+#: Back to F's caller on the stack $sp is on, v0 = 0x5A.
+_BACK = [boundary._lw(_RA, 0x1C, _T9), boundary._addiu(_V0, 0, 0x5A), boundary._jr(_RA), _NOP]
+_LEAF = [boundary._jr(_RA), _NOP]
+
+
+def _split_load(shape: str) -> tuple[tuple[int, ...], dict[str, int]]:
+    """F loads the other stack's pointer into a register, and X, an entry of its own, moves it into
+    $sp and returns there: v0 = 0x5A, v1 = _SWITCHED. The program and its blocks' addresses.
+
+    ``shape`` says how the word gets there: "j", "slots" (the load and the move in delay slots),
+    "falls" (F runs on into X), "call" (in s0, and a call of G returns at X), "chain" (through Y,
+    which copies the word), "branch" (a branch, with a0 = 0) or "likely" (its likely form, with the
+    load in the slot). With another a0 those two leave F's frame as it was: v0 = 0x5B.
+    """
+    load, move = boundary._lw(_A1, 0x10, _T9), boundary._addu(_SP, _A1, 0)
+    stay = [boundary._addiu(_V0, 0, 0x5B), boundary._lw(_RA, 0x1C, _T9), boundary._jr(_RA),
+            boundary._addiu(_SP, _SP, 0x20)]
+    blocks: Blocks = {
+        "F": lambda at: [*_OTHER_STACK, load, boundary._j(at["X"]), _NOP],
+        "X": lambda at: [move, *_BACK],
+    }
+    if shape == "slots":
+        blocks["F"] = lambda at: [*_OTHER_STACK, boundary._j(at["X"]), load]
+        blocks["X"] = lambda at: [*_BACK[:-1], move]
+    elif shape == "falls":
+        blocks["F"] = lambda at: [*_OTHER_STACK, load]
+    elif shape == "call":
+        blocks["F"] = lambda at: [*_OTHER_STACK, boundary._lw(_S0, 0x10, _T9),
+                                  boundary._jal(at["G"]), _NOP]
+        blocks["X"] = lambda at: [boundary._addu(_SP, _S0, 0), *_BACK]
+        blocks["G"] = lambda at: _LEAF
+    elif shape == "chain":
+        blocks = {
+            "F": lambda at: [*_OTHER_STACK, load, boundary._j(at["Y"]), _NOP],
+            "Y": lambda at: [boundary._addu(_A2, _A1, 0), boundary._j(at["X"]), _NOP],
+            "X": lambda at: [boundary._addu(_SP, _A2, 0), *_BACK],
+        }
+    elif shape in ("branch", "likely"):
+        opcode, slot = (0x04, _NOP) if shape == "branch" else (0x14, load)
+        blocks["F"] = lambda at: [
+            *_OTHER_STACK, load if shape == "branch" else _NOP,
+            boundary._i(opcode, 4, 0, (at["X"] - at["F"]) // 4 - 7), slot, *stay]
+    elif shape != "j":
+        raise ValueError(shape)
+    return _link(blocks)
+
+
+def _split_load_or_alloca() -> tuple[tuple[int, ...], dict[str, int]]:
+    """X moves a1 into $sp. With a0 = 0 it is the other stack's pointer that F loaded: T returns
+    there, v0 = 0x5A, v1 = _SWITCHED. With another a0 it is F's own lowered $sp, an alloca: U frees
+    F's frame, v0 = 0x5B, v1 = _PROBE_SP."""
+    return _link({
+        "F": lambda at: [*_OTHER_STACK, _bne_a0(4), _NOP,
+                         boundary._lw(_A1, 0x10, _T9), boundary._j(at["X"]), _NOP,
+                         boundary._addiu(_A1, _SP, -0x40), boundary._j(at["X"]), _NOP],
+        "X": lambda at: [boundary._addu(_SP, _A1, 0), boundary._lw(_RA, 0x1C, _T9),
+                         _bne_a0(3), _NOP, boundary._j(at["T"]), _NOP, boundary._j(at["U"]), _NOP],
+        "T": lambda at: [boundary._addiu(_V0, 0, 0x5A), *_LEAF],
+        "U": lambda at: [boundary._addiu(_V0, 0, 0x5B), boundary._jr(_RA),
+                         boundary._addiu(_SP, _SP, 0x60)],
+    })
+
+
+def _jump(target: int, by: str) -> list[int]:
+    """To ``target`` by `j`, or through a register (``by`` = "jr")."""
+    return [boundary._j(target), _NOP] if by == "j" else [
+        boundary._ori(_T8, 0, target), boundary._jr(_T8), _NOP]
+
+
+def _round_trip(offset: int, by: str = "") -> tuple[tuple[int, ...], dict[str, int]]:
+    """F loads the pointer of a stack ``offset`` from its own, X runs G there and comes back to F's
+    frame, above where X was entered, and P frees that frame: v0 = 0x5A, v1 = _PROBE_SP. With
+    ``by``, F goes on to Y that way (_jump), and Y loads the pointer."""
+    load = boundary._lw(_A1, 0x10, _S1)
+    frame = [boundary._addiu(_SP, _SP, -0x20), boundary._addiu(_T8, _SP, offset),
+             boundary._ori(_S1, _SP, 0), boundary._sw(_T8, 0x10, _S1), boundary._sw(_RA, 0x1C, _SP),
+             boundary._addu(_S0, _SP, 0), boundary._addiu(_SP, _SP, -0x10)]
+    first: Blocks = {"F": lambda at: [*frame, load, boundary._j(at["X"]), _NOP]} if not by else {
+        "F": lambda at: [*frame, *_jump(at["Y"], by)],
+        "Y": lambda at: [load, boundary._j(at["X"]), _NOP]}
+    return _link({
+        **first,
+        "X": lambda at: [boundary._addu(_SP, _A1, 0), boundary._jal(at["G"]), _NOP,
+                         boundary._addu(_SP, _S0, 0), boundary._j(at["P"]), _NOP],
+        "P": lambda at: [boundary._lw(_RA, 0x1C, _SP), boundary._addiu(_V0, 0, 0x5A),
+                         boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x20)],
+        "G": lambda at: _LEAF,
+    })
+
+
+def _on_through_other_stacks() -> tuple[tuple[int, ...], dict[str, int]]:
+    """Y, which F reaches through a register, loads the pointers of three stacks below F's. X goes to
+    the first, and Z on to the second, the lowest, and the third, the highest: v0 = 0x5A,
+    v1 = _PROBE_SP - 0x220."""
+    slots = ((_A1, 0x10, -0x400), (_A2, 0x14, -0x600), (_S2, 0x18, -0x200))
+    return _link({
+        "F": lambda at: [boundary._addiu(_SP, _SP, -0x20), boundary._ori(_T9, _SP, 0),
+                         boundary._sw(_RA, 0x1C, _SP),
+                         *(word for _register, slot, offset in slots for word in (
+                             boundary._addiu(_T8, _SP, offset), boundary._sw(_T8, slot, _T9))),
+                         *_jump(at["Y"], "jr")],
+        "Y": lambda at: [*(boundary._lw(register, slot, _T9) for register, slot, _offset in slots),
+                         boundary._j(at["X"]), _NOP],
+        "X": lambda at: [boundary._addu(_SP, _A1, 0), boundary._j(at["Z"]), _NOP],
+        "Z": lambda at: [boundary._addu(_SP, _A2, 0), boundary._addu(_SP, _S2, 0), *_BACK],
+    })
+
+
+def _a_copy_of_the_other_sp_handed_on() -> tuple[tuple[int, ...], dict[str, int]]:
+    """F goes to the other stack, keeps a copy of its $sp and comes back, and X goes there again by
+    that copy: v0 = 0x5A, v1 = _SWITCHED. No loaded word is moved in X, but the copy counts as one."""
+    return _link({
+        "F": lambda at: [*_OTHER_STACK, boundary._addu(_S0, _SP, 0), boundary._lw(_SP, 0x10, _T9),
+                         boundary._addu(_S2, _SP, 0), boundary._jal(at["G"]), _NOP,
+                         boundary._addu(_SP, _S0, 0), boundary._j(at["X"]), _NOP],
+        "X": lambda at: [boundary._addu(_SP, _S2, 0), *_BACK],
+        "G": lambda at: _LEAF,
+    })
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated depth probe")
+class SplitLoadTests(unittest.TestCase):
+    """The mark of a loaded word on its way to the body that moves the word into $sp: with a mutant
+    of any part, F's caller ends on the wrong stack or too low on its own. RareShapeTests has the
+    unmutated runs."""
+
+    #: The $sp F's caller is left with when the switch is undone, and after a round trip whose
+    #: return X did not see: P's entry $sp.
+    _UNDONE, _TOO_LOW = _PROBE_SP, _PROBE_SP - 0x20
+
+    def _assert_mutants_fail(self, program: tuple[tuple[int, ...], dict[str, int]], wrong_v1: int,
+                             mutants: dict[str, tuple[str, str, str]], *, interpreted: str = "",
+                             codegen_args: tuple[str, ...] = ()) -> None:
+        """Each mutant (its source, the text and the replacement) runs to the end, with T, P or X
+        having run (v0 = 0x5A), and leaves F's caller at ``wrong_v1``. ``interpreted`` names the
+        blocks left to the interpreter."""
+        words, at = program
+        args = (*codegen_args, *(f"--omit-aot=0x{at[name]:08x}" for name in interpreted))
+        for name, (source, old, new) in mutants.items():
+            with self.subTest(mutant=name), scratch_dir.TemporaryDirectory(prefix="split_load_") as tmp:
+                self.assertIn(source, MUTATED_SOURCES)
+                exe, output = boundary._build_depth_probe(words, Path(tmp), codegen_args=args,
+                                                          mutate={source: (old, new)})
+                if exe is None:
+                    self.fail(f"{name}: MUTANT_BUILD_FAILED (not a semantic kill)\n{output}")
+                rc, output, fields = boundary._run_depth_probe(exe, 0)
+                if rc != 0 or fields.get("v0") != 0x5A:
+                    self.fail(f"{name}: WRONG_REASON (rc={rc}, v0={fields.get('v0')})\n{output}")
+                self.assertEqual(fields.get("v1"), wrong_v1, f"{name}: MUTANT_SURVIVED\n{output}")
+                print(f"{name}: MUTANT_EXECUTED_AND_SEMANTIC_TEST_FAILED")
+
+    def test_the_build_finds_and_emits_what_is_handed_on(self) -> None:
+        hands, tail = "{emit_marks_handed_on(ctx.hands, target)}", "{emit_tail_transfer("
+        known = "G(target), ADDRESS_SPACE.symbol(target, resume_owners), resumable or "
+        self._assert_mutants_fail(_split_load("j"), self._UNDONE, {
+            "W1-no-shape-is-found": (
+                "codegen.py", "    if not moves:\n        return {}\n", "    return {}\n"),
+            "W2-a-j-hands-nothing-on": (
+                "codegen.py", f"{hands}{tail}{known}addr", f"{tail}{known}addr"),
+            "W3-a-taken-register-is-entered-decided": (
+                "codegen.py", "for reg in notes.sources - taken}}", "for reg in notes.sources}}"),
+            "W4-the-marks-are-taken-after-the-yield": (
+                "codegen.py", "    if notes.taken:   # before the yield",
+                '    out.append(f"    SR_YIELD(s, {G(start)});")\n    if notes.taken:   # before the yield'),
+        })
+        self._assert_mutants_fail(_split_load("falls"), self._UNDONE, {
+            "W5-running-on-hands-nothing-on": (
+                "codegen.py", f"{hands}{tail}{known}target", f"{tail}{known}target"),
+        })
+        self._assert_mutants_fail(_split_load("branch"), self._UNDONE, {
+            "W6-a-branch-hands-nothing-on": (
+                "codegen.py", "tail = emit_marks_handed_on(ctx.hands, target) + emit_tail_transfer(",
+                "tail = emit_tail_transfer("),
+        }, codegen_args=("--region-split-threshold=0",))
+        self._assert_mutants_fail(_split_load("call"), self._UNDONE, {
+            "W7-a-call-ends-every-mark": (
+                "codegen.py", "_CALL_SAVED_MARKS = _AWAY | sum(1 << reg for reg in _CALL_SAVED_GPRS)",
+                "_CALL_SAVED_MARKS = _AWAY"),
+        })
+        self._assert_mutants_fail(_split_load("chain"), self._UNDONE, {
+            "W8-a-copy-of-a-loaded-word-is-none": (
+                "codegen.py", "            elif held:\n", "            elif held and source == 29:\n"),
+        })
+        self._assert_mutants_fail(_a_copy_of_the_other_sp_handed_on(), self._UNDONE, {
+            "W9-a-copy-of-the-other-sp-is-no-loaded-word": (
+                "codegen.py", "_AWAY = 1 << 32", "_AWAY = 0"),
+        })
+
+    def test_the_build_hands_on_to_an_entry_that_has_no_body(self) -> None:
+        # X is left to the interpreter, so F reaches it by its address and not by its body.
+        hands, tail = "{emit_marks_handed_on(ctx.hands, target)}", "{emit_tail_transfer("
+        split = ("--region-split-threshold=0",)
+        for shape, name, old, new, codegen_args in (
+            ("j", "W10-a-j-to-an-address", f"{hands}{tail}'_t', None, resumable or addr",
+             f"{tail}'_t', None, resumable or addr", ()),
+            ("falls", "W11-running-on-to-an-address", f"{hands}\"\n", '"\n', ()),
+            ("branch", "W12-a-branch-to-an-address",
+             f"      if (_c) {{{{ {{{{ s->pc = {{G(target)}}; {hands}",
+             "      if (_c) {{ {{ s->pc = {G(target)}; ", split),
+            ("likely", "W13-a-likely-branch-to-an-address",
+             f"{{_delay_inline}} {{{{ s->pc = {{G(target)}}; {hands}",
+             "{_delay_inline} {{ s->pc = {G(target)}; ", split),
+        ):
+            self._assert_mutants_fail(_split_load(shape), self._UNDONE, {
+                f"{name}-hands-nothing-on": ("codegen.py", old, new)},
+                interpreted="X", codegen_args=codegen_args)
+
+    def test_the_runtime_carries_the_marks(self) -> None:
+        self._assert_mutants_fail(_split_load("j"), self._UNDONE, {
+            "R1-the-drain-drops-the-marks": (
+                "guest_interp.c", "{ next.target, next.loaded,", "{ next.target, 0u,"),
+        })
+        self._assert_mutants_fail(_split_load("j"), self._UNDONE, {
+            "R2-an-interpreted-step-takes-no-marks": (
+                "guest_interp.c", "words->mask = sr_tail_take_loaded(entry, frame_end);",
+                "(void)sr_tail_take_loaded(entry, frame_end); words->mask = 0u;"),
+            "R3-the-marks-do-not-outlive-the-dispatchers-yield": (
+                "recomp.c", "    sr_tail_handed = handed;\n", ""),
+        }, interpreted="X")
+        self._assert_mutants_fail(_split_load("j"), self._UNDONE, {
+            "R4-an-interpreted-call-hands-no-marks-on": (
+                "guest_interp.c", "{ pc, loaded_words.mask, entry_sp }", "{ pc, 0u, entry_sp }"),
+        }, interpreted="F")
+        self._assert_mutants_fail(_split_load("chain"), self._UNDONE, {
+            "R5-an-interpreted-step-hands-no-marks-on": (
+                "guest_interp.c", "sr_tail_hand_loaded(loaded_words.mask);", "sr_tail_hand_loaded(0u);"),
+        }, interpreted="Y")
+
+    def test_a_piece_is_back_anywhere_in_the_live_frame(self) -> None:
+        below, above = _round_trip(-0x200), _round_trip(0x200)
+        self._assert_mutants_fail(below, self._TOO_LOW, {
+            "B1-generated-code-knows-only-its-own-entry-sp": (
+                "codegen.py", '_SP_RETURNS % ("_sp_frame" if notes.taken else "_sp_entry")',
+                '_SP_RETURNS % "_sp_entry"'),
+            "B2-a-piece-without-a-frame-never-comes-back": (
+                "codegen.py", "if exact and not taken else {}", "if exact else {}"),
+            "B3-the-drain-hands-no-frame-on": (
+                "guest_interp.c", "frame_sp : chain.restores ? chain.restore_sp : 0u };",
+                "frame_sp : 0u };"),
+        })
+        self._assert_mutants_fail(below, self._TOO_LOW, {
+            "B4-an-interpreted-call-hands-no-frame-on": (
+                "guest_interp.c", "{ pc, loaded_words.mask, entry_sp }", "{ pc, loaded_words.mask, 0u }"),
+        }, interpreted="F")
+        self._assert_mutants_fail(below, self._TOO_LOW, {
+            "B5-an-interpreted-step-knows-only-its-own-entry-sp": (
+                "guest_interp.c", "&& after < frame_end;", "&& after < *frame_sp;"),
+        }, interpreted="X")
+        self._assert_mutants_fail(above, self._TOO_LOW, {
+            "B6-an-interpreted-step-never-comes-back-from-above": (
+                "guest_interp.c", "(left_sp != 0u ? left_sp : *frame_sp)",
+                "(left_sp != 0u ? left_sp : frame_end)"),
+        }, interpreted="X")
+
+    def test_a_chain_inside_another_knows_the_frame_around_it(self) -> None:
+        # A computed step runs Y's direct successors in a chain of its own, and so does a native
+        # body that an interpreted caller goes on in. The frame that F gives back is around both.
+        blind = ("recomp.c", "call_boundary, drain, handed.frame_sp);", "call_boundary, drain, 0u);")
+        self._assert_mutants_fail(_round_trip(-0x200, "jr"), self._TOO_LOW, {
+            "B7-a-computed-steps-chain-knows-only-itself": blind})
+        self._assert_mutants_fail(_round_trip(-0x200, "j"), self._TOO_LOW, {
+            "B8-an-interpreted-callers-frame-is-forgotten": blind}, interpreted="F")
+
+    def test_the_stack_census_keeps_the_verdict(self) -> None:
+        census = ("--stack-census",)
+        self._assert_mutants_fail(_split_load("j"), self._UNDONE, {
+            "C1-the-census-wraps-a-body-that-hands-marks-on": (
+                "codegen.py", "guest_sp_entry = bool(guest_exits or notes.hands)",
+                "guest_sp_entry = bool(guest_exits)"),
+        }, codegen_args=census)
+        self._assert_mutants_fail(_split_load("j"), self._UNDONE, {
+            "C2-an-interpreted-step-returns-without-its-release": (
+                "guest_interp.c",
+                "            if (tail_step && loaded_sp) sr_tail_note_exit(SR_TAIL_RELEASES, release_sp);\n",
+                "#if !defined(SR_STACK_CENSUS_ENABLED)\n"
+                "            if (tail_step && loaded_sp) sr_tail_note_exit(SR_TAIL_RELEASES, release_sp);\n"
+                "#endif\n"),
+        }, interpreted="X", codegen_args=census)
+        self._assert_mutants_fail(_split_load_or_alloca(), self._UNDONE, {
+            "C3-an-interpreted-step-hands-on-without-its-release": (
+                "guest_interp.c",
+                "sr_tail_record(s, pc, next_fn, release_sp, loaded_sp ? SR_TAIL_RELEASES : 0u);",
+                "sr_tail_record(s, pc, next_fn, 0u, 0u);"),
+        }, interpreted="X", codegen_args=census)
+
+
 def _there_and_back(back: str) -> tuple[tuple[int, ...], tuple[int, int]]:
     """F runs G on another stack, comes back to its own and leaves through a jump table to P,
     its epilogue; the words, and the entries G and P.
@@ -526,7 +850,7 @@ def _branch_out_of_the_named_code(branch: int, taken_from: int) -> tuple[tuple[i
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated depth probe")
 class RareShapeTests(unittest.TestCase):
-    """Three rare shapes of code, each translated and in the interpreter (#5961)."""
+    """Rare shapes of code, each translated and in the interpreter (#5961)."""
 
     def _registers(self, words: tuple[int, ...], a0: int, codegen_args: tuple[str, ...] = (),
                    text_words: int | None = None) -> dict[str, int]:
@@ -554,7 +878,7 @@ class RareShapeTests(unittest.TestCase):
             with self.subTest(codegen_args=codegen_args):
                 found = self._registers(words, a0, codegen_args, text_words)
                 interpreted = found.pop("interp")
-                if _F not in codegen_args:
+                if not any(arg.startswith("--omit-aot=") for arg in codegen_args):
                     self.assertEqual(interpreted, 0)
                 self.assertEqual(found, expected)
 
@@ -613,6 +937,61 @@ class RareShapeTests(unittest.TestCase):
                                                 also=(("--stack-census",),) if shape == "plain"
                                                 else ())
 
+    def _assert_split(self, words: tuple[int, ...], at: dict[str, int], v0: int, v1: int, *,
+                      a0: int = 0, interpreted: str = "X",
+                      also: tuple[tuple[str, ...], ...] = ()) -> None:
+        """_assert_as_interpreted, with each block of ``interpreted`` alone in the interpreter too."""
+        entries = tuple(address for name, address in at.items() if name != "F")
+        alone = tuple((f"--omit-aot=0x{at[name]:08x}",) for name in interpreted)
+        self._assert_as_interpreted(words, entries, v0, v1, a0=a0, also=(*alone, *also))
+
+    def test_a_loaded_word_that_another_body_moves_into_sp(self) -> None:
+        # The mark of a loaded word ended with the body that loaded it, so the body that moved it
+        # restored its entry $sp over the stack it had switched to: v1 = _PROBE_SP in every tier
+        # but the one that interprets both.
+        for shape in ("j", "slots", "falls", "call", "chain"):
+            with self.subTest(shape=shape):
+                words, at = _split_load(shape)
+                x = f"--omit-aot=0x{at['X']:08x}"
+                self._assert_split(words, at, 0x5A, _SWITCHED,
+                                   interpreted="XY" if shape == "chain" else "X",
+                                   also=(("--stack-census",), ("--stack-census", x),
+                                         ("--promote-registers",)) if shape == "j" else ())
+
+    def test_a_branch_to_the_body_that_moves_the_loaded_word(self) -> None:
+        # A branch carries X's code into F. Split at its entries, F leaves for X there.
+        split = "--region-split-threshold=0"
+        for shape in ("branch", "likely"):
+            words, at = _split_load(shape)
+            for a0, v0, v1 in ((0, 0x5A, _SWITCHED), (1, 0x5B, _PROBE_SP)):
+                with self.subTest(shape=shape, a0=a0):
+                    self._assert_split(words, at, v0, v1, a0=a0, interpreted="", also=(
+                        (split,), (split, f"--omit-aot=0x{at['X']:08x}")))
+
+    def test_a_move_in_another_body_of_a_word_that_only_one_way_loaded(self) -> None:
+        words, at = _split_load_or_alloca()
+        for a0, v0, v1 in ((0, 0x5A, _SWITCHED), (1, 0x5B, _PROBE_SP)):
+            with self.subTest(a0=a0):
+                self._assert_split(words, at, v0, v1, a0=a0)
+
+    def test_a_round_trip_to_a_stack_another_body_loaded(self) -> None:
+        # X is a piece of F's frame, so it is back anywhere in it, not only below its own entry
+        # $sp, and from a stack above as well as from one below.
+        for offset in (-0x200, 0x200):
+            for by in ("", "j", "jr"):
+                with self.subTest(offset=offset, by=by):
+                    words, at = _round_trip(offset, by)
+                    self._assert_split(words, at, 0x5A, _PROBE_SP, interpreted="YX" if by else "X")
+
+    def test_a_change_between_other_stacks_in_two_bodies_is_no_return(self) -> None:
+        # Once X has left F's frame, the frame's end is no end of Z's.
+        words, at = _on_through_other_stacks()
+        self._assert_split(words, at, 0x5A, _PROBE_SP - 0x220, interpreted="YXZ")
+
+    def test_a_copy_of_the_other_stacks_sp_that_another_body_moves(self) -> None:
+        words, at = _a_copy_of_the_other_sp_handed_on()
+        self._assert_split(words, at, 0x5A, _SWITCHED)
+
     def test_a_branch_into_code_outside_the_named_sections(self) -> None:
         # Before #5961 only a jump or a call gave such code a function, so the run stopped at
         # the branch.
@@ -620,6 +999,199 @@ class RareShapeTests(unittest.TestCase):
             with self.subTest(name):
                 words, text_words, x = _branch_out_of_the_named_code(branch, 0)
                 self._assert_as_interpreted(words, (x,), 0x5A, _PROBE_SP, text_words=text_words)
+
+
+class HandedLoadedWordsTests(unittest.TestCase):
+    """The programs the build finds a load of $sp split over two bodies in
+    (handed_loaded_words in tools/codegen.py). Every other program is generated as before."""
+
+    def _handed(self, words: tuple[int, ...]) -> dict[int, set[int]]:
+        """The answer for ``words``, with the entries that the analyzer finds in them."""
+        with scratch_dir.TemporaryDirectory(prefix="handed_words_") as tmp:
+            path = Path(tmp) / "fixture.elf"
+            boundary._write_minimal_elf(path, words, base=boundary._PROBE_BASE)
+            elf = codegen.Elf(str(path))
+        entries, ranges = codegen.analyze(elf)
+        return {entry: set(registers) for entry, registers in
+                codegen.handed_loaded_words(elf, ranges, set(entries)).items()}
+
+    def test_the_split_shapes_are_found_with_their_registers(self) -> None:
+        for shape, expected in (
+            ("j", {"X": {_A1}}), ("slots", {"X": {_A1}}), ("falls", {"X": {_A1}}),
+            ("call", {"X": {_S0}}), ("chain", {"Y": {_A1}, "X": {_A2}}),
+            ("branch", {"X": {_A1}}), ("likely", {"X": {_A1}}),
+        ):
+            with self.subTest(shape=shape):
+                words, at = _split_load(shape)
+                self.assertEqual(self._handed(words), {at[name]: regs for name, regs in expected.items()})
+        load, move = boundary._lw(_A1, 0x10, _T9), boundary._addu(_SP, _A1, 0)
+
+        def copy_after(word: int) -> Blocks:
+            """``word`` puts F on another stack, and X moves the copy of $sp that F takes there."""
+            return {"F": lambda at: [*_OTHER_STACK, load, word, boundary._addu(_S2, _SP, 0),
+                                     boundary._j(at["X"]), _NOP],
+                    "X": lambda at: [boundary._addu(_SP, _S2, 0), *_BACK]}
+
+        for name, (words, at), expected in (
+            ("one of two ways", _split_load_or_alloca(), {"X": {_A1}}),
+            ("there and back", _round_trip(0x200), {"X": {_A1}}),
+            ("on through other stacks", _on_through_other_stacks(),
+             {"X": {_A1, _A2, _S2}, "Z": {_A2, _S2}}),
+            ("a copy of the other $sp", _a_copy_of_the_other_sp_handed_on(), {"X": {_S2}}),
+            ("a copy after a move", _link(copy_after(move)), {"X": {_S2}}),
+            ("a copy after an addition", _link(copy_after(boundary._addu(_SP, _SP, _A1))), {"X": {_S2}}),
+            ("X is not next to F", _link({
+                "F": lambda at: [*_OTHER_STACK, load, boundary._j(at["X"]), _NOP],
+                "G": lambda at: _LEAF, "X": lambda at: [move, *_BACK]}), {"X": {_A1}}),
+            # The slot of a likely branch runs on the taken way alone: only Y gets the word.
+            ("a slot that replaces the word for X", _link({
+                "F": lambda at: [*_OTHER_STACK, load, boundary._i(0x14, 4, 0, (at["X"] - at["F"]) // 4 - 7),
+                                 boundary._addiu(_A1, _SP, -0x40), boundary._j(at["Y"]), _NOP],
+                "X": lambda at: [move, *_BACK], "Y": lambda at: [move, *_BACK]}), {"Y": {_A1}}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self._handed(words), {at[name]: regs for name, regs in expected.items()})
+
+    def test_a_program_with_both_steps_in_one_body_hands_nothing_on(self) -> None:
+        programs: list[tuple[int, ...]] = [
+            _switch_through_a_register()[0], _switch_through_a_register(in_the_slot=False)[0],
+            _switch_through_a_register(through_a_copy=True)[0],
+            _an_alloca_through_a_register_that_held_a_loaded_word(),
+            _an_alloca_whose_arithmetic_equals_the_loaded_word(),
+            _a_loaded_word_held_across_a_call(_S0), _a_loaded_word_held_across_a_call(_T9),
+            _there_and_back("move")[0], _there_and_back("load")[0],
+            _a_copy_one_way_takes_on_another_stack()[0], _through_other_stacks(-0x400, -0x200)[0],
+            *(_leaves_again(shape)[0] for shape in ("move", "addiu", "slot", "again", "known", "j")),
+            *(_one_way_loses_the_loaded_word(by)[0] for by in ("call", "link")),
+            *(_one_way_loads(shape)[0] for shape in ("plain", "later", "slots", "copy", "call")),
+        ]
+        for words in programs:
+            with self.subTest(words=[f"{word:08x}" for word in words]):
+                self.assertEqual(self._handed(words), {})
+
+    def test_a_program_that_only_looks_like_it_hands_nothing_on(self) -> None:
+        load, move = boundary._lw(_A1, 0x10, _T9), boundary._addu(_SP, _A1, 0)
+        fp, x = 30, {"X": lambda at: [move, *_BACK]}
+        programs: dict[str, Blocks] = {
+            "another value replaces the word":
+                {"F": lambda at: [*_OTHER_STACK, load, boundary._addiu(_A1, _SP, -0x40),
+                                  boundary._j(at["X"]), _NOP], **x},
+            "X replaces the word before it moves the register":
+                {"F": lambda at: [*_OTHER_STACK, load, boundary._j(at["X"]), _NOP],
+                 "X": lambda at: [boundary._addiu(_A1, _SP, -0x40), move, *_BACK]},
+            "X links over the word before it moves the register":
+                {"F": lambda at: [*_OTHER_STACK, boundary._lw(_RA, 0x10, _T9), boundary._j(at["X"]), _NOP],
+                 "X": lambda at: [boundary._jal(at["X"] + 8), _NOP, boundary._addu(_SP, _RA, 0), *_BACK]},
+            "a callee may change the register":
+                {"F": lambda at: [*_OTHER_STACK, load, boundary._jal(at["G"]), _NOP], **x,
+                 "G": lambda at: _LEAF},
+            "the link of a jal to the next word replaces the word":
+                {"F": lambda at: [*_OTHER_STACK, boundary._lw(_RA, 0x10, _T9),
+                                  boundary._jal(at["F"] + 0x20), _NOP, boundary._j(at["X"]), _NOP],
+                 "X": lambda at: [boundary._addu(_SP, _RA, 0), *_BACK]},
+            "a call hands nothing on":
+                {"F": lambda at: [*_OTHER_STACK, load, boundary._jal(at["X"]), _NOP, *_BACK], **x},
+            "a register jump names no target (docs/ARCHITECTURE.md)":
+                {"F": lambda at: [*_OTHER_STACK, load, boundary._ori(_T8, 0, at["X"]),
+                                  boundary._jr(_T8), _NOP], **x},
+            "an alloca's epilogue is an entry, and F loads other words":
+                {"F": lambda at: [boundary._addiu(_SP, _SP, -0x20), boundary._sw(fp, 0x18, _SP),
+                                  boundary._addu(fp, _SP, 0), boundary._lw(_A1, 0, 4),
+                                  boundary._subu(_SP, _SP, _A1), boundary._j(at["P"]), _NOP],
+                 "P": lambda at: [boundary._addu(_SP, fp, 0), boundary._lw(fp, 0x18, _SP),
+                                  boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x20)]},
+            "F goes to another stack by `lw sp`, and X moves another register":
+                {"F": lambda at: [*_OTHER_STACK, boundary._lw(_SP, 0x10, _T9), boundary._j(at["X"]), _NOP],
+                 "X": lambda at: [boundary._addu(_SP, _T9, 0), *_BACK]},
+            "F is on another stack, and X keeps its own $sp for Y":
+                {"F": lambda at: [*_OTHER_STACK, boundary._lw(_SP, 0x10, _T9), boundary._j(at["X"]), _NOP],
+                 "X": lambda at: [boundary._addu(_S0, _SP, 0), boundary._j(at["Y"]), _NOP],
+                 "Y": lambda at: [boundary._addu(_SP, _S0, 0), *_BACK]},
+            "the slot of a return does not run on into X":
+                {"F": lambda at: [*_OTHER_STACK, *_LEAF[:-1], load], **x},
+        }
+        for name, blocks in programs.items():
+            with self.subTest(name):
+                words, at = _link(blocks)
+                self.assertEqual(self._handed(words), {})
+                # Each entry is generated as if there were no such analysis.
+                self.assertNotIn("_loaded(", self._generated(words))
+
+    def test_a_load_that_no_entry_leads_to_is_data(self) -> None:
+        # Between F's return and X lies a word that reads as `lw a1, 0x10(t9)`. It hands X a loaded
+        # word only as code: where the analyzer has made it an entry (as of a function after F's
+        # return), or an entry leads to it.
+        words, at = _link({"F": lambda at: [*_OTHER_STACK, *_LEAF, boundary._lw(_A1, 0x10, _T9)],
+                           "X": lambda at: [boundary._addu(_SP, _A1, 0), *_BACK]})
+        elf, ranges = _Words(words), [(boundary._PROBE_BASE, boundary._PROBE_BASE + 4 * len(words))]
+        entries = {boundary._PROBE_BASE, *at.values()}
+        self.assertEqual(codegen.handed_loaded_words(elf, ranges, entries), {})
+        self.assertEqual(codegen.handed_loaded_words(elf, ranges, entries | {at["X"] - 4}),
+                         {at["X"]: {_A1}})
+
+    def _generated(self, words: tuple[int, ...], *, base: int = boundary._PROBE_BASE) -> str:
+        """The C of every entry of ``words``, as code generation emits it for an executable."""
+        elf = _Words(words, base)
+        ranges = [(base, base + 4 * len(words))]
+        known = {base, *(target for index, word in enumerate(words) if word >> 26 in (2, 3)
+                         for target in [codegen.jump_target(base + 4 * index, word)])}
+        handed = codegen.handed_loaded_words(elf, ranges, known)
+        return "\n".join(line for entry in sorted(known)
+                         for line in codegen.emit_function(elf, entry, ranges, known, handed=handed))
+
+    def test_only_the_two_bodies_change(self) -> None:
+        # The entry body and T are generated as without the analysis, and so are F and X once F
+        # loads nothing.
+        words, at = _split_load_or_alloca()
+        plain = tuple(boundary._addiu(_A1, _SP, -0x40) if word == boundary._lw(_A1, 0x10, _T9)
+                      else word for word in words)
+        elf, ranges = _Words(words), [(boundary._PROBE_BASE, boundary._PROBE_BASE + 4 * len(words))]
+        known = {boundary._PROBE_BASE, *at.values()}
+        handed = codegen.handed_loaded_words(elf, ranges, known)
+        changed = {name for name, entry in {"E": boundary._PROBE_BASE, **at}.items()
+                   if codegen.emit_function(elf, entry, ranges, known, handed=handed)
+                   != codegen.emit_function(elf, entry, ranges, known)}
+        self.assertEqual(changed, {"F", "X"})
+        self.assertNotIn("_loaded(", self._generated(plain))
+
+    def test_a_modules_marks_name_the_address_it_was_loaded_at(self) -> None:
+        words, at = _split_load("j")
+        elf, ranges = _Words(words), [(boundary._PROBE_BASE, boundary._PROBE_BASE + 4 * len(words))]
+        known = {boundary._PROBE_BASE, *at.values()}
+        with unittest.mock.patch.object(codegen, "ADDRESS_SPACE",
+                                        codegen.AddressSpace("sr_test_module_base", "m0")):
+            handed = codegen.handed_loaded_words(elf, ranges, known)
+            text = "\n".join(codegen.emit_function(elf, at["X"], ranges, known, handed=handed))
+        self.assertIn(f"sr_tail_take_loaded((sr_test_module_base + 0x{at['X']:08x}u), &_sp_frame) & 0x20u;",
+                      text)
+
+    def test_a_jump_the_loader_leaves_or_cannot_relocate_names_no_way(self) -> None:
+        # In a relocatable module an unrelocated `j` leads out of the module, and a relocation that
+        # straddles the word refuses every body with it: neither may end the analysis.
+        words, at = _split_load("j")
+        jump = at["F"] + 4 * 6
+        elf, ranges = _Words(words), [(boundary._PROBE_BASE, boundary._PROBE_BASE + 4 * len(words))]
+        for name, sites in (("unrelocated", ()), ("straddled", (jump + 1,))):
+            model = types.SimpleNamespace(
+                relocatable=True, site=lambda at, sites=sites: types.SimpleNamespace(kind="jump26")
+                if at in sites else None)
+            space = codegen.AddressSpace("sr_test_module_base", "m0", relocations=model)
+            with self.subTest(name), unittest.mock.patch.object(codegen, "ADDRESS_SPACE", space):
+                self.assertEqual(codegen.handed_loaded_words(
+                    elf, ranges, {boundary._PROBE_BASE, *at.values()}), {})
+
+
+class _Words:
+    """Words from ``base``, read as code generation reads an image."""
+
+    def __init__(self, words: tuple[int, ...], base: int = boundary._PROBE_BASE) -> None:
+        self.words, self.base = words, base
+
+    def read_at_vaddr(self, addr: int, size: int) -> bytes | None:
+        index = (addr - self.base) >> 2
+        if size != 4 or addr & 3 or not 0 <= index < len(self.words):
+            return None
+        return (self.words[index] & 0xFFFFFFFF).to_bytes(4, "little")
 
 
 if __name__ == "__main__":

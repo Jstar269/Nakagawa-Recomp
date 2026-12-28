@@ -2987,7 +2987,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
 
 static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
                              const SrGuestInterpCallBoundary *call_boundary,
-                             int drain) {
+                             int drain, uint32_t frame_sp) {
     /* A call begun at a checked generated site returns into the site's own boundary
      * (dispatch_call_checked), whose caller honours a return elsewhere. */
     const int owns_return_boundary = call_boundary != NULL
@@ -3040,10 +3040,7 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
      * exception flow a chained body may raise. A computed step (dispatch_tail_step) runs
      * only its direct successors here, which would otherwise nest inside its dispatch, and leaves
      * the next computed transfer to the enclosing drain, so a chain never nests drains. */
-    if (sr_tail_transfer.pending) {
-        if (drain == SR_DRAIN_CHAIN) sr_tail_drain(s);
-        else sr_tail_drain_segment(s);
-    }
+    if (sr_tail_transfer.pending) sr_tail_drain_within(s, frame_sp, drain == SR_DRAIN_SEGMENT);
     /* A chain that ended out of its frame (sr_tail_note_exit) tells the enclosing drain of a
      * computed step, and an interpreted caller's continuation, which void their restores at
      * or below its release's bound. A whole chain's other callers go on in their own frames
@@ -3077,6 +3074,12 @@ static int dispatch_try_with_boundary(
     const SrGuestInterpCallBoundary *call_boundary,
     int drain) {
     sr_tail_assert_empty("tail-transfer-live-at-dispatch");
+    /* What a transfer hands the code it enters (SrTailHanded), kept here while the yield below runs
+     * other guest threads. A call hands on nothing. */
+    SrTailHanded handed = sr_tail_handed;
+    memset(&sr_tail_handed, 0, sizeof sr_tail_handed);
+    if (handed.target != target || (call_boundary != NULL && !call_boundary->continuation))
+        memset(&handed, 0, sizeof handed);
     /* The per-instruction VFPU fallback below adds no host frame (codegen keeps executing
      * the owning native function), so the stack preflight runs only for transfers that can
      * enter another translated body. */
@@ -3261,6 +3264,8 @@ static int dispatch_try_with_boundary(
             }
         }
     }
+    handed.target = target;
+    sr_tail_handed = handed;
     if (fn) {
         /* TD-27 stale redirect: the registered AOT body was translated from
          * bytes the guest has since overwritten (see src/rt/stale_code.h).
@@ -3286,7 +3291,7 @@ static int dispatch_try_with_boundary(
                     (void*)fn, target, s->r[29],
                     atomic_load_explicit(&sr_timeslice, memory_order_relaxed));
         }
-        dispatch_call_aot(fn, s, target, call_boundary, drain);
+        dispatch_call_aot(fn, s, target, call_boundary, drain, handed.frame_sp);
 
         if (g_prof_enabled && prof_entry) {
             prof_entry->duration_ns += (SDL_GetTicksNS() - start_ns);
@@ -3844,7 +3849,7 @@ SrResumeStatus dispatch_resume_from_host(CpuState *s, const SrResumeFrame *frame
     const SrGuestInterpCallBoundary boundary = {
         .resume_pc = SR_HOST_RETURN_PC, .entry_sp = frames[0].sp, .owes_entry_sp = 1u };
     const uint32_t entry = frames[0].body;
-    dispatch_call_aot(NULL, s, entry, &boundary, SR_DRAIN_CHAIN);
+    dispatch_call_aot(NULL, s, entry, &boundary, SR_DRAIN_CHAIN, 0u);
     if (dispatch_after_aot(s, &boundary, SR_DRAIN_CHAIN) < 0) {
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, entry, SR_HOST_RETURN_PC, 0u);
         fflush(stderr);

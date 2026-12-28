@@ -127,7 +127,9 @@ A callable body that loads `$sp`, or writes it from two registers (#3576, as in
 `addu sp, sp, v1`; an alloca's `subu sp, sp, v0` is not such a write unless `v0` is known to be
 negative, #3858), owns its exit `$sp`,
 so the census leaves it unwrapped: it is not an expected entry, and the report counts it as
-`unwrapped=N`, which also keeps the result `PARTIAL`. A body that moves `$sp` by a register
+`unwrapped=N`, which also keeps the result `PARTIAL`. The same holds for a body that hands on a
+loaded word for another body to move into `$sp` (described under tail transfers), because only the
+other body can tell whether the frame was left. A body that moves `$sp` by a register
 (`addu sp, sp, reg`, or a `subu` of a register known to be negative) keeps the run-time verdict
 described under tail transfers, so its tail
 transfers still carry the restore of an alloca by a negative size.
@@ -915,6 +917,20 @@ in its destination register before the delay slot can read it. Where only some w
 loaded the word, generated code keeps a mark of the loaded registers while the body runs, as the
 interpreter does, and the move is a load only when the way taken loaded it (#5961).
 
+The load and the move may also lie in two bodies: `lw a1, ...; j X`, and `move sp, a1` at X, an
+entry of its own. So a TAIL transfer hands on which registers hold a loaded word
+(`sr_tail_hand_loaded`), and the code it enters starts from those marks (`sr_tail_take_loaded`). A
+call hands nothing on. With the marks comes the end of the live frame: the entry `$sp` that the
+chain gives back. A computed step, and a body that an interpreted caller goes on in, have a chain of
+their own, so they get that end from the chain or the caller around them (`sr_tail_drain_within`).
+The interpreter hands on and takes the marks at every transfer. Generated code does so only in the
+bodies where the build finds such a load and move (`handed_loaded_words` in `tools/codegen.py`): the
+output of every other body is the same as without it, and the LLVM backend leaves those bodies to C.
+The build follows the transfers whose target the code names (`j`, branches, falling through) within
+one image, and a call that returns, for the registers a callee preserves. It does not follow a jump
+through a register, so a word that generated code loaded before such a jump is not marked after it,
+and a move of it there still keeps the restore.
+
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still
 runs at the live SP. An interpreted body entered by a computed step leaves the same way
@@ -931,7 +947,10 @@ Generated code (`_SP_RETURNS`) and the interpreter (`sp_returns_to_frame`) decid
 copy of `$sp` taken on that other stack (`move s2, sp`, `addiu s2, sp, imm`) counts as a loaded
 word, so a move of it into `$sp` after the return leaves the frame again. A body that comes back
 from a higher address still releases: from there neither can tell another stack from a longjmp,
-which ends the frame. A write of `$sp`
+which ends the frame. A body that was handed a loaded word is a piece of a live frame that goes on
+above its entry `$sp`, so it is back anywhere up to that frame's end, from a higher address too. A
+body entered on the other stack knows only its own frame there: when it comes back to a frame that
+an earlier body left, it does not see that return. A write of `$sp`
 from two other registers gets the same verdict as a load. A write that moves `$sp` by a
 register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or above the
 body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its

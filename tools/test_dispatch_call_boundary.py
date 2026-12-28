@@ -1634,9 +1634,15 @@ static void probe_report_interp(void) {
 static size_t g_probe_min = (size_t)-1;
 static unsigned long g_probe_samples;
 static int g_probe_past_window;
+/* What another guest thread may do at a yield: its transfers use the variable that hands on the
+ * marks of loaded words too (SrTailHanded). The dispatcher's yields come here through g_on_yield. */
+static void probe_other_thread(CpuState *s) {
+    (void)s;
+    sr_tail_handed.loaded = 0u;
+}
 void sr_yield(CpuState *s) {
     size_t remaining;
-    (void)s;
+    probe_other_thread(s);
 #ifdef SR_TAIL_DRAIN
     /* Production sr_yield refuses a live tail transfer (#855); so does the probe. */
     sr_tail_assert_empty("tail-transfer-live-at-yield");
@@ -1735,6 +1741,7 @@ int main(int argc, char **argv) {
 #endif
     unsigned long n = argc > 1 ? strtoul(argv[1], NULL, 0) : 0ul;
     atexit(probe_report_interp);
+    g_on_yield = probe_other_thread;
     sr_mem_init();
     /* The loader's job: the interpreter tier executes guest memory, so the image
      * must be there, exactly as the translated bodies were generated from it. The

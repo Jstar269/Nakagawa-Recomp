@@ -386,6 +386,21 @@ class EntrySpTests(unittest.TestCase):
         with self.assertRaisesRegex(P.Unsupported, r"loads \$sp"):
             P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x1100)], {0x1000})
 
+    def test_both_bodies_of_a_split_load_of_sp_stay_in_c(self):
+        # The entry 0x1000 loads the word that the entry 0x1010 moves into $sp. Either one is
+        # lowered in a program without the other.
+        lw_a1, move_sp_a1 = 0x23 << 26 | 4 << 21 | 5 << 16, 5 << 21 | 29 << 11 | 0x21
+        elf = FakeElf({0x1000: lw_a1, 0x1004: 0x02 << 26 | 0x1010 >> 2, 0x1008: NOP, 0x100C: NOP,
+                       0x1010: move_sp_a1, 0x1014: JR_RA, 0x1018: NOP})
+        ranges, known = [(0x1000, 0x101C)], {0x1000, 0x1010}
+        handed = codegen.handed_loaded_words(elf, ranges, known)
+        self.assertEqual(handed, {0x1010: {5}})
+        for entry in sorted(known):
+            with self.subTest(entry=hex(entry)):
+                self.assertTrue(P.plan_function(codegen, elf, entry, ranges, known).steps)
+                with self.assertRaisesRegex(P.Unsupported, r"one step of a \$sp load"):
+                    P.plan_function(codegen, elf, entry, ranges, known, handed=handed)
+
 
 class TransferRuleTests(unittest.TestCase):
     def test_self_jump_inner_jump_and_branch_out_match_the_c_emitter(self):

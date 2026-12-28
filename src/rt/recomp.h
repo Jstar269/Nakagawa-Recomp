@@ -2274,15 +2274,26 @@ static inline void sr_resume_unpark(CpuState *s) {
  * resume PC of a live linked call at exactly that call's entry $sp: that is the call's return,
  * and it ends the drain (sr_aot_return_boundary_capture_tail_return). The direct transfers
  * that follow it used to nest inside that dispatch, so the step drains them itself
- * (sr_tail_drain_segment): exception and ERET flow they raise is handled by the step's own
+ * (sr_tail_drain_within): exception and ERET flow they raise is handled by the step's own
  * dispatch, at the SP the nested model had there. The step hands only the next computed
- * transfer back to the enclosing drain, so native depth stays constant. */
+ * transfer back to the enclosing drain, so native depth stays constant.
+ *
+ * A move of a loaded word into $sp is a load of $sp, and the word may be loaded in one body and
+ * moved in the next (`lw a1, 0x10(t9); j X`, and `move sp, a1` at X). So a transfer hands on
+ * which registers hold one, and the code entered judges its $sp as the body that loaded the word
+ * would have: it starts from these marks, and it is back from another stack anywhere in the live
+ * frame that the chain gives back, not only below its own entry SP. A computed step, and a body
+ * that an interpreted caller goes on in, run chains of their own, which get the end of that frame
+ * from around them (sr_tail_drain_within). The interpreter hands on and takes the marks at every
+ * transfer. A generated body does so only where the build found code that needs them
+ * (handed_loaded_words in tools/codegen.py). */
 typedef struct {
     RecompFn fn;            /* native body of a known target, or NULL to dispatch by address */
     CpuState *state;        /* the CpuState that recorded the transfer */
     uint32_t target;        /* guest target address */
     uint32_t restore_sp;    /* the recording body's entry SP, when it owes the restore */
     uint32_t release_sp;    /* the release's bound: earlier restores at or below it are void */
+    uint32_t loaded;        /* bit r: GPR r holds a loaded word (sr_tail_hand_loaded) */
     uint8_t pending;
     uint8_t has_restore;    /* SR_TAIL_OWES and SR_TAIL_RELEASES */
     uint8_t released;       /* the body just run returned out of its frame (no record) */
@@ -2296,13 +2307,24 @@ typedef struct {
 /* The bound of a load below where $sp was: it leaves every frame. */
 #define SR_TAIL_RELEASES_ALL 0xFFFFFFFFu
 extern SrTailTransfer sr_tail_transfer;    /* defined in guest_interp.c */
+/* What the transfer being entered hands to the code at its target, and to no other. Whoever enters
+ * that code sets it last, and the code takes it before anything else: a yield lets another guest
+ * thread's transfers use the variable. */
+typedef struct {
+    uint32_t target;
+    uint32_t loaded;        /* the transfer's marks */
+    uint32_t frame_sp;      /* where the live frame ends, the SP that the chain gives back, or 0 */
+} SrTailHanded;
+extern SrTailHanded sr_tail_handed;        /* defined in guest_interp.c */
 /* Fatal, named stop for a broken protocol (double record, leaked slot, foreign state). */
 void sr_tail_fatal(const char *what, uint32_t target);
 /* Run every pending transfer to completion, then apply the chain's SP restore. */
 void sr_tail_drain(CpuState *s);
-/* Inside a computed step's dispatch: run the pending direct transfers, stopping at exception
- * flow or at the next computed transfer, which is left for the enclosing drain. */
-void sr_tail_drain_segment(CpuState *s);
+/* The dispatcher's drain, after a body that goes on in a live frame: `frame_sp` is where that frame
+ * ends, as the body's own transfer gave it (SrTailHanded), or 0. With `segment`, inside a computed
+ * step's dispatch, it runs the pending direct transfers and stops at exception flow or at the next
+ * computed transfer, which is left for the enclosing drain. */
+void sr_tail_drain_within(CpuState *s, uint32_t frame_sp, int segment);
 /* One dispatch of a recorded computed target (recomp.c). It drains only that target's direct
  * successors; the enclosing drain loop runs the next computed transfer. */
 void dispatch_tail_step(CpuState *s, uint32_t target);
@@ -2320,6 +2342,19 @@ static inline void sr_tail_record(CpuState *s, uint32_t target, RecompFn fn,
     sr_tail_transfer.has_restore =
         (uint8_t)(verdict & (SR_TAIL_OWES | SR_TAIL_RELEASES));
     sr_tail_transfer.pending = 1u;
+}
+/* Marks the registers that hold a loaded word for the transfer this body records next. */
+static inline void sr_tail_hand_loaded(uint32_t loaded) {
+    sr_tail_transfer.loaded = loaded;
+}
+/* The registers in which the transfer that entered the code at `target` handed it a loaded word;
+ * none when a call entered it. With one, `*frame_sp`, the entry SP, rises to where the live frame
+ * ends. */
+static inline uint32_t sr_tail_take_loaded(uint32_t target, uint32_t *frame_sp) {
+    const uint32_t loaded = sr_tail_handed.target == target ? sr_tail_handed.loaded : 0u;
+    if (loaded != 0u && sr_tail_handed.frame_sp > *frame_sp) *frame_sp = sr_tail_handed.frame_sp;
+    sr_tail_handed.loaded = 0u;
+    return loaded;
 }
 /* The bound of the release a generated body's checked $sp load from `before` to `after` makes
  * (_sp_load_check in tools/codegen.py), given the SP the body named so far, its entry SP or

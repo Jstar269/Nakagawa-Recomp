@@ -1500,6 +1500,74 @@ static void test_interpreter_tail_transfers_remain_untyped(void) {
     sr_exec_span_reset();
 }
 
+/* A transfer hands the loaded words it names to the code at its target and to no other
+ * (SrTailHanded in recomp.h). The body at HANDED_X takes them, into v0, with the end of the live
+ * frame that comes with them, into v1.
+ *
+ * MUTANT: drop the target check of sr_tail_take_loaded, or that of dispatch_try_with_boundary
+ *   -- X gets the words of a transfer to another address. MUTANT: drop that function's
+ *   call_boundary condition -- a call of X gets them. MUTANT: keep them after the drain's step
+ *   -- those that a body did not take are still there. */
+#define HANDED_X     0x00643000u
+#define HANDED_OTHER 0x00643010u
+static void handed_x_body(CpuState *s) {
+    s->r[3] = s->r[29];
+    s->r[2] = sr_tail_take_loaded(HANDED_X, &s->r[3]);
+}
+static void handed_other_body(CpuState *s) { s->r[2] = 0u; }
+
+static void test_a_transfer_hands_loaded_words_to_its_target_alone(void) {
+    const uint32_t words = 1u << 5, entry_sp = INTERP_CALL_STACK - 0x40u;
+    CpuState s;
+    memset(&s, 0, sizeof s);
+    s.pc = PROBE_PC;
+    s.r[29] = entry_sp;
+    s.r[31] = PROBE_RA;
+    sr_exec_span_reset();
+    own_synthetic_aot_word(HANDED_X);
+    own_synthetic_aot_word(HANDED_OTHER);
+    sr_register(HANDED_X, handed_x_body);
+    sr_register(HANDED_OTHER, handed_other_body);
+
+    /* To X by its body and by its address, from a body that owes its entry $sp and from one that
+     * does not. */
+    for (unsigned way = 0u; way < 4u; way++) {
+        const int owes = (way & 1u) != 0u;
+        s.r[29] = entry_sp;
+        s.r[2] = 0u;
+        sr_tail_hand_loaded(words);
+        sr_tail_record(&s, HANDED_X, way < 2u ? handed_x_body : NULL,
+                       owes ? INTERP_CALL_STACK : 0u, owes ? SR_TAIL_OWES : 0u);
+        SR_TAIL_DRAIN(&s);
+        CHECK(s.r[2] == words && s.r[3] == (owes ? INTERP_CALL_STACK : entry_sp),
+              "transfer %u handed on words 0x%08x and the frame's end 0x%08x", way, s.r[2], s.r[3]);
+    }
+
+    /* None is left for a later transfer: taken or not, they end with their own. */
+    s.r[2] = 0xdeadbeefu;
+    sr_tail_record(&s, HANDED_X, handed_x_body, 0u, 0u);
+    SR_TAIL_DRAIN(&s);
+    CHECK(s.r[2] == 0u, "a transfer that names no loaded word handed on 0x%08x", s.r[2]);
+    sr_tail_hand_loaded(words);
+    sr_tail_record(&s, HANDED_OTHER, handed_other_body, 0u, 0u);
+    SR_TAIL_DRAIN(&s);
+    CHECK(sr_tail_handed.loaded == 0u, "words that no code took outlived their transfer");
+
+    /* Nor does other code get them, or a call of X. */
+    sr_tail_handed = (SrTailHanded){ HANDED_OTHER, words, 0u };
+    handed_x_body(&s);
+    CHECK(s.r[2] == 0u, "X took the words of a transfer to another address (0x%08x)", s.r[2]);
+    sr_tail_handed = (SrTailHanded){ HANDED_OTHER, words, 0u };
+    s.r[2] = 0xdeadbeefu;
+    dispatch(&s, HANDED_X);
+    CHECK(s.r[2] == 0u, "the dispatcher gave X the words of another address (0x%08x)", s.r[2]);
+    sr_tail_handed = (SrTailHanded){ HANDED_X, words, 0u };
+    s.r[2] = 0xdeadbeefu;
+    CHECK(dispatch_call_try(&s, HANDED_X, PROBE_RA) >= 0 && s.r[2] == 0u,
+          "a call handed on 0x%08x", s.r[2]);
+    sr_exec_span_reset();
+}
+
 /* A loop in the interpreter is preempted at its backward edge (#5640). The slice is spent by
  * the loop alone, and the stand-in sr_yield does what another thread would: it writes the word
  * the loop waits for. The loop also gives up after LOOP_LIMIT passes, so an interpreter with no
@@ -3412,6 +3480,7 @@ int main(int argc, char **argv) {
     test_interpreter_store_watch_hit_names_its_context();
     test_aot_call_returns_before_native_continuation();
     test_interpreter_tail_transfers_remain_untyped();
+    test_a_transfer_hands_loaded_words_to_its_target_alone();
     test_interpreter_loop_edges_are_yield_points();
     test_interpreter_rejects_unowned_and_invalid_fetches();
     test_nested_call_ra_zero_cannot_return_from_the_interpreter_floor();

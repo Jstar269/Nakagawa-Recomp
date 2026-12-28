@@ -292,8 +292,10 @@ def hst_emission_sites(cg) -> set[int]:
 
 
 def plan_function(cg, elf, start, ranges, known, *, resume_owners=None, resumable=False,
-                  profile=None, dispatch_boundaries=None, options=None) -> FunctionPlan:
-    """The plan of the function at ``start``, from the running codegen module ``cg``."""
+                  profile=None, dispatch_boundaries=None, options=None,
+                  handed=None) -> FunctionPlan:
+    """The plan of the function at ``start``, from the running codegen module ``cg``. ``handed``
+    is codegen.handed_loaded_words' answer for the image."""
     options = cg._options_for_call(options)
     resume_owners = resume_owners or {}
     space = cg.ADDRESS_SPACE
@@ -313,6 +315,9 @@ def plan_function(cg, elf, start, ranges, known, *, resume_owners=None, resumabl
         # (codegen.GUEST_SP_ENTRIES); the C backend owns that contract.
         raise Unsupported("loads $sp or writes it from registers, so its exits leave $sp to the "
                           "guest (kept in C)")
+    if handed and (start in handed or cg._hands_on(elf, insns, labels, continuations, handed)):
+        raise Unsupported("loads one step of a $sp load whose other step is another body's "
+                          "(kept in C)")
     if cg.ENHANCEMENT_SITES and not insns.isdisjoint(cg.ENHANCEMENT_SITES):
         raise Unsupported("enhancement-package rewrite site")
     if cg.ENHANCEMENT_ACE_SITES and not insns.isdisjoint(cg.ENHANCEMENT_ACE_SITES):
