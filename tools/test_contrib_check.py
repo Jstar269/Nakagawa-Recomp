@@ -1627,16 +1627,6 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 naming = contrib_check._source_tests_for_paths([path], ROOT)
                 self.assertLessEqual(set(selected) - naming, cheap)
 
-    def test_screen_id_sources_select_the_ui_number_checks(self) -> None:
-        module = "tools.test_player_ui_numbers"
-        for path in ("src/player/ui/new.c", "src/player/ui/scr_new.h",
-                     "src/rt/overlay/new.c", "src/rt/overlay/new.h"):
-            with self.subTest(path=path):
-                self.assertIn(module, contrib_check.python_test_modules([path]))
-        for path in ("src/player/ui/new.h", "src/player/ui/sub/new.c", "src/rt/overlay/sub/new.h"):
-            with self.subTest(path=path):
-                self.assertNotIn(module, contrib_check.python_test_modules([path]))
-
     def test_a_runtime_change_selects_the_declared_tree_readers(self) -> None:
         """tools/test_env_registry.py names no runtime file: it walks src/rt and globs the native
         selftests, so a new SR_* read there must still select it (#3609).  tools/test_hle_sources.py

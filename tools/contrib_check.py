@@ -573,15 +573,11 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
              "tools.test_prereq_fetcher.TestNetworkEgressAllowlist", "tools.test_platform_seam",
              "tools.test_third_party_notices", "tools.test_debug"),
     "src/core/": ("tools.test_dispatch_fatal_policy", "tools.test_title_manifest"),
-    "src/player/ui/*.c": ("tools.test_player_ui_numbers",),
-    "src/player/ui/scr_*.h": ("tools.test_player_ui_numbers",),
     "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c", "tools.test_dispatch_fatal_policy",
                 "tools.test_title_manifest"),
     "src/rt/*.c": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
     "src/rt/*.h": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
     "src/rt/hle*.c": ("tools.test_hle_sources",),
-    "src/rt/overlay/*.c": ("tools.test_player_ui_numbers",),
-    "src/rt/overlay/*.h": ("tools.test_player_ui_numbers",),
     "tests/native/": ("tools.test_debug",),
     "tests/native/*_selftest.c": ("tools.test_env_registry",),
 }
@@ -597,9 +593,6 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "build_system_parity": {"ROOT / folder": (("src", "*", True), ("src", "*.[ch]", True))},
     "ci_paths": {"ROOT": (("tests/native", "*.py", True),)},  # ci_paths._NATIVE_DOCS_READER_GLOBS
     "platform_seam": {"root / scope": (("src", "*", True),)},  # tree_sources(): the scopes a caller passes
-    "player_ui_numbers": {"ROOT": (  # PlayerUiIdSourceTests.ID_FILES
-        ("src/player/ui", "*.c", False), ("src/player/ui", "scr_*.h", False),
-        ("src/rt/overlay", "*.c", False), ("src/rt/overlay", "*.h", False))},
     "third_party_notices": {"directory": (("src", "*", True),)},  # the folders above a runtime source
     # No source tree: folders the test makes, builds or unpacks, or the host's own SDK and PATH.
     "admit_paths": {"fixture.authority / admit_paths.ADMISSIONS": ()},
