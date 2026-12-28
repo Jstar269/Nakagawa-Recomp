@@ -104,9 +104,8 @@ void player_ui_opening_frame(PlayerOpening *o, NkUi *ui, NkUiScale scale, double
     nk_ui_pages(ui, change, out, in, mark_box(w, h, start), glide, o->level);
 }
 
-static void welcome_line(NkUi *ui, NkUiId id, const char *text, NkUiTypeRole role,
-                         uint32_t color, float size, float w) {
-    NkUiTextStyle style = nk_ui_type(role, color);
+static void welcome_line(NkUi *ui, NkUiId id, const char *text, NkUiTextStyle style,
+                         float size, float w) {
     float tracking = style.letter_spacing / style.size_px;
     style.wrap = false;
     style.size_px = (int)(size / nk_ui_text_scale(ui));
@@ -130,26 +129,30 @@ PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start) 
     nk_ui_shapes(ui, WELCOME_MARK, sizing_fixed(mark.w), sizing_fixed(mark.h), nk_ui_art_n1_mark());
     page.padding_top = (start ? 0.66f : 0.42f) * h - mark.y - mark.h;
     page.gap = h * 0.025f;
+    /* Sizes follow the page up to what a desktop monitor needs. */
     if (nk_ui_begin_container(ui, WELCOME_ID(4u), &page, NULL)) {
         if (start) {
-            welcome_line(ui, WELCOME_ID(5u), NK_UI_STR(SHARED_LAUNCHER_WORDMARK), NK_UI_TYPE_WORDMARK,
-                         theme->paper, fminf(h * 0.09f, w * 0.052f), w);
+            welcome_line(ui, WELCOME_ID(5u), NK_UI_STR(SHARED_LAUNCHER_WORDMARK),
+                         nk_ui_type(NK_UI_TYPE_WORDMARK, theme->paper), fminf(fminf(h * 0.09f, w * 0.052f), 64), w);
         } else {
-            welcome_line(ui, WELCOME_ID(6u), NK_UI_STR(WELCOME_HEADING), NK_UI_TYPE_DISPLAY,
-                         theme->paper, fminf(h * 0.12f, w * 0.07f), w);
-            welcome_line(ui, WELCOME_ID(7u), NK_UI_STR(ABOUT_INTRO), NK_UI_TYPE_BODY_L,
-                         theme->welcome_intro, fminf(h * 0.065f, w * 0.036f), w);
+            NkUiTextStyle heading = nk_ui_type(NK_UI_TYPE_DISPLAY, theme->paper);
+            heading.font = NK_UI_FONT_DISPLAY;
+            heading.letter_spacing = 0;
+            welcome_line(ui, WELCOME_ID(6u), NK_UI_STR(WELCOME_HEADING), heading,
+                         fminf(fminf(h * 0.12f, w * 0.07f), 84), w);
+            welcome_line(ui, WELCOME_ID(7u), NK_UI_STR(ABOUT_INTRO),
+                         nk_ui_type(NK_UI_TYPE_BODY_L, theme->welcome_intro),
+                         fminf(fminf(h * 0.065f, w * 0.036f), 40), w);
             const char *labels[] = {NK_UI_STR(WELCOME_ADD), NK_UI_STR(WELCOME_DEMO), NK_UI_STR(WELCOME_LOOK)};
-            uint32_t flags = NK_UI_BUTTON_LARGE | NK_UI_BUTTON_WELCOME;
+            uint32_t flags = NK_UI_BUTTON_WELCOME;
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_4);
-            row.padding_top = row.padding_bottom = row.padding_left = row.padding_right = NK_UI_SPACE_2;
-            NkUiStyle back = {.fill_rgba = theme->scrim, .corner_radius = NK_UI_RADIUS_TILE};
-            float width = 2 * (row.gap + row.padding_left);
+            row.padding_top = h * 0.045f;
+            float width = 2 * row.gap;
             for (int i = 0; i < 3; i++)
                 width += nk_ui_button_width(ui, labels[i], flags | (i ? 0 : NK_UI_BUTTON_PRIMARY));
             int columns = width > w ? 2 : 3;
             for (int first = 0; first < 3; first += columns) {
-                if (!nk_ui_begin_container(ui, WELCOME_ID_ROW + first, &row, &back)) continue;
+                if (!nk_ui_begin_container(ui, WELCOME_ID_ROW + first, &row, NULL)) continue;
                 for (int i = first; i < first + columns && i < 3; i++) {
                     if (nk_ui_button(ui, WELCOME_ID_CHOICE + i, labels[i],
                                      flags | (i ? 0 : NK_UI_BUTTON_PRIMARY))) {
@@ -158,6 +161,7 @@ PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start) 
                     }
                 }
                 nk_ui_end_container(ui);
+                row.padding_top = 0;
             }
         }
         nk_ui_end_container(ui);

@@ -1159,7 +1159,8 @@ void nk_ui_end_container(NkUi *ui) {
 }
 
 NkUiTypeRole nk_ui_button_role(uint32_t flags) {
-    return (flags & NK_UI_BUTTON_LARGE) != 0u ? NK_UI_TYPE_LABEL_L :
+    return (flags & NK_UI_BUTTON_WELCOME) != 0u ? NK_UI_TYPE_TAB_WIDE :
+           (flags & NK_UI_BUTTON_LARGE) != 0u ? NK_UI_TYPE_LABEL_L :
            (flags & NK_UI_BUTTON_SMALL) != 0u ? NK_UI_TYPE_LABEL_S : NK_UI_TYPE_LABEL;
 }
 
@@ -1173,7 +1174,10 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
     if (ui == NULL || layout == NULL || style == NULL) {
         return;
     }
-    if ((flags & NK_UI_BUTTON_LARGE) != 0u) {
+    if ((flags & NK_UI_BUTTON_WELCOME) != 0u) {
+        height = 64.0f;
+        padding = 30.0f;
+    } else if ((flags & NK_UI_BUTTON_LARGE) != 0u) {
         height = NK_UI_CONTROL_HEIGHT_LARGE;
         padding = ui->bar.compact ? NK_UI_SPACE_3 : primary ? 34.0f : 22.0f;
     } else if ((flags & NK_UI_BUTTON_SMALL) != 0u) {
@@ -1204,8 +1208,9 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
         style->fill_rgba = ui->theme.accent_dark;
         style->border_rgba = ui->theme.accent_dark;
     } else {
-        style->fill_rgba = 0x00000000u;
-        style->border_rgba = flags & NK_UI_BUTTON_WELCOME ? ui->theme.welcome_edge : ui->theme.line_strong;
+        bool welcome = (flags & NK_UI_BUTTON_WELCOME) != 0u;
+        style->fill_rgba = welcome ? ui->theme.scrim : 0x00000000u;
+        style->border_rgba = welcome ? ui->theme.welcome_edge : ui->theme.line_strong;
     }
 }
 
