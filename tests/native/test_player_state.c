@@ -19654,6 +19654,210 @@ static void test_saves_past_the_file_limit(void) {
     printf("PASS: saves: past a backup's file limit, the install or the saves together\n");
 }
 
+#if defined(NK_SAVES_TEST_SEAMS)
+static void saves_test_next_start(void);
+#endif
+
+static bool stick_test_remove_begins(const char *name, bool is_dir, void *ctx) {
+    const char *const *what = (const char *const *)ctx;   /* the folder, and how the names begin */
+    char path[NK_MAX_PATH * 3];
+    if (!is_dir || strncmp(name, what[1], strlen(what[1])) != 0) return true;
+    stick_test_path(path, sizeof(path), what[0], name);
+    assert(nk_platform_remove_tree(path, NULL));
+    return true;
+}
+
+/* Removes the folders in `folder` whose names begin so. */
+static void stick_test_remove_beside(const char *folder, const char *begins) {
+    const char *what[] = {folder, begins};
+    assert(nk_platform_list_dir(folder, stick_test_remove_begins, what));
+}
+
+/* The comment of the archive at zip_path. */
+static bool stick_test_zip_comment_is(const char *zip_path, const char *text) {
+    NkZipReader *reader = NULL;
+    NkZipError err;
+    assert(nk_zip_reader_open_file(&reader, zip_path, &err) == NK_ZIP_OK);
+    const bool same = strcmp(nk_zip_reader_comment(reader), text) == 0;
+    nk_zip_reader_close(reader);
+    return same;
+}
+
+/* #5625 in a game's own folder, which is where its saves are until the first move and always on
+   Android. A data install that is too big for a backup is left out and named there too, and a backup
+   that leaves anything out is restored save by save: the install and a save made since stay where they
+   are. Without one the backup is the whole folder, as before. Failing before: a big install stopped
+   Back up saves, Restore and a replacing Add a save. */
+static void test_saves_own_folder_beside_a_big_install(void) {
+    static const char save[] = "PSP/SAVEDATA/SVA05625S1/DATA.BIN";
+    static const char other[] = "PSP/SAVEDATA/SVA05625S2/DATA.BIN";
+    static const char installed[] = "PSP/GAME/SVA05625INST/DATA.BIN";
+    static const char loose[] = "PSP/COMMON/shared.dat";
+    RemovalFixture f;
+    PlayerApp *app;
+    char whole[NK_MAX_PATH], part[NK_MAX_PATH], kept[NK_MAX_PATH], path[NK_MAX_PATH * 3];
+    char error[NK_MAX_PATH * 2 + 512], expected[256], backups[NK_MAX_PATH], pick[NK_MAX_PATH * 2];
+    char copies[4][NK_MAX_PATH], added[72];
+    size_t total = 0u;
+    removal_fixture_make(&f, "SVA05625");
+    app = removal_test_app(&f, "SVA05625");
+    removal_test_path(path, sizeof(path), f.saves, "SAVE.BIN", NULL, NULL);
+    assert(nk_remove_utf8(path) == 0);
+    assert(player_app_saves_place(NULL) == PLAYER_SAVES_OLD_FOLDER);
+    assert(player_app_save_backup_folder(&app->games[0], backups, sizeof(backups)));
+    stick_test_file(f.saves, save, "first");
+    stick_test_file(f.saves, loose, "a file of its own");
+    stick_test_file(f.saves, installed, "small install");
+
+    /* What fits is the whole folder, without a word about it. */
+    assert(player_app_back_up_saves(app, 0, "20261228-120000", PLAYER_SAVE_BACKUP_MANUAL, whole,
+                                    sizeof(whole), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(error[0] == '\0' && stick_test_zip_text(whole, installed, "small install") &&
+           stick_test_zip_comment_is(whole, ""));
+
+    stick_test_big_file(f.saves, installed);
+    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, "PSP/GAME/SVA05625INST",
+                           expected, sizeof(expected));
+    PlayerSavesResult result = player_app_back_up_saves(
+        app, 0, "20261228-120100", PLAYER_SAVE_BACKUP_MANUAL, part, sizeof(part), error, sizeof(error));
+    if (result != PLAYER_SAVES_DONE) fprintf(stderr, "own folder: %s\n", error);
+    assert(result == PLAYER_SAVES_DONE && strcmp(error, expected) == 0);
+    assert(stick_test_zip_text(part, save, "first") && stick_test_zip_text(part, loose, "a file of its own"));
+    assert(stick_test_zip_count(part, "PSP/GAME") == 0u &&
+           stick_test_zip_comment_is(part, "nakagawa-units\n"));
+
+    /* Restore from it: the save goes back, and the install and a later save stay. */
+    stick_test_file(f.saves, save, "second");
+    stick_test_file(f.saves, other, "made later");
+    result = player_app_restore_saves(app, 0, part, "20261228-120200", kept, sizeof(kept), error,
+                                      sizeof(error));
+    if (result != PLAYER_SAVES_DONE) fprintf(stderr, "own folder restore: %s\n", error);
+    assert(result == PLAYER_SAVES_DONE && error[0] == '\0');
+    assert(stick_test_has_text(f.saves, save, "first") && stick_test_has_text(f.saves, other, "made later"));
+    assert(!stick_test_missing(f.saves, installed));
+    /* What it replaced is beside the folder, and the page lists it. */
+    assert(strstr(kept, "SVA05625-aside-20261228-120200") != NULL &&
+           stick_test_has_text(kept, save, "second") && stick_test_missing(kept, "PSP/GAME") &&
+           stick_test_missing(kept, other));
+    assert(player_app_list_kept_copies(app, 0, copies, 4u, &total) == 1u && total == 1u &&
+           strcmp(copies[0], "SVA05625-aside-20261228-120200/PSP/SAVEDATA/SVA05625S1") == 0);
+
+#if defined(NK_SAVES_TEST_SEAMS)
+    /* Cut off at each rename, and then one that fails: each save is there at the next start. */
+    stick_test_path(path, sizeof(path), f.saves_root, ".nakagawa-save-swap");
+    unsigned stop = 1u, aside = 0u;
+    for (;; ++stop) {
+        char stamp[16];
+        assert(stop < 20u);
+        snprintf(stamp, sizeof(stamp), "20261228-13%02u00", stop);
+        stick_test_file(f.saves, save, "second");
+        player_saves_test_stop_at_rename(stop);
+        result = player_app_restore_saves(app, 0, part, stamp, kept, sizeof(kept), error, sizeof(error));
+        player_saves_test_stop_at_rename(0u);
+        if (result == PLAYER_SAVES_DONE) break;
+        aside += stick_test_missing(f.saves, save) || stick_test_missing(f.saves, loose);
+        saves_test_next_start();
+        assert(nk_platform_path_missing(path));
+        assert(stick_test_has_text(f.saves, save, "first") || stick_test_has_text(f.saves, save, "second"));
+        assert(stick_test_has_text(f.saves, loose, "a file of its own") &&
+               stick_test_has_text(f.saves, other, "made later") &&
+               !stick_test_missing(f.saves, installed));
+    }
+    assert(aside == 2u && stick_test_has_text(f.saves, save, "first"));
+    stick_test_file(f.saves, save, "second");
+    player_saves_test_fail_rename(4u);   /* the backup's name, the loose file twice, then the save */
+    assert(player_app_restore_saves(app, 0, part, "20261228-122100", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    snprintf(expected, sizeof(expected), " " NK_UI_STR(ADAPTER_SAVES_RESTORE_STOPPED_KEPT_FORMAT), "saves",
+             "SVA05625-aside-20261228-122100", loose);
+    if (!strstr(error, expected)) fprintf(stderr, "own folder stopped: %s\n", error);
+    assert(strstr(error, expected) != NULL && strstr(error, "Kept copies") == NULL &&
+           stick_test_has_text(f.saves, save, "second"));
+#endif
+
+    /* A backup of the whole folder replaces it whole, as before, and the big install does not stop it:
+       it is in the folder kept beside. */
+    assert(player_app_restore_saves(app, 0, whole, "20261228-122200", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(f.saves, installed, "small install") &&
+           stick_test_missing(f.saves, other) && !stick_test_missing(kept, installed) &&
+           stick_test_has_text(kept, other, "made later"));
+
+    /* A folder where the backup has a file: nothing is moved. */
+    stick_test_path(path, sizeof(path), f.saves, loose);
+    assert(nk_remove_utf8(path) == 0);
+    stick_test_file(path, "IN.DAT", "in a folder");
+    assert(player_app_restore_saves(app, 0, part, "20261228-122230", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strcmp(error, "The restored saves could not be put in place: PSP/COMMON/shared.dat. Your saves "
+                         "are as they were.") == 0);
+    assert(stick_test_has_text(path, "IN.DAT", "in a folder") && nk_platform_remove_tree(path, NULL));
+
+    /* Add a save that replaces one needs a backup of that one, and no more. */
+    stick_test_big_file(f.saves, installed);
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "own-pick-5625/SVA05625S1");
+    stick_test_sfo(pick, "PARAM.SFO");
+    stick_test_file(pick, "DATA.BIN", "added");
+    stick_test_sfo(f.saves, "PSP/SAVEDATA/SVA05625S1/PARAM.SFO");
+    assert(player_app_add_save(app, 0, pick, true, false, "20261228-122300", added, sizeof(added), error,
+                               sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(f.saves, save, "added") && !stick_test_missing(f.saves, installed));
+    stick_test_path(path, sizeof(path), backups, "SVA05625-saves-20261228-122300-before-add.zip");
+    assert(stick_test_zip_text(path, save, "first") && stick_test_zip_count(path, "PSP/GAME") == 0u);
+
+    /* An added save that would replace a folder too big for a backup is refused: that folder would be
+       deleted. This one is an install beside the saves, told by the game's disc image. */
+    {
+        static const IsoInstallFile files[] = {{"DATA.BDL", (uint32_t)NK_ZIP_MAX_TOTAL_BYTES + 1u}};
+        static const char beside[] = "PSP/SAVEDATA/SVA05625GAMEDATA";
+        write_iso_with_fixture_eboot(f.iso, NULL, 0u, 0u);
+        write_iso_install_folder(f.iso, files, 1u);
+        assert(strcmp(app->games[0].iso_path, f.iso) == 0);
+        stick_test_big_file(f.saves, "PSP/SAVEDATA/SVA05625GAMEDATA/DATA.BDL");
+        stick_test_sfo(f.saves, "PSP/SAVEDATA/SVA05625GAMEDATA/PARAM.SFO");
+        stick_test_path(pick, sizeof(pick), native_test_get_root(), "own-pick-5625/SVA05625GAMEDATA");
+        stick_test_sfo(pick, "PARAM.SFO");
+        stick_test_file(pick, "DATA.BIN", "a save of that name");
+        assert(player_app_add_save(app, 0, pick, true, false, "20261228-122330", added, sizeof(added),
+                                   error, sizeof(error)) == PLAYER_SAVES_FAILED);
+        player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, beside, expected,
+                               sizeof(expected));
+        assert(strstr(error, "was not replaced.") != NULL && strstr(error, expected) != NULL);
+        assert(!stick_test_missing(f.saves, "PSP/SAVEDATA/SVA05625GAMEDATA/DATA.BDL") &&
+               stick_test_missing(f.saves, "PSP/SAVEDATA/SVA05625GAMEDATA/DATA.BIN"));
+        assert(saves_test_entries_containing(backups, "20261228-122330") == 0u);
+    }
+
+    /* Only a folder too big for a backup: none is made, and it is named. A restore may go on, since it
+       stays where it is. */
+    stick_test_path(path, sizeof(path), f.saves, "PSP/SAVEDATA");
+    assert(nk_platform_remove_tree(path, NULL));
+    stick_test_path(path, sizeof(path), f.saves, "PSP/COMMON");
+    assert(nk_platform_remove_tree(path, NULL));
+    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, "PSP/GAME/SVA05625INST",
+                           expected, sizeof(expected));
+    assert(player_app_back_up_saves(app, 0, "20261228-122400", PLAYER_SAVE_BACKUP_MANUAL, path,
+                                    sizeof(path), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strcmp(error, expected) == 0 && path[0] == '\0');
+    assert(player_app_restore_saves(app, 0, part, "20261228-122500", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(f.saves, save, "first") && !stick_test_missing(f.saves, installed) &&
+           kept[0] == '\0');
+
+    /* A removal still needs a backup of all it deletes, or the player's word (#5807). */
+    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+    assert(app->remove_ask.why == PLAYER_NO_BACKUP_TOO_BIG && !stick_test_missing(f.saves, installed) &&
+           stick_test_has_text(f.saves, save, "first"));
+
+    assert(nk_platform_remove_tree(f.saves, NULL));
+    stick_test_remove_beside(f.saves_root, "SVA05625-");
+    stick_test_remove_beside(f.saves_root, ".SVA05625-");   /* no worker, so no record of these */
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: saves: a game's own folder with a big install is backed up and restored\n");
+}
+
 /* #5716 review: on Android the stick is in the app's private storage, so no sentence asks for a
    folder there to be deleted, moved or copied, and the drive is "this device". */
 static void test_saves_room_text_by_host(void) {
@@ -21828,206 +22032,6 @@ static void saves_test_next_start(void) {
 static void saves_test_write_record(const char *marker, const char *text) {
     FILE *file = nk_fopen_utf8(marker, "wb");
     assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
-}
-
-static bool stick_test_remove_begins(const char *name, bool is_dir, void *ctx) {
-    const char *const *what = (const char *const *)ctx;   /* the folder, and how the names begin */
-    char path[NK_MAX_PATH * 3];
-    if (!is_dir || strncmp(name, what[1], strlen(what[1])) != 0) return true;
-    stick_test_path(path, sizeof(path), what[0], name);
-    assert(nk_platform_remove_tree(path, NULL));
-    return true;
-}
-
-/* Removes the folders in `folder` whose names begin so. */
-static void stick_test_remove_beside(const char *folder, const char *begins) {
-    const char *what[] = {folder, begins};
-    assert(nk_platform_list_dir(folder, stick_test_remove_begins, what));
-}
-
-/* The comment of the archive at zip_path. */
-static bool stick_test_zip_comment_is(const char *zip_path, const char *text) {
-    NkZipReader *reader = NULL;
-    NkZipError err;
-    assert(nk_zip_reader_open_file(&reader, zip_path, &err) == NK_ZIP_OK);
-    const bool same = strcmp(nk_zip_reader_comment(reader), text) == 0;
-    nk_zip_reader_close(reader);
-    return same;
-}
-
-/* #5625 in a game's own folder, which is where its saves are until the first move and always on
-   Android. A data install that is too big for a backup is left out and named there too, and a backup
-   that leaves anything out is restored save by save: the install and a save made since stay where they
-   are. Without one the backup is the whole folder, as before. Failing before: a big install stopped
-   Back up saves, Restore and a replacing Add a save. */
-static void test_saves_own_folder_beside_a_big_install(void) {
-    static const char save[] = "PSP/SAVEDATA/SVA05625S1/DATA.BIN";
-    static const char other[] = "PSP/SAVEDATA/SVA05625S2/DATA.BIN";
-    static const char installed[] = "PSP/GAME/SVA05625INST/DATA.BIN";
-    static const char loose[] = "PSP/COMMON/shared.dat";
-    RemovalFixture f;
-    PlayerApp *app;
-    char whole[NK_MAX_PATH], part[NK_MAX_PATH], kept[NK_MAX_PATH], path[NK_MAX_PATH * 3];
-    char error[NK_MAX_PATH * 2 + 512], expected[256], backups[NK_MAX_PATH], pick[NK_MAX_PATH * 2];
-    char copies[4][NK_MAX_PATH], added[72];
-    size_t total = 0u;
-    removal_fixture_make(&f, "SVA05625");
-    app = removal_test_app(&f, "SVA05625");
-    removal_test_path(path, sizeof(path), f.saves, "SAVE.BIN", NULL, NULL);
-    assert(nk_remove_utf8(path) == 0);
-    assert(player_app_saves_place(NULL) == PLAYER_SAVES_OLD_FOLDER);
-    assert(player_app_save_backup_folder(&app->games[0], backups, sizeof(backups)));
-    stick_test_file(f.saves, save, "first");
-    stick_test_file(f.saves, loose, "a file of its own");
-    stick_test_file(f.saves, installed, "small install");
-
-    /* What fits is the whole folder, without a word about it. */
-    assert(player_app_back_up_saves(app, 0, "20261228-120000", PLAYER_SAVE_BACKUP_MANUAL, whole,
-                                    sizeof(whole), error, sizeof(error)) == PLAYER_SAVES_DONE);
-    assert(error[0] == '\0' && stick_test_zip_text(whole, installed, "small install") &&
-           stick_test_zip_comment_is(whole, ""));
-
-    stick_test_big_file(f.saves, installed);
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, "PSP/GAME/SVA05625INST",
-                           expected, sizeof(expected));
-    PlayerSavesResult result = player_app_back_up_saves(
-        app, 0, "20261228-120100", PLAYER_SAVE_BACKUP_MANUAL, part, sizeof(part), error, sizeof(error));
-    if (result != PLAYER_SAVES_DONE) fprintf(stderr, "own folder: %s\n", error);
-    assert(result == PLAYER_SAVES_DONE && strcmp(error, expected) == 0);
-    assert(stick_test_zip_text(part, save, "first") && stick_test_zip_text(part, loose, "a file of its own"));
-    assert(stick_test_zip_count(part, "PSP/GAME") == 0u &&
-           stick_test_zip_comment_is(part, "nakagawa-units\n"));
-
-    /* Restore from it: the save goes back, and the install and a later save stay. */
-    stick_test_file(f.saves, save, "second");
-    stick_test_file(f.saves, other, "made later");
-    result = player_app_restore_saves(app, 0, part, "20261228-120200", kept, sizeof(kept), error,
-                                      sizeof(error));
-    if (result != PLAYER_SAVES_DONE) fprintf(stderr, "own folder restore: %s\n", error);
-    assert(result == PLAYER_SAVES_DONE && error[0] == '\0');
-    assert(stick_test_has_text(f.saves, save, "first") && stick_test_has_text(f.saves, other, "made later"));
-    assert(!stick_test_missing(f.saves, installed));
-    /* What it replaced is beside the folder, and the page lists it. */
-    assert(strstr(kept, "SVA05625-aside-20261228-120200") != NULL &&
-           stick_test_has_text(kept, save, "second") && stick_test_missing(kept, "PSP/GAME") &&
-           stick_test_missing(kept, other));
-    assert(player_app_list_kept_copies(app, 0, copies, 4u, &total) == 1u && total == 1u &&
-           strcmp(copies[0], "SVA05625-aside-20261228-120200/PSP/SAVEDATA/SVA05625S1") == 0);
-
-#if defined(NK_SAVES_TEST_SEAMS)
-    /* Cut off at each rename, and then one that fails: each save is there at the next start. */
-    stick_test_path(path, sizeof(path), f.saves_root, ".nakagawa-save-swap");
-    unsigned stop = 1u, aside = 0u;
-    for (;; ++stop) {
-        char stamp[16];
-        assert(stop < 20u);
-        snprintf(stamp, sizeof(stamp), "20261228-13%02u00", stop);
-        stick_test_file(f.saves, save, "second");
-        player_saves_test_stop_at_rename(stop);
-        result = player_app_restore_saves(app, 0, part, stamp, kept, sizeof(kept), error, sizeof(error));
-        player_saves_test_stop_at_rename(0u);
-        if (result == PLAYER_SAVES_DONE) break;
-        aside += stick_test_missing(f.saves, save) || stick_test_missing(f.saves, loose);
-        saves_test_next_start();
-        assert(nk_platform_path_missing(path));
-        assert(stick_test_has_text(f.saves, save, "first") || stick_test_has_text(f.saves, save, "second"));
-        assert(stick_test_has_text(f.saves, loose, "a file of its own") &&
-               stick_test_has_text(f.saves, other, "made later") &&
-               !stick_test_missing(f.saves, installed));
-    }
-    assert(aside == 2u && stick_test_has_text(f.saves, save, "first"));
-    stick_test_file(f.saves, save, "second");
-    player_saves_test_fail_rename(4u);   /* the backup's name, the loose file twice, then the save */
-    assert(player_app_restore_saves(app, 0, part, "20261228-122100", kept, sizeof(kept), error,
-                                    sizeof(error)) == PLAYER_SAVES_FAILED);
-    player_saves_test_fail_rename(0u);
-    snprintf(expected, sizeof(expected), " " NK_UI_STR(ADAPTER_SAVES_RESTORE_STOPPED_KEPT_FORMAT), "saves",
-             "SVA05625-aside-20261228-122100", loose);
-    if (!strstr(error, expected)) fprintf(stderr, "own folder stopped: %s\n", error);
-    assert(strstr(error, expected) != NULL && strstr(error, "Kept copies") == NULL &&
-           stick_test_has_text(f.saves, save, "second"));
-#endif
-
-    /* A backup of the whole folder replaces it whole, as before, and the big install does not stop it:
-       it is in the folder kept beside. */
-    assert(player_app_restore_saves(app, 0, whole, "20261228-122200", kept, sizeof(kept), error,
-                                    sizeof(error)) == PLAYER_SAVES_DONE);
-    assert(stick_test_has_text(f.saves, installed, "small install") &&
-           stick_test_missing(f.saves, other) && !stick_test_missing(kept, installed) &&
-           stick_test_has_text(kept, other, "made later"));
-
-    /* A folder where the backup has a file: nothing is moved. */
-    stick_test_path(path, sizeof(path), f.saves, loose);
-    assert(nk_remove_utf8(path) == 0);
-    stick_test_file(path, "IN.DAT", "in a folder");
-    assert(player_app_restore_saves(app, 0, part, "20261228-122230", kept, sizeof(kept), error,
-                                    sizeof(error)) == PLAYER_SAVES_FAILED);
-    assert(strcmp(error, "The restored saves could not be put in place: PSP/COMMON/shared.dat. Your saves "
-                         "are as they were.") == 0);
-    assert(stick_test_has_text(path, "IN.DAT", "in a folder") && nk_platform_remove_tree(path, NULL));
-
-    /* Add a save that replaces one needs a backup of that one, and no more. */
-    stick_test_big_file(f.saves, installed);
-    stick_test_path(pick, sizeof(pick), native_test_get_root(), "own-pick-5625/SVA05625S1");
-    stick_test_sfo(pick, "PARAM.SFO");
-    stick_test_file(pick, "DATA.BIN", "added");
-    stick_test_sfo(f.saves, "PSP/SAVEDATA/SVA05625S1/PARAM.SFO");
-    assert(player_app_add_save(app, 0, pick, true, false, "20261228-122300", added, sizeof(added), error,
-                               sizeof(error)) == PLAYER_SAVES_DONE);
-    assert(stick_test_has_text(f.saves, save, "added") && !stick_test_missing(f.saves, installed));
-    stick_test_path(path, sizeof(path), backups, "SVA05625-saves-20261228-122300-before-add.zip");
-    assert(stick_test_zip_text(path, save, "first") && stick_test_zip_count(path, "PSP/GAME") == 0u);
-
-    /* An added save that would replace a folder too big for a backup is refused: that folder would be
-       deleted. This one is an install beside the saves, told by the game's disc image. */
-    {
-        static const IsoInstallFile files[] = {{"DATA.BDL", (uint32_t)NK_ZIP_MAX_TOTAL_BYTES + 1u}};
-        static const char beside[] = "PSP/SAVEDATA/SVA05625GAMEDATA";
-        write_iso_with_fixture_eboot(f.iso, NULL, 0u, 0u);
-        write_iso_install_folder(f.iso, files, 1u);
-        assert(strcmp(app->games[0].iso_path, f.iso) == 0);
-        stick_test_big_file(f.saves, "PSP/SAVEDATA/SVA05625GAMEDATA/DATA.BDL");
-        stick_test_sfo(f.saves, "PSP/SAVEDATA/SVA05625GAMEDATA/PARAM.SFO");
-        stick_test_path(pick, sizeof(pick), native_test_get_root(), "own-pick-5625/SVA05625GAMEDATA");
-        stick_test_sfo(pick, "PARAM.SFO");
-        stick_test_file(pick, "DATA.BIN", "a save of that name");
-        assert(player_app_add_save(app, 0, pick, true, false, "20261228-122330", added, sizeof(added),
-                                   error, sizeof(error)) == PLAYER_SAVES_FAILED);
-        player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, beside, expected,
-                               sizeof(expected));
-        assert(strstr(error, "was not replaced.") != NULL && strstr(error, expected) != NULL);
-        assert(!stick_test_missing(f.saves, "PSP/SAVEDATA/SVA05625GAMEDATA/DATA.BDL") &&
-               stick_test_missing(f.saves, "PSP/SAVEDATA/SVA05625GAMEDATA/DATA.BIN"));
-        assert(saves_test_entries_containing(backups, "20261228-122330") == 0u);
-    }
-
-    /* Only a folder too big for a backup: none is made, and it is named. A restore may go on, since it
-       stays where it is. */
-    stick_test_path(path, sizeof(path), f.saves, "PSP/SAVEDATA");
-    assert(nk_platform_remove_tree(path, NULL));
-    stick_test_path(path, sizeof(path), f.saves, "PSP/COMMON");
-    assert(nk_platform_remove_tree(path, NULL));
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, "PSP/GAME/SVA05625INST",
-                           expected, sizeof(expected));
-    assert(player_app_back_up_saves(app, 0, "20261228-122400", PLAYER_SAVE_BACKUP_MANUAL, path,
-                                    sizeof(path), error, sizeof(error)) == PLAYER_SAVES_FAILED);
-    assert(strcmp(error, expected) == 0 && path[0] == '\0');
-    assert(player_app_restore_saves(app, 0, part, "20261228-122500", kept, sizeof(kept), error,
-                                    sizeof(error)) == PLAYER_SAVES_DONE);
-    assert(stick_test_has_text(f.saves, save, "first") && !stick_test_missing(f.saves, installed) &&
-           kept[0] == '\0');
-
-    /* A removal still needs a backup of all it deletes, or the player's word (#5807). */
-    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
-    assert(app->remove_ask.why == PLAYER_NO_BACKUP_TOO_BIG && !stick_test_missing(f.saves, installed) &&
-           stick_test_has_text(f.saves, save, "first"));
-
-    assert(nk_platform_remove_tree(f.saves, NULL));
-    stick_test_remove_beside(f.saves_root, "SVA05625-");
-    stick_test_remove_beside(f.saves_root, ".SVA05625-");   /* no worker, so no record of these */
-    remove(app->library.library_path);
-    free(app);
-    printf("PASS: saves: a game's own folder with a big install is backed up and restored\n");
 }
 
 /* #4947: Nakagawa or the PC stops while a removal has a save aside, in the try before anything is
