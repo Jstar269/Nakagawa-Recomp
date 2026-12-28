@@ -3225,6 +3225,22 @@ _register_campaign_probe("scratch-costs", "PSP-CPU-COSTS-002", SCRATCH_COSTS_ROW
 _register_campaign_probe("wait-kinds", "PSP-WAIT-KINDS-001", WAIT_KINDS_ROWS)
 _register_campaign_probe("cpu-loops", "PSP-CPU-COSTS-003", _costs_rows(CPU_LOOPS_CELLS))
 
+# io-times (299, probe_hle_issues.c): #6092, in hle_run's order; the rows of times, then the others with their words.
+IO_TIMES_READS = (
+    "read-512", "read-2048", "read-4096", "read-16384", "read-32768", "read-65536", "read-131072", "read-262144",
+    "random-512", "random-4096", "random-32768", "random-65536", "same-512", "same-4096", "odd-place-2048",
+    "odd-place-65536", "odd-buffer-2048", "odd-buffer-65536", "flash-512", "flash-4096", "flash-65536",
+    "flash-random-4096",
+)
+IO_TIMES_CALLS = ("call-open", "call-lseek", "call-close", "call-getstat", "call-open-missing", "async-call-65536",
+                  "async-done-65536")
+_register_campaign_probe(
+    "io-times", "PSP-IO-TIMES-001",
+    {"card": 8, **dict.fromkeys(("write-open", "write-4096", "write-16384", "write-65536", "write-close"), 8),
+     **dict.fromkeys(IO_TIMES_READS + IO_TIMES_CALLS, 8), "share": 4, "wait-state": 9, "two-readers": 7,
+     "clock-333": 3, "read-333-4096": 8, "read-333-65536": 8, "clock-restored": 3, "remove": 3},
+)
+
 # hle-font-calls (250) and hle-font-faults (251), probe_hle_measure.c: the eight sceLibFont calls of #6094,
 # asked of a game's font library. A row has as many words as its kind: an open 9, a code 6, a font's
 # or a character's info 9, an image 10. font-hangs counts the groups that never came back.
@@ -4977,7 +4993,7 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
                                    "hle-io-open-cells", "cpu-edges", "cpu-costs", "thread-costs",
-                                   "scratch-costs", "wait-kinds", "cpu-loops", "hle-font-calls",
+                                   "scratch-costs", "wait-kinds", "cpu-loops", "io-times", "hle-font-calls",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",

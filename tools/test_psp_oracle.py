@@ -4071,6 +4071,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
                          | {218, 219, 220, 221, 222, 223, 224, 225, 226, 295, 297}
+                         | {299}
                          | {235}
                          | {250, 251},
                          set(ids))
@@ -10444,7 +10445,7 @@ class HleIssuesProbeTests(unittest.TestCase):
     def test_pass_only_cases_reject_fail_and_skip_rows(self) -> None:
         helper = HleMeasureProbeTests("test_case_ids_are_registered_once_and_match_the_families")
         for case in ("hle-io-seek", "hle-io-seek-edges", "hle-io-open-cells", "cpu-edges", "cpu-costs",
-                     "thread-costs", "scratch-costs", "wait-kinds", "cpu-loops", "hle-nickname-limit", "hle-self-stop-unload", "vfpu-quad-wb"):
+                     "thread-costs", "scratch-costs", "wait-kinds", "cpu-loops", "io-times", "hle-nickname-limit", "hle-self-stop-unload", "vfpu-quad-wb"):
             spec, counts = CAMPAIGN_PROBE_CASES[case]
             clean = helper._stream(case)
             self.assertTrue(parse_campaign_probe_output(helper._body(clean), case).complete)
@@ -19045,6 +19046,59 @@ class CpuEdgesProbeTests(unittest.TestCase):
                          [row for row in rows if row.startswith("llsc-")])
 
 
+class IoTimesProbeTests(unittest.TestCase):
+    """CASE=io-times (299, PSP-IO-TIMES-001) in probe_hle_issues.c (#6092)."""
+
+    makefile: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        probe = probe_source(fixture / "probe_hle_issues.c")
+        assert "#define HLE_CASE_IO_TIMES 299\n" in probe
+        assert ('#define HLE_CAMPAIGN_ID "io-times"\n#define HLE_TEST_ID "PSP-IO-TIMES-001"\n'
+                '#define HLE_LOG "host0:/io_times_log.txt"') in probe
+        start = probe.index("#if PSP_ORACLE_CASE == HLE_CASE_IO_TIMES\n\n")
+        cls.section = _c_code(probe[start:probe.index("#endif /* HLE_CASE_IO_TIMES */", start)])
+
+    def test_rows_are_the_probes_cells(self) -> None:
+        reads = re.findall(r'\{"([a-z0-9-]+)", IO_F(?:ILE|LASH), (\d+)u, IO_\w+\}', self.section)
+        self.assertEqual(tuple(name for name, _ in reads[:-2]), parse_golden.IO_TIMES_READS)
+        for name, size in reads:
+            self.assertTrue(name.endswith(f"-{size}"), name)
+        rows = CAMPAIGN_PROBE_CASES["io-times"][0].semantic_cases
+        self.assertEqual(len(rows), 43)
+        for name in rows:
+            self.assertEqual(self.section.count(f'"{name}"'), 2 if name in {"card", "share", "wait-state", "two-readers",
+                                                                            "remove"} else 1, name)
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("io-times"), "io-times").complete)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "io-times").name, "io_times_log.txt")
+
+    def test_it_writes_one_file_of_its_own_and_removes_it(self) -> None:
+        self.assertEqual(set(re.findall(r'"([a-z]+0:[^"]*)"', self.section)),
+                         {"ms0:/NKIOTIME.BIN", "ms0:/NKIOTIM0.BIN", "flash0:/font/ltn0.pgf", "ms0:"})
+        self.assertEqual(re.findall(r"sceIoRemove\((\w+)\)", self.section), ["IO_FILE"])
+        opened = re.findall(r"sceIoOpen\(([\w>-]+), ([^,]+), 0\d*\)", self.section)
+        self.assertEqual([path for path, flags in opened if flags != "PSP_O_RDONLY"], ["IO_FILE"])
+        self.assertEqual(len(opened), self.section.count("sceIoOpen("))
+        run = _c_function_bodies(self.section)["hle_run"]
+        order = [run.index(part) for part in ("sceIoGetstat(IO_FILE", "refused-file-exists", "io_writes()",
+                                              'io_clock("clock-restored", cpu, bus)', "sceIoRemove(IO_FILE)")]
+        self.assertEqual(order, sorted(order))
+
+    def test_only_user_mode_and_bounded_waits(self) -> None:
+        self.assertNotRegex(self.section, r"kuKernelCall|CpuSuspendIntr|\bmfc0\b|\bmtc0\b|\bcache\b")
+        self.assertEqual(re.findall(r"\bwhile \((.*?)\) ", self.section), ["!s_io_stop"])
+        self.assertIn("else ifeq ($(CASE),io-times)\nCASE_ID = 299\n", self.makefile)
+        gate = self.makefile.split("ifeq ($(CASE),io-times)\nLIBS", 1)[1].split("\nendif\n", 1)[0]
+        self.assertEqual([lib.split("=")[0] for lib in re.findall(r"--exact-library (\S+)", gate)],
+                         ["scePower", "IoFileMgrForUser"])
+        self.assertEqual(sorted(re.findall(r"--forbid-library (\w+)", gate)),
+                         ["InterruptManager", "KUBridge", "SystemCtrlForUser", "sceReg"])
+
+
 class CpuLoopsProbeTests(unittest.TestCase):
     """CASE=cpu-loops (248, PSP-CPU-COSTS-003) in probe_hle_issues.c (#6092)."""
 
@@ -24885,6 +24939,7 @@ class Record20261015Tests(unittest.TestCase):
             ("scratch-costs", "PSP-CPU-COSTS-002", "NOT_RUN"),
             ("wait-kinds", "PSP-WAIT-KINDS-001", "MEASURED"),
             ("cpu-loops", "PSP-CPU-COSTS-003", "NOT_RUN"),
+            ("io-times", "PSP-IO-TIMES-001", "NOT_RUN"),
             ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "NOT_RUN"),
             ("hle-font-faults", "PSP-HLE-FONT-CALLS-002", "CAPTURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),

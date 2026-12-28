@@ -10970,6 +10970,22 @@
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
     },
     {
+      "id": "PSP-IO-TIMES-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 299. How long the Memory Stick and the flash take to answer reads, writes and the other file calls, and what other threads can do meanwhile. No run is recorded.",
+      "group": "io",
+      "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
+      "prx": "io_times.prx",
+      "apis": ["sceIoOpen", "sceIoClose", "sceIoRead", "sceIoWrite", "sceIoLseek32", "sceIoGetstat", "sceIoRemove", "sceIoReadAsync", "sceIoWaitAsync", "sceIoDevctl", "sceKernelReferThreadStatus", "scePowerSetClockFrequency"],
+      "diagnostic_case_ids": ["io-times"],
+      "case_ids": ["card", "write-open", "write-4096", "write-16384", "write-65536", "write-close", "read-512", "read-2048", "read-4096", "read-16384", "read-32768", "read-65536", "read-131072", "read-262144", "random-512", "random-4096", "random-32768", "random-65536", "same-512", "same-4096", "odd-place-2048", "odd-place-65536", "odd-buffer-2048", "odd-buffer-65536", "flash-512", "flash-4096", "flash-65536", "flash-random-4096", "call-open", "call-lseek", "call-close", "call-getstat", "call-open-missing", "async-call-65536", "async-done-65536", "share", "wait-state", "two-readers", "clock-333", "read-333-4096", "read-333-65536", "clock-restored", "remove"],
+      "invariant": "Fixed-shape records of times; user mode only; one file of its own on the Memory Stick, refused when it is there already and removed at the end; flash0: is only read; the clocks are put back.",
+      "issues": [6092],
+      "risk": "low; writes 2 MiB to one file of its own on the Memory Stick and removes it, reads one font file of the flash",
+      "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+    },
+    {
       "id": "PSP-CPU-COSTS-003",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
