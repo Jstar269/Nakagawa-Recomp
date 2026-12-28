@@ -2220,8 +2220,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_UPDATE_INSTALL_UNSUPPORTED_BODY "Nakagawa can't install updates on this device yet."
 /* Install on Android (#5102): the system installer's answers. */
 #define NK_UI_EN_UPDATE_INSTALL_PERMISSION_TITLE "Allow installs first"
-#define NK_UI_EN_UPDATE_INSTALL_PERMISSION_BODY "Android needs your permission before Nakagawa can install its update. Turn it on in the page that opened, then choose Install again."
-#define NK_UI_EN_UPDATE_INSTALL_CANCELLED_TITLE "Install cancelled"
+#define NK_UI_EN_UPDATE_INSTALL_PERMISSION_BODY "Android needs your permission before Nakagawa can install its update. Turn it on in the page that opened, then choose Install again. If Nakagawa closes, open it, check for updates and download it again."
+#define NK_UI_EN_UPDATE_INSTALL_CANCELLED_TITLE "Install canceled"
 #define NK_UI_EN_UPDATE_INSTALL_CANCELLED_BODY "You declined the update on Android's prompt. Nothing was changed. Choose Install to try again."
 #define NK_UI_EN_UPDATE_INSTALL_NOT_THIS_APP_TITLE "Can't update this copy"
 #define NK_UI_EN_UPDATE_INSTALL_NOT_THIS_APP_BODY "This copy of Nakagawa is signed with a different key than the release, as a debug or self-built copy is, so Android won't install the release over it. Nothing was changed."

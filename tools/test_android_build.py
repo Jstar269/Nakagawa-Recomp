@@ -5273,9 +5273,12 @@ int main(int argc, char **argv) {
                                                       &response));
     assert(opened == 1 && closed == 1);
     assert(response.refused && strstr(response.refused, "canceled"));
-    /* No key leaves on this client. */
+    /* Only the feature's own host is asked, and no key leaves on this client. */
     package_http_cancel_destroy(options.cancel);
     options.cancel = NULL;
+    assert(!package_builder_native_transport_request(&options, url, "other.example", "GET", NULL,
+                                                      NULL, 0, &response));
+    assert(!package_builder_native_transport_get_following(&options, url, "other.example", &response));
     assert(!package_builder_native_transport_get_with_key(&options, url, host, "key", &response));
     assert(opened == 1 && closed == 1);
     return 0;
@@ -5682,6 +5685,7 @@ _APP_UPDATE_STUBS = {
             public Intent setPackage(String p) { return this; }
             public Intent addFlags(int flags) { return this; }
             public Intent putExtra(String key, int v) { extras.put(key, v); return this; }
+            public void putParcelable(String key, Object v) { extras.put(key, v); }
             public int getIntExtra(String key, int fallback) {
                 return extras.containsKey(key) ? (int) extras.get(key) : fallback;
             }
@@ -5712,21 +5716,43 @@ _APP_UPDATE_STUBS = {
             public static void i(String tag, String text) {}
             public static void e(String tag, String text, Throwable error) {}
         }""",
-    "android/content/pm/Signature": "public class Signature {}",
+    "android/content/pm/Signature": """
+        public class Signature {
+            private final String cert;
+            public Signature(String cert) { this.cert = cert; }
+            @Override public boolean equals(Object o) {
+                return o instanceof Signature && ((Signature) o).cert.equals(cert);
+            }
+            @Override public int hashCode() { return cert.hashCode(); }
+        }""",
     "android/content/pm/PackageInfo": """
         public class PackageInfo {
             public String packageName = "nakagawa";
-            public SigningInfo signingInfo = new SigningInfo();
+            public SigningInfo signingInfo = new SigningInfo("release");
             public static class SigningInfo {
-                private static final Signature CERT = new Signature();
-                public Signature[] getApkContentsSigners() { return new Signature[]{CERT}; }
+                private final Signature[] signers;
+                public SigningInfo(String... certs) {
+                    signers = java.util.Arrays.stream(certs).map(Signature::new).toArray(Signature[]::new);
+                }
+                public Signature[] getApkContentsSigners() { return signers; }
             }
         }""",
     "android/content/pm/PackageManager": """
         public class PackageManager {
             public static final int GET_SIGNING_CERTIFICATES = 1;
             public static class NameNotFoundException extends Exception {}
-            public PackageInfo getPackageArchiveInfo(String path, int flags) { return new PackageInfo(); }
+            /** What the downloaded file is: this app's own release, or the difference under test. */
+            public static String file = "";
+            public PackageInfo getPackageArchiveInfo(String path, int flags) {
+                PackageInfo info = new PackageInfo();
+                if (file.equals("unreadable")) return null;
+                if (file.equals("other-app")) info.packageName = "other";
+                if (file.equals("other-key")) info.signingInfo = new PackageInfo.SigningInfo("debug");
+                if (file.equals("extra-key")) info.signingInfo = new PackageInfo.SigningInfo("release", "debug");
+                if (file.equals("unsigned")) info.signingInfo = new PackageInfo.SigningInfo();
+                if (file.equals("no-signing-info")) info.signingInfo = null;
+                return info;
+            }
             public PackageInfo getPackageInfo(String name, int flags) throws NameNotFoundException {
                 return new PackageInfo();
             }
@@ -5741,7 +5767,10 @@ _APP_UPDATE_STUBS = {
             public static final String EXTRA_STATUS = "status", EXTRA_STATUS_MESSAGE = "message",
                 EXTRA_SESSION_ID = "session";
             public static final int STATUS_PENDING_USER_ACTION = -1, STATUS_SUCCESS = 0,
-                STATUS_FAILURE = 1, STATUS_FAILURE_ABORTED = 3;
+                STATUS_FAILURE = 1, STATUS_FAILURE_BLOCKED = 2, STATUS_FAILURE_ABORTED = 3;
+            /** The one answer Android gives after its prompt, or MIN_VALUE for the usual one. */
+            public static int answer = Integer.MIN_VALUE;
+            public static boolean asks;
             public static boolean stale, silent, explicit, abandoned;
             public static int commits;
             public int createSession(SessionParams params) throws IOException { return 21; }
@@ -5762,6 +5791,11 @@ _APP_UPDATE_STUBS = {
                     commits++;
                     explicit = sender.isExplicit();
                     if (silent) return;   // Android never answers
+                    if (asks) {
+                        sender.target.putParcelable(Intent.EXTRA_INTENT, new Intent("confirm"));
+                        deliver(sender, 21, STATUS_PENDING_USER_ACTION);
+                    }
+                    if (answer != Integer.MIN_VALUE) { deliver(sender, 21, answer); return; }
                     if (stale) deliver(sender, 20, STATUS_SUCCESS);
                     deliver(sender, 21, stale ? STATUS_FAILURE_ABORTED : STATUS_SUCCESS);
                 }
@@ -5796,6 +5830,11 @@ _APP_UPDATE_STUBS = {
                 PackageInstaller.stale = mode.equals("stale");
                 PackageInstaller.silent = mode.equals("silent");
                 PackageManager.allowInstalls = !mode.startsWith("permission");
+                if (mode.startsWith("file-")) PackageManager.file = mode.substring(5);
+                if (mode.startsWith("answer-")) {
+                    PackageInstaller.asks = true;
+                    PackageInstaller.answer = Integer.parseInt(mode.substring(7));
+                }
                 Context.refusedPages = mode.equals("permission-one-page") ? 1
                     : mode.equals("permission-no-page") ? 2 : 0;
                 AppUpdate.answerTimeoutMillis = 200;
@@ -5807,7 +5846,7 @@ _APP_UPDATE_STUBS = {
                     : install.invoke(null, args[1], args[2]);
                 String line = String.format("result=%d commits=%d explicit=%s abandoned=%s", result,
                     PackageInstaller.commits, PackageInstaller.explicit, PackageInstaller.abandoned);
-                if (mode.startsWith("permission")) line += " pages=" + Context.openedPages;
+                if (mode.startsWith("permission") || mode.startsWith("answer-")) line += " pages=" + Context.openedPages;
                 if (mode.equals("silent")) {
                     // A second Install in the same process starts a new attempt.
                     PackageInstaller.silent = false;
@@ -5889,6 +5928,23 @@ class AndroidAppUpdateTests(unittest.TestCase):
                          "result=1 commits=0 explicit=false abandoned=false pages=1")
         self.assertEqual(self._install(29, "permission-no-page"),
                          "result=4 commits=0 explicit=false abandoned=false pages=0")
+
+    def test_a_file_that_is_not_this_app_never_reaches_android(self) -> None:
+        """Another app, another certificate, one more signer, or no signature to compare: Install
+        says the file is not this app, and opens no session for it."""
+        for other in ("other-app", "other-key", "extra-key", "unsigned", "no-signing-info", "unreadable"):
+            with self.subTest(file=other):
+                self.assertEqual(self._install(30, f"file-{other}"),
+                                 "result=2 commits=0 explicit=false abandoned=false")
+
+    def test_android_asks_and_its_answer_is_the_result(self) -> None:
+        """Android's prompt opens once, and only its success is an install: declined (3) keeps the
+        download for another try, and any other answer is a refusal."""
+        for status, result, abandoned in ((0, 0, "false"), (3, 3, "false"), (1, 4, "true"), (2, 4, "true")):
+            for sdk in (30, 36):
+                with self.subTest(status=status, sdk=sdk):
+                    self.assertEqual(self._install(sdk, f"answer-{status}"),
+                                     f"result={result} commits=1 explicit=true abandoned={abandoned} pages=1")
 
     def test_changed_download_is_abandoned_before_commit(self) -> None:
         self.assertEqual(self._install(29, "normal", replace=True),

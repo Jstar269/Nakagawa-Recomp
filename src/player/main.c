@@ -2507,6 +2507,20 @@ typedef struct {
 
 static PlayerUpdateJob *s_update_job;
 
+/* Android ends the player to install an update, and its downloads folder is the app's own, where
+   nobody else can clear up. So the new version removes the APK it came from when it starts.
+   Elsewhere the download is the user's file and stays. */
+static void player_update_clean_up(const PlayerApp *app) {
+    char data_dir[NK_MAX_PATH];
+    char downloads_dir[NK_MAX_PATH];
+    if (nk_platform_host_kind() != NK_HOST_ANDROID ||
+        !nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
+        snprintf(downloads_dir, sizeof(downloads_dir), "%s%cdownloads", data_dir,
+                 nk_platform_path_separator()) >= (int)sizeof(downloads_dir)) {
+        return;
+    }
+    (void)nk_update_remove_installed_apks(downloads_dir, app->player_version);
+}
 
 /* The two keys update signatures are checked with: the ones built into this player
    (update_check.h). The regression build takes TEST-ONLY keys from
@@ -12241,7 +12255,7 @@ int main(int argc, char *argv[]) {
            (#2197) stays down for it, in memory only; --view=nickname-prompt asks for it. So
            does the question about newer versions (#5840), which --view=first-start asks for
            after the prompt; a run without a window never asks it, nor does a player that has
-           no way to check (Android). */
+           no way to check. */
         const bool first_start =
             run.test_view != NULL && strcmp(run.test_view, "first-start") == 0;
         const bool named_page = run.screenshot_path != NULL || run.test_view != NULL ||
@@ -12271,6 +12285,7 @@ int main(int argc, char *argv[]) {
        run, only the persisted, user-approved switch may start the RA client. */
     if (run.interactive_window && run.screenshot_path == NULL && run.test_view == NULL &&
         !player_ui_test_active(&run.ui_test)) {
+        player_update_clean_up(&run.app);
         player_achievements_start(&run);
         if (run.app.settings.steam_artwork) player_steam_art_load_key(&run);
     }

@@ -1891,6 +1891,58 @@ done:
     if (!verified && snapshot) fclose(snapshot);
     return verified ? snapshot : NULL;
 }
+
+typedef struct {
+    NkSemver running;
+    char name[sizeof(((NkUpdateRelease *)0)->zip_name)];   /* one APK to remove, or empty */
+} InstalledApkSearch;
+
+static bool find_installed_apk(const char *name, void *context) {
+    InstalledApkSearch *search = (InstalledApkSearch *)context;
+    char version[sizeof(((NkUpdateRelease *)0)->version)];
+    char expected[sizeof(search->name)];
+    NkSemver parsed;
+    const size_t length = strlen(name);
+    /* What the version "0" leaves of the name are the asset name's two ends: the version is what
+       stands between them. */
+    if (!nk_update_asset_name(NK_UPDATE_PLATFORM_ANDROID_ARM64, "0", expected, sizeof(expected))) {
+        return true;
+    }
+    const size_t before = strcspn(expected, "0");
+    const size_t ends = strlen(expected) - 1u;
+    if (length <= ends || length - ends >= sizeof(version) || length >= sizeof(search->name)) {
+        return true;
+    }
+    memcpy(version, name + before, length - ends);
+    version[length - ends] = '\0';
+    if (!nk_update_asset_name(NK_UPDATE_PLATFORM_ANDROID_ARM64, version, expected,
+                              sizeof(expected)) ||
+        strcmp(name, expected) != 0 || !nk_semver_parse(version, &parsed) ||
+        nk_semver_compare(&parsed, &search->running) > 0) {
+        return true;
+    }
+    memcpy(search->name, name, length + 1u);
+    return false;
+}
+
+size_t nk_update_remove_installed_apks(const char *downloads_dir, const char *running_version) {
+    InstalledApkSearch search;
+    char path[NK_MAX_PATH];
+    size_t removed = 0u;
+    if (!downloads_dir || !nk_semver_parse(running_version, &search.running)) return 0u;
+    /* One look per file: a folder is not changed while it is being listed. */
+    for (;;) {
+        search.name[0] = '\0';
+        (void)nk_platform_list_files(downloads_dir, find_installed_apk, &search);
+        if (!search.name[0] ||
+            snprintf(path, sizeof(path), "%s%c%s", downloads_dir, nk_platform_path_separator(),
+                     search.name) >= (int)sizeof(path) ||
+            nk_remove_utf8(path) != 0) {
+            return removed;
+        }
+        removed++;
+    }
+}
 #endif
 
 bool nk_update_android_install_outcome(int outcome, NkUpdateError *error) {

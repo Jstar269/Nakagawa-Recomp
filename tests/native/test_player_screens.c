@@ -26437,14 +26437,18 @@ static void test_update_page_linux_words(void) {
    data carries over. The per-user copy's text is unchanged. The checks look for single
    words: the text wraps, and each line is a run of its own. */
 static void test_android_update_retry_card(void) {
-    static const struct { const char *title; const char *body; const char *step; } cases[] = {
+    /* `end`: the message's own last words, so none of it was cut off. */
+    static const struct {
+        const char *title; const char *body; const char *step; const char *end;
+    } cases[] = {
+        /* Android 11 closes the app when the player gives the permission: what to do then too. */
         {NK_UI_STR(UPDATE_INSTALL_PERMISSION_TITLE), NK_UI_STR(UPDATE_INSTALL_PERMISSION_BODY),
-         "choose Install again."},
+         "choose Install again.", "download it again."},
         {NK_UI_STR(UPDATE_INSTALL_CANCELLED_TITLE), NK_UI_STR(UPDATE_INSTALL_CANCELLED_BODY),
-         "Choose Install to try again."},
+         "Choose Install to try again.", "try again."},
         /* The window was not open: the message says to choose Install again, so Install is there. */
         {NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), NK_UI_STR(UPDATE_INSTALL_NO_WINDOW_BODY),
-         "Open Nakagawa and choose"},
+         "Open Nakagawa and choose", "again."},
     };
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config = {0};
@@ -26473,7 +26477,7 @@ static void test_android_update_retry_card(void) {
         }
         char dump[24000];
         CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u && strstr(dump, cases[i].title) &&
-              strstr(dump, cases[i].step),
+              strstr(dump, cases[i].step) && strstr(dump, cases[i].end),
               "Android update retry shows its distinct outcome and Install instructions");
         NkUiEvent activate = {0};
         activate.type = NK_UI_EV_ACTIVATE;
