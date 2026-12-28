@@ -3217,7 +3217,6 @@ static void media_memo_unlock(void) { (void)pthread_mutex_unlock(&s_media_memo_l
    epoch == digest epoch) is not observable, because the epoch field alone
    already makes a mixed entry unservable. */
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
-typedef void (*NkPackageValidationCheckpointFn)(void *ctx);
 static NkPackageValidationCheckpointFn s_package_validation_checkpoint = NULL;
 static void *s_package_validation_checkpoint_ctx = NULL;
 
@@ -3301,15 +3300,10 @@ static bool package_file_identity(const char *path, PackageFileIdentity *identit
     identity->now = ((uint64_t)clock_now.dwHighDateTime << 32) | clock_now.dwLowDateTime;
     identity->units_per_second = 10000000ull;
 #else
-    struct stat data;
-    if (stat(path, &data) != 0 || !S_ISREG(data.st_mode)) return false;
-    identity->size = (uint64_t)data.st_size;
-    identity->modified = (uint64_t)data.st_mtime * 1000000000ull +
-                         (uint64_t)data.st_mtim.tv_nsec;
-    identity->changed = (uint64_t)data.st_ctim.tv_sec * 1000000000ull +
-                        (uint64_t)data.st_ctim.tv_nsec;
-    identity->volume = (uint64_t)data.st_dev;
-    identity->file = (uint64_t)data.st_ino;
+    if (!nk_shared_posix_stat_times_ns(path, true, &identity->size, &identity->modified,
+                                       &identity->changed, &identity->volume, &identity->file)) {
+        return false;
+    }
     identity->units_per_second = 1000000000ull;
     struct timespec clock_now;
     if (clock_gettime(CLOCK_REALTIME, &clock_now) == 0 && clock_now.tv_sec >= 0) {

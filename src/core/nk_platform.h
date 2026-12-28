@@ -57,9 +57,10 @@ int nk_rename_utf8(const char *from, const char *to);
  * (a player's edited image, say) is never replaced, even one made between a check and the move.
  * Returns 0 when moved, 1 when `to` already exists (`from` is left where it is), -1 on any other
  * failure. Win32: MoveFileExW without MOVEFILE_REPLACE_EXISTING. POSIX: link() and then unlink()
- * of `from`; on a Linux file system without hard links, renameat2 with RENAME_NOREPLACE; with
- * neither a file's move is refused (-1), never done by a rename that could replace. A directory
- * is then moved by rename(), which can only take the place of an empty directory. */
+ * of `from`; on a file system without hard links, Linux's renameat2 with RENAME_NOREPLACE or
+ * macOS's renamex_np with RENAME_EXCL; with neither a file's move is refused (-1), never done by
+ * a rename that could replace. A directory is then moved by rename(), which can only take the
+ * place of an empty directory. */
 int nk_rename_noreplace_utf8(const char *from, const char *to);
 /* The same move for a folder that only Nakagawa writes, while the caller holds the lock every
  * Nakagawa takes to write there (the stick lock). A file system that has neither hard links nor a
@@ -103,14 +104,15 @@ char nk_platform_path_separator(void);
 /* The separator between entries of a PATH-style list: ';' on Windows, ':' elsewhere. */
 char nk_platform_path_list_separator(void);
 /* Whether the host compares file names without regard to case: true on Windows
-   (NTFS folds case), false on POSIX hosts, whose realpath() names are compared
-   byte for byte. */
+   (NTFS folds case) and macOS (APFS and HFS+ do by default), false on other POSIX
+   hosts, whose realpath() names are compared byte for byte. */
 bool nk_platform_paths_fold_case(void);
 /* Orders two UTF-8 file names the way the host's file system matches them, so 0 means
    the host opens both as one file. Win32: the UTF-16 names compared ordinally with case
    ignored through the system's upper-case table (CompareStringOrdinal), so two names
    that differ only in case, or that are different UTF-8 for one UTF-16 text, order
-   equal; POSIX: the bytes (strcmp). Returns <0, 0 or >0, one consistent order fit for
+   equal; macOS: the Unicode names with case ignored (CFStringCompare); other POSIX:
+   the bytes (strcmp). Returns <0, 0 or >0, one consistent order fit for
    sorting. On Win32 a name that is not valid UTF-8 or has NK_PLATFORM_FILE_NAME_UNITS
    UTF-16 units or more is ordered by its bytes after every name that converts; a name
    shorter than NK_PLATFORM_FILE_NAME_UNITS UTF-8 bytes always converts when valid. */
@@ -803,6 +805,11 @@ bool nk_platform_resolve_windows_data_base(
     size_t max_len
 );
 #endif
+
+/* Convert a validated Shift-JIS (CP932) archive member path to the host path encoding.
+ * Windows and macOS (APFS/HFS+ requires valid UTF-8 filenames) transcode CP932 to UTF-8;
+ * other POSIX hosts copy the format-native bytes unchanged. */
+bool nk_platform_sjis_to_host_path(const char *member, char *out_path, size_t out_size);
 
 /* Resolve `path` to an absolute path in `out_path`.
  *

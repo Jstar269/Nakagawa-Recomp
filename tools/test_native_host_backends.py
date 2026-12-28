@@ -92,6 +92,7 @@ def _compile_object(
     out = owner._object_dir / object_name
     compile_cmd = [
         "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+        *(("-D_DARWIN_C_SOURCE",) if sys.platform == "darwin" else ()),
         # As the make and CMake builds of test_player_state set them, for every object it links:
         # without all three the test leaves cases out and reports a skip (#5236, #5852).
         "-DNK_TITLE_MANIFEST_TEST_SEAMS", "-DNK_SAVES_TEST_SEAMS", "-DNK_PLAYER_STATE_TEST_SEAMS",

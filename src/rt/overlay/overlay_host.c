@@ -24,6 +24,11 @@
 #define OVERLAY_TTF_LIBRARY "SDL3_ttf.dll"
 #elif defined(__APPLE__)
 #define OVERLAY_TTF_LIBRARY "libSDL3_ttf.0.dylib"
+#define OVERLAY_TTF_EXTRA_LIBRARIES \
+    "libSDL3_ttf.dylib", \
+    "/opt/homebrew/lib/libSDL3_ttf.0.dylib", \
+    "/opt/homebrew/lib/libSDL3_ttf.dylib", \
+    "/usr/local/lib/libSDL3_ttf.0.dylib"
 #elif defined(__ANDROID__)
 /* The APK's library carries no version. */
 #define OVERLAY_TTF_LIBRARY "libSDL3_ttf.so"
@@ -159,7 +164,12 @@ static NkUiTtf *open_fonts(const char *ui_root, char *error, size_t error_size) 
     const char *roots[2];
     size_t root_count = 0u;
     char libraries[2][OVERLAY_PATH_MAX];
+#if defined(OVERLAY_TTF_EXTRA_LIBRARIES)
+    static const char *const extra_libraries[] = { OVERLAY_TTF_EXTRA_LIBRARIES };
+    const char *library_paths[2 + sizeof(extra_libraries) / sizeof(extra_libraries[0])];
+#else
     const char *library_paths[2];
+#endif
     size_t library_count = 0u;
     NkUiTtf *ttf;
     if (!nk_ui_ttf_available()) {
@@ -177,6 +187,11 @@ static NkUiTtf *open_fonts(const char *ui_root, char *error, size_t error_size) 
             ++library_count;
         }
     }
+#if defined(OVERLAY_TTF_EXTRA_LIBRARIES)
+    for (size_t e = 0; e < sizeof(extra_libraries) / sizeof(extra_libraries[0]); ++e) {
+        library_paths[library_count++] = extra_libraries[e];
+    }
+#endif
     ttf = nk_ui_ttf_create(library_count ? library_paths : NULL, library_count);
     if (ttf == NULL) {
         host_error(error, error_size, nk_ui_ttf_last_error());

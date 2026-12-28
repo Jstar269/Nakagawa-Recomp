@@ -19,6 +19,8 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h> /* GetModuleFileNameW: the executable's identity */
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
 #endif
 
 static int name_ok(const char *name) {
@@ -484,6 +486,18 @@ static int exe_identity(char hex[65]) {
     fp = _wfopen(path, L"rb");
 #elif defined(__linux__)
     fp = fopen("/proc/self/exe", "rb");
+#elif defined(__APPLE__)
+    {
+        uint32_t cap = 0;
+        (void)_NSGetExecutablePath(NULL, &cap);
+        if (cap > 0) {
+            char *exe = (char *)malloc(cap);
+            if (exe) {
+                if (_NSGetExecutablePath(exe, &cap) == 0) fp = fopen(exe, "rb");
+                free(exe);
+            }
+        }
+    }
 #endif
     if (!fp) return 0;
     const size_t block = (size_t)1u << 20;
