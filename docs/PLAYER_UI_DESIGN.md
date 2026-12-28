@@ -1071,8 +1071,9 @@ Choices with more states, including Automatic, keep their buttons.
 The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fullscreen, Scaling, Play mode,
 Auto save backups (Off or 1–20 backups per game), Performance mode and Pause in background (#5865,
 `pause_in_background` in `settings.json`, off by default, not shown on Android). The last opens the pause menu when the
-player goes to another window, one on a second screen included, but never while the game is in an Online or Local
-play session, in a room or looking for one; when that ends and the player is still away, it opens then. LAUNCHER AND SOUND contains Game volume, Launcher fullscreen,
+player goes to another window, including one on a second screen. In Online or Local play, it waits until two
+seconds after the session ends or the lobby is lost. A new session cancels that pause (#6066).
+LAUNCHER AND SOUND contains Game volume, Launcher fullscreen,
 Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page music, then
 the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
 (see [network use](SETUP.md#network-use)). Left and Right go to the row beside in the other card, which each
@@ -1538,12 +1539,14 @@ and the control in focus whole at every step.
   `FOOTNOTE` points at the player's Settings for remapping. BACK.
 - VRAM viewer (developer mode, 920 px): `GAME PAUSED · DEVELOPER` eyebrow, "VRAM viewer", rows for Source, Address,
   Stride and Format (and Capture when the run recorded VRAM captures), the decoded window, and a `FOOTNOTE` that the
-  view is read-only. BACK.
+  view is read-only. Long values wrap inside their rows. BACK.
 - Profile (developer mode, 760 px): the same eyebrow, "Profile", the host's formatted performance counters as label
   and value rows ("No data yet." before the first), and one bar per second for cpu, ge wait, present
   and idle. BACK.
 - Quit to library (560 px): `▲ QUIT TO LIBRARY` in `warning`, "Quit" and the game's name, "Anything the game has not saved is
-  lost.", then KEEP PLAYING (primary, the default) and QUIT TO LIBRARY (danger, never the default). While a save is
+  lost.", then KEEP PLAYING (primary, the default) and QUIT TO LIBRARY (danger, never the default).
+  Below 272 logical px high, the dialog omits the eyebrow and asks "Quit the game?" if the name needs a
+  second line. While a save is
   in progress the dialog says so ("The game is saving") and offers RESUME and BACK only.
 - Controller disconnected (560 px): `▲ CONTROLLER DISCONNECTED · GAME PAUSED` in `warning` and what to do; once a
   pad is back, `● CONTROLLER CONNECTED · GAME PAUSED` in `ready`. RESUME (primary) and PAUSE MENU.
@@ -1552,6 +1555,7 @@ and the control in focus whole at every step.
   PAUSE MENU is MENU, and the menu's prompt bar says "The game keeps running while you're in a room." (at the end of
   the card, where the bar has no room for it). An entry that
   needs a paused game is disabled and says so in its label: `VRAM VIEWER · NOT IN A ROOM`.
+  The open menu waits through the same two seconds as Pause in background before pausing.
 - Input: Esc and the pad's east face button go back a page and resume from the menu; F1 and the pad's Start
   resume from any page. Guide resumes from anywhere. The back action on the controller dialog goes to the menu,
   never into the game. The east face button here is not the controller's physical Back/View button.

@@ -1330,6 +1330,18 @@ static void sr_gui_feed_keyboard(void) {
     }
 }
 
+/* The menu and Pause in background share the same two seconds between sessions (#6066). */
+static uint64_t s_rooms_deadline_ns;
+#if defined(SR_GUI_PRESENT_SELFTEST) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+static uint64_t gui_running_now_ns(void);
+#else
+static uint64_t gui_running_now_ns(void) { return SDL_GetTicksNS(); }
+#endif
+
+static int gui_rooms_over(uint64_t now) {
+    return nk_overlay_rooms_over(&s_rooms_deadline_ns, sr_net_rooms_over(), now);
+}
+
 /* The player went to another window (#5865). Never in a run that something else drives or that is
  * being recorded: those go on as without the setting. In an online session the others would wait or
  * the lobby would log the player out, before the game's first picture the launcher may be asking
@@ -1341,7 +1353,7 @@ static int gui_dialog_automation(void);
 static void sr_gui_focus_pause(void) {
     const char *video = getenv("SR_VIDEOREC_DIR");
     if (gui_dialog_automation() || (video && video[0])) return;
-    if (s_picture_shown && !sr_hle_net_online_session()) {
+    if (s_picture_shown && gui_rooms_over(gui_running_now_ns())) {
         const SrPauseVerdict verdict = sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST);
         if (verdict != SR_PAUSE_ACCEPTED && verdict != SR_PAUSE_ALREADY &&
             verdict != SR_PAUSE_REFUSED_KEYBOARD && verdict != SR_PAUSE_REFUSED_DIALOG) return;
@@ -4539,7 +4551,6 @@ static struct {
  * claim, the drawing and the present (running_test_*, at the end of this file). */
 static int s_running_menu;
 static int s_pause_resume, s_pause_dirty;
-static uint64_t gui_running_now_ns(void);
 static int  gui_running_menu_make(void);
 static void gui_running_pages_open(SrPauseSource source);
 static void gui_running_pages_close(void);
@@ -4553,8 +4564,6 @@ static void gui_running_present_last(void);
 #else
 static AceUi *s_running_ui;            /* draws the pages: an AceUi records one list per present */
 static int    s_running_menu_refused;  /* it cannot be made in this run */
-
-static uint64_t gui_running_now_ns(void) { return SDL_GetTicksNS(); }
 
 /* The pages, the in-game UI's pass and the menu's own drawing, made once. */
 static int gui_running_menu_make(void) {
@@ -4680,6 +4689,7 @@ int gui_running_menu_open(SrPauseSource source) {
         return 0;
     }
     s_running_menu = 1;
+    s_rooms_deadline_ns = UINT64_MAX;   /* the game is in a room */
     gui_render_notice_dismiss();   /* as a pause does (#2151) */
     s_pause_render_scale_note = NULL;
     s_pause_resume = 0;
@@ -4720,14 +4730,15 @@ static void gui_running_menu_rooms_over(void) {
 }
 
 void gui_running_menu_frame(void) {
+    const uint64_t now = gui_running_now_ns();
+    const int over = gui_rooms_over(now);   /* focus loss may pause even with the menu closed */
     if (!s_running_menu && !s_running.owed) return;
     if (!s_sdl3 || s_quit_requested || sdl3vk_renderer_terminal()) {
         if (s_running_menu) gui_running_menu_close();
         s_running.owed = 0;   /* nothing is presented any more */
         return;
     }
-    if (s_running_menu && !s_pause_resume && sr_net_rooms_over()) gui_running_menu_rooms_over();
-    const uint64_t now = gui_running_now_ns();
+    if (s_running_menu && !s_pause_resume && over) gui_running_menu_rooms_over();
     if (s_running_menu) {
         if (!s_pause_resume && !gui_running_window_hidden() &&
             (s_pause_dirty || now >= s_running.refresh_ns || gui_running_pages_due(now))) {
@@ -4769,6 +4780,7 @@ static void gui_running_menu_release(void) {
     if (s_running_menu) sdl3vk_set_input_claim(NULL, NULL);
     s_running_menu = 0;
     memset(&s_running, 0, sizeof(s_running));
+    s_rooms_deadline_ns = 0;
     ace_ui_destroy(s_running_ui);   /* before the pages, whose fonts it draws with */
     s_running_ui = NULL;
     s_running_menu_refused = 0;
@@ -5413,9 +5425,7 @@ static int s_stub_sched_pause_expected;
 static unsigned s_stub_sched_pause_calls;
 static SrPauseVerdict s_stub_sched_pause_verdict;
 static unsigned s_stub_focus_retries;
-static int s_stub_online_session;
 void sdl3vk_retry_focus_pause(void) { s_stub_focus_retries++; }
-int sr_hle_net_online_session(void) { return s_stub_online_session; }
 static int s_stub_rooms_over = 1;
 int sr_net_rooms_over(void) { return s_stub_rooms_over; }
 static SrPauseSource s_stub_sched_pause_source;
@@ -6708,10 +6718,8 @@ static void selftest_render_notice_pause_request_hides(void) {
 
 static void selftest_dialog_env(const char *name, const char *value);
 
-/* Pause in background (#5865): the request reaches the scheduler only in a run a person plays, out
- * of any online session. It is asked for again until the menu opens (sdl3vk.c stops then), also
- * through a session, so a player who is still away when that ends gets the pause then; and never after
- * a refusal that lasts. */
+/* Pause in background (#5865) retries through a session and the gap between sessions.
+ * It stops when the menu opens or a refusal lasts. */
 static void selftest_focus_pause(void) {
     static const char *const driven[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK", "SR_PAUSE_SCRIPT",
                                           "SR_RECORD", "SR_REPLAY", "SR_VIDEOREC_DIR" };
@@ -6722,11 +6730,17 @@ static void selftest_focus_pause(void) {
 
     s_picture_shown = 1;
     s_stub_sched_pause_expected = 0;   /* any call to the scheduler fails the test */
-    s_stub_online_session = 1;
+    s_stub_rooms_over = 0;
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_FOCUS_LOST;
     sync_sdl_input_state();
     assert(s_stub_focus_retries == 1u);
-    s_stub_online_session = 0;
+    s_stub_rooms_over = 1;
+    gui_running_menu_frame();   /* start the same delay with the menu closed */
+    s_stub_now_ns += 1999u * SELFTEST_MS_NS;
+    s_stub_pause_request = SDL3VK_PAUSE_REQUEST_FOCUS_LOST;
+    sync_sdl_input_state();
+    assert(s_stub_focus_retries == 2u);
+    s_stub_now_ns += SELFTEST_MS_NS;
     s_stub_focus_retries = 0;
     for (size_t i = 0; i < DRIVEN; i++) {
         selftest_dialog_env(driven[i], "1");
@@ -8273,7 +8287,6 @@ static void selftest_pause_menu_fallbacks(void) {
  * The real open, frame, draw, end-of-present and close run on the test's clock. Stubbed are the pages
  * (one list per layout, a choice the test sets), the claim, the recording and the repeated present. */
 static struct {
-    uint64_t now;
     int make_fails, record_fails, hidden, due;
     int choose_close;             /* the next layout's choice is Back to game */
     int claimed;
@@ -8284,7 +8297,7 @@ static struct {
 } s_rt;
 static NkUiDrawList s_running_test_lists[2];
 
-static uint64_t gui_running_now_ns(void) { return s_rt.now; }
+static uint64_t gui_running_now_ns(void) { return s_stub_now_ns; }
 static int gui_running_menu_make(void) { return !s_rt.make_fails; }
 static void gui_running_pages_open(SrPauseSource source) {
     assert(s_rt.claimed);   /* no event may fall between the game and the pages */
@@ -8333,7 +8346,7 @@ static void gui_running_present_last(void) {
 /* `ms` of the game with the scheduler's pumps every 16 ms; a present each `every` pumps, 0 for none. */
 static void running_test_run(unsigned ms, unsigned every) {
     for (unsigned i = 1; i <= ms / 16u; i++) {
-        s_rt.now += 16u * SELFTEST_MS_NS;
+        s_stub_now_ns += 16u * SELFTEST_MS_NS;
         gui_running_menu_frame();
         if (every && i % every == 0u) running_test_present(1);
     }
@@ -8342,7 +8355,7 @@ static void running_test_run(unsigned ms, unsigned every) {
 static void selftest_menu_over_a_running_game(void) {
     const uint32_t cross = 0x4000u;
     memset(&s_rt, 0, sizeof(s_rt));
-    s_rt.now = 1000u * SELFTEST_MS_NS;
+    s_stub_now_ns = 1000u * SELFTEST_MS_NS;
     s_rt.repeat_result = 1;
     s_sdl3 = s_on = 1;
     s_quit_requested = 0;
@@ -8454,7 +8467,7 @@ static void selftest_menu_over_a_running_game(void) {
     s_rt.hidden = 0;
 
     /* It ends while the menu is open: the menu closes and the scheduler gets the request, once,
-     * for the page that was up. No layout of the running menu comes after the end. */
+     * for the page that was up. No layout comes after the delay expires. */
     s_stub_sched_pause_expected = 1;
     for (int pad = 0; pad < 2; pad++) {
         const SrPauseSource source = pad ? SR_PAUSE_SRC_PAD_LOST : SR_PAUSE_SRC_USER;
@@ -8463,7 +8476,17 @@ static void selftest_menu_over_a_running_game(void) {
         assert(gui_running_menu_open(source));
         running_test_run(480u, 1u);
         assert(gui_running_menu_is_open() && s_stub_sched_pause_calls == 0u);
+        /* #6066: Term, then Init 0.3 seconds later while the menu stays open. */
         s_stub_rooms_over = 1;
+        gui_running_menu_frame();
+        s_stub_now_ns += 300u * SELFTEST_MS_NS;
+        s_stub_rooms_over = 0;
+        running_test_run(2080u, 1u);
+        assert(gui_running_menu_is_open() && s_rt.claimed && s_stub_sched_pause_calls == 0u);
+        s_stub_rooms_over = 1;
+        gui_running_menu_frame();
+        running_test_run(1984u, 1u);
+        assert(gui_running_menu_is_open() && s_stub_sched_pause_calls == 0u);
         s_pause_dirty = 1;
         builds = s_rt.builds;
         running_test_run(480u, 1u);

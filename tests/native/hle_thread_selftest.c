@@ -15661,6 +15661,7 @@ typedef struct {
     NkLobbyEvent inject[8];
     size_t inject_count;
     int pdp_recv_dead;
+    int scan_refused;
     int pdp_send_force; /* nonzero: pdp_send answers this NkNetResult */
     int hold_lobby;     /* nonzero: take_events passes on at most hold_budget of the console's
                            events, the rest wait in its queue (a slow lobby) */
@@ -15681,7 +15682,10 @@ static int shim_connect(NkAdhocTransport *t, const uint8_t group[NK_RELAY_GROUP_
     return SHIM_IN(t)->ops->connect(SHIM_IN(t), group);
 }
 static int shim_disconnect(NkAdhocTransport *t) { return SHIM_IN(t)->ops->disconnect(SHIM_IN(t)); }
-static int shim_scan(NkAdhocTransport *t) { return SHIM_IN(t)->ops->scan(SHIM_IN(t)); }
+static int shim_scan(NkAdhocTransport *t) {
+    if (((AdhAuditShim *)t)->scan_refused) return NK_NET_CONNECTION_REFUSED;
+    return SHIM_IN(t)->ops->scan(SHIM_IN(t));
+}
 static size_t shim_take_events(NkAdhocTransport *t, NkLobbyEvent *out, size_t max) {
     AdhAuditShim *sh = (AdhAuditShim *)t;
     if (sh->hold_lobby && max > sh->hold_budget) max = sh->hold_budget;
@@ -16280,6 +16284,11 @@ static void adh_u02_scan_main_fn(CpuState *cpu) {
 
     s_adh_shim.hold_lobby = 1;
     s_adh_shim.hold_budget = 0u;
+    /* Host policy (#6066, adhocctl_start): a failed call logs a warning without losing the lobby. */
+    s_adh_shim.scan_refused = 1;
+    expect(adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0x80410b09u && !sr_net_rooms_over(),
+           "adhoc audit: a reported Scan failure still allows another room");
+    s_adh_shim.scan_refused = 0;
     expect(adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0u, "adhoc audit u02 scan: first Scan starts");
     for (int w = 0; w < 120 && s_adh_events == 0u; w++) adh_audit_delay(cpu, 50000u); /* 6 s > 5 s */
     expect(s_adh_events == 1u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u,
@@ -17792,7 +17801,7 @@ typedef struct {
     atomic_int drop_lobby_mid_session;
     /* Progress the guest waits for in host time (#3042), counted once the frames are sent. */
     atomic_int joins_answered;    /* group joins answered with their BSSID */
-    atomic_int mid_session_drops; /* pump passes that closed every in-group lobby connection */
+    atomic_int mid_session_drops; /* pump passes that closed every logged-in lobby connection */
     volatile int silent_lobby;
     volatile int hold_connect_reply; /* joins the group but keeps the members and the BSSID back */
     volatile int inject_late_reply;  /* sends a member and a BSSID to a logged-in client once */
@@ -17884,13 +17893,13 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
         }
         if (!placed) adh_p2_close_sock(c);
     }
-    /* Read once, so that a pass closes all in-group connections or none of them. */
+    /* Read once, so a pass closes all logged-in connections or none of them. */
     const int drop_mid_session = atomic_load(&r->drop_lobby_mid_session);
     int dropped_mid_session = 0;
     for (int i = 0; i < 6; i++) {
         MiniRelayPeer *p = &r->peers[i];
         if (!p->active) continue;
-        if (drop_mid_session && p->in_group) {
+        if (drop_mid_session && p->logged_in) {
             adh_p2_close_sock(p->fd); p->fd = ADH_P2_BAD_SOCK; p->active = 0;
             dropped_mid_session = 1;
             continue;
@@ -18150,7 +18159,7 @@ static bool mr_wait_join_answered(CpuState *cpu, AdhP2MiniRelay *r, int before, 
     return answered;
 }
 
-/* Has the relay close every in-group lobby connection and waits, mostly in host time, until a pump
+/* Has the relay close every logged-in lobby connection and waits, mostly in host time, until a pump
  * pass has done so (#3042). The flag is cleared only after that: cleared on a guest-side deadline,
  * it could be gone before a late relay thread read it. A drop that does not happen is reported as
  * a fixture failure for `cell`. */
@@ -18497,6 +18506,13 @@ static void d3_main_fn(CpuState *cpu) {
              s_adh_events, adh_state(), s_d3_srv->leaves_seen - leaves0, s_d3_srv->kicked - kicked0);
     expect(s_adh_events == 3u && ADH_AT(2).event == 2 && adh_state() == 0u &&
            s_d3_srv->leaves_seen == leaves0 + 1 && s_d3_srv->kicked == kicked0, msg);
+    /* Host policy (#6066): lose the lobby after leaving the room, before the next Create. */
+    expect(!sr_net_in_room() && !sr_net_rooms_over(), "d3.4: the lobby still allows a second room");
+    if (mr_drop_lobby_mid_session(cpu, s_d3_srv, "d3.4")) {
+        adh_audit_delay(cpu, 50000u); /* let the ad hoc thread pump the closed connection */
+        expect(sr_hle_net_online_session() && sr_net_rooms_over() && !sr_net_in_room() && s_adh_events == 3u,
+               "d3.4: losing the lobby between rooms ends room play without another disconnect");
+    }
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d3.4: cleanup");
 

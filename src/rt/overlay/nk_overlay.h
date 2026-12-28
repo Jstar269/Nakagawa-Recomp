@@ -29,6 +29,17 @@ typedef enum {
     NK_OVERLAY_OPEN_PAD_LOST   /* the controller in use went away */
 } NkOverlayOpenReason;
 
+/* A game may end one session and start the next between rooms (#6066). Zero lets
+   an offline game pause immediately. A live session cancels any pending deadline. */
+static inline bool nk_overlay_rooms_over(uint64_t *deadline_ns, bool over, uint64_t now_ns) {
+    if (!over) {
+        *deadline_ns = UINT64_MAX;
+        return false;
+    }
+    if (*deadline_ns == UINT64_MAX) *deadline_ns = now_ns + 2000000000ull;
+    return now_ns >= *deadline_ns;
+}
+
 typedef enum {
     NK_OVERLAY_SCREEN_MENU = 0,
     NK_OVERLAY_SCREEN_SETTINGS,

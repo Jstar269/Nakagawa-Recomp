@@ -37,7 +37,7 @@ does not make this file stale. `--details` prints them to stdout.
 ## Summary
 
 - helpers: **596** (declared in `recomp.h`: 511)
-- reach class: emitter-reached 97, production-runtime-only 458, selftest-only 0, address-only 6, none 35
+- reach class: emitter-reached 97, production-runtime-only 457, selftest-only 0, address-only 6, none 36
 - provenance class of the home definition: declared-only 1, project_authored_attested 87, upstream_derived 508
 
 ## Helpers
@@ -430,7 +430,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_hle_loadexec_release` | `rt/hle.c` | yes | production-runtime-only | `rt/hle.c`: upstream_derived |
 | `sr_hle_loadexec_reset_guest_state` | `rt/hle_utility.c` | yes | production-runtime-only | `rt/hle_utility.c`: upstream_derived |
 | `sr_hle_loadexec_take` | `rt/hle_kernel_module.c` | yes | production-runtime-only | `rt/hle_kernel_module.c`: upstream_derived |
-| `sr_hle_net_online_session` | `rt/gui.c`, `rt/hle_network.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/hle_network.c`: upstream_derived |
+| `sr_hle_net_online_session` | `rt/hle_network.c` | yes | none | `rt/hle_network.c`: upstream_derived |
 | `sr_hle_register` | `rt/hle.c` | yes | production-runtime-only | `rt/hle.c`: upstream_derived |
 | `sr_hle_register_late_import` | `rt/hle_kernel_module.c` | yes | production-runtime-only | `rt/hle_kernel_module.c`: upstream_derived |
 | `sr_hle_release_thread_resources` | `rt/hle.c` | yes | production-runtime-only | `rt/hle.c`: upstream_derived |

@@ -78,14 +78,17 @@ NkOverlayAction nk_overlay_page_quit(NkUi *ui, NkOverlayState *state, const NkOv
         }
     } else {
         char title[192];
+        /* Below the PSP's height, keep the question and save warning above the buttons. */
+        const bool compact = model->logical_height > 0.0f && model->logical_height < 272.0f;
+        const NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
         if (model->title_name != NULL && model->title_name[0] != '\0') {
             (void)snprintf(title, sizeof(title), NK_UI_STR(OVERLAY_QUIT_TITLE_NAMED), model->title_name);
-        } else {
-            (void)snprintf(title, sizeof(title), NK_UI_STR(OVERLAY_QUIT_TITLE));
-        }
-        nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_TRIANGLE, NK_UI_STR(OVERLAY_QUIT_EYEBROW),
-                           theme->warning);
-        dialog_text(ui, title, NK_UI_STR(OVERLAY_QUIT_BODY), inner);
+        } else title[0] = '\0';
+        if (!compact)
+            nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_TRIANGLE, NK_UI_STR(OVERLAY_QUIT_EYEBROW),
+                               theme->warning);
+        const bool named = title[0] && (!compact || nk_ui_text_width(ui, title, &style) <= inner);
+        dialog_text(ui, named ? title : NK_UI_STR(OVERLAY_QUIT_TITLE), NK_UI_STR(OVERLAY_QUIT_BODY), inner);
         if (actions_begin(ui, model)) {
             if (nk_ui_button(ui, NK_OVERLAY_ID_QUIT_STAY, NK_UI_STR(OVERLAY_QUIT_STAY), NK_UI_BUTTON_PRIMARY)) {
                 result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);

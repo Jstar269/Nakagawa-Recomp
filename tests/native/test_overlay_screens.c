@@ -852,6 +852,19 @@ static uint32_t whole_window_fill(NkUi *ui, NkOverlayState *state, const NkOverl
     return 0u;
 }
 
+/* Host policy from #6066. Each call samples sr_net_rooms_over on the menu's clock. */
+static void test_rooms_over(void) {
+    uint64_t deadline = 0;
+    CHECK(nk_overlay_rooms_over(&deadline, true, 0), "offline play can pause at once");
+    CHECK(!nk_overlay_rooms_over(&deadline, false, 0), "the menu opens over a running game");
+    CHECK(!nk_overlay_rooms_over(&deadline, true, 1000000000ull), "Term leaves the menu running");
+    CHECK(!nk_overlay_rooms_over(&deadline, false, 1300000000ull), "Init after 0.3 s cancels the pause");
+    CHECK(!nk_overlay_rooms_over(&deadline, false, 3100000000ull), "the next room keeps running");
+    CHECK(!nk_overlay_rooms_over(&deadline, true, 4000000000ull) &&
+          !nk_overlay_rooms_over(&deadline, true, 5999000000ull) &&
+          nk_overlay_rooms_over(&deadline, true, 6000000000ull), "Term alone allows a pause after two seconds");
+}
+
 /* In a room the game goes on behind the menu (#5853): no page says it is paused, each lays the
    scrim over the moving picture itself, and the VRAM viewer, which needs a paused game, is off with
    the reason. The paused pages keep their words and their lists (the goldens). */
@@ -1459,6 +1472,43 @@ static void check_page_reachable(float scale, NkOverlayScreen screen, bool runni
         fprintf(stderr, "  %s: text %08X is never whole\n", what, (unsigned)ids.id[t]);
         CHECK(false, "every text can be read with up and down alone");
     }
+    nk_ui_destroy(ui);
+}
+
+static void test_pages_at_225_percent(void) {
+    const float scale = 2.25f;
+    const int bar = 544 - (int)(NK_UI_PROMPT_BAR_HEIGHT * scale);
+    const NkOverlayVram vram = synthetic_vram();
+    NkUi *ui = overlay_ui(960, 544, scale);
+    NkOverlayModel model = base_model(960.0f / scale, 544.0f / scale);
+    NkOverlayState state;
+    const NkUiDrawList *list;
+    const NkUiId source = NK_OVERLAY_ID(0x006102u);
+    int row[4], value[4];
+    CHECK(ui != NULL, "the 225 percent window opens");
+    if (ui == NULL) return;
+    model.developer = true;
+    model.vram = &vram;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_VRAM, NK_OVERLAY_ID_VRAM_SOURCE);
+    (void)settle(ui, &state, &model);
+    list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+    CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_VRAM_SOURCE &&
+          list_union(list, NK_OVERLAY_ID_VRAM_SOURCE, NK_UI_DRAW_RECTANGLE, row) &&
+          list_union(list, source, NK_UI_DRAW_TEXT, value) && list_shows_whole(list, source, 0, bar) &&
+          value[3] - value[1] > nk_ui_type(NK_UI_TYPE_DATA, 0u).line_height * scale &&
+          value[0] >= row[0] && value[1] >= row[1] && value[2] <= row[2] && value[3] <= row[3],
+          "Display framebuffer and its arrows fit the focused row");
+    model.title_name = "Synthetic Showcase Scene With A Very Long Game Name";
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_QUIT, NK_OVERLAY_ID_QUIT_STAY);
+    (void)settle(ui, &state, &model);
+    list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+    CHECK(list_shows_whole(list, NK_OVERLAY_ID(0x004002u), 0, bar) &&
+          list_shows_whole(list, NK_OVERLAY_ID(0x004003u), 0, bar) &&
+          list_shows_whole(list, NK_OVERLAY_ID_QUIT_STAY, 0, bar) &&
+          list_shows_whole(list, NK_OVERLAY_ID_QUIT_CONFIRM, 0, bar) &&
+          frame_has_text(ui, &state, &model, NK_UI_STR(OVERLAY_QUIT_BODY)),
+          "the quit warning and both choices show without scrolling");
     nk_ui_destroy(ui);
 }
 
@@ -2670,7 +2720,9 @@ int main(int argc, char **argv) {
     test_controls_long_bindings_fit_their_cells();
     test_quit();
     test_pad_lost();
+    test_rooms_over();
     test_running_game();
+    test_pages_at_225_percent();
     test_fits_every_window();
     test_narrow_window_pages_complete();
     test_a_small_window_reaches_everything();

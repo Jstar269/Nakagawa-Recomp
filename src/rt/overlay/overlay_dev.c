@@ -199,12 +199,13 @@ static int value_row(NkUi *ui, NkUiId id, unsigned row, const char *label, const
     const NkUiTheme *theme = nk_ui_theme(ui);
     bool focused = nk_ui_button_focused(ui, id);
     NkUiLayout layout = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_grow(),
-                                          nk_overlay_fixed(DEV_ROW_HEIGHT), NK_UI_SPACE_3);
+                                          nk_overlay_fit(), NK_UI_SPACE_3);
     NkUiLayout cell = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_fixed(72.0f),
                                         nk_overlay_fit(), 0.0f);
     NkUiNavDir dir = NK_UI_DIR_NONE;
     char shown[64];
     int change = 0;
+    layout.height.min = DEV_ROW_HEIGHT;
     layout.align_y = NK_UI_ALIGN_CENTER;
     layout.padding_left = layout.padding_right = NK_UI_SPACE_3;
     if (nk_overlay_row_open(ui, id, &layout)) {
@@ -217,8 +218,9 @@ static int value_row(NkUi *ui, NkUiId id, unsigned row, const char *label, const
         } else {
             (void)snprintf(shown, sizeof(shown), "%s", value);
         }
-        nk_ui_text_role(ui, part(row, 2u), nk_ui_frame_text(ui, shown), NK_UI_TYPE_DATA,
-                        focused ? theme->accent_dark : theme->paper);
+        NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, focused ? theme->accent_dark : theme->paper);
+        data.wrap = true;
+        nk_ui_text(ui, part(row, 2u), nk_ui_frame_text(ui, shown), &data);
         nk_ui_end_container(ui);
     }
     switch (nk_overlay_row_input(ui, id, focused, &dir)) {

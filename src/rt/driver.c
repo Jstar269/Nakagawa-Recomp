@@ -72,6 +72,10 @@ static void driver_peak_stats_to_ace(void) {
     ace_set_peak_stats(pushes, frames, limited, min_gain);
 }
 
+/* The window already waited out the gap between sessions. Drop its pending focus pause
+ * if a new session started since then. A lost lobby cannot accept another room. */
+static int driver_rooms_possible(void) { return !sr_net_rooms_over(); }
+
 /* The window's overlay callbacks join once gui_init has a presenter that can draw it. */
 static SrPauseHost s_driver_pause_host = {
     .audio_enter = sr_audio_pause_enter,
@@ -1012,7 +1016,7 @@ have_image:;
         s_driver_pause_host.game_goes_on = sr_net_in_room;   /* the menu over the running game (#5853) */
         s_driver_pause_host.menu_open = gui_running_menu_open;
         s_driver_pause_host.menu_frame = gui_running_menu_frame;
-        s_driver_pause_host.online_session = sr_hle_net_online_session;
+        s_driver_pause_host.online_session = driver_rooms_possible;
 #ifdef SR_SDL3VK
         s_driver_pause_host.backgrounded = sdl3vk_app_backgrounded;
         s_driver_pause_host.drain = gui_pump;

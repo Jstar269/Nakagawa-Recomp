@@ -2797,12 +2797,12 @@ typedef struct SrPauseHost {
      * lost controller stop nothing: menu_open shows the menu instead (1 when it is open, 0 when it
      * cannot be shown, which refuses the request), and guest time, sound and the network go on.
      * menu_frame then follows each of the scheduler's window pumps, about 60 a second while the
-     * game runs; it does nothing while that menu is closed. All three or none. An app in the
+     * game runs, tracking room changes even with the menu closed. All three or none. An app in the
      * background and a scripted pause still stop the game. */
     int (*game_goes_on)(void);
     int (*menu_open)(SrPauseSource source);
     void (*menu_frame)(void);
-    /* 1 while an online session is open (sr_hle_net_online_session): a pause the player going to
+    /* 1 while another room is possible: a pause the player going to
      * another window asked for just before it (SR_PAUSE_SRC_FOCUS_LOST, #5865) is then dropped,
      * without a menu. NULL: never. */
     int (*online_session)(void);
@@ -2817,7 +2817,7 @@ void         gui_pause_enter(void);
 SrPauseFrame gui_pause_frame(void);
 void         gui_pause_leave(void);
 /* The same menu over a running game (SrPauseHost.menu_open and menu_frame).
- * menu_frame asks for a pause in the menu's place once sr_net_rooms_over answers 1. */
+ * menu_frame asks for a pause after sr_net_rooms_over stays true for two seconds. */
 int          gui_running_menu_open(SrPauseSource source);
 void         gui_running_menu_frame(void);
 /* A player quit request notifies the guest's registered exit callback (src/rt/hle.c, #1392).
