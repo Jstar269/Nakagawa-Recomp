@@ -787,8 +787,13 @@ static uint64_t fixture_change_value(const char *path) {
 #else
     struct stat info;
     if (stat(path, &info) != 0) return 0;
+#if defined(__APPLE__)
+    return (uint64_t)info.st_ctimespec.tv_sec * 1000000000ull +
+           (uint64_t)info.st_ctimespec.tv_nsec;
+#else
     return (uint64_t)info.st_ctim.tv_sec * 1000000000ull +
            (uint64_t)info.st_ctim.tv_nsec;
+#endif
 #endif
 }
 
@@ -865,6 +870,15 @@ static bool rewrite_preserving_size_and_mtime(const char *path, const char *byte
     write_text_file(path, bytes);
     fixture_sync_file(path);
     struct timespec times[2];
+#if defined(__APPLE__)
+    times[0] = before.st_atimespec;
+    times[1] = before.st_mtimespec;
+    if (utimensat(AT_FDCWD, path, times, 0) != 0) return false;
+    struct stat after;
+    if (stat(path, &after) != 0) return false;
+    return after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec &&
+           after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec;
+#else
     times[0] = before.st_atim;
     times[1] = before.st_mtim;
     if (utimensat(AT_FDCWD, path, times, 0) != 0) return false;
@@ -872,6 +886,7 @@ static bool rewrite_preserving_size_and_mtime(const char *path, const char *byte
     if (stat(path, &after) != 0) return false;
     return after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
            after.st_mtim.tv_nsec == before.st_mtim.tv_nsec;
+#endif
 #endif
 }
 
@@ -6556,6 +6571,9 @@ static void test_platform_cards_name_this_platform(void) {
     assert(strstr(app->last_error.message, "XDG_DATA_HOME") == NULL);
     restore_environment_value("NK_ANDROID_DATA_DIR", saved_android_data, had_android_data);
     free(saved_android_data);
+#elif defined(__APPLE__)
+    assert(strstr(app->last_error.message, "Set HOME") != NULL);
+    assert(strstr(app->last_error.message, "XDG_DATA_HOME") == NULL);
 #else
     assert(strstr(app->last_error.message, "XDG_DATA_HOME or HOME") != NULL);
 #endif
@@ -6581,7 +6599,7 @@ static void test_platform_cards_name_this_platform(void) {
         /* #4647: the path and the system's reason are kept apart. */
         assert(strcmp(folder_app->last_error.details, "/synthetic/saves/TEST00001") == 0);
         assert(strcmp(folder_app->last_error.boundary_text, "xdg-open failed") == 0);
-#if !defined(_WIN32) && !defined(_WIN64)
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__APPLE__)
         assert(strstr(folder_app->last_error.message, "xdg-utils") != NULL);
 #endif
         /* Copy details masks a folder outside the profile and keeps the reason: a path's
@@ -6853,8 +6871,8 @@ static void test_error_cards_are_plain(void) {
     app->build_session.disk_nearly_full = false;
     static const char *const kDiskWordReasons[] = {
         "[Errno 28] No space left on device: 'package.staging'",
-        "PACKAGE_BUILD_FAILED: ../buffer.c:1:2: error: #error No space left in buffer "
-        "(exit code 2)",
+        ("PACKAGE_BUILD_FAILED: ../buffer.c:1:2: error: #error No space left in buffer "
+         "(exit code 2)"),
         "OSError: [WinError 112] There is not enough space on the disk",
     };
     for (size_t i = 0u; i < sizeof(kDiskWordReasons) / sizeof(kDiskWordReasons[0]); ++i) {
@@ -24410,9 +24428,15 @@ static void psn_test_meddle_progress(uint64_t done, uint64_t total, void *userda
         fixture_sync_file(m->path);
         fixture_set_write_time(m->path, FIXTURE_WRITE_SECONDS);
         assert(stat(m->path, &after) == 0);
+#if defined(__APPLE__)
+        assert(after.st_size == before.st_size &&
+               after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec &&
+               after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec);
+#else
         assert(after.st_size == before.st_size &&
                after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
                after.st_mtim.tv_nsec == before.st_mtim.tv_nsec);
+#endif
     }
 #endif
 }
@@ -34934,6 +34958,10 @@ static void test_package_case_sibling_is_outside(void) {
 #if defined(_WIN32) || defined(_WIN64)
     printf("[PLAYER_STATE_TEST] SKIP package case-sibling containment: NTFS names fold case\n");
 #else
+    if (nk_platform_paths_fold_case()) {
+        printf("[PLAYER_STATE_TEST] SKIP package case-sibling containment: host names fold case\n");
+        return;
+    }
     char sep = nk_platform_path_separator();
     char cache_root[512], root[700], package_dir[900], sibling[900], link[960];
     char disc_id[MAX_DISC_ID_LEN], lower_disc_id[MAX_DISC_ID_LEN];
