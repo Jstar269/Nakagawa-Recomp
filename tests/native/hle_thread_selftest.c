@@ -41187,6 +41187,99 @@ static void test_vblank_subintr_measured_codes(void) {
            "unmeasured Enable/Disable lines and system sub-interrupts stop by name");
 }
 
+/* #2640: a handler that disables, enables or releases a VBLANK sub-interrupt from inside the
+ * interrupt. The change counts for the rest of the same VBLANK: a later number that was just
+ * disabled or released does not run in it, and one that was just enabled does. Measured on a PSP
+ * by pspautotests at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38: tests/intr/disablepending.expected
+ * (two VBLANKs for each case) and tests/intr/releaseself.expected (four VBLANKs for each case). */
+#define SUBINTR_INSIDE_FIRST 0x08a3c060u
+#define SUBINTR_INSIDE_SECOND 0x08a3c080u
+static struct {
+    uint32_t nid, target, result; /* the call the first handler makes on its first run */
+    char calls[16];               /* the number of every handler run, in order */
+    unsigned count;
+} s_subintr_inside;
+
+static void subintr_inside_second(CpuState *cpu) {
+    if (s_subintr_inside.count < sizeof(s_subintr_inside.calls) - 1u)
+        s_subintr_inside.calls[s_subintr_inside.count++] = (char)('0' + cpu->r[4]);
+}
+static void subintr_inside_first(CpuState *cpu) {
+    subintr_inside_second(cpu);
+    if (s_subintr_inside.count == 1u)
+        s_subintr_inside.result = td24b_dispatch4(s_subintr_inside.nid, 30u,
+                                                  s_subintr_inside.target, 0u, 0u);
+}
+
+static void subintr_release_all(void) {
+    for (uint32_t no = 0u; no < 16u; no++)
+        (void)td24b_dispatch4(NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, no, 0u, 0u);
+}
+
+static void test_vblank_subintr_changed_inside_the_interrupt(void) {
+    static const struct {
+        const char *what;
+        uint32_t first, second;       /* the two numbers; second 0 = one handler only */
+        int second_enabled;
+        uint32_t nid, target;
+        unsigned vblanks;
+        const char *calls;
+    } cases[] = {
+        {"disablepending: the first handler disables the second", 1u, 2u, 1,
+         NID_SCE_KERNEL_DISABLE_SUBINTR, 2u, 2u, "11"},
+        {"disablepending: the first handler enables a third", 1u, 3u, 0,
+         NID_SCE_KERNEL_ENABLE_SUBINTR, 3u, 2u, "1313"},
+        {"releaseself: a handler releases itself", 1u, 0u, 0,
+         NID_SCE_KERNEL_RELEASE_SUBINTR, 1u, 4u, "1"},
+        {"releaseself: a handler releases a later one", 2u, 3u, 1,
+         NID_SCE_KERNEL_RELEASE_SUBINTR, 3u, 4u, "2222"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_fixture();
+        sr_hle_init();
+        sr_test_guest_fn_reset();
+        sr_test_register_guest_fn(SUBINTR_INSIDE_FIRST, subintr_inside_first);
+        sr_test_register_guest_fn(SUBINTR_INSIDE_SECOND, subintr_inside_second);
+        s_vbl_next_us = UINT64_MAX;   /* only the VBLANKs raised below are delivered */
+        TCB *main_t = fixture_thread(0x5f9u, TH_RUNNING, 32);
+        main_t->started = 1;
+        s_cur = (int)(main_t - s_tcb);
+        memset(&s_subintr_inside, 0, sizeof(s_subintr_inside));
+        s_subintr_inside.nid = cases[i].nid;
+        s_subintr_inside.target = cases[i].target;
+        s_subintr_inside.result = 0x12345678u;
+        subintr_release_all();
+
+        uint32_t bad = td24b_dispatch4(NID_SCE_KERNEL_REGISTER_SUBINTR, 30u, cases[i].first,
+                                       SUBINTR_INSIDE_FIRST, 0u) |
+                       td24b_dispatch4(NID_SCE_KERNEL_ENABLE_SUBINTR, 30u, cases[i].first, 0u, 0u);
+        if (cases[i].second)
+            bad |= td24b_dispatch4(NID_SCE_KERNEL_REGISTER_SUBINTR, 30u, cases[i].second,
+                                   SUBINTR_INSIDE_SECOND, 0u);
+        if (cases[i].second_enabled)
+            bad |= td24b_dispatch4(NID_SCE_KERNEL_ENABLE_SUBINTR, 30u, cases[i].second, 0u, 0u);
+        for (unsigned n = 0u; n < cases[i].vblanks; n++) {
+            sched_raise_interrupt(SCHED_INTR_VBLANK);
+            sched_resume_interrupts(1u);
+        }
+        char what[160];
+        snprintf(what, sizeof(what), "%s: handlers run as on the PSP (%s, got %s)", cases[i].what,
+                 cases[i].calls, s_subintr_inside.calls);
+        expect(bad == 0u && strcmp(s_subintr_inside.calls, cases[i].calls) == 0, what);
+        snprintf(what, sizeof(what), "%s: the call inside the interrupt answers 0", cases[i].what);
+        expect(s_subintr_inside.result == 0u, what);
+        if (cases[i].nid == NID_SCE_KERNEL_RELEASE_SUBINTR) {
+            snprintf(what, sizeof(what), "%s: a second Release answers NOTFOUND_HANDLER",
+                     cases[i].what);
+            expect(td24b_dispatch4(NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, cases[i].target, 0u, 0u) ==
+                       0x80020068u,
+                   what);
+        }
+    }
+    subintr_release_all();   /* a later test's VBLANKs must not run these handlers */
+    sr_test_guest_fn_reset();
+}
+
 static void test_td24b_cheap_hle_batch(void) {
     uint32_t left = 0, right = 0;
 
@@ -93687,6 +93780,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac_context_abi();
     test_td24b_cheap_hle_batch();
     test_vblank_subintr_measured_codes();
+    test_vblank_subintr_changed_inside_the_interrupt();
     test_kernel_devkit_version_measured();
     test_power_identity_getters_measured();
     test_atrac_stream_ring_wrap();
