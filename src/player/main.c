@@ -3314,12 +3314,16 @@ static void player_report_shutdown(void) {
     s_report_job = NULL;
 }
 
+static void player_report_show(PlayerApp *app) {
+    player_app_set_view(app, VIEW_PROBLEM_REPORT);
+    if (s_report_job == NULL) player_report_start(app, false);
+}
+
 /* The report runs the packaged Python: a ZIP that holds it packed unpacks it first (#4266), and
    the page opens once that is done (player_unpack_poll). */
 static void player_report_open(PlayerApp *app) {
     if (s_report_job == NULL && player_app_unpack_for_report(app)) return;
-    player_app_set_view(app, VIEW_PROBLEM_REPORT);
-    if (s_report_job == NULL) player_report_start(app, false);
+    player_report_show(app);
 }
 
 /* The Settings controls. Each change is saved as it is made. */
@@ -6844,7 +6848,9 @@ static void player_unpack_poll(PlayerApp *app) {
                        job->code, job->message);
     player_app_unpack_finished(app, job->result, job->code, job->message);
     free(job);
-    if (player_app_unpack_take_report(app)) player_report_open(app);
+    /* Not asked again whether the tools are there: when another program took one, the page says
+       that Python is missing, and the unpacking doesn't start over and over. */
+    if (player_app_unpack_take_report(app)) player_report_show(app);
 }
 
 /* Closing: the worker stops between two files and removes what it wrote. */

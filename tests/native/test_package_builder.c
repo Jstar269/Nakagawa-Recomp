@@ -3255,6 +3255,10 @@ static void test_packed_tools_stopped_anywhere_leave_nothing(void) {
     assert(packed_unpack(&fx, &blocked, code, message) == PACKAGE_UNPACK_FAILED);
     assert(strcmp(code, "DISK_WRITE_FAILED") == 0);
     assert(strstr(message, "Nakagawa couldn't unpack the build tools") == message);
+    /* No data folder at all: nothing goes to the drive's root. */
+    fx.data[0] = '\0';
+    assert(packed_unpack(&fx, &blocked, code, message) == PACKAGE_UNPACK_FAILED && blocked.calls == 0);
+    assert(strcmp(code, "DISK_WRITE_FAILED") == 0);
     /* One whose path leaves no room for the longest file. */
     memset(fx.data, 'd', 500u);
     fx.data[500] = '\0';
@@ -3539,6 +3543,16 @@ static void test_packed_tools_update_and_older_data_folder(void) {
     free(old.list);
     free(next.list);
     free(last.list);
+}
+
+static void test_packed_tools(void) {
+    test_packed_tools_unpack_once_and_the_finders_use_them();
+    test_packed_tools_stopped_anywhere_leave_nothing();
+    test_packed_tools_changed_files_are_refused();
+    test_packed_tools_damaged_list_is_refused();
+    test_packed_tools_two_windows_at_once();
+    test_packed_tools_update_and_older_data_folder();
+    puts("[PACKAGE_BUILDER_TEST] packed tools PASS");
 }
 
 #if !defined(__ANDROID__)
@@ -6235,6 +6249,14 @@ int main(int argc, char *argv[]) {
         printf("PACKAGE_BUILDER_CLI status=PASS path=%s\n", cli_path);
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--packed-tools") == 0) {
+        native_test_create_root("packed-tools");
+        native_test_isolate_user_data_roots();
+        native_test_assert_cache_root_isolated();
+        native_test_assert_config_root_isolated();
+        test_packed_tools();
+        return 0;
+    }
     if (argc == 4 && strcmp(argv[1], "--unpack-tools") == 0) {
         return run_unpack_route(argv[2], argv[3]);
     }
@@ -6317,12 +6339,7 @@ int main(int argc, char *argv[]) {
     test_remove_tools_lock_scan_sees_every_entry();
     test_clear_shared_library_cache_keeps_other_caches();
     test_bundled_prerequisites();
-    test_packed_tools_unpack_once_and_the_finders_use_them();
-    test_packed_tools_stopped_anywhere_leave_nothing();
-    test_packed_tools_changed_files_are_refused();
-    test_packed_tools_damaged_list_is_refused();
-    test_packed_tools_two_windows_at_once();
-    test_packed_tools_update_and_older_data_folder();
+    test_packed_tools();
 #if !defined(__ANDROID__)
     test_replacing_a_tree_never_leaves_none();
     test_release_install_runs_only_its_own_python();

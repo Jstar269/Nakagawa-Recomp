@@ -11437,9 +11437,17 @@ static void player_prereq_resume_as(PlayerApp *app, const PlayerRebuildEntry *qu
 /* The unpacking of a packed ZIP's tools (#4266), for games[game_index] or, with -1, for the
    report alone. */
 static void player_unpack_begin(PlayerApp *app, int game_index) {
+    PlayerPrerequisiteState *flow = &app->prerequisites;
     app->asking_cancel = false;
-    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
-    app->prerequisites.phase = PLAYER_PREREQ_UNPACK;
+    /* Not the whole state: the notices page, which this may run behind, shows its items and folder. */
+    flow->phase = PLAYER_PREREQ_UNPACK;
+    flow->disc_id[0] = flow->iso_path[0] = flow->variant[0] = '\0';
+    flow->current_item[0] = flow->error_code[0] = flow->error_message[0] = '\0';
+    flow->total_bytes = flow->total_received_bytes = 0;
+    flow->item_total_bytes = flow->item_received_bytes = 0;
+    flow->cancel_requested = flow->bootstrap_python = flow->repair = false;
+    flow->resume_build_pending = flow->queue_retry = flow->from_queue = flow->pinned = false;
+    flow->open_report = flow->unpacked = false;
     app->prerequisite_job_started = false;
     app->prerequisite_fetcher_started = false;
     app->prerequisite_bootstrap_ready = false;
@@ -12312,15 +12320,40 @@ static void player_unpack_end(PlayerApp *app, PlayerPrerequisitePhase phase, Pla
     if (app->active_view == VIEW_PREREQ_PROGRESS) app->active_view = next;
 }
 
+/* What is open while the queue unpacks and starts its build behind it. A card for that work never
+   takes its place: it waits in the queue, which pauses and shows it once the library is in front
+   (player_app_rebuild_queue_step). player_app_defer_background_result, where it exists, belongs
+   here. */
+typedef struct {
+    ErrorState *last_error; /* a copy; NULL when the card may open at once */
+    PlayerView view;
+    bool ask_visible;
+} PlayerOpenPage;
+
+static PlayerOpenPage player_open_page_keep(const PlayerApp *app, bool background) {
+    PlayerOpenPage page = {NULL, app->active_view, app->add_build_ask.visible};
+    if (background) page.last_error = (ErrorState *)malloc(sizeof(*page.last_error));
+    if (page.last_error) *page.last_error = app->last_error;
+    return page;
+}
+
+/* With `card`, the call in between opened one. */
+static void player_open_page_restore(PlayerApp *app, PlayerOpenPage *page, bool card) {
+    if (page->last_error && card) {
+        app->rebuild_queue.deferred_start_error = app->last_error;
+        app->last_error = *page->last_error;
+        app->active_view = page->view;
+        app->add_build_ask.visible = page->ask_visible;
+    }
+    free(page->last_error);
+    page->last_error = NULL;
+}
+
 static void player_unpack_failed(PlayerApp *app, const char *code, const char *message) {
     const bool report = app->prerequisites.open_report;
     const bool build = app->prerequisites.disc_id[0] != '\0' && !app->prerequisites.from_queue &&
                        !app->android_export.resume_after_tools;
-    const bool background = app->active_view != VIEW_PREREQ_PROGRESS;
-    const bool ask_visible = app->add_build_ask.visible;
-    const PlayerView view = app->active_view;
-    ErrorState *open_card = background ? (ErrorState *)malloc(sizeof(*open_card)) : NULL;
-    if (open_card) *open_card = app->last_error;
+    PlayerOpenPage page = player_open_page_keep(app, app->active_view != VIEW_PREREQ_PROGRESS);
     player_unpack_end(app, PLAYER_PREREQ_IDLE, VIEW_LIBRARY);
     app->prerequisites.open_report = false;
     if (strcmp(code, "PREREQUISITE_BUNDLE_INVALID") == 0) {
@@ -12338,14 +12371,7 @@ static void player_unpack_failed(PlayerApp *app, const char *code, const char *m
                  app->prerequisites.iso_path);
         app->last_error.retry = PLAYER_ERROR_RETRY_BUILD;
     }
-    if (!open_card) return;
-    /* Never over what is open. The queue pauses, and its next step in front of the library shows
-       this card (player_app_rebuild_queue_step). */
-    app->rebuild_queue.deferred_start_error = app->last_error;
-    app->last_error = *open_card;
-    app->active_view = view;
-    app->add_build_ask.visible = ask_visible;
-    free(open_card);
+    player_open_page_restore(app, &page, true);
 }
 
 void player_app_unpack_finished(PlayerApp *app, PackageUnpackResult result, const char *code,
@@ -12478,8 +12504,10 @@ static bool player_prereq_resume_build(PlayerApp *app) {
                    strcmp(entry->disc_id, app->prerequisites.disc_id) != 0 ||
                    entry->pinned != app->prerequisites.pinned ||
                    strcmp(entry->variant, app->prerequisites.variant) != 0)) return false;
+    PlayerOpenPage page = player_open_page_keep(app, queued && app->prerequisites.unpacked);
     bool started = player_app_start_package_build_view(app, game_index, !queued, NULL,
                                                        queued ? entry : NULL);
+    player_open_page_restore(app, &page, !started);
     /* As the queue's own start does: the build is the queue's from here, so one that ends
        before the queue's next step still reaches the queue, not an error card. */
     if (started && queued && app->build_session.is_building) {

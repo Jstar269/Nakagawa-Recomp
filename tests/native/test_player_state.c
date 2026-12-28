@@ -19093,8 +19093,12 @@ static void test_packed_tools_build(const char *self_executable) {
     queue->entries[0].state = PLAYER_REBUILD_PENDING;
     queue->entries[0].kind = PLAYER_QUEUE_BUILD;
     memset(app->runtime_package_cache, 0, sizeof(app->runtime_package_cache));
+    assert(player_app_open_prerequisite_about(app) && app->prerequisites.bundle_root[0]);
     player_app_set_error(app, "OPEN_CARD", "An open card", "Its text.", "Back to settings", VIEW_SETTINGS);
     player_app_rebuild_queue_step(app);
+    /* The notices page keeps its list. */
+    assert(app->prerequisites.item_count == 1 && app->prerequisites.items.count == 1 &&
+           app->prerequisites.bundle_root[0]);
     assert(app->prerequisites.phase == PLAYER_PREREQ_UNPACK && app->prerequisites.from_queue);
     assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, "OPEN_CARD") == 0);
     assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
@@ -19114,6 +19118,24 @@ static void test_packed_tools_build(const char *self_executable) {
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_LIBRARY);
 
+    /* Unpacked behind Settings, and then the build cannot start: that card waits in the same way. */
+    queue->paused = false;
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_rebuild_queue_step(app);
+    packed_unpack(app, packed);
+    packed_path(path, sizeof(path), packed->folder, "source/tools/nk_cli.py");
+    assert(nk_remove_utf8(path) == 0);
+    app->last_error.error_code[0] = '\0';
+    assert(!packed_resume(app));
+    assert(app->active_view == VIEW_SETTINGS && !app->last_error.error_code[0]);
+    player_app_rebuild_queue_step(app);
+    player_app_rebuild_queue_step(app);
+    assert(queue->paused && app->active_view == VIEW_SETTINGS);
+    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_ERROR &&
+           strcmp(app->last_error.error_code, "PREREQUISITE_BUNDLE_INVALID") == 0);
+
     /* Resumed: the game builds, and the page that is open stays. */
     queue->paused = false;
     player_app_set_view(app, VIEW_SETTINGS);
@@ -19121,6 +19143,7 @@ static void test_packed_tools_build(const char *self_executable) {
     packed_unpack(app, packed);
     assert(app->active_view == VIEW_SETTINGS && packed_resume(app));
     assert(app->active_view == VIEW_SETTINGS && app->build_session.is_building);
+    assert(app->last_error.error_code[0] && !queue->deferred_start_error.error_code[0]); /* no old card */
     assert(queue->build_generation == app->build_session.session_generation);
     poll_player_package_build_to_terminal(app);
     assert(app->build_session.is_complete);
