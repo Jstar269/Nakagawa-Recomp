@@ -92,7 +92,7 @@ static int atrac_samples_per_frame(const Atrac *a) {
  * file frame 1, and its table (one frame more from 1979, two from 3003) is the rule here.
  *
  * leadSamples is 0 when the start is not known, and the track then keeps its earlier frame mapping:
- * a 4-byte fact chunk, a 12-byte one whose two offsets differ, ATRAC3 offsets 1 .. 954 (their
+ * a 4-byte ATRAC3+ fact chunk, a 12-byte one whose two offsets differ, ATRAC3 offsets 1 .. 954 (their
  * decode is refused, #1096), and a track whose samples do not fit its data, which a PSP refuses. */
 #define ATRAC3PLUS_DECODER_DELAY 368u
 static uint32_t atrac_decoder_delay(const Atrac *a) {
@@ -232,6 +232,10 @@ static void atrac_stream_window_consume(Atrac *a, uint32_t bytes) {
 #define ATRAC3_SETDATA_NO_DATA_MIN_DELAY 1387u   /* from here a prefix with no data chunk is refused (#5930) */
 #define ATRAC3_FIRST_FRAME_DECODER_DELAY 69u     /* the decoder's own delay in samples (#1096) */
 #define ATRAC3PLUS_FIRST_FRAME_DECODER_DELAY 368u   /* headerfields.expected (atrac_parse_track) */
+static int s_at3_first_frame_reported;
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_atrac_first_frame_note_reset(void) { s_at3_first_frame_reported = 0; }
+#endif
 static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *refusal) {
     /* Scan the RIFF for "fmt " (frame size / blockAlign), "fact" (total samples),
      * "data" (frame payload offset) and "smpl" (loop points). The input is
@@ -285,6 +289,11 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
             fact8 = sz == 8u;
             fact8Offset = fact8 ? MEM_R32(p + 12u) : 0u;
             if (a->codecType == ATRAC_CODEC_AT3) {
+                if (sz == 4u && !s_at3_first_frame_reported) {
+                    fprintf(stderr, "ATRAC3_NOT_MEASURED: a 4-byte fact chunk has no delay word. "
+                                    "The track is refused (#3703).\n");
+                    s_at3_first_frame_reported = 1;
+                }
                 if (sz != 8u && sz != 12u) return 0;
                 at3FactSize = sz;
                 at3FactDelay = MEM_R32(p + 12u);
@@ -376,7 +385,7 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
      * c0mono.expected accept an ATRAC3 track that claims more data than its file has, and one whose
      * RIFF size says 1.  (A RIFF size below the header is still refused above.)
      *
-     * Not recorded, so not refused: 4-byte and 12-byte fact chunks, and a prefix that ends before
+     * The fit check skips 4-byte ATRAC3+ and 12-byte fact chunks, and a prefix that ends before
      * the data chunk header, except that ATRAC3 from offset 1387 keeps its earlier refusal there
      * (#5930).  A partial last frame counts as a frame, INFERRED: a 52964-byte track (173.97 frames
      * of 304 bytes) was accepted at 1797 (#1096), where rounding down would refuse it.  The MOut
@@ -1555,13 +1564,14 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
  * and the call that reaches the fact sample count returns the rest with the end flag, also where
  * d + 69 reaches two frames or more (delay 1979 over 4 frames: 1024, 1024; delay 3000 over 5
  * frames: 3, 1024, 1024), and where the data holds more than the samples (delay 1387 over 3 frames
- * with 1024 samples: 592, 432).  The HLE matches every call (#3776).  Which decoded samples those
- * calls carry is not measured (the frames are silent), and 1798 .. 1854 is not measured at all, so above 1797 the length rule is applied
- * and ATRAC3_NOT_MEASURED is reported once.  A 12-byte fact chunk is not measured either and
- * keeps the complete decoder frame, except where its two offsets are equal (atrac_decoder_delay's
- * comment, which also says which frames the 2026-12-23 sweep, with sound, heard). */
+ * with 1024 samples: 592, 432).  The HLE matches every call (#3776).
+ * PSP-AT3-003 (2026-12-23) measured which samples the calls return on tracks with sound (see
+ * atrac_decoder_delay).  The rule for 1798 .. 1854 is INFERRED between the measurements at 1797
+ * and 1855.  A game's own use is not measured.  Above 3072 the HLE applies the same length rule
+ * and reports ATRAC3_NOT_MEASURED once.  A 12-byte fact chunk with unequal offsets keeps the
+ * complete decoder frame and shares that note with a refused 4-byte fact chunk. */
 #define ATRAC3_FIRST_FRAME_MIN_DELAY 955u        /* smallest nonzero delay the first decode accepts */
-#define ATRAC3_FIRST_FRAME_MEASURED_MAX 1797u    /* largest delay measured on the accepted side */
+#define ATRAC3_FIRST_FRAME_MEASURED_MAX 3072u    /* largest delay measured on a fitting track */
 /* The leading samples of the first decoded frame the delay word names, whether or not the first
  * call is then refused; sceAtracGetNextSample reports the rest of the frame for every delay. */
 static int atrac3_first_frame_drop(uint32_t delay) {
@@ -1575,28 +1585,27 @@ static int atrac3_first_frame_skip(uint32_t delay) {
 /* Returns the first-call error for a refused delay (0 otherwise) and sets
  * *skip to the leading samples the first frame drops. */
 static uint32_t atrac3_first_frame_rule(const Atrac *a, int *skip) {
-    static int reported;
     *skip = 0;
     if (a->codecType != ATRAC_CODEC_AT3 || !a->at3FirstFramePending)
         return 0;
     if (a->at3FactSize == 8u || a->leadSamples) {
         int dropped = atrac3_first_frame_skip(a->at3FactDelay);
         if (dropped < 0) return ATRAC_ERROR_API_FAIL;
-        if (a->at3FactDelay > ATRAC3_FIRST_FRAME_MEASURED_MAX && !reported) {
+        if (a->at3FactDelay > ATRAC3_FIRST_FRAME_MEASURED_MAX && !s_at3_first_frame_reported) {
             fprintf(stderr,
                     "ATRAC3_NOT_MEASURED: first-frame length for fact delay %u is not measured; "
                     "the measured length rule is applied (#1096).\n", a->at3FactDelay);
-            reported = 1;
+            s_at3_first_frame_reported = 1;
         }
         *skip = dropped;
         return 0;
     }
-    if (!reported) {
+    if (!s_at3_first_frame_reported) {
         fprintf(stderr,
                 "ATRAC3_NOT_MEASURED: first-frame length for fact size %u delay %u is not measured; "
                 "the complete decoder frame is kept (#1096).\n",
                 a->at3FactSize, a->at3FactDelay);
-        reported = 1;
+        s_at3_first_frame_reported = 1;
     }
     return 0;
 }
