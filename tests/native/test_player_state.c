@@ -52618,7 +52618,8 @@ static void memstick_set_aside_name(const NkMemstickPaths *paths, char out[NK_MA
 
 static void memstick_join(char *out, size_t size, const char *base, const char *relative) {
     const char sep = nk_platform_path_separator();
-    snprintf(out, size, "%s%c%s", base, sep, relative);
+    const int written = snprintf(out, size, "%s%c%s", base, sep, relative);
+    assert(written > 0 && (size_t)written < size);
     for (char *at = out + strlen(base) + 1u; *at; ++at) {
         if (*at == '/') *at = sep;
     }
