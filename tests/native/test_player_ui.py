@@ -15422,7 +15422,10 @@ class NativePlayerUiTests(unittest.TestCase):
                     run = self.run_player("wizard2", (
                         f"DROP_FILE={disc}", wait, f"MOUSE_ON={0x4304}", "TOUCH_DOWN", "TOUCH_UP",
                         wait, "KEY_RETURN", wait, "KEY_ESCAPE", wait, "KEY_RETURN", wait,
-                        f"MOUSE_ON={0x430D}", "TOUCH_DOWN", "TOUCH_UP", "PAD_START", wait,
+                        f"MOUSE_ON={0x430D}", "TOUCH_DOWN", "TOUCH_UP", wait,
+                        # The name's row opens the editor; Done comes back to the row.
+                        f"MOUSE_ON={self.SETTINGS_NICKNAME}", "TOUCH_DOWN", "TOUCH_UP", wait, "TEXT=Kai",
+                        "PAD_START", wait, f"MOUSE_ON={0x4304}", "TOUCH_DOWN", "TOUCH_UP", wait,
                         "KEY_RIGHT", "KEY_RETURN",
                     ), width=w, height=h, settings={"text_size": pct})
                     frames, settings = run["frames"], run["settings"]
@@ -15431,6 +15434,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(steps, ["select_game", "inspect_verify", "look", "name",
                                              "look", "name", "updates", "play"])
                     self.assertEqual(settings["game_language"], 0)
+                    self.assertEqual(settings["nickname"], "Kai")
                     self.assertTrue(settings["nickname_asked"] and settings["update_question_asked"])
                     self.assertFalse(settings["check_updates_at_start"])
 

@@ -436,7 +436,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
                FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_BLOCKED,
-               FLOW_WIZ_LOOK, FLOW_WIZ_PAD, FLOW_WIZ_UPDATES, FLOW_WIZ_PLAY,
+               FLOW_WIZ_LOOK, FLOW_WIZ_PAD, FLOW_WIZ_NAME, FLOW_WIZ_UPDATES, FLOW_WIZ_PLAY,
                FLOW_WIZ_COPY_FAILED, FLOW_WIZ_GUIDED, FLOW_ERROR_STOP, FLOW_ERROR_CRASH,
                FLOW_DISC_CHECKING, FLOW_DISC_SUPPORTED,
                FLOW_DISC_UNTESTED, FLOW_DISC_FONTS, FLOW_DISC_IMPORTED, FLOW_DISC_BLOCKED, FLOW_DISC_UNSUPPORTED,
@@ -1422,7 +1422,16 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
             wizard.enhanced = wizard.ace_available = wizard.ace = true;
             wizard.text_size = "Larger";
             break;
-        case FLOW_WIZ_PAD: wizard.step = WIZARD_STEP_CONTROLS; break;
+        case FLOW_WIZ_PAD:
+            wizard.step = WIZARD_STEP_CONTROLS;
+            wizard.south_name = "Cross";
+            wizard.east_name = "Circle";
+            break;
+        case FLOW_WIZ_NAME: /* the widest name and language */
+            wizard.step = WIZARD_STEP_NAME;
+            wizard.nickname = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+            wizard.language = NK_UI_EN_LANG_TW;
+            break;
         case FLOW_WIZ_UPDATES: wizard.step = WIZARD_STEP_UPDATES; break;
         case FLOW_WIZ_PLAY:
             wizard.step = WIZARD_STEP_PLAY;
@@ -2354,7 +2363,6 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
                          NULL);
         memset(&nickname, 0, sizeof(nickname));
         nickname.first_launch = which == FLOW_NICKNAME_FIRST;
-        if (nickname.first_launch) nickname.language = "English";
         nickname.keyboard = &keyboard;
         nickname.current = "Player";
         nickname.refused = which == FLOW_NICKNAME_REFUSED;
@@ -3836,6 +3844,7 @@ static void test_wizard_actions(void) {
         {FLOW_WIZ_EXPERIMENTAL, PLAYER_UI_ID_WIZARD_CANCEL, PLAYER_UI_WIZARD_SKIP_BUILD, "Skip build"},
         {FLOW_WIZ_LOOK, PLAYER_UI_ID_WIZARD_ACE, PLAYER_UI_WIZARD_ACE, "Ace"},
         {FLOW_WIZ_PAD, PLAYER_UI_ID_WIZARD_SECOND, PLAYER_UI_WIZARD_EAST, "East confirms"},
+        {FLOW_WIZ_NAME, PLAYER_UI_ID_WIZARD_CANCEL, PLAYER_UI_WIZARD_NEXT, "Continue keeps the name"},
         {FLOW_WIZ_PLAY, PLAYER_UI_ID_WIZARD_PRIMARY, PLAYER_UI_WIZARD_CANCEL, "Go to library"},
         {FLOW_WIZ_BLOCKED, PLAYER_UI_ID_WIZARD_PRIMARY, PLAYER_UI_WIZARD_CHOOSE_DIFFERENT,
          "a disc this version cannot use is not offered to the library (#1280)"},
@@ -3862,6 +3871,12 @@ static void test_wizard_actions(void) {
     };
     PlayerUiAction no = activate_flow_button(PLAYER_UI_ID_WIZARD_SECOND, FLOW_WIZ_UPDATES);
     CHECK(no.kind == PLAYER_UI_ACTION_UPDATE_QUESTION && !no.choice_index, "No updates");
+    PlayerUiAction name = activate_flow_button(PLAYER_UI_ID_SETTINGS_NICKNAME, FLOW_WIZ_NAME);
+    PlayerUiAction language = activate_flow_button(PLAYER_UI_ID_LANGUAGE, FLOW_WIZ_NAME);
+    CHECK(name.kind == PLAYER_UI_ACTION_SETTINGS && (unsigned)name.primary == PLAYER_UI_SETTINGS_EDIT_NICKNAME &&
+              language.kind == PLAYER_UI_ACTION_SETTINGS &&
+              (unsigned)language.primary == PLAYER_UI_SETTINGS_LANGUAGE,
+          "the name step's rows open the nickname editor and change the game language");
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         CHECK(wizard_op_is(activate_flow_button(cases[i].id, cases[i].which), cases[i].op),
               cases[i].what);
@@ -21294,6 +21309,10 @@ static void test_wizard_steps_match_the_route(void) {
     CHECK(dump_flow_case(FLOW_WIZ_WELCOME, dump, sizeof(dump)) &&
               strstr(dump, "\"6  PLAY\"") != NULL,
           "Play is the last step");
+    CHECK(dump_flow_case(FLOW_WIZ_PAD, dump, sizeof(dump)) && strstr(dump, "\"CROSS\"") &&
+              strstr(dump, "\"CIRCLE\""), "the confirm question uses the pad's own names");
+    CHECK(dump_flow_case(FLOW_WIZ_PLAY, dump, sizeof(dump)) && strstr(dump, "\"BUILDING 42%\""),
+          "the last step says how far the build is");
 }
 
 /* #5508: every chip's words fit their chip, the Developer step's among them, before, on and
@@ -21301,7 +21320,7 @@ static void test_wizard_steps_match_the_route(void) {
    long for it and takes the room from the others, so equally wide chips are part of the fit. */
 static void test_wizard_chips_hold_their_words(void) {
     static const FlowCase cases[] = {FLOW_WIZ_WELCOME, FLOW_WIZ_OPTIONS, FLOW_WIZ_CHOOSE,
-        FLOW_WIZ_LOOK, FLOW_WIZ_PAD, FLOW_NICKNAME_FIRST, FLOW_WIZ_UPDATES, FLOW_WIZ_PLAY};
+        FLOW_WIZ_LOOK, FLOW_WIZ_PAD, FLOW_WIZ_NAME, FLOW_WIZ_UPDATES, FLOW_WIZ_PLAY};
     static const struct { int w, h; } windows[] = {
         {640, 480}, {800, 360}, {960, 540}, {1280, 720}, {1280, 800}};
     static const int pcts[] = {100, 125, 150};

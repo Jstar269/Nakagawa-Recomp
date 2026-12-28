@@ -287,8 +287,6 @@ typedef enum {
    physical keyboard types into the same text (player_ui_nk.c). */
 typedef struct {
     bool first_launch;
-    const char *language;
-    unsigned omitted;
     bool server_mode;       /* false: console nickname; true: custom ad hoc relay host[:port] */
     bool port_mode;         /* Online play's port offset (#1139): digits, 0 to 65535 */
     bool ra_username_mode;  /* RetroAchievements' sign-in form: the username (#1316) */
@@ -643,6 +641,8 @@ typedef struct {
     unsigned omitted;
     bool enhanced, ace_available, ace, confirm_east, unknown_pad, building;
     const char *text_size;
+    const char *nickname, *language;
+    const char *south_name, *east_name;     /* what the pad prints on the two buttons */
     int percent;
     /* Select game */
     bool has_iso;

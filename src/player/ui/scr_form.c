@@ -296,10 +296,10 @@ size_t player_ui_sign_in_password_chars(const PlayerUiSignInForm *form) {
    on-screen keyboard with Done and Skip (first launch) or Cancel (Settings). A physical keyboard
    also types into the box (player_ui_nk.c); Back is Skip or Cancel. */
 PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *model) {
-    const NkUiPromptItem prompts_first[] = {
+    static const NkUiPromptItem prompts_first[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(FORM_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(FORM_TYPE)},
         {NK_UI_PROMPT_ACT_OPTIONS, NK_UI_STR(FORM_DELETE)}, {NK_UI_PROMPT_ACT_MENU, NK_UI_STR(FORM_DONE)},
-        {NK_UI_PROMPT_ACT_BACK, model && model->language ? NK_UI_STR(WIZARD_BACK) : NK_UI_STR(FORM_SKIP)}
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(FORM_SKIP)}
     };
     static const NkUiPromptItem prompts_settings[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(FORM_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(FORM_TYPE)},
@@ -346,8 +346,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                                   model->logical_height > 80.0f ? model->logical_height : 800.0f,
                                   640.0f * nk_ui_text_scale(ui));
     if (inner <= 0.0f) return result;
-    if (model->language) scr_wizard_steps(ui, 3, model->omitted, inner);
-    else scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
+    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
                      model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
                      : model->steam_key_mode || model->steam_text_mode ? NK_UI_STR(STEAM_ART_TITLE)
                      : model->local_play_mode ? NK_UI_STR(FORM_LOCAL_PLAY)
@@ -433,10 +432,6 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
             nk_ui_end_container(ui);
         }
     }
-    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_2);
-    row.align_y = NK_UI_ALIGN_CENTER;
-    bool controls = model->language && nk_ui_begin_container(ui, WIZ_ID(0x700u), &row, NULL);
-    float room = inner;
     if (!secret && !(model->refused && (model->server_mode || model->port_mode))) {
         /* The count, in the warning colour once the text is full. A password has none: its
            stars already show how long it is. Nor has a refused address or port, whose length is not
@@ -444,24 +439,8 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
         char count[32];
         bool full = strlen(typed) >= keyboard->cap;
         (void)ui_keyboard_count_text(keyboard, count, sizeof(count));
-        if (controls) {
-            NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
-            room -= nk_ui_text_width(ui, count, &style) + NK_UI_SPACE_2;
-        }
         nk_ui_text_role(ui, FLOW_ID_NICKNAME_COUNT, count, NK_UI_TYPE_CAPTION,
                         full ? theme->warning : theme->muted);
-    }
-    if (controls) {
-        char label[SCR_WIZARD_LABEL_MAX];
-        room -= nk_ui_button_width(ui, NK_UI_STR(WIZARD_BACK), 0) + NK_UI_SPACE_2;
-        if (nk_ui_button(ui, PLAYER_UI_ID_LANGUAGE,
-                         scr_wizard_label(ui, label, sizeof(label), NK_UI_STR(GAME_LANGUAGE),
-                                          model->language, room), NK_UI_BUTTON_GROW))
-            result = action(PLAYER_UI_ACTION_SETTINGS, 0, (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_LANGUAGE);
-        if (nk_ui_button(ui, PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0) ||
-            nk_ui_take_event(ui, NK_UI_EV_BACK, NULL))
-            result = action(PLAYER_UI_ACTION_WIZARD, 0, (PlayerUiPrimaryAction)PLAYER_UI_WIZARD_BACK);
-        nk_ui_end_container(ui);
     }
     if (model->refused) {
         char server_note[320];

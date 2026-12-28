@@ -22224,9 +22224,12 @@ static void player_app_wizard_step_forward(PlayerApp *app) {
                 app->request_file_picker = true;
             }
             break;
+        case WIZARD_STEP_NAME:
+            (void)player_app_nickname_prompt_answer(app, NULL); /* the name in use, typed here or not */
+            wizard_move(app, 1);
+            break;
         case WIZARD_STEP_LOOK:
         case WIZARD_STEP_CONTROLS:
-        case WIZARD_STEP_NAME:
         case WIZARD_STEP_UPDATES:
             wizard_move(app, 1);
             break;
@@ -28499,10 +28502,8 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
 }
 
 bool player_app_nickname_prompt_visible(const PlayerApp *app) {
-    if (app && app->active_view == VIEW_SETUP_WIZARD)
-        return app->wizard.step == WIZARD_STEP_NAME;
     return app && !app->settings.nickname_asked && !app->settings_newer_schema &&
-           !app->nickname_prompt_held;
+           !app->nickname_prompt_held && app->active_view != VIEW_SETUP_WIZARD; /* which has its own step */
 }
 
 bool player_app_nickname_prompt_answer(PlayerApp *app, const char *nickname) {

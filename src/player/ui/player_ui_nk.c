@@ -1248,6 +1248,12 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
         case WIZARD_STEP_CONTROLS:
             model.confirm_east = app->settings.confirm_east;
             model.unknown_pad = app->input_settings.pad_setup_offer == INPUT_PAD_SETUP_OFFER_NEW;
+            model.south_name = input_settings_pad_button_name(&app->input_settings, NK_HOST_BUTTON_SOUTH);
+            model.east_name = input_settings_pad_button_name(&app->input_settings, NK_HOST_BUTTON_EAST);
+            break;
+        case WIZARD_STEP_NAME:
+            model.nickname = app->settings.nickname;
+            model.language = player_language_label(app->settings.game_language);
             break;
         case WIZARD_STEP_PLAY: {
             int i = player_app_find_added_game(app, game);
@@ -1260,7 +1266,6 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
                 PackageBuildHostState status;
                 package_builder_host_state(&app->build_session, &status);
                 model.percent = status.percent > 0 ? status.percent : 0;
-                model.summary_line = app->build_session.current_stage_name;
             }
             break;
         }
@@ -3284,7 +3289,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     bool second = (app->wizard.step == WIZARD_STEP_LOOK &&
                                    app->settings.enhanced.library == PLAYER_PLAY_ENHANCED) ||
                                   (app->wizard.step == WIZARD_STEP_CONTROLS && app->settings.confirm_east);
-                    focus = second ? PLAYER_UI_ID_WIZARD_SECOND : PLAYER_UI_ID_WIZARD_PRIMARY;
+                    focus = second ? PLAYER_UI_ID_WIZARD_SECOND
+                            : app->wizard.step == WIZARD_STEP_NAME ? PLAYER_UI_ID_WIZARD_CANCEL /* Continue */
+                                                                   : PLAYER_UI_ID_WIZARD_PRIMARY;
                 }
                 break;
             case VIEW_BUILDING_PACKAGE:
@@ -7744,7 +7751,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (!player->nickname_open && player_app_nickname_prompt_visible(app)) {
         player->nickname_return_focus = nk_ui_focused(player->ui);
         player_ui_nickname_open(player, true, false);
-        if (app->active_view == VIEW_SETUP_WIZARD) player->nickname_focus = PLAYER_UI_ID_LANGUAGE;
     } else if (!player->nickname_open && player->nickname_return_focus != 0u) {
         nk_ui_focus_return(player->ui, player->nickname_return_focus);
         player->nickname_return_focus = 0u;
@@ -7763,11 +7769,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->nickname_focus = 0u;
         }
         model.first_launch = player->nickname_first_launch;
-        if (model.first_launch && app->active_view == VIEW_SETUP_WIZARD) {
-            model.language = player_language_label(app->settings.game_language);
-            model.omitted = wizard_omitted(app);
-            player->nickname_return_focus = 0;
-        }
         model.server_mode = player->nickname_is_server;
         model.local_play_mode = player->nickname_is_local_play;
         model.port_mode = player->nickname_is_port;
@@ -7801,7 +7802,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         action = player_ui_screen_nickname(player->ui, &model);
-        if (action.kind == PLAYER_UI_ACTION_WIZARD) player_ui_nickname_close(player);
         if (action.kind == PLAYER_UI_ACTION_NICKNAME &&
             (unsigned)action.primary == PLAYER_UI_NICKNAME_EDITED) {
             player->nickname_refused = false;
@@ -7881,7 +7881,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player->nickname_return_focus = PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW;
             }
             if (done) {
-                if (model.language) player_app_wizard_next(app);
                 player_ui_nickname_close(player);
             } else {
                 player->nickname_refused = true;

@@ -129,6 +129,10 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(WIZARD_PROMPT_SELECT)},
         {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(WIZARD_BACK)}
     };
+    static const WizardButton proceed_foot[] = {
+        {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CONTINUE), NK_UI_BUTTON_PRIMARY, PLAYER_UI_WIZARD_NEXT},
+        {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0, PLAYER_UI_WIZARD_BACK}
+    };
     const NkUiTheme *theme;
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     float inner;
@@ -208,11 +212,28 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         wizard_foot(ui, buttons, 3u, &result);
         break;
     }
-    case WIZARD_STEP_LOOK: {
-        static const WizardButton foot[] = {
-            {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CONTINUE), NK_UI_BUTTON_PRIMARY, PLAYER_UI_WIZARD_NEXT},
-            {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0, PLAYER_UI_WIZARD_BACK}
+    case WIZARD_STEP_NAME: {
+        /* The nickname's row opens the editor; the setup never puts a keyboard up by itself. */
+        NkUiTextStyle value = nk_ui_type(NK_UI_TYPE_BODY, theme->paper);
+        const WizardRow rows[] = {
+            {NK_UI_STR(SETTINGS_NICKNAME),
+             nk_ui_text_clamp(ui, safe_text(model->nickname, NK_NICKNAME_DEFAULT), &value, inner * 0.3f, 1),
+             NK_UI_STR(SHARED_NICKNAME_DESCRIPTION)},
+            {NK_UI_STR(GAME_LANGUAGE), safe_text(model->language, ""), ""}
         };
+        const WizardColumn column = scr_wizard_column(ui, rows, 2u, inner, false);
+        wizard_text(ui, 0, NK_UI_STR(FORM_CHOOSE_A_NICKNAME), NK_UI_TYPE_TITLE, theme->paper);
+        for (uint32_t i = 0; i < 2u; i++) {
+            if (scr_wizard_value(ui, i ? PLAYER_UI_ID_LANGUAGE : PLAYER_UI_ID_SETTINGS_NICKNAME,
+                                 WIZ_ID_TEXT + 8u * (i + 1u), rows[i].name, rows[i].value, rows[i].sentence,
+                                 false, inner, &column))
+                result = action(PLAYER_UI_ACTION_SETTINGS, 0u, (PlayerUiPrimaryAction)
+                                (i ? PLAYER_UI_SETTINGS_LANGUAGE : PLAYER_UI_SETTINGS_EDIT_NICKNAME));
+        }
+        wizard_foot(ui, proceed_foot, 2, &result);
+        break;
+    }
+    case WIZARD_STEP_LOOK: {
         wizard_text(ui, 0, NK_UI_STR(WIZARD_LOOK_TITLE), NK_UI_TYPE_TITLE, theme->paper);
         wizard_text(ui, 1, NK_UI_STR(WIZARD_LOOK_NOTE), NK_UI_TYPE_BODY_S, theme->muted);
         NkUiLayout cards = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_2);
@@ -220,7 +241,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             for (int i = 0; i < 2; i++) {
                 bool selected = (i != 0) == model->enhanced;
                 NkUiLayout card = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), NK_UI_SPACE_1);
-                card.padding_top = card.padding_bottom = card.padding_left = card.padding_right = NK_UI_SPACE_2;
+                card.padding_top = card.padding_bottom = card.padding_left = card.padding_right = NK_UI_SPACE_3;
                 NkUiStyle style = scr_flow_box_style(theme, theme->surface);
                 if (selected) style.border_rgba = theme->ready;
                 if (!nk_ui_begin_container(ui, WIZ_ID_TEXT + 32u + i, &card, &style)) continue;
@@ -243,17 +264,17 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                              NK_UI_STR(SETTINGS_TEXT_SIZE), model->text_size,
                              NK_UI_STR(SETTINGS_ACCESSIBILITY_TEXT_SIZE_EXPLANATION), false, inner, NULL))
             result = wizard_op(PLAYER_UI_WIZARD_TEXT);
-        wizard_foot(ui, foot, 2, &result);
+        wizard_foot(ui, proceed_foot, 2, &result);
         break;
     }
     case WIZARD_STEP_CONTROLS:
     case WIZARD_STEP_UPDATES: {
         bool pad = model->step == WIZARD_STEP_CONTROLS;
         WizardButton choices[] = {
-            {PLAYER_UI_ID_WIZARD_PRIMARY, pad ? NK_UI_STR(OVERLAY_PAD_SOUTH) : NK_UI_STR(UPDATE_QUESTION_YES),
+            {PLAYER_UI_ID_WIZARD_PRIMARY, pad ? model->south_name : NK_UI_STR(UPDATE_QUESTION_YES),
              !pad || !model->confirm_east ? NK_UI_BUTTON_PRIMARY : 0,
              pad ? PLAYER_UI_WIZARD_SOUTH : PLAYER_UI_WIZARD_YES},
-            {PLAYER_UI_ID_WIZARD_SECOND, pad ? NK_UI_STR(OVERLAY_PAD_EAST) : NK_UI_STR(UPDATE_QUESTION_NO),
+            {PLAYER_UI_ID_WIZARD_SECOND, pad ? model->east_name : NK_UI_STR(UPDATE_QUESTION_NO),
              pad && model->confirm_east ? NK_UI_BUTTON_PRIMARY : 0,
              pad ? PLAYER_UI_WIZARD_EAST : PLAYER_UI_WIZARD_NO},
             {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0, PLAYER_UI_WIZARD_BACK}
@@ -656,10 +677,11 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_2);
             if (nk_ui_begin_container(ui, WIZ_ID_TEXT + 0x20u, &row, NULL)) {
+                (void)snprintf(line, sizeof(line), NK_UI_STR(ADAPTER_QUEUE_BUILD_PROGRESS), model->percent);
                 nk_ui_status_pill(ui, WIZ_ID_TEXT + 0x21u,
                                   model->runtime_ready ? FLOW_MARK_DOT : FLOW_MARK_TRIANGLE,
-                                  model->runtime_ready ? NK_UI_STR(WIZARD_READY_TO_PLAY)
-                                                       : NK_UI_STR(WIZARD_DISC_BADGE_STAGED),
+                                  model->building ? line : model->runtime_ready ? NK_UI_STR(WIZARD_READY_TO_PLAY)
+                                                                 : NK_UI_STR(WIZARD_DISC_BADGE_STAGED),
                                   model->runtime_ready ? theme->ready : theme->warning);
                 if (model->disc_id != NULL && model->disc_id[0] != '\0') {
                     nk_ui_tag(ui, WIZ_ID_TEXT + 0x22u, model->disc_id);

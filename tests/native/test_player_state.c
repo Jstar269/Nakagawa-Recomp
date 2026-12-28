@@ -50680,9 +50680,12 @@ static int run_player_state_test(int argc, char **argv) {
                 if (!(mask & (1 << bit))) continue;
                 player_app_wizard_next(wiz);
                 assert(wiz->wizard.step == WIZARD_STEP_CONTROLS + bit);
+                /* The setup draws the name's page itself, and passing it answers the question. */
+                assert(!player_app_nickname_prompt_visible(wiz));
+                if (wiz->wizard.step == WIZARD_STEP_NAME) wiz->settings.nickname_asked = false;
             }
             player_app_wizard_next(wiz);
-            assert(wiz->wizard.step == WIZARD_STEP_PLAY);
+            assert(wiz->wizard.step == WIZARD_STEP_PLAY && (!wiz->wizard.name || wiz->settings.nickname_asked));
             while (wiz->wizard.step > WIZARD_STEP_LOOK) player_app_wizard_back(wiz);
             player_app_wizard_back(wiz);
             assert(wiz->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
