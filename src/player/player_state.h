@@ -2441,6 +2441,8 @@ typedef struct {
 } PlayerSaveUnitSummary;
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Trailing JSON whitespace to exercise the settings writer at its byte limit. */
+extern int g_player_state_test_settings_padding;
 /* Test seam: the most rows the list of refused saves may grow to; growing past it fails as it
    does when memory runs out (#4851). */
 extern size_t g_player_state_test_save_refused_rows_max;

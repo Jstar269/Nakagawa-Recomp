@@ -36019,6 +36019,10 @@ static void test_scaled_authentic_moves_to_enhanced(void) {
     /* One game chose Authentic in an Enhanced library: only it moves. */
     authentic_1x_load(app, path, 2, "custom", "enhanced", "\"TEST98101\": {\"mode\": \"authentic\", \"wide\": \"fill\"}");
     assert(authentic_1x_only_scale(app, "TEST98101", 2));
+    const PlayerTitlePlay *moved = player_settings_title_play(&app->settings, "TEST98101");
+    assert(moved && moved->render_scale == 0 && moved->part[PLAYER_PART_FILTERING] == 0);
+    for (int p = 0; p < PLAYER_PART_COUNT; p++)
+        assert(moved->part[p] == (player_settings_library_part(&app->settings, p) ? 0 : -1));
     player_play_resolve(&app->settings, "TEST98102", &r);
     assert(r.on && r.render_scale == 2 && r.part[PLAYER_PART_FILTERING] == 16 && r.part[PLAYER_PART_SMOOTH] == 1);
 
@@ -36126,6 +36130,70 @@ static void test_scaled_authentic_moves_to_enhanced(void) {
     free(back);
     free(app);
     printf("PASS: whoever played Authentic above 1x is in Enhanced with only that on, library and game\n");
+}
+static void test_large_settings_round_trip(int count) {
+    char path[NK_MAX_PATH];
+    snprintf(path, sizeof(path), "%s%clarge-settings.json", native_test_get_root(), nk_platform_path_separator());
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    fprintf(f, "{\"schema_version\":2,\"resolution_scale\":3,\"master_volume\":37,"
+               "\"enhanced\":{\"default\":\"authentic\"," V010_PARTS "},\"title_play\":{");
+    for (int i = 0; i < count; i++)
+        fprintf(f, "%s\"TEST%05d\":{\"mode\":\"authentic\"}", i ? "," : "", i);
+    assert(fputs("}}\n", f) >= 0 && fclose(f) == 0);
+
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    char *first = NULL;
+    for (int pass = 0; pass < 2; pass++) {
+        memset(app, 0, sizeof(*app));
+        assert(player_app_load_settings(app, path) == NK_OK);
+        assert(dev_log_contains(app, "Authentic now always draws at 1x") == (pass == 0));
+        assert(app->settings.master_volume == 37 && app->settings.title_play_count == count);
+        assert(authentic_1x_only_scale(app, "TEST00000", 3));
+        for (int i = 0; i < count; i++) {
+            const PlayerTitlePlay *t = &app->settings.title_play[i];
+            char key[32];
+            snprintf(key, sizeof(key), "TEST%05d", i);
+            assert(strcmp(t->key, key) == 0 && t->mode == PLAYER_PLAY_ENHANCED && !t->render_scale);
+            for (int p = 0; p < PLAYER_PART_COUNT; p++) assert(t->part[p] == -1);
+        }
+        assert(player_app_persist_settings(app) == NK_OK);
+        char *saved = read_text_file(path);
+        if (!pass) first = saved;
+        else {
+            assert(strcmp(first, saved) == 0);
+            free(saved);
+        }
+    }
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    /* At the limit the reader and writer agree. One more byte must leave that file intact. */
+    const int limit = 4 * 1024 * 1024;
+    assert(strlen(first) < 1024 * 1024);
+    g_player_state_test_settings_padding = limit - (int)strlen(first);
+    assert(player_app_persist_settings(app) == NK_OK);
+    char *full = read_text_file(path);
+    assert(strlen(full) == (size_t)limit && player_app_load_settings(app, path) == NK_OK);
+    app->settings.master_volume = 38;
+    g_player_state_test_settings_padding++;
+    assert(player_app_persist_settings(app) == NK_ERROR_IO);
+    g_player_state_test_settings_padding = 0;
+    char tmp[NK_MAX_PATH + 4];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    assert(!nk_platform_file_exists(tmp));
+    char notice[PLAYER_SETTINGS_NOTICES_MAX];
+    player_app_settings_notices_join(app, notice, sizeof(notice));
+    assert(strstr(notice, NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)));
+    char *kept = read_text_file(path);
+    assert(strcmp(full, kept) == 0);
+    free(kept);
+    free(full);
+    assert(player_app_persist_settings(app) == NK_OK && !app->settings_save_failed);
+#endif
+    free(first);
+    free(app);
+    assert(nk_remove_utf8(path) == 0);
+    printf("PASS: %d games migrated once, settings round trip byte for byte\n", count);
 }
 #undef V010_PARTS
 
@@ -49606,6 +49674,8 @@ static int run_player_state_test(int argc, char **argv) {
     test_play_mode_depth_settings();
     test_play_mode_render_scale();
     test_scaled_authentic_moves_to_enhanced();
+    test_large_settings_round_trip(2503);
+    test_large_settings_round_trip(4096);
     test_play_mode_title_page();
     test_play_mode_reaches_every_card_of_the_disc();
     /* Saves a library file under the cache root, so it runs only once that
