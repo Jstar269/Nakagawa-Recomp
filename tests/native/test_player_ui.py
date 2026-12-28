@@ -10381,10 +10381,10 @@ class NativePlayerUiTests(unittest.TestCase):
             wait = ("WAIT_MS=150",)
             def press(*keys: str) -> tuple[str, ...]:
                 return tuple(event for name in keys for event in (name, "WAIT_MS=150"))
-            # From the library: the game's page, Add to Steam (left of Build for Android), Find
+            # From the library: the game's page, Add to Steam (left of Report this game), Find
             # artwork (right of Add to Steam), and its Search, which has the focus.
-            to_find = (("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS) +
-                       press("KEY_DOWN", "KEY_LEFT", "KEY_RETURN", "KEY_RIGHT", "KEY_RETURN"))
+            to_find = (("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", f"KEY_DOWN_TO={0x2020},12") +
+                       press("KEY_LEFT", "KEY_RETURN", "KEY_RIGHT", "KEY_RETURN"))
             off = self.run_player("library", to_find + press("KEY_RETURN"), wait_background=True,
                                   library_titles=1, env_extra=env, timeout=120.0)
             off_frames = off["frames"]
@@ -11510,7 +11510,7 @@ class NativePlayerUiTests(unittest.TestCase):
         b_held = ("PAD_EAST_HOLD", "WAIT_MS=1100", "PAD_EAST_UP", "WAIT_MS=50")
         ways = {"Esc": ("KEY_ESCAPE", "WAIT_MS=100"), "B": b_held,
                 "a tab": ("KEY_Q", "WAIT_MS=100"),
-                "a dropped file": (f"DROP_FILE={ROOT / 'README.md'}", "WAIT_MS=100"),
+                "a dropped file": (f"DROP_FILE={ROOT / 'pyproject.toml'}", "WAIT_MS=100"),
                 "the window": ("CLOSE", "WAIT_MS=100")}
         for name, leave in ways.items():
             with self.subTest(name):
@@ -16597,9 +16597,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual((signed_in["view"], signed_in["next_focus"]),
                          ("online_settings", str(0x455D)))
 
-    def test_focus_goes_to_choose_after_remove_texture_pack(self) -> None:
-        """#5914: Remove texture pack leaves the focus on Choose, the row over it. Failing
-        before: it went to Graphics preset, and one more press changed it for every game."""
+    def test_focus_goes_to_the_row_over_remove_texture_pack(self) -> None:
+        """#5914: Remove texture pack leaves the focus on the row over it, "Add a texture pack
+        (.zip)" (#4081). Failing before: it went to Graphics preset, and one more press changed
+        it for every game."""
         focus = self.SETTINGS_FOCUS
         steps = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
                  "KEY_RETURN", "WAIT_MS=250",
@@ -16618,7 +16619,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     run, again = self.after_action(
                         device, "library", steps, settings=saved, wait_background=True)
                     trail = self.focus_trail(run)
-                    self.assertEqual(trail[-2:], [focus["texpack_remove"], focus["texpack_choose"]],
+                    self.assertEqual(trail[-2:], [focus["texpack_remove"], focus["texpack_zip"]],
                                      trail)
                     settings = run["settings"]
                     assert isinstance(settings, dict)
@@ -18128,16 +18129,20 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(label, "Play mode: Enhanced")
         self.assertTrue(line.startswith(self.ENHANCED_IS + "Enhanced for this game:"), line)
         # Mods (#6047) take the name away as well. No words are decided for them, so the button is just
-        # "Play mode", with no sentence under it.
-        for settings, mode in (({}, "PLAY MODE"), (own, "PLAY MODE"), (enhanced, "PLAY MODE: ENHANCED")):
+        # "Play mode", with no sentence under it. The walk down brings the row into view.
+        for settings, mode, down in ((  # type: ignore[assignment]
+                {}, "PLAY MODE", self.DOWN_PAST_FONTS), (own, "PLAY MODE", self.DOWN_PAST_FONTS),
+                (enhanced, "PLAY MODE: ENHANCED", self.DOWN_TO_PLAY_MODE)):
             with self.subTest("mods", settings=settings):
-                run = self.next_ui_run("library", (*self.OPEN_FIRST, "WAIT_MS=200"), wait_background=True,
-                                       settings=settings,
-                                       env_extra={"SR_MODS": "better text", "NK_UI_TEST_PAGE_TEXT": "1"})
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_FIRST, *down, "WAIT_MS=200"),
+                    wait_background=True, settings=settings,
+                    env_extra={"SR_MODS": "better text", "NK_UI_TEST_PAGE_TEXT": "1"})
                 shown = [line for line in str(run["stdout"]).splitlines()
                          if line.startswith("[PLAYER_UI_TEST] page_text ")]
                 self.assertTrue(shown, run["stdout"])
                 self.assertIn(mode, shown[-1])
+                self.assertEqual("PLAY MODE:" in shown[-1], ":" in mode, shown[-1])
                 self.assertNotIn("AUTHENTIC", shown[-1].upper())
 
     def test_next_ui_a_games_options_page_says_what_its_mode_is(self) -> None:
@@ -19065,11 +19070,12 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_a_card_over_the_leave_question_is_its_cancel(self) -> None:
         """#5916: an error card that opens over the quit question answers it with Cancel: once
-        the card is closed, the library is back on the game it was on. Failing before: the
-        question was there again."""
+        the card is closed, the library is back on the game it was on. The card's own button
+        goes to the library, and so does Esc (#5556). Failing before: the question was there
+        again."""
         run = self.next_ui_run(
             "library", ("WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=100",
-                        "BUILD_RUNNING_CARD=pc", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+                        "ASK_ADD_BUILD=card-over", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
             library_titles=4)
         self.assertEqual(self.screens(run)[:2], [("library", "1"), self.LEAVE_VIEW])
         self.assertEqual(self.screens(run)[-2:], [("error", "1"), ("library", "1")])
