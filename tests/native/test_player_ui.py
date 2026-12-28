@@ -8072,7 +8072,7 @@ class NativePlayerUiTests(unittest.TestCase):
             + ("KEY_LEFT", "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_MS=100"),
             settings_unwritable=True,
         )
-        self.assertIn("[PLAYER_UI_TEST] next_ui_settings_notice Your settings could not be saved",
+        self.assertIn("[PLAYER_UI_TEST] next_ui_settings_notice Your settings couldn't be saved",
                       str(run["stdout"]))
         self.assertEqual(self.library_notices(run["stdout"]), [], run["stdout"])
 
