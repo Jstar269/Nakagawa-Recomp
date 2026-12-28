@@ -7519,9 +7519,11 @@ static void test_io_split_file_of_a_disc_image(void) {
 }
 
 /* #6047: a mod folder's files through the guest's own calls. The disc holds PSP_GAME/USRDIR/SHORT.BIN
- * (sector 30, 100 bytes) and LONG.BIN (sector 31, 2048 bytes); the mod makes LONG.BIN 5000 bytes
- * long, which moves it to sector 40, and leaves SHORT.BIN alone. The game stats, lists, opens, seeks and
- * reads it, by sector name, through the block device and with a queued read, and finds one file.
+ * (sector 30, 100 bytes), LONG.BIN (sector 31, 2048 bytes) and TEXT.BIN (sector 32, 100 bytes); the mod
+ * makes LONG.BIN 5000 bytes long, which moves it to sector 40, and leaves the others alone. The game stats,
+ * lists, opens, seeks and reads it, by sector name, through the block device and with a queued read, and
+ * finds one file. A file that a package took once takes no mod for the rest of the process, so SHORT.BIN
+ * stays free for test_online_play_is_stock_only.
  * MUTANT: iso_physical_lba or sceIoGetstat gives the old sector -- the sector name reads the disc's bytes.
  * MUTANT: iso_sector_count leaves the new sectors out -- the block device ends before the file.
  * MUTANT: io_iso_read says nothing of a lost file -- the player never learns why the game stops.
@@ -7560,9 +7562,11 @@ static int disc_mods_image(const char *path) {
                                     folders[at - 20u].child, 2048u, DIRECTORY, NULL, 0u);
     }
     p = disc_image_record(p, "LONG.BIN;1", 10u, 31u, 2048u, 0u, NULL, 0u);
-    (void)disc_image_record(p, "SHORT.BIN;1", 11u, 30u, 100u, 0u, NULL, 0u);
+    p = disc_image_record(p, "SHORT.BIN;1", 11u, 30u, 100u, 0u, NULL, 0u);
+    (void)disc_image_record(p, "TEXT.BIN;1", 10u, 32u, 100u, 0u, NULL, 0u);
     memset(image + 30u * 2048u, 'S', 100u);
     memset(image + 31u * 2048u, 'L', 2048u);
+    memset(image + 32u * 2048u, 'T', 100u);
     return disc_mods_write(path, image, sizeof(image));
 }
 
@@ -7716,18 +7720,18 @@ static void test_io_disc_mods(void) {
     (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u);
     (void)ms_cell_fd_call(MS_CELL_CLOSE, raw, 0u, 0u);
 
-    /* A package patches parts of SHORT.BIN (files=patch). In a run that asks for it, a mod of that file is left
+    /* A package patches parts of TEXT.BIN (files=patch). In a run that asks for it, a mod of that file is left
      * out, and a mod of another file works beside the patch. A run that doesn't ask for it takes both mods. */
     extern void sr_hle_test_file_patches_reset(void);
     static const char other_dir[] = DISC_MODS_ROOT "/other text/PSP_GAME/USRDIR";
-    static const char other_file[] = DISC_MODS_ROOT "/other text/PSP_GAME/USRDIR/SHORT.BIN";
-    static const char short_guest[] = "disc0:/PSP_GAME/USRDIR/SHORT.BIN";
+    static const char other_file[] = DISC_MODS_ROOT "/other text/PSP_GAME/USRDIR/TEXT.BIN";
+    static const char text_guest[] = "disc0:/PSP_GAME/USRDIR/TEXT.BIN";
     static const uint8_t own[] = { 'O', 'W', 'N' };
     static const SrFilePatchRange own_range = { 10u, sizeof(own), own };
-    SrFilePatch patch = { "synthetic.text", "short_bin", "PSP_GAME/USRDIR/short.bin", 100u, {0}, {0},
+    SrFilePatch patch = { "synthetic.text", "text_bin", "PSP_GAME/USRDIR/text.bin", 100u, {0}, {0},
                           &own_range, 1u };
     uint8_t stock[100], patched[100];
-    memset(stock, 'S', sizeof(stock));
+    memset(stock, 'T', sizeof(stock));
     memcpy(patched, stock, sizeof(stock));
     memcpy(patched + own_range.offset, own, sizeof(own));
     sr_vfpu_sha256(stock, sizeof(stock), patch.stock_sha256);
@@ -7737,7 +7741,7 @@ static void test_io_disc_mods(void) {
     sr_hle_test_file_patches_reset();
     expect(sr_file_patch_register(&patch) == 1 && sr_file_patches_start(0) == 0 &&
                disc_mods_start(image, "better text/other text") == 0u &&
-               ms_cell_path_call(MS_CELL_GETSTAT, short_guest, 0u) == 0u && MEM_R32(MS_CELL_STAT + 8u) == 40u,
+               ms_cell_path_call(MS_CELL_GETSTAT, text_guest, 0u) == 0u && MEM_R32(MS_CELL_STAT + 8u) == 40u,
            "disc mods: a patch that is off keeps no mod out");
     const unsigned reports = g_end_report_count;
     hle_test_setenv("PSP_ISO", NULL);
@@ -7748,7 +7752,7 @@ static void test_io_disc_mods(void) {
     expect(started == 1 && strcmp(s_test_toast_text, "other text: an enhancement package of this game rewrites the "
                                                      "same file.") == 0,
            "disc mods: a patch that is on starts, and the mod of its file is left out");
-    static const struct { const char *guest; uint32_t bytes; } joined[] = { { short_guest, 100u },
+    static const struct { const char *guest; uint32_t bytes; } joined[] = { { text_guest, 100u },
                                                                             { guest, DISC_MODS_NEW_BYTES } };
     for (size_t i = 0; i < 2u; i++) {
         const uint32_t both_fd = ms_cell_path_call(MS_CELL_OPEN, joined[i].guest, 1u);
