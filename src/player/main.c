@@ -6911,8 +6911,8 @@ static void player_stop_command_line_game(PlayerApp *app) {
     player_app_stop_game_with_log(app, kept_log, sizeof(kept_log));
     if (player_app_game_stopping(app)) {
         /* It may still be writing: the stick's lock stays with it, and its output stays. The
-           launcher ends now, so it stops reading that output, without a wait, and the file
-           holds all that arrived (#3750). */
+           launcher ends now, so it stops reading that output, without a wait. The file holds
+           what arrived until then: of a long run, its first and latest parts (#3750). */
         nk_launch_output_finish(&app->launch_session, NULL, NULL, 0u, NULL);
         fprintf(stderr, "[PLAYER] The game has not ended yet; its output stays in %s\n",
                 app->boot_event_file_path);
@@ -12024,7 +12024,8 @@ static int player_shutdown(PlayerRun *run) {
         /* Bounded: a program that does not end never holds the launcher open. On the POSIX
            desktop it keeps the stick's lock itself, so a new launcher still finds it in use. */
         if (player_app_game_stopping(app)) {
-            /* Nobody reads its output from here on: the file is closed with all that arrived (#3750). */
+            /* Nobody reads its output from here on: the file is closed with what arrived, of a
+               long run its first and latest parts (#3750). */
             nk_launch_output_finish(&app->launch_session, NULL, NULL, 0u, NULL);
             fprintf(stderr, "[PLAYER] Closing: the game has not ended yet; its output stays "
                             "in %s\n", app->boot_event_file_path);
