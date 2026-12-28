@@ -355,8 +355,8 @@ VENDORED_BUILDS: dict[str, VendoredBuild] = {
         recipes=("$(BUILD_DIR)/atrac3p_%.o",),
         flags=("-Wall", "-Wextra", "-DSR_SDL3VK", "-D_CRT_SECURE_NO_WARNINGS",
                "-DSR_FLIGHT_RECORDER_LINKED", "-DPERF_AOT_INSTRUCTIONS=0", "-DSR_PUBLIC_SAFE",
-               "-Isrc/rt", "-Isrc/core", "-Isrc/rt/atrac3p",
-               "-Isrc/rt/atrac3p/libavcodec", "-Isrc/rt/atrac3p/libavutil"),
+               "-Isrc/rt/atrac3p", "-Isrc/rt/atrac3p/libavcodec",
+               "-Isrc/rt/atrac3p/libavutil", "-Isrc/rt", "-Isrc/core"),
     ),
     "src/rt/h264_ffmpeg_sub/": VendoredBuild(
         recipes=("$(BUILD_DIR)/h264sub_%.o",),
