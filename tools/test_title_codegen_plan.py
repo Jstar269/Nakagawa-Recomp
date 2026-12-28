@@ -440,7 +440,9 @@ class TitleCodegenPlanTests(unittest.TestCase):
                                       side_effect=lambda name, path=None: tools.get(name)), \
                     mock.patch.object(title_codegen_plan, "_version_identity",
                                       side_effect=lambda tool, _label: (tool, versions[tool])):
-                return str(title_codegen_plan.find_make(command))
+                result = title_codegen_plan.find_make(command)
+            assert isinstance(result, str)
+            return result
 
         # The name find_make falls back to on the computer that runs this test.
         own = "mingw32-make" if os.name == "nt" else "make"
