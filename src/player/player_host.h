@@ -126,7 +126,8 @@ bool player_host_document_name(const char *uri, char *name, size_t name_size);
  * while the screen is off or another app is in front, and shows the title and percent in its
  * notification; the first start asks for notifications, and a refusal leaves the build running
  * without one. Called only when something changed. Other hosts do nothing. */
-void player_host_build_state(bool running, const char *title, int percent, int process_id);
+bool player_host_setup_notifications(bool show);
+void player_host_build_state(bool running, const char *title, int percent, int process_id, bool setup);
 
 /* Local play, or Online play with a server on the home network, was turned on (#5103): ask the
  * host for what the sockets need. Android 17 and later, for an app that targets it, block TCP and

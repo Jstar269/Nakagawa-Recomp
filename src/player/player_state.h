@@ -786,6 +786,7 @@ typedef struct {
     /* "Tell me when a newer version is out?" was answered, or the switch above was used
        (#5840), so the question is asked once. Missing in a file reads as not asked. */
     bool update_question_asked;
+    bool welcome_done;
     /* Discord status (#2259): while a game runs, the Discord app on this PC shows its title,
        play mode and elapsed time. Off by default (owner decision 2026-11-08); it cannot be
        turned on while the build has no Discord application ID (nk_discord_available). */
@@ -824,6 +825,8 @@ typedef struct {
        is shown once. */
     char nickname[NK_NICKNAME_MAX_BYTES + 1];
     bool nickname_asked;
+    int game_language; /* 0 is automatic, 1..12 are PSP language IDs plus one. */
+    int device_language;
 } PlayerSettings;
 
 /* Check for updates (update_check.h). Each step runs on its own worker thread,
@@ -1213,13 +1216,13 @@ typedef struct PlayerDeferredCard {
 } PlayerDeferredCard;
 
 typedef enum {
-    WIZARD_STEP_WELCOME = 0,
-    WIZARD_STEP_ONLINE_OPTIONS, /* developer mode, off unless chosen;
-                                   right after Welcome so every first run sees it */
-    WIZARD_STEP_SELECT_GAME,
+    WIZARD_STEP_SELECT_GAME = 0,
     WIZARD_STEP_INSPECT_VERIFY,
-    WIZARD_STEP_SYSTEM_FONTS,
-    WIZARD_STEP_READY_LAUNCH
+    WIZARD_STEP_LOOK,
+    WIZARD_STEP_CONTROLS,
+    WIZARD_STEP_NAME,
+    WIZARD_STEP_UPDATES,
+    WIZARD_STEP_PLAY
 } WizardStep;
 
 typedef enum {
@@ -1374,14 +1377,18 @@ typedef enum {
 
 typedef struct {
     WizardStep step;
+    bool setup_copy, skip_build, waiting_tools, mapping;
+    bool controls, name, updates, notifications;
+    bool updates_answered;  /* Back passes that step by; its chip stays */
+    ErrorState build_error;
     bool iso_selected;
-    bool font_confirmed;
     char status_message[256];
     int extraction_percent;
     int files_extracted;
     int total_files;
     bool is_extracting;
-    bool extraction_complete;
+    bool extraction_complete; /* The library accepted the game, even without a copy. */
+    bool files_copied;         /* This staging run extracted the files instead of reusing them. */
     bool extraction_failed;
     bool extraction_requested;
     bool from_disc_card;  /* the card's Add to library started it: the game's page opens after */
@@ -1399,8 +1406,6 @@ typedef struct {
     char font_message[NK_FONT_TEXT_MAX];
     const char *font_manifest_message; /* static recovery text when no action has a message */
     PlayerNoteKind font_message_kind; /* what font_message says: done, a warning, ... */
-    /* How many of the eighteen PSP fonts are the user's own, in plain words, and that count. */
-    char font_summary[160];
     int font_own_count;
     bool font_imports_present; /* there is an import to remove (nk_font_has_imports) */
 } SetupWizardState;
@@ -2139,8 +2144,7 @@ struct PlayerApp {
     /* The third-party notices were opened from About, so Back goes there. Any other view clears it. */
     bool notices_from_about;
     bool fonts_page_details;
-    /* "Remove the imported fonts?" is up, over the PSP fonts page or the wizard's fonts step
-       (#5592). The view under it stays, so an answer goes back to it as it was. */
+    /* The removal question stays over the PSP fonts page (#5592). */
     bool asking_remove_fonts;
     /* The build whose written card shows its output lines (its session_generation; 0 for
        none), so the next build's card starts with them hidden (#5357). */
@@ -2205,6 +2209,7 @@ struct PlayerApp {
        or scripted run shows the page it names. Memory only: nickname_asked and settings.json
        are left as they are. */
     bool nickname_prompt_held;
+    bool settings_found;
     /* The same for the question about newer versions (#5840), also where this player cannot
        check for updates. */
     bool update_question_held;
@@ -3828,6 +3833,9 @@ void player_app_cycle_high_contrast_focus(PlayerApp *app);
 void player_app_toggle_confirm_button(PlayerApp *app);
 void player_app_cycle_interface_size(PlayerApp *app);
 void player_app_cycle_text_size(PlayerApp *app);
+void player_app_cycle_language(PlayerApp *app);
+int player_device_language(const char *language, const char *country);
+const char *player_language_label(int choice);
 /* "Standard", "Large" or "Larger" for a text size; "Standard" for anything else. */
 const char *player_text_size_label(int text_size_pct);
 /* "Automatic", "On" or "Off". */
@@ -4429,6 +4437,7 @@ typedef struct {
     bool save_backup_worked;
     char save_backup_left_out[400]; /* PSP/GAME folders too big for that backup, by name */
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
+    bool timing_enabled;
     PlayerPlayMode play_mode;
     unsigned run_changes;      /* PLAYER_RUN_*: what else changes the game in it */
     /* The shared stick's first move (#2744): the player's version for the layout record, the
@@ -4657,9 +4666,9 @@ bool player_app_poll_game_session(PlayerApp *app, uint64_t now_ms);
 void player_app_finish_game_output(PlayerApp *app);
 
 /* Commit the inspected, successfully staged title to the persistent library
- * and enter PLAYER_VIEW_READY_LIBRARY. Runtime readiness remains separate:
+ * and open the library outside setup. Runtime readiness remains separate:
  * assets_staged may be true while is_prepared is false. */
-bool player_app_register_staged_game(PlayerApp *app);
+bool player_app_register_staged_game(PlayerApp *app, PlayerStageTitleOutcome outcome);
 
 /* Everything one staging run needs, taken from the title's manifest. The
  * request points into the plan's own storage, so a plan is built in place and
@@ -4779,6 +4788,10 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
 
 /* Setup Wizard API */
 void player_app_start_setup_wizard(PlayerApp *app);
+void player_app_wizard_look(PlayerApp *app, bool enhanced, bool ace);
+void player_app_wizard_add_experimental(PlayerApp *app);
+void player_app_wizard_added(PlayerApp *app);
+bool player_wizard_controller(const PlayerApp *app);
 void player_app_wizard_next(PlayerApp *app);
 /* An async pick can complete only in the same flow that started it. */
 bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
@@ -5805,6 +5818,7 @@ bool player_app_take_local_network_ask(PlayerApp *app);
 /* The sentence Local play's row shows while it is on and the host refuses its network
    (local_network_refused), else NULL. */
 const char *player_app_local_play_blocked_text(const PlayerApp *app);
+<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
 /* The same for Online play, while it is on with a server on the home network, else NULL. */
 const char *player_app_online_play_blocked_text(const PlayerApp *app);
 /* Asks the system whether this device still has the address Local play hosts at. It reads the
@@ -5815,6 +5829,8 @@ void player_app_check_local_play_address(PlayerApp *app);
 const char *player_app_local_play_address_gone_text(const PlayerApp *app, bool settings_row);
 /* The wizard's options step: skipping keeps both switches off. */
 void player_app_wizard_skip_options(PlayerApp *app);
+=======
+>>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
 
 /* Developer log. Adding is cheap and always on; the panel shows it only with
    developer mode. */

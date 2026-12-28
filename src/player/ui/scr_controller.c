@@ -775,7 +775,67 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
         }
         nk_ui_end_container(ui);
     }
+<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
     controller_actions(ui, model, !columns->menus_give_way, column, result);
+=======
+    /* The second stick's button and Back sit at the right end, under the stick card, so Down from
+       Calibrate reaches one of them rather than a binding in the grid; Left and Right stay in the row. */
+    layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
+    if (nk_ui_begin_container(ui, PAD_ID_ACTIONS, &layout, NULL)) {
+        if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_RESET, NK_UI_STR(CONTROLLER_RESET_TO_DEFAULTS),
+                         NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_RESET, 0u);
+        }
+        /* For the controller, the button that selects in the launcher and the in-game menu
+           (#2576). It is no part of a mapping, so its words name the menus. */
+        if (!model->keyboard &&
+            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_CONFIRM,
+                         model->confirm_east ? NK_UI_STR(CONTROLLER_MENU_SELECT_RIGHT)
+                                             : NK_UI_STR(CONTROLLER_MENU_SELECT_BOTTOM),
+                         NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM, 0u);
+        }
+        /* Global or this game's own, offered only with a game selected (#520). */
+        if (model->offer_scope &&
+            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SCOPE,
+                         model->scope_title ? NK_UI_STR(CONTROLLER_USE_THE_GLOBAL_MAPPING)
+                                            : NK_UI_STR(CONTROLLER_USE_THIS_GAMES_OWN_MAPPING),
+                         NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_SCOPE, 0u);
+        }
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_RESET);
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_CONFIRM);
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_SCOPE);
+        if (nk_ui_bar_status(ui)->compact && nk_ui_text_scale(ui) > 1.0f) {
+            nk_ui_end_container(ui);
+            if (!nk_ui_begin_container(ui, PAD_ID_SPACER, &layout, NULL)) {
+                nk_ui_end_container(ui);
+                return;
+            }
+        } else {
+            nk_ui_spacer(ui, PAD_ID_SPACER, sizing_grow(), sizing_fixed(1.0f));
+        }
+        /* Mouse aiming (#1791) is the keyboard and mouse's: under the stick card, whose stick
+           it moves, its button says whether it is on and opens its settings. The card itself
+           has no room for it at the largest text size. */
+        if (model->keyboard &&
+            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_AIM_OPEN,
+                         safe_text(model->aim, NK_UI_STR(CONTROLLER_AIM_OFF_LABEL)), NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_AIM_OPEN, 0u);
+        }
+        /* The second stick's buttons (#1791) are the controller's, in the same place. */
+        if (!model->keyboard &&
+            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SECOND_OPEN,
+                         safe_text(model->second_stick, NK_UI_STR(CONTROLLER_SECOND_STICK_OFF_LABEL)),
+                         NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_SECOND_OPEN, 0u);
+        }
+        if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_BACK, NK_UI_STR(CONTROLLER_BACK), NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_BACK, 0u);
+        }
+        nk_ui_end_container(ui);
+    }
+>>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
     nk_ui_end_container(ui);
 }
 
@@ -883,7 +943,8 @@ static void controller_aim(NkUi *ui, const PlayerUiControllerModel *model, float
     NkUiLayout row;
     if (card > 720.0f) card = 720.0f;
     inner = card - 56.0f;
-    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    if (!nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card,
+                                   nk_ui_bar_status(ui)->compact ? scr_flow_room(model->logical_height) : 0)) return;
     (void)snprintf(eyebrow, sizeof(eyebrow), NK_UI_STR(CONTROLLER_MOUSE_AIM_SCOPE_FORMAT),
                    safe_text(model->scope, NK_UI_STR(CONTROLLER_GLOBAL_MAPPING)));
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, eyebrow,
@@ -963,7 +1024,8 @@ static void controller_second_stick(NkUi *ui, const PlayerUiControllerModel *mod
     NkUiLayout row;
     if (card > 720.0f) card = 720.0f;
     inner = card - 56.0f;
-    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    if (!nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card,
+                                   nk_ui_bar_status(ui)->compact ? scr_flow_room(model->logical_height) : 0)) return;
     (void)snprintf(eyebrow, sizeof(eyebrow), NK_UI_STR(CONTROLLER_SECOND_STICK_SCOPE_FORMAT),
                    safe_text(model->scope, NK_UI_STR(CONTROLLER_GLOBAL_MAPPING)));
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, eyebrow,
@@ -1041,7 +1103,8 @@ static void controller_setup(NkUi *ui, const PlayerUiControllerModel *model, flo
     NkUiLayout row;
     if (card > 720.0f) card = 720.0f;
     inner = card - 56.0f;
-    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    if (!nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card,
+                                   nk_ui_bar_status(ui)->compact ? scr_flow_room(model->logical_height) : 0)) return;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, safe_text(model->setup_step, ""), theme->accent_dark);
     {
         NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
@@ -1119,7 +1182,8 @@ static void controller_calibration(NkUi *ui, const PlayerUiControllerModel *mode
             primary_op = PLAYER_UI_CONTROLLER_CALIBRATION_ACCEPT;
             break;
     }
-    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    if (!nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card,
+                                   nk_ui_bar_status(ui)->compact ? scr_flow_room(model->logical_height) : 0)) return;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, step, theme->accent_dark);
     nk_ui_text_role(ui, FLOW_ID_TITLE, title, NK_UI_TYPE_TITLE, theme->paper);
     {
@@ -1211,6 +1275,7 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         layout.align_y = NK_UI_ALIGN_CENTER;
         layout.padding_top = layout.padding_bottom = NK_UI_SPACE_4;
     } else {
+        layout.scroll = nk_ui_bar_status(ui)->compact;
         columns = controller_columns(ui, model, width - 2.0f * (width < NK_UI_NARROW_WIDTH
                                                                     ? NK_UI_GUTTER_NARROW
                                                                     : NK_UI_GUTTER));

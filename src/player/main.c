@@ -2157,6 +2157,7 @@ static bool player_refit_to_actual_frame(SDL_Window *window,
 static void player_capture_window_settings(PlayerApp *app, SDL_Window *window) {
     if (!app || !window) return;
     Uint32 flags = SDL_GetWindowFlags(window);
+    if (nk_platform_host_kind() == NK_HOST_ANDROID) return;
     app->settings.launcher_fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0;
     if (app->settings.launcher_fullscreen) return;
 
@@ -2181,11 +2182,16 @@ static void player_capture_window_settings(PlayerApp *app, SDL_Window *window) {
 
 static void player_apply_launcher_fullscreen(PlayerApp *app, SDL_Window *window,
                                               bool *applied_fullscreen) {
-    if (!app || !window || !applied_fullscreen ||
-        app->settings.launcher_fullscreen == *applied_fullscreen) {
-        return;
-    }
+    if (!app || !window || !applied_fullscreen) return;
     bool requested = app->settings.launcher_fullscreen;
+    if (nk_platform_host_kind() == NK_HOST_ANDROID) {
+        int w, h;
+        float scale = SDL_GetWindowDisplayScale(window);
+        if (!(scale > 0)) scale = 1;
+        if (!SDL_GetWindowSizeInPixels(window, &w, &h)) return;
+        requested = w > h && (requested || player_ui_compact(nk_platform_device_form(), w / scale, h / scale));
+    }
+    if (requested == *applied_fullscreen) return;
     if (SDL_SetWindowFullscreen(window, requested)) {
         *applied_fullscreen = requested;
     } else {
@@ -2430,7 +2436,26 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     bool use_next_ui = player_ui_nk_view_active(next_ui, app);
     if (!app || !running || !event) return false;
     if (player_press_is_dropped(app, event)) return true;
+    /* SDL reports touch and pen presses as mouse presses too. Take only the mouse event. */
+    if (use_next_ui && (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                        event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) &&
+        player_ui_skip_start(player_ui_opening(next_ui))) return true;
     event = player_back_as_escape(app, next_ui, event, &escape);
+    /* The build queue opened over a setup page hears keys and buttons before that page does. */
+    if (use_next_ui && player_ui_nk_queue_open(next_ui) &&
+        (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))
+        return player_ui_nk_handle_event(next_ui, event);
+    if (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_CONTROLS &&
+        event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && player_ui_nk_confirm_choice_focused(next_ui) &&
+        (event->gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH || event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST)) {
+        if (app->settings.confirm_east != (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST))
+            player_app_toggle_confirm_button(app);
+        player_app_wizard_next(app);
+        return true;
+    }
+    if (use_next_ui && player_ui_opening(next_ui)->page == PLAYER_OPEN_WELCOME &&
+        (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))
+        return player_ui_nk_handle_event(next_ui, event);
     /* Every key and pad press ends touch input, the ones answered below before the UI sees
        them included, so the focus ring shows again (#4629). Keys typed into the find box or
        the nickname editor stay theirs. */
@@ -2700,23 +2725,6 @@ static void player_ui_open_save_folder(PlayerApp *app, size_t title_index) {
     }
 }
 
-
-/* Saves the inspected title to the library and selects it, as the existing
-   wizard's Ready step does. Returns the title's index, or -1. */
-static int player_ui_wizard_save_title(PlayerApp *app) {
-    int idx;
-    if (app->inspecting_game.disc_id[0] == '\0') return -1;
-    /* A title library.json did not take is not added: say so, as the other
-       add buttons do (audit 2026-11-17). */
-    if (!player_app_add_game(app, &app->inspecting_game)) {
-        player_app_set_library_write_error(app);
-        return -1;
-    }
-    idx = player_app_find_added_game(app, &app->inspecting_game);
-    if (idx >= 0) app->selected_game_index = idx;
-    return idx;
-}
-
 /* Open folder for the disc being added (#308): the folder its decrypted
    copies go in, made first so the file manager has something to show. */
 static void player_ui_open_inspected_input_folder(PlayerApp *app) {
@@ -2735,10 +2743,42 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
         case PLAYER_UI_WIZARD_OPEN_INPUT_FOLDER:
             player_ui_open_inspected_input_folder(app);
             break;
+<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
         case PLAYER_UI_WIZARD_CHOOSE_FILES:
             (void)player_app_input_files_ask(app, -1);
             break;
+=======
+        case PLAYER_UI_WIZARD_TEXT:
+            player_app_cycle_text_size(app);
+            break;
+        case PLAYER_UI_WIZARD_AUTHENTIC:
+        case PLAYER_UI_WIZARD_ENHANCED:
+        case PLAYER_UI_WIZARD_ACE: {
+            int i = player_app_find_added_game(app, &app->inspecting_game);
+            bool ace = i >= 0 && player_app_title_play_mode(app, i) == PLAYER_PLAY_ACE;
+            bool enhanced = op != PLAYER_UI_WIZARD_AUTHENTIC;
+            bool selected = enhanced == (app->settings.enhanced.library == PLAYER_PLAY_ENHANCED);
+            player_app_wizard_look(app, enhanced, op == PLAYER_UI_WIZARD_ACE ? !ace : !selected || ace);
+            if (op != PLAYER_UI_WIZARD_ACE && selected) player_app_wizard_next(app);
+            break;
+        }
+        case PLAYER_UI_WIZARD_EAST:
+        case PLAYER_UI_WIZARD_SOUTH:
+            if (app->settings.confirm_east != (op == PLAYER_UI_WIZARD_EAST))
+                player_app_toggle_confirm_button(app);
+            player_app_wizard_next(app);
+            break;
+        case PLAYER_UI_WIZARD_SKIP_BUILD:
+>>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
         case PLAYER_UI_WIZARD_NEXT:
+            if (app->wizard.step == WIZARD_STEP_INSPECT_VERIFY && !app->wizard.is_extracting &&
+                !app->wizard.extraction_complete) {
+                app->wizard.skip_build = op == PLAYER_UI_WIZARD_SKIP_BUILD;
+                if (app->inspecting_game.is_experimental && !player_app_inspected_game_needs_staging(app)) {
+                    player_app_wizard_add_experimental(app);
+                    break;
+                }
+            }
             player_app_wizard_next(app);
             break;
         case PLAYER_UI_WIZARD_BACK:
@@ -2756,6 +2796,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             app->request_file_picker = true;
             break;
         case PLAYER_UI_WIZARD_ADD_EXPERIMENTAL:
+<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
             if (player_app_add_game(app, &app->inspecting_game)) {
                 player_app_show_added_game(app);
             } else {
@@ -2777,23 +2818,18 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             break;
         case PLAYER_UI_WIZARD_PSP_FONTS:
             player_app_fonts_import_from_psp(app);
+=======
+            player_app_wizard_add_experimental(app);
+>>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
             break;
         case PLAYER_UI_WIZARD_FINISH: {
-            bool runtime_ready = app->inspecting_game.is_prepared;
-            int idx = player_ui_wizard_save_title(app);
-            if (idx >= 0 && runtime_ready) player_app_request_launch(app, idx);
-            if (app->active_view != VIEW_ERROR) player_app_set_view(app, VIEW_LIBRARY);
+            int index = player_app_find_added_game(app, &app->inspecting_game);
+            player_app_wizard_cancel(app);
+            if (index >= 0) player_app_request_launch(app, index);
             break;
         }
         case PLAYER_UI_WIZARD_GO_TO_LIBRARY:
-            (void)player_ui_wizard_save_title(app);
             if (app->active_view != VIEW_ERROR) player_app_wizard_cancel(app);
-            break;
-        case PLAYER_UI_WIZARD_TOGGLE_DEVELOPER:
-            player_app_set_developer_mode(app, !app->settings.developer_mode);
-            break;
-        case PLAYER_UI_WIZARD_SKIP_OPTIONS:
-            player_app_wizard_skip_options(app);
             break;
         case PLAYER_UI_WIZARD_NONE:
         default:
@@ -4892,6 +4928,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_set_view(app, VIEW_ACCESSIBILITY_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE: player_app_cycle_interface_size(app); break;
+        case PLAYER_UI_SETTINGS_LANGUAGE: player_app_cycle_language(app); break;
         case PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE: player_app_cycle_text_size(app); break;
         case PLAYER_UI_SETTINGS_OPEN_ACE: player_app_set_view(app, VIEW_ACE_SETTINGS); break;
         case PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE: player_app_enhanced_page_cycle_mode(app); break;
@@ -5279,7 +5316,13 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_WIZARD) {
-        player_ui_wizard_apply(app, (PlayerUiWizardOp)action->primary);
+        if ((unsigned)action->primary == PLAYER_UI_WIZARD_MAP) {
+            player_pad_setup_begin(run);
+            if (input_settings_pad_setup_active(&app->input_settings)) {
+                app->wizard.mapping = true;
+                player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
+            }
+        } else player_ui_wizard_apply(app, (PlayerUiWizardOp)action->primary);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_DISC) {
@@ -5434,7 +5477,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS) {
-        /* The font note's Get fonts from my PSP: the PSP fonts step, then the same search
+        /* The font note's Get fonts from my PSP: the PSP fonts page, then the same search
            for a PSP as that page's own button; the page shows what it found. */
         player_app_font_note_open_fonts(app);
         (void)player_app_fonts_import_from_psp(app);
@@ -5442,7 +5485,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS) {
         /* The font note's Choose font files, where no PSP can be found by USB (#4034): the
-           PSP fonts step with its font picker, as that page's own Choose font files. */
+           PSP fonts page with its font picker, as that page's own Choose font files. */
         player_app_font_note_open_fonts(app);
         app->request_font_folder_picker = true;
         return;
@@ -5483,6 +5526,10 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_UPDATE_QUESTION) {
         const bool yes = action->choice_index == 1;
         player_app_update_question_answer(app, yes);
+        if (app->active_view == VIEW_SETUP_WIZARD) {
+            app->wizard.updates_answered = true;
+            player_app_wizard_next(app);
+        }
         /* The check at start, now. A check already made in this run keeps its result. */
         if (yes && app->update.phase == PLAYER_UPDATE_IDLE) {
             app->update.from_start = true;
@@ -5514,6 +5561,13 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_ADD_DISC) {
         app->request_file_picker = true;
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_WELCOME) {
+        app->settings.welcome_done = true;
+        (void)player_app_persist_settings(app);
+        if (action->choice_index == 0) player_app_start_setup_wizard(app);
+        else app->update_question_held = true;   /* nor in a setup started later in this run */
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_START_WIZARD) {
@@ -6417,7 +6471,7 @@ static void finish_staging_job(PlayerApp *app, PlayerStagingJob *job) {
     }
     /* Package status is refreshed by the package worker after this result is
        returned to the UI thread. */
-    if (result == NK_OK && !player_app_register_staged_game(app)) {
+    if (result == NK_OK && !player_app_register_staged_game(app, job->outcome)) {
         result = NK_ERROR_IO;
         snprintf(error_message, sizeof(error_message),
                  "The game's files are in place, but the game could not be saved to the "
@@ -7644,7 +7698,7 @@ static int player_stage_inspected_title(PlayerApp *app) {
     app->inspecting_game.status = app->inspecting_game.is_prepared
         ? NK_STATUS_PREPARED : NK_STATUS_SUPPORTED_PREPARATION;
 
-    if (!player_app_register_staged_game(app)) {
+    if (!player_app_register_staged_game(app, outcome)) {
         player_app_wizard_finish_extraction(
             app, NK_ERROR_IO,
             "The game's files are in place, but the game could not be saved to the library.");
@@ -9017,6 +9071,7 @@ static void player_removal_poll(PlayerRun *run) {
         if (!SDL_GetAtomicInt(&job->done)) return;
         SDL_WaitThread(job->thread, NULL);
         job->thread = NULL;
+        player_ui_test_removal_ended(job->work.stopped);
         /* Release the input lock even when the failure card has to wait. */
         (void)player_app_removal_finish(app, &job->work, NULL, 0);
         run->removal_result_undrawn = true;
@@ -10594,6 +10649,11 @@ static void player_note_data_layout(PlayerApp *app) {
 static void player_run_init(PlayerRun *run) {
     memset(run, 0, sizeof(*run));
     player_app_init(&run->app);
+    /* Here, because a shortcut starts its game without opening the window. */
+    SDL_Locale **locales = SDL_GetPreferredLocales(NULL);
+    if (locales && locales[0])
+        run->app.settings.device_language = player_device_language(locales[0]->language, locales[0]->country);
+    SDL_free(locales);
     run->app.vulkan_missing =
         player_vulkan_missing(nk_platform_host_kind(), getenv("NK_ANDROID_VULKAN_1_1"));
     run->app.news_available = player_ui_test_news_transport() != NULL ||
@@ -11253,9 +11313,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "nickname-prompt") == 0 ||
                    strcmp(test_view, "first-start") == 0) {
-            /* The library under the first-launch nickname prompt (#2197), which shows
-               while the settings have not answered it; first-start also asks the question
-               about newer versions after it (#5840). */
+            /* Named first-run pages start over the library. */
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "experimental-library") == 0) {
             /* In-memory synthetic card for rendered UI regression; it is never
@@ -11448,12 +11506,6 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
                      "xbdata/menu.xb");
             snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
                      "Copying the game's files into Nakagawa's data folder…");
-        } else if (strcmp(test_view, "wizard4") == 0) {
-            player_app_start_setup_wizard(app);
-            app->wizard.step = WIZARD_STEP_SYSTEM_FONTS;
-        } else if (strcmp(test_view, "wizard-options") == 0) {
-            player_app_start_setup_wizard(app);
-            app->wizard.step = WIZARD_STEP_ONLINE_OPTIONS;
         } else if (strcmp(test_view, "online-settings") == 0) {
             player_app_set_view(app, VIEW_ONLINE_SETTINGS);
         } else if (strcmp(test_view, "online-play-settings") == 0) {
@@ -11493,11 +11545,23 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             app->settings.developer_mode = true;
             player_dev_log_add(app, "test", "synthetic developer log line");
             (void)player_app_open_developer_log(app);
-        } else if (strcmp(test_view, "wizard5") == 0) {
+        } else if (strncmp(test_view, "wizard-step-", 12u) == 0) {
+            /* A step after the disc check (#6152), with every question open and the library's
+               first game building: look, controls, name, updates or play. */
+            static const char *const steps[] = {"look", "controls", "name", "updates", "play"};
             player_app_start_setup_wizard(app);
-            snprintf(app->inspecting_game.disc_id, sizeof(app->inspecting_game.disc_id), "UCUS98701");
-            snprintf(app->inspecting_game.title_name, sizeof(app->inspecting_game.title_name), "Hot Shots Tennis: Get a Grip");
-            app->wizard.step = WIZARD_STEP_READY_LAUNCH;
+            if (app->game_count > 0) app->inspecting_game = app->games[0];
+            app->wizard.extraction_complete = true;
+            app->wizard.controls = app->wizard.name = app->wizard.updates = true;
+            for (int i = 0; i < 5; ++i)
+                if (strcmp(test_view + 12, steps[i]) == 0)
+                    app->wizard.step = (WizardStep)(WIZARD_STEP_LOOK + i);
+            package_builder_init_session(&app->build_session, app->inspecting_game.disc_id,
+                                         app->inspecting_game.title_name);
+            app->build_session.is_building = true;
+            app->build_session.current_stage = PACKAGE_BUILD_STAGE_COMPILE;
+            snprintf(app->build_session.current_stage_name,
+                     sizeof(app->build_session.current_stage_name), "compile");
         } else if (strcmp(test_view, "build-failed") == 0) {
             /* A build session that has ended in failure (#1277). */
             player_app_set_view(app, VIEW_BUILDING_PACKAGE);
@@ -12208,6 +12272,11 @@ static void player_pad_setup_finish(PlayerRun *run) {
 /* Once a frame. Leaving the page, by any way out, ends it. */
 static void player_frame_pad_setup(PlayerRun *run) {
     InputSettingsState *input = &run->app.input_settings;
+    if (run->app.wizard.mapping && !input_settings_pad_setup_active(input)) {
+        run->app.wizard.mapping = false;
+        if (run->app.active_view == VIEW_CONTROLLER_SETTINGS)
+            player_app_set_view(&run->app, VIEW_SETUP_WIZARD);
+    }
     if (!run->setup_joystick) return;
     if (!input_settings_pad_setup_active(input) || run->app.active_view != VIEW_CONTROLLER_SETTINGS) {
         player_pad_setup_close(run);
@@ -12283,6 +12352,7 @@ static void player_loop_start(PlayerRun *run) {
        process-exit monitoring alive while the user is idle; staging progress
        and normal input still wake the loop immediately. */
     player_ui_test_begin_first_frame(&run->ui_test);
+    player_ui_opening(run->next_ui)->loading = run->package_status_job != NULL;
     /* The launcher music (#2207) starts with the first frame, so that frame
        already shows its state; a game the player was started with keeps it
        stopped. */
@@ -12595,8 +12665,29 @@ static void player_frame_events(PlayerRun *run) {
 static void player_build_host_tick(PlayerRun *run) {
     PackageBuildHostState now;
     package_builder_host_state(&run->app.build_session, &now);
+    PlayerApp *app = &run->app;
+    if (app->active_view == VIEW_SETUP_WIZARD) {
+        app->wizard.controls = player_wizard_controller(app);
+        if (!app->wizard.controls && app->wizard.step == WIZARD_STEP_CONTROLS)
+            player_app_wizard_next(app);
+    }
+    bool setup = nk_platform_host_kind() == NK_HOST_ANDROID && app->active_view == VIEW_SETUP_WIZARD &&
+                 app->wizard.extraction_complete && !strcmp(app->build_session.disc_id, app->inspecting_game.disc_id);
+    if (setup) {
+        bool running = now.running;
+        if (!running && !app->wizard.updates_answered) app->wizard.updates = false;
+        else if (running && !app->wizard.notifications) {
+            app->wizard.notifications = true;
+            app->wizard.updates = player_host_setup_notifications(false);
+        }
+        if (app->wizard.step == WIZARD_STEP_UPDATES) {
+            if (running && app->wizard.updates) player_host_setup_notifications(true);
+            app->wizard.updates_answered = app->wizard.updates;
+            player_app_wizard_next(app);
+        }
+    }
     if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;
-    player_host_build_state(now.running, now.title, now.percent, now.process_id);
+    player_host_build_state(now.running, now.title, now.percent, now.process_id, setup);
     run->build_host_state = now;
 }
 
@@ -13005,6 +13096,7 @@ static void player_frame_requests(PlayerRun *run) {
             run->build_check_session_generation, run->build_check_cache_generation,
             &run->build_check_pending);
     }
+    player_ui_opening(run->next_ui)->loading = run->package_status_job != NULL;
     if (run->package_status_job) {
         player_ui_test_catalog_drive(&run->package_status_job->catalog_test);
     }
@@ -13515,20 +13607,13 @@ int main(int argc, char *argv[]) {
         player_apply_test_view(&run.app, run.test_view);
         player_ui_test_prepare_app(&run.ui_test, &run.app);
         player_ui_test_apply_motion(&run.ui_test, &run.app);
-        /* A --screenshot, --view or scripted run shows the page it names
-           (tools/capture_native_screenshots.py), so the first-launch nickname prompt
-           (#2197) stays down for it, in memory only; --view=nickname-prompt asks for it. So
-           does the question about newer versions (#5840), which --view=first-start asks for
-           after the prompt; a run without a window never asks it, nor does a player that has
-           no way to check (Android). */
+        /* The setup asks for the nickname; over the library only its own test view does. The
+           question about newer versions is there for a player whom the setup has not asked. */
         const bool first_start =
             run.test_view != NULL && strcmp(run.test_view, "first-start") == 0;
         const bool named_page = run.screenshot_path != NULL || run.test_view != NULL ||
                                 player_ui_test_active(&run.ui_test);
-        if (named_page && !first_start &&
-            !(run.test_view != NULL && strcmp(run.test_view, "nickname-prompt") == 0)) {
-            run.app.nickname_prompt_held = true;
-        }
+        run.app.nickname_prompt_held = !run.test_view || strcmp(run.test_view, "nickname-prompt") != 0;
         run.app.update_question_held =
             (!first_start && (named_page || run.app.launch_headless ||
                               player_host_dialogs_hidden())) ||
@@ -13540,6 +13625,19 @@ int main(int argc, char *argv[]) {
         code = player_command_line_launch(&run);
     }
     if (code == PLAYER_RUN_CONTINUE) code = player_open_window(&run);
+    if (code == PLAYER_RUN_CONTINUE) {
+        PlayerOpening *opening = player_ui_opening(run.next_ui);
+        *opening = player_ui_start(
+            run.launch_now || run.launch_title || run.launch_index_requested || run.app.is_game_running ||
+                run.initial_iso_path || run.deferred_pick_path[0],
+            run.test_view || run.screenshot_path || player_ui_test_active(&run.ui_test),
+            run.interactive_window && !run.app.launch_headless, run.user_library_count > 0,
+            run.app.settings_found || run.app.settings.welcome_done,
+            run.app.settings.nickname_asked || strcmp(run.app.settings.nickname, NK_NICKNAME_DEFAULT));
+        if (run.test_view && !strcmp(run.test_view, "first-start") && !run.app.settings.nickname_asked &&
+            !run.app.settings.welcome_done)
+            opening->welcome = true;
+    }
     if (code == PLAYER_RUN_CONTINUE) code = player_capture_screenshot(&run);
     if (code != PLAYER_RUN_CONTINUE) {
         nk_platform_single_instance_release(&run.instance);

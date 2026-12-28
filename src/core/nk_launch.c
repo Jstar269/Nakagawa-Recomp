@@ -1764,6 +1764,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.master_volume = 100;
     snprintf(session->config.ace_spec, sizeof(session->config.ace_spec), "off");
     session->config.ace_report_path[0] = '\0';
+    session->config.game_language = 1;
     snprintf(session->config.nickname, sizeof(session->config.nickname), "%s", NK_NICKNAME_DEFAULT);
     session->config.online_play_port_offset = NK_RELAY_PORT_OFFSET;
     session->config.adhoc_cross_play = true;
@@ -2742,9 +2743,9 @@ static void launch_stick_give_back(NkLaunchSession *session) {
     nk_platform_file_lock_drop(&session->shared_stick_lock);
 }
 
-/* No enhanced build, and the Ace line off (docs/ENHANCEMENT_CONTRACT.md section 10.2). */
+/* The same executable can run all three modes. */
 static bool launch_is_authentic(const NkLaunchSession *session) {
-    return !session->enhancement_package_id[0] &&
+    return !session->config.timing_enabled &&
            (!session->config.ace_spec[0] || strcmp(session->config.ace_spec, "off") == 0);
 }
 
@@ -3535,6 +3536,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_texpack[NK_MAX_PATH + 24];
     char env_ui_root[NK_MAX_PATH + 16];
     char env_launcher_display[96];
+    char env_language[40];
     char env_nickname[sizeof(session->config.nickname) + 16];
     char env_adhoc_enabled[32];
     char env_adhoc_server[sizeof(session->config.online_play_server) + 24];
@@ -3691,8 +3693,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
        authentic session (no enhanced build, Ace Mode off) always runs them off
        (docs/ENHANCEMENT_CONTRACT.md section 10.1); an enhanced or Ace Mode session follows the settings. */
     {
-        const char *ace_line = session->config.ace_spec[0] ? session->config.ace_spec : "off";
-        bool authentic = !session->enhancement_package_id[0] && strcmp(ace_line, "off") == 0;
+        bool authentic = launch_is_authentic(session);
         envp[env_count++] = !authentic && session->config.present_upscale == NK_PRESENT_UPSCALE_FSR1
                                 ? "SR_PRESENT_UPSCALE=fsr1" : "SR_PRESENT_UPSCALE=off";
         const int movie = authentic ? NK_MOVIE_UPSCALE_OFF : session->config.movie_upscale;
@@ -3742,7 +3743,8 @@ static NkResult launch_start_child(NkLaunchSession *session) {
        read it (docs/ENHANCEMENT_CONTRACT.md section 9.1); the authentic package and
        a build of a code-hook package alone, whose site runs on its own SR_ACE key
        (section 11.3.6), always run with it off. */
-    envp[env_count++] = session->enhancement_package_id[0] && !session->enhancement_hook_only
+    envp[env_count++] = session->config.timing_enabled && session->enhancement_package_id[0] &&
+                        !session->enhancement_hook_only
         ? "SR_EXPERIMENTAL_60HZ=1" : "SR_EXPERIMENTAL_60HZ=0";
     /* Likewise developer mode (#314): the game's developer HUD and pause pages follow the
        launcher's setting, never an inherited value. */
@@ -3928,6 +3930,8 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     /* The console nickname (#2197), always exported so an inherited value cannot name it. */
     snprintf(env_nickname, sizeof(env_nickname), "SR_NICKNAME=%s", session->config.nickname);
     envp[env_count++] = env_nickname;
+    snprintf(env_language, sizeof(env_language), "SR_GAME_LANGUAGE=%d", session->config.game_language);
+    envp[env_count++] = env_language;
     snprintf(env_guest_memory_channel, sizeof env_guest_memory_channel,
              "SR_GUEST_MEMORY_CHANNEL=%s", session->config.guest_memory_channel);
     envp[env_count++] = env_guest_memory_channel;

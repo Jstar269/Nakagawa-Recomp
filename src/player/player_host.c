@@ -476,6 +476,7 @@ static jmethodID player_host_launcher_method(JNIEnv *env, jint capacity, const c
 }
 #endif
 
+<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
 #if defined(__ANDROID__)
 static jbyteArray player_host_bytes(JNIEnv *env, const char *text) {
     const jsize length = (jsize)strlen(text);
@@ -535,12 +536,15 @@ bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *
 }
 
 void player_host_build_state(bool running, const char *title, int percent, int process_id) {
+=======
+void player_host_build_state(bool running, const char *title, int percent, int process_id, bool setup) {
+>>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
 #if defined(__ANDROID__)
     /* The title goes as UTF-8 bytes: a disc's title need not be valid modified UTF-8, which
        NewStringUTF requires. */
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject activity = NULL;
-    jmethodID method = player_host_launcher_method(env, 4, "buildState", "(Z[BII)V", &activity);
+    jmethodID method = player_host_launcher_method(env, 4, "buildState", "(Z[BIIZ)V", &activity);
     if (!method) {
         fprintf(stderr, "[PLAYER] BUILD_SERVICE_UNAVAILABLE: the launcher has no buildState\n");
         return;
@@ -550,7 +554,7 @@ void player_host_build_state(bool running, const char *title, int percent, int p
     if (bytes) {
         if (length) (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)length, (const jbyte *)title);
         (*env)->CallVoidMethod(env, activity, method, (jboolean)running, bytes, (jint)percent,
-                               (jint)process_id);
+                               (jint)process_id, (jboolean)setup);
     }
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
@@ -562,6 +566,26 @@ void player_host_build_state(bool running, const char *title, int percent, int p
     (void)title;
     (void)percent;
     (void)process_id;
+    (void)setup;
+#endif
+}
+
+bool player_host_setup_notifications(bool show) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, "setupNotifications", "(Z)Z", &activity);
+    if (!method) return false;
+    jboolean needed = (*env)->CallBooleanMethod(env, activity, method, (jboolean)show);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        needed = JNI_FALSE;
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return needed;
+#else
+    (void)show;
+    return false;
 #endif
 }
 
