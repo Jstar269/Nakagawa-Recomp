@@ -3875,7 +3875,7 @@ class PublicExportJobTests(unittest.TestCase):
             "          fi",
             step_text,
         )
-        self.assertLess(step_text.index('| tee "$log"'), step_text.index("if grep -F -q"))
+        self.assertLess(step_text.index('| tee -a "$log"\n          done\n'), step_text.index("if grep -F -q"))
 
     def test_betterleaks_hook_scans_supplied_files_without_provider_requests(self) -> None:
         config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
@@ -8667,6 +8667,188 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
                 failed = result["failed"]
                 assert isinstance(failed, list)
                 self.assertEqual((len(failed), result["uploads"], result["notices"]), (1, [], []))
+
+    def test_prepare_and_upload_end_a_stale_run_with_the_same_code(self) -> None:
+        blocks = [textwrap.dedent(block) for block in re.findall(
+            r"(?ms)^ *// BEGIN stale target\n.*?^ *// END stale target$", self.text)]
+        self.assertEqual(len(blocks), 2, "the prepare and upload jobs each hold the block")
+        self.assertEqual(blocks[0], blocks[1])
+
+    def _run_resolve(self, cases: dict[str, dict[str, object]]) -> dict[str, dict[str, Any]]:
+        """Run the script that resolves the target against a stub of GitHub's API, once per case. A case gives the
+        event, the pull requests GitHub lists when asked for the open ones (``open``) and for all (``all``), and the
+        one it returns by number (``get``); a number in their place is the error status of that call."""
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        step = _ci_step(_workflow_job_blocks("codeql.yml")["prepare"], "Resolve exact PR or default-branch target")
+        lines = _required(step, "missing resolve step")
+        # The step's lines end with the comment above the next step, which is no part of the script.
+        body = textwrap.dedent("\n".join(itertools.takewhile(
+            lambda line: not line.strip() or line.startswith(" " * 12), lines[lines.index("          script: |") + 1:])))
+        driver = textwrap.dedent("""
+            const fs = require("fs");
+            const { script, cases } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+            const AsyncFunction = (async () => {}).constructor;
+            async function run(test) {
+              const out = { failed: [], notices: [], outputs: {}, summary: "", lists: [] };
+              const answer = (value) => {
+                if (typeof value !== "number") return { data: value };
+                throw Object.assign(new Error(`status ${value}`), { status: value });
+              };
+              const summary = {
+                addHeading(text) { out.summary += text; return summary; },
+                addRaw(text) { out.summary += text; return summary; },
+                async write() {},
+              };
+              const core = { summary, notice: (text) => out.notices.push(text),
+                             setFailed: (text) => out.failed.push(text),
+                             setOutput: (name, value) => { out.outputs[name] = value; } };
+              const github = { rest: { pulls: {
+                list: async (asked) => { out.lists.push(asked); return answer(test[asked.state]); },
+                get: async () => answer(test.get),
+              } } };
+              const context = { eventName: test.event, repo: { owner: "o", repo: "r" }, sha: "e".repeat(40),
+                                payload: { repository: { default_branch: "main" }, ...test.payload } };
+              try {
+                await new AsyncFunction("core", "github", "context", script)(core, github, context);
+              } catch (error) {
+                out.failed.push(error.message);
+              }
+              return out;
+            }
+            (async () => {
+              const out = {};
+              for (const [name, test] of Object.entries(cases)) out[name] = await run(test);
+              console.log(JSON.stringify(out));
+            })();
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "driver.js").write_text(driver, encoding="utf-8")
+            (root / "input.json").write_text(json.dumps({"script": body, "cases": cases}), encoding="utf-8")
+            done = subprocess.run([node, "driver.js", "input.json"], cwd=root, capture_output=True, text=True,
+                                  timeout=60, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result: dict[str, dict[str, Any]] = json.loads(done.stdout)
+        return result
+
+    #: The wake of a batch head, and the pull request it ran for.
+    WAKE_HEAD, OTHER_HEAD = "a" * 40, "d" * 40
+    WAKE: ClassVar[dict[str, Any]] = {
+        "event": "pull_request", "head_branch": "batch/desk-1", "head_sha": WAKE_HEAD,
+        "created_at": "2026-12-22T20:33:20Z",
+        "head_repository": {"full_name": "O/R", "name": "R", "owner": {"login": "O"}},
+    }
+    PULL: ClassVar[dict[str, Any]] = {
+        "number": 7, "state": "open", "closed_at": None, "merge_commit_sha": "c" * 40,
+        "head": {"sha": WAKE_HEAD, "ref": "batch/desk-1", "repo": {"full_name": "O/R"}},
+        "base": {"sha": "b" * 40, "ref": "main", "repo": {"full_name": "O/R"}},
+    }
+
+    def _wake_case(self, *, listed: object = (), known: object = (), get: object = None,
+                   run: Mapping[str, object] | None = None) -> dict[str, object]:
+        return {"event": "workflow_run", "payload": {"workflow_run": self.WAKE | dict(run or {})},
+                "open": listed, "all": known, "get": get}
+
+    def test_a_pull_request_that_closed_or_moved_on_ends_the_run_before_the_analysis(self) -> None:
+        """Failing before (#5781): a run that waited until its pull request had closed or got a new head ended as
+        failed. Of the 50 newest failed runs of 2026-12-27, 9 ended there, each with its pull request closed."""
+        closed = self.PULL | {"state": "closed", "closed_at": "2026-12-22T20:42:30Z"}
+        moved = self.PULL | {"head": self.PULL["head"] | {"sha": self.OTHER_HEAD}}
+        older = closed | {"number": 5, "closed_at": "2026-12-21T08:00:00Z"}
+        gone = "Pull request 7 is no longer open"
+        went = f"The head of pull request 7 moved from {self.WAKE_HEAD} to {self.OTHER_HEAD}"
+        stale: dict[str, tuple[dict[str, object], list[str]]] = {
+            "closed": (self._wake_case(known=[closed, older]), [gone]),
+            "new head": (self._wake_case(listed=[moved], known=[moved, older]), [went]),
+            "new head, then closed": (self._wake_case(known=[moved | closed | {"head": moved["head"]}]), [gone, went]),
+            "closed after the list": (self._wake_case(listed=[self.PULL], get=closed), [gone]),
+            "new head after the list": (self._wake_case(listed=[self.PULL], get=moved), [went]),
+        }
+        out = self._run_resolve({name: case for name, (case, _) in stale.items()})
+        for name, (_, reasons) in stale.items():
+            with self.subTest(stale=name):
+                result = out[name]
+                self.assertEqual((result["failed"], result["outputs"]), ([], {"stale": "true"}))
+                self.assertEqual(len(result["notices"]), 1)
+                for text in (result["notices"][0], result["summary"]):
+                    self.assertIn("; ".join(reasons) + f". {self.WAKE_HEAD} was not analysed.", text)
+                # A closed pull request cannot be dispatched, so only an open one gets the command.
+                self.assertEqual("pull_request_number=7" in result["notices"][0], gone not in reasons)
+        self.assertEqual([asked["state"] for asked in out["closed"]["lists"]], ["open", "all"])
+        for asked in out["closed"]["lists"]:
+            self.assertEqual((asked["head"], asked["base"]), ("O:batch/desk-1", "main"))
+
+    def test_a_stale_run_skips_every_later_step_and_job(self) -> None:
+        blocks = _workflow_job_blocks("codeql.yml")
+        prepare = blocks["prepare"]
+        condition = "${{ steps.target.outputs.stale != 'true' }}"
+        names = [line.strip()[len("- name: "):] for line in prepare if line.startswith("      - name: ")]
+        later = names[names.index("Resolve exact PR or default-branch target") + 1:]
+        self.assertEqual({name: _step_fields("\n".join(_required(_ci_step(prepare, name), name))).get("if")
+                          for name in later},
+                         {"Fetch and validate the exact source tree": condition,
+                          "Decide whether the change can affect the analysis": condition,
+                          "Retain source data for isolated CodeQL jobs": "${{ steps.scope.outputs.scan == 'true' }}"})
+        # Nothing but the resolve step may say so, and the scope step, which it skips, is what names a scan.
+        self.assertEqual(self.text.count('core.setOutput("stale", "true");'), 1)
+        self.assertIn("      scan: ${{ steps.scope.outputs.scan }}", prepare)
+        context: dict[str, object] = {
+            "github": {"event_name": "workflow_run", "repository": THIS_REPOSITORY, "event": {}},
+            "needs": {"prepare": {"result": "success", "outputs": {"scan": ""}}, "analyze": {"result": "skipped"}}}
+        for job in ("analyze", "upload"):
+            with self.subTest(job=job):
+                self.assertFalse(_actions_eval(_job_if(blocks[job]), context))
+
+    def test_a_target_that_is_not_stale_still_resolves_or_fails(self) -> None:
+        """#5781 is about a pull request that closed or moved on, and nothing else: a run of no pull request, bad
+        input, an API error and a dispatch that names a closed pull request must fail as before."""
+        closed = self.PULL | {"state": "closed", "closed_at": "2026-12-22T20:42:30Z"}
+        dispatch = {"event": "workflow_dispatch", "payload": {"inputs": {"pull_request_number": 7}}}
+        unmapped = "does not map to exactly one open PR"
+        source = "did not identify an exact source repository, branch, and head SHA"
+        broken: dict[str, tuple[dict[str, object], str]] = {
+            "no pull request": (self._wake_case(), unmapped),
+            "only one that closed before the wake": (
+                self._wake_case(known=[closed | {"closed_at": "2026-12-22T20:33:19Z"}]), unmapped),
+            "another repository's branch of that name": (
+                self._wake_case(known=[closed | {"head": closed["head"] | {"repo": {"full_name": "x/R"}}}]), unmapped),
+            "a deleted fork's branch of that name": (
+                self._wake_case(known=[closed | {"head": closed["head"] | {"repo": None}}]), unmapped),
+            "no creation time": (self._wake_case(known=[closed], run={"created_at": None}), unmapped),
+            "two at the exact head": (self._wake_case(listed=[self.PULL, self.PULL]), unmapped),
+            "open at the exact head in the second list alone": (self._wake_case(known=[self.PULL]), unmapped),
+            "malformed head SHA": (self._wake_case(known=[closed], run={"head_sha": "abc"}), source),
+            "no head repository": (self._wake_case(known=[closed], run={"head_repository": None}), source),
+            "another event": (self._wake_case(known=[closed], run={"event": "push"}), "did not originate"),
+            "first list refused": (self._wake_case(listed=403, known=[closed]), "status 403"),
+            "second list refused": (self._wake_case(known=403), "status 403"),
+            "second list down": (self._wake_case(known=502), "status 502"),
+            "pull request refused": (self._wake_case(listed=[self.PULL], get=403), "status 403"),
+            "answer without a head SHA": (
+                self._wake_case(listed=[self.PULL], get=self.PULL | {"head": {}}), "exact merge commit"),
+            "retargeted": (
+                self._wake_case(listed=[self.PULL], get=self.PULL | {"base": self.PULL["base"] | {"ref": "x"}}),
+                "default branch"),
+            "no merge commit": (
+                self._wake_case(listed=[self.PULL], get=self.PULL | {"merge_commit_sha": None}), "exact merge commit"),
+            "dispatch names a closed one": (dispatch | {"get": closed}, "pull request 7 is not open"),
+            "dispatch refused": (dispatch | {"get": 404}, "status 404"),
+        }
+        good = {"wake": self._wake_case(listed=[self.PULL], get=self.PULL), "dispatch": dispatch | {"get": self.PULL}}
+        out = self._run_resolve({name: case for name, (case, _) in broken.items()} | good)
+        for name, (_, message) in broken.items():
+            with self.subTest(broken=name):
+                result = out[name]
+                self.assertEqual((len(result["failed"]), result["outputs"], result["notices"]), (1, {}, []))
+                self.assertIn(message, result["failed"][0])
+        for name in good:
+            with self.subTest(good=name):
+                self.assertEqual((out[name]["failed"], out[name]["notices"]), ([], []))
+                self.assertEqual(out[name]["outputs"], {
+                    "kind": "pull-request", "ref": "refs/pull/7/merge", "sha": "c" * 40, "pr_number": "7",
+                    "base_sha": "b" * 40, "head_sha": self.WAKE_HEAD})
 
     def test_pull_request_route_text_is_unchanged(self) -> None:
         for fragment in (

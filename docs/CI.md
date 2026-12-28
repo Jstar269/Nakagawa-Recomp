@@ -2147,7 +2147,12 @@ commit's tree as blobs and binds the upload to the queue ref and the group commi
 without uploading partial results and uploads all four in one SARIF. Just before the upload it
 reads the target again. When the pull request's head, base or merge commit, the group's ref or `main` moved during
 the analysis, or the pull request closed, it uploads nothing, and the run ends green with a notice and a summary that name what
-moved. So a green `Trusted CodeQL` run is not evidence for a head; only the `CodeQL` check is, and a run that
+moved. A run that waited until its pull request had closed or got a new head ends the same way in
+`prepare`, before anything is analysed ([#5781](https://github.com/Jstar269/nakagawa-recomp/issues/5781)):
+when no open pull request has the wake's exact head, `prepare` looks the head up among the closed ones too. A
+head with no pull request, one whose pull request closed before the wake ran, malformed input, an API error and
+a dispatch that names a closed pull request still fail the run.
+So a green `Trusted CodeQL` run is not evidence for a head; only the `CodeQL` check is, and a run that
 uploaded nothing creates none. Any other failure of the step still fails the run. Each uploaded run's
 `automationDetails.id` is `/language:<lang>/`: code scanning stores a run under the
 part of the id before its last `/`, so the trailing slash keeps the four languages
