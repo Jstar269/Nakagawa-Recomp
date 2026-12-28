@@ -464,17 +464,9 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     if (model->refused) {
         char server_note[320];
         /* A refused server says why first, by name; the server in use stays. */
-        if (model->local_play_mode) {
-            (void)snprintf(server_note, sizeof(server_note),
-                           NK_UI_STR(FORM_HOST_ADDRESS_REFUSED_FORMAT),
-                           model->refused_reason ? model->refused_reason
-                                                 : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
-        } else {
-            (void)snprintf(server_note, sizeof(server_note),
-                           NK_UI_STR(FORM_SERVER_ADDRESS_REFUSED_FORMAT),
-                           model->refused_reason ? model->refused_reason
-                                                 : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
-        }
+        (void)snprintf(server_note, sizeof(server_note), NK_UI_STR(FORM_ADDRESS_REFUSED_FORMAT),
+                       model->refused_reason ? model->refused_reason
+                                             : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
         nk_ui_text_role(ui, FLOW_ID_NICKNAME_NOTE,
                         model->port_mode
                             ? NK_UI_STR(FORM_PORT_OFFSET_REFUSED)
