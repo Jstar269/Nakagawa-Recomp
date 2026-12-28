@@ -228,6 +228,8 @@ struct PlayerUiNk {
     PlayerUiSavesReadJob *saves_read_job;   /* the reading running now, or NULL */
     PlayerUiSavesJob *saves_job;            /* the work on the saves running now, or NULL */
     NkUiViewport viewport;
+    Uint64 next_power_ms;
+    Uint64 clock_minute;
     size_t library_page;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
     /* The art rest: the card focus rests on and since when, and the game whose
@@ -7335,6 +7337,40 @@ static void player_ui_nk_note_offer_seen(PlayerUiNk *player, PlayerApp *app) {
 #endif
 }
 
+static void player_ui_status(PlayerUiNk *player, const PlayerApp *app, bool compact) {
+    NkUiBarStatus *bar = nk_ui_bar_status(player->ui);
+    const PackageBuildSession *build = &app->build_session;
+    bar->compact = compact;
+    bar->open_queue = false;
+    bar->build = build->is_building ? PLAYER_UI_ID_BUILD_RING : 0;
+    if (bar->build) {
+        float fraction = package_builder_compile_fraction(build);
+        bar->progress = fraction < 0 ? -1 : (int)(fraction * 100 + 0.5f);
+    }
+    if (!compact) return;
+    Uint64 now = SDL_GetTicks();
+    if (now >= player->next_power_ms) {
+        SDL_PowerState power = SDL_GetPowerInfo(NULL, &bar->charge);
+        bar->charging = power == SDL_POWERSTATE_CHARGING;
+        bar->battery = bar->charging || power == SDL_POWERSTATE_ON_BATTERY ||
+                       power == SDL_POWERSTATE_CHARGED;
+        player->next_power_ms = now + 30000;
+    }
+    SDL_Time ticks;
+    if (SDL_GetCurrentTime(&ticks) && ticks / SDL_SECONDS_TO_NS(60) != player->clock_minute) {
+        SDL_DateTime local;
+        SDL_TimeFormat format;
+        player->clock_minute = ticks / SDL_SECONDS_TO_NS(60);
+        bar->clock[0] = 0;
+        if (SDL_TimeToDateTime(ticks, &local, true) && SDL_GetDateTimeLocalePreferences(NULL, &format)) {
+            bool twelve = format == SDL_TIME_FORMAT_12HR;
+            snprintf(bar->clock, sizeof(bar->clock), !twelve ? NK_UI_STR(SHARED_CLOCK_24) :
+                     local.hour < 12 ? NK_UI_STR(SHARED_CLOCK_AM) : NK_UI_STR(SHARED_CLOCK_PM),
+                     twelve ? (local.hour + 11) % 12 + 1 : local.hour, local.minute);
+        }
+    }
+}
+
 bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                          SDL_Renderer *renderer, SDL_Window *window,
                          PlayerUiAction *out_action) {
@@ -7420,11 +7456,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player_ui_apply_display(player->ui, &player->viewport, &display,
                                 nk_ui_input_prompt_style(&player->input.input));
     }
-    /* The launcher's screens are laid out for at least its design size
-       (1280 x 720); a smaller window, down to the 960 x 540 minimum, draws the
-       same layout smaller instead of pushing buttons off the window. */
-    player->viewport.min_logical_w = (float)PLAYER_UI_DESIGN_WIDTH;
-    player->viewport.min_logical_h = (float)PLAYER_UI_DESIGN_HEIGHT;
+    bool compact = player_ui_compact(nk_platform_device_form(), pixel_w / display_scale,
+                                     pixel_h / display_scale);
+    player_ui_status(player, app, compact);
+    player_ui_fit_viewport(&player->viewport, compact);
     scale = nk_ui_scale_for_viewport(&player->viewport);
     point_to_pixel = window_w > 0 ? (float)pixel_w / (float)window_w
                                   : display_scale;
@@ -7658,7 +7693,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         nk_ui_focus_return(player->ui, player->nickname_return_focus);
         player->nickname_return_focus = 0u;
     }
-    if (player->nickname_open) {
+    if (route == PLAYER_UI_ROUTE_QUEUE) {
+        action = player_ui_render_queue(player, app, scale);
+        if (action.kind == PLAYER_UI_ACTION_BACK) {
+            (void)nk_ui_router_pop(player->router);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        }
+    } else if (player->nickname_open) {
         PlayerUiNicknameModel model;
         memset(&model, 0, sizeof(model));
         if (player->nickname_focus != 0u) {
@@ -7882,9 +7923,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         const NkAdhocStatusReport *online = player->find_open ? NULL
             : nk_adhoc_counts_now(app->online_counts, SDL_GetTicks());
         const unsigned online_players = online != NULL ? online->players : 0u;
-        page_size = player_ui_library_page_size_at(scale.logical_w, scale.logical_h,
-                                                   nk_ui_text_scale(player->ui),
-                                                   player->find_open, demo_count, &columns);
+        page_size = player_ui_library_grid_size(scale.logical_w, scale.logical_h, player->find_open,
+                                                demo_count, nk_ui_text_scale(player->ui), compact,
+                                                &columns, &view.card_height);
         slots = player->find_open ? games : games > 0u ? games + 1u : 0u;
         {
             size_t focused_index = player_ui_focused_title_index(
@@ -8064,14 +8105,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                first page; focus stays on the button. */
             player_app_cycle_library_sort(app);
             player->library_page = 0u;
-            action.kind = PLAYER_UI_ACTION_NONE;
-        } else if (action.kind == PLAYER_UI_ACTION_QUEUE &&
-                   (PlayerUiQueueOp)action.primary == PLAYER_UI_QUEUE_OPEN) {
-            player->queue_first = 0u;
-            player->queue_follow_disc[0] = '\0';
-            player->queue_follow_button = 0u;
-            nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
-            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_QUEUE);
             action.kind = PLAYER_UI_ACTION_NONE;
         }
     } else if (route == PLAYER_UI_ROUTE_TITLE) {
@@ -8941,12 +8974,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }
-    } else if (route == PLAYER_UI_ROUTE_QUEUE) {
-        action = player_ui_render_queue(player, app, scale);
-        if (action.kind == PLAYER_UI_ACTION_BACK) {
-            (void)nk_ui_router_pop(player->router);
-            action.kind = PLAYER_UI_ACTION_NONE;
-        }
     } else if (route == PLAYER_UI_ROUTE_REBUILD) {
         PlayerUiRebuildModel model;
         memset(&model, 0, sizeof(model));
@@ -9009,7 +9036,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
     }
     /* The top-bar sections switch the root screen. */
-    if (action.kind == PLAYER_UI_ACTION_OPEN_ABOUT) {
+    if ((action.kind == PLAYER_UI_ACTION_QUEUE && (PlayerUiQueueOp)action.primary == PLAYER_UI_QUEUE_OPEN) ||
+        nk_ui_bar_status(player->ui)->open_queue) {
+        if (route != PLAYER_UI_ROUTE_QUEUE) {
+            player->queue_first = 0u;
+            player->queue_follow_disc[0] = 0;
+            player->queue_follow_button = 0u;
+            nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_QUEUE);
+        }
+        action.kind = PLAYER_UI_ACTION_NONE;
+    } else if (action.kind == PLAYER_UI_ACTION_OPEN_ABOUT) {
         /* About opens over the screen it was chosen from, so Back returns
            there with the ABOUT tab focused. */
         nk_ui_router_set_focus(player->router, PLAYER_UI_ID_TAB_ABOUT);

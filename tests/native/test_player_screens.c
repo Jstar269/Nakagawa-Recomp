@@ -548,6 +548,7 @@ static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
 /* The text size flow_case_layout lays a case out at (NkUiViewport.text_size_pct). */
 static int g_flow_text_size_pct = 100;
+static bool g_flow_compact;
 /* The display scale the flow cases are laid out at; their window keeps its size in logical px. */
 static float g_flow_display_scale = 1.0f;
 /* Add to Steam: its answer ("" for none) and what the shortcut starts. NULL: the case's own. */
@@ -1530,9 +1531,9 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         PlayerUiLibraryModel library;
         memset(&library, 0, sizeof(library));
         /* As the launcher works it out, at the case's text size. */
-        library.page_size = player_ui_library_page_size_at(
-            g_flow_width, g_flow_height, (float)g_flow_text_size_pct / 100.0f,
-            which == FLOW_PAGE_LIBRARY_FIND, 0u, &library.columns);
+        library.page_size = player_ui_library_grid_size(
+            g_flow_width, g_flow_height, which == FLOW_PAGE_LIBRARY_FIND, 0u,
+            nk_ui_text_scale(ui), g_flow_compact, &library.columns, &library.card_height);
         library.logical_width = g_flow_width;
         library.logical_height = g_flow_height;
         library.titles = k_titles;
@@ -3990,6 +3991,11 @@ static NkUiViewport launcher_viewport(int width, int height, float display_scale
 
 /* The window of a flow case: `width` x `height` at 100 %, and as much larger as the scale. */
 static NkUiViewport flow_viewport(int width, int height) {
+    if (g_flow_compact) {
+        NkUiViewport viewport = launcher_viewport(width, height, 1);
+        player_ui_fit_viewport(&viewport, true);
+        return viewport;
+    }
     return launcher_viewport((int)ceilf((float)width * g_flow_display_scale),
                              (int)ceilf((float)height * g_flow_display_scale), g_flow_display_scale);
 }
@@ -4016,6 +4022,14 @@ static const NkUiDrawList *flow_case_layout(FlowCase which, int width, int heigh
     *out_ui = ui;
     if (ui == NULL) return NULL;
     nk_ui_set_viewport(ui, &viewport);
+    if (g_flow_compact) {
+        NkUiBarStatus *bar = nk_ui_bar_status(ui);
+        bar->compact = bar->battery = bar->charging = true;
+        bar->charge = 100;
+        bar->build = PLAYER_UI_ID_BUILD_RING;
+        bar->progress = 100;
+        strcpy(bar->clock, "11:59 PM");
+    }
     g_flow_width = scale.logical_w;
     g_flow_height = scale.logical_h;
     for (int frame = 0; frame < 2; ++frame) {
@@ -4553,6 +4567,27 @@ static bool flow_case_fits(FlowCase which, int width, int height, char *dump, si
     NkUi *ui = NULL;
     const NkUiDrawList *draw = flow_case_layout(which, width, height, &ui);
     bool inside = draw != NULL;
+    if (g_flow_compact && which == FLOW_PAGE_LIBRARY) {
+        NkUiRect tab, ring;
+        CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_TAB_SETTINGS, &tab) &&
+              nk_ui_element_rect(ui, PLAYER_UI_ID_BUILD_RING, &ring) &&
+              tab.x + tab.w <= ring.x && ring.x + ring.w <= width,
+              "the last tab has room before the build button");
+    }
+    if (g_flow_compact && which == FLOW_PAGE_TITLE && g_flow_text_size_pct == 100) {
+        NkUiRect play, back;
+        CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_PRIMARY, &play) &&
+              nk_ui_element_rect(ui, PLAYER_UI_ID_TITLE_BACK, &back) && play.y == back.y,
+              "Back stays on the Play row");
+    }
+    if (g_flow_compact && which == FLOW_NICKNAME_FIRST) {
+        NkUiRect skip, done;
+        CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_NICKNAME_SKIP, &skip) &&
+              nk_ui_element_rect(ui, PLAYER_UI_ID_NICKNAME_SAVE, &done) &&
+              skip.y + skip.h <= height - NK_UI_PROMPT_BAR_HEIGHT &&
+              done.y + done.h <= height - NK_UI_PROMPT_BAR_HEIGHT,
+              "Skip and Done show with the keyboard before scrolling");
+    }
     for (uint32_t i = 0u; inside && i < draw->ncmd; ++i) {
         const int *shown = draw->cmd[i].clip;
         if (!command_shows(&draw->cmd[i])) continue;
@@ -11589,12 +11624,89 @@ static void test_library_find_filter_and_cap(void) {
           "and types what follows it");
 }
 
+/* Launcher sizes from #6152. The same Deck can move between displays. */
+static void test_launcher_layout(void) {
+    static const struct { int form, w, h; float scale; bool compact; } cases[] = {
+        {NK_DEVICE_PHONE_OR_TABLET, 1920, 1080, 369 / 160.f, true}, /* Retroid */
+        {NK_DEVICE_PHONE_OR_TABLET, 1920, 1080, 367 / 160.f, true}, /* Thor */
+        {NK_DEVICE_PHONE_OR_TABLET, 1240, 1080, 2, true},
+        {NK_DEVICE_PHONE_OR_TABLET, 2400, 1080, 420 / 160.f, true},
+        {NK_DEVICE_PHONE_OR_TABLET, 2560, 1600, 2, false},
+        {NK_DEVICE_HANDHELD, 1280, 800, 1, true},
+        {NK_DEVICE_HANDHELD, 1920, 1080, 1, false},
+        {NK_DEVICE_HANDHELD, 3840, 2160, 2, false},
+        {NK_DEVICE_DESKTOP, 960, 540, 1, false},
+        {NK_DEVICE_DESKTOP, 1920, 1080, 1, false},
+        {NK_DEVICE_DESKTOP, 1920, 1080, 1.25f, false},
+        {NK_DEVICE_DESKTOP, 1920, 1080, 1.5f, false},
+        {NK_DEVICE_DESKTOP, 2560, 1440, 1, false},
+        {NK_DEVICE_DESKTOP, 3840, 2160, 1.5f, false},
+        {NK_DEVICE_DESKTOP, 3840, 2160, 2, false},
+        {NK_DEVICE_TV, 1920, 1080, 2, true},
+        {NK_DEVICE_TV, 3840, 2160, 4, true},
+        {NK_DEVICE_HANDHELD, 1280, 960, 1, true}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        NkUiViewport v = launcher_viewport(cases[i].w, cases[i].h, cases[i].scale);
+        bool compact = player_ui_compact(cases[i].form, v.pixel_w / v.display_scale,
+                                         v.pixel_h / v.display_scale);
+        CHECK(compact == cases[i].compact, "layout follows the device and available dp");
+        player_ui_fit_viewport(&v, compact);
+        NkUiScale scale = nk_ui_scale_for_viewport(&v);
+        if (compact) {
+            size_t cols, want = v.pixel_w == 2400 ? 5 : v.pixel_w * 3 <= v.pixel_h * 4 ? 3 : 4;
+            CHECK(scale.logical_w == 960 || scale.logical_h == 540, "compact fills the short axis");
+            CHECK(player_ui_library_grid_size(scale.logical_w, scale.logical_h, false, 2, 1,
+                                               true, &cols, NULL) == 2 * want && cols == want,
+                  "two whole rows above the demos");
+        }
+        v.ui_scale_pct = 100;
+        CHECK(nk_ui_scale_for_viewport(&v).density <= 1, "manual size can reduce density");
+        v.ui_scale_pct = 200;
+        CHECK(nk_ui_scale_for_viewport(&v).density >= scale.density || scale.density > 2,
+              "manual size grows up to the page limit");
+    }
+}
+
+static void test_compact_library(int w, int h) {
+    PlayerUiTitle titles[2 * NK_UI_TILE_MAX_COLUMNS + 1];
+    PlayerUiLibraryModel model = {0};
+    NkUiRect first, add, demos;
+    NkUi *ui;
+    (void)flow_case_layout(FLOW_PAGE_LIBRARY, w, h, &ui);
+    model.logical_width = w;
+    model.logical_height = h;
+    model.page_size = player_ui_library_grid_size(w, h, false, 2, nk_ui_text_scale(ui), true,
+                                                 &model.columns, &model.card_height);
+    model.title_count = model.page_size + 1;
+    model.titles = titles;
+    for (size_t i = 0; i < model.page_size - 1; ++i) titles[i] = k_titles[0];
+    memcpy(titles + model.page_size - 1, k_demo_only_titles, sizeof(k_demo_only_titles));
+    NkUiEvent press = {0};
+    press.type = NK_UI_EV_ACTIVATE;
+    press.down = true;
+    nk_ui_focus(ui, PLAYER_UI_ID_BUILD_RING);
+    nk_ui_push_event(ui, &press);
+    nk_ui_begin(ui, 0);
+    (void)player_ui_screen_library(ui, &model);
+    CHECK(nk_ui_bar_status(ui)->open_queue, "activating the ring requests the queue");
+    CHECK(end_frame(ui) && nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(0), &first) &&
+          nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ADD, &add) &&
+          nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x70u), &demos) &&
+          first.w >= 196 && first.h == add.h && add.y + add.h < demos.y &&
+          demos.y + demos.h <= h - NK_UI_PROMPT_BAR_HEIGHT,
+          "the last card and both demos fit above the prompt bar");
+    nk_ui_destroy(ui);
+}
+
 static void test_every_screen_fits_the_window(void) {
     static char dump[CASE_DUMP_CAP];
+    test_launcher_layout();
     /* The default window, the minimum, a small laptop's maximised window, and
        the 1280 x 720 pixels of a 150% display (853 x 480 at 1x). */
     static const struct { int w; int h; } sizes[] = {
-        {1280, 720}, {960, 540}, {1366, 705}, {853, 480}
+        {1280, 720}, {960, 540}, {1366, 705}, {853, 480},
+        {960, 540}, {960, 600}, {960, 720}, {1200, 540}
     };
     static const int text_sizes[] = {100, 125, 150};
     {
@@ -11620,6 +11732,8 @@ static void test_every_screen_fits_the_window(void) {
     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
         g_flow_text_size_pct = text_sizes[t];
         for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            g_flow_compact = s >= 4u;
+            if (g_flow_compact) test_compact_library(sizes[s].w, sizes[s].h);
             for (int which = FLOW_BUILD; which < FLOW_COUNT; ++which) {
                 char message[160];
                 if (which == FLOW_DEVLOG) continue; /* cuts its lines to the box by design */
@@ -11635,6 +11749,7 @@ static void test_every_screen_fits_the_window(void) {
                   "a long error message keeps its last sentence in the window");
         }
     }
+    g_flow_compact = false;
     g_flow_text_size_pct = 100;
 }
 

@@ -153,7 +153,7 @@ static float flow_begin(NkUi *ui, float width, float height, float card_width, b
     }
     card = width - 2.0f * NK_UI_GUTTER_NARROW;
     if (card > card_width) card = card_width;
-    s_flow_footed = footed && scr_flow_room(height) >= FLOW_FOOT_ROOM;
+    s_flow_footed = footed && (scr_flow_room(height) >= FLOW_FOOT_ROOM || nk_ui_bar_status(ui)->compact);
     s_flow_room = scr_flow_room(height);
     /* The card fits its content up to the room between the bars; a taller one
        scrolls there (SCR_PAGE_BODY_SCROLLS) instead of covering them. */

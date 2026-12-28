@@ -1723,6 +1723,7 @@ static bool player_refit_to_actual_frame(SDL_Window *window,
 static void player_capture_window_settings(PlayerApp *app, SDL_Window *window) {
     if (!app || !window) return;
     Uint32 flags = SDL_GetWindowFlags(window);
+    if (nk_platform_host_kind() == NK_HOST_ANDROID) return;
     app->settings.launcher_fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0;
     if (app->settings.launcher_fullscreen) return;
 
@@ -1747,11 +1748,16 @@ static void player_capture_window_settings(PlayerApp *app, SDL_Window *window) {
 
 static void player_apply_launcher_fullscreen(PlayerApp *app, SDL_Window *window,
                                               bool *applied_fullscreen) {
-    if (!app || !window || !applied_fullscreen ||
-        app->settings.launcher_fullscreen == *applied_fullscreen) {
-        return;
-    }
+    if (!app || !window || !applied_fullscreen) return;
     bool requested = app->settings.launcher_fullscreen;
+    if (nk_platform_host_kind() == NK_HOST_ANDROID) {
+        int w, h;
+        float scale = SDL_GetWindowDisplayScale(window);
+        if (!(scale > 0)) scale = 1;
+        if (!SDL_GetWindowSizeInPixels(window, &w, &h)) return;
+        requested = w > h && (requested || player_ui_compact(nk_platform_device_form(), w / scale, h / scale));
+    }
+    if (requested == *applied_fullscreen) return;
     if (SDL_SetWindowFullscreen(window, requested)) {
         *applied_fullscreen = requested;
     } else {
