@@ -552,10 +552,7 @@ bool nk_shared_output_relayed(void) {
 }
 
 bool nk_run_log_line_is_mark(const char *line) {
-    static const char mark[] = "SR_MARK";
-    if (!line || strncmp(line, mark, sizeof(mark) - 1u) != 0) return false;
-    const char next = line[sizeof(mark) - 1u];
-    return next == ':' || next == ' ';
+    return line && (strncmp(line, "SR_MARK:", 8u) == 0 || strncmp(line, "SR_MARK ", 8u) == 0);
 }
 
 void nk_shared_output_relay_prepare(void) {

@@ -27274,6 +27274,7 @@ extern void sr_savedata_test_dir_read_error(const char *leaf, int listing, int a
 extern int sr_savedata_test_fault_ops(void);
 extern void sr_savedata_test_mtime(const char *name, int64_t when);
 extern uint64_t rtc_now_tick(void);
+extern uint64_t sr_savedata_stamp_tick(void);
 uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size);
 enum { SDT_FAULT_OFF = 0, SDT_FAULT_ONCE = 1, SDT_FAULT_FROM = 2, SDT_FAULT_EFFECT = 3 };
 enum {
@@ -27929,7 +27930,7 @@ static void test_played_recording_dialogs_and_date(void) {
     hle_test_setenv("SR_RECORD_PLAYED", "1");
     sr_replay_test_restart();
     sr_hle_test_reset_rtc_epoch();
-    const uint64_t played_date = rtc_now_tick();
+    const uint64_t played_date = sr_savedata_stamp_tick();
     sr_replay_checkpoint_vblank(0u);
     played_recording_dialogs(&cpu, 0, recorded, &opened);
     expect(opened && recorded[0] == 3u && msg_ui_pressed() == 2u && !strcmp(sdt_loaded(), "TWO"),
@@ -27974,7 +27975,7 @@ static void test_played_recording_dialogs_and_date(void) {
     hle_test_setenv("SR_REPLAY", file);
     sr_replay_test_restart();
     sr_hle_test_reset_rtc_epoch();
-    expect(rtc_now_tick() == played_date, "played recording: the replay starts at the recorded date");
+    expect(sr_savedata_stamp_tick() == played_date, "played recording: the replay starts at the recorded date");
     played_recording_dialogs(&cpu, 1, replayed, &opened);
     expect(!opened && msg_ui_pressed() == 2u && !strcmp(sdt_loaded(), "TWO"),
            "played recording: the replay hands the game the recorded answers and opens no dialog");
@@ -27984,7 +27985,7 @@ static void test_played_recording_dialogs_and_date(void) {
     hle_test_setenv("SR_REPLAY", NULL);
     sr_replay_test_restart();
     sr_hle_test_reset_rtc_epoch();
-    const uint64_t fixed_date = rtc_now_tick();
+    const uint64_t fixed_date = sr_savedata_stamp_tick();
     expect(fixed_date < played_date, "played recording: with none, the deterministic clock keeps its fixed 2012 date");
     s_det_clock = saved_det;
     sched_set_savestate_host_paced(0);

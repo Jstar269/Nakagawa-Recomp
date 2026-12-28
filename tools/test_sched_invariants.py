@@ -925,9 +925,9 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
                        "src/core/nk_platform_win32.c",  # the launcher's output relay (#3750)
                        "src/core/nk_platform_win32.c",  # side-by-side file opens (#4813, #4820)
                        "src/rt/debug.c",
+                       "src/rt/ge_thread.c",  # display lists, behind SR_GE_THREAD (#4276)
                        "src/rt/gpu_sdl3vk/ge_gpu.c",  # pipelines made ahead, nk-prewarm (#2578)
                        "src/rt/gpu_sdl3vk/sdl3vk.c",  # when each picture was shown (#5856)
-                       "src/rt/ge_thread.c",  # display lists, behind SR_GE_THREAD (#4276)
                        "src/rt/gpu_sdl3vk/tex_scale.c",
                        "src/rt/osk_text_entry.c",
                        "src/rt/sched.c",    # the preemption timer

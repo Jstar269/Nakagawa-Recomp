@@ -551,9 +551,16 @@ static void latency_new_swapchain(VkPresentModeKHR mode) {
 /* Counts the game frames still waiting for the screen, without waiting for one, and returns 1 when
  * this present is to be skipped. Any result but "shown" and "not yet" (a swapchain out of date, a
  * lost surface or device) is left to the acquire that follows, which handles each. */
+static int shown_watches(uint64_t *done);   /* the picture watch (#5856), below */
+
 static int latency_skip_present(void) {
     if (s_latency_path != SDL3VK_LATENCY_PRESENT_WAIT || !s_latency_fifo) return 0;
-    while (s_latency_shown < s_latency_id) {
+    /* While the picture watch runs, its thread waits for the same ids: it is asked, so the swapchain
+     * never has two waits at once. */
+    uint64_t seen = 0;
+    const int watched = !s_present_shown_fn && shown_watches(&seen);
+    if (watched && seen > s_latency_shown) s_latency_shown = seen < s_latency_id ? seen : s_latency_id;
+    while (!watched && s_latency_shown < s_latency_id) {
         const uint64_t next = s_latency_shown + 1u;
         const VkResult r = s_present_shown_fn ? s_present_shown_fn(next)
                                               : s_wait_for_present(s_dev, s_swap, next, 0);
@@ -938,7 +945,8 @@ static void destroy_present_semaphores(void) {
  * Without them, without VSync (FIFO) and in an Authentic run nothing is reported and no thread
  * runs. The thread is the only user of these fields besides the presenter's, under s_shown_mutex.
  * vkWaitForPresentKHR may run beside the presenter's own calls on the swapchain, except its
- * destruction, which shown_leave_swapchain() comes before. */
+ * destruction, which shown_leave_swapchain() comes before. Low latency asks this thread instead of
+ * waiting too (latency_skip_present). */
 #define SHOWN_WAIT_NS 20000000ull   /* the longest the presenter can wait for the thread */
 static uint64_t        s_present_id;             /* the newest id given; they run on across swapchains */
 static int             s_shown_fifo;             /* the swapchain waits for the screen's refresh */
@@ -999,6 +1007,15 @@ static void shown_presented(uint64_t queued_ns) {
     s_shown_queued_ns[s_present_id % 16u] = queued_ns;
     SDL_BroadcastCondition(s_shown_cond);
     SDL_UnlockMutex(s_shown_mutex);
+}
+
+/* 1 while the thread watches this swapchain's pictures, with the newest id it is done with. */
+static int shown_watches(uint64_t *done) {
+    if (!s_shown_thread || !s_shown_fifo) return 0;
+    SDL_LockMutex(s_shown_mutex);
+    *done = s_shown_done;
+    SDL_UnlockMutex(s_shown_mutex);
+    return 1;
 }
 
 /* Before the swapchain goes: returns once the thread is off it. */

@@ -4079,7 +4079,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {218, 219, 220, 221, 222, 223, 224, 225, 226, 295, 297}
                          | {235}
                          | {250, 251}
-                         | {214, 216, 237},
+                         | {214, 237, 238},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -4119,7 +4119,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-voice"), "226")
         self.assertEqual(routes.get("sysclock-more"), "214")
         self.assertEqual(routes.get("sysclock-risk"), "237")
-        self.assertEqual(routes.get("ms-free"), "216")
+        self.assertEqual(routes.get("ms-free"), "238")
 
     def test_sas_rev_registers_its_cells_and_unpacks_its_samples(self) -> None:
         # #3413: the cells are the probe's, in its order, and the stream comes back as it was packed.

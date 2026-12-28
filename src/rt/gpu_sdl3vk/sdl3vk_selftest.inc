@@ -7619,10 +7619,13 @@ static int sdl3vk_image_fence_selftest(void) {
  * The production thread and hand-over, with a pretend screen in vkWaitForPresentKHR's place, so no
  * device with VK_KHR_present_wait is needed. */
 static SDL_AtomicInt s_shown_test_upto;   /* the newest id on the pretend screen */
+static SDL_ThreadID  s_shown_test_presenter;
+static SDL_AtomicInt s_shown_test_own_waits;   /* waits on the presenter's own thread */
 
 static VKAPI_ATTR VkResult VKAPI_CALL shown_test_wait(VkDevice dev, VkSwapchainKHR swap, uint64_t id,
                                                      uint64_t timeout_ns) {
     (void)dev; (void)swap;
+    if (SDL_GetCurrentThreadID() == s_shown_test_presenter) SDL_AddAtomicInt(&s_shown_test_own_waits, 1);
     const uint64_t until = SDL_GetTicksNS() + timeout_ns;
     do {
         if (id <= (uint64_t)SDL_GetAtomicInt(&s_shown_test_upto)) return VK_SUCCESS;
@@ -7663,6 +7666,8 @@ static int sdl3vk_shown_selftest(void) {
     s_present_ids = s_shown_wanted = 1;
     s_wait_for_present = shown_test_wait;
     SDL_SetAtomicInt(&s_shown_test_upto, 0);
+    s_shown_test_presenter = SDL_GetCurrentThreadID();
+    SDL_SetAtomicInt(&s_shown_test_own_waits, 0);
     shown_start();
     s_shown_fifo = 1;
     s_screen_stale = 0;
@@ -7679,6 +7684,32 @@ static int sdl3vk_shown_selftest(void) {
     SHOWN_CHECK(shown_test_take(got, &screen, 1000u) == 1u && got[0].queued_ns == 1000u &&
                     got[0].shown_ns >= before && got[0].shown_ns <= SDL_GetTicksNS(),
                 "the first picture's times");
+    /* Low latency learns from the watch that one of the two is shown, and waits for neither itself.
+     * MUTANT: drop `watched` from latency_skip_present. */
+    {
+        const Sdl3VkLatencyPath path = s_latency_path;
+        const int low = s_low_latency, fifo = s_latency_fifo;
+        const uint64_t id = s_latency_id, shown = s_latency_shown, samples = s_latency_samples,
+                       waiting = s_latency_waiting, hud_samples = s_latency_hud_samples,
+                       hud_waiting = s_latency_hud_waiting;
+        s_latency_path = SDL3VK_LATENCY_PRESENT_WAIT;
+        s_low_latency = SDL3VK_LOW_LATENCY_MEASURE;
+        s_latency_fifo = 1;
+        s_latency_id = 2u;
+        s_latency_shown = 0u;
+        SHOWN_CHECK(latency_skip_present() == 0 && s_latency_shown == 1u && s_latency_samples == samples + 1u &&
+                        SDL_GetAtomicInt(&s_shown_test_own_waits) == 0,
+                    "low latency did not take the shown picture from the watch, or waited beside it");
+        s_latency_path = path;
+        s_low_latency = low;
+        s_latency_fifo = fifo;
+        s_latency_id = id;
+        s_latency_shown = shown;
+        s_latency_samples = samples;
+        s_latency_waiting = waiting;
+        s_latency_hud_samples = hud_samples;
+        s_latency_hud_waiting = hud_waiting;
+    }
     SDL_SetAtomicInt(&s_shown_test_upto, 2);
     SHOWN_CHECK(shown_test_take(got, &screen, 1000u) == 1u && got[0].queued_ns == 2000u,
                 "the second picture's times");

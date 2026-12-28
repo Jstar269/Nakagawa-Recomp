@@ -185,9 +185,9 @@ CASE_ID = 214
 # without SYSCLOCK_RISK_HANGS_PSP=1; never add it to a group of cases.
 else ifeq ($(CASE),sysclock-risk)
 CASE_ID = 237
-# 216: #3363's Memory Stick size and free space (probe.c, run_ms_free), read-only.
+# 238: #3363's Memory Stick size and free space (probe.c, run_ms_free), read-only.
 else ifeq ($(CASE),ms-free)
-CASE_ID = 216
+CASE_ID = 238
 else ifeq ($(CASE),vfpu-compare)
 CASE_ID = 68
 else ifeq ($(CASE),vfpu-transcendental-corpus)
