@@ -428,7 +428,7 @@ static int display_present_frame(void) {
                     s_display_active.stride);
         ge_transition_trace_check("present", s_vcount);
     }
-    return presented;
+    return presented != 0;
 }
 
 /* A probe verdict that ends a reported dark stretch is a boot event for the player. */
@@ -462,11 +462,42 @@ static void picture_probe_collect(int block) {
  * was set, and the read count the last measured frame was charged with. A read is charged to the
  * first new frame set after it: a read after a frame's SetFrameBuf cannot be in that frame, and
  * one whose frame was presented never ages into a later one. A flip of a latched frame or of the
- * frame already shown leaves the read for the next new frame. */
+ * frame already shown leaves the read for the next new frame.
+ *
+ * Only a present the presenter took is counted. A new frame it refused is kept with its own read
+ * (s_flip_unshown): the next present it takes shows that frame for the first time, unless a newer
+ * frame replaced it. */
 static int s_flip_set;
 static uint64_t s_flip_read_seq;
 static uint64_t s_flip_input_ns;
 static uint64_t s_flip_counted_seq;
+static int s_flip_unshown;
+static uint64_t s_flip_unshown_read_seq;
+static uint64_t s_flip_unshown_input_ns;
+
+/* A flip is being submitted: the frame it shows, if new, is the one to measure. */
+static void display_latency_flip(int new_frame) {
+    if (!s_flip_set) return;
+    s_flip_set = 0;
+    if (!new_frame) return;
+    s_flip_unshown = 1;
+    s_flip_unshown_read_seq = s_flip_read_seq;
+    s_flip_unshown_input_ns = s_flip_input_ns;
+}
+
+/* The presenter took the frame submitted at now_ns. A new frame set after a read no earlier frame
+ * was charged with is measured from that read's poll. Any other present, a repeat of the frame
+ * shown, pixels the CPU changed in it, or a new frame set with no read since the last measured
+ * one, is counted, not measured: the age of an older read is not that frame's latency. */
+static void display_latency_shown(uint64_t now_ns) {
+    if (s_flip_unshown && s_flip_unshown_read_seq != s_flip_counted_seq) {
+        s_flip_counted_seq = s_flip_unshown_read_seq;
+        if (now_ns > s_flip_unshown_input_ns) ace_note_input_latency(now_ns - s_flip_unshown_input_ns);
+    } else {
+        ace_note_frame_without_read();
+    }
+    s_flip_unshown = 0;
+}
 
 /* Present the active framebuffer, then close this frame's capture (fbcap.h): the presenter
  * that showed the frame has already serviced an armed capture, and an arm nobody serviced
@@ -474,6 +505,7 @@ static uint64_t s_flip_counted_seq;
  * attempted", so a later present can never publish this frame's path with newer pixels.
  * Returns whether the presenter accepted the frame (display_present_frame). */
 static int display_present_active(int guest_flip) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     /* Dark-picture watch (fbcap.h): every SR_PICTURE_PROBE_EVERY VBLANKs, a present no file
      * capture wanted carries a picture probe. A presenter that serves it from host memory
      * does so inside this present, so its result is taken right after; one that reads it
@@ -498,20 +530,9 @@ static int display_present_active(int guest_flip) {
         new_frame = ace_flip(s_display_active.addr & 0x1FFFFFu, bytes, s_vcount,
                              sr_host_monotonic_ms() * 1000000ull);
     }
-    if (guest_flip && ace_pad_requested() && s_flip_set) {
-        /* A new frame set after a read no earlier frame was charged with is measured from that
-         * read's poll. Any other present, a repeat of the frame shown or a new frame set with no
-         * read since the last measured one, is counted, not measured: the age of an older read
-         * is not that frame's latency. */
-        const uint64_t now = sched_host_now_ns();
-        if (new_frame && s_flip_read_seq != s_flip_counted_seq) {
-            s_flip_counted_seq = s_flip_read_seq;
-            if (now > s_flip_input_ns) ace_note_input_latency(now - s_flip_input_ns);
-        } else {
-            ace_note_frame_without_read();
-        }
-        s_flip_set = 0;
-    }
+    const int measure = ace_pad_requested();
+    const uint64_t submitted_ns = measure ? sched_host_now_ns() : 0u;
+    if (measure && guest_flip) display_latency_flip(new_frame);
     if (guest_flip) {
         /* The recording and host mip-chain windows count the guest's flips
          * before the presenter's slot rule can drop any. */
@@ -519,6 +540,7 @@ static int display_present_active(int guest_flip) {
         DISPLAY_NOTE_GUEST_FLIP();
     }
     const int presented = display_present_frame();
+    if (presented && measure) display_latency_shown(submitted_ns);
     sr_capture_cancel();
     uint32_t brightest;
     if (probe && sr_capture_probe_take(&brightest)) {
@@ -1211,7 +1233,8 @@ static uint32_t h_DisplayWaitVblankStart(CpuState *s) {
  * 11.3.10), from generated code at the site's jal to sceDisplayWaitVblankStart, after its delay
  * slot. Nonzero means the call is skipped and $v0 is 0. It skips only a call the stock handler
  * above would block in: where waits are not permitted that handler returns CAN_NOT_WAIT without
- * blocking, so it returns 0 and the stock call runs, unskipped and uncounted. Otherwise it skips
+ * blocking, so it returns 0 and the stock call runs, unskipped and uncounted; so it does in an
+ * interrupt handler, which has no thread to delay. Otherwise it skips
  * while the run's load=fast is in effect (nk_ace_load_fast(), which counts the skip) and its pacing
  * guard has not fired (src/rt/ace.h: once a skip has happened in ACE_LOAD_PACING_UPDATES logic
  * updates in a row, every declared wait runs its stock call for the rest of the run). site and pc
@@ -1228,7 +1251,7 @@ static uint32_t h_DisplayWaitVblankStart(CpuState *s) {
 static int display_wait_skipped(CpuState *s);
 
 int nk_ace_load_skip_wait(CpuState *s, const char *site, uint32_t pc) {
-    if (!sched_wait_permitted()) return 0;
+    if (!sched_wait_permitted() || sched_is_intr_context()) return 0;
     if (!nk_ace_load_fast(site, pc)) return 0;
     return display_wait_skipped(s);
 }
@@ -1251,11 +1274,12 @@ static int display_wait_skipped(CpuState *s) {
  * of work from a VBLANK then takes two periods (33.4 ms) including the wait. The block is the load
  * skip's (above), for the same reason: a title may release a lock just before this wait (Hot Shots
  * Tennis signals a semaphore there), and a thread waiting on it, of any priority, must run as it
- * would during the stock wait. */
+ * would during the stock wait. In an interrupt handler there is no thread to delay, so the stock
+ * call runs. */
 int sr_enhancement_wait_skip(CpuState *s, const char *site, uint32_t pc) {
     (void)site;
     (void)pc;
-    if (!sched_wait_permitted()) return 0;
+    if (!sched_wait_permitted() || sched_is_intr_context()) return 0;
     return display_wait_skipped(s);
 }
 
@@ -1398,6 +1422,10 @@ static uint32_t h_DisplayGetFramePerSec(CpuState *s) {
 void ge_set_frame(uint32_t frame);
 
 void sr_vblank_tick(void) {
+    /* The GE thread's one regular stop (#4276): everything below may read the picture a list draws
+     * or the GE's own state (the static-scanout comparison, a present, the per-VBLANK statistics,
+     * checkpoints and samples), and reads it as it would after the synchronous call. */
+    ge_thread_gate(GE_THREAD_WAIT_VBLANK);
     s_refused_present.flipped_before = s_refused_present.flipped;
     s_refused_present.flipped = 0;
     if (s_display_latched_pending) {
