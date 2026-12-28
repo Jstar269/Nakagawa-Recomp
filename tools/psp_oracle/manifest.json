@@ -10596,6 +10596,97 @@
       "reset": "one PRX launch, menu or game context, with hle_module_calls_helper.prx beside it on host0; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-HLE-UNLOAD-ARMED-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 246 for #5333. Never run on a console; no hardware run is cited.",
+      "group": "kernel",
+      "source": "tests/fixtures/psp_oracle/probe_kernel_semantics.c",
+      "prx": "hle_unload_armed.prx",
+      "apis": [
+        "sceKernelStopModule",
+        "sceKernelUnloadModule",
+        "sceKernelSetAlarm",
+        "sceKernelCancelAlarm",
+        "sceKernelReferAlarmStatus",
+        "sceKernelCreateVTimer",
+        "sceKernelSetVTimerHandler",
+        "sceKernelStartVTimer",
+        "sceKernelStopVTimer",
+        "sceKernelDeleteVTimer",
+        "sceKernelReferVTimerStatus",
+        "sceKernelRegisterSubIntrHandler",
+        "sceKernelEnableSubIntr",
+        "sceKernelDisableSubIntr",
+        "sceKernelReleaseSubIntrHandler",
+        "sceKernelAllocPartitionMemory",
+        "sceKernelFreePartitionMemory"
+      ],
+      "diagnostic_case_ids": [
+        "hle-unload-armed"
+      ],
+      "case_ids": [
+        "ua-alarm",
+        "ua-timer",
+        "ua-vblank",
+        "ua-alarm-start-refused",
+        "ua-alarm-own",
+        "ua-timer-own",
+        "ua-vblank-own",
+        "hle-unload-armed-done"
+      ],
+      "invariant": "Whether an alarm, a timer's handler and a VBLANK handler that a module armed still run after the module was stopped and unloaded, with the handler in another module's code and in the unloaded module's own; whether the objects are still there and another module can end them; and the same for a module whose module_start arms an alarm and returns 1.",
+      "issues": [
+        5333
+      ],
+      "risk": "low; every module is the probe's own helper (case 242) and every alarm, timer and handler is ended by the probe; where the handler lies in the unloaded code, the probe takes the freed memory at once, compares the code, and ends the alarm, the timer or the handler instead when a word differs; those three rows are skipped when a module needed more than 60 ms to go in the rows before; the handlers of the unloaded code call nothing",
+      "reset": "one PRX launch, menu or game context, with hle_module_calls_helper.prx beside it on host0; PSPLink soft reset before the next launch"
+    },
+    {
+      "id": "PSP-HLE-RTC-CALLBACK-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 247 for #5334. Never run on a console; no hardware run is cited.",
+      "group": "kernel",
+      "source": "tests/fixtures/psp_oracle/probe_kernel_semantics.c",
+      "prx": "hle_rtc_callback.prx",
+      "apis": [
+        "sceRtcRegisterCallback",
+        "sceRtcUnregisterCallback",
+        "sceRtcIsAlarmed",
+        "sceRtcGetAlarmTick",
+        "sceKernelCreateCallback",
+        "sceKernelDeleteCallback",
+        "sceKernelNotifyCallback",
+        "sceKernelGetCallbackCount",
+        "sceKernelReferCallbackStatus",
+        "sceKernelCheckCallback"
+      ],
+      "diagnostic_case_ids": [
+        "hle-rtc-callback"
+      ],
+      "case_ids": [
+        "rc-stubs",
+        "rc-alarm-state",
+        "rc-unregister-unknown",
+        "rc-register",
+        "rc-slot-form",
+        "rc-four",
+        "rc-pending",
+        "rc-pending-twice",
+        "rc-wrong-object",
+        "rc-other-thread",
+        "rc-deleted",
+        "hle-rtc-callback-done"
+      ],
+      "invariant": "What sceRtcRegisterCallback and sceRtcUnregisterCallback return for a callback never registered, registered twice, taken out twice, for four callbacks at once, for other objects and wrong numbers, for another thread's callback while its thread lives and after it ended, and for a deleted callback; and whether a notification that waits is still there after the callback was taken out.",
+      "issues": [
+        5334
+      ],
+      "risk": "low; every callback, thread and semaphore is the probe's own and is taken out and deleted again; no alarm is set and the clock is not changed; a restart clears whatever a refused removal left in the clock's list",
+      "reset": "one PRX launch, menu or game context; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-HLE-HPRM-002",
       "status": "implemented",
       "hardware_evidence": "MEASURED",

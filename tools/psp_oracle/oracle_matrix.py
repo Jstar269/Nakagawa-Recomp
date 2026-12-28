@@ -71,6 +71,7 @@ COMPANION_CASES: dict[str, tuple[str, ...]] = {
     "hle-module-calls-edge": ("hle-module-calls-helper",),
     "hle-module-calls-sdk6": ("hle-module-calls-helper",),
     "hle-module-self-live": ("hle-module-calls-helper",),
+    "hle-unload-armed": ("hle-module-calls-helper",),
 }
 MAX_CASES = 64
 MAX_CASE_TIMEOUT_SECONDS = 3600

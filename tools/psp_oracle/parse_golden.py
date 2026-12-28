@@ -2062,6 +2062,18 @@ HLE_MODULE_SELF_LIVE_ROWS = tuple((row, 27) for row in (
     "ml-self-refused", "ml-self-result-0x44", "ml-self-beside", "ml-self-argp-past-ram",
 ))
 _register_campaign_probe("hle-module-self-live", "PSP-HLE-MODULE-SELF-001", HLE_MODULE_SELF_LIVE_ROWS)
+# 246 (#5333): the helper is unloaded while something its module_start armed is still to come.
+HLE_UNLOAD_ARMED_ROWS = tuple((row, 25) for row in (
+    "ua-alarm", "ua-timer", "ua-vblank", "ua-alarm-start-refused", "ua-alarm-own", "ua-timer-own", "ua-vblank-own",
+))
+_register_campaign_probe("hle-unload-armed", "PSP-HLE-UNLOAD-ARMED-001", HLE_UNLOAD_ARMED_ROWS)
+# 247 (#5334): sceRtcRegisterCallback and sceRtcUnregisterCallback.
+HLE_RTC_CALLBACK_ROWS = (
+    ("rc-stubs", 8), ("rc-alarm-state", 2), ("rc-unregister-unknown", 0), ("rc-register", 14), ("rc-slot-form", 5),
+    ("rc-four", 8), ("rc-pending", 14), ("rc-pending-twice", 11), ("rc-wrong-object", 7), ("rc-other-thread", 16),
+    ("rc-deleted", 6),
+)
+_register_campaign_probe("hle-rtc-callback", "PSP-HLE-RTC-CALLBACK-001", HLE_RTC_CALLBACK_ROWS)
 # 244 and 245: the rows of 240 and 241, by a program that declares SDK 6.06 first.
 _register_campaign_probe("hle-thread-time-calls-sdk6", "PSP-HLE-THREAD-TIME-002",
                          (("sdk6-declare", 2), *HLE_THREAD_TIME_ROWS))
@@ -4858,6 +4870,7 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-savedata-nodata",
     "hle-io-trunc", "hle-thread-time-calls", "hle-module-calls", "hle-module-calls-edge",
     "hle-thread-time-calls-sdk6", "hle-module-calls-sdk6", "hle-module-self-live",
+    "hle-unload-armed", "hle-rtc-callback",
     # The movie cases: SKIP where a library is not there or a call before did not return.
     "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
