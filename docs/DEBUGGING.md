@@ -1483,6 +1483,42 @@ only for input cadence inside one screen — a `DELAY` standing in for a transit
 fixed-vblank bet again. And put an `EXPECT` after a press whose effect you care about: `WAIT`
 proves you arrived, `EXPECT` proves the press did what the route claims.
 
+### Check an XMB path and cancel
+
+Run `python tools/xmb_menu_check.py menus.json MODEL RUNTIME [args...]` with the absolute path to a
+local runtime that can run your menu. Supply its inputs by absolute path too. Keep the JSON, firmware,
+signatures, pictures and results private. The tool runs offscreen in a temporary folder and discards
+the script, log and captures afterwards.
+
+Give each model its own entry. Replace these placeholders with your observations from a learning run.
+Use the default 12 by 8 `ROUTE_SIG` hex and matching `frame_v` pictures. Image paths are relative to the JSON.
+
+```json
+{
+  "MODEL": {
+    "path": [
+      {"signature": "HOME_HEX", "image": "home.ppm"},
+      {"press": "RIGHT", "signature": "PARENT_HEX", "image": "parent.ppm"},
+      {"press": "CROSS", "signature": "PAGE_HEX", "image": "page.ppm"}
+    ],
+    "cancel": "CIRCLE", "neighbors": ["next.ppm"],
+    "limit": 600, "within": 60, "threshold": 0
+  }
+}
+```
+
+Use 2 to 32 distinct screens. Each press after the first screen takes one sample and waits for a guest
+read. Use a direction, CROSS or CIRCLE. Cancel uses CROSS or CIRCLE and must return to the previous screen.
+`limit` ends capture at that vblank. Each move must reach its screen within `within` vblanks of the
+previous confirmation. Each screen can set a signature `tolerance` (default 0).
+
+After each `WAIT` succeeds, the route releases the pad for eight samples and checks the screen again
+with `EXPECT`. Only presents strictly between those markers count. At least two must be available.
+Every one must match just the expected picture among all path and neighbor pictures. Each pixel's RGB
+distance must be at most `threshold` (default 0). A unique wrong match is `FAIL` (exit 1). Overlapping
+matches, no match, late transitions and missing evidence are `Inconclusive` (3). Only a complete route
+with a verified return gets `PASS` (0).
+
 ### Widths in guest reads
 
 A press or a release is normally held for its width in vblanks. On a host that falls behind,

@@ -7,6 +7,8 @@
 
 import contextlib
 import io
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,6 +25,101 @@ def write_ppm(path, w, h, fill):
     """P6 PPM where every pixel's R,G,B are the byte `fill`."""
     body = bytes([fill]) * (w * h * 3)
     Path(path).write_bytes(b"P6\n%d %d\n255\n" % (w, h) + body)
+
+
+class XmbMenuTest(unittest.TestCase):
+    """Synthetic route and present records from src/rt/hle_route.c and hle_display.c (#5328)."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.profile = self.root / "menus.json"
+        for name, red in (("home", 10), ("parent", 40), ("page", 100), ("neighbor", 116)):
+            self.picture(self.root / name, red)
+        self.models = {}
+        for model, button, cancel in (("A", "CROSS", "CIRCLE"), ("B", "CIRCLE", "CROSS")):
+            self.models[model] = {
+                "path": [{"signature": "0a" * 288, "image": "home"},
+                         {"press": "RIGHT", "signature": "28" * 288, "image": "parent"},
+                         {"press": button, "signature": "64" * 288, "image": "page"}],
+                "cancel": cancel, "neighbors": ["neighbor"], "limit": 90, "within": 16, "threshold": 10,
+            }
+        self.models["B"]["path"][1]["signature"] = "36" * 288
+
+    @staticmethod
+    def picture(path, red):
+        # The same highlight on every screen. Only the next pixel identifies the page.
+        path.write_bytes(b"P6\n2 1\n255\n" + bytes([255, 255, 255, red, 50, 50]))
+
+    def check_menu(self, model="A", page=100, back=40, ready=50, second=None, replace=None):
+        import xmb_menu_check as menu
+
+        def runtime(command, *, env, cwd, **kwargs):
+            self.assertEqual(command, ["local-runtime"])
+            self.assertEqual(env["SR_FBSNAP_WINDOWS"], "1-90")
+            lines = Path(env["SR_PADSCRIPT"]).read_text().splitlines()
+            button, cancel = ("CROSS", "CIRCLE") if model == "A" else ("CIRCLE", "CROSS")
+            signature = "28" if model == "A" else "36"
+            self.assertIn("CHECKPOINT X1 tol=0 " + signature * 288, lines)
+            self.assertEqual(lines[-16:], [
+                "WAIT X0 90", "DELAY 8", "EXPECT X0", "PRESS RIGHT 1",
+                "WAIT X1 16", "DELAY 8", "EXPECT X1", f"PRESS {button} 1",
+                "WAIT X2 16", "DELAY 8", "EXPECT X2", f"PRESS {cancel} 1",
+                "WAIT X1 16", "DELAY 8", "EXPECT X1", "END",
+            ])
+            folder = cwd / "build" / "snapshots"
+            folder.mkdir(parents=True)
+            log = []
+            for step, name, start, red in ((0, "X0", 10, 10), (4, "X1", 30, 40),
+                                           (8, "X2", 50, page), (12, "X1", 70, back)):
+                at = ready if step == 8 else start
+                log.append(f"ROUTE: reached {name} at vblank {at} (step {step}, d=0)")
+                for v in (start, start + 2, start + 4):
+                    # The present at the marker need not show the new page.
+                    color = 40 if v == start else red
+                    if v == 54 and second is not None:
+                        color = second
+                    file = f"frame_v{v}.ppm"
+                    self.picture(folder / file, color)
+                    log.append(f"FBSNAP f={v} swapchain capture -> {file} (result=1)")
+                log.append(f"ROUTE: confirmed {name} at vblank {start + 9} (step {step + 2}, d=0)")
+            log.append("ROUTE_OK: 16 steps completed by vblank 79")
+            stderr = "\n".join(log)
+            if replace:
+                stderr = stderr.replace(*replace)
+            return subprocess.CompletedProcess(command, 0, b"", stderr.encode())
+
+        self.profile.write_text(json.dumps(self.models), encoding="utf-8")
+        out = io.StringIO()
+        with mock.patch.object(subprocess, "run", runtime), contextlib.redirect_stdout(out):
+            code = menu.main([str(self.profile), model, "local-runtime"])
+        return code, out.getvalue().strip()
+
+    def test_model_route_and_return(self):
+        for model in self.models:
+            self.assertEqual(self.check_menu(model), (0, "PASS"))
+        self.assertEqual(self.check_menu("unknown"), (3, "Inconclusive unknown model"))
+
+    def test_wrong_page_and_failed_cancel(self):
+        self.assertEqual(self.check_menu(page=116), (1, "FAIL step 2 wrong screen"))
+        self.assertEqual(self.check_menu(back=100), (1, "FAIL cancel wrong screen"))
+
+    def test_ambiguous_and_unrecognized(self):
+        for red in (108, 200):
+            self.assertEqual(self.check_menu(page=red), (3, "Inconclusive step 2 ambiguous screen"))
+
+    def test_late_or_unfinished_transition(self):
+        self.assertEqual(self.check_menu(ready=56), (3, "Inconclusive late transition"))
+        self.assertEqual(self.check_menu(ready=54), (3, "Inconclusive step 2 missing presents"))
+        self.assertEqual(self.check_menu(second=40), (1, "FAIL step 2 wrong screen"))
+
+    def test_route_and_capture_evidence_required(self):
+        for change, reason in (
+            (("ROUTE_OK:", "unfinished"), "incomplete route"),
+            (("reached X2", "reached X1"), "invalid readiness marker"),
+            (("frame_v54.ppm (result=1)", "frame_v54.ppm (result=-1)"), "invalid capture"),
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(self.check_menu(replace=change), (3, "Inconclusive " + reason))
 
 
 class FrameNumberTest(unittest.TestCase):
