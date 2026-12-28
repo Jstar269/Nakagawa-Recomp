@@ -306,13 +306,10 @@ struct PlayerUiNk {
     char data_root_line[NK_MAX_PATH + 48]; /* About: which data folder is in use */
     char wizard_detail[160];
     char wizard_blocked[PLAYER_UI_BLOCKED_REASON_MAX];
-    char wizard_resolution[96];
     char settings_resolution[32];
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     char settings_resolution_reported[32];
 #endif
-    char wizard_controller[160];
-    char wizard_summary[224];
     char disc_reason[PLAYER_UI_BLOCKED_REASON_MAX];
     char disc_profile[512];
     /* The files-to-add count line (#308): for the disc being added (game-found
@@ -1191,7 +1188,7 @@ static PlayerUiNoteKind player_ui_note_kind(PlayerNoteKind kind) {
     }
 }
 
-/* The PSP font lines the wizard's fonts step and Settings > PSP fonts list:
+/* The PSP font lines in Settings > PSP fonts:
    Japanese, each Latin index, then Korean, up to `cap` lines. */
 static size_t player_ui_font_lines(const PlayerApp *app, const char **lines, size_t cap) {
     size_t count = 0u;
@@ -1227,7 +1224,6 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     char size[48];
     memset(&model, 0, sizeof(model));
     model.host = nk_platform_host_kind();
-    model.form = nk_platform_device_form();
     model.build_unavailable = !title_page_can_build_here(model.host);
     model.step = (int)app->wizard.step;
     model.omitted = wizard_omitted(app);
@@ -1235,7 +1231,6 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     model.logical_height = scale.logical_h;
     model.disc_id = game->disc_id;
     model.title_name = game->title_name;
-    model.developer_mode = app->settings.developer_mode;
     switch (app->wizard.step) {
         case WIZARD_STEP_LOOK: {
             int i = player_app_find_added_game(app, game);
@@ -1319,39 +1314,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
                 player_ui_check_row(&model.checks[model.check_count++], theme, check);
             }
             break;
-        case WIZARD_STEP_SYSTEM_FONTS:
-            if (app->wizard.font_slot_detail[0][0] == '\0') player_app_refresh_font_status(app);
-            snprintf(player->wizard_resolution, sizeof(player->wizard_resolution),
-                     NK_UI_STR(ADAPTER_DISC_RESOLUTION),
-                     player_ui_resolution_word(player_settings_enhanced_render_scale(&app->settings)));
-            snprintf(player->wizard_controller, sizeof(player->wizard_controller),
-                     NK_UI_STR(ADAPTER_DISC_CONTROLLER),
-                     player_ui_controller_label(&app->settings));
-            model.resolution_line = player->wizard_resolution;
-            model.controller_line = player->wizard_controller;
-            model.font_line_count = player_ui_font_lines(
-                app, model.font_lines, sizeof(model.font_lines) / sizeof(model.font_lines[0]));
-            model.font_message = app->wizard.font_message;
-            model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
-            model.font_summary = app->wizard.font_summary;
-            model.font_imports_present = app->wizard.font_imports_present;
-            model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
-            break;
-        case WIZARD_STEP_READY_LAUNCH: {
-            PlayerPlayResolved play;
-            player_play_resolve(&app->settings, game->disc_id, &play);
-            model.runtime_ready = game->is_prepared;
-            snprintf(player->wizard_summary, sizeof(player->wizard_summary),
-                     NK_UI_STR(ADAPTER_DISC_SUMMARY),
-                     player_ui_resolution_word(play.on ? play.render_scale : 1),
-                     app->settings.fullscreen ? NK_UI_STR(ADAPTER_FULLSCREEN) : NK_UI_STR(ADAPTER_WINDOWED),
-                     app->settings.master_volume, game->is_prepared
-                         ? NK_UI_STR(ADAPTER_PACKAGE_READY) : NK_UI_STR(ADAPTER_PACKAGE_NOT_BUILT));
-            model.summary_line = player->wizard_summary;
-            break;
-        }
-        case WIZARD_STEP_WELCOME:
-        default:
+        case WIZARD_STEP_UPDATES:
             break;
     }
     return player_ui_screen_wizard(player->ui, &model);
@@ -3043,9 +3006,6 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
 static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
                                             NkUiScale scale, double now_s) {
     PlayerUiAction none = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
-    if (player_app_asking_remove_fonts(app)) {
-        return player_ui_render_settings(player, app, scale);
-    }
     if (app->active_view == VIEW_SETUP_WIZARD) {
         return player_ui_render_wizard(player, app, scale);
     }
@@ -3495,8 +3455,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                player->flow_screen == (unsigned)app->active_view * 64u + 1u +
                                           PLAYER_UI_REMOVE_FONTS_SCREEN) {
         /* Canceled, or a font that could not be removed: the button that asked. */
-        focus = app->active_view == VIEW_SETUP_WIZARD ? PLAYER_UI_ID_WIZARD_REMOVE_FONTS
-                                                      : PLAYER_UI_ID_SETTINGS_REMOVE_FONTS;
+        focus = PLAYER_UI_ID_SETTINGS_REMOVE_FONTS;
         returns = true;
     }
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||

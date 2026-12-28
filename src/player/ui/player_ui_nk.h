@@ -600,15 +600,8 @@ typedef enum {
     PLAYER_UI_WIZARD_CHOOSE_ISO,         /* open the file picker */
     PLAYER_UI_WIZARD_CHOOSE_DIFFERENT,   /* back to Select Game and open the picker */
     PLAYER_UI_WIZARD_ADD_EXPERIMENTAL,   /* add the inspected experimental title */
-    PLAYER_UI_WIZARD_ACCEPT_FONTS,       /* confirm the fonts step and continue */
-    PLAYER_UI_WIZARD_CYCLE_RESOLUTION,
-    PLAYER_UI_WIZARD_IMPORT_FONTS,       /* open the font folder picker */
-    PLAYER_UI_WIZARD_REMOVE_FONTS,       /* ask, as Settings > PSP fonts does */
-    PLAYER_UI_WIZARD_FINISH,             /* save to the library, and launch when ready */
+    PLAYER_UI_WIZARD_FINISH,             /* launch the saved game */
     PLAYER_UI_WIZARD_GO_TO_LIBRARY,
-    PLAYER_UI_WIZARD_TOGGLE_DEVELOPER,
-    PLAYER_UI_WIZARD_SKIP_OPTIONS,       /* both off, on to the game step */
-    PLAYER_UI_WIZARD_PSP_FONTS,          /* find a connected PSP's copied fonts and import them */
     PLAYER_UI_WIZARD_CHECK_AGAIN,        /* check the same disc again, with no new import */
     PLAYER_UI_WIZARD_OPEN_INPUT_FOLDER   /* open the folder the disc's files go in */
 } PlayerUiWizardOp;
@@ -622,7 +615,6 @@ typedef struct {
     uint32_t rgba;        /* the status word's colour */
 } PlayerUiCheckRow;
 
-#define PLAYER_UI_WIZARD_FONT_LINES 24u
 #define PLAYER_UI_WIZARD_CHECKS 10u
 
 /* What a one-line outcome says, which picks its colour: muted, ready,
@@ -672,28 +664,14 @@ typedef struct {
     int total_files;
     int extraction_percent;
     const char *current_file;
-    /* Fonts and system */
-    const char *resolution_line;
-    const char *controller_line;
-    const char *font_lines[PLAYER_UI_WIZARD_FONT_LINES];
-    size_t font_line_count;
-    const char *font_message;
-    PlayerUiNoteKind font_message_kind;
-    const char *font_summary;       /* how many of the PSP fonts are the user's own */
-    bool font_imports_present;      /* there is an imported font to remove */
-    bool fonts_all_own;
-    /* Ready */
+    /* Play */
     bool runtime_ready;
-    const char *summary_line;
-    /* Developer mode */
-    bool developer_mode;
     float logical_width;
     float logical_height;
     /* Verify, blocked: the files the disc needs (#308). With files, the step
        offers Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;                /* as PlayerUiLibraryModel.host */
-    NkDeviceForm form;
     bool build_unavailable;         /* independent of the device wording */
 } PlayerUiWizardModel;
 
@@ -770,7 +748,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE,
     PLAYER_UI_SETTINGS_PAGE_FONTS,
-    PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS, /* the question, over PSP fonts or the wizard (#5592) */
+    PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS, /* the question over PSP fonts (#5592) */
     PLAYER_UI_SETTINGS_PAGE_UPDATES,      /* VIEW_UPDATES: check for updates */
     PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, /* VIEW_CONFIRM_FACTORY_RESET */
     PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY, /* VIEW_ACCESSIBILITY_SETTINGS */
@@ -1678,11 +1656,7 @@ enum {
     PLAYER_UI_ID_WIZARD_SECOND = 0x4302u,
     PLAYER_UI_ID_WIZARD_BACK = 0x4303u,
     PLAYER_UI_ID_WIZARD_CANCEL = 0x4304u,
-    PLAYER_UI_ID_WIZARD_IMPORT_FONTS = 0x4305u,
-    PLAYER_UI_ID_WIZARD_REMOVE_FONTS = 0x4306u,
-    PLAYER_UI_ID_WIZARD_DEVELOPER = 0x4308u,
     PLAYER_UI_ID_WIZARD_OPEN_FOLDER = 0x4309u,
-    PLAYER_UI_ID_WIZARD_PSP_FONTS = 0x430Au,
     PLAYER_UI_ID_LIBRARY_ITEM_BASE = 0x10000u,       /* + the title's index, up to NK_MAX_GAMES */
     PLAYER_UI_ID_TITLE_BACK = 0x2001u,
     PLAYER_UI_ID_TITLE_PRIMARY = 0x2002u,

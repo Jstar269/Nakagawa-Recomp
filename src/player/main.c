@@ -2287,23 +2287,6 @@ static void player_ui_open_save_folder(PlayerApp *app, size_t title_index) {
     }
 }
 
-
-/* Saves the inspected title to the library and selects it, as the existing
-   wizard's Ready step does. Returns the title's index, or -1. */
-static int player_ui_wizard_save_title(PlayerApp *app) {
-    int idx;
-    if (app->inspecting_game.disc_id[0] == '\0') return -1;
-    /* A title library.json did not take is not added: say so, as the other
-       add buttons do (audit 2026-11-17). */
-    if (!player_app_add_game(app, &app->inspecting_game)) {
-        player_app_set_library_write_error(app);
-        return -1;
-    }
-    idx = player_app_find_added_game(app, &app->inspecting_game);
-    if (idx >= 0) app->selected_game_index = idx;
-    return idx;
-}
-
 /* Open folder for the disc being added (#308): the folder its decrypted
    copies go in, made first so the file manager has something to show. */
 static void player_ui_open_inspected_input_folder(PlayerApp *app) {
@@ -2348,8 +2331,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
                 !app->wizard.extraction_complete) {
                 app->wizard.skip_build = op == PLAYER_UI_WIZARD_SKIP_BUILD;
                 if (app->inspecting_game.is_experimental && !player_app_inspected_game_needs_staging(app)) {
-                    if (player_app_add_game(app, &app->inspecting_game)) player_app_wizard_added(app);
-                    else player_app_set_library_write_error(app);
+                    player_app_wizard_add_experimental(app);
                     break;
                 }
             }
@@ -2370,50 +2352,16 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             app->request_file_picker = true;
             break;
         case PLAYER_UI_WIZARD_ADD_EXPERIMENTAL:
-            if (player_app_add_game(app, &app->inspecting_game)) {
-                player_app_wizard_added(app);
-            } else {
-                player_app_set_library_write_error(app);
-            }
-            break;
-        case PLAYER_UI_WIZARD_ACCEPT_FONTS:
-            app->wizard.font_confirmed = true;
-            player_app_wizard_next(app);
-            break;
-        case PLAYER_UI_WIZARD_CYCLE_RESOLUTION:
-            player_app_cycle_resolution_scale(app, 1);
-            break;
-        case PLAYER_UI_WIZARD_IMPORT_FONTS:
-            app->request_font_folder_picker = true;
-            break;
-        case PLAYER_UI_WIZARD_REMOVE_FONTS:
-            player_app_ask_remove_fonts(app);
-            break;
-        case PLAYER_UI_WIZARD_PSP_FONTS:
-            player_app_fonts_import_from_psp(app);
+            player_app_wizard_add_experimental(app);
             break;
         case PLAYER_UI_WIZARD_FINISH: {
-            if (app->wizard.step == WIZARD_STEP_PLAY) {
-                int index = player_app_find_added_game(app, &app->inspecting_game);
-                player_app_wizard_cancel(app);
-                if (index >= 0) player_app_request_launch(app, index);
-                break;
-            }
-            bool runtime_ready = app->inspecting_game.is_prepared;
-            int idx = player_ui_wizard_save_title(app);
-            if (idx >= 0 && runtime_ready) player_app_request_launch(app, idx);
-            if (app->active_view != VIEW_ERROR) player_app_set_view(app, VIEW_LIBRARY);
+            int index = player_app_find_added_game(app, &app->inspecting_game);
+            player_app_wizard_cancel(app);
+            if (index >= 0) player_app_request_launch(app, index);
             break;
         }
         case PLAYER_UI_WIZARD_GO_TO_LIBRARY:
-            if (app->wizard.step != WIZARD_STEP_PLAY) (void)player_ui_wizard_save_title(app);
             if (app->active_view != VIEW_ERROR) player_app_wizard_cancel(app);
-            break;
-        case PLAYER_UI_WIZARD_TOGGLE_DEVELOPER:
-            player_app_set_developer_mode(app, !app->settings.developer_mode);
-            break;
-        case PLAYER_UI_WIZARD_SKIP_OPTIONS:
-            player_app_wizard_skip_options(app);
             break;
         case PLAYER_UI_WIZARD_NONE:
         default:
@@ -4484,7 +4432,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS) {
-        /* The font note's Get fonts from my PSP: the PSP fonts step, then the same search
+        /* The font note's Get fonts from my PSP: the PSP fonts page, then the same search
            for a PSP as that page's own button; the page shows what it found. */
         player_app_font_note_open_fonts(app);
         (void)player_app_fonts_import_from_psp(app);
@@ -4492,7 +4440,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS) {
         /* The font note's Choose font files, where no PSP can be found by USB (#4034): the
-           PSP fonts step with its font picker, as that page's own Choose font files. */
+           PSP fonts page with its font picker, as that page's own Choose font files. */
         player_app_font_note_open_fonts(app);
         app->request_font_folder_picker = true;
         return;
@@ -10289,12 +10237,6 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
                      "xbdata/menu.xb");
             snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
                      "Copying the game's files into Nakagawa's data folder…");
-        } else if (strcmp(test_view, "wizard4") == 0) {
-            player_app_start_setup_wizard(app);
-            app->wizard.step = WIZARD_STEP_SYSTEM_FONTS;
-        } else if (strcmp(test_view, "wizard-options") == 0) {
-            player_app_start_setup_wizard(app);
-            app->wizard.step = WIZARD_STEP_ONLINE_OPTIONS;
         } else if (strcmp(test_view, "online-settings") == 0) {
             player_app_set_view(app, VIEW_ONLINE_SETTINGS);
         } else if (strcmp(test_view, "online-play-settings") == 0) {
@@ -10335,11 +10277,6 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             app->settings.developer_mode = true;
             player_dev_log_add(app, "test", "synthetic developer log line");
             (void)player_app_open_developer_log(app);
-        } else if (strcmp(test_view, "wizard5") == 0) {
-            player_app_start_setup_wizard(app);
-            snprintf(app->inspecting_game.disc_id, sizeof(app->inspecting_game.disc_id), "UCUS98701");
-            snprintf(app->inspecting_game.title_name, sizeof(app->inspecting_game.title_name), "Hot Shots Tennis: Get a Grip");
-            app->wizard.step = WIZARD_STEP_READY_LAUNCH;
         } else if (strncmp(test_view, "wizard-step-", 12u) == 0) {
             /* A step after the disc check (#6152), with every question open and the library's
                first game building: look, controls, name, updates or play. */

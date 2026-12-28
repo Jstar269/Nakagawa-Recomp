@@ -11988,9 +11988,7 @@ bool player_app_register_staged_game(PlayerApp *app) {
     int index = player_app_find_added_game(app, &app->inspecting_game);
     if (index < 0) return false;
     app->selected_game_index = index;
-    if (app->wizard.setup_copy) return true;
-    app->wizard.step = WIZARD_STEP_READY_LAUNCH;
-    app->active_view = PLAYER_VIEW_READY_LIBRARY;
+    if (!app->wizard.setup_copy) app->active_view = PLAYER_VIEW_READY_LIBRARY;
     return true;
 }
 
@@ -22159,6 +22157,11 @@ void player_app_wizard_look(PlayerApp *app, bool enhanced, bool ace) {
     }
 }
 
+void player_app_wizard_add_experimental(PlayerApp *app) {
+    if (player_app_add_game(app, &app->inspecting_game)) player_app_wizard_added(app);
+    else player_app_set_library_write_error(app);
+}
+
 /* Only the successful library transaction starts a build. Back never repeats it. */
 void player_app_wizard_added(PlayerApp *app) {
     int i = player_app_find_added_game(app, &app->inspecting_game);
@@ -22195,12 +22198,6 @@ static void wizard_move(PlayerApp *app, int direction) {
 
 static void player_app_wizard_step_forward(PlayerApp *app) {
     switch (app->wizard.step) {
-        case WIZARD_STEP_WELCOME:
-            app->wizard.step = WIZARD_STEP_SELECT_GAME;
-            break;
-        case WIZARD_STEP_ONLINE_OPTIONS:
-            app->wizard.step = WIZARD_STEP_SELECT_GAME;
-            break;
         case WIZARD_STEP_SELECT_GAME:
             if (app->inspecting_game.iso_path[0] != '\0') {
                 app->wizard.iso_selected = true;
@@ -22236,28 +22233,6 @@ static void player_app_wizard_step_forward(PlayerApp *app) {
             break;
         case WIZARD_STEP_PLAY:
             player_app_wizard_cancel(app);
-            break;
-        case WIZARD_STEP_SYSTEM_FONTS:
-            app->wizard.font_confirmed = true;
-            app->wizard.step = WIZARD_STEP_READY_LAUNCH;
-            break;
-        case WIZARD_STEP_READY_LAUNCH:
-            if (app->inspecting_game.disc_id[0] != '\0') {
-                /* A title library.json did not take is not shown as added: the
-                   library-write card says so and the wizard stays on this step
-                   (audit 2026-11-17). */
-                if (!player_app_add_game(app, &app->inspecting_game)) {
-                    player_app_set_library_write_error(app);
-                    break;
-                }
-                int idx = player_app_find_added_game(app, &app->inspecting_game);
-                if (idx >= 0) {
-                    app->selected_game_index = idx;
-                }
-            }
-            app->active_view = VIEW_LIBRARY;
-            break;
-        default:
             break;
     }
 }
@@ -22623,12 +22598,6 @@ void player_app_wizard_back(PlayerApp *app) {
     if (!app) return;
     app->content_flow_serial++;
     switch (app->wizard.step) {
-        case WIZARD_STEP_WELCOME:
-            player_app_wizard_cancel(app);
-            break;
-        case WIZARD_STEP_ONLINE_OPTIONS:
-            app->wizard.step = WIZARD_STEP_WELCOME;
-            break;
         case WIZARD_STEP_SELECT_GAME:
             player_app_wizard_cancel(app);
             break;
@@ -22651,22 +22620,7 @@ void player_app_wizard_back(PlayerApp *app) {
             player_app_finish_content_import(app, false);
             app->wizard.step = WIZARD_STEP_SELECT_GAME;
             break;
-        case WIZARD_STEP_SYSTEM_FONTS:
-            app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
-            break;
-        case WIZARD_STEP_READY_LAUNCH:
-            app->wizard.step = WIZARD_STEP_SYSTEM_FONTS;
-            app->active_view = VIEW_SETUP_WIZARD;
-            break;
-        default:
-            break;
     }
-}
-
-void player_app_wizard_skip_options(PlayerApp *app) {
-    if (!app || app->wizard.step != WIZARD_STEP_ONLINE_OPTIONS) return;
-    if (app->settings.developer_mode) player_app_set_developer_mode(app, false);
-    app->wizard.step = WIZARD_STEP_SELECT_GAME;
 }
 
 void player_app_wizard_cancel(PlayerApp *app) {
@@ -22763,36 +22717,25 @@ void player_app_wizard_set_extraction_progress(PlayerApp *app, int percent,
 void player_app_wizard_finish_extraction(PlayerApp *app, NkResult result,
                                          const char *error_message) {
     if (!app) return;
+    if (result == NK_OK && (!app->inspecting_game.assets_staged ||
+                            !app->inspecting_game.prepared_root[0])) {
+        result = NK_ERROR_IO;
+    }
     app->wizard.is_extracting = false;
     app->wizard.extraction_result = result;
     app->wizard.extraction_requested = false;
     app->wizard.extraction_cancel_requested = false;
     if (result == NK_OK) {
-        if (app->wizard.setup_copy && app->inspecting_game.assets_staged &&
-            app->inspecting_game.prepared_root[0]) {
-            app->wizard.extraction_failed = false;
-            app->wizard.extraction_percent = 100;
+        app->wizard.extraction_failed = false;
+        app->wizard.extraction_percent = 100;
+        if (app->wizard.setup_copy) {
             player_app_wizard_added(app);
             return;
         }
         app->wizard.extraction_complete = true;
-        app->wizard.extraction_failed = false;
-        app->wizard.extraction_percent = 100;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
                  "The game's files are copied.");
-        /* A worker completion that already carries a promoted staging root is
-         * the end of the first-run transaction. The caller registers the
-         * record before reaching here, so the next rendered frame is the
-         * actionable library card rather than a wizard step that forgets the
-         * newly installed title. Keep the old Fonts step for state-only
-         * callers that have not supplied a staged root. */
-        if (app->inspecting_game.assets_staged &&
-            app->inspecting_game.prepared_root[0]) {
-            app->wizard.step = WIZARD_STEP_READY_LAUNCH;
-            app->active_view = PLAYER_VIEW_READY_LIBRARY;
-        } else {
-            app->wizard.step = WIZARD_STEP_SYSTEM_FONTS;
-        }
+        app->active_view = PLAYER_VIEW_READY_LIBRARY;
     } else {
         app->wizard.extraction_complete = false;
         app->wizard.extraction_failed = true;
@@ -25205,18 +25148,6 @@ void player_app_refresh_font_status(PlayerApp *app) {
     }
     app->wizard.font_own_count = nk_font_own_font_count_from_states(states, latin_states);
     app->wizard.font_imports_present = nk_font_has_imports(root);
-    if (app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT) {
-        snprintf(app->wizard.font_summary, sizeof(app->wizard.font_summary),
-                 "All %d PSP fonts are your PSP's originals.", NK_FONT_PSP_FONT_COUNT);
-    } else if (app->wizard.font_own_count == 0) {
-        snprintf(app->wizard.font_summary, sizeof(app->wizard.font_summary),
-                 "None of the %d PSP fonts is your PSP's original yet, so games show a "
-                 "stand-in that looks different.", NK_FONT_PSP_FONT_COUNT);
-    } else {
-        snprintf(app->wizard.font_summary, sizeof(app->wizard.font_summary),
-                 "%d of the %d PSP fonts are your PSP's originals; the rest show a stand-in "
-                 "that looks different.", app->wizard.font_own_count, NK_FONT_PSP_FONT_COUNT);
-    }
 }
 
 static bool player_font_import_note(PlayerApp *app, const NkFontImportResult *result,
@@ -25768,18 +25699,12 @@ bool player_app_fonts_remove_imports(PlayerApp *app) {
     return removed >= 0;
 }
 
-/* The two places with the Remove imported fonts button. */
-static bool player_app_shows_font_imports(const PlayerApp *app) {
-    return app->active_view == VIEW_PSP_FONTS ||
-           (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SYSTEM_FONTS);
-}
-
 void player_app_ask_remove_fonts(PlayerApp *app) {
-    if (app && player_app_shows_font_imports(app)) app->asking_remove_fonts = true;
+    if (app && app->active_view == VIEW_PSP_FONTS) app->asking_remove_fonts = true;
 }
 
 bool player_app_asking_remove_fonts(const PlayerApp *app) {
-    return app && app->asking_remove_fonts && player_app_shows_font_imports(app);
+    return app && app->asking_remove_fonts && app->active_view == VIEW_PSP_FONTS;
 }
 
 void player_app_answer_remove_fonts(PlayerApp *app, bool remove) {
@@ -25841,7 +25766,7 @@ static void player_build_compatibility_preflight_for_game(
                                    player_data_dir_unavailable_text(nk_platform_host_kind()));
         return;
     }
-    /* The Fonts step reads the user's imports from the per-user font root; the project fonts
+    /* The PSP fonts page reads the user's imports from the per-user font root; the project fonts
      * come from the folder the launch names as SR_FONTDIR: under the runtime root, else the
      * app's bundled files (player_project_font_root). */
     char font_root[NK_MAX_PATH];

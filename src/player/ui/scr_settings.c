@@ -5208,7 +5208,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         scr_flow_end(ui, "", from_about_prompts,
                      sizeof(from_about_prompts) / sizeof(from_about_prompts[0]));
     } else if (model->page == PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS) {
-        /* Over PSP fonts or the setup wizard: Back is Cancel, not a way to Settings. */
+        /* Back cancels removal and returns to PSP fonts. */
         const NkUiPromptItem question[] = {
             prompts[0], prompts[1], {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_CANCEL)}};
         scr_flow_end(ui, "", question, sizeof(question) / sizeof(question[0]));

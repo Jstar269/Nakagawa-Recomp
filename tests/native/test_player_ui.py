@@ -3253,7 +3253,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 kernel32.CloseHandle(handle)
                 self.assertNotEqual(code.value, 259, "the hung child is still running")
 
-    def test_empty_library_wizard_picker_and_font_confirmation(self) -> None:
+    def test_empty_library_wizard_picker(self) -> None:
         run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN"))
         frames = run["frames"]
         assert isinstance(frames, list)
@@ -3263,38 +3263,28 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[2]["picker"], "1")
         self.assertNotEqual(frames[0]["pixels"], frames[1]["pixels"])
 
-        fonts = self.run_player("wizard4", ("KEY_RETURN",))
-        font_frames = fonts["frames"]
-        assert isinstance(font_frames, list)
-        self.assertEqual(font_frames[1]["wizard_step"], "ready_launch")
-        self.assertEqual(font_frames[1]["font_confirmed"], "1")
-
-    def test_wizard_ready_step_buttons_report_a_title_not_saved(self) -> None:
-        """Audit 2026-11-17 (F-e7f8730a): the Ready step's Play / Save to library and Go to
-        library buttons ignored player_app_add_game's result, then showed the library or
-        closed the wizard, so a title library.json did not take vanished with no card.
-
-        Failing before: both buttons ended on the library. Now each raises the
-        LIBRARY_WRITE_FAILED card; with a library that can be written, both still end on
-        the library."""
-        presses = {
-            "Save to library": ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100"),
-            "Go to library": ("WAIT_MS=100", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"),
-        }
-        for button, events in presses.items():
-            with self.subTest(button=button, library="not writable"):
-                run = self.next_ui_run("wizard5", events, library_unwritable=True)
-                frames = run["frames"]
-                assert isinstance(frames, list)
-                self.assertEqual(frames[0]["wizard_step"], "ready_launch")
-                self.assertEqual(frames[-1]["view"], "error", run["stdout"])
-                self.assertEqual(frames[-1]["error"], "LIBRARY_WRITE_FAILED")
-            with self.subTest(button=button, library="writable"):
-                run = self.next_ui_run("wizard5", events)
-                frames = run["frames"]
-                assert isinstance(frames, list)
-                self.assertEqual(frames[-1]["view"], "library", run["stdout"])
-                self.assertNotIn("LIBRARY_WRITE_FAILED", [frame["error"] for frame in frames])
+    def test_wizard_verify_buttons_report_a_title_not_saved(self) -> None:
+        """#6152: both Build game and Skip must save the title before Look."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            disc = Path(tmp) / "test.iso"
+            create_test_iso_with_executables(disc, build_plain_mips_elf(), disc_id="TEST00043",
+                                             title="Synthetic Disc")
+            wait = "WAIT_LAID_OUT=5000"
+            for button in (0x4301, 0x4304):
+                events = (f"DROP_FILE={disc}", wait, f"MOUSE_ON={button}", "TOUCH_DOWN", "TOUCH_UP", wait)
+                for blocked in (True, False):
+                    with self.subTest(button=button, blocked=blocked):
+                        run = self.next_ui_run("wizard2", events, library_unwritable=blocked)
+                        frames = run["frames"]
+                        assert isinstance(frames, list)
+                        self.assertIn("inspect_verify", [frame["wizard_step"] for frame in frames])
+                        if blocked:
+                            self.assertEqual(frames[-1]["view"], "error", run["stdout"])
+                            self.assertEqual(frames[-1]["error"], "LIBRARY_WRITE_FAILED")
+                            self.assertEqual(frames[-1]["wizard_step"], "inspect_verify")
+                        else:
+                            self.assertEqual(frames[-1]["wizard_step"], "look", run["stdout"])
+                            self.assertNotIn("LIBRARY_WRITE_FAILED", [frame["error"] for frame in frames])
 
     def test_developer_log_panel_needs_developer_mode(self) -> None:
         panel = self.run_player("developer-log", ("KEY_F12",))
@@ -4634,31 +4624,27 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.screens(back)[-1][0], "settings", "Esc goes back to Settings")
 
     def test_remove_imported_fonts_asks_first(self) -> None:
-        """#5592: Remove imported fonts asks on Settings > PSP fonts and in the setup wizard, with
-        Cancel focused. Enter there, Esc and the pad's B all keep the fonts and go back to the
-        same page or step, on the button. Only Remove fonts deletes them.
+        """#5592: Settings > PSP fonts focuses Cancel. Enter, Esc and B keep the fonts
+        and return to the same button. Only Remove fonts deletes them.
         Failing before: the first press deleted every imported font."""
         cancel, confirm = self.SETTINGS_FOCUS["back"], str(0x4519)
         font = "fonts/v2/nkjpn.pgf"
-        for view, shown, button in (("psp-fonts", "psp_fonts", str(0x451F)),
-                                    ("wizard4", "wizard", str(0x4306))):
+        view, shown, button = "psp-fonts", "psp_fonts", str(0x451F)
+        for pct in (100, 125):
             ask = ("WAIT_LAID_OUT=5000", f"MOUSE_ON={button}", "WAIT_MS=50", "MOUSE_DOWN",
                    "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200")
             for name, answer in (("Enter", "KEY_RETURN"), ("Esc", "KEY_ESCAPE"), ("B", "PAD_EAST")):
-                with self.subTest(view=view, answer=name):
+                with self.subTest(size=pct, answer=name):
                     kept = self.next_ui_run(view, (*ask, answer, "WAIT_MS=200"),
-                                            imported_font=True)
+                                            imported_font=True, settings={"text_size": pct})
                     self.assertIn(font, kept["data_folder_files"], kept["stdout"])
                     self.assertEqual({page for page, _ in self.screens(kept)}, {shown})
                     trail = self.focus_trail(kept)
                     self.assertEqual(trail[-3:], [button, cancel, button], trail)
-                    frames = kept["frames"]
-                    assert isinstance(frames, list)
-                    self.assertEqual(frames[-1]["wizard_step"], frames[0]["wizard_step"])
-            with self.subTest(view=view, answer="Remove fonts"):
+            with self.subTest(size=pct, answer="Remove fonts"):
                 gone = self.next_ui_run(
                     view, (*ask, "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=200"),
-                    imported_font=True)
+                    imported_font=True, settings={"text_size": pct})
                 self.assertNotIn(font, gone["data_folder_files"], gone["stdout"])
                 self.assertIn(confirm, self.focus_trail(gone))
                 self.assertEqual({page for page, _ in self.screens(gone)}, {shown})
@@ -4670,10 +4656,10 @@ class NativePlayerUiTests(unittest.TestCase):
         shows, and the page scrolls to it when the question is canceled.
         Failing before: focus was back on the button, but the page had opened at its top."""
         cancel = self.SETTINGS_FOCUS["back"]
-        for view, button, tabs, width, height in (("psp-fonts", str(0x451F), 2, 800, 480),
-                                                  ("wizard4", str(0x4306), 6, 960, 540)):
+        view, button, tabs = "psp-fonts", str(0x451F), 2
+        for width, height in ((800, 480), (960, 540)):
             for name, answer in (("Cancel", "KEY_RETURN"), ("Esc", "KEY_ESCAPE"), ("B", "PAD_EAST")):
-                with self.subTest(view=view, answer=name):
+                with self.subTest(width=width, answer=name):
                     run = self.next_ui_run(
                         view, ("WAIT_LAID_OUT=5000", *("KEY_TAB", "WAIT_MS=60") * tabs, "KEY_RETURN",
                                "WAIT_MS=200", answer, "WAIT_MS=300"),
@@ -4683,16 +4669,17 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_remove_imported_fonts_clears_a_record_without_fonts(self) -> None:
         """#5592: an unreadable record of the imports with no font file stops Get fonts from a
-        game disc, which names Remove imported fonts, so that button works on both pages.
+        game disc, so the button must work even then.
         Failing before: the button was off, because it looked for font files only."""
         record = "fonts/v2/manifest.json"
-        for view, button in (("psp-fonts", str(0x451F)), ("wizard4", str(0x4306))):
-            with self.subTest(view=view):
+        view, button = "psp-fonts", str(0x451F)
+        for pct in (100, 125):
+            with self.subTest(size=pct):
                 run = self.next_ui_run(
                     view, ("WAIT_LAID_OUT=5000", f"MOUSE_ON={button}", "WAIT_MS=50", "MOUSE_DOWN",
                            "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=50",
                            "KEY_RETURN", "WAIT_MS=200"),
-                    invalid_font_cache=True)
+                    invalid_font_cache=True, settings={"text_size": pct})
                 self.assertIn(str(0x4519), self.focus_trail(run), "the question was asked")
                 self.assertNotIn(record, run["data_folder_files"], run["stdout"])
 
@@ -15402,32 +15389,6 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(frames[-1]["error"], error)
                 self.assertEqual(frames[-1]["drop_pending"], "0")
 
-    # The next UI draws the setup wizard too, with the existing wizard's handlers.
-    def test_next_ui_wizard_options_step_switches_and_skip(self) -> None:
-        # The one switch sits above the buttons: Up from Continue reaches Developer
-        # mode.
-        run = self.run_player(
-            "wizard-options",
-            ("WAIT_MS=100", "KEY_UP", "KEY_RETURN", "WAIT_MS=100"),
-        )
-        self.assert_next_ui_active(run["stdout"])
-        frames = run["frames"]
-        assert isinstance(frames, list)
-        self.assertEqual(frames[-1]["developer_mode"], "1")
-        self.assertEqual(frames[-1]["wizard_step"], "online_options")
-        skipped = self.run_player(
-            "wizard-options",
-            # Down lands on the button row; Left twice reaches Continue
-            # whichever button it lands on, and Right is Skip.
-            ("WAIT_MS=100", "KEY_UP", "KEY_RETURN", "KEY_DOWN",
-             "KEY_LEFT", "KEY_LEFT", "KEY_RIGHT", "KEY_RETURN"),
-        )
-        frames = skipped["frames"]
-        assert isinstance(frames, list)
-        self.assertIn("1", [frame["developer_mode"] for frame in frames])
-        self.assertEqual(frames[-1]["wizard_step"], "select_game")
-        self.assertEqual(frames[-1]["developer_mode"], "0", "Skip turns developer mode back off")
-
     def test_back_in_the_build_queue_leaves_the_setup_page_alone(self) -> None:
         """#6152: the progress ring opens the build queue over a setup page, and Back closes it.
         Failing before: Back went to the setup's page before, and the queue stayed open."""
@@ -15478,12 +15439,6 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[1]["wizard_step"], "select_game")
         self.assertEqual(frames[2]["picker"], "1",
                          "Choose a disc image is the focused action on Select game")
-
-        fonts = self.run_player("wizard4", ("KEY_RETURN",))
-        font_frames = fonts["frames"]
-        assert isinstance(font_frames, list)
-        self.assertEqual(font_frames[1]["wizard_step"], "ready_launch")
-        self.assertEqual(font_frames[1]["font_confirmed"], "1")
 
         # Return or South again does not stop the copy it started (#5594): Escape does, and
         # Cancel copy once a move has reached it.
@@ -18328,28 +18283,6 @@ class NativePlayerUiTests(unittest.TestCase):
                     "performance_mode": True})
                 self.assertEqual([shown.strip() for shown in re.findall(
                     r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], [value])
-
-    def test_next_ui_wizard_says_the_resolution_a_game_draws_at(self) -> None:
-        """#6091: with 2x chosen, the setup wizard's fonts page says that 2x is Enhanced's, and its last
-        page says what the game will draw at: 1x in Authentic, 2x in Enhanced, and 1x in both while
-        Performance mode (#5339) is on."""
-        native, double = "1x native (480x272)", "2x (960x544)"
-        prefix = "[PLAYER_UI_TEST] page_text "
-        for library, performance, enhanced, draws in (
-                ("authentic", False, double, native), ("enhanced", False, double, double),
-                ("authentic", True, native, native), ("enhanced", True, native, native)):
-            for view, said in (
-                    ("wizard4", f"Resolution in Enhanced: {enhanced}. Authentic is always 1x."),
-                    ("wizard5", f"Resolution {draws} ")):
-                with self.subTest(view=view, library=library, performance=performance):
-                    run = self.next_ui_run(view, ("WAIT_MS=100",), env_extra={"NK_UI_TEST_PAGE_TEXT": "1"},
-                                           settings={"enhanced": {"default": library}, "resolution_scale": 2,
-                                                     "authentic_draws_at_1x": True,
-                                                     "performance_mode": performance})
-                    pages = [" ".join(line[len(prefix):].split()) for line in str(run["stdout"]).splitlines()
-                             if line.startswith(prefix)]
-                    self.assertTrue(pages, run["stdout"])
-                    self.assertIn(said, pages[-1])
 
     def test_next_ui_a_game_with_cheats_on_is_not_called_authentic(self) -> None:
         """#6091: with the Cheats switch on, a game's page calls neither the library's Authentic nor

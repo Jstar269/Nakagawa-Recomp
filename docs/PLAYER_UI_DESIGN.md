@@ -36,10 +36,8 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
   (`docs/COMPATIBILITY.md`), never from layout code.
 - **Bring your own game.** No game data, art, music or fonts ship with the player; placeholders say where the
   user's own disc art will appear.
-- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Offline by default.")
-  appears on the setup wizard's Welcome step and nowhere else: not in prompt-bar corners, not on the
-  Add card, not in page footers. A screen that asks for consent (the build-tool download) says exactly what it
-  fetches, from where, and how big it is.
+- **Say it once, where the user decides.** The build tools question says what it downloads, from where
+  and how big it is.
 - **No console trade dress.** No PSP system icons, sounds or names, no XMB-style horizontal category bar. The
   waves, the palette and the seasonal arc are the project's own.
 - **No key-file UI anywhere.** The player decrypts the user's own disc with built-in tables (#1494) and reads no key
@@ -1028,7 +1026,6 @@ Reached from the top bar's ABOUT tab (L / R or Q / E switch tabs; Back returns t
 - the N1 mark at 72 px beside `NAKAGAWA RECOMP` in `DISPLAY_XL`, with the version line under it in `LABEL_L`
   accent: `v`, then `NK_PLAYER_VERSION`, then the build date as `(MM-DD-YYYY)`, for example `v0.0.2 (11-07-2026)`;
 - a `BODY_L` `muted` line saying what it is, one short sentence ("A new, recompiled life for your PSP games.");
-  the privacy promise is on the Welcome step, not here;
 - a LICENSE card (GNU GPL version 3, and a THIRD-PARTY NOTICES button that opens the existing licences screen) beside
   a CREDITS card (the upstream lineage in three lines, pointing at `CREDITS.md` and `NOTICE.md`);
 - the non-affiliation notice ending "No game data is included.", the project link in `DATA`, and the short source
@@ -1128,9 +1125,9 @@ one that is not its control's in the catalog, and for a row the line pushes out 
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS); the online options, the notices, build tools and cache and the removal check are dialog cards.
-REMOVE IMPORTED FONTS (#5592), a `DANGER` button on PSP fonts and on the setup wizard's fonts step, opens one shared
-question: what goes, that it can be imported again, and CANCEL (focused) beside REMOVE FONTS. Back is CANCEL. An answer
-returns to the same page or step. The button is disabled while no font is imported.
+REMOVE IMPORTED FONTS (#5592) on PSP fonts opens a question that says which fonts it removes and how to
+import them again. CANCEL has focus beside REMOVE FONTS. Back cancels. Both answers return to PSP fonts.
+The button is disabled while there is no import to remove.
 A warning about the settings file or the launcher window (#4796) shows on every Settings page while its cause stands
 (#4797). On Android the online options name Online play ONLINE PLAY (EXPERIMENTAL) (#5043); a server host too wide
 for the button beside that name goes into the row's sentence.
@@ -1516,19 +1513,6 @@ by an update question answered in this setup. Android can ask for build notifica
 progress, the ready game or how to build later.
 Leaving for the library keeps the build running. Developer mode and PSP fonts live in Settings.
 
-The left rail below is a design that is not built:
-
-- Left rail 260 px (32/24 px padding, `line` edge on the right) listing the steps: Welcome, Disc image, System
-  fonts, Build, Play. There is no key-file step. Each step is 44 px with a 26 px numbered circle (`line_strong`
-  edge); current: accent fill and ink number, name in SemiBold; done: `ready` edge and number; failed: `error`.
-  Below 900 px the rail hides and the step shows as an eyebrow.
-- Content: 36/56 px padding; `DISPLAY_XL` headline; `BODY_L` `muted` lead, at most 720 px wide; choice cards
-  (`card`, 18 px padding, tag chip, `HEADING`, `BODY_S`); check rows (38 px, `line` underneath: name 170 px,
-  code in `DATA` 140 px, status word 120 px in its colour, detail `CAPTION`).
-- Build: stage rows 50 px with a 26 px circle (running: accent fill), name 170 px, and a 6 px progress bar (accent
-  on `line_strong`); a log box (`#080B0F`, `line`, radius 10, mono 12/1.6 `muted`).
-- One primary action per step at the bottom left (CONTINUE, BUILD, PLAY), secondary actions after it.
-
 ### Error dialogs (C8)
 
 - Over the scrim, centred, 16 px from the edges; at most 700 px wide, or 880 px with a details box (a path list or
@@ -1691,8 +1675,8 @@ wording, do not exist yet.
   of the main Settings page and the Controls page (with the Controls page's stick, controller and calibrate
   buttons), the storage rows' buttons in Settings, the build queue's row buttons, a save's RESTORE and the Saves
   card's NEWER and OLDER, a cheat's switch and the Cheats card's PREVIOUS and NEXT, the account buttons of Add to
-  Steam, Build for Android's OPEN FOLDER, the game page's HIDE on its picture notice, the setup wizard's font
-  buttons, the buttons on the library's update, disc check and rebuild notices, and the error card's SEE EXISTING
+  Steam, Build for Android's OPEN FOLDER, the game page's HIDE on its picture notice, the buttons on the
+  library's update, disc check and rebuild notices, and the error card's SEE EXISTING
   REPORTS (with REPORT THIS GAME too when the card offers a known issue). Two more are small to save room: the
   library's heading-row buttons (FIND, SORT and the page buttons) and the on-screen keyboard's keys, so that a row
   of cards still fits under the find box at 1280 x 720. The in-game menu's entries under RESUME turn small only

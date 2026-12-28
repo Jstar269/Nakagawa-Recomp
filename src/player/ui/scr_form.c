@@ -505,11 +505,3 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                  sizeof(prompts_first) / sizeof(prompts_first[0]));
     return result;
 }
-
-WizardColumn scr_online_developer_column(NkUi *ui, bool developer, float width) {
-    const WizardRow rows[] = {
-        {NK_UI_STR(FORM_DEVELOPER_MODE), developer ? NK_UI_STR(FORM_ON) : NK_UI_STR(FORM_OFF),
-            WIZARD_DEVELOPER_SENTENCE}
-    };
-    return scr_wizard_column(ui, rows, 1u, width, false);
-}
