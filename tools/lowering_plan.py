@@ -292,8 +292,10 @@ def hst_emission_sites(cg) -> set[int]:
 
 
 def plan_function(cg, elf, start, ranges, known, *, resume_owners=None, resumable=False,
-                  profile=None, dispatch_boundaries=None, options=None) -> FunctionPlan:
-    """The plan of the function at ``start``, from the running codegen module ``cg``."""
+                  profile=None, dispatch_boundaries=None, options=None,
+                  handed=None) -> FunctionPlan:
+    """The plan of the function at ``start``, from the running codegen module ``cg``. ``handed``
+    is codegen.handed_sp_state's answer for the image."""
     options = cg._options_for_call(options)
     resume_owners = resume_owners or {}
     space = cg.ADDRESS_SPACE
@@ -309,6 +311,8 @@ def plan_function(cg, elf, start, ranges, known, *, resume_owners=None, resumabl
     if not space.patched.keys().isdisjoint(insns):
         raise Unsupported("variable-import reference site (its immediate is read from memory)")
     edges = cg._BodyEdges(labels, continuations, known, resume_owners)
+    if cg._chain_of(elf, start, insns, edges, handed) is not None:
+        raise Unsupported("shares its $sp with other bodies of a chain (kept in C)")
     if not resumable and cg.guest_owns_entry_sp(elf, start, insns, labels, ranges, edges):
         # Its exits leave $sp to the guest and the stack census leaves it unwrapped
         # (codegen.GUEST_SP_ENTRIES); the C backend owns that contract.

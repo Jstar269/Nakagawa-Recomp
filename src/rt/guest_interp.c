@@ -82,6 +82,7 @@ SrHostStackWindow sr_host_stack_window;
 /* The TAIL transfer slot and its drain (#855; see recomp.h). They live here because every
  * build that links generated code or the dispatcher links this file. */
 SrTailTransfer sr_tail_transfer;
+SrTailHanded sr_tail_handed;
 /* Tail drains running a body on the running fiber. A drain keeps its chain's restore and
  * release on the host stack, which a direct save state cannot hold, so a thread inside one is
  * not described (sr_resume_describe, #2172). Swapped with the fiber's return-boundary stack. */
@@ -99,6 +100,7 @@ void sr_tail_fatal(const char *what, uint32_t target) {
 typedef struct {
     uint32_t restore_sp;
     uint32_t release_sp;
+    uint32_t frame_sp;   /* sr_tail_drain_within's, until the chain leaves that frame */
     int restores;
     int released;
 } SrTailChain;
@@ -111,13 +113,15 @@ static inline __attribute__((always_inline)) void sr_tail_chain_release(SrTailCh
                                                                         uint32_t bound) {
     if (chain->restores && bound < chain->restore_sp) return;
     chain->restores = 0;
+    if (bound >= chain->frame_sp) chain->frame_sp = 0u;
     if (!chain->released || bound > chain->release_sp) chain->release_sp = bound;
     chain->released = 1;
 }
 
 /* Inlined into both drains so a drain is one native frame at every CALL site (#855). */
-static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s, int segment) {
-    SrTailChain chain = { 0u, 0u, 0, 0 };
+static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s, uint32_t frame_sp,
+                                                                    int segment) {
+    SrTailChain chain = { 0u, 0u, frame_sp, 0, 0 };
     while (sr_tail_transfer.pending) {
         if (segment && !sr_tail_transfer.fn) {
             /* The next computed transfer belongs to the enclosing drain. Its target runs at
@@ -148,6 +152,10 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
             chain.restore_sp = next.restore_sp;
             chain.restores = 1;
         }
+        sr_tail_handed = (SrTailHanded){ next.target, next.loaded, next.left_sp,
+            next.left_sp != 0u ? next.release_sp : 0u,
+            next.left_sp != 0u ? next.frame_sp : chain.frame_sp != 0u ? chain.frame_sp
+                : chain.restores ? chain.restore_sp : 0u };
         sr_tail_drains_live++;
         if (next.fn) {
             next.fn(s);
@@ -155,6 +163,7 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
             dispatch_tail_step(s, next.target);
         }
         sr_tail_drains_live--;
+        memset(&sr_tail_handed, 0, sizeof sr_tail_handed);   /* it ends with its transfer, taken or not */
         /* A body leaves either through a transfer or through exception flow, never both. */
         if (s->flow_kind != SR_FLOW_NONE && sr_tail_transfer.pending)
             sr_tail_fatal("tail-transfer-with-pending-flow", sr_tail_transfer.target);
@@ -181,11 +190,11 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
 }
 
 void sr_tail_drain(CpuState *s) {
-    sr_tail_drain_run(s, 0);
+    sr_tail_drain_run(s, 0u, 0);
 }
 
-void sr_tail_drain_segment(CpuState *s) {
-    sr_tail_drain_run(s, 1);
+void sr_tail_drain_within(CpuState *s, uint32_t frame_sp, int segment) {
+    sr_tail_drain_run(s, frame_sp, segment);
 }
 
 /* recomp.h: advanced by every change sr_lookup's answer depends on (#3986). Starts at 1, so
@@ -1955,11 +1964,7 @@ static void note_sp_load(const CpuState *s, uint32_t opcode, int loads, uint32_t
  * (#1935). That holds for a return past its call too, which is how one from a stack above
  * reads (interp_returns_past_its_call, #5992). */
 static void note_step_return(int tail_step, int loaded_sp, uint32_t release_sp) {
-#if defined(SR_STACK_CENSUS_ENABLED)
-    (void)tail_step; (void)loaded_sp; (void)release_sp;
-#else
     if (tail_step && loaded_sp) sr_tail_note_exit(SR_TAIL_RELEASES, release_sp);
-#endif
 }
 
 /* A `jr $ra` that returns past the call this run is part of (#2016): to the resume PC of an
@@ -1994,13 +1999,16 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
     const int log_dispatch = guest_interp_displog();
     /* Whether this run has loaded $sp out of the stack its frame allocated (#1935), and has not
      * come back to it. */
-    int loaded_sp = 0;
     uint32_t release_sp = 0u;
     uint32_t left_sp = 0u;   /* where $sp was when it left, 0 in its frame (note_sp_load) */
+    /* A TAIL step's frame is the $sp it was entered at, as a native body's _sp_entry is, or the
+     * chain's when it goes on where the chain left off. */
+    const uint32_t run_sp = s->r[29];
+    uint32_t tail_entry_sp = run_sp, chain_frame_sp = run_sp, verdict = SR_TAIL_OWES;
     SrLoadedWords loaded_words;
-    loaded_words.mask = 0u;
-    /* A TAIL step's frame is the $sp it was entered at, as a native body's _sp_entry is. */
-    const uint32_t tail_entry_sp = s->r[29];
+    loaded_words.mask = sr_tail_take(entry, &tail_entry_sp, &chain_frame_sp, &left_sp, &verdict, &release_sp);
+    for (uint32_t r = 1u; r < 32u && loaded_words.mask >> r != 0u; r++) loaded_words.value[r] = s->r[r];
+    int loaded_sp = verdict == SR_TAIL_RELEASES;
     const uint32_t *frame_sp = boundary != NULL ? &boundary->entry_sp
                                : tail_step ? &tail_entry_sp : NULL;
     /* Whether `pc` was reached by a computed transfer (jr/jalr), not a static one or by
@@ -2113,11 +2121,17 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                  * static transfer or a fall-through keeps its target's body, so the target
                  * runs in this drain; a computed one is dispatched by address, a step of its
                  * own. Under the stack census a native body records no restore, and its
-                 * wrapper restores instead. */
+                 * wrapper restores instead. A body the census leaves unwrapped still records the
+                 * one it owes, so a release and the restore of a frame the chain handed on are
+                 * recorded there too. */
                 RecompFn const next_fn = reached_by_computed ? NULL : sr_lookup(pc);
+                sr_tail_hand_on(loaded_words.mask, left_sp, chain_frame_sp);
 #if defined(SR_STACK_CENSUS_ENABLED)
-                sr_tail_record(s, pc, next_fn, 0u, 0u);
+                sr_tail_record(s, pc, next_fn, loaded_sp ? release_sp : tail_entry_sp,
+                               loaded_sp ? SR_TAIL_RELEASES
+                                         : tail_entry_sp != run_sp ? SR_TAIL_OWES : 0u);
 #else
+                (void)run_sp;
                 sr_tail_record(s, pc, next_fn, loaded_sp ? release_sp : tail_entry_sp,
                                loaded_sp ? SR_TAIL_RELEASES : SR_TAIL_OWES);
 #endif
@@ -2126,6 +2140,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             if (boundary == NULL) {
                 /* A COSIM guest-lane refusal under it returns here with the fatal flow
                  * pending (#2196), which this run's caller reports to the lane. */
+                sr_tail_handed = (SrTailHanded){ pc, loaded_words.mask, 0u, 0u, 0u };
                 dispatch(s, pc);
                 return SR_GUEST_INTERP_AOT_HANDOFF;
             }
@@ -2140,6 +2155,8 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             const int owes = boundary->owes_entry_sp && !loaded_sp &&
                              s->r[29] != boundary->entry_sp;
             const uint32_t entry_sp = owes ? boundary->entry_sp : 0u;
+            sr_tail_handed = (SrTailHanded){ pc, loaded_words.mask, left_sp, loaded_sp ? release_sp : 0u,
+                                             left_sp != 0u ? boundary->entry_sp : entry_sp };
             sr_tail_transfer.released = 0u;
             const int returned_elsewhere = dispatch_call_continue(s, pc, boundary);
             const int released = sr_tail_transfer.released != 0u &&

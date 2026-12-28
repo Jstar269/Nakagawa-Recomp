@@ -685,16 +685,18 @@ class FunctionLowering:
 
 
 def lower(cg, elf, start, ranges, known, *, c_text: str, resume_owners=None, resumable=False,
-          profile=None, dispatch_boundaries=None, stack_census=False, options=None) -> LLVMBody:
+          profile=None, dispatch_boundaries=None, stack_census=False, options=None,
+          handed=None) -> LLVMBody:
     """Lower one function the C emitter already translated; raises LLVMUnsupported.
 
     ``cg`` supplies codegen helpers and the active address space; ``options`` is this
-    translation's explicit option object.
+    translation's explicit option object, and ``handed`` is codegen.handed_sp_state's answer.
     """
     options = cg._options_for_call(options)
     plan = P.plan_function(cg, elf, start, ranges, known, resume_owners=resume_owners,
                            resumable=resumable, profile=profile,
-                           dispatch_boundaries=dispatch_boundaries, options=options)
+                           dispatch_boundaries=dispatch_boundaries, options=options,
+                           handed=handed)
     boundary = cg.ENHANCEMENT_UPDATE_BOUNDARY
     if boundary is not None and any(
             getattr(step, "addr", None) == boundary or
