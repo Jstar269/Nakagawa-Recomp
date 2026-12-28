@@ -28638,6 +28638,17 @@ static void test_online_start_update_check(void) {
     app->settings.online_play = true;
     snprintf(app->settings.online_play_server, sizeof(app->settings.online_play_server), "socom.cc");
     snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "socom.cc");
+    /* A yes to an older card (v0.1.0's, #4952) starts the game at once: no card and no request here,
+       and Online play stays on; the Online play page shows the newer card once.
+       Failing before: the card opened at the game's start, where NOT NOW turns Online play off,
+       though the card of such a player says that Online play stays on. */
+    app->settings.online_play_consent_card = PLAYER_ONLINE_PLAY_CARD_OLDEST;
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_GO);
+    assert(app->active_view == VIEW_LIBRARY && app->settings.online_play && !app->update.asked);
+    assert(player_app_take_launch_request(app, false) == 0);
+    /* From here on the yes is to the newest card, from before it named the check. */
+    app->settings.online_play_consent_card = PLAYER_ONLINE_PLAY_CARD;
     /* Go offline (#4959): the game connects to nobody, so no card opens, GitHub is not asked and a
        release found earlier is not offered; the launch goes on at once.
        Failing before: the card opened over a launch that could not go online. */
@@ -42854,8 +42865,6 @@ int main(int argc, char **argv) {
                 /* It was not told, so it still counts as a game with Local play. */
                 assert(s_app2->running_local_play);
                 s_app2->running_local_play = false;
-                s_app2->local_play_room_open = false;
-                s_app2->launch_session.config.local_play_host[0] = '\0';
                 s_app2->is_game_running = false;
             }
         }

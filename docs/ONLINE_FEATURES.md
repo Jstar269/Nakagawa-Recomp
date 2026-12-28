@@ -129,9 +129,11 @@ already are.
   game for less than two seconds, and Back cancels the launch meanwhile. No newer version, no answer in time, a
   failure or a release whose files were refused: the game starts as always. An answer that comes later is used
   at the next start. Online play's card names this check, and only its **TURN ON** allows it
-  (`online_play_update_check` in `settings.json`). Settings from before the card named it open the card once more
-  when a game starts: **TURN ON** goes on, **NOT NOW** turns Online play off and starts the game, and Back only
-  cancels the launch. After [Play online](#online-play) on a game's page, **NOT NOW** on that card starts nothing, as
+  (`online_play_update_check` in `settings.json`). A yes to the newest card from before it named the check opens
+  the card once more when a game starts: **TURN ON** goes on, **NOT NOW** turns Online play off and starts the game,
+  and Back only cancels the launch. A yes to an older card (v0.1.0's) asks nothing at a game's start and opens no
+  card there; it meets the new card on the Online play page
+  ([An answer to an older card](#same-game-in-a-room)). After [Play online](#online-play) on a game's page, **NOT NOW** on that card starts nothing, as
   on the button's own card. A build with no secure web connection neither names the check nor makes it. Local play
   never asks GitHub, and while [**Go offline**](#go-offline) is on a game's start asks nothing and opens no card.
 - **DOWNLOAD** and **INSTALL** are separate clicks. DOWNLOAD first checks the release's `.sha256` file

@@ -3462,8 +3462,9 @@ typedef enum {
     PLAYER_ONLINE_START_WAIT,        /* leave it: a check runs or a question is open */
     PLAYER_ONLINE_START_ASK_GITHUB   /* start one check for this launch, and leave it */
 } PlayerOnlineStartStep;
-/* With Online play off, no transport or no request, always GO. A yes from before the card named
-   this check opens the card first, and nothing is asked until TURN ON. */
+/* With Online play off, Go offline on, no transport or no request, always GO. A yes to the newest
+   card from before it named this check opens the card first, and nothing is asked until TURN ON; a
+   yes to an older card asks nothing here (the Online play page shows the newer card). */
 PlayerOnlineStartStep player_app_online_start_step(PlayerApp *app, uint64_t now_ms);
 /* The launch waits for the check: its game shows as starting, and Back cancels it. */
 bool player_app_online_start_waiting(const PlayerApp *app);

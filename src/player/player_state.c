@@ -10874,6 +10874,14 @@ PlayerOnlineStartStep player_app_online_start_step(PlayerApp *app, uint64_t now_
         break;
     }
     if (!app->settings.online_play_update_check) {
+        /* A yes to an older card (v0.1.0's) stays as #4952 leaves it: Online play is on, nothing
+           new is sent or asked, and the Online play page shows the newer card once, where NOT NOW
+           changes nothing. Only a yes to the newest card, from before it named this check, opens
+           the card here. */
+        if (app->settings.online_play_consent_card < PLAYER_ONLINE_PLAY_CARD) {
+            start->phase = PLAYER_ONLINE_START_CLEARED;
+            return PLAYER_ONLINE_START_GO;
+        }
         start->phase = PLAYER_ONLINE_START_CARD;
         if (player_app_open_online_play_card(app, app->settings.online_play_server))
             return PLAYER_ONLINE_START_WAIT;

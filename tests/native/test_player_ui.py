@@ -16470,7 +16470,7 @@ class NativePlayerUiTests(unittest.TestCase):
     ONLINE_ON: dict[str, object] = {
         "nickname": "Player", "nickname_asked": True, "online_play": True,
         "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
-        "online_play_consent_card": 2, "online_play_update_check": True}
+        "online_play_consent_card": CARD_VERSION, "online_play_update_check": True}
     # The synthetic package has no real program, so a game that starts ends on one of these.
     STARTED = ("RUNTIME_NOT_FOUND", "PROCESS_SPAWN_FAILED", "RUNTIME_PREMATURE_EXIT",
                "RUNTIME_ERROR_EXIT")
@@ -16602,9 +16602,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
 
     def test_an_older_yes_to_online_play_sees_the_card_once_more(self) -> None:
-        """#5839: settings from before the card named the version check open the card at the next
-        start of a game, and GitHub is asked only after TURN ON. NOT NOW starts the game with
-        Online play off; Back starts nothing and changes nothing."""
+        """#5839: a yes to the newest card from before it named the version check opens the card
+        at the next start of a game, and GitHub is asked only after TURN ON. NOT NOW starts the
+        game with Online play off; Back starts nothing and changes nothing. A yes to an older card
+        (v0.1.0's) opens no card there: test_next_ui_play_online_later_use_with_a_controller."""
         before: dict[str, object] = {"online_play_update_check": False}
         for label, events, asked, online, checked in (
                 ("no answer", (), [], True, False),
