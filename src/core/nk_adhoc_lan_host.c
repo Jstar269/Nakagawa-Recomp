@@ -1573,6 +1573,7 @@ void nk_lan_host_work_for_test(const NkLanHost *h, NkLanHostWorkForTest *out) {
     out->rx_bytes_moved = h->rx_moved;
     out->ptp_bytes_queued = h->ptp_bytes_queued;
     out->frames_last_pump = h->frames_last_pump;
+    out->clock_ms = h->clock_ms;
     out->limits = h->lim;
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
         out->data_tx_waiting += h->data[i].link.tx_len;

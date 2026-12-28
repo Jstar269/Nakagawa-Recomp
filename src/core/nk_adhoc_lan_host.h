@@ -170,13 +170,15 @@ bool nk_lan_host_fix_send_buffers_for_test(NkLanHost *host, int bytes);
 /* Tests only: the host's own work. rx_bytes_moved counts the bytes moved inside receive buffers
  * since start; frames_last_pump counts the PDP datagrams and PTP blocks the last pump took from
  * its budget; data_tx_waiting counts the bytes queued to data connections that the system has not
- * taken yet; data_bound counts the data connections that belong to a player. */
+ * taken yet; data_bound counts the data connections that belong to a player; clock_ms is the host's
+ * own clock, which its time limits run on. */
 typedef struct NkLanHostWorkForTest {
     uint64_t rx_bytes_moved;
     uint64_t ptp_bytes_queued; /* complete PTP wire bytes queued since start */
     uint32_t frames_last_pump;
     size_t data_tx_waiting;
     unsigned data_bound;
+    uint64_t clock_ms;
     NkLanHostLimits limits;    /* as the host applies them, defaults filled in */
 } NkLanHostWorkForTest;
 void nk_lan_host_work_for_test(const NkLanHost *host, NkLanHostWorkForTest *out);

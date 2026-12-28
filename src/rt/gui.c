@@ -4411,6 +4411,14 @@ void gui_dialog_render_test_keys(void) {
     sr_gui_feed_keyboard();
 }
 
+/* This build links no GE renderer, so the pause menu's Render scale row gets the renderer's own
+ * refusal. Without this stand-in the test linked only where --gc-sections drops the row (#6118). */
+int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
+    (void)scale;
+    snprintf(err, err_cap, "%s", GEGPU_RESCALE_NOT_RUNNING);
+    return 0;
+}
+
 /* Put one of the player's messages in the toast, as gui_host_toast_poll does. */
 void gui_dialog_render_test_toast(const char *text) {
     snprintf(s_host_toast_text, sizeof s_host_toast_text, "%s", text);
