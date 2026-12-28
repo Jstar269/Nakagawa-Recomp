@@ -1518,6 +1518,99 @@ static void test_interpreter_tail_transfers_remain_untyped(void) {
     sr_exec_span_reset();
 }
 
+/* A transfer hands what its body knows of $sp to the code at its target, once, and to no other
+ * (SrTailHanded in recomp.h). The body at HANDED_X takes it twice, as one that calls itself does.
+ *
+ * MUTANT: drop the target check of sr_tail_take, or that of dispatch_try_with_boundary -- X gets
+ *   what a transfer to another address handed on. MUTANT: drop that function's call_boundary
+ *   condition -- a call of X gets it. MUTANT: do not clear it in sr_tail_take -- the second take
+ *   gets it too. MUTANT: keep it after the drain's step -- what no code took is still there. */
+#define HANDED_X     0x00643000u
+#define HANDED_OTHER 0x00643010u
+static struct {
+    uint32_t loaded, entry, frame, left, verdict, named, again;
+} g_handed_x;
+static void handed_x_body(CpuState *s) {
+    uint32_t entry = s->r[29], frame = entry, left = 0u, verdict = SR_TAIL_OWES, named = entry;
+    g_handed_x.loaded = sr_tail_take(HANDED_X, &entry, &frame, &left, &verdict, &named);
+    g_handed_x.entry = entry;
+    g_handed_x.frame = frame;
+    g_handed_x.left = left;
+    g_handed_x.verdict = verdict;
+    g_handed_x.named = named;
+    g_handed_x.again = sr_tail_take(HANDED_X, &entry, &frame, &left, &verdict, &named);
+}
+static void handed_other_body(CpuState *s) { (void)s; }
+
+static void test_a_transfer_hands_its_sp_state_to_its_target_alone(void) {
+    const uint32_t words = 1u << 5, entry_sp = INTERP_CALL_STACK - 0x40u;
+    const uint32_t frame_sp = INTERP_CALL_STACK, left_sp = INTERP_CALL_STACK - 0x20u;
+    CpuState s;
+    memset(&s, 0, sizeof s);
+    s.pc = PROBE_PC;
+    s.r[31] = PROBE_RA;
+    sr_exec_span_reset();
+    own_synthetic_aot_word(HANDED_X);
+    own_synthetic_aot_word(HANDED_OTHER);
+    sr_register(HANDED_X, handed_x_body);
+    sr_register(HANDED_OTHER, handed_other_body);
+
+    /* To X by its body and by its address. In the frame, X judges by the entry $sp that the chain
+     * gives back, or by its own when nobody owes one. Away from it, X goes on with the release. */
+    for (unsigned way = 0u; way < 6u; way++) {
+        const RecompFn fn = way % 2u == 0u ? handed_x_body : NULL;
+        const int away = way >= 4u, owed = way >= 2u;
+        const uint32_t judged_by = owed ? frame_sp : entry_sp;
+        s.r[29] = entry_sp;
+        sr_tail_hand_on(words, away ? left_sp : 0u, away ? frame_sp : entry_sp);
+        if (away) sr_tail_record(&s, HANDED_X, fn, SR_TAIL_RELEASES_ALL, SR_TAIL_RELEASES);
+        else sr_tail_record(&s, HANDED_X, fn, owed ? frame_sp : 0u, owed ? SR_TAIL_OWES : 0u);
+        SR_TAIL_DRAIN(&s);
+        CHECK(g_handed_x.loaded == words && g_handed_x.left == (away ? left_sp : 0u),
+              "transfer %u handed on words 0x%08x and left at 0x%08x", way, g_handed_x.loaded,
+              g_handed_x.left);
+        CHECK(g_handed_x.entry == judged_by && g_handed_x.frame == judged_by,
+              "after transfer %u X judges by 0x%08x and hands on 0x%08x, not 0x%08x", way,
+              g_handed_x.entry, g_handed_x.frame, judged_by);
+        CHECK(g_handed_x.verdict == (away ? SR_TAIL_RELEASES : SR_TAIL_OWES) &&
+                  g_handed_x.named == (away ? SR_TAIL_RELEASES_ALL : judged_by),
+              "after transfer %u X starts with verdict %u for 0x%08x", way, g_handed_x.verdict,
+              g_handed_x.named);
+        CHECK(g_handed_x.again == 0u, "a second take after transfer %u got 0x%08x", way, g_handed_x.again);
+    }
+
+    /* With nothing to hand on X judges by its own entry $sp, but still knows the chain's frame. */
+    s.r[29] = entry_sp;
+    sr_tail_record(&s, HANDED_X, handed_x_body, frame_sp, SR_TAIL_OWES);
+    SR_TAIL_DRAIN(&s);
+    CHECK(g_handed_x.loaded == 0u && g_handed_x.entry == entry_sp && g_handed_x.named == entry_sp &&
+              g_handed_x.frame == frame_sp,
+          "nothing handed on, and X judges by 0x%08x in the frame of 0x%08x", g_handed_x.entry,
+          g_handed_x.frame);
+
+    /* None of it is left for a later transfer, taken or not. */
+    sr_tail_hand_on(words, 0u, entry_sp);
+    sr_tail_record(&s, HANDED_OTHER, handed_other_body, 0u, 0u);
+    SR_TAIL_DRAIN(&s);
+    CHECK((sr_tail_handed.target | sr_tail_handed.loaded) == 0u, "what no code took outlived its transfer");
+
+    /* Nor does other code get it, or a call of X. */
+    const SrTailHanded other = { HANDED_OTHER, words, left_sp, SR_TAIL_RELEASES_ALL, frame_sp };
+    sr_tail_handed = other;
+    handed_x_body(&s);
+    CHECK(g_handed_x.loaded == 0u && g_handed_x.left == 0u, "X took what was handed to another address");
+    sr_tail_handed = other;
+    dispatch(&s, HANDED_X);
+    CHECK(g_handed_x.loaded == 0u && g_handed_x.left == 0u,
+          "the dispatcher gave X what was handed to another address");
+    sr_tail_handed = other;
+    sr_tail_handed.target = HANDED_X;
+    g_handed_x.loaded = words;
+    CHECK(dispatch_call_try(&s, HANDED_X, PROBE_RA) >= 0 && g_handed_x.loaded == 0u && g_handed_x.left == 0u,
+          "a call handed on 0x%08x", g_handed_x.loaded);
+    sr_exec_span_reset();
+}
+
 /* A loop in the interpreter is preempted at its backward edge (#5640). The slice is spent by
  * the loop alone, and the stand-in sr_yield does what another thread would: it writes the word
  * the loop waits for. The loop also gives up after LOOP_LIMIT passes, so an interpreter with no
@@ -3706,6 +3799,7 @@ int main(int argc, char **argv) {
     test_interpreter_store_watch_hit_names_its_context();
     test_aot_call_returns_before_native_continuation();
     test_interpreter_tail_transfers_remain_untyped();
+    test_a_transfer_hands_its_sp_state_to_its_target_alone();
     test_interpreter_loop_edges_are_yield_points();
     test_interpreter_rejects_unowned_and_invalid_fetches();
     test_nested_call_ra_zero_cannot_return_from_the_interpreter_floor();

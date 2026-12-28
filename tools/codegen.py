@@ -2329,18 +2329,17 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
 # handed_sp_state finds the entries of an image that need it. Every other body is emitted as if there
 # were nothing to hand on.
 
-#: "The chain may have left its frame by a move of a loaded word", kept beside the marks of the GPRs,
-#: at $sp's own bit.
+#: The mark of $sp itself: a loaded word was moved into it, so the chain may have left its frame.
 _AWAY = 1 << 29
 #: "$sp may be another stack's by any write of this body": a copy of it counts as a loaded word there.
 _ELSEWHERE = 1 << 32
-_CALL_SAVED_MARKS = _AWAY | _ELSEWHERE | sum(1 << reg for reg in _CALL_SAVED_GPRS)
+_CALL_SAVED_MARKS = _ELSEWHERE | sum(1 << reg for reg in _CALL_SAVED_GPRS)
 
 
 @dataclass(frozen=True)
 class _Way:
     """A way on from a word that the code itself names (_static_ways), and what it does to marks:
-    bit r of a mask is set while GPR r may hold a loaded word, with _AWAY and _ELSEWHERE."""
+    bit r of a mask is set while GPR r may hold a loaded word, and _ELSEWHERE beside them."""
     target: int | None     # None where a register jump leads
     word: int | None       # the word that runs on the way: a transfer's is its delay slot, if any
     link: int = 0          # the register a transfer links in before that, as a mask
@@ -2353,9 +2352,7 @@ class _Way:
             source, target = _copy_source(w), rd(w) if w >> 26 == 0 else rt(w)
             held = marks & (_AWAY | _ELSEWHERE if source == 29 else 1 << source)
             marks &= ~sum(1 << reg for reg in _walk_writes(w) if reg != 29)
-            if held and _moves_into_sp(w):
-                marks |= _AWAY
-            elif _sets_sp(w) and not _moves_into_sp(w):
+            if _sets_sp(w) and not _moves_into_sp(w):
                 marks |= _ELSEWHERE
             elif held or w >> 26 == 0x23:
                 marks |= 1 << target
@@ -2373,14 +2370,6 @@ class _Way:
             if decides:
                 wanted |= _ELSEWHERE if source == 29 else 1 << source
         return wanted & ~self.link
-
-    def judges(self, wanted):
-        """Whether the word needs to know if the chain is away from its frame: it sets $sp, which
-        may bring the chain back, or copies $sp, another stack's, into a register whose mark is
-        ``wanted`` at the target."""
-        w = self.word
-        return w is not None and (_sets_sp(w) or _copy_source(w) == 29
-                                  and wanted >> (rd(w) if w >> 26 == 0 else rt(w)) & 1 == 1)
 
 
 def _static_ways(elf, addr, ranges):
@@ -2413,8 +2402,8 @@ def _static_ways(elf, addr, ranges):
 def handed_sp_state(elf, ranges, entries):
     """{entry: registers}: what a chain has to hand the code at an entry, so that it judges $sp as
     the bodies before it would. The registers are those that may hold a loaded word which is moved
-    into $sp later, and 29 when the chain may be away from its frame and a later word needs to know
-    (_Way.judges). Empty for an image without either shape.
+    into $sp later, and 29 when the chain may be away from its frame and a later word sets $sp, which
+    may bring it back. Empty for an image without either shape.
 
     ``entries`` are the addresses where a body ends (function_flow's boundaries). The marks follow the
     ways the code names (_static_ways). Backwards from each move into $sp they give the registers
@@ -2487,7 +2476,7 @@ def handed_sp_state(elf, ranges, entries):
         # What of it matters at each entry. A chain that is away has to know so before every word
         # from which one that may bring it back is still ahead.
         judged, pending = set(), [addr for addr, held in marks.items() if held & _AWAY and any(
-            way.judges(wanted.get(way.target, 0)) for way in ways(addr))]
+            way.word is not None and _sets_sp(way.word) for way in ways(addr))]
         while pending:
             addr = pending.pop()
             if addr not in judged:

@@ -1637,9 +1637,16 @@ static void probe_report_interp(void) {
 static size_t g_probe_min = (size_t)-1;
 static unsigned long g_probe_samples;
 static int g_probe_past_window;
+/* "other-thread": another guest thread runs at every yield. Its transfers use the variable that
+ * hands on what a body knows of its $sp (SrTailHanded) too, and leave nothing in it. */
+static int g_probe_other_thread;
+static void probe_other_thread(CpuState *s) {
+    (void)s;
+    if (g_probe_other_thread) memset(&sr_tail_handed, 0, sizeof sr_tail_handed);
+}
 void sr_yield(CpuState *s) {
     size_t remaining;
-    (void)s;
+    probe_other_thread(s);
 #ifdef SR_TAIL_DRAIN
     /* Production sr_yield refuses a live tail transfer (#855); so does the probe. */
     sr_tail_assert_empty("tail-transfer-live-at-yield");
@@ -1760,6 +1767,8 @@ int main(int argc, char **argv) {
     const int no_bounds = argc > 2 && strcmp(argv[2], "no-bounds") == 0;
     g_probe_host_entry = argc > 3 && strcmp(argv[2], "host-entry") == 0
         ? (uint32_t)strtoul(argv[3], NULL, 0) : 0u;
+    g_probe_other_thread = argc > 2 && strcmp(argv[2], "other-thread") == 0;
+    g_on_yield = probe_other_thread;   /* the dispatcher's yields */
 #ifdef PROBE_RUNTIME_MODULE
     const SrModuleCode *module = sr_module_code_at(0);
     SrModuleBindDetail detail;
@@ -1781,7 +1790,7 @@ int main(int argc, char **argv) {
     }
 #endif
 #ifdef SR_TAIL_DRAIN
-    if (argc > 2 && !neighbour && !pair && !no_bounds && !g_probe_host_entry) {   /* a broken protocol (#855) must stop with its named fault */
+    if (argc > 2 && !neighbour && !pair && !no_bounds && !g_probe_host_entry && !g_probe_other_thread) {   /* a broken protocol (#855) must stop with its named fault */
         CpuState other;
         memset(&other, 0, sizeof other);
         if (strcmp(argv[2], "recorded-twice") == 0) {

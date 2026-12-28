@@ -1296,7 +1296,7 @@ def _chain_shapes() -> dict[str, Shape]:
              "U", boundary._addiu(_SP, _SP, 0x40), *stays], ("X", "T", "U"), (*there, (0x5B, 0))),
         # F goes there by `lw sp`, takes a copy of $sp and comes back. X goes there by that copy.
         "a copy of the other stack's $sp that the next body moves": Shape(
-            [*below, save, boundary._lw(_SP, 0x10, _S1), boundary._addu(_S2, _SP, 0), *call, back,
+            [*below, save, boundary._lw(_SP, 0x10, _S1), *call, boundary._addu(_S2, _SP, 0), back,
              *go("X"), "X", boundary._addu(_SP, _S2, 0), *leaf()], ("X",), there),
         # X leaves F's frame for the first stack. Z goes on to the lowest and from there to the
         # highest, which is no way back to F's frame.
@@ -1311,6 +1311,16 @@ def _chain_shapes() -> dict[str, Shape]:
              "X", move, _branch(0x04, _S2, 0, "OUT"), boundary._addiu(_S2, _S2, -1),
              _j("X"), boundary._lw(_A1, 0x14, _S1), "OUT", *leaf()],
             ("X",), ((0x5A, 2 * _BELOW - 0x20),)),
+        # On the other stack X calls V, which calls X with the address of an alloca that U frees. That
+        # is no loaded word, though X was entered with one before.
+        "a body that moves a loaded word and is called again": Shape(
+            [*below, boundary._addiu(_S2, 0, 1), load, *go("X"),
+             "X", _branch(0x04, _S2, 0, "AGAIN"), boundary._addiu(_S2, _S2, -1), move,
+             _jal("V"), _NOP, *leaf(), "AGAIN", move, *go("U"),
+             "V", boundary._addiu(_SP, _SP, -0x10), boundary._sw(_RA, 0xC, _SP),
+             boundary._addiu(_A1, _SP, -0x40), _jal("X"), _NOP,
+             boundary._lw(_RA, 0xC, _SP), boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x10),
+             "U", boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x40)], ("X", "V", "U"), there),
     }
     for offset, where in ((_BELOW, "below"), (_ABOVE, "above")):
         away, pop = [*_FRAME, save, *other(offset)], _epilogue(0x20, 0x3A)
