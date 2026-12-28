@@ -14630,6 +14630,28 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual([shown.strip() for shown in re.findall(
                     r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], [value])
 
+    def test_next_ui_wizard_says_the_resolution_a_game_draws_at(self) -> None:
+        """#6091: with 2x chosen, the setup wizard's fonts page says that 2x is Enhanced's, and its last
+        page says what the game will draw at: 1x in Authentic, 2x in Enhanced, and 1x in both while
+        Performance mode (#5339) is on."""
+        native, double = "1x native (480x272)", "2x (960x544)"
+        prefix = "[PLAYER_UI_TEST] page_text "
+        for library, performance, enhanced, draws in (
+                ("authentic", False, double, native), ("enhanced", False, double, double),
+                ("authentic", True, native, native), ("enhanced", True, native, native)):
+            for view, said in (
+                    ("wizard4", f"Resolution in Enhanced: {enhanced}. Authentic is always 1x."),
+                    ("wizard5", f"Resolution {draws} ")):
+                with self.subTest(view=view, library=library, performance=performance):
+                    run = self.next_ui_run(view, ("WAIT_MS=100",), env_extra={"NK_UI_TEST_PAGE_TEXT": "1"},
+                                           settings={"enhanced": {"default": library}, "resolution_scale": 2,
+                                                     "authentic_draws_at_1x": True,
+                                                     "performance_mode": performance})
+                    pages = [" ".join(line[len(prefix):].split()) for line in str(run["stdout"]).splitlines()
+                             if line.startswith(prefix)]
+                    self.assertTrue(pages, run["stdout"])
+                    self.assertIn(said, pages[-1])
+
     def test_next_ui_a_game_with_cheats_on_is_not_called_authentic(self) -> None:
         """#6091: with the Cheats switch on, a game's page calls neither the library's Authentic nor
         the game's own Authentic by that name, and says why; Enhanced keeps its name."""
