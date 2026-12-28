@@ -5108,10 +5108,10 @@ bool player_app_fonts_import_from_psp(PlayerApp *app);
 /* The same over the given drive roots instead of the mounted drives (tests). */
 bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *roots,
                                             int root_count);
-/* What that import says when it finds no PSP, in the host's words: a PC is told to connect
-   its PSP by USB; Android, which cannot read a USB drive's mount points, is told to copy the
-   .pgf files to the device and choose them, and no PC is named (#4034). */
-const char *player_psp_fonts_not_found_text(NkHostKind host, NkDeviceForm form);
+/* What that import says when it finds no PSP, by what the host can do: connect the PSP by USB,
+   or on Android, which cannot read a USB drive's mount points, copy the .pgf files to the device
+   and choose them (#4034). */
+const char *player_psp_fonts_not_found_text(NkHostKind host);
 bool player_app_fonts_remove_imports(PlayerApp *app);
 /* Remove imported fonts asks first (#5592): the question, whether it is up, and its answer. Only
    an answer of true removes the fonts. */

@@ -52469,7 +52469,7 @@ static void ctrl_pulse_case(CpuState *cpu, int interactive, const char *noinput,
     ctrl_drain(cpu);
 }
 
-/* Walkthrough B16: the "Test this PC" demos quit on START and first read the pad at vblank 2,
+/* Walkthrough B16: the "Test this device" demos quit on START and first read the pad at vblank 2,
  * and the headless bootstrap pulse (START for 4 vblanks every 240, from vblank 0) was also
  * running in the real player, so they closed on their first frame. In a real window nothing
  * may be synthesised unless the user asked; a headless host still gets the pulse. Driven

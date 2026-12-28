@@ -87,10 +87,10 @@ one. **About** shows the data folder in use and says when it is the portable one
 
 ## 4. Try a demo before you add a disc
 
-This guide writes player labels in mixed case. Buttons and some headings appear in capitals, so **Test this PC**
-appears as **TEST THIS PC**.
+This guide writes player labels in mixed case. Buttons and some headings appear in capitals, so **Test this device**
+appears as **TEST THIS DEVICE**. In v0.1.0 that row was called **Test this PC**.
 For example, **Choose a disc image** appears as CHOOSE A DISC IMAGE on the empty library.
-The library opens after the first-start questions, if they appeared. In **Test this PC**, open **Nakagawa 3D Showcase**
+The library opens after the first-start questions, if they appeared. In **Test this device**, open **Nakagawa 3D Showcase**
 or **Nakagawa Breakout Showcase**. Choose **Play** on the demo's page. The Windows release ZIP includes both demos
 and they need no game ([`SHOWCASE.md`](SHOWCASE.md)). If you opened the wizard instead, choose **Skip to library**
 on its first page.

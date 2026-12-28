@@ -115,7 +115,7 @@ class BadgeSourceTests(unittest.TestCase):
                                     for badge in (gen_badges.license_badge, gen_badges.platform_badge)])
         repo = b"https://github.com/Jstar269/Nakagawa-Recomp"
         self.assertEqual(re.findall(rb"\]\(([^)]+)\)\r?$", row, re.MULTILINE),
-                         [repo + b"/releases", repo + b"/releases", repo + b"/stargazers",
+                         [repo + b"/releases", repo + b"/releases", repo,
                           repo + b"/actions/workflows/ci.yml", b"LICENSE", b"docs/SETUP.md"])
         self.assertEqual(row.count(b"https://img.shields.io/"), 6)
         for kind, expected in (("live", live), ("local", local), ("live", live)):

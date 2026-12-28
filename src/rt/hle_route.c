@@ -1552,7 +1552,7 @@ static uint32_t h_CtrlButtons(void) {
      *
      * The same holds from the first vblank in a real window (gui_interactive()): the pulse
      * starts at vblank 0 and fires for 4 vblanks every 240, so a player who has not yet touched a
-     * key would still be handed a phantom START -- the "Test this PC" demos quit on START and
+     * key would still be handed a phantom START -- the "Test this device" demos quit on START and
      * closed on their first frame (walkthrough B16, reproduced with a plain mouse click). There
      * the pulse runs only when the user named it (SR_PAD, SR_PADPERIOD, SR_PADWIDTH or
      * SR_PADSTART). Headless runs (the offscreen sink, a dummy video driver, an acceptance

@@ -301,27 +301,23 @@ class NkCliProgressTests(unittest.TestCase):
         some = nk_cli.compile_load_notice(3, 24)
         self.assertIsNone(nk_cli.compile_load_notice(1, 24))
         self.assertIsNone(nk_cli.compile_load_notice(None, 24))
-        self.assertEqual(most, "Building uses most of your PC's power for a few minutes, "
+        self.assertEqual(most, "Building uses most of your device's power for a few minutes, "
                                "so other apps may feel slower until it finishes.")
         self.assertEqual(nk_cli.compile_load_notice(6, 12), most)
         self.assertEqual(nk_cli.compile_load_notice(2, None), most)
-        self.assertIn("some of your PC's power", some)
+        self.assertIn("some of your device's power", some)
         self.assertIn("a little slower", some)
         for text in (most, some):
             for alarm in ("!", "warning", "WARNING", "danger", "overheat", "crash"):
                 self.assertNotIn(alarm, text)
 
-    def test_the_builds_words_name_the_host(self) -> None:
-        """The build card's lines say "your PC" on a PC and "your device" on Android."""
+    def test_the_builds_words_name_the_device(self) -> None:
         import nk_cli
 
-        for word, other in (("PC", "device"), ("device", "PC")):
-            with self.subTest(word=word), patch.object(nk_cli, "_HOST_WORD", word):
-                for text in (nk_cli.compile_load_notice(8, 8), nk_cli.compile_load_notice(3, 24),
-                             nk_cli.compile_load_notice(1, 1, "cpu"), nk_cli.compile_load_notice(1, 8, "memory"),
-                             nk_cli.compile_speed_line("balanced", 1, "cpu")):
-                    self.assertIn(f"your {word}", str(text))
-                    self.assertNotIn(other, str(text))
+        for text in (nk_cli.compile_load_notice(8, 8), nk_cli.compile_load_notice(3, 24),
+                     nk_cli.compile_load_notice(1, 1, "cpu"), nk_cli.compile_load_notice(1, 8, "memory"),
+                     nk_cli.compile_speed_line("balanced", 1, "cpu")):
+            self.assertIn("your device", str(text))
 
     def test_one_job_notice_names_the_planners_reason(self) -> None:
         import nk_cli

@@ -431,7 +431,8 @@ class HarnessExitContractTests(unittest.TestCase):
         self.assertNotIn("subprocess.run([str(out)]", body)
 
 
-@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("gcc"), "needs Linux and gcc")
+@unittest.skipUnless(sys.platform.startswith("linux"), "needs Linux")
+@unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: no gcc on PATH")
 class ConsoleHostTests(unittest.TestCase):
     def test_latency(self) -> None:
         """#3406 host reserve with the PSP-HLE-AUDIO-REST-002 regular channel offset."""
@@ -1562,8 +1563,9 @@ class NativeHostExitSourceTests(unittest.TestCase):
         header, host, gui = code("overlay", "nk_overlay.h"), code("overlay", "overlay_host.c"), code("gui.c")
         end = header.index("} NkOverlayModel;")
         members = header[header.rindex("typedef struct", 0, end):end].partition("{")[2]
-        fields = re.findall(r"(\w+)\s*(?:\[[^\]]*\]\s*)?;", members)
-        self.assertIn("render_scale", fields)
+        # A plain field, an array, or a function pointer: bool (*cheat_info)(size_t index, ...);
+        fields = re.findall(r"(\w+)\s*(?:\[[^\]]*\]\s*|\)\s*\([^;]*\)\s*)?;", members)
+        self.assertLessEqual({"render_scale", "cheat_info"}, set(fields))
         self.assertEqual(len(fields), members.count(";"), "a field of NkOverlayModel is not read here")
 
         model = _function_body(gui, "static NkOverlayModel gui_pause_model(void) {")

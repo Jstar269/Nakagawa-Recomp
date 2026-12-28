@@ -381,7 +381,7 @@ reviewed first. A scripted or headless repro of an experimental title uses a lib
 & .\nakagawa_player.exe --launch-title=<disc ID> --headless-launch
 ```
 
-An experimental entry whose package is not built yet exits 3 with "not built for this PC yet".
+An experimental entry whose package is not built yet exits 3 with "not built for this device yet".
 `--headless-accept-presented-frames=N` and `--headless-timeout-ms=N` work as in the section above.
 The child runtime inherits your environment, apart from what the launch sets itself (it clears
 `SR_NOVBPACE`, for example), so diagnostic switches such as `SR_EXIT_AT_VBLANK=<V>`, `SR_PERF=1`

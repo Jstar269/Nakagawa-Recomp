@@ -11285,8 +11285,8 @@ static void test_ace_readout_display_service(ReadoutCase scenario) {
                after.new_frames - before.new_frames == 14u,
                "#2960 held-service control really is behind");
         expect(view.pc_limited && !view.gpu_limited &&
-               strcmp(view.text, "\xE2\x96\xB2 70%  14 FPS  PC LIMITED") == 0,
-               "#2960 real service shortfall is PC LIMITED");
+               strcmp(view.text, "\xE2\x96\xB2 70%  14 FPS  DEVICE LIMITED") == 0,
+               "#2960 real service shortfall is DEVICE LIMITED");
         scheduler_service_pending();
         expect(g_test_handler_calls - callbacks == 60u && s_pending_vblanks == 0u,
                "#2960 held episodes are delivered normally at recovery");
@@ -11452,7 +11452,7 @@ static unsigned long long hold_test_pc_limited_seconds(void) {
 /* A window hold is a pause for the speed readout too (docs/ENHANCEMENT_CONTRACT.md, "A pause
  * resets the readout window"): the readout window open when the hold began is discarded, and the
  * first flip after it starts a fresh one. Judged across the hold, the window would set three
- * seconds of wall time against half a second of display periods and warn PC LIMITED. */
+ * seconds of wall time against half a second of display periods and warn DEVICE LIMITED. */
 static void test_hold_h12_hold_resets_the_readout_window(void) {
     static const char line[] =
         "v1;tier=enhanced;af=16;text=on;readout=on;notice=on;wide=off;"
@@ -11495,7 +11495,7 @@ static void test_hold_h12_hold_resets_the_readout_window(void) {
     expect(!judged && after.windows == before.windows,
            "H12 the first flip after a hold starts a fresh readout window and judges nothing");
     expect(!(judged && view.pc_limited) && hold_test_pc_limited_seconds() == limited0,
-           "H12 a window hold gives no PC LIMITED warning and adds no limited second to the report");
+           "H12 a window hold gives no DEVICE LIMITED warning and adds no limited second to the report");
     for (unsigned edge = 2u; edge <= 62u; ++edge) {
         g_test_host_ns = resume_ns + (uint64_t)edge * 1001000000ull / 60u;
         scheduler_progress_time();

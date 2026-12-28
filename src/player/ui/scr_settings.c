@@ -4568,9 +4568,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_STR(SETTINGS_ACHIEVEMENTS_CONSENT_CHEAT_AND_60FPS_LIMITS),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x7ACu,
-                            nk_device_is_pc(model->host, model->form)
-                                ? NK_UI_STR(SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA)
-                                : NK_UI_STR(SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA_DEVICE),
+                            NK_UI_STR(SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x7ADu,
                             NK_UI_STR(SETTINGS_ACHIEVEMENTS_CONSENT_OPT_IN),
@@ -5031,9 +5029,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                             inner - 32.0f, 1), &data);
             }
             if (model->tools_incomplete || model->tool_count == 0u) {
-                const char *message = nk_device_is_pc(model->host, model->form)
-                    ? NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS)
-                    : NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS_DEVICE);
+                const char *message = NK_UI_STR(SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS);
                 if (model->tools_incomplete)
                     message = model->host == NK_HOST_WINDOWS ? NK_UI_STR(SETTINGS_NOTICES_TOOLS_INCOMPLETE_NEXT_BUILD)
                                                              : NK_UI_STR(SETTINGS_NOTICES_SYSTEM_TOOLS);

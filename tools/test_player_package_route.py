@@ -2776,7 +2776,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         output = completed.stdout + completed.stderr
         self.assertEqual(completed.returncode, 4, output)
         self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
-        self.assertIn("Building the game for this PC.", completed.stdout)
+        self.assertIn("Building the game for this device.", completed.stdout)
         failed = re.search(r"^\[PLAYER\] PREPARE_RESULT status=FAIL disc_id=TEST00007 "
                            r"stage=(\S+) exit=(-?\d+)$", completed.stdout, re.M)
         self.assertIsNotNone(failed, output)

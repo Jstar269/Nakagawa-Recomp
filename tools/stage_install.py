@@ -2678,7 +2678,7 @@ def main(argv=None) -> int:
                         help="separately reconstructed pinned prerequisites for a layout reference")
     parser.add_argument("--original-bytes", action="append", type=Path, metavar="PATH", default=[],
                         help="with --portable-zip, --portable-tar or --scan-package: an uncompressed disc image, a "
-                             "decrypted module or a folder of them, on this PC only; a package file that shares "
+                             "decrypted module or a folder of them, on this device only; a package file that shares "
                              f"{ORIGINAL_RUN_BYTES} or more bytes in a row with one is refused, filler and public tables "
                              f"left out; simple data, such as masks and flat pictures, counts only when there "
                              "is enough of it (limits: docs/PREVIEW_RELEASE.md; repeat for each input)")

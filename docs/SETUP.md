@@ -11,7 +11,7 @@ Windows 11 x64 remains the supported desktop baseline. A Linux x64 archive is Ex
 ## Prerequisites
 
 **Using the release ZIP?** It carries the build tools, so you need only item 1 of this list, and item 7 once you
-want to play a game of your own. The two showcase demos in the library's **Test this PC** row need no game. Go to
+want to play a game of your own. The two showcase demos in the library's **Test this device** row need no game. Go to
 [Install, update and uninstall](#install-update-and-uninstall-windows).
 
 Everything a new Windows machine needs to build from source, in one list (item 7 is needed only to play a game
@@ -796,7 +796,7 @@ no network.
    and pick a Proton version). The first run used Wine 9.0 only; no minimum version is claimed.
 3. Optional, the one step that needs a disc: pick a folder of your own discs in the library and confirm the
    scan lists them. Without a disc, record this step as `NOT_RUN`.
-4. Run a showcase demo from **TEST THIS PC** (they ship in `bin\demos\` and need no disc) and confirm it
+4. Run a showcase demo from **TEST THIS DEVICE** (they ship in `bin\demos\` and need no disc) and confirm it
    draws and runs. The repository's `display-smoke` target needs the MSYS2 toolchain from a source checkout
    and is not part of the ZIP.
 
@@ -959,7 +959,7 @@ The archive's glibc minimum comes from its bundled programs, not from the build 
 `objdump -p` and takes the newest `GLIBC_` version any of them needs. The launcher refuses an older glibc with
 `LINUX_PORTABLE_GLIBC_TOO_OLD` and names that version. It can be older than the build system's glibc:
 one built on Ubuntu 24.04 (glibc 2.39) needs glibc 2.38 and is refused on Ubuntu 22.04 (glibc 2.35).
-Build on an older distribution to reach older systems. Building a game for this PC still uses the
+Build on an older distribution to reach older systems. Building a game for this device still uses the
 system's build tools, or [a container's](#build-games-on-a-read-only-system) where the system is read-only. No Steam Deck and no
 game disc has been tried with the archive. `tools/test_linux_portable.py` checks the archive and the
 launcher; its module docstring names the switch that also runs `make linux-portable` and checks every
@@ -1548,7 +1548,7 @@ Exit codes of a start from the command line (`--help` prints the same list; a co
 - `0`: Done. A game that was started returns its own exit code instead, whatever it is.
 - `1`: The launcher window could not be created, a UI test failed, a --screenshot could not be saved, the manifest overlay could not be loaded, or a --stage-only, --prepare or --headless-launch run could not read, convert or inspect the disc image.
 - `2`: The command line, the data folder, the --launch-title name or the library entry was refused, staging needs a supported --iso, or the --prepare disc is not the one --expect-disc names.
-- `3`: The game has no runtime prepared for this PC (build it in Nakagawa Recomp), or staging (--stage-only, --prepare, or --launch-now with --headless-launch) cannot set it up (not in the catalog, no profile, out of memory), or --prepare has no build tools it may use without asking.
+- `3`: The game has no runtime prepared for this device (build it in Nakagawa Recomp), or staging (--stage-only, --prepare, or --launch-now with --headless-launch) cannot set it up (not in the catalog, no profile, out of memory), or --prepare has no build tools it may use without asking.
 - `4`: The game or the launcher could not start (a missing SDL3_ttf.dll included), an experimental profile could not be made, staging (--stage-only, --prepare, or --launch-now with --headless-launch) failed, or a --prepare build failed.
 - `5`: The game's window request was lost.
 - `6`: The game ended abnormally (a crash), or in staging (--stage-only, --prepare, or --launch-now with --headless-launch) the game's folder path is too long for the library record.
@@ -2534,7 +2534,7 @@ artwork and hold no user data; a token replaced outside the player leaves them u
 password is not saved. The token is kept in Windows Credential Manager. Other platforms without that
 credential store refuse sign-in. Nakagawa identifies a game by hashing the raw `PSP_GAME/PARAM.SFO` and
 `PSP_GAME/SYSDIR/EBOOT.BIN` bytes from your readable disc image, in that order; it does not decrypt them for
-this check. Game files, saves and guest memory stay on this PC. Offline unlocks wait in an owner-only file
+this check. Game files, saves and guest memory stay on this device. Offline unlocks wait in an owner-only file
 under the player data folder until they can be submitted. The file names its account by a tag (a hash of
 the account name, not the name), and only that account's session sends its unlocks: **Sign out** discards
 the unlocks still waiting, after asking you first, and unlocks another account left are discarded and reported, never sent for
@@ -2734,7 +2734,7 @@ appears when the build carries a valid Discord application ID and the host suppo
 Windows. Linux and macOS builds show the switch only if the stored setting is On, so it can be turned off
 ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#discord-status)).
 
-Enhanced and Ace (Settings > Enhanced) make no network connection: its features run on this PC, and its per-game report
+Enhanced and Ace (Settings > Enhanced) make no network connection: its features run on this device, and its per-game report
 stays in the user data folder.
 
 Links the player shows, such as a release page, **Read more** in News, **Report this game**, **See existing reports** and a

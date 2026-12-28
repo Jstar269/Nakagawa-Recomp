@@ -6983,9 +6983,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         can_build && player_ui_host_is_pc(nk_platform_host_kind()) && !android_import_ready &&
         game->executable_eboot_kind == NK_ISO_EXEC_PSP_ENCRYPTED &&
         game->executable_selection == NK_ISO_EXEC_SELECTION_NONE
-            ? (nk_device_is_pc(nk_platform_host_kind(), nk_platform_device_form())
-                   ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
-                   : NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY_DEVICE))
+            ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
             : "";
     if (starting) {
         out->library_status = NK_UI_STR(ADAPTER_LIBRARY_STARTING);
@@ -8459,10 +8457,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player_ui_library_order(player, app, count);
         view = player_ui_library_view(player, count);
         /* The grid holds the user's games and ends with the add card, so it has
-           one slot more than games; the demos sit under it, under TEST THIS PC. */
+           one slot more than games; the demos sit under it, under TEST THIS DEVICE. */
         demo_count = player_ui_library_demo_count(player->titles, count);
         games = player->library_grid_count;
-        /* While finding, the box takes TEST THIS PC's room, and the grid is the
+        /* While finding, the box takes TEST THIS DEVICE's room, and the grid is the
            matches alone, without the add card. */
         const NkAdhocStatusReport *online = player->find_open ? NULL
             : nk_adhoc_counts_now(app->online_counts, SDL_GetTicks());

@@ -4930,7 +4930,7 @@ int main(int argc, char **argv) {
         for label, answer, reason in (
             ("a stop", stops, "codegen: ANALYZER_X: it stops"),
             ("a named refusal", None, "relocations cannot be translated: synthetic"),
-            ("no memory left", MemoryError(), "translating it took more memory than this computer has"),
+            ("no memory left", MemoryError(), "translating it took more memory than this device has"),
         ):
             with self.subTest(label), contextlib.redirect_stderr(io.StringIO()) as log:
                 with patch.object(codegen, "translate_runtime_module",

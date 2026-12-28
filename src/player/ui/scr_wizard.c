@@ -327,8 +327,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             tone = theme->error;
         }
         if (model->extracting && model->converting_package) {
-            note = pc ? NK_UI_STR(WIZARD_DISC_CONVERTING_NOTE)
-                      : NK_UI_STR(WIZARD_DISC_CONVERTING_NOTE_DEVICE);
+            note = NK_UI_STR(WIZARD_DISC_CONVERTING_NOTE);
         } else if (model->extracting) {
             note = NK_UI_STR(WIZARD_DISC_COPYING_NOTE);
         } else if (model->extraction_failed && model->extraction_error != NULL &&

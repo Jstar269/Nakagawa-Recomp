@@ -70,8 +70,8 @@ or tablet. Nothing is sent anywhere. The rule is `nk_device_form_from`, inline i
 is tested on every host (`shared-helpers-selftest`). Unknown keeps today's behaviour.
 
 Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`), picks the
-launcher's words ("this PC" on a desktop, "this device" elsewhere: `nk_device_is_pc`), and lets a handheld's own
-buttons lead the launcher's prompts until a key is pressed. What the host can do, such as build a game, never goes by
+launcher's layout, and lets a handheld's own buttons lead the launcher's prompts until a key is pressed. The words are
+the same everywhere: the launcher and the game call the machine "this device" (#4319). What the host can do, such as build a game, never goes by
 the form. The plan, one small change at a time:
 
 1. the Android launcher sets `NK_ANDROID_DEVICE_FORM=tv` from `UiModeManager` (leanback devices);

@@ -578,7 +578,7 @@ static struct {
 static uint32_t s_last_flip_vcount, s_last_flip_fb;
 static int s_have_flip;
 static uint64_t s_rate_vblanks[ACE_RATE_COUNT];
-static uint64_t s_limited_ns;       /* wall time of the windows judged PC LIMITED or GPU LIMITED */
+static uint64_t s_limited_ns;       /* wall time of the windows judged DEVICE LIMITED or GPU LIMITED */
 static uint64_t s_gpu_limited_ns;   /* of that, GPU LIMITED */
 static int s_ff_running;   /* ace_note_fast_forward: set by the scheduler, not by a run reset */
 static int s_online_room;   /* ace_online_room: set by the network code, not by a run reset */
@@ -926,7 +926,7 @@ void ace_feature_unavailable(AceFeature feature, const char *reason) {
     if (!g_ace_on || (unsigned)feature >= ACE_FEATURE_COUNT) return;
     if (s_unavailable[feature][0]) return;     /* named once */
     snprintf(s_unavailable[feature], sizeof(s_unavailable[feature]), "%s",
-             reason && reason[0] ? reason : "not available on this PC");
+             reason && reason[0] ? reason : "not available on this device");
     switch (feature) {
     case ACE_FEATURE_AF: s_eff.af = 0; break;
     case ACE_FEATURE_TEXT: s_eff.text = 0; break;
@@ -1629,8 +1629,6 @@ uint64_t ace_readout_behind_ns(const AceWindow *w) {
     return w->wall_ns > covered ? w->wall_ns - covered : 0u;
 }
 
-static int s_host_device;   /* the host is no PC */
-void ace_set_host_device(int device) { s_host_device = device != 0; }
 
 void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
     AceReadoutView v;
@@ -1650,8 +1648,7 @@ void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
         if (v.pc_limited) {
             v.speed_pct = (int)(100.0 * (double)(w->wall_ns - behind) / (double)w->wall_ns);
             const char *limit = v.gpu_limited ? NK_UI_STR(RUNTIME_READOUT_GPU_LIMITED)
-                                              : s_host_device ? NK_UI_STR(RUNTIME_READOUT_DEVICE_LIMITED)
-                                                              : NK_UI_STR(RUNTIME_READOUT_PC_LIMITED);
+                                              : NK_UI_STR(RUNTIME_READOUT_DEVICE_LIMITED);
             snprintf(v.text, sizeof(v.text), NK_UI_STR(RUNTIME_READOUT_LIMITED),
                      v.speed_pct, fps_shown, limit);
         } else {

@@ -2807,7 +2807,7 @@ jobs:
           log="$RUNNER_TEMP/pspsdk-built-tests.log"
           "$RUNNER_TEMP/unicorn-venv/bin/python" -m unittest -v \
             tools.test_miss_seeds.SymbolSeedTests.test_a_pspsdk_built_image \
-            tools.test_codegen_pairs.RoutinePairTests 2>&1 | tee "$log"
+            tools.test_miss_seeds.PspsdkRoutineTests 2>&1 | tee "$log"
           tail -n 1 "$log" | grep -qx 'OK'
 
   linux_gcc16:

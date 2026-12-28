@@ -12810,7 +12810,7 @@ class NativePlayerUiTests(unittest.TestCase):
                          ["Not checked yet|", "Checking…|", "Not checked yet|"])
 
     def test_next_ui_online_check_connects_to_the_chosen_server_and_sends_nothing(self) -> None:
-        """#4759: Online play's line connects to the server its card named, here one on this PC,
+        """#4759: Online play's line connects to the server its card named, here one on this device,
         and closes: the server reads no login and no other byte. A server that does not answer
         has its own sentence. A server the card did not name is not contacted."""
         listeners = [socket.create_server(("127.0.0.1", 0)) for _ in range(2)]
@@ -15191,7 +15191,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_problem_report_page_previews_then_writes_one_local_bundle(self) -> None:
         """#1849: the Problem report page lists every file with a size, Create writes the
-        ZIP on this PC, and the page then shows where it went. The installed CLI has
+        ZIP on this device, and the page then shows where it went. The installed CLI has
         no Git metadata, so the source commit must come from the running player (#4316)."""
         # The GPU probe in the report tool takes up to ~10 s on a hosted runner, so the waits are long.
         # The report tool refuses a data folder inside the repository, where the
@@ -19248,7 +19248,7 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(self.screens({"frames": frames})[-2:],
                              [self.LIBRARY_VIEW, self.LEAVE_VIEW],
                              "the library itself: the next Back asks to leave (#5343)")
-        with self.subTest("a build for this PC"):
+        with self.subTest("a build for this device"):
             frames = run("pc")
             self.assertIn("building_package", [frame["view"] for frame in frames])
             self.assertNotIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
@@ -19369,7 +19369,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
 
     def test_a_build_that_starts_first_leaves_the_android_dialog_its_game(self) -> None:
-        """#5427: the build for Android has ended and another game's build for this PC starts, as
+        """#5427: the build for Android has ended and another game's build for this device starts, as
         the queue's next one does, between Back to build and the next frame. The dialog is still
         the one of the game that was built for Android.
         Failing before: the dialog of the game whose build had just started opened."""
@@ -19545,11 +19545,11 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]), "the picked file went to the job")
 
     def test_a_handheld_is_a_device_and_its_buttons_lead(self) -> None:
-        """#5109: on a Steam Deck (SteamDeck=1, which Steam sets) a game's page says "this device",
-        and with no input yet its prompts name the controller's buttons; a key goes back to the
-        keyboard's. Another PC reads as before.
+        """#5109: on a Steam Deck (SteamDeck=1, which Steam sets), with no input yet, the prompts of
+        a game's page name the controller's buttons; a key goes back to the keyboard's. Every host
+        calls the machine "this device" (#4319).
         Failing before: both said "this PC" and began with the keyboard's prompts."""
-        for deck, word in (("1", "device"), ("0", "PC")):
+        for deck in ("1", "0"):
             with self.subTest(steam_deck=deck):
                 with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
                     session = Path(tmp) / "session.txt"
@@ -19562,7 +19562,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 output = str(run["stdout"])
                 draws = [" ".join(line.split())
                          for line in re.findall(r"title_draw running=\d (.*)", output)]
-                self.assertIn(f"Built for this {word} and ready to play.", draws[-1])
+                self.assertIn("Built for this device and ready to play.", draws[-1])
                 prompts = re.findall(r"page_prompts (\d+)", output)
                 letters, keycaps = "1", "3"  # NK_UI_PROMPT_LETTERS_A_SOUTH and NK_UI_PROMPT_KEYCAPS
                 self.assertEqual(prompts[-1], keycaps, "the key pressed decides the prompts")
@@ -23402,7 +23402,7 @@ class FirstRunRouteTests(unittest.TestCase):
             # Found, then the launch route's own check: no runtime in the scratch root.
             self.assertEqual(found.returncode, 3, found.stdout + found.stderr)
             self.assertIn("PLAY NOW is unavailable", found.stderr)
-            self.assertIn("is not built for this PC yet", found.stderr)
+            self.assertIn("is not built for this device yet", found.stderr)
 
             by_image = self.run_route(scratch, [*base, "--launch-title=ULUS10002:" + "C" * 40])
             self.assertEqual(by_image.returncode, 3, by_image.stdout + by_image.stderr)

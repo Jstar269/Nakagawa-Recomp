@@ -6727,7 +6727,7 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     {
         static const char fix[] =
             "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
-            "this computer's own disk, such as a new folder in your Documents.";
+            "this device's own disk, such as a new folder in your Documents.";
         static const char profile[] = "/synthetic/profile-of-the-player";
         char reason[1200];
         char folder[640];
@@ -36217,15 +36217,12 @@ static void test_setup_text_by_host(void) {
         NkHostKind host = hosts[i];
         PlayerPsnPackage package = {0};
         PlayerPreflightCheck check = {0};
-        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_DEVICE_UNKNOWN, NK_ERROR_IO),
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_IO),
             NK_UI_EN_WIZARD_STORAGE_IO, NK_UI_EN_WIZARD_STORAGE_IO_DEVICE);
-        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_DEVICE_UNKNOWN, NK_ERROR_OUT_OF_MEMORY),
-            "[STAGE_MEMORY] The computer ran out of memory while setting up the game. "
-            "Close other programs and try again.",
+        /* #4319: every system calls it this device. */
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_OUT_OF_MEMORY),
+            "[STAGE_MEMORY] This device ran out of memory during setup. Close other apps and try again.",
             "[STAGE_MEMORY] This device ran out of memory during setup. Close other apps and try again.");
-        /* #5109: a handheld is called a device on every system. */
-        ok &= strcmp(player_stage_extraction_text(host, NK_DEVICE_HANDHELD, NK_ERROR_OUT_OF_MEMORY),
-                     NK_UI_EN_WIZARD_MEMORY_DEVICE) == 0;
 
         strcpy(check.code, "RUNTIME_PACKAGE");
         check.status = PREFLIGHT_MISSING;
@@ -36254,13 +36251,11 @@ static void test_setup_text_by_host(void) {
         package.homebrew = true;
         player_app_psn_conversion_begin_for_host(app, &package, host);
         snprintf(desktop_text, sizeof(desktop_text), NK_UI_EN_WIZARD_HOMEBREW_FORMAT, "Sample");
-        snprintf(phone_text, sizeof(phone_text), NK_UI_EN_WIZARD_HOMEBREW_DEVICE_FORMAT, "Sample");
-        ok &= setup_text_matches(host, app->wizard.status_message, desktop_text, phone_text);
+        ok &= setup_text_matches(host, app->wizard.status_message, desktop_text, desktop_text);
         package.homebrew = false;
         player_app_psn_conversion_begin_for_host(app, &package, host);
         snprintf(desktop_text, sizeof(desktop_text), NK_UI_EN_WIZARD_PSN_FORMAT, "Sample", "TEST00001");
-        snprintf(phone_text, sizeof(phone_text), NK_UI_EN_WIZARD_PSN_DEVICE_FORMAT, "Sample", "TEST00001");
-        ok &= setup_text_matches(host, app->wizard.status_message, desktop_text, phone_text);
+        ok &= setup_text_matches(host, app->wizard.status_message, desktop_text, desktop_text);
     }
     free(app);
     assert(ok);
@@ -60073,26 +60068,21 @@ static int run_player_state_test(int argc, char **argv) {
         assert(psp_app->wizard.font_own_count == 0);
 
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots, 2) == false);
-        assert(strstr(psp_app->wizard.font_message, "No PSP fonts were found on this PC's drives. "
+        assert(strstr(psp_app->wizard.font_message, "No PSP fonts were found on this device's drives. "
                                                     "Connect your PSP by USB") != NULL);
         assert(psp_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
-        /* #4034: Android cannot see a PSP connected by USB, so its words name no PC and no USB
-           and send the user to Choose font files; every PC keeps the USB route. */
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "this device") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "Choose font files") !=
-               NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "PC") == NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "USB") == NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_WINDOWS, NK_DEVICE_UNKNOWN), "by USB") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_LINUX, NK_DEVICE_UNKNOWN), "by USB") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_MACOS, NK_DEVICE_UNKNOWN), "by USB") != NULL);
-        /* #5109: a handheld still looks for a PSP by USB, but it is not called a PC. */
-        const char *deck = player_psp_fonts_not_found_text(NK_HOST_LINUX, NK_DEVICE_HANDHELD);
-        assert(strstr(deck, "this device's drives") != NULL && strstr(deck, "by USB") != NULL &&
-               strstr(deck, "PC") == NULL);
+        /* #4034: Android cannot see a PSP connected by USB, so its words name no USB and
+           send the user to Choose font files; every other system keeps the USB route. */
+        const char *phone = player_psp_fonts_not_found_text(NK_HOST_ANDROID);
+        assert(strstr(phone, "this device") != NULL && strstr(phone, "Choose font files") != NULL);
+        assert(strstr(phone, "PC") == NULL && strstr(phone, "USB") == NULL);
+        static const NkHostKind usb[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_MACOS};
+        for (size_t i = 0u; i < sizeof(usb) / sizeof(usb[0]); ++i) {
+            const char *words = player_psp_fonts_not_found_text(usb[i]);
+            assert(strstr(words, "this device's drives") != NULL && strstr(words, "by USB") != NULL);
+        }
         assert(strcmp(psp_app->wizard.font_message,
-                      player_psp_fonts_not_found_text(nk_platform_host_kind(),
-                                                      nk_platform_device_form())) == 0);
+                      player_psp_fonts_not_found_text(nk_platform_host_kind())) == 0);
 
         /* The message names the storage and the drive's own name, never the folder's path: a
            Linux mount point such as /media/<user>/<drive> holds the user's name (#1630). */

@@ -224,9 +224,7 @@ void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePac
 /* The package card's sentence for each package state (#1297). */
 static const char *package_state_text(const PlayerUiTitleModel *model) {
     switch (model->title->package_state) {
-        case PLAYER_UI_PACKAGE_READY:
-            return nk_device_is_pc(model->host, model->form) ? NK_UI_STR(TITLE_PACKAGE_READY)
-                                                             : NK_UI_STR(TITLE_PACKAGE_READY_DEVICE);
+        case PLAYER_UI_PACKAGE_READY: return NK_UI_STR(TITLE_PACKAGE_READY);
         case PLAYER_UI_PACKAGE_CHECKING: return NK_UI_STR(TITLE_PACKAGE_CHECKING);
         case PLAYER_UI_PACKAGE_BUILDING: return NK_UI_STR(TITLE_PACKAGE_BUILDING);
         case PLAYER_UI_PACKAGE_CHECK_FAILED: return NK_UI_STR(TITLE_PACKAGE_CHECK_FAILED);

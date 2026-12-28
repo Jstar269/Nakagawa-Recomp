@@ -2154,7 +2154,7 @@ _NATIVE_SERIAL_GATES = {
         "python tools/ppmdiff.py --threshold 3 build/verify/snap build/verify/gold",
     "Run the analysis IR module gate on the showcase PRXs":
         "run: python -m unittest -v tools.test_analysis_ir.AnalysisIrModuleGateTests",
-    "Run the PSPSDK-built symbol and routine tests": "tools.test_codegen_pairs.RoutinePairTests",
+    "Run the PSPSDK-built symbol and routine tests": "tools.test_miss_seeds.PspsdkRoutineTests",
 }
 # Steps every part repeats: the toolchain and library setup and the build directory.
 _NATIVE_EVERY_PART = (
@@ -7506,7 +7506,7 @@ class StaticAnalysisWiringTests(unittest.TestCase):
             }
             make() {
               echo 'mkdir -p out'
-              echo 'gcc -O0 -DSR_SDL3VK -c src/rt/hle.c -o out/hle.o'
+              echo 'gcc -O0 -DSR_SDL3VK -c src/rt/sched.c -o out/sched.o'
               echo 'gcc -O0 -c src/core/nk_adhoc_net.c -o out/net.o'
               echo 'gcc -O0 -c src/ui/backend/nk_ui_vk.c -o out/vk.o'
               echo 'gcc -O2 -c src/rt/atrac3p/libavcodec/atrac.c -o out/atrac.o'
@@ -7519,7 +7519,7 @@ class StaticAnalysisWiringTests(unittest.TestCase):
                   "output": f"CMakeFiles/{target}.dir/{name}.o"}
                  for target, name in (("test_nk_ui_core", files[2]), ("test_ui", "src/ui/test_only.c"))]
         for label, entries, own in (
-            ("every folder", listed, [*files[:3], "src/rt/hle.c", "src/core/nk_adhoc_net.c",
+            ("every folder", listed, [*files[:3], "src/rt/sched.c", "src/core/nk_adhoc_net.c",
                                       "src/ui/backend/nk_ui_vk.c", "planted.c"]),
             ("no launcher source", listed[:1] + listed[2:], None),
         ):

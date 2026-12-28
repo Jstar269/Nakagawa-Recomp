@@ -463,7 +463,7 @@ def _program_refusal(name: str, path: Path | str) -> str | None:
         with contextlib.redirect_stderr(said):
             translated = codegen.translate_runtime_module(0, str(path))
     except MemoryError:
-        return "translating it took more memory than this computer has"
+        return "translating it took more memory than this device has"
     except (IndexError, OSError, RuntimeError, ValueError, struct.error) as exc:
         return str(exc) or type(exc).__name__
     if isinstance(translated, int):

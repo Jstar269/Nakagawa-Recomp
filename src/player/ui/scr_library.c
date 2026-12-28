@@ -3,7 +3,7 @@
 
 /* Library: top bar, the LIBRARY heading with its count, a grid of game cards
    ending in the add card (or, with no games yet, the card that starts the setup
-   wizard), the TEST THIS PC row with the demos that come with Nakagawa, and the
+   wizard), the TEST THIS DEVICE row with the demos that come with Nakagawa, and the
    prompt bar, over the launcher waves. Sizes and colours come from the design
    system (nk_ui_theme.h, docs/PLAYER_UI_DESIGN.md). */
 
@@ -68,7 +68,7 @@
 #define LIBRARY_ID_REBUILD LIBRARY_ID(0x000008u)
 #define LIBRARY_ID_REBUILD_TEXT LIBRARY_ID(0x000009u)
 
-/* One row of the TEST THIS PC section: the section's name and one line about it
+/* One row of the TEST THIS DEVICE section: the section's name and one line about it
    in the first column, then a compact card per demo, each one grid column wide.
    72 px at the design text size; library_demo_row_height grows it with the text. */
 #define LIBRARY_DEMO_ROW_HEIGHT 72.0f
@@ -87,7 +87,7 @@
 #define LIBRARY_NOTICE_ROW_HEIGHT (44.0f + NK_UI_SPACE_4)
 
 /* The library's side margin. Past LIBRARY_MAX_WIDTH of content the margins
-   grow, so a wide window centres the heading, the grid and TEST THIS PC in one
+   grow, so a wide window centres the heading, the grid and TEST THIS DEVICE in one
    column, as Settings centres its cards, instead of leaving them at the left
    edge with the rest of the window empty. */
 #define LIBRARY_MAX_WIDTH 1600.0f
@@ -167,7 +167,7 @@ static size_t library_columns(float width, float text_scale, float minimum) {
     return columns;
 }
 
-/* Demo cards per TEST THIS PC row: the first column holds the section's name. */
+/* Demo cards per TEST THIS DEVICE row: the first column holds the section's name. */
 static size_t library_demos_per_row(size_t columns) {
     return columns > 1u ? columns - 1u : 1u;
 }
@@ -185,7 +185,7 @@ static float library_demos_height(size_t demo_count, size_t columns, float text_
            (float)(rows - 1u) * NK_UI_TILE_ROW_GAP;
 }
 
-/* Cards that fit the grid under the heading, with TEST THIS PC under it, or
+/* Cards that fit the grid under the heading, with TEST THIS DEVICE under it, or
    with the find box over it. */
 size_t player_ui_library_grid_size(float logical_width, float logical_height, bool finding,
                                    size_t demo_count, float text_scale, bool compact,
@@ -491,7 +491,7 @@ static float library_empty_card_height(NkUi *ui, float card_width,
 }
 
 /* The empty library: one card that says what to do, with the one action. It
-   leaves out its icon when `room`, its height above TEST THIS PC, is too low for it. */
+   leaves out its icon when `room`, its height above TEST THIS DEVICE, is too low for it. */
 static PlayerUiAction library_empty(NkUi *ui, float content_width, float room,
                                     const PlayerUiLibraryModel *model) {
     const bool pc = player_ui_host_is_pc(model->host);
@@ -669,7 +669,7 @@ static bool library_demo_card(NkUi *ui, NkUiId id, const PlayerUiTitle *title, f
     return activated;
 }
 
-/* TEST THIS PC: the demos that come with Nakagawa, apart from the user's own
+/* TEST THIS DEVICE: the demos that come with Nakagawa, apart from the user's own
    games. Each opens its title page, where it plays like any other title. */
 static PlayerUiAction library_demos(NkUi *ui, const PlayerUiLibraryModel *model,
                                     float width, size_t columns) {
@@ -706,13 +706,10 @@ static PlayerUiAction library_demos(NkUi *ui, const PlayerUiLibraryModel *model,
             if (nk_ui_begin_container(ui, LIBRARY_ID_DEMOS_LABEL, &label, NULL)) {
                 NkUiTextStyle lead = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                 if (nk_ui_bar_status(ui)->compact) {
-                    nk_ui_text_role(ui, LIBRARY_ID_DEMOS_EYEBROW, NK_UI_STR(LIBRARY_DEMOS_HEADING_DEVICE),
+                    nk_ui_text_role(ui, LIBRARY_ID_DEMOS_EYEBROW, NK_UI_STR(LIBRARY_DEMOS_HEADING),
                                     NK_UI_TYPE_TILE_TITLE, theme->paper);
                 } else {
-                    nk_ui_eyebrow(ui, LIBRARY_ID_DEMOS_EYEBROW,
-                                  nk_device_is_pc(model->host, model->form)
-                                      ? NK_UI_STR(LIBRARY_DEMOS_HEADING)
-                                      : NK_UI_STR(LIBRARY_DEMOS_HEADING_DEVICE));
+                    nk_ui_eyebrow(ui, LIBRARY_ID_DEMOS_EYEBROW, NK_UI_STR(LIBRARY_DEMOS_HEADING));
                     nk_ui_text(ui, LIBRARY_ID_DEMOS_LEAD,
                                nk_ui_text_clamp(ui,
                                                 NK_UI_STR(LIBRARY_DEMOS_HELP),
@@ -844,7 +841,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     gutter = library_gutter(width);
     /* The user's own games fill the grid; the demos that come with Nakagawa sit
-       apart, under TEST THIS PC. */
+       apart, under TEST THIS DEVICE. */
     demo_count = model->titles != NULL
         ? player_ui_library_demo_count(model->titles, model->title_count) : 0u;
     game_count = player_ui_library_grid_count(model);
@@ -1101,7 +1098,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                                                               width - 2.0f * gutter, 1),
                        &text);
         } else if (!has_games) {
-            /* Room for the card under the heading, above TEST THIS PC. */
+            /* Room for the card under the heading, above TEST THIS DEVICE. */
             float room = height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT -
                          NK_UI_BODY_PAD_TOP - NK_UI_BODY_PAD_BOTTOM -
                          library_heading_row_height(nk_ui_text_scale(ui)) - NK_UI_SPACE_4 -

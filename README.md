@@ -14,7 +14,7 @@
 
 [![Latest release](https://img.shields.io/github/v/release/Jstar269/Nakagawa-Recomp?style=flat&label=release&labelColor=1c2430&color=2f6fdb)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
 [![Downloads](https://img.shields.io/github/downloads/Jstar269/Nakagawa-Recomp/total?style=flat&label=downloads&labelColor=1c2430&color=2f6fdb)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
-[![Stars on GitHub](https://img.shields.io/github/stars/Jstar269/Nakagawa-Recomp?style=flat&label=stars&labelColor=1c2430&color=2f6fdb)](https://github.com/Jstar269/Nakagawa-Recomp/stargazers)
+[![Stars on GitHub](https://img.shields.io/github/stars/Jstar269/Nakagawa-Recomp?style=flat&label=stars&labelColor=1c2430&color=2f6fdb)](https://github.com/Jstar269/Nakagawa-Recomp)
 [![Tests on main](https://img.shields.io/github/actions/workflow/status/Jstar269/Nakagawa-Recomp/ci.yml?branch=main&style=flat&label=tests&labelColor=1c2430)](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2f6fdb?style=flat&labelColor=1c2430)](LICENSE)
 [![Platform: Windows 11 · Linux and Android (Experimental)](https://img.shields.io/badge/platform-Windows%2011%20%C2%B7%20Linux%20and%20Android%20%28Experimental%29-2f6fdb?style=flat&labelColor=1c2430)](docs/SETUP.md)
@@ -38,7 +38,7 @@
 - **Loading speed.** Games are compiled before you play, and an optional setting fast-forwards silent disc loads.
   Experimental, and not measured yet ([the setting](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 
-You choose how a game plays. Every game starts in Authentic
+You choose how a game plays. It plays in Authentic until you pick another mode
 ([play modes](docs/ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace)):
 
 - **Authentic:** The original game, as close to a real PSP as possible.
@@ -83,7 +83,8 @@ typing `https://github.com/Jstar269/Nakagawa-Recomp` there yourself, and you add
 ([where Nakagawa is published](docs/PUBLISHING.md)). The app's signing certificate has this SHA-256 fingerprint:
 `F1:C6:F0:FA:A5:4A:F8:A3:6B:35:4E:C9:33:11:21:AD:6D:E0:3C:4D:7B:5F:84:03:DA:47:E3:18:15:AB:F3:8C`.
 
-No game at hand? The library's **Test this PC** row has two demos that need no game files:
+No game at hand? The library's **Test this device** row (**Test this PC** in v0.1.0) has two
+demos that need no game files:
 
 <div align="center">
 
@@ -95,7 +96,7 @@ No game at hand? The library's **Test this PC** row has two demos that need no g
 
 ## How it works
 
-Nakagawa translates a game's MIPS code into C ahead of time and compiles it, with a runtime, into a native Windows
+Nakagawa translates a game's MIPS code into C ahead of time and compiles it, with a runtime, into a native
 program. Like an emulator, the runtime re-creates the PSP's system software, graphics and sound, and a small
 interpreter runs valid code that wasn't translated, inside code the analyzer found.
 

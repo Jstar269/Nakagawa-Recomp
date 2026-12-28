@@ -33,6 +33,7 @@ import analyze  # noqa: E402
 import codegen  # noqa: E402
 import miss_seeds  # noqa: E402
 from test_codegen_entry_semantics import _synthetic_elf  # noqa: E402
+import test_codegen_pairs  # noqa: E402
 from test_codegen_pairs import pspsdk_build  # noqa: E402
 
 ENTRY = 0x00010000
@@ -1924,6 +1925,20 @@ class EndToEndTests(_Fixture):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertIn("RESULT v0=42", second.stdout)
         self.assertNotIn("SEMANTIC_BOUNDARY", second.stderr)
+
+
+class PspsdkRoutineTests(unittest.TestCase):
+    """The routine pairs of test_codegen_pairs, for the CI part that has PSPDEV and Unicorn (#3913).
+
+    A workflow may name only a test file that has a record of its own, as this one has."""
+
+    @unittest.skipUnless(test_codegen_pairs.unicorn, "NOT_RUN: the unicorn Python package is not installed")
+    def test_the_routine_pairs(self):
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(test_codegen_pairs.RoutinePairTests)
+        result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(suite)
+        self.assertTrue(result.testsRun and result.wasSuccessful(), "see the routine pairs above")
+        if result.skipped:
+            self.skipTest(result.skipped[0][1])
 
 
 if __name__ == "__main__":

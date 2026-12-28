@@ -60,7 +60,7 @@ BLUE = "labelColor=1c2430&color=2f6fdb"
 LIVE_STATUS = (
     ("Latest release", f"{SHIELDS}/github/v/release/{REPO}?style=flat&label=release&{BLUE}", RELEASES),
     ("Downloads", f"{SHIELDS}/github/downloads/{REPO}/total?style=flat&label=downloads&{BLUE}", RELEASES),
-    ("Stars on GitHub", f"{SHIELDS}/github/stars/{REPO}?style=flat&label=stars&{BLUE}", f"{GITHUB}/stargazers"),
+    ("Stars on GitHub", f"{SHIELDS}/github/stars/{REPO}?style=flat&label=stars&{BLUE}", GITHUB),
     ("Tests on main", f"{SHIELDS}/github/actions/workflow/status/{REPO}/ci.yml"
                       "?branch=main&style=flat&label=tests&labelColor=1c2430", CI),
 )

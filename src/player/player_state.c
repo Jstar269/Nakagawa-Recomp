@@ -14122,7 +14122,7 @@ bool player_render_notice_text(NkRenderFallback fallback, const char **heading,
     switch (fallback) {
         case NK_RENDER_FALLBACK_GDI_PRESENTER:
             h = "Drawn in software";
-            t = "Vulkan did not start on this PC, so this game is drawn in software and shown "
+            t = "Vulkan did not start on this device, so this game is drawn in software and shown "
                 "in a basic Windows window. The Internal resolution setting has no effect, and "
                 "the game may run slower. Updating the graphics driver may help.";
             break;
@@ -16864,10 +16864,8 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                  "A package build you cancelled has not stopped yet, so it may still be "
                  "using the build tools. Wait a moment, then try again. If it does not "
                  "stop, end process %d in your system's task manager or restart the "
-                 "%s, then remove the build tools.",
-                 app->build_session.process.process_id,
-                 nk_device_is_pc(nk_platform_host_kind(), nk_platform_device_form()) ? "computer"
-                                                                                     : "device");
+                 "device, then remove the build tools.",
+                 app->build_session.process.process_id);
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use", why,
                              "Back to settings", VIEW_SETTINGS);
         return;
@@ -27937,13 +27935,11 @@ void player_app_psn_conversion_begin_for_host(PlayerApp *app, const PlayerPsnPac
         if (written < 0) app->wizard.extraction_current_file[0] = '\0';
         if (package->homebrew) {
             written = snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                               host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_HOMEBREW_DEVICE_FORMAT)
-                                                       : NK_UI_STR(WIZARD_HOMEBREW_FORMAT),
+                               NK_UI_STR(WIZARD_HOMEBREW_FORMAT),
                                package->title[0] ? package->title : "the homebrew");
         } else {
             written = snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                               host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_PSN_DEVICE_FORMAT)
-                                                       : NK_UI_STR(WIZARD_PSN_FORMAT),
+                               NK_UI_STR(WIZARD_PSN_FORMAT),
                                package->title[0] ? package->title : "the game", package->disc_id);
         }
     }
@@ -29226,17 +29222,13 @@ static void psp_font_source_words(const char *folder, char *out, size_t out_size
     }
 }
 
-const char *player_psp_fonts_not_found_text(NkHostKind host, NkDeviceForm form) {
+const char *player_psp_fonts_not_found_text(NkHostKind host) {
     if (host == NK_HOST_ANDROID) {
         return "No PSP fonts were found on this device. Copy the .pgf files from flash0:/font "
                "on your PSP to this device as docs/SETUP.md, \"Copying the fonts from your "
                "PSP\", describes, then pick them with Choose font files.";
     }
-    if (!nk_device_is_pc(host, form)) {
-        return "No PSP fonts were found on this device's drives. Connect your PSP by USB as "
-               "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.";
-    }
-    return "No PSP fonts were found on this PC's drives. Connect your PSP by USB as "
+    return "No PSP fonts were found on this device's drives. Connect your PSP by USB as "
            "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.";
 }
 
@@ -29253,8 +29245,7 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
                           : nk_font_find_psp_folder(folder, sizeof(folder));
     if (found <= 0) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
-                 player_psp_fonts_not_found_text(nk_platform_host_kind(),
-                                                 nk_platform_device_form()));
+                 player_psp_fonts_not_found_text(nk_platform_host_kind()));
         app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
         player_app_refresh_font_status(app);
         return false;
@@ -32284,7 +32275,7 @@ void player_app_end_build_awake(PlayerApp *app) {
     if (!app || !app->build_awake) return;
     app->build_awake = false;
     if (app->build_awake_request != NK_AWAKE_NO && player_keep_awake(false) != NK_AWAKE_NO)
-        fprintf(stderr, "[PLAYER] The request to keep this PC awake could not be taken back.\n");
+        fprintf(stderr, "[PLAYER] The request to keep this device awake could not be taken back.\n");
     app->build_awake_request = NK_AWAKE_NO;
 }
 
@@ -32301,7 +32292,7 @@ void player_app_update_build_awake(PlayerApp *app) {
     app->build_awake_request = player_keep_awake(true);
     if (app->build_awake_request == NK_AWAKE_NO && !app->build_awake_refusal_said) {
         app->build_awake_refusal_said = true;
-        fprintf(stderr, "[PLAYER] This PC could not be kept awake; it may sleep during the build.\n");
+        fprintf(stderr, "[PLAYER] This device could not be kept awake; it may sleep during the build.\n");
     }
 }
 

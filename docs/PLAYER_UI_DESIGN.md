@@ -43,7 +43,7 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 - **No key-file UI anywhere.** The player decrypts the user's own disc with built-in tables (#1494) and reads no key
   file. No screen, step, setting, dialog or path row asks for, finds or names a key file. A disc whose program
   is encrypted gets the plain note the host supplies ("Nakagawa decrypts this game's program from your own disc, on
-  this PC"), and one it can't decrypt gets the named reason.
+  this device"), and one it can't decrypt gets the named reason.
 
 ## Tokens
 
@@ -567,7 +567,7 @@ Start or F1, the menu prompt, opens it too); `LIBRARY` in `DISPLAY` with the cou
 (small PREVIOUS and NEXT buttons around "PAGE 1 OF 2") on the right of that row when the grid spans pages; the card
 grid of the user's games, ending with the add card ("Add a disc image you own", "Choose a disc image"); prompt bar with MOVE, OPEN and
 SETTINGS and no corner text. Past 1600 px of content the side margins grow, so a wide window centres the heading,
-the grid and TEST THIS PC in one column, as Settings centres its cards. The first card, never the pager, has the first
+the grid and TEST THIS DEVICE in one column, as Settings centres its cards. The first card, never the pager, has the first
 focus, and it gets the focus again when PREVIOUS or NEXT turns off on the first or last page. After Remove from
 library the focus is on the card that took the removed one's place in the grid as shown; in the find box, on the match
 before it when it was the last one, and on DONE when none is left (#5914). Page Down and Page Up, the pad's
@@ -579,7 +579,7 @@ and Recently added (the last added first). The sort is saved as `library_sort`, 
 first page.
 
 FIND, beside it, opens the find box; so do the screen's Options action (the pad's west button, Space) and, from a
-hardware keyboard, "/" or Ctrl+F. The box takes TEST THIS PC's room: a field showing what is typed ("Type a name or
+hardware keyboard, "/" or Ctrl+F. The box takes TEST THIS DEVICE's room: a field showing what is typed ("Type a name or
 disc ID" until then) and, 4 px under it, the player's shared on-screen keyboard (`src/player/ui/ui_keyboard.c`, the
 nickname editor's too). Its keys are small controls (34 px at 100% text) in rows 4 px apart, the last 8 px below
 the others: digits, three QWERTY rows with `'`, `,`, `.` and `-`, a row of symbols, and SHIFT, SPACE, DELETE, PASTE,
@@ -605,11 +605,11 @@ as you type, with an on-screen keyboard for controllers, and Esc or B clears and
 would collide with the letter shortcuts, so "/" and Ctrl+F open it from a hardware keyboard and every letter shortcut stays (#1742). A library holds up to 4096 games; only the page shown reads
 its disc icons and checks its packages, so a page of a large library costs what a small library does. Empty library: one centred 640 px card (wider with larger text, up to 960 px) with a disc icon, `TITLE` "Add your first game", a `BODY`
 line, the primary START SETUP WIZARD button (the default focus), CHOOSE A DISC IMAGE, and a caption about dropping a
-disc image onto the window. On a device that is not a desktop computer (`nk_device_is_pc`: Android, or a Steam Deck) the
-card, TEST THIS DEVICE, the setup wizard and the title page say "this device" instead of "this PC". Android's window
+disc image onto the window. Every page calls the machine it runs on "this device", on a desktop as on a phone (#4319);
+"a computer" is another one, where a game is built. Android's window
 takes no dropped file (`player_ui_host_is_pc`), so there neither the card nor the wizard mentions dropping one.
 
-TEST THIS PC: the demos that come with Nakagawa (the showcase packages beside the player) never join the grid. They
+TEST THIS DEVICE: the demos that come with Nakagawa (the showcase packages beside the player) never join the grid. They
 sit in their own row under it, or under the empty-library card while the user has no games, so the setup wizard is
 offered on a first start even when the demos are there. The row's first grid column holds the `EYEBROW` "TEST THIS
 PC" and one `CAPTION` line ("Play a demo that comes with Nakagawa to check graphics, sound and controls."); each
@@ -681,7 +681,7 @@ builds. A game nothing is known about (no record, no words, no tier) has no card
 line right under the action row says "No test results yet. This game may not start.", except while the game runs
 (#4320). The card's eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
 and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a result without a tier). Below it come
-one or two plain sentences on what to expect on this PC in `BODY_S` `paper`, then the known issues in `muted`
+one or two plain sentences on what to expect on this device in `BODY_S` `paper`, then the known issues in `muted`
 when there are any. The tier comes from the title's own player record, or else from its `docs/COMPATIBILITY.md`
 status word through the table in [Status words](COMPATIBILITY.md#status-words). The status word itself describes
 the project's test route and read as a claim about the user's game (#1297), so only developer mode names it, in a
@@ -822,7 +822,7 @@ MOVE, SELECT, CANCEL.
 
 SAVES on the title page opens a flow card, 640 px wide, over it (#1883). The eyebrow is SAVES with an
 `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Its saves and game data take
-*size*. Backups are copies kept on this PC.", or, with nothing saved yet, "No saves yet. Add a save copies one in
+*size*. Backups are copies kept on this device.", or, with nothing saved yet, "No saves yet. Add a save copies one in
 from a folder you pick." One row of buttons follows, wrapping at a larger text size: BACK UP SAVES (`PRIMARY`, off
 with no saves), ADD A SAVE, OPEN SAVE FOLDER on desktop and BACK. Android keeps saves in app-private
 storage, so it omits OPEN SAVE FOLDER and instead offers COPY TO A FOLDER (off with no saves).
@@ -963,10 +963,10 @@ too is not offered. A failure shows the error card "The save was not set aside".
 ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). The title page shows it only on
 Windows and Linux, the hosts that find Steam by themselves (`nk_steam_host_supported`); on Android and macOS it is
 not offered (#4002). It finds Steam and its accounts on
-this PC when it opens and writes nothing until ADD TO STEAM is chosen. The eyebrow is ADD TO STEAM with an
+this device when it opens and writes nothing until ADD TO STEAM is chosen. The eyebrow is ADD TO STEAM with an
 `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Adds a shortcut to your
 Steam library that starts this game directly, for Steam Input and Big Picture. Nakagawa changes only Steam's list
-of non-Steam games and shortcut artwork on this PC, after saving a copy of it, and downloads nothing." A box follows: STARTS in
+of non-Steam games and shortcut artwork on this device, after saving a copy of it, and downloads nothing." A box follows: STARTS in
 `LABEL_S` `muted` over the command in `DATA` (the program's file name and its launch options, such as
 `nakagawa_player.exe --launch-title=ULUS10041`), and, for a single account, STEAM ACCOUNT over its name. With
 several accounts, WHICH STEAM ACCOUNT? in `LABEL_S` `muted` heads a row of small buttons, one per account, named
@@ -1005,7 +1005,7 @@ BUILD FOR ANDROID (EXPERIMENTAL) on the title page, last in the action row, open
 [`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), the
 stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyebrow is BUILD FOR ANDROID
 (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Builds
-this game for the Nakagawa app on Android, here on this PC. You copy it to your phone yourself: Nakagawa sends nothing
+this game for the Nakagawa app on Android, here on this device. You copy it to your phone yourself: Nakagawa sends nothing
 anywhere. If its build tools are missing, it asks before downloading them; it never downloads the Android NDK. It is
 the original game; Enhanced and Ace aren't in it." (The build tools download is BUILD GAME's, behind its consent
 card, per build.) A box follows: NAKAGAWA APK
@@ -1274,7 +1274,7 @@ its badges drops that one first, because the player chose the mode and the game'
 caption names the mode and its parts and its Settings page has a live SPEED READOUT row; the launch notice (ENHANCED
 or ACE, top right, 3 s, a cut with Reduce motion) and the readout (top left) are chips on the 16 px safe area. When
 60 FPS logic falls behind with the HUD off, its red `60 FPS logic: <n>/60 - SLOWED` warning is a chip under the readout,
-never in the readout's corner. A second the host could not keep up with ends the readout in GPU LIMITED or PC LIMITED,
+never in the readout's corner. A second the host could not keep up with ends the readout in GPU LIMITED or DEVICE LIMITED,
 in `warning` (the rule is docs/ENHANCEMENT_CONTRACT.md section 10.3). The notice and the caption list the parts that
 are on, joined by middle dots. A list too long for one line wraps between its parts, never inside one, and never ends
 in an ellipsis: the notice takes up to twelve lines, eleven in a low window, each at most half the window wide (one
@@ -1547,7 +1547,7 @@ page was opened from.
 ### Developer log (built)
 
 F12 in developer mode opens one card under a top bar without tabs: a `warning` `▲ DEVELOPER MODE` eyebrow, the
-privacy line (on this PC only, paths as `%USERPROFILE%`), then the whole log in `DATA` on the ground colour, each line
+privacy line (on this device only, paths as `%USERPROFILE%`), then the whole log in `DATA` on the ground colour, each line
 cut to the card's width, in a box that scrolls: it opens on the newest lines and follows new ones while it shows the
 end, and the wheel, a drag, Page Up and Page Down (the pad's triggers; a page is the box less one line) scroll it.
 Under it, COPY, SAVE, LAYOUT INSPECTOR: OFF (or ON) and CLOSE (primary, focused first), with the last notice beside

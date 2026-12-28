@@ -640,7 +640,7 @@ class BundleTests(unittest.TestCase):
         plan = rb.build_plan(self.fx.inputs(), identity, ROOT, now=NOW, doctor=no_doctor,
                              gpu=lambda: ["game GPU"], memory=lambda: None)
         about = next(e for e in plan.entries if e.arcname == "about.txt").data.decode()
-        self.assertIn("your account name as <user> and this PC's\n", about)
+        self.assertIn("your account name as <user> and this device's\n", about)
         self.assertIn("name as <host>. Game files, saves, dumps, traces and keys", about)
         self.assertIn("Title name: ", about)
         self.assertIn("GPU and driver: <user> GPU\n", about)

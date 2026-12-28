@@ -4441,7 +4441,7 @@ static void player_update_open_release_page(PlayerApp *app) {
 
 /* ---- Problem report (#1849) -----------------------------------------------------------
    `python tools/nk_cli.py report --json` does the work: it redacts, leaves out game data
-   and writes a ZIP on this PC. The preview (no ZIP, no toolchain check) runs when the page
+   and writes a ZIP on this device. The preview (no ZIP, no toolchain check) runs when the page
    opens; Create runs the toolchain check, up to 90 s, so both run on a worker thread. */
 
 typedef struct {
@@ -7763,8 +7763,7 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
         return 0;
     }
 
-    snprintf(line, sizeof(line), "Building %s for this %s. This can take a while.", what,
-             nk_device_word(nk_platform_host_kind(), nk_platform_device_form()));
+    snprintf(line, sizeof(line), "Building %s for this device. This can take a while.", what);
     player_prepare_progress(base, line);
     if (!player_app_start_package_build(app, index)) {
         fprintf(stderr, "[PLAYER] The build did not start: %s\n",
@@ -8467,7 +8466,7 @@ static const PlayerExitCode k_player_exit_codes[] = {
     {0, "Done. A game that was started returns its own exit code instead, whatever it is."},
     {1, "The launcher window could not be created, a UI test failed, a --screenshot could not be saved, the manifest overlay could not be loaded, or a --stage-only, --prepare or --headless-launch run could not read, convert or inspect the disc image."},
     {2, "The command line, the data folder, the --launch-title name or the library entry was refused, staging needs a supported --iso, or the --prepare disc is not the one --expect-disc names."},
-    {3, "The game has no runtime prepared for this PC (build it in Nakagawa Recomp), or staging (--stage-only, --prepare, or --launch-now with --headless-launch) cannot set it up (not in the catalog, no profile, out of memory), or --prepare has no build tools it may use without asking."},
+    {3, "The game has no runtime prepared for this device (build it in Nakagawa Recomp), or staging (--stage-only, --prepare, or --launch-now with --headless-launch) cannot set it up (not in the catalog, no profile, out of memory), or --prepare has no build tools it may use without asking."},
     {4, "The game or the launcher could not start (a missing SDL3_ttf.dll included), an experimental profile could not be made, staging (--stage-only, --prepare, or --launch-now with --headless-launch) failed, or a --prepare build failed."},
     {5, "The game's window request was lost."},
     {6, "The game ended abnormally (a crash), or in staging (--stage-only, --prepare, or --launch-now with --headless-launch) the game's folder path is too long for the library record."},
@@ -9162,7 +9161,7 @@ static bool player_ach_badge_decodes(const uint8_t *bytes, size_t size, void *co
     return ok;
 }
 
-/* A badge picture this PC already holds: the cache file's bytes, answered as the server would
+/* A badge picture this device already holds: the cache file's bytes, answered as the server would
    (200), when they decode. A file that does not is removed, under the cache lock, and the
    request is sent instead. False sends the request. */
 static bool player_ach_job_cache_read(PlayerAchHttpJob *job, size_t *capacity) {
@@ -9225,7 +9224,7 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
         job->response_status = NK_ACH_HTTP_CLIENT_ERROR;
         goto finished;
     }
-    /* A badge this PC already keeps is not asked for again. */
+    /* A badge this device already keeps is not asked for again. */
     if (job->badge && player_ach_job_cache_read(job, &capacity)) goto finished;
     if (!send(&options, job->url, job->badge ? NK_ACH_BADGE_HOST : NK_ACH_HOST, method,
               job->content_type[0] ? job->content_type : NULL,
@@ -9573,7 +9572,7 @@ _Static_assert(sizeof(((PlayerApp *)0)->achievements_account) >= NK_ACH_DISPLAY_
 
 /* A new list (a game's rows, or none): the pictures it does not use leave their slots, so the
    next game's page has room for its own; they stay in the badge folder, and a page that wants
-   one again reads it from this PC. */
+   one again reads it from this device. */
 static void player_achievements_release_badges(PlayerRun *run) {
     bool released[PLAYER_ACH_BADGE_SLOTS];
     if (!player_ach_badges_release_unused(run->ach_badges, PLAYER_ACH_BADGE_SLOTS,
@@ -9638,7 +9637,7 @@ static void player_achievements_forget_badges(PlayerRun *run) {
     memset(run->ach_badges, 0, sizeof run->ach_badges);
 }
 
-/* Sign out: the badge pictures this PC keeps show which games the account played, so they go
+/* Sign out: the badge pictures this device keeps show which games the account played, so they go
    with the account. A cache write still on its way sees the epoch move and is not made. */
 static void player_achievements_clear_badge_cache(PlayerRun *run) {
     player_achievements_forget_badges(run);
@@ -9732,13 +9731,12 @@ static void player_achievements_save_queue_or_report(PlayerRun *run) {
         player_achievements_save_queue(run)) return;
     player_app_set_achievements_start_status(&run->app, NULL);
     snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
-             "The offline unlock queue could not be saved to this %s.",
-             nk_device_word(nk_platform_host_kind(), nk_platform_device_form()));
+             "The offline unlock queue could not be saved to this device.");
 }
 
 /* The user's Sign out, once the credential is gone: the session ends, the unlocks still
    waiting are discarded and the queue file is rewritten. The queue was that account's, and
-   nothing of a signed-out account stays on this PC. */
+   nothing of a signed-out account stays on this device. */
 static void player_achievements_end_account(PlayerRun *run, bool credential_removed) {
     if (!run) return;
     if (!credential_removed) {
@@ -10002,7 +10000,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
             case NK_ACH_EVENT_UNLOCKED: {
                 /* The title, its points and its badge name, one to a line
                    (nk_guest_memory_notification_unlock); the runtime's toast shows the badge
-                   when this PC keeps its picture. */
+                   when this device keeps its picture. */
                 char toast[NK_GUEST_MEMORY_NOTIFICATION_MAX];
                 snprintf(toast, sizeof toast, NK_GUEST_MEMORY_NOTIFICATION_UNLOCKED "%.*s\n%u\n%s",
                          player_utf8_fit(event->title, 140u), event->title,
@@ -11586,7 +11584,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
                 static const char parts_line[] =
                     "{\"stage\":\"compile\",\"status\":\"RUNNING\","
                     "\"message\":\"Compiling part 13 of 40\",\"completed\":12,\"total\":40,"
-                    "\"notice\":\"Building uses most of your PC's power for a few minutes, "
+                    "\"notice\":\"Building uses most of your device's power for a few minutes, "
                     "so other apps may feel slower until it finishes.\"}";
                 PackageProgressEvent parts_event;
                 if (package_builder_parse_progress_line(parts_line, sizeof(parts_line) - 1u,
@@ -11655,11 +11653,10 @@ static int player_command_line_launch(PlayerRun *run) {
             if (run->launch_title) {
                 char message[320];
                 (void)snprintf(message, sizeof(message),
-                               "%s is not built for this %s yet. Open Nakagawa Recomp and "
+                               "%s is not built for this device yet. Open Nakagawa Recomp and "
                                "build it from its page, then start it from Steam again.",
                                launch_game.title_name[0] ? launch_game.title_name
-                                                         : launch_game.disc_id,
-                               nk_device_word(nk_platform_host_kind(), nk_platform_device_form()));
+                                                         : launch_game.disc_id);
                 player_launch_title_refused(run, message);
             }
             return 3;
@@ -13024,7 +13021,7 @@ static void player_frame_requests(PlayerRun *run) {
        tools download leaves the session complete too; that is the prerequisite
        card's, not a package build's. */
     if (player_app_build_session_is_android_export(app)) {
-        /* A build for Android (#3956): its package is the export, never this PC's, so there
+        /* A build for Android (#3956): its package is the export, never this device's, so there
            is no package check and no Play; the dialog shows where it is, once per session. */
         (void)player_app_apply_android_export_outcome(app);
     } else if (!run->build_check_pending &&

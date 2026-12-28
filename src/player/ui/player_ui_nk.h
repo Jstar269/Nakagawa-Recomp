@@ -432,7 +432,7 @@ typedef struct {
        game starts or runs, a package builds or a disc is copied (#1304). */
     bool can_remove;
     /* A demo that comes with Nakagawa (a showcase package beside the player),
-       not one of the user's games: the Library lists it under TEST THIS PC,
+       not one of the user's games: the Library lists it under TEST THIS DEVICE,
        apart from the grid. */
     bool is_demo;
     /* An older Nakagawa built this package (it still plays): the title page
@@ -587,8 +587,7 @@ typedef struct {
     const char *verify_notice;
     bool verify_offers_cancel;
     /* The host (nk_platform_host_kind): whether a file can be dropped onto the window
-       (player_ui_host_is_pc). With the device's form (nk_platform_device_form) it picks the
-       words for the machine (nk_device_is_pc, #5109). */
+       (player_ui_host_is_pc), and with the device's form (nk_platform_device_form) the layout. */
     NkHostKind host;
     NkDeviceForm form;
     bool build_unavailable;     /* no games are built here (title_page_can_build_here) */
@@ -2150,7 +2149,7 @@ size_t player_ui_library_page_size_finding(float logical_width, float logical_he
                                            size_t *columns_out);
 size_t player_ui_library_page_size(float logical_width, float logical_height,
                                    size_t *columns_out);
-/* The same with `demo_count` demos under TEST THIS PC, whose rows take their
+/* The same with `demo_count` demos under TEST THIS DEVICE, whose rows take their
    height from the grid's. */
 size_t player_ui_library_page_size_with_demos(float logical_width, float logical_height,
                                               size_t demo_count, size_t *columns_out);
@@ -2159,7 +2158,7 @@ bool player_ui_compact(int form, float width_dp, float height_dp);
 
 /* Any of those at a text scale (nk_ui_text_scale_for_viewport): the functions
    above are 1, the design text size. A larger text size widens the narrowest
-   card and makes cards, the heading row and TEST THIS PC taller, so a page
+   card and makes cards, the heading row and TEST THIS DEVICE taller, so a page
    holds fewer cards. `finding` is the find box's page; it ignores demo_count. */
 size_t player_ui_library_grid_size(float width, float height, bool finding, size_t demos,
                                    float text_scale, bool compact, size_t *columns, float *card_height);
@@ -2649,8 +2648,7 @@ void player_ui_apply_display(NkUi *ui, NkUiViewport *viewport, const PlayerUiDis
                              NkUiPromptStyle prompt_style);
 
 /* The launcher runs on a PC's system: its window takes dropped disc images and it can look
-   for a PSP connected by USB. Android does neither. Its words go by the device's form too
-   (nk_device_is_pc). */
+   for a PSP connected by USB. Android does neither. */
 bool player_ui_host_is_pc(NkHostKind host);
 
 /* The title page's Session recording card (#4969): only a PC keeps the file where the player can

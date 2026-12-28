@@ -116,17 +116,17 @@ class TitleManagerPlanTests(unittest.TestCase):
         self.assertEqual(plan["private_binding_requirements"]["module_dir"], False)
         self.assertEqual(plan["make"]["codegen_profile_arg"], "")
 
-    def test_profile_conflict_and_bad_span_fail_closed(self) -> None:
+    def test_profile_conflict_fails_closed_and_every_span_is_passed_on(self) -> None:
         with self.assertRaisesRegex(ValueError, "conflicts with the manifest"):
             self.synthetic_plan(codegen_profile="hst")
-        bad = copy.deepcopy(self.synthetic)
-        bad["executable"] = copy.deepcopy(bad["executable"])
-        bad["executable"]["extra_executable_spans"] = [
+        two = copy.deepcopy(self.synthetic)
+        two["executable"] = copy.deepcopy(two["executable"])
+        two["executable"]["extra_executable_spans"] = [
             {"start": 1, "end": 2},
             {"start": 3, "end": 4},
         ]
-        with self.assertRaisesRegex(ValueError, "at most one"):
-            self.synthetic_plan(manifest=bad)
+        self.assertEqual(self.synthetic_plan(manifest=two)["environment"]["TITLE_EXTRA_SPANS"],
+                         "0x00000001,0x00000002:0x00000003,0x00000004")
 
     def test_cli_manager_output_is_deterministic(self) -> None:
         command = [

@@ -2009,12 +2009,12 @@ def _refuse_n3ds_export_variants(args: argparse.Namespace) -> None:
 
 
 def _report_ignored_android_options(args: argparse.Namespace, reporter: Any) -> None:
-    """Say which Android options a build for this PC does not use (#5956)."""
+    """Say which Android options a build for this device does not use (#5956)."""
     if _package_target(args) != "host":
         return
     for option in ("android_apk", "android_ndk"):
         if getattr(args, option, None) is not None:
-            line = (f"--{option.replace('_', '-')} is ignored: this build is for this PC. "
+            line = (f"--{option.replace('_', '-')} is ignored: this build is for this device. "
                     "Add --target android to build for Android.")
             sys.stderr.write(line + "\n")
             reporter.log(line)
@@ -2227,7 +2227,7 @@ def _sdl3_include_has_headers(folder: Path) -> bool:
 
 
 def _linux_host() -> bool:
-    """True when the build runs on Linux for this PC (a test seam)."""
+    """True when the build runs on Linux for this device (a test seam)."""
     return sys.platform.startswith("linux")
 
 
@@ -2238,7 +2238,7 @@ def _linux_sdl3_gap() -> str | None:
     return gap
 
 
-# A Linux package build for this PC asks the planner to check the system's SDL3 and Vulkan
+# A Linux package build for this device asks the planner to check the system's SDL3 and Vulkan
 # development files before it generates or compiles anything (#4053). The check is the
 # planner's, not this module's: it runs in the environment Make will run in, after every
 # refusal about the game itself (an encrypted executable, a changed disc image), and never
@@ -2358,7 +2358,7 @@ def _android_sdl3_include(environ: Mapping[str, str]) -> Path | None:
 
     SDL3's public headers are the same on every platform, so the host's own (the player's
     toolchain, or the distribution's) serve: SDL3_DIR, then the include folder beside the gcc
-    on PATH, then the system folders, then whatever a build for this PC would use (#5956).
+    on PATH, then the system folders, then whatever a build for this device would use (#5956).
     """
     candidates: list[Path] = []
     if environ.get("SDL3_DIR"):
@@ -2372,7 +2372,7 @@ def _android_sdl3_include(environ: Mapping[str, str]) -> Path | None:
 
 
 def _pc_build_sdl3_include() -> Path | None:
-    """The SDL3 headers a package build for this PC compiles against, or None.
+    """The SDL3 headers a package build for this device compiles against, or None.
 
     The build's own discovery comes first: on Windows it also looks in MSYS_PATH and MSYS2's
     default folder when no gcc is on PATH, and on Linux it asks pkg-config. An unpacked Linux
@@ -2506,10 +2506,10 @@ def _environment_overrides(overrides: Mapping[str, str | None]):
 
 
 def _disc_check_environment(args: argparse.Namespace) -> dict[str, str | None]:
-    """The variables of the disc check's own tool, which runs on this PC.
+    """The variables of the disc check's own tool, which runs on this device.
 
-    An Android export sets CC to the NDK's Clang, whose programs this PC cannot run. The
-    check then uses the compiler a build for this PC finds on PATH (#5956).
+    An Android export sets CC to the NDK's Clang, whose programs this device cannot run. The
+    check then uses the compiler a build for this device finds on PATH (#5956).
     """
     if not _android_export_build(args):
         return {}
@@ -3373,8 +3373,6 @@ _BUILD_SPEEDS = ("background", "balanced", "fastest")
 _BUILD_SPEED_DEFAULT = "balanced"
 _BUILD_SPEED_ENV = "NK_PACKAGE_BUILD_SPEED"
 _PACKAGE_JOBS_ENV = "NK_PACKAGE_JOBS"
-#: "PC", or "device" on Android: player texts say "this PC" only on one.
-_HOST_WORD = "device" if sys.platform == "android" else "PC"
 # Win32 priority classes (GetPriorityClass / SetPriorityClass).
 _WIN32_IDLE_PRIORITY_CLASS = 0x40
 _WIN32_BELOW_NORMAL_PRIORITY_CLASS = 0x4000
@@ -3444,7 +3442,7 @@ def compile_speed_line(speed: str | None, jobs: int | None, limit: str | None = 
         return f"Build speed: {name}, but {_PACKAGE_JOBS_ENV} sets {parts}."
     free = f" ({free_gb:.1f} GB free)" if free_gb is not None else ""
     why = {
-        "cpu": f" because your {_HOST_WORD} reports one processor" if jobs == 1 else
+        "cpu": " because your device reports one processor" if jobs == 1 else
                ", one for each processor",
         "memory": f", as many as the free memory allows{free}",
         "max": ", the most Balanced runs; Fastest can run more",
@@ -3484,20 +3482,20 @@ def compile_load_notice(jobs: int | None, cpus: int | None, limit: str | None = 
     if jobs <= 1:
         if limit == "memory":
             how = (f"only {free_gb:.1f} GB of memory is free" if free_gb is not None
-                   else f"your {_HOST_WORD} is low on free memory")
+                   else "your device is low on free memory")
             return (f"Building compiles one part at a time because {how}, so it will "
                     "take longer. Closing other apps or builds frees memory.")
         if limit == "cpu":
-            return (f"Building compiles one part at a time because your {_HOST_WORD} reports a single "
+            return ("Building compiles one part at a time because your device reports a single "
                     "processor, so it will take longer.")
         if limit == "override":
             return ("Building compiles one part at a time because the job count was set "
                     "to 1 (NK_PACKAGE_JOBS), so it will take longer.")
         return None
     if not cpus or jobs * 2 >= cpus:
-        return (f"Building uses most of your {_HOST_WORD}'s power for a few minutes, "
+        return ("Building uses most of your device's power for a few minutes, "
                 "so other apps may feel slower until it finishes.")
-    return (f"Building uses some of your {_HOST_WORD}'s power for a few minutes, "
+    return ("Building uses some of your device's power for a few minutes, "
             "so other apps may feel a little slower until it finishes.")
 
 

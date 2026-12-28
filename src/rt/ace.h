@@ -536,7 +536,7 @@ typedef struct {
     double shown_fps;          /* with it on, pictures that reached the screen per second */
     double motion_fps;         /* with it on, the real pictures per second plus each in-between's
                                 * motion weight: what "SMOOTH n" prints */
-    char text[64];             /* "100%  30 FPS", "\xE2\x96\xB2 87%  26 FPS  PC LIMITED", "\xE2\x80\x94 27 FPS" */
+    char text[64];             /* "100%  30 FPS", "\xE2\x96\xB2 87%  26 FPS  DEVICE LIMITED", "\xE2\x80\x94 27 FPS" */
 } AceReadoutView;
 
 /* Judge display service against wall time, independently of the game's frame
@@ -545,8 +545,6 @@ typedef struct {
  * Smooth motion still reports the real and weighted in-between pictures
  * that reached the display, or SMOOTH OFF when none did. */
 void ace_readout_judge(const AceWindow *w, AceReadoutView *out);
-/* 1 where the host is no PC (Android): the readout then says DEVICE LIMITED, not PC LIMITED. */
-void ace_set_host_device(int device);
 /* Host nanoseconds beyond the time covered by the serviced display periods. */
 uint64_t ace_readout_behind_ns(const AceWindow *w);
 

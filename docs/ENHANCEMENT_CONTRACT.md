@@ -1344,9 +1344,9 @@ the device is created with no feature outside Ace.
   display edges. A window that includes guest-masked deadlines, receives service owed under
   fast forward, or runs without the paced clock shows FPS and a dash for speed. A pause resets
   the readout window.
-- **PC LIMITED and GPU LIMITED (#2623).** The warning says GPU LIMITED when measured scheduler
-  waits on GPU fences cover the display-clock shortfall. Other qualified shortfalls say PC
-  LIMITED. The GE renderer's submission-slot, drain and readback waits and the presenter's
+- **DEVICE LIMITED and GPU LIMITED (#2623).** The warning says GPU LIMITED when measured scheduler
+  waits on GPU fences cover the display-clock shortfall. Other qualified shortfalls say
+  DEVICE LIMITED. The GE renderer's submission-slot, drain and readback waits and the presenter's
   fence wait feed that attribution. The report's `pc_limited_seconds` is the wall time of the windows
   with either verdict, to the nearest second (a window is one second or longer).
   `gpu_limited_seconds` is that of the GPU subset. `ace-selftest` checks these rules and

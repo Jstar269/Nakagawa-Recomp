@@ -573,12 +573,9 @@ static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *c
     const char *what = named ? "SR_MEMSTICK names" : "The save folder Nakagawa chose for this game is";
     const char *fix = named
         ? "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
-          "this computer's own disk, such as a new folder in your Documents."
-        : nk_platform_host_kind() == NK_HOST_ANDROID
-        ? "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
-          "own on this device's own disk and start the game again."
+          "this device's own disk, such as a new folder in your Documents."
         : "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
-          "own on this computer's own disk and start the game again.";
+          "own on this device's own disk and start the game again.";
     const char *where = "";
     switch (verdict) {
         case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:
@@ -591,10 +588,10 @@ static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *c
             break;
         case NK_MEMSTICK_ROOT_REFUSED_REMOTE:
             where = "a folder on a network drive or share. Nakagawa keeps its emulated Memory "
-                    "Stick on this computer";
+                    "Stick on this device";
             break;
         case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME:
-            where = "a folder on a drive that is not this computer's own disk (a CD or DVD "
+            where = "a folder on a drive that is not this device's own disk (a CD or DVD "
                     "drive, or a drive whose type Windows could not tell)";
             break;
         default:
@@ -4763,7 +4760,7 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->message, sizeof(out->message),
                      "Windows refused to start %s (access denied). This is often a Microsoft "
                      "Defender attack surface reduction rule, which blocks programs new to "
-                     "Windows; Nakagawa builds each game on this PC from your own disc, so each "
+                     "Windows; Nakagawa builds each game on this device from your own disc, so each "
                      "is new. Protection history in Windows Security names the rule. Check your "
                      "Nakagawa download against the SHA-256 on its release page and rebuild the "
                      "game's package. If it happens again, report it on Nakagawa's issue "
@@ -4777,7 +4774,7 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->message, sizeof(out->message),
                      "Windows Security says %s contains a threat, so Windows would not start it. "
                      "Protection history in Windows Security names the detection. Nakagawa "
-                     "builds each game on this PC from your own disc. Check your Nakagawa "
+                     "builds each game on this device from your own disc. Check your Nakagawa "
                      "download against the SHA-256 on its release page and rebuild the game's "
                      "package. If it is still flagged, report a possible false positive on "
                      "Nakagawa's issue tracker and to Microsoft. Don't turn Windows Security off.",
@@ -4788,8 +4785,8 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->code, sizeof(out->code), "WINDOWS_POLICY_BLOCKED");
             snprintf(out->title, sizeof(out->title), "Windows blocked the %s", program_title);
             snprintf(out->message, sizeof(out->message),
-                     "A Windows policy on this PC does not allow %s to start. Whoever manages "
-                     "this PC sets that policy (AppLocker, App Control or a software restriction "
+                     "A Windows policy on this device does not allow %s to start. Whoever manages "
+                     "this device sets that policy (AppLocker, App Control or a software restriction "
                      "policy), and only they can change it. Show them this message and its "
                      "details. Don't turn Windows Security off.",
                      program);

@@ -1727,7 +1727,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         /* The two notices above the row put the button at the fold of the smaller windows. */
         title.render_notice_heading = "Drawn in software";
         title.render_notice_text =
-            "Vulkan did not start on this PC, so this game is drawn in software.";
+            "Vulkan did not start on this device, so this game is drawn in software.";
         title.font_note_text = PLAYER_FONT_NOTE_TEXT;
         title.play_online = true;
         title.online_players = g_online_players;
@@ -1816,7 +1816,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         if (which == FLOW_PAGE_TITLE_RENDER) {
             title.render_notice_heading = "Drawn in software";
             title.render_notice_text =
-                "Vulkan did not start on this PC, so this game is drawn in software and shown "
+                "Vulkan did not start on this device, so this game is drawn in software and shown "
                 "in a basic Windows window. The Internal resolution setting has no effect, and "
                 "the game may run slower. Updating the graphics driver may help.";
         } else if (which == FLOW_PAGE_TITLE_RENDER_EFFECTS) {
@@ -2162,7 +2162,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.logical_height = g_flow_height;
         title.render_notice_heading = "Drawn in software";
         title.render_notice_text =
-            "Vulkan did not start on this PC, so this game is drawn in software and shown "
+            "Vulkan did not start on this device, so this game is drawn in software and shown "
             "in a basic Windows window. The Internal resolution setting has no effect, and "
             "the game may run slower. Updating the graphics driver may help.";
         return player_ui_screen_title(ui, &title);
@@ -2592,9 +2592,9 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         build.fraction = which == FLOW_BUILD_PARTS ? 0.25f : -1.0f;
         build.message = which == FLOW_BUILD_PARTS
             ? "Compiling part 4 of 12"
-            : "Compiling the translated game for this PC.";
+            : "Compiling the translated game for this device.";
         build.notice = which == FLOW_BUILD_PARTS
-            ? "Building uses most of your PC's power for a few minutes, so other apps "
+            ? "Building uses most of your device's power for a few minutes, so other apps "
               "may feel slower until it finishes."
             : NULL;
         build.speed_line = which == FLOW_BUILD_PARTS
@@ -2978,7 +2978,7 @@ static bool build_library_golden(char *out, size_t cap, size_t *used) {
         return false;
     }
     set_still_prefs(ui, NK_UI_PROMPT_NEUTRAL);
-    /* The demos that come with Nakagawa sit under TEST THIS PC: under the
+    /* The demos that come with Nakagawa sit under TEST THIS DEVICE: under the
        first-start card while there are no games, under the grid once there are. */
     nk_ui_focus(ui, 0u);
     model.titles = k_demo_only_titles;
@@ -3308,7 +3308,7 @@ static NkUiTextSize screen_wide_measure(void *user, int font, int px, const char
 
 /* The first-start card at every text size, window shape and host, with the demos, a notice above it or
    neither: both buttons are as wide as their words, the card stays under the heading and above
-   TEST THIS PC, and that stays above the prompt bar. The player lays no page out narrower than
+   TEST THIS DEVICE, and that stays above the prompt bar. The player lays no page out narrower than
    1280 x 720 (PLAYER_UI_DESIGN_WIDTH), so 960 x 540 is that page drawn smaller. With longer words the
    second button takes a row of its own.
    MUTANT: keep the card 640 wide at larger text -- at 150% the buttons take two rows, for which a
@@ -3372,7 +3372,7 @@ static void test_library_empty_card_holds_its_buttons(bool longer_words) {
         const float pixel = 1.0f / scale.density;   /* a box ends on a whole screen pixel */
         float foot = scale.logical_h - NK_UI_PROMPT_BAR_HEIGHT;
         if (demos && nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x70u), &below)) {
-            CHECK(below.y + below.h <= foot, "TEST THIS PC stays above the prompt bar");
+            CHECK(below.y + below.h <= foot, "TEST THIS DEVICE stays above the prompt bar");
             foot = below.y;
         }
         if (!drawn || wizard.w + pixel < wizard_need || add.w + pixel < add_need ||
@@ -3392,7 +3392,7 @@ static void test_library_empty_card_holds_its_buttons(bool longer_words) {
           "the first-start card's buttons take two rows for longer words alone");
 }
 
-/* TEST THIS PC: the demos that come with Nakagawa are listed apart from the
+/* TEST THIS DEVICE: the demos that come with Nakagawa are listed apart from the
    user's games, on the first-start screen and under the grid, and a controller
    reaches them. */
 static void test_library_demos(void) {
@@ -3440,23 +3440,23 @@ static void test_library_demos(void) {
           "without demos a 1280x800 window keeps two rows of four cards");
     CHECK(player_ui_library_page_size_with_demos(1280.0f, 800.0f, 2u, &columns) == 8u &&
               columns == 4u,
-          "a 1280x800 window keeps two rows of four cards above TEST THIS PC");
+          "a 1280x800 window keeps two rows of four cards above TEST THIS DEVICE");
     CHECK(player_ui_library_page_size_with_demos(1280.0f, 720.0f, 0u, &columns) == 8u &&
               player_ui_library_page_size_with_demos(1280.0f, 720.0f, 2u, &columns) == 4u &&
               columns == 4u,
-          "at 1280x720, TEST THIS PC takes the room of the second grid row");
+          "at 1280x720, TEST THIS DEVICE takes the room of the second grid row");
     CHECK(player_ui_library_page_size_with_demos(1920.0f, 1080.0f, 2u, &columns) == 18u &&
               columns == 6u,
-          "a 1920x1080 window keeps three rows of six cards above TEST THIS PC");
+          "a 1920x1080 window keeps three rows of six cards above TEST THIS DEVICE");
     CHECK(player_ui_library_page_size_with_demos(960.0f, 540.0f, 2u, &columns) == 3u &&
               columns == 3u,
-          "the 960x540 minimum keeps one row of three cards above TEST THIS PC");
+          "the 960x540 minimum keeps one row of three cards above TEST THIS DEVICE");
 
     memset(&config, 0, sizeof(config));
     config.host = NK_UI_HOST_LAUNCHER;
     config.text = &text;
     ui = screen_ui_create(&config);
-    CHECK(ui != NULL, "create a UI for the TEST THIS PC section");
+    CHECK(ui != NULL, "create a UI for the TEST THIS DEVICE section");
     if (ui == NULL) return;
     set_test_viewport(ui, 1280, 800);
     memset(&model, 0, sizeof(model));
@@ -3476,12 +3476,12 @@ static void test_library_demos(void) {
     CHECK(strstr(dump, "\"Add your first game\"") != NULL &&
               strstr(dump, "\"No games yet\"") != NULL,
           "with only demos, the Library still says there are no games yet");
-    CHECK(strstr(dump, "\"TEST THIS PC\"") != NULL &&
+    CHECK(strstr(dump, "\"TEST THIS DEVICE\"") != NULL &&
               strstr(dump, "\"Synthetic Breakout Demo\"") != NULL &&
               strstr(dump, "\"Synthetic Scene Demo\"") != NULL,
-          "the first-start screen lists the demos under TEST THIS PC");
+          "the first-start screen lists the demos under TEST THIS DEVICE");
     CHECK(strstr(dump, "Play a demo that comes with Nakagawa") != NULL,
-          "TEST THIS PC says what the demos are for");
+          "TEST THIS DEVICE says what the demos are for");
     CHECK(strstr(dump, "SHOWCASE DEMO") == NULL && strstr(dump, "showcase demo") == NULL,
           "the count line no longer counts showcase demos as titles");
     CHECK(strstr(dump, "newer Nakagawa") == NULL,
@@ -3493,7 +3493,7 @@ static void test_library_demos(void) {
     (void)library_frame_dump(ui, &model, NULL);
     dump = library_frame_dump(ui, &model, NULL);
     CHECK(strstr(dump, "saved by a newer Nakagawa") != NULL &&
-              strstr(dump, "\"TEST THIS PC\"") != NULL,
+              strstr(dump, "\"TEST THIS DEVICE\"") != NULL,
           "the Library names a library a newer Nakagawa saved, above the demos");
     model.library_notice = NULL;
     (void)library_frame_dump(ui, &model, NULL);
@@ -3520,7 +3520,7 @@ static void test_library_demos(void) {
           "Up from a demo returns to the first-start card");
 
     /* With games: the grid holds only the games and the add card, and the
-       demos follow under TEST THIS PC. */
+       demos follow under TEST THIS DEVICE. */
     nk_ui_focus(ui, 0u);
     model.titles = k_demo_titles;
     model.title_count = demo_count;
@@ -3533,7 +3533,7 @@ static void test_library_demos(void) {
     CHECK(strstr(dump, "\"2 titles\"") != NULL,
           "the count names the user's games only");
     CHECK(strstr(dump, "\"Add your first game\"") == NULL &&
-              strstr(dump, "\"TEST THIS PC\"") != NULL,
+              strstr(dump, "\"TEST THIS DEVICE\"") != NULL,
           "with games, the demos sit under the grid");
     push_nav(ui, NK_UI_DIR_RIGHT);
     (void)library_frame_dump(ui, &model, NULL);
@@ -3565,14 +3565,14 @@ static void test_library_demos(void) {
         CHECK(add != NULL && demo != NULL, "the add card and a demo are both drawn");
         if (add != NULL && demo != NULL) {
             CHECK(demo->bounds[1] > add->bounds[3],
-                  "TEST THIS PC sits below the grid of games");
+                  "TEST THIS DEVICE sits below the grid of games");
             CHECK(demo->bounds[3] <= 800 - (int)NK_UI_PROMPT_BAR_HEIGHT,
-                  "TEST THIS PC stays above the prompt bar at 1280x800");
+                  "TEST THIS DEVICE stays above the prompt bar at 1280x800");
         }
     }
     {
         /* At the 960x540 minimum the first-start card leaves out its icon, so it
-           and TEST THIS PC both fit above the prompt bar. */
+           and TEST THIS DEVICE both fit above the prompt bar. */
         static const struct { int h; bool icon; } sizes[] = {{540, false}, {720, true}};
         for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
             const NkUiDrawList *draw = NULL;
@@ -3608,7 +3608,7 @@ static void test_library_demos(void) {
                   "the first-start card keeps its icon only when there is room for it");
             CHECK(card_bottom > 0 && demo_bottom > card_bottom &&
                       demo_bottom <= sizes[s].h - (int)NK_UI_PROMPT_BAR_HEIGHT,
-                  "the first-start card and TEST THIS PC fit above the prompt bar");
+                  "the first-start card and TEST THIS DEVICE fit above the prompt bar");
         }
     }
     nk_ui_destroy(ui);
@@ -7773,7 +7773,7 @@ static void test_settings_pages(void) {
     /* #2151: the render notice names the slower path on the game's page, with Hide, and
        leaves the first focus on PLAY. */
     CHECK(flow_case_fits(FLOW_PAGE_TITLE_RENDER, 1280, 720, dump, sizeof(dump)) &&
-              strstr(dump, "Vulkan did not start on this PC, so this game is drawn in "
+              strstr(dump, "Vulkan did not start on this device, so this game is drawn in "
                            "software") != NULL &&
               strstr(dump, "\"DRAWN IN SOFTWARE\"") != NULL && strstr(dump, "\"HIDE\"") != NULL,
           "the render notice shows its heading, its sentence and Hide on the game's page");
@@ -19864,11 +19864,11 @@ static void test_written_build_card_reads_as_checking(void) {
 static void test_build_log_follows_newest_line(void) {
     static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
     static const char *const output[] = {
-        "[preflight] PASS: The game and its title file are in order, the build tools on this PC "
+        "[preflight] PASS: The game and its title file are in order, the build tools on this device "
         "are ready to use, and there is room on the drive for the package and its build files.",
         "[extract] PASS: The game's program files are ready, every module the title manifest "
         "names was found on the disc, and each one matched the size and checksum it lists.",
-        "[compile] START: Compiling the translated code for this PC, which takes a few minutes "
+        "[compile] START: Compiling the translated code for this device, which takes a few minutes "
         "the first time a game is built and much less when only a few parts have changed.",
         "[compile] FAIL: The compiler stopped on a part of the translated code, so the package "
         "was not written; Copy details has the whole report to send with an issue. FIRST_FAILURE",
@@ -19902,11 +19902,11 @@ static void test_build_log_follows_newest_line(void) {
         model.title_line = "Synthetic Showcase Scene (TEST00007)";
         model.stage = 2;
         model.fraction = -1.0f;
-        model.message = "Compiling the translated game for this PC.";
+        model.message = "Compiling the translated game for this device.";
         model.speed_line = "Build speed: Balanced. 6 parts at a time, as many as the free "
                            "memory allows (14.2 GB free).";
         model.queue_line = "Then 2 more games from the build queue.";
-        model.notice = "Building uses most of your PC's power for a few minutes, so other apps "
+        model.notice = "Building uses most of your device's power for a few minutes, so other apps "
                        "may feel slower until it finishes.";
         model.scroll = &keep;
         for (size_t n = 1u; n <= 4u; ++n) {
@@ -20085,11 +20085,11 @@ static void build_card_wheel(NkUi *ui, NkUiNavDir dir) {
 static void test_build_log_following_is_the_players(void) {
     static const struct { int w, h, pct; } sizes[] = {{960, 540, 150}, {640, 480, 150}};
     static const char *const long_lines[] = {
-        "[preflight] PASS: The game and its title file are in order, the build tools on this PC "
+        "[preflight] PASS: The game and its title file are in order, the build tools on this device "
         "are ready to use, and there is room on the drive for the package and its build files.",
         "[extract] PASS: The game's program files are ready, every module the title manifest "
         "names was found on the disc, and each one matched the size and checksum it lists.",
-        "[compile] START: Compiling the translated code for this PC, which takes a few minutes "
+        "[compile] START: Compiling the translated code for this device, which takes a few minutes "
         "the first time a game is built and much less when only a few parts have changed.",
         "[compile] FAIL: The compiler stopped on a part of the translated code, so the package "
         "was not written; Copy details has the whole report to send with an issue. FIRST_FAILURE",
@@ -20124,11 +20124,11 @@ static void test_build_log_following_is_the_players(void) {
         model.title_line = "Synthetic Showcase Scene (TEST00007)";
         model.stage = 2;
         model.fraction = -1.0f;
-        model.message = "Compiling the translated game for this PC.";
+        model.message = "Compiling the translated game for this device.";
         model.speed_line = "Build speed: Balanced. 6 parts at a time, as many as the free "
                            "memory allows (14.2 GB free).";
         model.queue_line = "Then 2 more games from the build queue.";
-        model.notice = "Building uses most of your PC's power for a few minutes, so other apps "
+        model.notice = "Building uses most of your device's power for a few minutes, so other apps "
                        "may feel slower until it finishes.";
         model.scroll = &keep;
         /* Four long lines in one frame, then four short ones in one frame (the card pulled
@@ -20287,7 +20287,7 @@ static void test_build_log_follows_under_a_held_press(void) {
         "[preflight] PASS: The build tools are ready.",
         "[extract] PASS: The game's program files are ready, every module the title manifest "
         "names was found on the disc, and each one matched the size and checksum it lists.",
-        "[compile] START: Compiling the translated code for this PC, which takes a few minutes "
+        "[compile] START: Compiling the translated code for this device, which takes a few minutes "
         "the first time a game is built and much less when only a few parts have changed.",
         "[compile] FAIL: The compiler stopped on a part of the translated code, so the package "
         "was not written; Copy details has the whole report to send with an issue. THIRD",
@@ -20318,11 +20318,11 @@ static void test_build_log_follows_under_a_held_press(void) {
         model.title_line = "Synthetic Showcase Scene (TEST00007)";
         model.stage = 2;
         model.fraction = -1.0f;
-        model.message = "Compiling the translated game for this PC.";
+        model.message = "Compiling the translated game for this device.";
         model.speed_line = "Build speed: Balanced. 6 parts at a time, as many as the free "
                            "memory allows (14.2 GB free).";
         model.queue_line = "Then 2 more games from the build queue.";
-        model.notice = "Building uses most of your PC's power for a few minutes, so other apps "
+        model.notice = "Building uses most of your device's power for a few minutes, so other apps "
                        "may feel slower until it finishes.";
         model.scroll = &keep;
         for (size_t k = 0; k < 4u; ++k) model.lines[k] = output[k];
@@ -20411,7 +20411,7 @@ static void test_build_log_follows_again_at_the_end(void) {
         model.title_line = "Synthetic Showcase Scene (TEST00007)";
         model.stage = 2;
         model.fraction = -1.0f;
-        model.message = "Compiling the translated game for this PC.";
+        model.message = "Compiling the translated game for this device.";
         model.speed_line = "Build speed: Balanced. 6 parts at a time, as many as the free "
                            "memory allows (14.2 GB free).";
         model.queue_line = "Then 2 more games from the build queue.";
@@ -21097,7 +21097,7 @@ static int capture_screens(const char *directory) {
     title.title_index = 4u;
     setup_fixture.library_status_detail = NK_UI_EN_TITLE_PACKAGE_NOT_READY;
     setup_fixture.input_note =
-        "Nakagawa decrypts this game's program from your own disc, on this PC.";
+        "Nakagawa decrypts this game's program from your own disc, on this device.";
     nk_ui_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
     if (!capture_one(&rig, "title-needs-setup", NULL, &title)) goto done;
     {
@@ -21292,7 +21292,7 @@ static int capture_screens(const char *directory) {
         goto done;
     }
     {
-        /* TEST THIS PC at the window sizes people start in: the 960x540
+        /* TEST THIS DEVICE at the window sizes people start in: the 960x540
            minimum, the 1280x720 default, a 1366x705 laptop and 1920x1009. */
         static const struct { const char *name; int w; int h; } sizes[] = {
             {"960x540", 960, 540}, {"1280x720", 1280, 720},
@@ -21409,7 +21409,7 @@ static void test_default_focus_lands_on_the_main_action(void) {
         build.title_line = "Synthetic Showcase Scene (TEST00007)";
         build.stage = 2;
         build.fraction = -1.0f;
-        build.message = "Compiling the translated game for this PC.";
+        build.message = "Compiling the translated game for this device.";
         build.logical_width = 1280.0f;
         build.logical_height = 800.0f;
         nk_ui_focus(ui, 0u);
@@ -21879,7 +21879,7 @@ static void test_title_with_a_running_game(void) {
     running.primary_action_label = "STOP GAME";
     running.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
     running.input_note =
-        "Nakagawa decrypts this game's program from your own disc, on this PC.";
+        "Nakagawa decrypts this game's program from your own disc, on this device.";
     running.compatibility_expect = "Plays full matches and Story Mode.";
     running.compatibility_known_issues =
         "Known issues: low frame rate, sound drops out, and movies show black.";
@@ -25539,7 +25539,7 @@ static void test_build_queue_screens(void) {
               strstr(dump, "\"LATER GAMES\"") == NULL,
           "one page and a running queue need no pager and no Resume");
     CHECK(strstr(dump, "\"PAUSE\"") != NULL, "a running queue offers Pause");
-    CHECK(strstr(dump, "One build at a time, so this PC stays usable.") != NULL,
+    CHECK(strstr(dump, "One build at a time, so this device stays usable.") != NULL,
           "a running queue's hint says one build runs at a time");
     CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_QUEUE_BACK,
           "the queue opens on Back, not on a button that moves or removes a game (#5910)");
@@ -27144,9 +27144,7 @@ static void test_package_actions_by_host(NkUi *ui) {
         if (!can_build) check_phone_setup_text(dump);
         wizard.extracting = wizard.converting_package = true;
         (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
-        CHECK(dump_says(dump, phone ? NK_UI_EN_WIZARD_DISC_CONVERTING_NOTE_DEVICE
-                                    : NK_UI_EN_WIZARD_DISC_CONVERTING_NOTE),
-              "the conversion note names the host");
+        CHECK(dump_says(dump, NK_UI_EN_WIZARD_DISC_CONVERTING_NOTE), "the conversion note names the device");
         if (phone) check_phone_setup_text(dump);
         wizard.extracting = wizard.converting_package = false;
         wizard.extraction_complete = true;
@@ -27239,8 +27237,8 @@ static void test_host_words_on_android(void) {
     frame = library_frame_dump(ui, &library, NULL);
     CHECK(strstr(frame, "play on this device.") != NULL &&
               strstr(frame, "Or drop a disc image onto this window.") != NULL &&
-              strstr(frame, "\"TEST THIS PC\"") != NULL,
-          "a PC's empty library shows its setup help, offers the drop and Test this PC");
+              strstr(frame, "\"TEST THIS DEVICE\"") != NULL,
+          "a PC's empty library shows its setup help, offers the drop and the demos");
     library.host = NK_HOST_ANDROID;
     (void)library_frame_dump(ui, &library, NULL);
     frame = library_frame_dump(ui, &library, NULL);
@@ -27291,8 +27289,8 @@ static void test_host_words_on_android(void) {
     (void)player_ui_screen_title(ui, &title);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Built for this PC and ready to play.") != NULL,
-          "a PC's ready package is built for this PC");
+    CHECK(strstr(dump, "Built for this device and ready to play.") != NULL,
+          "a PC's ready package says the same");
 
     /* #4031: Settings, PSP fonts. A device copies the .pgf files to itself and chooses them;
        Get fonts from my PSP, which looks for a PSP among a PC's drives, is a PC's. */
@@ -27310,7 +27308,7 @@ static void test_host_words_on_android(void) {
               strstr(dump, "USB") != NULL && strstr(dump, "\"GET FONTS FROM MY PSP\"") != NULL &&
               strstr(dump, "\"CHOOSE FONT FILES\"") != NULL &&
               strstr(dump, "Download") == NULL && strstr(dump, "indexed") == NULL,
-          "a PC's PSP fonts keeps its USB route and its folder on this PC");
+          "a PC's PSP fonts keeps its USB route and its folder");
     nk_ui_destroy(ui);
 
     /* The page's primary button is its main way in: Choose font files on a device, which
@@ -27409,15 +27407,13 @@ static void test_setup_names_the_computer_before_the_copy(void) {
     }
 }
 
-/* #5109: a Steam Deck is a Linux PC to the host kind, but the person holds a handheld. Every line
-   that says "this PC" on a desktop says "this device" there, while what the host can do (build, take
-   a dropped file, look for a PSP by USB) stays. An unknown form reads as before.
-   Failing before: the words went by the host, so a Steam Deck was called a PC. */
+/* #5109, #4319: every line says "this device", whatever the host and the form: a Steam Deck is a
+   Linux PC to the host kind, but the person holds a handheld. What the host can do (build, take a
+   dropped file, look for a PSP by USB) stays.
+   Failing before: a desktop's lines said "this PC". */
 static void test_device_words_by_form(void) {
-    static const struct { NkDeviceForm form; bool pc; } cases[] = {
-        {NK_DEVICE_HANDHELD, false}, {NK_DEVICE_TV, false}, {NK_DEVICE_DESKTOP, true},
-        {NK_DEVICE_UNKNOWN, true},
-    };
+    static const NkDeviceForm cases[] = {NK_DEVICE_HANDHELD, NK_DEVICE_TV, NK_DEVICE_DESKTOP,
+                                         NK_DEVICE_UNKNOWN};
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config;
     static char dump[CASE_DUMP_CAP];
@@ -27425,7 +27421,6 @@ static void test_device_words_by_form(void) {
     config.host = NK_UI_HOST_LAUNCHER;
     config.text = &text;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        const bool pc = cases[i].pc;
         NkUi *ui = screen_ui_create(&config);
         PlayerUiLibraryModel library = {0};
         PlayerUiWizardModel wizard = {0};
@@ -27436,7 +27431,7 @@ static void test_device_words_by_form(void) {
         if (ui == NULL) return;
         set_test_viewport(ui, 1280, 800);
         library.host = wizard.host = title.host = queue.host = settings.host = NK_HOST_LINUX;
-        library.form = title.form = queue.form = settings.form = cases[i].form;
+        library.form = title.form = queue.form = settings.form = cases[i];
         library.logical_width = wizard.logical_width = title.logical_width = queue.logical_width =
             settings.logical_width = 1280.0f;
         library.logical_height = wizard.logical_height = title.logical_height =
@@ -27448,8 +27443,7 @@ static void test_device_words_by_form(void) {
                                                                    &library.columns);
         (void)library_frame_dump(ui, &library, NULL);
         const char *frame = library_frame_dump(ui, &library, NULL);
-        CHECK((strstr(frame, "\"TEST THIS PC\"") != NULL) == pc &&
-                  (strstr(frame, "\"TEST THIS DEVICE\"") != NULL) == !pc,
+        CHECK(strstr(frame, "\"TEST THIS DEVICE\"") != NULL && strstr(frame, "THIS PC") == NULL,
               "the empty library's demos name the device");
         CHECK(strstr(frame, "Or drop a disc image onto this window.") != NULL,
               "the drop goes by the host, whatever the form");
@@ -27468,15 +27462,13 @@ static void test_device_words_by_form(void) {
 
         title.title = &k_titles[0];
         (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
-        CHECK(dump_says(dump, pc ? NK_UI_EN_TITLE_PACKAGE_READY : NK_UI_EN_TITLE_PACKAGE_READY_DEVICE),
-              "a ready package is built for this PC or this device");
+        CHECK(dump_says(dump, NK_UI_EN_TITLE_PACKAGE_READY), "a ready package is built for this device");
 
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_queue(ui, &queue);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(dump_says(dump, pc ? NK_UI_EN_BUILD_QUEUE_FOOTER_RUNNING
-                                 : NK_UI_EN_BUILD_QUEUE_FOOTER_RUNNING_DEVICE),
+        CHECK(dump_says(dump, NK_UI_EN_BUILD_QUEUE_FOOTER_RUNNING),
               "the build queue's hint names the device");
 
         settings.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
@@ -27484,16 +27476,14 @@ static void test_device_words_by_form(void) {
         (void)player_ui_screen_settings(ui, &settings);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(dump_says(dump, pc ? NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS
-                                 : NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS_DEVICE),
+        CHECK(dump_says(dump, NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS),
               "the notices page names the device");
         settings.page = PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD;
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_settings(ui, &settings);
         (void)end_frame(ui);
         (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(dump_says(dump, pc ? NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA
-                                 : NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA_DEVICE),
+        CHECK(dump_says(dump, NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA),
               "the achievements consent names the device");
         nk_ui_destroy(ui);
     }
@@ -28736,7 +28726,7 @@ static void test_achievements_card_and_sign_in(void) {
     /* The last word of each of the card's long lines, which no wrap splits (flow_case_text_whole
        looks for 8 at most). */
     static const char *const card_ends[] = {
-        "Manager.", "play.", "doing.", "version.", "out.", "logic.", "PC.", "Achievements."
+        "Manager.", "play.", "doing.", "version.", "out.", "logic.", "device.", "Achievements."
     };
     for (int pct = 100; pct <= 150; pct += 50) {
         const int saved = g_flow_text_size_pct;

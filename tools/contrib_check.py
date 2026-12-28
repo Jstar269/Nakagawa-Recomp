@@ -608,7 +608,7 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "admit_paths": {"fixture.authority / admit_paths.ADMISSIONS": ()},
     "analysis_ir": {"out_dir": ()},
     "analyzer_span_scope": {"out_dir": ()},
-    "android_build": dict.fromkeys(("headers", "prebuilt", "self.deps"), ()),
+    "android_build": dict.fromkeys(("headers", "payload", "prebuilt", "self.deps"), ()),
     "asset_index_c": {"root": ()},
     "codegen_import_stub_sections": {"out.parent": ()},
     "codegen_llvm": {"out": ()},

@@ -985,10 +985,13 @@ static int data_walk(const wchar_t *root, const char *mount,
                 /* Classify and probe the entry relative to the open directory, so no path is
                  * re-resolved between the check and the open. */
 #ifdef SR_CD_FAT
-                if (!sr_cd_rel_is_acceptable(child_rel) || sr_cd__fat_inspect(child_utf8, &st) != SR_CD_OK) {
+                const bool classified = sr_cd_rel_is_acceptable(child_rel) &&
+                                        sr_cd__fat_inspect(child_utf8, &st) == SR_CD_OK;
 #else
-                if (fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                const bool classified =
+                    fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0;
 #endif
+                if (!classified) {
                     fprintf(stderr, "host_data: entry could not be classified (errno=%d)\n", errno);
                     ok = 0;
                 } else if (data_loose_path_excluded(child_rel, exclude_paths,
