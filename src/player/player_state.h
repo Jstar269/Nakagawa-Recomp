@@ -1709,6 +1709,11 @@ struct PlayerApp {
     PlayerGameIdentity saves_pick_game;
     bool saves_pick_ready;
     char saves_picked[NK_MAX_PATH];
+    /* How far the last player_app_restore_saves got when it stopped after it had restored some
+       of the saves, which only a restore onto the shared stick does: how many it restored, and
+       how many it was to restore. Both 0 after any other restore. */
+    size_t saves_restore_written;
+    size_t saves_restore_to_write;
     /* The library card requests a package-status worker retry through this
        flag; worker creation and queue ownership stay on the main event loop. */
     bool request_package_status_retry;
@@ -2572,6 +2577,10 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
                                            const char *backup_path, const char *stamp,
                                            char *kept, size_t kept_size, char *error,
                                            size_t error_size);
+/* The title of the card for the last restore, which did not return DONE: "Your saves were not
+ * restored", or how many it restored ("Saves restored: 1 of 2.") when it stopped after it had
+ * restored some of them, since the usual title is false then. */
+void player_app_restore_failed_title(const PlayerApp *app, char *title, size_t title_size);
 /* Copies the save folder the user picked (a SAVEDATA/<ID> folder holding PARAM.SFO) into the
  * title's PSP/SAVEDATA. A save of that name already there is replaced only when `replace`
  * is true, after a backup (BEFORE_ADD); otherwise EXISTS and nothing changes. `added` gets

@@ -22749,6 +22749,7 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     char source[NK_MAX_PATH * 2];
     char own_data[96];
     char new_data[96];
+    char title[sizeof(((ErrorState *)0)->title)];
     stick_fixture_make(&s, "SVR02744");
     snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
     snprintf(new_data, sizeof(new_data), "%s/DATA.BIN", s.own_new);
@@ -22771,6 +22772,10 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     assert(strstr(error, "Saves restored: 1 of 2. What it replaced is in "
                          "Kept copies/SVR02744-restore-20261129-110100: SVR02744DATA00. "
                          "The newest backup also has SVR02744DATA00.") != NULL);
+    /* Review of the joined tree, finding 5: one of the two saves is restored, so the card is not
+       titled "Your saves were not restored". Failing before: every failed restore had that title. */
+    player_app_restore_failed_title(s.app, title, sizeof(title));
+    assert(strcmp(title, "Saves restored: 1 of 2.") == 0);
     assert(stick_test_has_text(s.paths.stick, own_data, "restored own"));
     assert(stick_test_missing(s.paths.stick, s.own_new));
     assert(saves_test_entries_named(s.f.saves_root, ".SVR02744-restore-") == 0u);
@@ -22787,6 +22792,9 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
         assert(strlen(error) > strlen(end) &&
                strcmp(error + strlen(error) - strlen(end), end) == 0);
     }
+    /* None was restored, and the restore before this one does not count. */
+    player_app_restore_failed_title(s.app, title, sizeof(title));
+    assert(strcmp(title, NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE)) == 0);
     assert(stick_test_has_text(s.paths.stick, own_data, "changed own"));
 
     /* From the third rename on every one fails, so the own save cannot go back either. */
@@ -22827,6 +22835,8 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     assert(strstr(error, "It is as it was. Saves restored: 2 of 3. What it replaced is in "
                          "Kept copies/SVR02744-restore-20261129-110500: SVR02744DATA00, STRAY00001. "
                          "The newest backup also has SVR02744DATA00.") != NULL);
+    player_app_restore_failed_title(s.app, title, sizeof(title));
+    assert(strcmp(title, "Saves restored: 2 of 3.") == 0);
     assert(stick_test_has_text(kept, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's"));
     assert(player_app_list_save_backups(s.app, 0, list, 16u, &total) >= 1u);
     assert(strcmp(list[0].stamp, "20261129-110500") == 0 &&
