@@ -821,6 +821,7 @@ typedef enum {
     FD_KIND_FILE = 2,
     FD_KIND_RAW_DEVICE = 3,
     FD_KIND_DIRECTORY = 4,
+    FD_KIND_FAILED_OPEN = 5, /* reserved until the async error is collected */
 } FdKind;
 
 typedef struct {
@@ -1475,6 +1476,9 @@ void dialog_unlock(void);
 extern int s_utility_slot;
 uint64_t rtc_now_tick(void);
 uint64_t rtc_start_midnight_tick(void);
+int rtc_read_file_time(uint32_t addr, int64_t *seconds);
+void rtc_write_file_time(uint32_t addr, int64_t seconds, int date_only);
+int io_memstick_open_denied(const char *path, int writing);
 int64_t psp_profile_local_offset_minutes(int32_t *zone_out, uint32_t *daylight_out);
 extern int s_dlg_status;
 extern uint32_t s_dlg_param , s_dlg_param_size , s_dlg_result , s_dlg_generation;
@@ -1509,7 +1513,14 @@ extern VTimer s_vtimers[VTIMER_MAX];
 VTimer *vtimer_lookup(uint32_t uid);
 extern uint32_t s_vtimer_in_handler;
 uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity);
+uint32_t io_guest_path_mode(uint32_t guest_addr, char *out, size_t capacity, bool chdir);
 extern Fd s_fds[64];
+/* #5868: completion frees the worker. Collection frees the descriptor for another request.
+ * Write, ioctl and 64-bit seek share this rule by inference. */
+static inline int io_async_busy(uint32_t fd) {
+    return s_fds[fd].async.state != IO_ASYNC_IDLE;
+}
+
 extern DirFd s_dirfds[64];
 extern int64_t s_closed_res[64];
 extern IoAsyncState s_closed_async_state[64];

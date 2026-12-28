@@ -92,6 +92,29 @@ static int rtc_tick_to_datetime(uint64_t tick, RtcDateTime *out) {
     return 0;
 }
 
+/* FAT records local civil time. Keep the same zone and daylight saving as sceRtc. */
+int rtc_read_file_time(uint32_t addr, int64_t *seconds) {
+    RtcDateTime t;
+    if (rtc_read_datetime(addr, &t) || t.year < 1980u || t.year > 2107u) return 0;
+    t.second &= ~1u;
+    *seconds = (int64_t)((rtc_datetime_to_tick(&t) - RTC_UNIX_EPOCH_TICK) / 1000000u)
+               - psp_profile_local_offset_minutes(NULL, NULL) * 60;
+    return 1;
+}
+
+void rtc_write_file_time(uint32_t addr, int64_t seconds, int date_only) {
+    /* Check the host range before adding the offset or converting to microseconds. */
+    RtcDateTime t = {0};
+    if (seconds >= -62135596800LL && seconds <= 253402300799LL) {
+        seconds += psp_profile_local_offset_minutes(NULL, NULL) * 60;
+        if (seconds >= -62135596800LL && seconds <= 253402300799LL)
+            rtc_tick_to_datetime((uint64_t)(seconds + 62135596800LL) * 1000000u, &t);
+    }
+    if (date_only) t.hour = t.minute = t.second = 0;
+    else t.second &= ~1u;
+    rtc_write_datetime(addr, &t);
+}
+
 static int rtc_add_offset(uint64_t tick, int64_t minutes, uint64_t *out) {
     if (!out) return 0;
     int64_t delta = (int64_t)minutes * 60ll * 1000000ll;

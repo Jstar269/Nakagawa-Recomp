@@ -3489,6 +3489,8 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
         }
         free(hp);
         if (exclusive_found) return io_open_exclusive_existing(path);
+        if (!fp && writing && memstick_device && io_memstick_open_denied(path, 1))
+            return 0x8001000du;
         /* For ordinary writable files, count accepted bytes at fwrite. Keep
          * append and read-only streams on their existing policy. */
         const int write_counted = fp && (writing || creating) && !(flags & 0x0100u);
@@ -4188,7 +4190,7 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
     if (raw_error != 0u) return raw_error;
     if (!hle_fd_is_file(fd)) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     Fd *f = &s_fds[fd];
-    if (f->async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+    if (io_async_busy(fd)) return SCE_ERROR_KERNEL_ASYNC_BUSY;
     if (io_ms0_file_ioctl_refused(f, cmd)) return 0x80020325u;
     if (data_io_log_on())
         fprintf(stderr, "Ioctl fd=%u cmd=0x%08x in=0x%08x/%u out=0x%08x/%u\n",
@@ -4487,8 +4489,8 @@ uint32_t io_async_complete_fd(uint32_t fd) {
                                                                request.a3, request.stack0,
                                                                request.stack1);
         } else if (request.op == IO_ASYNC_OPEN) {
-            /* The host open ran at submission; its result is the descriptor. */
-            result = (int64_t)fd;
+            /* The host lookup ran at submission. Deliver the descriptor or its signed error. */
+            result = io_async_result_u32(request.a1);
         }
         entry = &s_fds[fd];
         entry->async.state = IO_ASYNC_COMPLETE;

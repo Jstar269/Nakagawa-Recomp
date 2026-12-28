@@ -2883,8 +2883,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSP-3000 6.61, probe case hle-io-names (#5619, #5622): an ms0 folder or file named with a slash at the end returns 0x80010016",
             "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
             "tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places",
+            "tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat",
         ],
-        "limitation": "only the Memory Stick host leg is held to the recorded shape; the PSP's ctime/atime/mtime are written as zero, the disc, data-archive and flash0 legs have no recorded stat cell, and the SceIoStat pointer is not validated (#341)",
+        "limitation": "Memory Stick timestamps use the console time zone. Creation falls back to modification time where no birth time is available. Disc, archive and flash0 dates remain unmeasured.",
     },
     "h_IoDread": {
         "status": "partial",
@@ -2892,8 +2893,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/io/directory/directory.expected (2ed7c9c5, recorded on a PSP): a bad descriptor returns 0x80020323; tests/io/stat/stat.expected (1a9e6c31): the listing reports the same mode and attr as sceIoGetstat",
             "tests/native/hle_thread_selftest.c:test_fd_namespace",
             "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
+            "tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat",
         ],
-        "limitation": "the PSP lists '.' and '..' (with a 4096-byte '..'), upper-cases 8.3 names and fills times; the runtime's listing order, size of directory entries, names' case and timestamps are not compared, d_private is zeroed where a PSP leaves the caller's pointer, st_private[0] carries the LBA, and only ms0:, fatms0: and device-less listings take the FAT mode/attr: disc0 and flash0 listings keep their 0x124 mode bits, which no cell measures (#341)",
+        "limitation": "Memory Stick listings start with dot entries below the root. Short-name case, folder sizes and the order of other names remain unverified. Disc and flash0 listings keep their unmeasured 0x124 permission bits.",
     },
     "h_GetThreadIdSched": {
         "status": "partial",
@@ -2985,8 +2987,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_fd_namespace",
             "tests/native/hle_thread_selftest.c:test_io_open_async_notifies_later_callback",
+            "tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat",
         ],
-        "limitation": "open runs its host lookup at submission to return the PSP-visible fd, then completes as a pending request on the import-boundary service and notifies the fd's async callback; async timing and callback ordering are synthetic, not hardware-measured, and a failed open returns its error directly instead of an fd carrying it",
+        "limitation": "The host lookup runs at submission. Missing files, folders and exclusive-create collisions return their errors through the descriptor. Completion timing and callback order remain synthetic.",
     },
     "h_IoReadAsync": {
         "status": "partial",
@@ -3084,8 +3087,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_IoChstat": {
         "status": "partial",
-        "evidence": ["tests/native/hle_thread_selftest.c:test_io_async_and_path_imports"],
-        "limitation": "only the mode field is supported; attribute, size, and timestamp fields fail closed with IO_CHSTAT_NON_MODE_FIELDS",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_io_async_and_path_imports",
+            "tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat",
+        ],
+        "limitation": "Supports mode, read-only and hidden attributes, creation and modification times. Last access stays unchanged. A size-only Memory Stick request succeeds without resizing the file. Mixed size masks are unmeasured and refused. Linux and Android need user extended attributes to store creation time and hidden status.",
     },
     "h_Memset": {
         "status": "complete",

@@ -3311,8 +3311,9 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             "        return SR_CD_NOT_CONTAINED;\n"
             "    }\n"
         )
-        self.assertIn(ftruncate_block, original_seam)
-        self.assertIn(regular_check + ftruncate_block, original_seam)
+        self.assertEqual(original_seam.count(regular_check), 1)
+        self.assertEqual(original_seam.count(ftruncate_block), 1)
+        self.assertLess(original_seam.index(regular_check), original_seam.index(ftruncate_block))
 
         write_block = WRITE_OPEN_BLOCK
         unsafe_write = UNSAFE_WRITE_OPEN
@@ -3328,7 +3329,7 @@ class TestSavedataSecurityProduction(unittest.TestCase):
                 ftruncate_block, "    /* post-validation ftruncate removed */\n", 1),
              original_savedata, "order", True, "the truncated file must hold exactly the new bytes"),
             ("EARLY_FTRUNCATE", original_seam.replace(
-                regular_check + ftruncate_block, ftruncate_block + regular_check, 1),
+                ftruncate_block, "", 1).replace(regular_check, ftruncate_block + regular_check, 1),
              original_savedata, "order", True, "non-regular final object must not be truncated"),
             ("FINAL_SYMLINK", original_seam.replace(
                 "int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;",

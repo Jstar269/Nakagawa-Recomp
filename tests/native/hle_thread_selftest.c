@@ -5866,8 +5866,20 @@ static void test_io_open_async_notifies_later_callback(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = fd;
     expect(sr_hle_test_io_close(&cpu) == 0u, "the async-opened descriptor closes");
-    (void)sr_callback_table_unregister(callback_uid);
     nk_remove_utf8(host);
+    fd_set_path(&cpu, PATH_ADDR, guest);
+    cpu.r[5] = 1u;
+    fd = sr_hle_test_io_open_async(&cpu);
+    cpu = (CpuState){.r = {[4] = fd, [5] = callback_uid}};
+    expect(fd < 64u && sr_hle_test_io_set_async_callback(&cpu) == 0u,
+           "a missing file also accepts a callback before its open completes");
+    cpu.r[5] = RESULT_ADDR;
+    expect(sr_hle_test_io_wait_async(&cpu) == 0u && MEM_R32(RESULT_ADDR) == 0x80010002u &&
+               MEM_R32(RESULT_ADDR + 4u) == 0xffffffffu &&
+               open_async_nid_call(NID_GET_CALLBACK_COUNT, callback_uid) == 1u &&
+               sr_hle_test_io_poll_async(&cpu) == 0x80020323u,
+           "waiting delivers the signed open error once and notifies the callback");
+    (void)sr_callback_table_unregister(callback_uid);
 }
 
 /* Audit 2026-11-17 F-27cbd9cd: the guest key keeps a Shift-JIS pair byte for byte, as the
@@ -6670,6 +6682,80 @@ static void test_loadstate_replay_writes_nothing(void) {
     hle_test_setenv("SR_MEMSTICK", had_ms ? saved_ms : NULL);
 }
 
+/* PSP-3000, 6.61, #5868 (hle-async-pools, boot 453). */
+static void check_no_async(uint32_t fd, uint32_t result, uint32_t error) {
+    enum { WAIT = 0xe23eec33u, POLL = 0x3251ea56u, STAT = 0xcb05f8d6u, WAIT_CB = 0x35dbd746u };
+    const struct { uint32_t nid, arg; } queries[] = {
+        {WAIT, result}, {POLL, result}, {STAT, 0u}, {STAT, 1u}, {WAIT_CB, result},
+    };
+    for (unsigned i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
+        CpuState cpu = {.r = {[4] = fd, [5] = queries[i].arg, [6] = result}};
+        MEM_W32(result, 0xa5a5a5a5u);
+        MEM_W32(result + 4u, 0xa5a5a5a5u);
+        expect(sr_syscall(&cpu, queries[i].nid) == error && MEM_R32(result) == 0xa5a5a5a5u &&
+                   MEM_R32(result + 4u) == 0xa5a5a5a5u,
+               "#5868 Wait, Poll, GetAsyncStat and WaitCB leave both words alone");
+    }
+}
+
+static void test_io_async_collection(void) {
+    enum { PATH = 0x09010000u, DATA = 0x09011000u, RESULT = 0x09012000u };
+    static const char path[] = "ms0:/NAKAGAWA_IO_COLLECT.BIN";
+    CpuState cpu;
+    fd_set_path(&cpu, PATH, path);
+    uint32_t fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "#5868 open the read fixture");
+    if (fd >= 64u) return;
+    check_no_async(fd, RESULT, 0x8002032au);
+    memset(SR_HOST_LINEAR(DATA), 0x5a, 0x800u);
+    fd_set_write(&cpu, fd, DATA, 0x800u);
+    expect(sr_hle_test_io_write(&cpu) == 0x800u, "#5868 write one block");
+    expect(sr_hle_test_io_close(&cpu) == 0u, "#5868 close the writer");
+
+    /* Direct handlers keep the import clock still during the pending checks. */
+    static const struct {
+        uint32_t (*call)(CpuState *);
+        uint32_t a1, a2;
+        const char *name;
+    } calls[] = {
+        {sr_hle_test_io_read, DATA, 1u, "#5868 Read busy"},
+        {sr_hle_test_io_lseek32, 0u, 0u, "#5868 Lseek32 busy"},
+        {sr_hle_test_io_read_async, DATA, 1u, "#5868 ReadAsync busy"},
+        {sr_hle_test_io_lseek32_async, 0u, 0u, "#5868 Lseek32Async busy"},
+        {sr_hle_test_io_close_async, 0u, 0u, "#5868 CloseAsync busy"},
+        {sr_hle_test_io_close, 0u, 0u, "#5868 Close busy"},
+        /* Inferred for the other operations on this queue. */
+        {sr_hle_test_io_write, DATA, 1u, "Write busy"},
+        {sr_hle_test_io_write_async, DATA, 1u, "WriteAsync busy"},
+        {sr_hle_test_io_ioctl, 0x01020004u, 0u, "Ioctl busy"},
+        {sr_hle_test_io_ioctl_async, 0x01020004u, 0u, "IoctlAsync busy"},
+        {sr_hle_test_io_lseek, 0u, 0u, "Lseek busy"},
+        {sr_hle_test_io_lseek_async, 0u, 0u, "LseekAsync busy"},
+    };
+    for (unsigned i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        fd_set_path(&cpu, PATH, path);
+        cpu.r[5] = 1u;
+        fd = sr_hle_test_io_open(&cpu);
+        CpuState read = {.r = {[4] = fd, [5] = DATA, [6] = 0x800u}};
+        CpuState poll = {.r = {[4] = fd, [5] = RESULT}};
+        CpuState arg = {.r = {[4] = fd, [5] = calls[i].a1, [6] = calls[i].a2}};
+        MEM_W8(DATA, 0u);
+        expect(fd < 64u && sr_hle_test_io_read_async(&read) == 0u, "#5868 start the read");
+        expect(calls[i].call(&arg) == 0x80020329u && !MEM_R8(DATA), calls[i].name);
+        sr_hle_test_io_async_import_boundary();
+        sr_hle_test_io_async_import_boundary();
+        expect(MEM_R8(DATA) == 0x5au && calls[i].call(&arg) == 0x80020329u, calls[i].name);
+        uint32_t rc = sr_hle_test_io_poll_async(&poll);
+        expect(rc == 0u && MEM_R32(RESULT) == 0x800u && MEM_R32(RESULT + 4u) == 0u,
+               "#5868 poll still collects the entire read");
+        if (rc == 0u) check_no_async(fd, RESULT, 0x8002032au);
+        if (rc == 1u) (void)sr_hle_test_io_wait_async(&poll);
+        (void)sr_hle_test_io_close(&poll);
+    }
+    fd_set_path(&cpu, PATH, path);
+    expect(sr_hle_test_io_remove(&cpu) == 0u, "#5868 remove the read fixture");
+}
+
 static void test_io_async_and_path_imports(void) {
     enum {
         PATH_ADDR = 0x09010000u,
@@ -6912,7 +6998,14 @@ static void test_io_async_and_path_imports(void) {
     cpu.r[4] = ioctl_fd;
     cpu.r[5] = 1u;
     cpu.r[6] = RESULT_ADDR;
-    expect(sr_hle_test_io_get_async_stat(&cpu) == 0u && MEM_R32(RESULT_ADDR) == 0u,
+    expect(sr_hle_test_io_get_async_stat(&cpu) == 0x8002032au && MEM_R32(RESULT_ADDR) == 0u,
+           "#5868 sceIoGetAsyncStat cannot collect the polled ioctl again");
+    CpuState seek = {.r = {[4] = ioctl_fd, [5] = 1u}};
+    expect(sr_hle_test_io_lseek32_async(&seek) == 0u, "queue a fresh seek for sceIoGetAsyncStat");
+    sr_hle_test_io_async_import_boundary();
+    sr_hle_test_io_async_import_boundary();
+    expect(sr_hle_test_io_get_async_stat(&cpu) == 0u && MEM_R32(RESULT_ADDR) == 1u &&
+               MEM_R32(RESULT_ADDR + 4u) == 0u,
            "sceIoGetAsyncStat returns a completed request without waiting");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = ioctl_fd;
@@ -7005,8 +7098,12 @@ static void test_io_async_and_path_imports(void) {
     cpu.r[4] = fd;
     cpu.r[5] = RESULT_ADDR;
     expect(sr_hle_test_io_wait_async(&cpu) == 0u && MEM_R32(RESULT_ADDR) == 0u &&
-               sr_hle_test_fd_kind(fd) == 0,
+               MEM_R32(RESULT_ADDR + 4u) == 0u && sr_hle_test_fd_kind(fd) == 0,
            "sceIoWaitAsync returns close success after releasing the descriptor");
+    check_no_async(fd, RESULT_ADDR, 0x80020323u);
+    cpu.r[6] = 1u;
+    expect(sr_hle_test_io_read(&cpu) == 0x80020323u && sr_hle_test_io_close(&cpu) == 0x80020323u,
+           "#5868 a collected close leaves no descriptor");
 
     /* With nothing pending an import does not look through the descriptors (#4665), and still
      * counts as an epoch. MUTANT: drop the early return -- the idle imports look through the table.
@@ -7080,9 +7177,14 @@ static void test_io_async_and_path_imports(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = PATH_ADDR;
     cpu.r[5] = STAT_ADDR;
-    cpu.r[6] = 2u;
+    cpu.r[6] = 4u;
+    MEM_W32(STAT_ADDR + 8u, 2u);
+    expect(sr_hle_test_io_chstat(&cpu) == 0u && sr_hle_test_io_getstat(&cpu) == 0u &&
+               MEM_R32(STAT_ADDR + 8u) == 4u && MEM_R32(STAT_ADDR + 12u) == 0u,
+           "#5622 size alone succeeds and keeps the file size");
+    cpu.r[6] = 5u;
     expect(sr_hle_test_io_chstat(&cpu) == IO_ERROR_FUNCTION_NOT_SUPPORTED,
-           "sceIoChstat refuses unsupported attribute fields with its semantic-boundary error");
+           "sceIoChstat refuses an unmeasured mixed size mask");
     fd_guest_copy(PATH_ADDR, directory_guest, sizeof(directory_guest));
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = PATH_ADDR;
@@ -9814,9 +9916,7 @@ static void test_fd_namespace(void) {
     cpu.r[4] = dir_fd;
     expect(sr_hle_test_io_dclose(&cpu) == 0u, "dclose on valid dir fd succeeds");
 
-    /* An actual empty overlay directory is successful and immediately at end
-     * of directory; ERROR_FILE_NOT_FOUND from its wildcard is not a missing
-     * directory. Lives under the unified Memory Stick root (issue #334). */
+    /* Even an empty Memory Stick folder below the root has two entries. */
     nk_platform_mkdir_p(HLE_BUILD_ROOT "/hle_fd_namespace_ms/empty");
     memset(&cpu, 0, sizeof cpu);
     fd_guest_copy(path_addr, "ms0:/empty", sizeof "ms0:/empty");
@@ -9827,8 +9927,13 @@ static void test_fd_namespace(void) {
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = empty_dir_fd;
     cpu.r[5] = payload_addr;
-    expect(sr_hle_test_io_dread(&cpu) == 0u,
-           "dread on an empty overlay directory reaches end-of-directory");
+    expect(sr_hle_test_io_dread(&cpu) == 1u && MEM_R32(payload_addr + 0x58u) == 0x2eu &&
+               MEM_R32(payload_addr) == 0x11ffu && MEM_R32(payload_addr + 4u) == 0x10u &&
+               sr_hle_test_io_dread(&cpu) == 1u && MEM_R32(payload_addr + 0x58u) == 0x2e2eu &&
+               MEM_R32(payload_addr + 4u) == 0x10u,
+           "an empty Memory Stick folder lists . and .. in order");
+    expect(sr_hle_test_io_dread(&cpu) == 0u && MEM_R8(payload_addr + 0x58u) == 0u,
+           "dread empties the name at the end of a Memory Stick folder");
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = empty_dir_fd;
     expect(sr_hle_test_io_dclose(&cpu) == 0u,
@@ -10117,6 +10222,7 @@ static void test_fd_namespace(void) {
            "the descriptor reused after async close closes cleanly");
 
     test_io_async_and_path_imports();
+    test_io_async_collection();
     test_loadstate_replay_writes_nothing();
     test_io_assign_through_syscall();
     test_io_memory_stick_cells_through_syscall();
@@ -10152,6 +10258,9 @@ static void test_fd_namespace(void) {
     fd_set_path(&cpu, path_addr, guest_path);
     expect(sr_hle_test_io_open(&cpu) == SCE_KERNEL_ERROR_TOO_MANY_OPEN_FILES,
            "ordinary allocation reports manager TOO_MANY_OPEN_FILES when fd 3..63 are exhausted");
+    cpu.r[5] = 1u;
+    expect(sr_hle_test_io_open_async(&cpu) == SCE_KERNEL_ERROR_TOO_MANY_OPEN_FILES,
+           "#5621 a full descriptor table refuses an async open at once");
 
     /* Release one slot and prove allocation succeeds again immediately */
     memset(&cpu, 0, sizeof(cpu));
@@ -11498,6 +11607,135 @@ static void test_ms0_file_rename_stays_in_its_folder(void) {
     free(saved_ms);
 }
 
+/* PSP-HLE-IO-NAMES-001. The fixture contains just App/CONFIG.INI. */
+static void test_ms0_open_results_and_stat(void) {
+    enum { OPEN_ASYNC = 0x89aa9906u, POLL = 0x3251ea56u, WAIT = 0xe23eec33u, DREAD = 0xe3eb004cu };
+    static const char file[] = "ms0:/App/CONFIG.INI";
+    static const struct { const char *path; uint32_t flags, error; } cases[] = {
+        {"ms0:/App/NONE", 1u, 0x80010002u}, {"ms0:/NONE/A", 1u, 0x80010002u},
+        {"ms0:/App", 1u, 0x8001000du}, {file, 0x0a02u, 0x80010011u},
+    };
+    expect(names_call(OPEN_ASYNC, "nknone0:/A.TXT", 1u, 0u) == 0x80020321u &&
+               names_fd_call(OPEN_ASYNC, 0u, 1u, 0u) == 0x80010016u,
+           "#5621 an unknown device and a bad path pointer fail at submission");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uint32_t fd = names_call(OPEN_ASYNC, cases[i].path, cases[i].flags, 0777u);
+        expect(fd >= 3u && fd < 64u, "#5621 a failed file open returns a descriptor");
+        if (fd >= 64u) continue;
+        const uint32_t other = names_call(NAMES_OPEN, file, 1u, 0u);
+        expect(other < 64u && other != fd && names_fd_call(NAMES_CLOSE, other, 0u, 0u) == 0u,
+               "#5621 another open cannot take the descriptor before collection");
+        expect(names_fd_call(POLL, fd, 0xffffffffu, 0u) == 0x80010016u &&
+                   names_fd_call(POLL, fd, NAMES_DATA, 0u) == 0u &&
+                   MEM_R32(NAMES_DATA) == cases[i].error && MEM_R32(NAMES_DATA + 4u) == 0xffffffffu,
+               "#5621 poll delivers the signed error once the output address is valid");
+        check_no_async(fd, NAMES_DATA, 0x80020323u);
+        expect(names_fd_call(NAMES_READ, fd, NAMES_DATA, 1u) == 0x80020323u &&
+                   names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0x80020323u,
+               "#5621 the failed descriptor is gone after collection");
+    }
+
+    const uint32_t opened = names_call(OPEN_ASYNC, file, 1u, 0u);
+    sr_hle_test_io_async_import_boundary();
+    sr_hle_test_io_async_import_boundary();
+    expect(opened < 64u && names_fd_call(NAMES_READ, opened, NAMES_DATA, 1u) == 0x80020329u,
+           "#5868 a finished open needs collection before reading");
+    expect(names_fd_call(WAIT, opened, NAMES_DATA, 0u) == 0u &&
+               MEM_R32(NAMES_DATA) == opened && !MEM_R32(NAMES_DATA + 4u),
+           "#5621 wait collects the descriptor");
+    check_no_async(opened, NAMES_DATA, 0x8002032au);
+    expect(names_fd_call(NAMES_READ, opened, NAMES_DATA, 5u) == 5u &&
+               !memcmp(SR_HOST_LINEAR(NAMES_DATA), "first", 5u), "#5621 the descriptor still reads");
+    (void)names_fd_call(NAMES_CLOSE, opened, 0u, 0u);
+
+    expect(names_call(NAMES_CHSTAT, "ms0:/App/NONE", NAMES_STAT, 1u) == 0x80010002u &&
+               names_call(NAMES_CHSTAT, "ms0:/NONE/A", NAMES_STAT, 4u) == 0x80010002u &&
+               names_call(NAMES_CHSTAT, file, SR_GUEST_RAM_END - 12u, 4u) == 0x80010016u,
+           "#5622 Chstat checks the path and the size span");
+
+    uint32_t dir = names_call(NAMES_DOPEN, "ms0:/", 0u, 0u);
+    expect(names_fd_call(DREAD, dir, NAMES_DATA, 0u) == 1u && MEM_R8(NAMES_DATA + 0x58u) != '.',
+           "#5622 the Memory Stick root has no dot entries");
+    (void)names_fd_call(NAMES_DCLOSE, dir, 0u, 0u);
+    expect(names_stat(file) == 0u && MEM_R16(NAMES_STAT + 0x10u) >= 1980u &&
+               MEM_R16(NAMES_STAT + 0x20u) >= 1980u && MEM_R16(NAMES_STAT + 0x30u) >= 1980u,
+           "#5622 a new file has three dates");
+    const uint32_t accessed = MEM_R32(NAMES_STAT + 0x20u);
+    const uint16_t day = MEM_R16(NAMES_STAT + 0x24u);
+    static const uint16_t times[][6] = {
+        {2012, 3, 4, 5, 6, 7}, {2013, 4, 5, 6, 7, 9}, {2014, 5, 6, 7, 8, 11},
+    };
+    for (unsigned i = 0; i < 3; i++)
+        for (unsigned j = 0; j < 6; j++)
+            MEM_W16(NAMES_STAT + 0x10u * (i + 1u) + j * 2u, times[i][j]);
+    MEM_W32(NAMES_STAT + 0x1cu, 890000u);
+    expect(names_call(NAMES_CHSTAT, file, NAMES_STAT, 0x38u) == 0u && names_stat(file) == 0u &&
+               MEM_R32(NAMES_STAT + 0x10u) == (3u << 16 | 2012u) &&
+               MEM_R32(NAMES_STAT + 0x14u) == (5u << 16 | 4u) &&
+               MEM_R32(NAMES_STAT + 0x18u) == (6u << 16 | 6u) && !MEM_R32(NAMES_STAT + 0x1cu) &&
+               MEM_R32(NAMES_STAT + 0x20u) == accessed && MEM_R16(NAMES_STAT + 0x24u) == day &&
+               !MEM_R16(NAMES_STAT + 0x26u) && !MEM_R32(NAMES_STAT + 0x28u) &&
+               MEM_R32(NAMES_STAT + 0x30u) == (5u << 16 | 2014u) &&
+               MEM_R32(NAMES_STAT + 0x34u) == (7u << 16 | 6u) &&
+               MEM_R32(NAMES_STAT + 0x38u) == (10u << 16 | 8u) && !MEM_R32(NAMES_STAT + 0x3cu),
+           "#5622 created and changed use even seconds, last used keeps only its original date");
+
+    MEM_W32(NAMES_STAT, 0444u);
+    expect(names_call(NAMES_CHSTAT, file, NAMES_STAT, 1u) == 0u && names_stat(file) == 0u &&
+               MEM_R32(NAMES_STAT) == 0x216du && MEM_R32(NAMES_STAT + 4u) == 0x21u,
+           "#5622 mode 0444 sets the FAT read-only bit");
+    dir = names_call(NAMES_DOPEN, "ms0:/App", 0u, 0u);
+    expect(names_fd_call(DREAD, dir, NAMES_DATA, 0u) == 1u && MEM_R32(NAMES_DATA + 0x58u) == 0x2eu &&
+               names_fd_call(DREAD, dir, NAMES_DATA, 0u) == 1u && MEM_R32(NAMES_DATA + 0x58u) == 0x2e2eu &&
+               names_fd_call(DREAD, dir, NAMES_DATA, 0u) == 1u &&
+               !memcmp(SR_HOST_LINEAR(NAMES_DATA), SR_HOST_LINEAR(NAMES_STAT), 0x40u),
+           "#5622 after . and .. the file has the same dates and permissions as its stat");
+    (void)names_fd_call(NAMES_DCLOSE, dir, 0u, 0u);
+    const uint32_t wr = names_call(NAMES_OPEN, file, 2u, 0u);
+    if (wr < 64u) (void)names_fd_call(NAMES_CLOSE, wr, 0u, 0u);
+    expect(wr == 0x8001000du &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == 0x8001000du && names_read_is(file, "first"),
+           "#5622 a read-only file refuses write and removal and remains readable");
+    /* This transition is inferred from #5622's individual attributes. */
+    MEM_W32(NAMES_STAT + 4u, 0x23u);
+    expect(names_call(NAMES_CHSTAT, file, NAMES_STAT, 2u) == 0u && names_stat(file) == 0u &&
+               MEM_R32(NAMES_STAT) == 0x216du && MEM_R32(NAMES_STAT + 4u) == 0x23u,
+           "#5622 hidden can be set while the file stays read-only");
+    MEM_W32(NAMES_STAT + 4u, 0x21u);
+    expect(names_call(NAMES_CHSTAT, file, NAMES_STAT, 2u) == 0u, "clear hidden");
+    MEM_W32(NAMES_STAT, 0777u);
+    expect(names_call(NAMES_CHSTAT, file, NAMES_STAT, 1u) == 0u && names_stat(file) == 0u &&
+               MEM_R32(NAMES_STAT) == 0x21ffu && MEM_R32(NAMES_STAT + 4u) == 0x20u,
+           "#5622 plain 0777 restores write access");
+    MEM_W32(NAMES_STAT, 0x2000u | 0444u);
+    expect(names_call(NAMES_CHSTAT, file, NAMES_STAT, 1u) == 0u && names_stat(file) == 0u &&
+               MEM_R32(NAMES_STAT) == 0x216du && MEM_R32(NAMES_STAT + 4u) == 0x21u,
+           "#5622 typed 0444 gives the same read-only file");
+    MEM_W32(NAMES_STAT + 4u, 0x20u);
+    expect(names_call(NAMES_CHSTAT, file, NAMES_STAT, 2u) == 0u && names_stat(file) == 0u &&
+               MEM_R32(NAMES_STAT) == 0x21ffu, "#5622 attributes can undo a read-only mode");
+    MEM_W32(NAMES_STAT + 4u, 0x23u);
+    expect(names_call(NAMES_CHSTAT, file, NAMES_STAT, 2u) == 0u && names_stat(file) == 0u &&
+               MEM_R32(NAMES_STAT) == 0x216du && MEM_R32(NAMES_STAT + 4u) == 0x23u,
+           "#5622 the attribute field sets read-only and hidden");
+    MEM_W32(NAMES_STAT + 4u, 0x20u);
+    expect(names_call(NAMES_CHSTAT, file, NAMES_STAT, 2u) == 0u && names_stat(file) == 0u &&
+               MEM_R32(NAMES_STAT) == 0x21ffu && MEM_R32(NAMES_STAT + 4u) == 0x20u,
+           "#5622 setting archive alone clears both attributes");
+
+    /* The read-only collision is inferred from #5620's occupied name. */
+    const char *src = "ms0:/App/NEW", *dst = "ms0:/App/OLD";
+    MEM_W32(NAMES_STAT, 0444u);
+    expect(names_write(src, "new") && names_write(dst, "old") &&
+               names_call(NAMES_CHSTAT, dst, NAMES_STAT, 1u) == 0u &&
+               names_rename(src, dst) == 0x80010011u && names_read_is(dst, "old") &&
+               names_read_is(src, "new"), "#5620 rename onto a read-only file keeps both files");
+    MEM_W32(NAMES_STAT, 0777u);
+    (void)names_call(NAMES_CHSTAT, dst, NAMES_STAT, 1u);
+    (void)names_call(NAMES_REMOVE, dst, 0u, 0u);
+    (void)names_call(NAMES_REMOVE, src, 0u, 0u);
+}
+
 /* #5623: on every host a Memory Stick name is found when it differs only in letter case, and a
  * folder can be renamed. */
 static void test_ms0_letter_case_and_folder_rename(void) {
@@ -11510,6 +11748,7 @@ static void test_ms0_letter_case_and_folder_rename(void) {
 
     expect(names_call(NAMES_MKDIR, "ms0:/App", 0777u, 0u) == 0u &&
                names_write("ms0:/App/CONFIG.INI", "first"), "the letter-case fixture is made");
+    test_ms0_open_results_and_stat();
     expect(names_read_is("ms0:/app/config.ini", "first"),
            "#5623 sceIoOpen finds a file whose name differs only in case");
     expect(names_stat("ms0:/APP/Config.ini") == 0u && MEM_R32(NAMES_STAT + 8u) == 5u &&
@@ -11699,14 +11938,12 @@ static void test_ms0_remove_and_rmdir_results(void) {
                "#5641 an open file is found through the other device name and other letter case");
         expect(names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u, "the open-file fixture closes");
     }
-    /* DIR/./F is DIR/F (measured, #5619). Windows opens it so; Linux still refuses a "." part, so the
-     * comparison itself is asked there. */
+    /* DIR/./F is DIR/F (measured, #5619). */
     static const char *const dotted[] = {"ms0:/DIR/./OPEN.BIN", "ms0:/./DIR/OPEN.BIN", "ms0:/DIR/././OPEN.BIN"};
     for (size_t i = 0; i < sizeof(dotted) / sizeof(dotted[0]); i++) {
         const char *rest = sr_hle_test_io_memstick_below(dotted[i], file);
         const char *back = sr_hle_test_io_memstick_below(file, dotted[i]);
         expect(rest && !*rest && back && !*back, "#5641 a \".\" part is no folder of its own, on either side");
-#ifdef _WIN32
         const uint32_t fd = names_call(NAMES_OPEN, dotted[i], NAMES_RDONLY, 0u);
         expect(fd < 64u && names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED && names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u,
                "#5641 a file opened with a \".\" part counts as open without it");
@@ -11714,7 +11951,6 @@ static void test_ms0_remove_and_rmdir_results(void) {
         expect(plain < 64u && names_call(NAMES_REMOVE, dotted[i], 0u, 0u) == DENIED &&
                    names_fd_call(NAMES_CLOSE, plain, 0u, 0u) == 0u && names_read_is(file, "kept"),
                "#5641 and the other way round");
-#endif
     }
     const char *below = sr_hle_test_io_memstick_below("ms0:/DIR/./SUB/F", "ms0:/DIR/.");
     expect(below && strcmp(below, "SUB/F") == 0 &&
@@ -41793,8 +42029,9 @@ static void test_extracted_data_prepares_before_guest_and_lookup_never_builds(vo
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = dir_fd;
     cpu.r[5] = dirent_addr;
-    expect(sr_hle_test_io_dread(&cpu) == 0u,
-           "full disc0 directory enumeration terminates after both sources");
+    expect(sr_hle_test_io_dread(&cpu) == 0u && MEM_R8(dirent_addr + 0x58u) == 0u &&
+               MEM_R32(dirent_addr + 0x40u) == 0x1234u,
+           "the end of a disc listing clears the name and leaves the last stat alone");
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = dir_fd;
     expect(sr_hle_test_io_dclose(&cpu) == 0u,
@@ -42163,6 +42400,73 @@ static void test_folder_names_outside_ascii(void) {
 #undef FOLDER_NAMES
 }
 
+/* #5619, PSP-3000 on 2026-12-23 (hle-io-names), and PSPAutotests tests/io/cwd.
+ * Only the Memory Stick was measured. The disc uses the same text lookup. */
+static void folder_test_parents(const char *root, const char *outside, const char *memstick) {
+    char disc[MAX_PATH + 32], dir[MAX_PATH + 64], file[MAX_PATH + 80], guard[MAX_PATH + 32];
+    snprintf(disc, sizeof(disc), "%s/data/file.bin", root);
+    snprintf(dir, sizeof(dir), "%s/PSP_GAME/USRDIR/DATA", memstick);
+    snprintf(file, sizeof(file), "%s/FILE.BIN", dir);
+    snprintf(guard, sizeof(guard), "%s/FILE", outside);
+    expect(hle_loose_write(disc, "disc") && nk_platform_mkdir_p(dir) && hle_loose_write(file, "stick") &&
+               hle_loose_write(guard, "outside") && names_write("ms0:/FILE", "inside"),
+           "#5619 the two devices and the file outside them are ready");
+
+    static const struct { const char *folder, *entry, *text; } cases[] = {
+        { "disc0:/PSP_GAME/USRDIR/NOFOLDER/../DATA", "file.bin", "disc" },
+        { "ms0:/PSP_GAME/USRDIR/NOFOLDER/../DATA", "FILE.BIN", "stick" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char guest[128];
+        snprintf(guest, sizeof(guest), "%s/FILE.BIN", cases[i].folder);
+        expect(names_read_is(guest, cases[i].text), "#5619 open skips a missing folder before ..");
+        expect(names_stat(guest) == 0u && MEM_R32(NAMES_STAT + 8u) == strlen(cases[i].text),
+               "#5619 stat finds the same file");
+        expect(folder_test_dread(cases[i].folder, cases[i].entry, 0x09108000u),
+               "#5619 the resolved folder lists the file");
+        expect(names_call(NAMES_CHDIR, cases[i].folder, 0u, 0u) == 0u &&
+                   names_read_is("FILE.BIN", cases[i].text) && names_read_is("./../DATA/FILE.BIN", cases[i].text),
+               "#5619 relative paths start in the resolved folder");
+    }
+    expect(names_read_is("fatms0:/FILE/../FILE", "inside"), "#5619 even a file can precede ..");
+    expect(names_call(NAMES_OPEN, "ms0://FILE", NAMES_RDONLY, 0u) == 0x80010016u &&
+               names_stat("ms0:/PSP_GAME//USRDIR/DATA/FILE.BIN") == 0x80010016u,
+           "#5619 a double slash is invalid on the Memory Stick");
+    expect(names_call(NAMES_OPEN, "ms0:/../FILE", NAMES_RDONLY, 0u) == 0x80010002u &&
+               names_stat("ms0:/../FILE") == 0x80010002u,
+           "#5619 .. above the root does not stay at the root");
+    expect(names_call(NAMES_OPEN, "ms0:/../FILE", NAMES_CREATE, 0777u) == 0x80010002u &&
+               names_read_is("ms0:/FILE", "inside") && sdt_file_has(guard, "outside"),
+           "#5619 neither file was truncated");
+
+    char link[MAX_PATH + 64];
+    snprintf(link, sizeof(link), "%s/link", memstick);
+    if (folder_test_link(link, outside)) {
+        expect(names_call(NAMES_OPEN, "ms0:/NO/../link/FILE", NAMES_CREATE, 0777u) >= 0x80000000u &&
+                   names_stat("ms0:/NO/../link/FILE") != 0u && sdt_file_has(guard, "outside"),
+               "#5619 a link cannot lead outside the Memory Stick after ..");
+        hle_loose_unlink(link);
+    } else {
+        fprintf(stderr, "SKIP: #5619 this host makes no folder link\n");
+    }
+    expect(names_call(NAMES_MKDIR, "ms0:/NO/../TMP", 0777u, 0u) == 0u &&
+               names_rename("ms0:/NO/../FILE", "ms0:/TMP/NO/../NEW") == 0u &&
+               names_read_is("ms0:/TMP/NEW", "inside"), "#5619 mkdir and both rename paths resolve ..");
+#ifndef _WIN32
+    expect(names_rename("ms0:/TMP", "NO/../MOVED") == 0u && names_read_is("ms0:/MOVED/NEW", "inside") &&
+               names_rename("ms0:/MOVED", "TMP") == 0u, "#5619 a relative folder rename resolves ..");
+#endif
+    MEM_W32(NAMES_STAT, 0x2000u | 0777u);
+    expect(names_call(NAMES_CHSTAT, "ms0:/NO/../TMP/NEW", NAMES_STAT, 1u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/NO/../TMP/NEW", 0u, 0u) == 0u &&
+               names_call(NAMES_RMDIR, "ms0:/NO/../TMP", 0u, 0u) == 0u,
+           "#5619 chstat, remove and rmdir resolve ..");
+    nk_remove_utf8(disc);
+    nk_remove_utf8(guard);
+    snprintf(dir, sizeof(dir), "%s/PSP_GAME", memstick);
+    nk_platform_remove_tree(dir, NULL);
+}
+
 /* 2b-2. The calls that take a path answer alike for a folder on the disc, in the unpacked files, in
  *       an archive and on the Memory Stick (#5928). */
 static void test_folder_calls_agree_between_places(void) {
@@ -42185,6 +42489,7 @@ static void test_folder_calls_agree_between_places(void) {
     s_umd_io_synthetic_enabled = 1;
     sr_hle_test_data_reset(0);
     expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY, "the folder fixture reaches READY");
+    folder_test_parents(root, path[2], memstick);
 
 #define FOLDER_DATA "disc0:/PSP_GAME/USRDIR/data"
     expect(folder_test_stat_is_listed(FOLDER_DATA "/loose/inner", FOLDER_DATA "/loose", "inner"),
@@ -42268,6 +42573,8 @@ static void test_folder_calls_agree_between_places(void) {
                "a folder behind a link in the unpacked files is refused in listing and stat");
         expect(capturing && strstr(captured, "LOOSE_DATA_OUTSIDE_ROOT") != NULL,
                "the refused folder is named in the log");
+        expect(names_call(NAMES_DOPEN, FOLDER_DATA "/NO/../loose/link/inner", 0u, 0u) == 0x80010005u,
+               "#5619 a link cannot lead outside the disc data after ..");
 #ifdef _WIN32
         rmdir(link);
 #else

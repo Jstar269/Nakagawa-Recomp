@@ -524,6 +524,9 @@ typedef struct {
      * leave this zero.  Keeping it in the merged descriptor preserves the
      * sceIoDread contract for guests that use directory-entry LBAs. */
     uint32_t lba;
+    /* Memory Stick metadata captured with the name, in UTC seconds since 1970. */
+    int64_t created, accessed, modified;
+    uint32_t attributes;
 } SrVfsDirEntry;
 
 typedef struct {
@@ -717,6 +720,7 @@ static inline int sr_vfs_dirlist_merge_lba(SrVfsDirList *list, const char *name,
     }
     if (!sr_vfs_dirlist_reserve(list, list->count + 1u)) return 0;
     SrVfsDirEntry *slot = &list->entries[list->count];
+    memset(slot, 0, sizeof(*slot));
     memcpy(slot->name, name, len + 1u);
     slot->is_dir = is_dir;
     slot->size = is_dir ? 0u : size;

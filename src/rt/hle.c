@@ -4021,6 +4021,48 @@ static void io_cwd_release_thread(uint32_t thread_uid) {
     }
 }
 
+/* #5619 (PSP-3000, hle-io-names): ms0: resolves .. as text, even after a missing name or a
+ * file. Open and getstat reject doubled slashes. Chdir accepts them (PSPAutotests io/cwd).
+ * Disc paths are unmeasured. Use the same dot rules, keep the disc's separator handling and
+ * refuse to climb above either root. The VFS still checks every surviving name. */
+static uint32_t io_resolve_path(char *path, bool chdir) {
+    uint32_t rc = hle_io_assign_path_check(path);
+    if (rc != 0u) return rc;
+    const int ms = sr_ms0_device_path(path);
+    if (!chdir && !ms && sr_vfs_strnicmp(path, "disc0:", 6u) != 0) return 0u;
+
+    char *colon = strchr(path, ':');
+    char *base = colon ? colon + 1 : path;
+    const char *p = base;
+    if (*p == '/' || *p == '\\') *base++ = '/';
+    char *out = base;
+    while (*p) {
+        const char *sep = p;
+        while (*p == '/' || *p == '\\') p++;
+        if (ms && !chdir && p - sep > 1) return 0x80010016u;
+        if (!*p) {
+            /* Keep a trailing slash for the file calls. Getstat distinguishes it from a bare name. */
+            if (!chdir && out > base) *out++ = '/';
+            break;
+        }
+        const char *part = p;
+        while (*p && *p != '/' && *p != '\\') p += sr_vfs_sjis_pair(p) ? 2 : 1;
+        const size_t length = (size_t)(p - part);
+        if (length == 1u && part[0] == '.') continue;
+        if (length == 2u && part[0] == '.' && part[1] == '.') {
+            if (out == base) return 0x80010002u;
+            while (out > base && out[-1] != '/') out--;
+            if (out > base) out--;
+            continue;
+        }
+        if (out > base) *out++ = '/';
+        memmove(out, part, length);
+        out += length;
+    }
+    *out = '\0';
+    return 0u;
+}
+
 /* PSP relative file-manager paths resolve against the calling thread's CWD. A path that starts
  * with a slash and names no device is taken to be on the CWD's device, so it never reaches another
  * device's file of that name (#5928). A PSP does that for sceIoChdir (PSPAutotests io/cwd: from
@@ -4031,7 +4073,7 @@ static void io_cwd_release_thread(uint32_t thread_uid) {
  * Device-qualified paths keep their explicit device and never pass through the
  * host filesystem before the existing contained VFS validates them. A resolved path
  * on a device the game unassigned is NO_SUCH_DEVICE (hle_io_assign_path_check). */
-uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
+uint32_t io_guest_path_mode(uint32_t guest_addr, char *out, size_t capacity, bool chdir) {
     char input[512];
     if (!out || capacity == 0u || !guest_cstr(guest_addr, input, (int)sizeof(input)))
         return 0x80010016u;
@@ -4043,12 +4085,12 @@ uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
         if (device + len >= capacity) return 0x80010024u;
         if (device) memcpy(out, at->path, device);
         memcpy(out + device, input, len + 1u);
-        return hle_io_assign_path_check(out);
+        return io_resolve_path(out, chdir);
     }
     IoCwd *cwd = io_cwd_find(sched_current_uid(), 1);
     if (!cwd) return 0x8001000cu;
     size_t cwd_len = strlen(cwd->path), input_len = strlen(input);
-    /* sceIoChdir stores its path with '/' only (io_chdir_resolve), so a '\\' at its end is the
+    /* sceIoChdir stores its path with '/' only, so a '\\' at its end is the
      * second byte of a Shift-JIS pair in the folder's name and separates nothing. */
     int separator = cwd_len != 0u && cwd->path[cwd_len - 1u] != '/';
     if (cwd_len + (size_t)separator + input_len + 1u > capacity)
@@ -4057,7 +4099,11 @@ uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
     size_t at = cwd_len;
     if (separator) out[at++] = '/';
     memcpy(out + at, input, input_len + 1u);
-    return hle_io_assign_path_check(out);
+    return io_resolve_path(out, chdir);
+}
+
+uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
+    return io_guest_path_mode(guest_addr, out, capacity, false);
 }
 
 void hle_fd_init(void) {
