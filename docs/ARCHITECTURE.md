@@ -270,6 +270,14 @@ These tools run on the development host before the native compiler.
   after the return's delay slot. When that word is `nop` padding, the first instruction after the
   padding is an entry too (#5708), because a computed jump to it names that instruction. A bare
   `jr $ra` there is not one, nor is a word that known code already owns.
+- **Code outside the named sections:** `.text` and `.sceStub.text` name an image's code, but its
+  executable segment may hold more. The build of the executable owns such code only where a
+  pointer names it or known code reaches it: by a call, a jump or a branch (#5961), or by a
+  straight line that runs on past the last word of the section. The first word reached there is an
+  entry (`trace_function` in `tools/analyze.py`). Padding (`is_padding_word`: `nop`, `break` or
+  erased bytes) that ends a section is no such line unless something reaches it, and padding alone
+  after a section is no code (`runs_on_into_code`). The build of a guest module owns no code outside
+  its named sections but its import stubs, so any other transfer out of them stops by name.
 - **Non-code in an image without relocation evidence:** when the analyzer has no relocation
   evidence for an image (`relocated_words` is `None`), it cannot tell a word that holds a code
   address from any other. That is an overlay or an `ET_EXEC` executable loaded at a fixed address,
@@ -879,9 +887,9 @@ still unowned or null once cleared stops by that name. A dispatch entered at a m
 by any other route stays the named `misaligned-control-target` stop.
 
 A guest TAIL transfer (`j`, `jr` on a register other than `$ra`, `jalr $zero`, a non-calling
-branch out of the body, or a fall-through into another entry) does not nest (#855). The body records the
-transfer in one runtime slot (`sr_tail_record`) and returns, and whoever invoked that body
-drains it:
+branch out of the body, or a fall-through into another entry or off the named code) does not nest
+(#855). The body records the transfer in one runtime slot (`sr_tail_record`) and returns, and
+whoever invoked that body drains it:
 
 - the generated CALL site (`SR_TAIL_DRAIN`);
 - the dispatcher, right after the body returns (`dispatch_call_aot`);
@@ -973,6 +981,14 @@ jumps over the labelled copy. The body's own entry counts as such a label when i
 body's lowest address (#3163): a body entered at the delay slot of a branch or call it loops back
 to runs that word once as its entry and then only as the slot (`eslot`, `eslot_likely`,
 `eslot_call`).
+
+A straight line may also run off the end of the named code: past a plain word, a call that
+returns, or a branch not taken. Where code goes on there, the body ends with a TAIL to the next
+word, as a `j` to it does, so it runs on or stops by name, translated and interpreted alike. The
+words after the section are no part of the body, unless a branch of the body goes there: whatever
+they hold, they cannot make it untranslatable. Where no code follows (a data section, or the end of
+the segment), the interpreter stops with `incomplete-executable-span`, but generated code still
+goes on without a message: it returns to its caller, or runs into the body's next block.
 
 **Entry splitting.** A body owns the code it reaches from its entry. Straight-line fall-through and
 `j` into another entry already leave through TAIL transfers, but a conditional branch, taken or not
