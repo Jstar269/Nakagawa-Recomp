@@ -129,7 +129,7 @@ moves or deletes it.
    `build_<DISC_ID>_android_progress.jsonl` and `build_<DISC_ID>_android.log` instead.
    - the build progress log, `build_<DISC_ID>_progress.jsonl`;
    - the detailed build log, `build_<DISC_ID>.log`.
-3. If you played a game, collect `game-<DISC_ID>-last.txt` from the same folder: the output of the last game session, kept after the game exits.
+3. If you played a game, collect `game-<DISC_ID>-last.txt` from the same folder: the output of the last game session, kept after the game exits. It is at most 16 MiB: a longer session keeps its start and its latest output, with one `[nakagawa] OUTPUT_CUT:` line saying how much was left out between them.
 4. If you started the player from PowerShell, review its console output locally if it helps explain the failure.
 
 **Expected result:** For a package build that started, check for its progress and detailed logs. If preflight

@@ -417,8 +417,9 @@ The plan below is the later in-player report.
 - Adds a **Developer log** panel (toggle with F12 or the controller's Select + R), with copy and save buttons. It
   holds the player's own lines, a stopped run's error code and named boundary (for a missing import,
   `unsupported-import-<name>`) and, when a game exits on its own, the exit code and the first 48 lines of the
-  game's output, where the runtime's log lines and boot events are; the whole output stays in the logs folder as
-  `game-<disc ID>-last.txt`.
+  game's output, where the runtime's log lines and boot events are; the output stays in the logs folder as
+  `game-<disc ID>-last.txt`. A long run keeps its first and latest parts there, within 16 MiB
+  ([the bound](RUNTIME_PACKAGING_ARCHITECTURE.md#a-games-output-and-its-bound)).
 - Local only: developer mode sends nothing. Saving or attaching the log replaces the user's profile path and user
   name with placeholders (`%USERPROFILE%`, `<user>`) before display.
 - Release builds keep the panel; it adds no performance cost while hidden.

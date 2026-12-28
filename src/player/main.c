@@ -6910,7 +6910,10 @@ static void player_stop_command_line_game(PlayerApp *app) {
     char kept_log[NK_MAX_PATH];
     player_app_stop_game_with_log(app, kept_log, sizeof(kept_log));
     if (player_app_game_stopping(app)) {
-        /* It may still be writing: the stick's lock stays with it, and its output stays. */
+        /* It may still be writing: the stick's lock stays with it, and its output stays. The
+           launcher ends now, so it stops reading that output, without a wait, and the file
+           holds all that arrived (#3750). */
+        nk_launch_output_finish(&app->launch_session, NULL, NULL, 0u, NULL);
         fprintf(stderr, "[PLAYER] The game has not ended yet; its output stays in %s\n",
                 app->boot_event_file_path);
     } else if (kept_log[0]) {
@@ -6976,6 +6979,7 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             player_stop_command_line_game(app);
             return 7;
         }
+        player_app_finish_game_output(app);
         app->is_game_running = false;
         player_keep_command_line_run_log(app);
         if (child_code == NK_LAUNCH_EXIT_ACCEPTANCE_REACHED) {
@@ -7010,12 +7014,14 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             player_stop_command_line_game(app);
             return 7;
         }
+        player_app_finish_game_output(app);
         app->is_game_running = false;
         player_keep_command_line_run_log(app);
         printf("[PLAYER] Headless launch child exited with code %d.\n", headless_code);
         return headless_code;
     }
     int child_code = nk_launch_wait(&app->launch_session, -1);
+    player_app_finish_game_output(app);
     app->is_game_running = false;
     bool kept = player_keep_command_line_run_log(app);
     if (log_not_kept) *log_not_kept = !kept;
@@ -10647,6 +10653,7 @@ static int player_capture_screenshot(PlayerRun *run) {
                 int code = nk_launch_wait(&app->launch_session, 0);
                 printf("[PLAYER] Child process exited with code %d\n", code);
             }
+            player_app_finish_game_output(app);
             app->is_game_running = false;
         }
 
@@ -12016,9 +12023,12 @@ static int player_shutdown(PlayerRun *run) {
         player_app_stop_game(app);
         /* Bounded: a program that does not end never holds the launcher open. On the POSIX
            desktop it keeps the stick's lock itself, so a new launcher still finds it in use. */
-        if (player_app_game_stopping(app))
+        if (player_app_game_stopping(app)) {
+            /* Nobody reads its output from here on: the file is closed with all that arrived (#3750). */
+            nk_launch_output_finish(&app->launch_session, NULL, NULL, 0u, NULL);
             fprintf(stderr, "[PLAYER] Closing: the game has not ended yet; its output stays "
                             "in %s\n", app->boot_event_file_path);
+        }
     }
     player_achievements_shutdown(run);
 

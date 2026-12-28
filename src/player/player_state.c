@@ -4032,7 +4032,9 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     /* A runtime diagnostic also proves the child reached main. Leave Quit to
        library to the player even when the first boot marker is missing. */
     if (app->child_boot_event_seen || app->startup_stop[0] || app->startup_reason[0]) return false;
-    if (player_session_has_boot_event(app->boot_event_file_path)) {
+    /* A relayed run's lines come from the relay (#3750); the file may have left them out. */
+    if (app->launch_session.output_relay ? app->relay_boot_event_seen
+                                         : player_session_has_boot_event(app->boot_event_file_path)) {
         app->child_boot_event_seen = true;
         player_dev_log_add(app, "runtime", "first boot event seen after %llu ms",
                            (unsigned long long)elapsed_ms);
@@ -10270,6 +10272,27 @@ void player_app_next_boot_event_path(char *out, size_t out_size) {
     }
 }
 
+/* Once a process, at its first launch: the run files that launchers which were ended (a
+   crash, a killed process) left in the cache folder go (#3750). Never a file a live launcher
+   holds, and never through a link. */
+static void player_remove_left_behind_run_files(PlayerApp *app) {
+    static bool done;
+    if (done) return;
+    done = true;
+    char cache_dir[MAX_PATH_LEN];
+    if (!nk_platform_get_path(NK_PATH_CACHE, cache_dir, sizeof(cache_dir))) return;
+    unsigned removed = 0u, in_use = 0u, failed = 0u;
+    if (!nk_platform_dir_exists(cache_dir)) return;
+    bool ok = nk_launch_remove_left_behind_run_files(cache_dir, (int)nk_platform_process_id(),
+                                                     &removed, &in_use, &failed);
+    if (removed > 0u || in_use > 0u || !ok) {
+        player_dev_log_add(app, "runtime",
+                           "run files left by ended launchers: %u removed, %u in use and kept, "
+                           "%u could not be removed%s",
+                           removed, in_use, failed, ok ? "" : " (or the folder could not be read)");
+    }
+}
+
 static bool player_prepare_boot_event_file(PlayerApp *app) {
     if (!app) return false;
 
@@ -10278,6 +10301,11 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     app->startup_stop[0] = '\0';
     app->startup_reason[0] = '\0';
     app->startup_stop_open_page = false;
+    app->relay_boot_event_seen = false;
+    app->relay_semantic_stop = false;
+    app->relay_stop_boundary[0] = '\0';
+    app->relay_stop_issue = 0u;
+    player_remove_left_behind_run_files(app);
     player_clear_stalled_game_notice(app, false);
     app->stalled_game_restore_game_front_requested = false;
     app->render_path_known = false;
@@ -11506,9 +11534,15 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     }
     /* From here the prepared session is the app's, started or not, as it was
        when the launch prepared app->launch_session in place. */
+    /* A run whose output was never read to its end (#3750) ends its relay before the session
+       that owns it is replaced. */
+    if (app->launch_session.output_relay)
+        nk_launch_output_finish(&app->launch_session, NULL, NULL, 0u, NULL);
     app->launch_session = work->session;
-    /* The app's copy holds the stick lock now; the work's is never released. */
+    /* The app's copy holds the stick lock now; the work's is never released. Nor does the
+       work's copy own the output relay. */
     memset(&work->session.shared_stick_lock, 0, sizeof(work->session.shared_stick_lock));
+    work->session.output_relay = NULL;
     app->stick_move_active = false;
     app->stick_move_cancel_requested = false;
     /* The first move ends once, whether this start then runs the game or not (#5918). */
@@ -11591,6 +11625,11 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
 
     app->is_game_running = true;
     app->launch_time_ms = 0;
+    if (app->launch_session.output_unbounded) {
+        player_dev_log_add(app, "runtime",
+                           "this game's log has no size limit while it runs: its package was built "
+                           "by an older Nakagawa and gets the limit when it is built again");
+    }
     /* What Discord status shows while it runs (#2259): the title from the disc's own
        metadata, the play mode and the start time; nothing else about the game or the PC. */
     snprintf(app->running_title, sizeof(app->running_title), "%s", work->game.title_name);
@@ -12091,6 +12130,7 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
                                         sizeof(app->launch_session.config.input_profile_path));
 }
 
+/* A whole line (no newline) that names a semantic stop: its boundary and issue. */
 static bool player_semantic_stop_line(const char *line, char *boundary, size_t boundary_size,
                                       unsigned int *issue_number) {
     static const char prefix[] =
@@ -12869,13 +12909,134 @@ static void player_app_publish_save_refusals(PlayerApp *app) {
                        app->launch_session.disc_id, names);
 }
 
+/* One whole line of the running game's output that holds a boot event. */
+static void player_consume_boot_event_line(PlayerApp *app, const char *line, bool live) {
+    unsigned int issue = 0u;
+    if (player_boot_event_is_first_frame(line)) {
+        app->child_first_frame = true;
+        app->startup_reason[0] = '\0';
+        if (app->startup_stop[0]) {
+            app->startup_stop[0] = '\0';
+            app->startup_stop_open_page = false;
+            player_clear_stalled_game_notice(app, live);
+        }
+    } else if (!app->child_first_frame && !app->startup_stop[0] &&
+               player_semantic_stop_line(line, app->startup_stop,
+                                         sizeof(app->startup_stop), &issue)) {
+        if (live) {
+            app->stalled_game_notice_visible = true;
+            app->stalled_game_notice_raise_requested = true;
+            app->stalled_game_restore_game_front_requested = false;
+            app->startup_stop_open_page = true;
+        }
+    } else if (!app->child_first_frame) {
+        (void)player_startup_reason_line(line, app->startup_reason, sizeof(app->startup_reason));
+    }
+    if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
+    player_app_consume_render_path_line(app, line);
+    player_boot_event_renderer(line, app->child_renderer, sizeof(app->child_renderer));
+    player_consume_savedata_event_line(app, line);
+    const int scale = nk_render_scale_event_parse(line);
+    if (scale) player_keep_session_render_scale(app, scale);
+    const int room = nk_local_play_room_event_parse(line);
+    if (room >= 0) app->local_play_room_open = room == 1;
+    if (live && player_app_boot_event_is_window_ready(line)) {
+        app->child_window_ready = true;
+    }
+}
+
+typedef struct {
+    PlayerApp *app;
+    bool live;
+} PlayerRelayRead;
+
+/* A line the output relay hands on (#3750). Every line of the run that holds BOOT_EVENT
+   comes here, also one whose bytes the bounded file leaves out. */
+static void player_take_relay_line(void *context, const char *line, size_t length) {
+    PlayerRelayRead *read = (PlayerRelayRead *)context;
+    PlayerApp *app = read->app;
+    (void)length;
+    static const char prefix[] = "BOOT_EVENT ";
+    if (strncmp(line, prefix, sizeof(prefix) - 1u) == 0) app->relay_boot_event_seen = true;
+    char boundary[sizeof(app->relay_stop_boundary)];
+    unsigned int issue = 0;
+    if (player_semantic_stop_line(line, boundary, sizeof(boundary), &issue)) {
+        app->relay_semantic_stop = true;
+        snprintf(app->relay_stop_boundary, sizeof(app->relay_stop_boundary), "%s", boundary);
+        app->relay_stop_issue = issue;
+    }
+    player_consume_boot_event_line(app, line, read->live);
+}
+
+/* How long the final read waits for a relayed game's output to end once the game has exited
+   or been stopped: its last lines are already in the pipe, unless a process it started still
+   holds it open. */
+#define PLAYER_RELAY_FINISH_MS 3000u
+
+/* What the relay did with a finished run's output, in the developer log, and on stderr when
+   something went wrong: nothing about the bound or a failed write stays silent (#3750). */
+static void player_note_relay_report(PlayerApp *app, const NkLaunchOutputReport *report) {
+    if (!report->relayed) return;
+    if (report->left_out_bytes > 0u) {
+        player_dev_log_add(app, "runtime",
+                           "game output: %llu bytes in all; the run file keeps its first and "
+                           "latest parts within %u MiB and left out %llu bytes between them "
+                           "(%llu BOOT_EVENT lines among them not kept)",
+                           (unsigned long long)report->output_bytes,
+                           (unsigned)(NK_LAUNCH_RUN_LOG_MAX_BYTES / (1024u * 1024u)),
+                           (unsigned long long)report->left_out_bytes,
+                           (unsigned long long)report->left_out_events);
+    }
+    if (report->write_error != 0) {
+        player_dev_log_add(app, "runtime",
+                           "game output could not all be written to the run file (OS error %d)",
+                           report->write_error);
+        fprintf(stderr, "[PLAYER] game output could not all be written to %s (OS error %d)\n",
+                app->boot_event_file_path, report->write_error);
+    }
+    if (report->read_error != 0) {
+        player_dev_log_add(app, "runtime",
+                           "game output could not be read to its end (OS error %d)",
+                           report->read_error);
+        fprintf(stderr, "[PLAYER] game output could not be read to its end (OS error %d)\n",
+                report->read_error);
+    } else if (!report->reached_end) {
+        player_dev_log_add(app, "runtime",
+                           "game output was still open %u ms after the game ended (a process "
+                           "it started may hold it); the launcher stopped reading it",
+                           PLAYER_RELAY_FINISH_MS);
+        fprintf(stderr, "[PLAYER] game output was still open after the game ended; "
+                        "the launcher stopped reading it\n");
+    }
+    if (report->dropped_lines > 0u) {
+        player_dev_log_add(app, "runtime",
+                           "%llu BOOT_EVENT lines of the game's output were not read in time",
+                           (unsigned long long)report->dropped_lines);
+    }
+}
+
 /* Runtime stderr is appended to this session file. Read only complete lines
- * added since the previous frame, instead of rescanning the growing log. */
+ * added since the previous frame, instead of rescanning the growing log. A
+ * relayed run's lines come from the relay instead, and the final read ends the
+ * relay, so the file is complete before anything copies it (#3750). */
 static void player_read_boot_events(PlayerApp *app, bool live) {
     if (!app || !app->boot_event_file_path[0]) return;
     /* On stop, drain only the file attached to the child that just ended.
        Its renderer facts remain useful on the game's Picture card. */
     if (!live && strcmp(app->boot_event_file_path, app->launch_session.boot_event_file_path) != 0) {
+        return;
+    }
+    if (app->launch_session.output_relay) {
+        PlayerRelayRead read = {app, live};
+        if (live) {
+            (void)nk_launch_take_output_lines(&app->launch_session, player_take_relay_line,
+                                              &read);
+            return;
+        }
+        NkLaunchOutputReport report;
+        nk_launch_output_finish(&app->launch_session, player_take_relay_line, &read,
+                                PLAYER_RELAY_FINISH_MS, &report);
+        player_note_relay_report(app, &report);
         return;
     }
     FILE *events = nk_fopen_utf8(app->boot_event_file_path, "rb");
@@ -12899,7 +13060,6 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
         return;
     }
 
-    unsigned int issue = 0u;
     uint64_t offset = app->boot_event_read_offset;
     const uint64_t snapshot_end = (uint64_t)file_end;
     char line[PLAYER_BOOT_EVENT_LINE_MAX];
@@ -12913,38 +13073,7 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
             if (!overflow) {
                 if (used && line[used - 1u] == '\r') --used;
                 line[used] = '\0';
-                if (player_boot_event_is_first_frame(line)) {
-                    app->child_first_frame = true;
-                    app->startup_reason[0] = '\0';
-                    if (app->startup_stop[0]) {
-                        app->startup_stop[0] = '\0';
-                        app->startup_stop_open_page = false;
-                        player_clear_stalled_game_notice(app, live);
-                    }
-                } else if (!app->child_first_frame && !app->startup_stop[0] &&
-                           player_semantic_stop_line(line, app->startup_stop,
-                                                     sizeof(app->startup_stop), &issue)) {
-                    if (live) {
-                        app->stalled_game_notice_visible = true;
-                        app->stalled_game_notice_raise_requested = true;
-                        app->stalled_game_restore_game_front_requested = false;
-                        app->startup_stop_open_page = true;
-                    }
-                } else if (!app->child_first_frame) {
-                    (void)player_startup_reason_line(line, app->startup_reason,
-                                                     sizeof(app->startup_reason));
-                }
-                if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
-                player_app_consume_render_path_line(app, line);
-                player_boot_event_renderer(line, app->child_renderer, sizeof(app->child_renderer));
-                player_consume_savedata_event_line(app, line);
-                const int scale = nk_render_scale_event_parse(line);
-                if (scale) player_keep_session_render_scale(app, scale);
-                const int room = nk_local_play_room_event_parse(line);
-                if (room >= 0) app->local_play_room_open = room == 1;
-                if (live && player_app_boot_event_is_window_ready(line)) {
-                    app->child_window_ready = true;
-                }
+                player_consume_boot_event_line(app, line, live);
             }
             app->boot_event_read_offset = offset;
             used = 0u;
@@ -12973,6 +13102,10 @@ static void player_drain_boot_events(PlayerApp *app) {
     app->startup_stop_open_page = false;
     player_keep_startup_stop(app);
     player_app_publish_save_refusals(app);
+}
+
+void player_app_finish_game_output(PlayerApp *app) {
+    if (app && app->launch_session.output_relay) player_read_boot_events(app, false);
 }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -13048,9 +13181,16 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     player_drain_boot_events(app);
     char stopped_boundary[96] = "";
     unsigned int stopped_issue = 0;
-    bool has_semantic_stop = player_read_semantic_stop(
-        app->boot_event_file_path, stopped_boundary, sizeof(stopped_boundary),
-        &stopped_issue);
+    /* A relayed run's named stop was read from the relay, wherever the file cut fell. */
+    bool has_semantic_stop = app->relay_semantic_stop;
+    if (has_semantic_stop) {
+        snprintf(stopped_boundary, sizeof(stopped_boundary), "%s", app->relay_stop_boundary);
+        stopped_issue = app->relay_stop_issue;
+    } else {
+        has_semantic_stop = player_read_semantic_stop(
+            app->boot_event_file_path, stopped_boundary, sizeof(stopped_boundary),
+            &stopped_issue);
+    }
     /* An exit inside 500 ms closed the game while it was starting when the
        code is non-zero or the game never presented its first frame. A clean
        exit 0 after the first frame is a short but successful run (#306).
