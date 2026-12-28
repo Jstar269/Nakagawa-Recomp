@@ -3341,10 +3341,10 @@
     "status": "partial"
   },
   "0xa85880d0": {
-    "classification": "fake_success",
+    "classification": "dedicated",
     "handler": "h_PowerCheckWlanCoexistenceClock",
     "name": "scePowerCheckWlanCoexistenceClock",
-    "status": "stub"
+    "status": "partial"
   },
   "0xa8aa591f": {
     "classification": "dedicated",
