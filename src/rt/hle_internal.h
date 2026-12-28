@@ -565,8 +565,7 @@ typedef struct {
     uint32_t avgBytesPerSec;      /* RIFF fmt nAvgBytesPerSec (bitrate source) */
     uint16_t formatTag;           /* RIFF fmt wFormatTag */
     uint8_t at3Extradata[14];     /* validated AT3 WAVEFORMATEX extension */
-    uint32_t at3FactSize;         /* RIFF fact chunk size (8 or 12) */
-    uint32_t at3FactDelay;        /* fact word after the sample count */
+    uint32_t at3FactDelay;        /* ATRAC3 fact offset, 0 for the default */
     int at3FirstFramePending;     /* no frame decoded since SetData */
     int at3SkipApplied;           /* leading samples the first call dropped (guest position offset) */
     /* Streamed AT3: file frame 0, held from SetData to prime the decoder (#1096). */

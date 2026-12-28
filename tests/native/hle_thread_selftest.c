@@ -62193,21 +62193,20 @@ static void test_at3_seek_and_loop_sound_5634(void) {
     }
 }
 
-/* Make the 8-byte fact chunk of the ATRAC3 file at TK_FILE a 12-byte one, its offset written twice. No
- * recording says whether a PSP takes such a track when its samples overrun its data, so it is taken. */
-static uint32_t tk_fact12(uint32_t size) {
+/* Resize the synthetic ATRAC3 fact chunk, or remove it for bytes == 0. */
+static uint32_t tk_fact(uint32_t size, uint32_t bytes, uint32_t third) {
     uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
-    memmove(f + 72u, f + 68u, size - 68u);
-    memcpy(f + 68u, f + 64u, 4u);
-    fixture_wr32(f + 56u, 12u);
-    fixture_wr32(f + 4u, size + 4u - 8u);
-    return size + 4u;
+    const uint32_t data = bytes ? 60u + bytes : 52u;
+    memmove(f + data, f + 68u, size - 68u);
+    if (bytes) fixture_wr32(f + 56u, bytes);
+    if (bytes >= 12u) fixture_wr32(f + 68u, third);
+    if (bytes >= 16u) fixture_wr32(f + 72u, 0u);
+    size = size - 68u + data;
+    fixture_wr32(f + 4u, size - 8u);
+    return size;
 }
-/* A track whose data ends before its sample count (#5432). With an 8-byte fact chunk it is refused
- * (headerfields.expected, both calls' limit). Where the chunk has 12 bytes nothing is recorded, and
- * the track ends with its last frame (UNMEASURED). The last check is c0mono.expected, recorded on a
- * PSP: a data chunk that claims more than the buffer holds keeps answering 0x80630023, with no end
- * flag. */
+/* #5432: headerfields.expected and at3-starts refuse a sample count past the data.
+ * A data chunk larger than the buffer still asks for data (c0mono.expected). */
 static void test_at3_data_runs_out_5432(void) {
     enum { SIZE = TD1096_HEADER + 5u * TD1096_FRAME };
     reset_fixture();
@@ -62219,18 +62218,8 @@ static void test_at3_data_runs_out_5432(void) {
         expect(refused == 0x80630008u,
                streamed ? "#5432: a stream whose samples overrun its data is refused, as recorded"
                         : "#5432: a whole track whose samples overrun its data is refused, as recorded");
-        const uint32_t size = tk_fact12(SIZE), id = tk_open(streamed ? size - TD1096_FRAME : size);
-        const unsigned calls = streamed ? 4u : 5u;
-        uint32_t end = 0u;
-        int ok = id < 8u;
-        for (unsigned c = 0; ok && c < calls; c++) {
-            ok = tk_decode(id, &end) == 1024 && end == (c + 1u == calls ? 1u : 0u);
-            if (streamed && c == 0u) ok = ok && tk_feed(id);
-        }
-        ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
-                       ATRAC_ERROR_DECODE_DATA_AFTER_END;
-        expect(ok, streamed ? "#5432: a stream whose file runs out ends on the call that uses the last frame"
-                            : "#5432: a whole track whose file runs out ends on the call that uses the last frame");
+        const uint32_t size = tk_fact(SIZE, 12u, 0u), id = tk_open(streamed ? size - TD1096_FRAME : size);
+        expect(id == 0x80630008u, "#5432: a 12-byte fact chunk cannot claim more samples than fit");
         tk_close(id);
     }
     const uint32_t size = td_build_at3_mono(TK_FILE, 70u);
@@ -62541,9 +62530,7 @@ static void test_atrac3plus_data_overrun_5432(void) {
     }
 }
 
-/* The largest sample count a header can claim (#5432): refused with an 8-byte fact chunk
- * (headerfields.expected, offset 0x400); with a 12-byte one, which nothing recorded judges, the track
- * still ends with its last frame (UNMEASURED). */
+/* #5432: even the largest sample count must fit (headerfields.expected, at3-starts). */
 static void test_at3_largest_sample_count_5432(void) {
     enum { SIZE = TD1096_HEADER + 5u * TD1096_FRAME };
     reset_fixture();
@@ -62554,77 +62541,28 @@ static void test_at3_largest_sample_count_5432(void) {
         const uint32_t refused = tk_open(streamed ? SIZE - TD1096_FRAME : SIZE);
         expect(refused == 0x80630008u, streamed ? "#5432: a stream that claims 0x7fffffff samples is refused"
                                                 : "#5432: a whole track that claims 0x7fffffff samples is refused");
-        const uint32_t size = tk_fact12(SIZE), id = tk_open(streamed ? size - TD1096_FRAME : size);
-        const unsigned calls = streamed ? 4u : 5u;
-        uint32_t end = 0u;
-        int ok = id < 8u;
-        for (unsigned c = 0; ok && c < calls; c++) {
-            ok = tk_decode(id, &end) == 1024 && end == (c + 1u == calls ? 1u : 0u);
-            if (streamed && c == 0u) ok = ok && tk_feed(id);
-        }
-        for (unsigned again = 0; again < 2u; again++)
-            ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
-                           ATRAC_ERROR_DECODE_DATA_AFTER_END;
-        /* A seek to a sample the data does not reach is past the end too. */
-        if (!streamed)
-            ok = ok && tk_call(TK_RESET, id, 100000u, 0u, 0u) == 0u &&
-                 td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
-                     ATRAC_ERROR_DECODE_DATA_AFTER_END;
-        expect(ok, streamed ? "#5432: a stream that claims 0x7fffffff samples ends with its last frame"
-                            : "#5432: a whole track that claims 0x7fffffff samples ends with its last frame");
+        const uint32_t size = tk_fact(SIZE, 12u, 1024u), id = tk_open(streamed ? size - TD1096_FRAME : size);
+        expect(id == 0x80630008u, "#5432: 0x7fffffff samples in a 12-byte fact chunk are refused too");
         tk_close(id);
     }
 }
 
-extern void sr_hle_test_atrac_first_frame_note_reset(void);
-static void test_at3_first_frame_note_3703(void) {
-    static const struct { uint32_t delay; int samples, notes; const char *what; } rows[] = {
-        {1798u, 181, 0, "#3703: delay 1798 follows the rule between measured delays"},
-        {1854u, 125, 0, "#3703: delay 1854 follows the rule between measured delays"},
-        {1978u, 1, 0, "#3703: delay 1978 was measured"},
-        {3072u, 955, 0, "#3703: delay 3072 was measured"},
-        {3073u, 954, 1, "#3703: delay 3073 still reports ATRAC3_NOT_MEASURED"},
+static void test_at3_first_frame_3703(void) {
+    static const struct { uint32_t delay; int samples; } rows[] = {
+        {1798u, 181}, {1854u, 125}, {1978u, 1}, {3072u, 955}, {3073u, 954},
     };
     reset_fixture();
     sr_hle_init();
     sr_hle_test_atrac_caps_reset();
-    FILE *capture = NULL;
-    int saved_fd = -1;
-    char log[4096];
     for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
-        const uint32_t size = tk_build_at3(rows[r].delay, 12000u);
+        const uint32_t id = tk_open(tk_build_at3(rows[r].delay, 12000u));
         uint32_t end = 0u;
-        /* An earlier track may have printed the one-time note. */
-        sr_hle_test_atrac_first_frame_note_reset();
-        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
-        const uint32_t id = tk_open(size);
-        const int samples = id < 8u ? tk_decode(id, &end) : -1;
-        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
-        expect(capturing && samples == rows[r].samples && !end &&
-                   count_occurrences(log, "ATRAC3_NOT_MEASURED") == rows[r].notes, rows[r].what);
+        expect(id < 8u && tk_decode(id, &end) == rows[r].samples && !end,
+               "#3703: the first call returns the rest of its frame, also above delay 3072");
         tk_close(id);
     }
-
-    /* A 4-byte fact chunk has no delay word. The parser refuses it before the first decode. */
-    const uint32_t size = tk_build_at3(0u, 12000u) - 4u;
-    uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
-    memmove(f + 64u, f + 68u, size - 64u);
-    fixture_wr32(f + 4u, size - 8u);
-    fixture_wr32(f + 56u, 4u);
-    sr_hle_test_atrac_first_frame_note_reset();
-    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
-    const uint32_t id = tk_open(size);
-    const uint32_t again = tk_open(size);
-    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
-    expect(capturing && id == ATRAC_ERROR_UNKNOWN_FORMAT && again == ATRAC_ERROR_UNKNOWN_FORMAT &&
-               count_occurrences(log, "ATRAC3_NOT_MEASURED") == 1,
-           "#3703: a 4-byte fact chunk is refused twice with one unmeasured note");
-    tk_close(id);
-    tk_close(again);
 }
 
-/* Where the sound starts: a 12-byte fact chunk, a start in frame 2 or later, and an ATRAC3+ stream's
- * first frame, which is decoded after frame 0. */
 static void test_atrac_start_rules_5685(void) {
     enum { RING = TD1096_HEADER + 8u * TD_MONO_FRAME + 10u, AT3P_UNIT = 9u, AT3P_UNITS = 8u, AT3P_DATA = 0x60u };
     /* atrac3p_selftest.c's synthetic mono unit, which is not silent. */
@@ -62634,22 +62572,6 @@ static void test_atrac_start_rules_5685(void) {
     sr_hle_init();
     sr_hle_test_atrac_caps_reset();
     uint32_t end = 0u;
-    /* sas.expected: offsets 1024 and 1024 start at sample 1093. Two different ones are not measured
-     * and keep the whole first frame. */
-    for (unsigned r = 0; r < 2u; r++) {
-        uint32_t size = tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES);
-        uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
-        memmove(f + 72u, f + 68u, size - 68u);
-        size += 4u;
-        fixture_wr32(f + 4u, size - 8u);
-        fixture_wr32(f + 56u, 12u);
-        fixture_wr32(f + 68u, r ? 2048u : 1024u);
-        const uint32_t id = tk_open(size);
-        expect(id < 8u && tk_decode(id, &end) == (r ? 1024 : 955) && (r || tk_same_sound(0u, 955u)),
-               r ? "#5685: a 12-byte fact chunk with two different offsets keeps the whole first frame"
-                 : "#5685: a 12-byte fact chunk with equal offsets starts at its first real sample");
-        tk_close(id);
-    }
     static const uint32_t offsets[] = {1978u, 1979u, 2100u, 3072u};
     int ok = 1;
     for (unsigned r = 0; r < 8u; r++) {
@@ -62871,6 +62793,101 @@ static void tks_add_chunk(TksTrack *t, uint32_t bytes) {
     t->size += 8u + bytes;
     fixture_wr32(f + 4u, t->size - 8u);
 }
+
+/* PSP-3000, menu, boot 458, at3-starts (2026-12-27), #5685, #5634, #3703.
+ * Compare both channels with one uninterrupted decode of the same synthetic frames.
+ * The PSP skipped ATRAC3+ in the menu. */
+static int tk_at3_call(uint32_t id, uint32_t pos, uint32_t offset, uint32_t count, uint32_t last) {
+    uint32_t end = 0u;
+    if (tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) != pos ||
+        tk_decode(id, &end) != (int)count || end != last) return 0;
+    for (uint32_t i = 0; i < count * 2u; i++) {
+        const int d = (int16_t)MEM_R16(TK_PCM + i * 2u) - s_tks_ref[offset + 69u + pos + i / 2u][i % 2u];
+        if (d < -8 || d > 8) return 0;
+    }
+    return 1;
+}
+static void test_at3_starts(void) {
+    static const struct { uint32_t bytes, second, third, offset, first, seek; } rows[] = {
+        {0, 0, 0, 1024, 955, 3}, {4, 0, 0, 1024, 955, 3},
+        {8, 0, 0, 1024, 955, 3}, {8, 1024, 0, 1024, 955, 3}, {8, 1208, 0, 1208, 771, 843},
+        {8, 500, 0, 500, 455, 527}, {8, 2500, 0, 2500, 503, 575},
+        {12, 1024, 1024, 1024, 955, 3}, {12, 1024, 1208, 1208, 771, 843},
+        {12, 1208, 1024, 1024, 955, 3}, {12, 0, 1208, 1208, 771, 843},
+        {12, 1024, 0, 1024, 955, 3}, {12, 1024, 500, 500, 455, 527},
+        {12, 500, 1024, 1024, 955, 3}, {12, 1024, 2500, 2500, 503, 575},
+        {16, 1024, 1208, 1208, 771, 843}, {16, 1208, 1024, 1024, 955, 3},
+        {16, 1024, 2500, 2500, 503, 575},
+    };
+    tks_reset();
+    const TksTrack ref = tks_build(1u, 2u, 1024u, 0u, 0, 0);
+    expect(tks_reference(&ref, 0u), "at3-starts: decode the reference track");
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        const uint32_t bytes = rows[r].bytes, offset = rows[r].offset, samples = bytes ? 6000u : 9147u;
+        char what[128];
+        snprintf(what, sizeof(what), "at3-starts: fact size %u, words %u and %u", bytes, rows[r].second, rows[r].third);
+        (void)tks_build(1u, 2u, rows[r].second, 0u, 0, 0);
+        MEM_W32(TK_FILE + 60u, samples);
+        MEM_W32(TK_FILE + 72u, 10u * ref.align);
+        const uint32_t size = tk_fact(TD1096_HEADER + 10u * ref.align, bytes, rows[r].third);
+        uint32_t id = tk_open(size);
+        int ok = id < 8u && tk_word(NID_SCE_ATRAC_GET_SOUND_SAMPLE, id) == samples - 1u;
+        for (uint32_t pos = 0u; ok && pos < samples;) {
+            uint32_t n = pos ? 1024u : rows[r].first;
+            if (n > samples - pos) n = samples - pos;
+            ok = tk_at3_call(id, pos, offset, n, pos + n == samples);
+            pos += n;
+        }
+        expect(ok && tk_call(TK_RESET, id, 3000u, 0u, 0u) == 0u &&
+                   tk_at3_call(id, 3000u, offset, rows[r].seek, 0u), what);
+        tk_close(id);
+        id = tk_open(size - 2u * ref.align);
+        expect(id < 8u && tk_at3_call(id, 0u, offset, rows[r].first, 0u), what);
+        tk_close(id);
+        if (!bytes) continue;
+        const uint32_t limit = 8192u - offset - 69u;
+        MEM_W32(TK_FILE + 4u, size - 2u * ref.align - 8u);
+        MEM_W32(TK_FILE + size - 10u * ref.align - 4u, 8u * ref.align);
+        for (uint32_t over = 0u; over <= 1u; over++) {
+            MEM_W32(TK_FILE + 60u, limit + over);
+            id = tk_call(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+            expect(id < 8u && tk_call(NID_SCE_ATRAC_SET_DATA, id, TK_FILE, size - 2u * ref.align, 0u) ==
+                       (over ? 0x80630008u : 0u), what);
+            tk_close(id);
+        }
+    }
+    static const struct { uint32_t offset, start, end, count, calls[14]; } loops[] = {
+        {1024, 2048, 6143, 13, {955, 1024, 1024, 1024, 1024, 1024, 1024, 955, 1024, 1024, 1024, 1024, 901}},
+        {1208, 1864, 5959, 14, {771, 1024, 1024, 1024, 1024, 1024, 1024, 955, 1024, 1024, 1024, 1024, 1024, 61}},
+    };
+    for (unsigned r = 0; r < 2u; r++) {
+        (void)tks_build(1u, 2u, 1024u, 0u, 0, 0);
+        MEM_W32(TK_FILE + 60u, 8000u);
+        MEM_W32(TK_FILE + 72u, 10u * ref.align);
+        const uint32_t size = tk_add_loop(tk_fact(TD1096_HEADER + 10u * ref.align, 12u, loops[r].offset),
+                                          72u, 3072u, 7167u);
+        uint32_t id = tk_open(size), pos = 0u;
+        int ok = id < 8u && tk_call(NID_SCE_ATRAC_GET_SOUND_SAMPLE, id, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u &&
+                 MEM_R32(TK_OUT) == 7999u && MEM_R32(TK_OUT + 4u) == loops[r].start &&
+                 MEM_R32(TK_OUT + 8u) == loops[r].end && tk_call(TK_SET_LOOP, id, 1u, 0u, 0u) == 0u;
+        for (unsigned c = 0; ok && c < loops[r].count; c++) {
+            const uint32_t n = loops[r].calls[c];
+            ok = tk_at3_call(id, pos, loops[r].offset, n, c + 1u == loops[r].count);
+            pos = c == 6u ? loops[r].start : pos + n;
+        }
+        expect(ok && pos == 8000u, "at3-starts: finish the loop frame and resume at the loop start");
+        tk_close(id);
+        id = tk_open(size - 2u * ref.align);
+        ok = id < 8u && tk_call(TK_SET_LOOP, id, 1u, 0u, 0u) == 0u;
+        for (unsigned c = 0; ok && c < 3u; c++)
+            ok = td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0x80630012u;
+        expect(ok && tk_call(TK_SECOND_SET, id, TK_FILE, size, 0u) == 0u &&
+                   tk_at3_call(id, 0u, loops[r].offset, loops[r].calls[0], 0u),
+               "at3-starts: the stream waits for its second buffer before playing");
+        tk_close(id);
+    }
+}
+
 /* A track played once and after seeks, half of them with another chunk behind the data. */
 static void test_atrac_every_sample_5685(void) {
     static const char *const what[2][3] = {
@@ -63154,25 +63171,24 @@ static void test_at3_synthetic_decode_bookkeeping(void) {
     expect(td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u) == 0u,
            "AT3 fixture releases its decoder context");
 
-    /* First-call length against the 8-byte fact chunk's delay word, measured
-     * on a PSP-3000 (#1096; at3-decode 2026-10-24, at3-delay-sweep 2026-10-31):
-     * delay 0 or 955..1797 gives 1024 - ((delay + 69) mod 1024) samples, a
-     * delay of 1..954 is refused by every decode with 0x80630002 and 0 samples,
-     * and the next-sample query before the call already reports the length.
+    /* #1096 measured the first call on one stream. PSP at3-starts (2026-12-27)
+     * also plays from frame 0 at small offsets. The old stream's refusal
+     * does not follow from the offset alone.
      * The position after the call is the samples returned. The fact samples
      * + delay + 69 must fit the data frames (test_atrac_fact_fit_3703); the rows
      * from 1387 use the frame and sample counts of the #3703 tracks. */
     {
-        static const struct { uint32_t delay, ret, samples, frames, fact; const char *what; } rows[] = {
-            {0u, 0u, 955u, 2u, 955u, "AT3 fact delay 0 gives a 955-sample first call"},
-            {1024u, 0u, 955u, 2u, 955u, "AT3 fact delay 1024 gives a 955-sample first call"},
-            {955u, 0u, 1024u, 2u, 1024u, "AT3 fact delay 955 gives a 1024-sample first call"},
-            {956u, 0u, 1023u, 2u, 1023u, "AT3 fact delay 956 gives a 1023-sample first call"},
-            {1387u, 0u, 592u, 3u, 1024u, "AT3 fact delay 1387 (a retail track's) gives a 592-sample first call"},
-            {1797u, 0u, 182u, 4u, 2048u, "AT3 fact delay 1797 gives a 182-sample first call"},
-            {500u, 0x80630002u, 0u, 2u, 1024u, "AT3 fact delay 500 is refused by the first decode with 0x80630002"},
-            {100u, 0x80630002u, 0u, 2u, 1024u, "AT3 fact delay 100 is refused by the first decode with 0x80630002"},
-            {1u, 0x80630002u, 0u, 2u, 1024u, "AT3 fact delay 1 is refused by the first decode with 0x80630002"},
+        static const struct { uint32_t delay, samples, frames, fact; const char *what; } rows[] = {
+            {0u, 955u, 2u, 955u, "AT3 fact delay 0 gives a 955-sample first call"},
+            {1024u, 955u, 2u, 955u, "AT3 fact delay 1024 gives a 955-sample first call"},
+            {955u, 1024u, 2u, 1024u, "AT3 fact delay 955 gives a 1024-sample first call"},
+            {956u, 1023u, 2u, 1023u, "AT3 fact delay 956 gives a 1023-sample first call"},
+            {1387u, 592u, 3u, 1024u, "AT3 fact delay 1387 (a retail track's) gives a 592-sample first call"},
+            {1797u, 182u, 4u, 2048u, "AT3 fact delay 1797 gives a 182-sample first call"},
+            {500u, 455u, 2u, 1024u, "AT3 fact delay 500 starts in frame 0"},
+            {100u, 855u, 2u, 1024u, "AT3 fact delay 100 starts in frame 0"},
+            {1u, 954u, 2u, 1024u, "AT3 fact delay 1 starts in frame 0"},
+            {954u, 1u, 2u, 1024u, "AT3 fact delay 954 returns the last sample of frame 0"},
         };
         for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
             uint32_t rid = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3,
@@ -63190,14 +63206,10 @@ static void test_at3_synthetic_decode_bookkeeping(void) {
                        MEM_R32(OUT_N) == length,
                    "AT3 next-sample before the first call is 1024 - ((delay + 69) mod 1024)");
             uint32_t ret = td1096_decode(rid, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN);
-            expect(ret == rows[r].ret && MEM_R32(OUT_N) == rows[r].samples,
-                   rows[r].what);
-            if (rows[r].ret) {
-                MEM_W32(OUT_N, 0xffffffffu);
-                expect(td24b_dispatch4(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, rid, OUT_N, 0u, 0u) == 0u &&
-                           MEM_R32(OUT_N) == 0u,
-                       "AT3 position stays 0 when the first decode is refused");
-            }
+            expect(ret == 0u && MEM_R32(OUT_N) == rows[r].samples, rows[r].what);
+            if (rows[r].samples < rows[r].fact)
+                expect(tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, rid) == rows[r].samples,
+                       "AT3 position counts the samples returned");
             (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, rid, 0u, 0u, 0u);
         }
     }
@@ -63654,7 +63666,7 @@ static void test_atrac_fact_fit_3703(void) {
                 expect(ok, what);
             }
         }
-        /* No record covers a 12-byte fact chunk. */
+        /* at3-starts skipped ATRAC3+. Keep its unmeasured 12-byte case unchanged. */
         const uint32_t overrun = frames * spf;
         td1096_build_at3_frames(TRACK, tag, frames, overrun, 0x400u);
         uint8_t *track = &g_mem[TRACK - 0x08000000u];
@@ -63663,8 +63675,8 @@ static void test_atrac_fact_fit_3703(void) {
         fixture_wr32(track + 56u, 12u);
         fixture_wr32(track + FACT_END, 0x400u);
         const uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK, size + 4u, 0u, 0u);
-        expect(id < 8u, plus ? "ATRAC3+: a 12-byte fact chunk keeps its acceptance (not measured)"
-                             : "ATRAC3: a 12-byte fact chunk keeps its acceptance (not measured)");
+        expect(plus ? id < 8u : id == BAD_PARAMS, plus ? "ATRAC3+: a 12-byte fact chunk keeps its acceptance (not measured)"
+                                                       : "ATRAC3: a 12-byte fact chunk must fit");
         if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
     }
     const uint32_t empty = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3PLUS, 0u, 0u, 0u);
@@ -64146,8 +64158,7 @@ static void at1379_build_aa3(uint32_t base, uint8_t codecByte) {
 static uint32_t at1379_reinit(uint32_t at3, uint32_t at3plus) {
     return td24b_dispatch4(AT1379_NID_REINIT, at3, at3plus, 0u, 0u);
 }
-/* The other ways a music track is refused leave one line a run too, without SR_ATRACLOG: the AA3 calls,
- * and an ATRAC3 track whose first decode a PSP refuses (delays 1 .. 954, #1096). */
+/* AA3 refusals and a bad ATRAC3 frame, without SR_ATRACLOG. */
 static void test_atrac_quiet_refusals_named_5930(void) {
     enum { AA3 = 0x08002000u, AA3_SIZE = 128u };
     char log[4096];
@@ -64164,25 +64175,26 @@ static void test_atrac_quiet_refusals_named_5930(void) {
              td24b_dispatch4(NID_SCE_ATRAC_SET_AA3_DATA_AND_GET_ID, AA3, 9u, 4096u, 0u) == AT1379_AA3_SIZE_TOO_SMALL;
         at1379_build_aa3(AA3, 5u);
         ok = ok && td24b_dispatch4(NID_SCE_ATRAC_SET_AA3_HALFWAY_BUFFER_AND_GET_ID, AA3, AA3_SIZE, 4096u, 8192u) == AT1379_AA3_INVALID_DATA;
-        (void)tk_build_at3(500u, 10000u);
-        const uint32_t id = tk_open(TD1096_HEADER + TK_AT3_FRAMES * TD_MONO_FRAME);
-        for (int again = 0; again < 2; again++)
-            ok = ok && id < 8u && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0x80630002u;
-        tk_close(id);
     }
+    const uint32_t size = tk_build_at3(500u, 10000u);
+    MEM_W8(TK_FILE + TD1096_HEADER, 0u);   /* invalid sound unit id in frame 0 */
+    const uint32_t id = tk_open(size);
+    for (int again = 0; again < 2; again++)
+        ok = ok && id < 8u && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_UNKNOWN_FORMAT &&
+             MEM_R32(TK_OUT) == 0u && tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 0u;
+    tk_close(id);
     /* A track of another container is a kind of its own: the RIFF calls still name theirs. */
     td24c_wr16(TK_FILE + 20u, 1u);
     ok = ok && tk_open(1024u) == ATRAC_ERROR_UNKNOWN_FORMAT;
     log[0] = '\0';
     if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
-    expect(ok && capturing, "#5930: the AA3 calls and the first decode refuse as before");
+    expect(ok && capturing, "#5930: the AA3 calls and the bad frame are refused");
     expect(count_occurrences(log, "ATRAC_AA3_UNSUPPORTED: ") == 1 &&
                count_occurrences(log, "SetAA3DataAndGetID buf=0x08002000 readSize=9 bufSize=9 -> 0x80631004") == 1 &&
                count_occurrences(log, "-> 0x80631003") == 1,
            "#5930: each refusal of an AA3 track is one line in the log");
-    expect(count_occurrences(log, "ATRAC_DECODE_REFUSED: ") == 1 &&
-               count_occurrences(log, "start delay 500 -> 0x80630002") == 1,
-           "#5930: a first decode that is refused is one line in the log, with the delay and the code");
+    expect(count_occurrences(log, "ATRAC_DECODE_REFUSED: ATRAC_ERROR_UNKNOWN_FORMAT: ") == 1,
+           "#5930: the decoder reports the bad frame once");
     expect(count_occurrences(log, "-> 0x80630006") == 1 &&
                count_occurrences(log, "ATRAC_SETDATA_REFUSED: SetDataAndGetID buf=0x08180000 ") == 1,
            "#5930: an AA3 refusal does not use up the RIFF calls' line");
@@ -103353,7 +103365,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac3plus_loop_after_end_5685();
     test_atrac3plus_data_overrun_5432();
     test_at3_largest_sample_count_5432();
-    test_at3_first_frame_note_3703();
+    test_at3_first_frame_3703();
+    test_at3_starts();
     test_atrac_start_rules_5685();
     test_atrac3plus_queries_5685();
     test_atrac_queries_without_track_3703();
