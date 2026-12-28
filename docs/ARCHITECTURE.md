@@ -777,8 +777,9 @@ A package build compiles the runtime at `-O2` and generated code at `-O1` for ev
 `-O0/-O0`, and an explicit `RUNTIME_OPT` or `RECOMP_OPT` wins. The level was measured for #1730
 on HST and two other titles: `-O1` ran generated guest code 11-33% faster than `-O0` outside the
 GE, and `-O2` was no faster than `-O1` beyond run-to-run noise while taking up to 3.3 times the
-build CPU time. A body too large for its unit compiles alone at `-O0`
-([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)). A title bundled in the Android APK
+build CPU time. Clang and other option sets, on public code, are in
+[`COMPILER_COMPARISON.md`](COMPILER_COMPARISON.md) (#317). A body too large for its unit compiles
+alone at `-O0` ([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)). A title bundled in the Android APK
 (`nk_add_title_runtime` in `CMakeLists.txt`) reads the same two levels from `package_cache.py` and
 each unit's fallback from `<game>_recomp_opt.mk`, and compiles generated C with the Makefile's
 `RECOMP_FLAGS`, `-fno-strict-aliasing` included. Both Android title routes compile every object
