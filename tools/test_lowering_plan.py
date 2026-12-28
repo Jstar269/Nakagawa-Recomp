@@ -384,6 +384,18 @@ class EntrySpTests(unittest.TestCase):
         with self.assertRaisesRegex(P.Unsupported, r"loads \$sp"):
             P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x1100)], {0x1000})
 
+    def test_a_body_that_leaves_for_code_it_also_holds_stays_in_c(self):
+        # Both ways join at the entry J. The branch carries J's code into the body, whose return
+        # there follows the move that gives the entry $sp back. The j is a TAIL transfer with $sp
+        # as the addu left it (#5991).
+        j = 0x1014
+        words = dict(zip(range(0x1000, 0x1020, 4), (
+            29 << 21 | 3 << 16 | 29 << 11 | 0x21,                     # addu sp,sp,v1
+            0x05 << 26 | 5 << 21 | 3, NOP, 0x02 << 26 | j >> 2, NOP,  # bne a1,zero,J; j J
+            30 << 21 | 29 << 11 | 0x21, JR_RA, NOP), strict=True))    # J: move sp,fp; jr ra
+        with self.assertRaisesRegex(P.Unsupported, r"writes it from registers"):
+            P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x1100)], {0x1000, j})
+
 
 class TransferRuleTests(unittest.TestCase):
     def test_self_jump_inner_jump_and_branch_out_match_the_c_emitter(self):

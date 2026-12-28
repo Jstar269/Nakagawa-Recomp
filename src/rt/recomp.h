@@ -2499,11 +2499,56 @@ static inline void sr_tail_record(CpuState *s, uint32_t target, RecompFn fn,
 }
 /* The bound of the release a generated body's checked $sp load from `before` to `after` makes
  * (_sp_load_check in tools/codegen.py), given the SP the body named so far, its entry SP or
- * an earlier release's bound: a load below where $sp was leaves every frame, and one at or
- * above the entry SP the frames whose restore is at or below `after` (#1935). */
+ * an earlier release's bound: a load below where $sp was, and below the entry SP, leaves every
+ * frame, and one at or above the entry SP the frames whose restore is at or below `after`
+ * (#1935). */
 static inline uint32_t sr_tail_release_bound(uint32_t named, uint32_t before, uint32_t after) {
-    if (after < before) return SR_TAIL_RELEASES_ALL;
+    if (after < before && after < named) return SR_TAIL_RELEASES_ALL;
     return after > named ? after : named;
+}
+/* The word that a sum or difference of the registers `a` and `b` set $sp from: the one nearer to
+ * `sp`, the result, since the other is the distance. */
+static inline uint32_t sr_sp_sum_from(uint32_t sp, uint32_t a, uint32_t b) {
+    const uint32_t to_a = sp - a < a - sp ? sp - a : a - sp;
+    const uint32_t to_b = sp - b < b - sp ? sp - b : b - sp;
+    return to_a <= to_b ? a : b;
+}
+/* Where a body stands after it set $sp away from its frame (#5961, #5992): the one rule of
+ * generated code (_sp_set_check in tools/codegen.py) and of the interpreter (note_sp_load).
+ *
+ * `*left` is where $sp was when the body left its frame, and 0 in it: the function then does
+ * nothing and returns 0. `entry` is its entry $sp. The write moved $sp from `before` to `after`,
+ * and `from` is the word it set $sp from, a loaded one or another register's, to which an
+ * `addiu $sp, reg, imm` or a sum (sr_sp_sum_from) adds a distance. `loaded` is 0 for a move of a
+ * register that holds no loaded word, an ordinary frame adjustment.
+ *
+ * When that move starts in, lands in or crosses the frame the body kept, from `*left` up to
+ * `entry`, the body is back in it and owes its restore as if it had never left. The frame was
+ * live all along, so no other stack, above it or below, holds those addresses. Anywhere else the
+ * body is still away, and where it stands decides which earlier restores are void: at or above
+ * `entry` those at or below $sp, and on a stack below the frame every one. A body that went up
+ * may have stayed on its own stack, as an alloca free in a piece does, and pushed a frame there
+ * since: the frame it keeps then reaches down to `before`. */
+static inline int sr_sp_set_away(uint32_t entry, uint32_t before, uint32_t from, uint32_t after,
+                                 int loaded, uint32_t *left, uint32_t *verdict, uint32_t *named) {
+    if (*left == 0u) return 0;
+    if (before < *left && *named != SR_TAIL_RELEASES_ALL) *left = before;
+    if ((from < after ? from : after) <= entry && (from < after ? after : from) >= *left) {
+        *left = 0u;
+        *verdict = SR_TAIL_OWES;
+        *named = entry;
+    } else if (loaded || (*verdict == SR_TAIL_RELEASES && after >= entry)) {
+        *verdict = SR_TAIL_RELEASES;
+        *named = after >= entry ? after : SR_TAIL_RELEASES_ALL;
+    }
+    return 1;
+}
+/* Whether a body that left its frame and releases the restores up to `named` may be on another
+ * stack, so that a copy of $sp it takes counts as a loaded word (#5961): on a stack below, where
+ * every restore is void, or at or above its entry $sp. One that went up and has pushed its way
+ * back below `entry` never left its own stack, since no stack above reaches down there. */
+static inline int sr_sp_may_be_away(uint32_t entry, uint32_t sp, uint32_t named) {
+    return named == SR_TAIL_RELEASES_ALL || sp >= entry;
 }
 /* A guest exit that returns with no record: `verdict` and `sp` are the body's _sp_kept and
  * _sp_named (#1935). */

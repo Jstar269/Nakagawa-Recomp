@@ -1034,6 +1034,68 @@ class _MapElf:
         return self.words[addr].to_bytes(4, "little")
 
 
+class FrameWalkEdgeTests(unittest.TestCase):
+    """The edges by which a body leaves for code it also holds (#5991), and the writes of $sp that
+    may bring it back to a frame it left (#5961, #5992)."""
+
+    F, J = 0x1000, 0x1018
+    _LOAD_SP, _JR_RA = 0x8C9D0000, 0x03E00008      # lw sp,0(a0); jr ra
+
+    def _join(self, *way: int) -> tuple[_MapElf, list[tuple[int, int]]]:
+        """F loads $sp and branches to J, an entry, which it also reaches by ``way``."""
+        words = [self._LOAD_SP, 0x14A00004, 0, *way]              # bne a1,zero,J
+        assert self.F + 4 * len(words) == self.J, "the fixture's labels moved"
+        words += [self._JR_RA, 0]
+        return (_MapElf({self.F + 4 * i: word for i, word in enumerate(words)}),
+                [(self.F, self.F + 4 * len(words))])
+
+    def _exits(self, elf, ranges, known, *, edges):
+        insns, labels, continuations = codegen.function_flow(elf, self.F, ranges, known)
+        self.assertIn(self.J, insns, "the branch carries F into J's code")
+        found = codegen._BodyEdges(labels, continuations, known, {}) if edges else None
+        guest, exits, _foreign = codegen._sp_exit_walk(elf, self.F, insns, labels, ranges=ranges,
+                                                       edges=found)
+        self.assertEqual(guest, exits, "every exit follows the load")
+        return exits
+
+    def test_a_transfer_to_an_entry_the_body_holds_is_an_exit(self) -> None:
+        jump = 0x08000000 | self.J >> 2
+        jal_f = 0x0C000000 | self.F >> 2
+        at = self.F + 0xC
+        for name, way, exit_ in (
+                ("j", (jump, 0, 0), at),
+                # Running on into J names the exit after J, apart from J's own exit there.
+                ("a word", (0, 0, 0), ~self.J),
+                ("a call", (0, jal_f, 0), ~self.J)):
+            with self.subTest(name):
+                elf, ranges = self._join(*way)
+                self.assertEqual(self._exits(elf, ranges, {self.F, self.J}, edges=True),
+                                 {exit_, self.J})
+                self.assertEqual(self._exits(elf, ranges, {self.F, self.J}, edges=False), {self.J})
+                body = "\n".join(codegen.emit_function(elf, self.F, ranges, {self.F, self.J}))
+                record = next(line for line in body.split("\n") if f"0x{self.J:08x}u, f_" in line)
+                self.assertIn("_sp_named, _sp_kept);", record, "the record carries the load's verdict")
+                # J is no entry here, so the body goes on inside it and only J's return leaves.
+                self.assertEqual(self._exits(elf, ranges, {self.F}, edges=True), {self.J})
+
+    def test_only_a_write_the_body_can_still_hand_on_after_may_bring_it_back(self) -> None:
+        load, move = 0x8FDD0010, 0x03C0E821                       # lw sp,16(fp); move sp,fp
+        jump = 0x08000000 | 0x1100 >> 2                           # j to another entry
+        for name, words, checked in (
+                # The epilogue of a piece of a function with an alloca, as real code has it.
+                ("returns", [load, move, self._JR_RA, 0], False),
+                ("hands on", [load, move, jump, 0], True),
+                # A context switch: the computed jump leaves the body and never comes back to L.
+                ("a switch", [0x10A00001, 0, load, 0x00C00008, 0], False)):     # L: lw sp; jr a2
+            with self.subTest(name):
+                elf = _MapElf({self.F + 4 * i: word for i, word in enumerate(words)})
+                body = "\n".join(codegen.emit_function(
+                    elf, self.F, [(self.F, self.F + 4 * len(words))], {self.F, 0x1100}))
+                self.assertIn("_sp_kept = SR_TAIL_RELEASES;", body, "the load is checked")
+                self.assertEqual("sr_sp_set_away(" in body, checked)
+                self.assertEqual("_sp_left" in body, checked)
+
+
 class FrameStoreOverlapTests(unittest.TestCase):
     """A partial VFPU store must forget every saved-SP slot it can overwrite (#3628)."""
 
@@ -2157,6 +2219,30 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
                 expected = self._emission(*args)
                 self.assertEqual(expected[0][0], "text")
                 self.assertEqual(self._emission(*args, regions), expected)
+
+    def test_shared_region_keeps_each_heads_own_sp_writes(self):
+        """The #3462 cache may not give a head the checks of an equal head elsewhere (#5992), nor
+        one that runs on into another entry the answer of one that falls off its span (#5991)."""
+        move_s1, move_fp, lw_sp, jr_ra = 0x0220E821, 0x03C0E821, 0x8C9D0000, 0x03E00008
+        above = [[move_s1, _beq_words(at + 1, 8, 0, 0), 0, 0] for at in (0, 4)]
+        ends = [[move_s1, _beq_words(at + 1, 12), 0, move_fp, *rest]
+                for at, rest in ((0, (0, 0)), (6, (jr_ra, 0)))]
+        # The branch's target loads $sp and comes back by a move, or loads it and returns.
+        for name, words, starts, gap in (
+                ("the head goes above its frame", [*above[0], *above[1], lw_sp, move_fp, _j_word(8), 0],
+                 (0, 4, 8), None),
+                ("the head runs on", [*ends[0], *ends[1], lw_sp, jr_ra, 0, 0], (0, 6, 10), (4, 6))):
+            elf = _WalkElf(words)
+            spans = _walk_span(elf)
+            if gap is not None:
+                spans = [(_WALK_BASE, _WALK_BASE + 4 * gap[0]), (_WALK_BASE + 4 * gap[1], spans[0][1])]
+            regions, options = codegen._Regions(), codegen.CodegenOptions()
+            for word in starts[:2]:
+                with self.subTest(name, entry=word):
+                    args = elf, _WALK_BASE + 4 * word, spans, {_WALK_BASE + 4 * w for w in starts}, options
+                    expected = self._emission(*args)
+                    self.assertEqual(self._emission(*args, regions), expected)
+            self.assertIn("sr_sp_set_away(", "".join(expected[0][1]), "the last head has a check")
 
     def test_interleaved_region_preserves_address_order(self):
         """A pseudo-direct jump can land between unaligned head words (#3462 review)."""

@@ -1709,9 +1709,10 @@ _LOADED = 64
 #: this nor _LOADED + r, some ways to the word loaded one and others did not, or r holds a copy
 #: of $sp that may be another stack's (#5961). Only the walk's third pass (_sp_notes) keeps it.
 _UNLOADED = 128
-#: A pseudo-register _sp_notes keeps while $sp stood at the entry $sp whenever a path to a word
-#: left the frame: such a body kept no frame of its own that a later write could come back to.
-_NO_FRAME = -3
+#: Pseudo-registers _sp_notes keeps while no path to a word has run a write that may leave the
+#: frame (_STAYED: the walk's foreign words), nor, for _HOME, a move of a register it did not load
+#: that may take $sp above the entry $sp.
+_STAYED, _HOME = -3, -4
 
 
 def _moves_into_sp(w):
@@ -1733,11 +1734,6 @@ def _copy_source(w):
     if op in (0x08, 0x09):
         return rs(w)
     return rs(w) or rt(w) if op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w)) else 0
-
-
-def _moves_sp_by_a_constant(w):
-    """How far ``w`` moves $sp when it is `addiu sp, sp, imm` (or `addi`), else 0."""
-    return s16(w) if w is not None and w >> 26 in (0x08, 0x09) and rs(w) == rt(w) == 29 else 0
 
 
 def _sp_move_sources(elf, insns):
@@ -1908,9 +1904,9 @@ def _frame_step(w, regs, slots, before=None):
     return regs, slots
 
 
-def guest_sp_exits(elf, start, insns, labels, ranges):
+def guest_sp_exits(elf, start, insns, labels, ranges, edges=None):
     """The exits of a body that leave $sp as the guest set it (#1892, #1935)."""
-    return _sp_exit_walk(elf, start, insns, labels, ranges=ranges)[0]
+    return _sp_exit_walk(elf, start, insns, labels, ranges=ranges, edges=edges)[0]
 
 
 def _loads_foreign_sp(w, regs, slots):
@@ -1925,9 +1921,15 @@ class _SpNotes:
     """What a body's emission needs beyond the sets of _sp_exit_walk, for the two shapes that
     only the run decides (#5961). ``again`` and ``mixed`` are empty for every other body.
 
-    ``again`` holds the loads of $sp and moves into it that a path reaches after one that may
-    have left the frame: such a word may bring the body back into it. ``mixed`` holds the moves
-    into $sp of a register that holds a loaded word on some ways to it and not on others.
+    ``again`` holds the writes that set $sp (_sets_sp) that a path reaches after one that may
+    have left the frame, and from which the body may still hand on: such a word may bring it
+    back into the frame, and a TAIL transfer's record says whether it did. A return leaves $sp
+    to the guest either way, so an epilogue's `move sp, fp` is not one. ``later`` says that some
+    path may set $sp again after such a write, wherever it leads and with a computed jump taken
+    to reach every label: the stack census keeps the run-time verdict for such a body. ``above``
+    holds the moves into $sp of a register the body did not load that may take $sp above the
+    entry $sp, from where a later one may come back too. ``mixed`` holds the moves into $sp of a
+    register that holds a loaded word on some ways to it and not on others.
     ``sources`` are the registers such a word can come from, and ``loads`` the words that load
     one of them. ``copies`` are the copies of $sp into one of them that a path reaches after it
     may have left the frame: on another stack such a copy counts as a loaded word, since moving
@@ -1936,6 +1938,8 @@ class _SpNotes:
     that may belong there, and _sp_notes those that do.
     """
     again: set = dataclass_field(default_factory=set)
+    later: bool = False
+    above: set = dataclass_field(default_factory=set)
     mixed: set = dataclass_field(default_factory=set)
     loads: set = dataclass_field(default_factory=set)
     copies: set = dataclass_field(default_factory=set)
@@ -1948,10 +1952,49 @@ class _SpNotes:
         """The words whose emission carries a check or a mark of this body (_sp_checked_line)."""
         marked = (addr for addr in insns if (w := read32(elf, addr)) is not None
                   and not self.sources.isdisjoint(_walk_writes(w))) if self.mixed else ()
-        return frozenset({*self.foreign, *self.again, *marked})
+        return frozenset({*self.foreign, *self.again, *(self.above if self.again else ()), *marked})
 
 
-def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
+def _j_leaves_body(addr, target, known, resume_owners, labels):
+    """True when the `j` at ``addr`` leaves its body as a TAIL transfer (_emit_j): to an entry, or
+    to an address that is no label of the body. An entry's code can be in the body all the same,
+    when a branch of the body goes there."""
+    return target != addr and (target not in labels
+                               or (target in known and target not in resume_owners))
+
+
+@dataclass(frozen=True)
+class _BodyEdges:
+    """The edges by which a body leaves for an address that it also holds (#5991).
+
+    A branch into another entry carries the body into that entry's code, so both ways of an
+    `if` that join there are in the body. A `j` to the entry, or a word or a call that runs on
+    into it (``continuations``, function_flow), still leaves by a TAIL transfer, so the frame
+    walk takes each as an exit and not as a way on inside the body. ``labels`` are the labels
+    the emitter writes."""
+    labels: object
+    continuations: dict
+    known: object
+    resume_owners: dict
+
+    def jumps_out(self, addr, target):
+        return (_j_leaves_body(addr, target, self.known, self.resume_owners, self.labels)
+                or ADDRESS_SPACE.unrelocated_jump(addr))
+
+
+def _continuation_exit(target, insns):
+    """The exit of a body that runs on into the entry ``target``, as the frame walk names it:
+    ``target``, or ~``target`` when the body holds that word too, whose own exit has the address."""
+    return ~target if target in insns else target
+
+
+def _leaves_for_held_code(elf, insns, exits):
+    """True when one of a body's ``exits`` leads to an address the body holds (_BodyEdges)."""
+    return any(addr < 0 or addr in insns and (w := read32(elf, addr)) is not None
+               and w >> 26 == 2 and jump_target(addr, w) in insns for addr in exits)
+
+
+def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges, edges=None):
     """(the exits of a body that leave $sp as the guest set it, all of its exits, the
     addresses of the $sp loads and register writes of $sp that made them the guest's).
 
@@ -1992,8 +2035,10 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     spans function_flow walked) is a branch that writes $ra before its slot: it keeps every
     other register, and one that is a jump (ends_straight_line, #3585) has no not-taken
     path. An exit is the address of a transfer that leaves the body, or the address outside
-    the body it falls into. Whether such a load or write really left the frame is known only
-    when it runs: emit_function checks each one there (_sp_load_check).
+    the body it falls into. ``edges`` (_BodyEdges) names the transfers that leave for an address
+    the body holds too; without it, each goes on inside the body. Whether such a load or write
+    really left the frame is known only when it runs: emit_function checks each one there
+    (_sp_load_check).
 
     A computed jump may land on any label, so its state goes to every label. A fan-out that
     cannot change a label is skipped (`hub`, below), which keeps the walk linear in the body
@@ -2021,12 +2066,14 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
             or _may_raise_sp_by_a_known_register(elf, insns)):
         return frozenset(), frozenset(), frozenset()
     may_raise = _may_raise_sp_by_a_known_register(elf, insns)
-    known = _sp_known_values(elf, start, insns, labels, ranges) if may_raise else ({}, {})
+    known = _sp_known_values(elf, start, insns, labels, ranges, edges) if may_raise else ({}, {})
     maybe = _SpNotes()
-    guest, exits, foreign = _sp_walk_pass(elf, start, insns, labels, ranges, known, work, maybe)[:3]
-    if maybe.mixed and (mixed := _sp_notes(elf, start, insns, labels, ranges, known).mixed):
+    guest, exits, foreign = _sp_walk_pass(elf, start, insns, labels, ranges, known, work, maybe,
+                                          edges=edges)[:3]
+    if maybe.mixed and (mixed := _sp_notes(elf, start, insns, labels, ranges, known,
+                                           edges=edges).mixed):
         guest, exits, foreign = _sp_walk_pass(elf, start, insns, labels, ranges, known, None,
-                                              mixed=mixed)[:3]
+                                              mixed=mixed, edges=edges)[:3]
     # A body whose only $sp writes are moves that load nothing gets the answer it had before
     # #3700: none. A body that may raise $sp by a subu keeps the walk's answer (#3858).
     if not (explicit_sp_write or may_raise or foreign):
@@ -2034,10 +2081,10 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     return guest, exits, foreign
 
 
-def _sp_known_values(elf, start, insns, labels, ranges):
+def _sp_known_values(elf, start, insns, labels, ranges, edges=None):
     """The GPR values known before each word and each delay slot of a body that may raise $sp by
     one of them (_may_raise_sp_by_a_known_register): the first pass of _sp_exit_walk."""
-    words, slots = _sp_walk_pass(elf, start, insns, labels, ranges, None, None)[3]
+    words, slots = _sp_walk_pass(elf, start, insns, labels, ranges, None, None, edges=edges)[3]
     # A word that is both a delay slot and reached on its own (a branch into a slot) is
     # one address, checked or not as a whole: it keeps only what both ways agree on.
     for addr, before in slots.items():
@@ -2047,37 +2094,40 @@ def _sp_known_values(elf, start, insns, labels, ranges):
     return words, slots
 
 
-def _sp_notes(elf, start, insns, labels, ranges, known=None, foreign=frozenset()):
+def _sp_notes(elf, start, insns, labels, ranges, known=None, foreign=frozenset(), edges=None):
     """The _SpNotes of a body, by a pass of its own (#5961). ``foreign`` is what _sp_exit_walk
     answered for it.
 
     The walk lets a computed jump land on every label. That is safe for its answer, but here it
-    would join the state of an epilogue's `jr t9`, a tail call with the frame gone, with that of
-    the code in the frame, and give an ordinary alloca body checks it does not need. So in a
-    body that lowers $sp, a computed jump that frees the frame in its slot, or is made at the
-    entry $sp, only leaves the body.
+    would join the state of an epilogue's `jr t9`, a tail call with the frame gone, or of a
+    context switch's `jr a1`, with that of the code in the frame, and give an ordinary body
+    checks it does not need. The emitter makes every computed jump a TAIL transfer (_emit_jr),
+    so here it only leaves the body.
     """
     if known is None:
-        known = (_sp_known_values(elf, start, insns, labels, ranges)
+        known = (_sp_known_values(elf, start, insns, labels, ranges, edges)
                  if _may_raise_sp_by_a_known_register(elf, insns) else ({}, {}))
     notes = _SpNotes(sources=_sp_move_sources(elf, insns), foreign=foreign)
-    lowers = any(_moves_sp_by_a_constant(read32(elf, addr)) < 0 for addr in insns)
-    _sp_walk_pass(elf, start, insns, labels, ranges, known, None, notes, exact=True,
-                  epilogues_leave=lowers)
+    _sp_walk_pass(elf, start, insns, labels, ranges, known, None, notes, exact=True, edges=edges)
     return notes
 
 
 def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
-                  mixed=frozenset(), *, exact=False, epilogues_leave=False):
+                  mixed=frozenset(), *, exact=False, edges=None):
     """One pass of _sp_exit_walk: its three sets, and the GPR values known before each word
     and before each delay slot (by its transfer's address) once every path has met.
 
     ``known`` is those values from a first pass, by which a ``subu sp, sp, reg`` may raise
     $sp; None makes this the first pass, in which none does. ``notes`` receives what _SpNotes
-    names, ``exact`` and ``epilogues_leave`` make this _sp_notes's pass, and ``mixed`` are the
-    moves it found to load $sp on some ways only."""
+    names, ``exact`` makes this _sp_notes's pass, and ``mixed`` are the moves it found to load
+    $sp on some ways only. ``edges`` is _sp_exit_walk's."""
     notes = _SpNotes() if notes is None else notes
     states, pending, guest, exits, foreign = {}, [], set(), set(), set()
+    # For notes.again: the word the walk is at, the words from which a path hands on by a TAIL
+    # transfer, the words each word follows, and each write that may bring the body back with
+    # the word the walk ran it at (the transfer's for a delay slot).
+    here, hands_on, follows, again = start, set(), {}, {}
+    jumps_away = False    # a computed jump after a write that may have left the frame
     counts = {"reach": 0, "fanouts": 0, "skipped": 0}
     found = ({}, {})
 
@@ -2095,9 +2145,9 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
         # One word's effect (_frame_step), with what it adds to the notes and their keys.
         after, kept = _frame_step(w, regs, slots, before)
         moves, source = _moves_into_sp(w), _copy_source(w)
-        left = _OWN_SP not in regs and _NO_FRAME not in regs
-        if left and (moves or (w >> 26 == 0x23 and rt(w) == 29)):
-            notes.again.add(addr)
+        left = (_STAYED if exact else _OWN_SP) not in regs
+        if exact and _HOME not in regs and _sets_sp(w):
+            again[addr] = here
         # A register at a known offset holds no loaded word, but it may hold another stack's $sp.
         if moves and undecided(regs, source) and (left or source not in regs):
             if not exact or source in notes.sources:
@@ -2107,8 +2157,12 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
                 after.pop(_OWN_SP, None)
         if not exact:
             return after, kept
-        if _OWN_SP in regs and _OWN_SP not in after and regs.get(29) != 0:
-            after.pop(_NO_FRAME, None)
+        if addr in foreign:
+            after.pop(_STAYED, None)
+            after.pop(_HOME, None)
+        elif moves and (after.get(29) is None or 0 < after[29] < 0x80000000):
+            notes.above.add(addr)
+            after.pop(_HOME, None)
         # The meet of two ways leaves a register with neither mark, and so does a copy of $sp
         # where only the run knows which stack it is on: a copy hands that on.
         copies_mixed = source in notes.sources and undecided(regs, source)
@@ -2124,7 +2178,9 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
                 after[_UNLOADED + reg] = 0
         return after, kept
 
-    def leave(addr, regs):
+    def leave(addr, regs, *, returns=False):
+        if not returns:
+            hands_on.add(here)
         exits.add(addr)
         if _OWN_SP not in regs or _HELD_SP not in regs:
             guest.add(addr)
@@ -2132,8 +2188,11 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
     def reach(addr, regs, slots, exit_at=None):
         counts["reach"] += 1
         if addr not in insns:
-            leave(addr if exit_at is None else exit_at, regs)
+            leave(addr if exit_at is None else exit_at, regs,
+                  returns=exit_at is None and (edges is None or edges.continuations.get(here) != addr))
             return
+        if exact:
+            follows.setdefault(addr, set()).add(here)
         old = states.get(addr)
         if old is not None:
             regs = {k: v for k, v in regs.items() if old[0].get(k) == v}
@@ -2143,6 +2202,15 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
         states[addr] = (regs, slots)
         pending.append(addr)
 
+    def run_on(addr, step, regs, slots):
+        # To the word after the one at ``addr``, and after its delay slot when ``step`` is 8,
+        # or out of the body where another entry starts there (a continuation).
+        after = addr + step
+        if edges is not None and after in insns and edges.continuations.get(addr) == after:
+            leave(_continuation_exit(after, insns), regs)
+        else:
+            reach(after, regs, slots)
+
     # The meet of every state sent to all labels so far. After a full fan-out of state A each
     # label holds a state at or below A, and states only shrink, so every label is at or
     # below hub. A state at or above hub would leave each of them as it is: reach() would
@@ -2150,11 +2218,10 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
     # guest-owned too when _OWN_SP or _HELD_SP (each always 0 while present) is missing, since
     # then it was missing from a state fanned out before.
     hub = None
-    reach(start, {29: 0, _OWN_SP: 0, _HELD_SP: 0,
-                  **({_NO_FRAME: 0} if exact else {}),
+    reach(start, {29: 0, _OWN_SP: 0, _HELD_SP: 0, **({_STAYED: 0, _HOME: 0} if exact else {}),
                   **{_UNLOADED + reg: 0 for reg in notes.sources}}, {})
     while pending:
-        addr = pending.pop()
+        here = addr = pending.pop()
         regs, slots = states[addr]
         w = read32(elf, addr)
         if w is None or is_eret(w):
@@ -2163,7 +2230,7 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
             before = fixed(0, addr, regs)
             if _loads_foreign_sp(w, regs, slots) or _writes_sp_from_registers(w, before):
                 foreign.add(addr)
-            reach(addr + 4, *step(addr, w, regs, slots, before))
+            run_on(addr, 4, *step(addr, w, regs, slots, before))
             continue
         op, fn = w >> 26, w & 0x3F
         pc_read = is_jal_pc_read(addr, w) and not ADDRESS_SPACE.unrelocated_jump(addr)
@@ -2185,12 +2252,14 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
         if _loads_foreign_sp(slot, regs, slots) or _writes_sp_from_registers(slot, before):
             foreign.add(addr + 4)
         after = step(addr + 4, slot, regs, slots, before) if slot is not None else (regs, slots)
-        if op == 2:
+        if op == 2 and edges is not None and edges.jumps_out(addr, jump_target(addr, w)):
+            leave(addr, after[0])
+        elif op == 2:
             reach(jump_target(addr, w), *after, exit_at=addr)
         elif (op == 0 and fn in (0x08, 0x09) and (fn == 0x08 or rd(w) == 0)):
-            leave(addr, after[0])
-            if rs(w) != 31 and not (epilogues_leave and (
-                    after[0].get(29) == 0 or _moves_sp_by_a_constant(slot) > 0)):
+            leave(addr, after[0], returns=fn == 0x08 and rs(w) == 31)
+            jumps_away |= rs(w) != 31 and _STAYED not in after[0]
+            if rs(w) != 31 and not exact:
                 if (hub is not None
                         and all(after[0].get(k) == v for k, v in hub[0].items())
                         and all(after[1].get(k) == v for k, v in hub[1].items())):
@@ -2203,10 +2272,10 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
                         {k: v for k, v in hub[0].items() if after[0].get(k) == v},
                         {k: v for k, v in hub[1].items() if after[1].get(k) == v})
         elif pc_read:
-            reach(addr + 8, *after)
+            run_on(addr, 8, *after)
         elif op == 3 or (op == 0 and fn == 0x09) or (is_link(w) and not linked_branch):
             kept = {k: v for k, v in after[0].items()
-                    if k in _CALL_SAVED_GPRS or k in (_OWN_SP, _HELD_SP, _NO_FRAME)
+                    if k in _CALL_SAVED_GPRS or k in (_OWN_SP, _HELD_SP, _STAYED, _HOME)
                     or k - _LOADED in _CALL_SAVED_GPRS}
             notes.calls.add(addr)
             for reg in notes.sources:
@@ -2214,12 +2283,19 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
                 if _LOADED + reg not in kept and (
                         reg not in _CALL_SAVED_GPRS or not undecided(after[0], reg)):
                     kept[_UNLOADED + reg] = 0
-            reach(addr + 8, kept, after[1])
+            run_on(addr, 8, kept, after[1])
         else:
             reach(branch_target(addr, w), *after, exit_at=addr)
             # The `b` idiom still reaches the word after its slot here, as before #3585.
             if not (linked_branch and ends_straight_line(elf, addr, w, ranges)):
-                reach(addr + 8, *((regs, slots) if is_likely(w) else after))
+                run_on(addr, 8, *((regs, slots) if is_likely(w) else after))
+    if again:
+        while before := {word for at in hands_on for word in follows.get(at, ())} - hands_on:
+            hands_on |= before
+        notes.again.update(addr for addr, word in again.items() if word in hands_on)
+    if exact:
+        notes.later = bool(again) or jumps_away and bool(labels) and any(
+            _sets_sp(read32(elf, addr)) for addr in insns)
     if work is not None:
         work.update(counts)
     return frozenset(guest), frozenset(exits), frozenset(foreign), found
@@ -2278,9 +2354,9 @@ def _frame_walk_discarded(elf, insns, options, stack_census=False):
     return refused
 
 
-def guest_owns_entry_sp(elf, start, insns, labels, ranges):
+def guest_owns_entry_sp(elf, start, insns, labels, ranges, edges=None):
     """True when some exit of a body leaves $sp as the guest set it (guest_sp_exits)."""
-    return bool(guest_sp_exits(elf, start, insns, labels, ranges))
+    return bool(guest_sp_exits(elf, start, insns, labels, ranges, edges))
 
 
 def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False):
@@ -2331,8 +2407,8 @@ def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, co
 
 def _sp_mark(addr, w, notes):
     """The statement that keeps ``_sp_loaded`` true after ``w``, or "": bit r says GPR r holds a
-    word the body loaded, a copy of one, or a copy of $sp taken on another stack (``_sp_left``
-    below the entry $sp), as the interpreter's SrLoadedWords does."""
+    word the body loaded, a copy of one, or a copy of $sp that may be another stack's
+    (sr_sp_may_be_away in src/rt/recomp.h), as the interpreter's SrLoadedWords does."""
     written = notes.sources & _walk_writes(w)
     if not notes.mixed or not written:
         return ""
@@ -2341,7 +2417,8 @@ def _sp_mark(addr, w, notes):
         return f"_sp_loaded |= 0x{mask:x}u;"
     clear = f"_sp_loaded &= ~0x{mask:x}u;"
     if notes.again and addr in notes.copies:
-        return f"{clear} if (_sp_left != _sp_entry) _sp_loaded |= 0x{mask:x}u;"
+        return (f"{clear} if (_sp_kept == SR_TAIL_RELEASES && sr_sp_may_be_away(_sp_entry, {R(29)}, "
+                f"_sp_named)) _sp_loaded |= 0x{mask:x}u;")
     source = _copy_source(w)
     if source not in notes.sources:
         return clear
@@ -2353,26 +2430,70 @@ def _sp_checked_line(addr, w, line, indent="    "):
     (_sp_load_check) and, for the shapes of _SpNotes, the return into the frame and the mark
     (#5961)."""
     notes = _BODY_SP_NOTES
-    adjust = _adjusts_sp_by_register(w)
+    adjust, moved = _adjusts_sp_by_register(w), _moved_word(w)
     if notes is None:
-        return _sp_load_check(line, indent, adjust=adjust)
-    if addr in notes.foreign:
-        line = _sp_load_check(line, indent, adjust=adjust, returns=bool(notes.again),
-                              source=_copy_source(w) if addr in notes.mixed else None)
-    elif addr in notes.again:
-        line = f"{line}\n{indent}{_SP_RETURNS}"
+        return _sp_load_check(line, indent, adjust=adjust, moved=moved)
+    loads, source = addr in notes.foreign, _copy_source(w) if addr in notes.mixed else None
+    if notes.again and _sets_sp(w):
+        line = _sp_set_check(line, w, indent, loads=loads, source=source)
+    elif loads:
+        line = _sp_load_check(line, indent, adjust=adjust, returns=bool(notes.again), source=source,
+                              moved=moved)
     mark = _sp_mark(addr, w, notes)
     return f"{line}\n{indent}{mark}" if mark else line
 
 
-#: A write that brings $sp back into the part of the frame the body kept when it left it for a
-#: lower address, ``_sp_left`` up to its entry $sp: the body is on its own stack again and owes
-#: its restore as if it had never left. The interpreter's sp_returns_to_frame is the same rule.
-_SP_RETURNS = ("if (s->r[29] >= _sp_left && s->r[29] < _sp_entry) { _sp_kept = SR_TAIL_OWES; "
-               "_sp_named = _sp_left = _sp_entry; }")
+def _sets_sp(w):
+    """True when ``w`` sets $sp from memory or from other registers, rather than moving it by an
+    amount: `lw sp`, a move into it, or a sum or difference of two other registers. Such a write
+    can bring a body back to a stack it left."""
+    return w is not None and (w >> 26 == 0x23 and rt(w) == 29 or _moves_into_sp(w)
+                              or _writes_sp_from_registers(w) and 29 not in (rs(w), rt(w)))
 
 
-def _sp_load_check(line, indent="    ", *, adjust=False, returns=False, source=None):
+def _moved_word(w):
+    """The register whose value ``w`` moves into $sp with an offset (`addiu sp, reg, imm`), or $sp
+    itself: a load or a plain move leaves the word it set $sp from there, and a sum of two other
+    registers has the verdict of a load."""
+    return _copy_source(w) if w >> 26 in (0x08, 0x09) and s16(w) else 29
+
+
+def _leaves_frame(moved, source=None):
+    """The run-time test whether a load of $sp leaves the frame it runs in: it lands below where
+    $sp was, or at or above the entry $sp. ``moved`` is its _moved_word: `addiu sp, reg, -n` from
+    a register that points into the frame, or above it, moves down on the body's own stack
+    (#5992). ``source`` is _sp_load_check's."""
+    below = ("s->r[29] < _sp_load" if moved == 29 else
+             f"(s->r[29] < _sp_load && {R(moved)} < _sp_load && {R(moved)} < _sp_entry)")
+    leaves = f"{below} || s->r[29] >= _sp_entry"
+    return leaves if source is None else f"(_sp_loaded >> {source} & 1u) && ({leaves})"
+
+
+def _sp_set_check(line, w, indent="    ", *, loads, source=None):
+    """``line``, the emission of ``w``, which sets $sp (_sets_sp) in a body that may come back to
+    a frame it left (_SpNotes.again), and what it makes of the frame (#5961, #5992).
+
+    ``_sp_left`` is where $sp was when the body left its frame, and 0 in it. Away from it
+    sr_sp_set_away in src/rt/recomp.h decides, which the interpreter calls too. In it a load has
+    _sp_load_check's verdict. A move of a register the body did not load is an ordinary
+    adjustment and releases nothing, but above the entry $sp the body is away until it comes
+    back. ``loads`` says whether ``w`` is a load or a register write that counts as one, and
+    ``source`` is as in _sp_load_check."""
+    moved = _moved_word(w)
+    start = (f"sr_sp_sum_from({R(29)}, {R(rs(w))}, {R(rt(w))})" if _writes_sp_from_registers(w)
+             else R(moved))
+    loaded = "0" if not loads else "1" if source is None else f"_sp_loaded >> {source} & 1u"
+    released = (f"if ({_leaves_frame(moved, source)}) {{ _sp_left = _sp_load;\n"
+                f"{indent}      _sp_kept = SR_TAIL_RELEASES;\n"
+                f"{indent}      _sp_named = sr_tail_release_bound(_sp_named, _sp_load, {R(29)}); }}")
+    above = "if (s->r[29] > _sp_entry) _sp_left = _sp_load;"
+    stays = (above if not loads else released if source is None else f"{released} else {above}")
+    return (f"{indent}{{ uint32_t _sp_load = s->r[29];\n{line}\n"
+            f"{indent}  if (!sr_sp_set_away(_sp_entry, _sp_load, {start}, s->r[29], {loaded}, "
+            f"&_sp_left, &_sp_kept, &_sp_named)) {{\n{indent}    {stays} }} }}")
+
+
+def _sp_load_check(line, indent="    ", *, adjust=False, returns=False, source=None, moved=29):
     """``line``, a $sp load the frame walk does not own, and the run-time verdict on it (#1935).
 
     A write of $sp from registers (_writes_sp_from_registers, #3576) gets the same verdict, so
@@ -2393,21 +2514,16 @@ def _sp_load_check(line, indent="    ", *, adjust=False, returns=False, source=N
     whose restore is at or below it, so a piece's load into a frame that an earlier body of
     the chain handed on keeps that body's restore.
 
-    ``returns`` is a body with a later $sp write that may bring it back (_SpNotes.again): the
-    check notes where the body left its frame (``_sp_left``) and takes a write back into it as
-    the return (_SP_RETURNS). ``source`` is the register of a move that is a load only on some
-    ways to it: the verdict holds only when that register holds a loaded word (_sp_mark).
+    ``returns`` is a move by a register in a body that may come back to a frame it left: it
+    notes where the body left (``_sp_left``, _sp_set_check). ``source`` is the register of a
+    move that is a load only on some ways to it: the verdict holds only when that register holds
+    a loaded word (_sp_mark). ``moved`` is the write's _moved_word (_leaves_frame).
     """
-    if returns or source is not None:
-        leaves = ("s->r[29] >= _sp_entry" if adjust else
-                  "s->r[29] < _sp_load || s->r[29] >= _sp_entry")
-        if source is not None:
-            leaves = f"(_sp_loaded >> {source} & 1u) && ({leaves})"
-        left = ("\n" + f"{indent}    _sp_left = s->r[29] >= _sp_entry ? _sp_entry : "
-                "_sp_kept == SR_TAIL_OWES ? _sp_load : _sp_left;") if returns else ""
-        back = f"{indent}  {_SP_RETURNS} else\n" if returns else ""
+    if returns or source is not None or moved != 29:
+        leaves = "s->r[29] >= _sp_entry" if adjust else _leaves_frame(moved, source)
+        left = f"\n{indent}    if (_sp_left == 0u) _sp_left = _sp_load;" if returns else ""
         before = "s->r[29]" if adjust else "_sp_load"
-        return (f"{indent}{{ uint32_t _sp_load = s->r[29]; (void)_sp_load;\n{line}\n{back}"
+        return (f"{indent}{{ uint32_t _sp_load = s->r[29]; (void)_sp_load;\n{line}\n"
                 f"{indent}  if ({leaves}) {{{left}\n{indent}    _sp_kept = SR_TAIL_RELEASES;\n"
                 f"{indent}    _sp_named = sr_tail_release_bound(_sp_named, {before}, s->r[29]); }} }}")
     if adjust:
@@ -4801,6 +4917,7 @@ class _Region:
         self.code = None
         self.calls_body = None
         self.skips = None
+        self.slots_checked = False
         self.counted = []
 
 
@@ -4811,12 +4928,13 @@ class _RegionWords:
         self.head = head
         self.region = region
 
-    def frame_key(self, elf):
+    def frame_key(self, elf, continuations):
         # Same words in the same order, except for branches to the same
-        # pending targets. No edge of the frame walk may re-enter the head.
+        # pending targets, and the same way out at the head's end: into
+        # another entry or not. No edge of the frame walk may re-enter the head.
         if not self.head.isdisjoint(self.region.boundaries):
             return None
-        key = []
+        key = [self.head.isdisjoint(continuations)]
         for pc in sorted(self.head):
             w = read32(elf, pc)
             if w is None:
@@ -5679,7 +5797,8 @@ class _BodyContext:
     ``labels`` already carries the planned skip targets and the entry label, ``dup_slot_skips``
     maps a control instruction to the word its inline delay slot lets control jump over, and
     ``resumable`` is the final answer, after a body that loads ``$sp`` has claimed every exit,
-    and ``guest_exits`` are the exits of a body that claimed only some (#1935).
+    and ``guest_exits`` are the exits of a body that claimed only some (#1935), its transfers by
+    address; ``guest_continuations`` are the entries it runs on into through such an exit.
     ``sp_kept`` is a body whose guest-owned exits tell the drain whether a $sp load it ran
     left its frame (a TAIL by its record, a return by sr_tail_note_exit), and ``sp_checks``
     are those loads and its register writes of $sp (_sp_load_check).
@@ -5698,6 +5817,7 @@ class _BodyContext:
     stack_census: bool
     start: int
     guest_exits: frozenset
+    guest_continuations: frozenset
     sp_kept: bool = False
     sp_checks: frozenset = frozenset()
     options: CodegenOptions | None = None
@@ -6081,13 +6201,11 @@ def _emit_j(ctx, out, addr, w, ds, dsw):
         # Self-loop (a spin wait): the native call below would recurse on the host
         # stack once per iteration. Keep it a backward goto with the preemption point.
         out.append(f"    SR_YIELD(s, {G(addr)}); goto L_{target:08x};")
-    elif (target in known or target in resume_owners) and not (
-        target in resume_owners and target in labels
-    ):
-        out.append(f"    {emit_tail_transfer(G(target), ADDRESS_SPACE.symbol(target, resume_owners), resumable or addr in guest_exits, stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)}")
-    elif target in labels:
+    elif not _j_leaves_body(addr, target, known, resume_owners, labels):
         y = f"SR_YIELD(s, {G(addr)}); " if target <= addr else ""   # backward j: loop edge
         out.append(f"    {y}goto L_{target:08x};")
+    elif target in known or target in resume_owners:
+        out.append(f"    {emit_tail_transfer(G(target), ADDRESS_SPACE.symbol(target, resume_owners), resumable or addr in guest_exits, stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)}")
     else:
         out.append(f"    {{ uint32_t _t = {G(target)}; {emit_tail_transfer('_t', None, resumable or addr in guest_exits, stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}")
 
@@ -6193,11 +6311,11 @@ def _emit_continuation_blocks(ctx, out):
     """The blocks that continue a body past a synthetic boundary, after the sorted words."""
     resume_owners, dispatch_boundaries, continuations = ctx.resume_owners, ctx.dispatch_boundaries, ctx.continuations
     resumable, stack_census = ctx.resumable, ctx.stack_census
-    guest_exits = ctx.guest_exits
     # Do not let an unrelated natural end path fall into the first continuation
     # block merely because the blocks live after the sorted instruction bodies.
     out.append("    goto _sr_fallthrough_return;")
     for target in sorted(set(continuations.values())):
+        guest = target in ctx.guest_continuations
         out.append(f"  _sr_cont_{target:08x}: ;")
         if dispatch_boundaries and target in dispatch_boundaries:
             # An omitted address remains a guest execution boundary even when a
@@ -6206,10 +6324,10 @@ def _emit_continuation_blocks(ctx, out):
             # dispatch the guest target and then leave the current native body.
             out.append(
                 f"    {{ uint32_t _t = {G(target)}; "
-                f"{emit_tail_transfer('_t', None, resumable or target in guest_exits, stack_census, sp_kept=ctx.sp_kept and target in guest_exits)} }}"
+                f"{emit_tail_transfer('_t', None, resumable or guest, stack_census, sp_kept=ctx.sp_kept and guest)} }}"
             )
         else:
-            out.append(f"    {emit_tail_transfer(G(target), ADDRESS_SPACE.symbol(target, resume_owners), resumable or target in guest_exits, stack_census, 'synthetic boundary: the owning entry frame is restored after the chain', sp_kept=ctx.sp_kept and target in guest_exits)}")
+            out.append(f"    {emit_tail_transfer(G(target), ADDRESS_SPACE.symbol(target, resume_owners), resumable or guest, stack_census, 'synthetic boundary: the owning entry frame is restored after the chain', sp_kept=ctx.sp_kept and guest)}")
     out.append("  _sr_fallthrough_return: ;")
 
 
@@ -6306,26 +6424,40 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     if refusal is not None:
         # An earlier word in this entry can still refuse first.
         insns = {pc for pc in insns.head if pc < refusal[0]}
+    flow_labels = labels
+    if region is not None:
+        if region.skips is None:
+            region.skips = _dup_slot_skips(elf, region.words, labels)
+            region.labels = labels | set(region.skips.values())
+            region.ordered = sorted(region.words)
+        dup_slot_skips = region.skips
+        entry_label = start > region.ordered[0]
+        labels = region.labels
+        if entry_label and refusal is None:
+            labels = labels | {start}
+    else:
+        entry_label, labels, dup_slot_skips = _body_labels(elf, start, insns, labels)
+    edges = _BodyEdges(labels, continuations, known, resume_owners)
     # An exit that a load of $sp, or a write of it from registers, reaches leaves $sp to the
     # guest, as a resume body's do. A body whose emission is certain to be refused gives the
     # same refusal without the walk.
     relocations = ADDRESS_SPACE.relocations
     cache_refusal = (region is not None and not stack_census and not refusal
                      and not (relocations and relocations.relocatable and relocations.sites))
-    key = insns.frame_key(elf) if isinstance(insns, _RegionWords) else None
+    key = insns.frame_key(elf, continuations) if isinstance(insns, _RegionWords) else None
     if key is not None and region.frame is not None and region.frame[0] == key:
         _, guest_exits, exits, foreign_loads, notes = region.frame
     else:
         guest_exits, exits, foreign_loads = (
             (frozenset(), frozenset(), frozenset())
             if refusal or resumable or _frame_walk_discarded(elf, insns, options, stack_census)
-            else _sp_exit_walk(elf, start, insns, labels, ranges=ranges))
-        notes = (_sp_notes(elf, start, insns, labels, ranges, foreign=foreign_loads) if guest_exits
-                 else _SpNotes())
+            else _sp_exit_walk(elf, start, insns, flow_labels, ranges=ranges, edges=edges))
+        notes = (_sp_notes(elf, start, insns, flow_labels, ranges, foreign=foreign_loads, edges=edges)
+                 if guest_exits else _SpNotes())
         # Only the equality of exits with guest_exits matters. Keep all
         # address-specific checks and guest exits in the common part.
         if (key is not None and not notes.mixed and guest_exits <= region.words
-                and foreign_loads <= region.words and notes.again <= region.words):
+                and foreign_loads | notes.words(elf, insns) <= region.words):
             region.frame = key, guest_exits, exits, foreign_loads, notes
     # Whether a $sp load, or a register write of $sp (#3576), left the frame is known only
     # when it runs (#1935): a body with guest-owned exits keeps its entry $sp and checks each.
@@ -6351,30 +6483,24 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
             # The census leaves such a body unwrapped, so its other exits keep their restore.
             stack_census = False
     # Only the run tells whether a body of _SpNotes came back, or loaded what it moved (#5961),
-    # so the census keeps the run-time verdict there too.
-    sp_kept = sp_kept or bool(notes.again or notes.mixed)
-    if start in labels:
+    # so the census keeps the run-time verdict there too, and where a guest-owned exit leads to
+    # code the body holds (#5991).
+    sp_kept = (sp_kept or notes.later or bool(notes.mixed)
+               or _leaves_for_held_code(elf, insns, guest_exits))
+    if start in flow_labels:
         _refuse_argument_site_on_a_loop(start)
-    if region is None or region.skips is None:
-        _check_delay_slot_labels(elf, start, insns, labels, continuations, ranges)
+    if region is None or not region.slots_checked:
+        _check_delay_slot_labels(elf, start, insns, flow_labels, continuations, ranges)
+        if region is not None:
+            region.slots_checked = True
     # Static verification asserts translation-time constants; a runtime module's
     # relocated immediates and link values are not constants, so it carries none.
     # A variable-import site's immediate is the linker's too, so its body carries none either.
     sv_points = ({} if not options.static_verify or ADDRESS_SPACE.runtime_module
                  or not ADDRESS_SPACE.patched.keys().isdisjoint(insns)
-                 else sv_plan(elf, insns, labels, hst_profile=hst_profile, options=options, entry=start))
-    if region is not None:
-        if region.skips is None:
-            region.skips = _dup_slot_skips(elf, region.words, labels)
-            region.labels = labels | set(region.skips.values())
-            region.ordered = sorted(region.words)
-        dup_slot_skips = region.skips
-        entry_label = start > region.ordered[0]
-        labels = region.labels
-        if entry_label and refusal is None:
-            labels = labels | {start}
-    else:
-        entry_label, labels, dup_slot_skips = _body_labels(elf, start, insns, labels)
+                 else sv_plan(elf, insns, flow_labels, hst_profile=hst_profile, options=options, entry=start))
+    guest_continuations = frozenset(target for target in continuations.values()
+                                    if _continuation_exit(target, insns) in guest_exits)
     out = []
     out.append(f"void {ADDRESS_SPACE.symbol(start, resume_owners)}(CpuState *s) {{")
     out.append(f"    SR_YIELD(s, {G(start)});")   # preemption point (no-op unless scheduler active)
@@ -6386,14 +6512,15 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
         out.append("    uint32_t _sp_kept = 1u; (void)_sp_kept;")
         out.append("    uint32_t _sp_named = _sp_entry; (void)_sp_named;")
         if notes.again:
-            out.append("    uint32_t _sp_left = _sp_entry; (void)_sp_left;")
+            out.append("    uint32_t _sp_left = 0u; (void)_sp_left;")
         if notes.mixed:
             out.append("    uint32_t _sp_loaded = 0u; (void)_sp_loaded;")
     if entry_label:
         out.append(f"    goto L_{start:08x};")
     ctx = _BodyContext(elf, ranges, known, resume_owners, dispatch_boundaries, labels, continuations,
                        dup_slot_skips, hst_profile, lle_cpu, resumable, stack_census, start, guest_exits,
-                       sp_kept, notes.words(elf, insns) if sp_kept else frozenset(), options=options)
+                       guest_continuations, sp_kept,
+                       notes.words(elf, insns) if sp_kept else frozenset(), options=options)
     _BODY_SP_CHECKS.clear()
     _BODY_SP_CHECKS.update(ctx.sp_checks)
     _BODY_SP_NOTES = notes if sp_kept and (notes.again or notes.mixed) else None
@@ -6441,10 +6568,11 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
             if declaration is not None:
                 out.insert(1, declaration)
             PROMOTION_STATS["functions"] += 1
-        outside = {addr for addr in guest_exits if addr not in insns}
-        # A continuation is a TAIL. Remove all of them in one pass over the targets.
-        falls_off_as_guest = bool(outside and outside.difference(continuations.values()))
-        out.append(f"    {emit_host_fallthrough(resumable or bool(outside), stack_census=stack_census, sp_kept=ctx.sp_kept and falls_off_as_guest)}")
+        # A continuation is a TAIL, recorded in its block; only falling off the body returns.
+        # Take them all away in one pass over the targets.
+        falls_out = {addr for addr in guest_exits if addr >= 0 and addr not in insns}
+        falls_off_as_guest = bool(falls_out and falls_out.difference(continuations.values()))
+        out.append(f"    {emit_host_fallthrough(resumable or bool(falls_out), stack_census=stack_census, sp_kept=ctx.sp_kept and falls_off_as_guest)}")
         out.append("}")
         out.append("")
         # A head with a frame key has no jal or linked branch, so only
