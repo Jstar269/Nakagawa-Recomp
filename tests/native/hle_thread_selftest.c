@@ -39299,6 +39299,36 @@ static void test_route_sample_reads_vram_not_the_ge_status_port(void) {
            "every sampled cell is the stored colour; the GE status word replaced no pixel");
 }
 
+/* SR_FBDUMP also writes the raw eDRAM, so that a rendered region can be found in it. It read the
+ * words through MEM_R32 too, so the image held the GE status word at 0x04084000 in place of the
+ * two halfwords there. */
+extern void sr_hle_test_dump_edram(const char *path);
+static void test_edram_image_reads_vram_not_the_ge_status_port(void) {
+    static const char *const path = HLE_BUILD_ROOT "/hle_edram.bin";
+    static const uint8_t at_port[8] = {0x20u, 0x40u, 0x60u, 0xffu, 0x21u, 0x41u, 0x61u, 0xfeu};
+    static const uint8_t at_end[4] = {0x9au, 0xbcu, 0xdeu, 0xf0u};
+
+    reset_fixture();
+    sr_hle_init();
+    for (uint32_t i = 0; i < sizeof at_port; i++) sr_w8(0x04084000u + i, at_port[i]);
+    for (uint32_t i = 0; i < sizeof at_end; i++) sr_w8(0x041ffffcu + i, at_end[i]);
+    remove(path);
+    sr_hle_test_dump_edram(path);
+
+    uint8_t port[sizeof at_port] = {0}, end[sizeof at_end] = {0}, extra;
+    FILE *f = fopen(path, "rb");
+    expect(f != NULL, "the eDRAM image is written");
+    if (!f) return;
+    const int read_port = fseek(f, 0x84000, SEEK_SET) == 0 && fread(port, 1, sizeof port, f) == sizeof port;
+    const int read_end = fseek(f, 0x1ffffc, SEEK_SET) == 0 && fread(end, 1, sizeof end, f) == sizeof end;
+    expect(read_port && memcmp(port, at_port, sizeof port) == 0,
+           "the eDRAM image holds the word at the GE status port and the one after it");
+    expect(read_end && memcmp(end, at_end, sizeof end) == 0 && fread(&extra, 1, 1, f) == 0,
+           "the eDRAM image ends with the last word of the 2 MB");
+    fclose(f);
+    remove(path);
+}
+
 /* ---- extracted-data census preparation seam ---------------------------------
  *
  * The cold extracted-data index census must never begin from a guest HLE call.
@@ -109975,6 +110005,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_vcount_credits_one_deferred_period_on_resume();
     test_route_observer_waits_for_guest_scanout_state();
     test_route_sample_reads_vram_not_the_ge_status_port();
+    test_edram_image_reads_vram_not_the_ge_status_port();
     test_extracted_data_prepares_before_guest_and_lookup_never_builds();
     test_disc_route_serves_archive_and_loose_content_in_one_namespace();
     test_folder_calls_agree_between_places();
