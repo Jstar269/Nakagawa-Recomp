@@ -2,7 +2,7 @@
 
 Branch `claude/rtz-reviews-20261228`, based on main 26371af4ca8b (#6149 landed). It holds only this file, the reviews and
 patches under `rtz-reviews/`. Take single patches from it; don't merge the branch. Nothing was posted on GitHub and
-nothing was pushed to an author's branch. State: 28 Dec 2026, 22:50Z.
+nothing was pushed to an author's branch. State: 28 Dec 2026, 23:55Z.
 
 ## Verdicts
 
@@ -16,6 +16,10 @@ nothing was pushed to an author's branch. State: 28 Dec 2026, 22:50Z.
 | claude/festive-carson-8ekcab | feff305a757d | **APPROVE** | [text](rtz-reviews/festive-carson-8ekcab.md) |
 | Pull request 5317 | 131ae84c766e | **APPROVE** | [text](rtz-reviews/pr-5317.md) |
 | Pull request 5064 | 19d819fc8a8b | **APPROVE** | [text](rtz-reviews/pr-5064.md) |
+| Issues lane: 5ea757916 (#308), 8af106115 (#5739), 353d54641 (#4084), 973606bee (#5583), 16c785e7a (#343), b273ddfb2 (#6158) | each commit | **APPROVE** | [text](rtz-reviews/rtz-issues-fixes.md) |
+| Issues lane: d123bdd9a (#1386) | d123bdd9a | **CHANGES**, repair ready | [text](rtz-reviews/rtz-issues-fixes.md) |
+| Fixes lane: e549ab544 (#6084), d70306944 (#4027), 3dd5fa6e8 (#4817), 044fbd396 (#5924), 122e6b499 (tests of #4009) | each commit | **APPROVE** | [text](rtz-reviews/rtz-fixes.md) |
+| Fixes lane: 81dc5b63f (#4009) | 81dc5b63f | **CHANGES**, repair ready | [text](rtz-reviews/rtz-fixes.md) |
 
 Each reviewer was a separate agent that had been given no other opinion and took the author's report as claims to check.
 The lane itself ran the main blocking input of the saves and of the stack switch again, on the old and
@@ -66,6 +70,25 @@ patch file for it here is no longer needed.
   gates. Five files conflict, and taking the branch's side drops three gates while its own tests stay green.
 - Keep main's `tools/compiler_compare.py`, its test, `tools/README.md` and `mk/cosim_snapshot.mk`. The new and useful part
   is the speed study in `docs/COMPILER_COMPARISON.md`; the review lists the sections to add and the lines to leave.
+
+### Today's cloud fixes: 11 of 13 commits approved, two with a repair to take along
+- **Don't start the attended PSP cases 189 to 191 from main or from these branches yet.** When nobody closes the dialog
+  within 90 seconds, the probe still calls ShutdownStart on a running dialog, the call that hung the PSP and powered it
+  off on boot 276. d123bdd9a (#1386) says that it no longer does. Two ways to repair it:
+  - take the probe, manifest and register from 1403c7e8b (claude/psp-inputs-20261228), which already gets this right, and
+    only the runtime part of d123bdd9a (`src/rt/hle_utility.c`, its test, `tools/hle_registry_meta.py`, the inventory);
+  - or take d123bdd9a with `patches/rtz-issues-d123bdd9a-no-shutdown-while-running.patch`. Its test fails without the
+    change; `tools.test_psp_oracle` (962 tests) passes on the joint tree with the seven commits and the patch.
+  - 8c58dc96d on claude/rtz-branches-20261228 leaves the same call in.
+- **81dc5b63f (#4009): a "no" to the build tools download is forgotten.** The question opens again by itself at every
+  start. Take `patches/rtz-fixes-81dc5b63f-refused-tools-stay-refused.patch` with it: the state test stops at its new check
+  without the change and passes with it. Land 122e6b499 only together with it.
+- On the joint tree d70306944 and 81dc5b63f conflict. `tests/native/test_player_screens.c` merges silently wrong (steps 3
+  and 5 were renumbered), and the last setup step would say "Building your game" while the queue waits. The review has each
+  resolution.
+- b273ddfb2 calls its values MEASURED, but PSP-AT3-006 still says NOT_RUN. Fill in the run or change the word.
+- The issues lane's closing text for #317 comes from the comparison branch, whose "ten gates" are main's 13 today. Change it
+  before it is posted.
 
 ### Contributors' pull requests
 | Pull request | What to land | Checked |

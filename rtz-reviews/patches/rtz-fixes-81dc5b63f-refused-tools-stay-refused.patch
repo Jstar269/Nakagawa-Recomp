@@ -1,0 +1,61 @@
+diff --git a/src/player/player_state.c b/src/player/player_state.c
+index 6b6e38a27..d642e451f 100644
+--- a/src/player/player_state.c
++++ b/src/player/player_state.c
+@@ -31003,16 +31003,27 @@ bool player_app_rebuild_queue_paused_path(const PlayerApp *app, char *out, size_
+ 
+ /* The pause marker follows the queue: there while a queue is paused, gone
+    otherwise. Its presence is the whole record. */
++#define PLAYER_REBUILD_QUEUE_NOT_STARTED "not started\n"
++
++static bool player_rebuild_queue_not_started(const char *marker) {
++    char text[sizeof(PLAYER_REBUILD_QUEUE_NOT_STARTED)] = "";
++    FILE *f = nk_fopen_utf8(marker, "rb");
++    if (!f) return false;
++    (void)fread(text, 1, sizeof(text) - 1u, f);
++    fclose(f);
++    return strcmp(text, PLAYER_REBUILD_QUEUE_NOT_STARTED) == 0;
++}
++
+ static bool player_rebuild_queue_sync_paused(const PlayerApp *app) {
+     char marker[MAX_PATH_LEN];
+     if (!player_app_rebuild_queue_paused_path(app, marker, sizeof(marker))) return false;
+-    if (!(app->rebuild_queue.active && app->rebuild_queue.held)) {
++    const PlayerRebuildQueue *queue = &app->rebuild_queue;
++    if (!queue->active || (!queue->held && !queue->paused)) {
+         return !nk_platform_file_exists(marker) || nk_remove_utf8(marker) == 0;
+     }
+-    if (nk_platform_file_exists(marker)) return true;
+     FILE *f = nk_fopen_utf8(marker, "wb");
+     if (!f) return false;
+-    bool ok = fputs("paused\n", f) >= 0;
++    bool ok = fputs(queue->held ? "paused\n" : PLAYER_REBUILD_QUEUE_NOT_STARTED, f) >= 0;
+     ok = fclose(f) == 0 && ok;
+     if (!ok) nk_remove_utf8(marker);
+     return ok;
+@@ -31187,7 +31198,9 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
+     for (int i = 0; i < count; i++) {
+         if (queue->entries[i].state == PLAYER_REBUILD_PENDING) queue->active = true;
+     }
+-    queue->held = queue->active && marked;
++    const bool not_started = marked && player_rebuild_queue_not_started(marker);
++    queue->paused = queue->active && not_started;
++    queue->held = queue->active && marked && !not_started;
+     player_dev_log_add(app, "rebuild", "build queue %s with %d titles%s",
+                        queue->held ? "loaded, paused," : "resumed", count,
+                        schema == 1 ? " (from a schema 1 rebuild queue)" : "");
+diff --git a/tests/native/test_player_state.c b/tests/native/test_player_state.c
+index a6b5a58ea..6450c6d60 100644
+--- a/tests/native/test_player_state.c
++++ b/tests/native/test_player_state.c
+@@ -16634,6 +16634,10 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
+     player_app_prereq_cancel(app);
+     player_app_rebuild_queue_step(app);
+     assert(app->active_view == VIEW_LIBRARY && queue->paused);
++    /* Refused once, it is not asked again at the next start. */
++    assert(player_app_rebuild_queue_load(app) && queue->paused && !queue->held);
++    player_app_rebuild_queue_step(app);
++    assert(app->active_view == VIEW_LIBRARY && queue->paused);
+ #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+     package_builder_test_download_available = false;
+ #endif
