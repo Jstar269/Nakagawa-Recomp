@@ -34,8 +34,8 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Ordinary push to `main` after a validated merge, including one with a path the classifier does not recognise | classification, hygiene/security with its Markdown step when needed and its compact main smoke steps, CI required | expensive platform matrix; the merged PR (or batch) carried it, and an unrecognised path already forced the full matrix there |
 | Workflow push to `main` (a changed workflow, action, CI classifier, aggregate or shard planner), or a push whose change set cannot be read | the full applicable validation above; the main smoke commands run in the `core` part of `native_tools`, so hygiene's main smoke steps skip | none of the substantive public gates |
 | Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries, the release prerequisites route and the [static analysis](#static-analysis-on-request), regardless of paths | none |
-| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries and the release prerequisites route | none |
-| Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage, the Windows drawing job, the two Linux canaries or the release prerequisites route, regardless of paths; every required check reports on the group commit | none |
+| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries and the release prerequisites route | Static analysis |
+| Merge-queue group (`merge_group`, `checks_requested`) | the full required matrix regardless of paths. Every required check reports on the group commit | C coverage, the Windows drawing job, the two Linux canaries, the release prerequisites route and static analysis |
 
 ### A manual run on a pull request's branch blocks its commit
 
@@ -695,7 +695,7 @@ broken program ([#2575](https://github.com/Jstar269/nakagawa-recomp/issues/2575)
 drops would let every sanitizer build pass. `SanitizerLivenessTests` (`tools/test_native_core_build.py`)
 builds one small program with each compiler and flag set the job uses. Each planted defect must end its run with the
 right report: a write past a heap block, a signed overflow, a float too large for an `int` and, under clang, an
-offset on a null pointer. The class also shows that it notices a sanitizer that lets the program go on. With
+offset on a null pointer. In trap mode only SIGILL or SIGTRAP counts. The class also detects recovery. With
 `NK_SANITIZERS_REQUIRED=1`, as here, a missing compiler or sanitizer is a failure, not a skip. It takes about a second
 per part. It does not cover ClusterFuzzLite or the Python tests that build with sanitizers of their own.
 
@@ -1427,8 +1427,8 @@ manual run of `ci.yml` only. Start that run on `main` or on a branch with a comm
   holds both tools' full lists for 14 days.
 - **What fails it.** Not a finding: the ones the code already has are not sorted into defects and false alarms yet.
   A tool that cannot run fails it, and so does one that misses a defect planted for it: both read
-  one extra file with an index past an array and a read of freed memory. A source that clang-tidy cannot
-  read shows a warning on the run.
+  one extra file with an index past an array and a read of freed memory. Exit 1 from `run-clang-tidy` warns
+  that a source could not be read. Any other nonzero exit fails the step.
 - **Not required.** `ci_required` neither needs nor reads it. A nightly run, and a list of accepted findings that
   makes a new one fail, are still open in #2575.
 

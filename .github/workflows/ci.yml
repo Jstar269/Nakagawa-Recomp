@@ -46,9 +46,9 @@ on:
   # Merge-queue groups. GitHub builds a group commit (the trunk plus the queued
   # pull requests ahead of this one, plus this one) and asks for checks on that
   # exact commit. A group is a ref in this repository, created only after a
-  # write-access maintainer enqueues a reviewed pull request. It gets the same
-  # complete matrix as a manual run and is never path-gated, so every required
-  # check reports on the group commit. The classifier forces it
+  # write-access maintainer enqueues a reviewed pull request. It gets the full
+  # required matrix regardless of paths. Every required check reports on the
+  # group commit. The classifier forces it
   # (tools/ci_paths.py FULL_MATRIX_EVENTS). Inert until a merge queue rule exists.
   merge_group:
     types: [checks_requested]
@@ -5080,6 +5080,9 @@ jobs:
                   listed.append({"directory": str(root), "file": words[words.index("-c") + 1], "arguments": words})
           own = {}
           for entry in listed:
+              # A test target can compile the same source with stubs before the player does.
+              if entry.get("output", "").startswith("CMakeFiles/test_"):
+                  continue
               path = Path(entry["directory"], entry["file"]).resolve()
               name = path.relative_to(root).as_posix() if path.is_relative_to(root) else ""
               if name.startswith("src/") and not name.startswith(vendored):
@@ -5116,7 +5119,11 @@ jobs:
             bugprone-undefined-memory-manipulation
           )
           run-clang-tidy -p "$work" -j "$(nproc)" -quiet -checks="$(IFS=,; echo "${checks[*]}")" \
-            > "$work/clang-tidy.txt" || echo "::warning::clang-tidy could not read every file: see its errors"
+            > "$work/clang-tidy.txt" || {
+              status=$?
+              if [ "$status" -ne 1 ]; then exit "$status"; fi
+              echo "::warning::clang-tidy could not read every file: see its errors"
+            }
           python - "$work" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           from collections import Counter
           from pathlib import Path

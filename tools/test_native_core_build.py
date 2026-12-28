@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -292,6 +293,46 @@ class NativeCoreTestsContractTests(unittest.TestCase):
         self.assertEqual(recursive, [], "every sub-make re-parses the whole Makefile")
 
 
+class SanitizerRecipeTests(unittest.TestCase):
+    def test_each_make_output_keeps_its_sanitizers(self) -> None:
+        # Inspect expanded recipes, including the recursive makes and every libchdr object.
+        fuzz = "-fsanitize=address,undefined -fno-sanitize-recover=all"
+        disc = "-fsanitize=undefined -fno-sanitize-recover=all"
+        trap = "-fsanitize=undefined -fsanitize-trap=all"
+        media = ["psmf_producer_media_selftest.o", "psmf_media_selftest.o"]
+        parsers = ["test_fuzz_parsers", "psmf_producer_selftest.exe", *media, "psmf_media_selftest.exe"]
+        other = ["savecrypt_selftest", *media, "psmf_media_focused_selftest.exe",
+                 "psmf_producer_media_selftest_csc_mutant.o", "psmf_media_selftest_csc_mutant.o",
+                 "psmf_media_selftest_csc_mutant.exe"]
+        for goals, compiler, outputs in (
+            (("fuzz-parsers",), "gcc", parsers),
+            (("fuzz-parsers", "CC=clang", f"FUZZ_SAN_FLAGS={trap}", f"DISC_EXPAND_UBSAN_FLAGS={trap}"), "clang", parsers),
+            (("savecrypt-selftest", "psmf-media-focused-selftest", "psmf-media-selftest-csc-mutant"), "gcc", other),
+        ):
+            with self.subTest(goals=goals):
+                expected = dict.fromkeys(outputs, trap if compiler == "clang" else fuzz)
+                if "fuzz-parsers" in goals:
+                    expected["test_disc_expand_ubsan"] = trap if compiler == "clang" else disc
+                objects = 0
+                for command in _dry_run("OS=", "HOST_KIND=Linux", *goals):
+                    output = re.search(r" -o (\S+)", command)
+                    if not output:
+                        continue
+                    name = Path(output[1]).name
+                    if "/disc-expand-ubsan/" in output[1]:
+                        objects += 1
+                        flags = trap if compiler == "clang" else disc
+                    elif name in expected:
+                        flags = expected.pop(name)
+                    else:
+                        continue
+                    actual = " ".join(re.findall(r"-f(?:no-)?sanitize\S*", command))
+                    self.assertEqual((command.split()[0], actual), (compiler, flags), name)
+                self.assertFalse(expected, f"missing sanitizer commands: {list(expected)}")
+                if "fuzz-parsers" in goals:
+                    self.assertGreater(objects, 0)
+
+
 class StandaloneTestBinTargetTests(unittest.TestCase):
     """The *-test-bin targets stay buildable on their own; other tests invoke them directly."""
 
@@ -455,6 +496,8 @@ class SanitizerLivenessTests(unittest.TestCase):
 
     def survivors(self, compiler: str, flags: str, **environment: str) -> list[str]:
         """The defects that a program built with these flags survives: none while its sanitizers are alive."""
+        if "-fsanitize-trap=all" in flags and os.name != "posix":
+            self.missing("trap verification requires POSIX signal exit codes")
         if shutil.which(compiler) is None:
             self.missing(f"{compiler} is not on PATH")
         with tempfile.TemporaryDirectory(prefix="nk-sanitizer-") as tmp:
@@ -477,7 +520,10 @@ class SanitizerLivenessTests(unittest.TestCase):
             survived = []
             for defect in defects:
                 broken = run(str(program), defect)
-                reported = "-fsanitize-trap=all" in flags or self.REPORTS[defect] in broken.stderr
+                if "-fsanitize-trap=all" in flags:
+                    reported = broken.returncode in (-signal.SIGILL, -signal.SIGTRAP)
+                else:
+                    reported = self.REPORTS[defect] in broken.stderr
                 if "reached the end" in broken.stdout or not broken.returncode or not reported:
                     survived.append(defect)
             return survived
@@ -492,6 +538,12 @@ class SanitizerLivenessTests(unittest.TestCase):
         for compiler, flags in self.BUILDS:
             with self.subTest(compiler=compiler, flags=flags):
                 self.assertEqual(self.survivors(compiler, flags), [])
+
+    def test_an_early_exit_or_unrelated_signal_is_not_a_trap(self) -> None:
+        for stop in ("return 3;", "abort();"):
+            program = _BROKEN_PROGRAM.replace("sum = sum + 1;", stop)
+            with self.subTest(stop=stop), mock.patch.object(sys.modules[__name__], "_BROKEN_PROGRAM", program):
+                self.assertEqual(self.survivors("clang", "-fsanitize=undefined -fsanitize-trap=all"), ["undefined"])
 
     def test_a_sanitizer_that_lets_a_broken_program_pass_is_noticed(self) -> None:
         recover = "-fno-sanitize-recover=all"

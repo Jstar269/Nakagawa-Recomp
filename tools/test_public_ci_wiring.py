@@ -199,6 +199,13 @@ def _cmake_sources_and_definitions() -> tuple[dict[str, set[str]], dict[str, set
     return sources, definitions
 
 
+def _pinned_cmake() -> str:
+    """The one exact CMake release in the hash-locked Python requirements."""
+    lock = (ROOT / "tools/requirements-lock.txt").read_text(encoding="utf-8")
+    version, = re.findall(r"(?m)^cmake==(\d+\.\d+\.\d+) \\$", lock)
+    return str(version)
+
+
 class PublicCiWiringTests(unittest.TestCase):
     def test_every_classifier_output_a_job_reads_is_declared_and_emitted(self) -> None:
         """#3458 review M3: a job reading a classifier output the classify job no longer
@@ -1183,7 +1190,7 @@ class PublicCiWiringTests(unittest.TestCase):
         commit = "4efb4a0d95e8187a77f2574d197e6843e483c5bf"
         tools = textwrap.dedent("""\
             gcc() { [[ $# == 1 && $1 == -dumpfullversion ]] || return 63; echo 13.3.0; }
-            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo 'cmake version 4.5.2'; }
+            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo "cmake version $NK_TEST_CMAKE"; }
         """)
         for job in ("native_tools", "c_coverage"):
             with self.subTest(job=job), tempfile.TemporaryDirectory(prefix="SDL3 cache ") as tmp:
@@ -1199,6 +1206,7 @@ class PublicCiWiringTests(unittest.TestCase):
                 github_output = Path(tmp) / "output"
                 env = dict(os.environ, LC_ALL="C", GITHUB_ENV=_bash_path(github_env),
                            GITHUB_OUTPUT=_bash_path(github_output), NK_APT_PACKAGES="clang cmake",
+                           NK_TEST_CMAKE=_pinned_cmake(),
                            RUNNER_TEMP=_bash_path(tmp))
                 result = subprocess.run(
                     [*shell, script], cwd=ROOT, env=env,
@@ -1210,7 +1218,7 @@ class PublicCiWiringTests(unittest.TestCase):
                 self.assertEqual(len(exported), 3)
                 recipe = (Path(tmp) / "build-sdl3.sh").read_bytes()
                 recipe_hash = hashlib.sha256(b"clang cmake\n" + recipe).hexdigest()[:16]
-                published = f"sdl3-v2-{version}-{commit}-gcc13.3.0-cmake4.5.2-{recipe_hash}"
+                published = f"sdl3-v2-{version}-{commit}-gcc13.3.0-cmake{_pinned_cmake()}-{recipe_hash}"
                 self.assertEqual(exported[2], f"NK_SDL3_KEY={published}")
                 self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(), [f"key={published}"])
 
@@ -2253,22 +2261,47 @@ class NativeToolsPartitionTests(unittest.TestCase):
 
     def test_a_part_proves_its_sanitizers_before_it_builds_with_them(self) -> None:
         """#2575: the proof is the part's first gate, and it covers every compiler and flag set in use."""
+        # Bind the flags to each output. Two commands can share a step, or the same proof.
+        recover = " -fno-sanitize-recover=all"
+        atrac = "Run ATRAC3+ decoder and bridge selftests (source-owned, no game inputs)"
+        expected = {
+            ("Run selftest (C++ interpreter unit tests under UBSan)", "selftest"):
+                ("g++", "-fsanitize=undefined,float-cast-overflow" + recover),
+            ("Run portable FPU/VFPU conversion selftest under UBSan", "fp_convert_selftest_san"):
+                ("gcc", "-fsanitize=undefined,float-cast-overflow" + recover),
+            ("Run strbuf checked-append formatting selftest under UBSan", "strbuf_selftest_san"):
+                ("gcc", "-fsanitize=undefined" + recover),
+            ("Run VFPU interpreter selftest (source-owned, no game inputs)", "vfpu_interp_selftest_san"):
+                ("gcc", "-fsanitize=address,undefined,float-cast-overflow" + recover),
+            (atrac, "atrac3p_selftest_san"): ("gcc", "-fsanitize=address,undefined" + recover),
+            (atrac, "atrac3p_bridge_selftest_san"): ("gcc", "-fsanitize=address,undefined" + recover),
+        }
         flags = re.compile(r"-fsanitize=[\w,-]+(?: -f(?:no-)?sanitize[\w=,-]+)*")
         makefiles = [ROOT / "Makefile", *sorted((ROOT / "mk").glob("*.mk"))]
         # The job runs make with CC=gcc unless a step also names the flags.
         used = {("gcc", found) for path in makefiles
                 for found in flags.findall(_uncommented(path.read_text(encoding="utf-8")))}
         for name in self.names:
+            if _NATIVE_SERIAL_GATES.get(name, "").endswith(" fuzz-parsers"):
+                # A later make assignment could override either set of flags.
+                self.assertEqual(next(line.strip() for line in _required(self.steps[name], name)
+                                      if line.strip().startswith("run:")), _NATIVE_SERIAL_GATES[name])
             script = _uncommented("\n".join(_required(self.steps[name], name)))
             script = re.sub(" +", " ", script.replace("\\\n", " "))
             for variable, value in re.findall(r'(\w+)="(-fsanitize=[^"]+)"$', script, re.M):
                 script = script.replace(f"${variable} ", f"{value} ").replace(f'{variable}="{value}"', "")
             for line in script.splitlines():
+                output = re.search(r" -o build/(\S+)", line)
+                if output and (name, output[1]) in expected:
+                    actual = " ".join(re.findall(r"-f(?:no-)?sanitize\S*", line))
+                    self.assertEqual((line.split()[0], actual), expected.pop((name, output[1])), name)
                 if found := flags.findall(line):
                     self.assertIn(self.part_of(name), _SANITIZER_PROOFS, f"{name}: its part proves no sanitizer")
                     compilers = re.findall(r"(?<![\w./-])(gcc|g\+\+|clang)(?= )", line)
                     self.assertEqual(len(compilers), 1, f"{name}: which compiler gets {found}?")
                     used.update((compilers[0], entry) for entry in found)
+        self.assertFalse(expected, f"missing sanitizer commands: {list(expected)}")
+        # Also require a liveness proof for any newly introduced flag set.
         self.assertEqual(used, set(test_native_core_build.SanitizerLivenessTests.BUILDS))
         for part, proof in _SANITIZER_PROOFS.items():
             with self.subTest(part=part):
@@ -2296,7 +2329,9 @@ class NativeToolsPartitionTests(unittest.TestCase):
         cases = (
             ("both pass", (controller, sound + "PASS"), 0, 0),
             ("a host that lacks something", ("HOMEBREW_SMOKE status=BLOCKED needs=a display (Xvfb is enough)",), 2, 2),
-            ("one sample left out", (controller,), 0, 1),
+            ("missing sound", (controller,), 0, 1),
+            ("missing controller", (sound + "PASS",), 0, 1),
+            ("controller known failure", (controller.replace("PASS", "KNOWN_FAIL"), sound + "PASS"), 0, 1),
             ("a known failure", (controller, sound + "KNOWN_FAIL" + stopped), 0, 1),
             ("a failure", (controller, sound + "FAIL" + stopped), 1, 1),
         )
@@ -3116,7 +3151,7 @@ class NativeCacheKeyTests(unittest.TestCase):
     TRIM = "Keep only this run's apt archives for the main save"
     SAVE = "Save the native apt packages from a main run"
     RECIPES = {SDL_STEP: "build-sdl3.sh", TTF_STEP: "build-sdl3-ttf.sh"}
-    TOOLS = "gcc() { echo 13.3.0; }\ncmake() { echo 'cmake version 3.31.6'; }\n"
+    TOOLS = "gcc() { echo 13.3.0; }\ncmake() { echo \"cmake version $NK_TEST_CMAKE\"; }\n"
 
     def setUp(self) -> None:
         self.blocks = _ci_job_blocks()
@@ -3150,7 +3185,8 @@ class NativeCacheKeyTests(unittest.TestCase):
                 workdir.mkdir()
                 result = subprocess.run(
                     [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", self.TOOLS + script], cwd=workdir,
-                    env={**os.environ, **exported, "LC_ALL": "C", "GITHUB_ENV": _bash_path(github_env),
+                    env={**os.environ, **exported, "LC_ALL": "C", "NK_TEST_CMAKE": _pinned_cmake(),
+                         "GITHUB_ENV": _bash_path(github_env),
                          "GITHUB_OUTPUT": _bash_path(output), "RUNNER_TEMP": _bash_path(tmp)},
                     capture_output=True, text=True, timeout=30, check=False)
                 self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
@@ -3175,7 +3211,12 @@ class NativeCacheKeyTests(unittest.TestCase):
         self.assertEqual(base, self._keys())
         self.assertEqual(len(set(base.values())), 3)
         for step in self.RECIPES:
-            self.assertIn("-gcc13.3.0-cmake3.31.6-", base[step])
+            self.assertIn(f"-gcc13.3.0-cmake{_pinned_cmake()}-", base[step])
+        with mock.patch.object(sys.modules[__name__], "_pinned_cmake", return_value="99.0.0"):
+            bumped = self._keys()
+        self.assertEqual(bumped[self.APT_STEP], base[self.APT_STEP])
+        for step in self.RECIPES:
+            self.assertIn("-cmake99.0.0-", bumped[step])
         everything = {self.APT_STEP, self.SDL_STEP, self.TTF_STEP}
         libraries = {self.SDL_STEP, self.TTF_STEP}
         for step, old, new, changed in (
@@ -6517,18 +6558,11 @@ class CmakePinTests(unittest.TestCase):
         "static_analysis": "List how the project's own C sources are compiled",
     }
 
-    def pinned(self) -> str:
-        """The one exact CMake release in the hash-locked Python requirements."""
-        lock = (ROOT / "tools/requirements-lock.txt").read_text(encoding="utf-8")
-        found = re.findall(r"(?m)^cmake==(\d+\.\d+\.\d+) \\$", lock)
-        self.assertEqual(len(found), 1, "tools/requirements-lock.txt must pin one exact CMake release")
-        return str(found[0])
-
     def test_dependabot_watches_the_cmake_pin(self) -> None:
         """Dependabot reads requirement files one folder below its directory: with "/" its own commits in pull
         requests 1181, 1833 and 3516 changed tools/requirements-lock.txt. A second entry for /tools would only
         repeat them."""
-        self.pinned()
+        _pinned_cmake()
         config = (ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
         pip = config.split("package-ecosystem: pip")[1].split("package-ecosystem:")[0]
         self.assertIn("\n    directory: /\n", pip)
@@ -6551,7 +6585,7 @@ class CmakePinTests(unittest.TestCase):
               chmod +x "$bin/cmake"
             }
         """
-        pinned = self.pinned()
+        pinned = _pinned_cmake()
         for case in (pinned, "3.31.6", "hash"):
             with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="CMake pin ") as tmp:
                 path = Path(tmp) / "path"
@@ -7309,6 +7343,20 @@ class StaticAnalysisWiringTests(unittest.TestCase):
         self.assertNotIn("static_analysis", (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8"))
         self.assertNotIn("continue-on-error", self.text)
 
+    def test_docs_match_the_manual_and_nightly_routes(self) -> None:
+        rows = (ROOT / "docs/CI.md").read_text(encoding="utf-8").splitlines()
+        for event in ("Manual", "Nightly", "Merge-queue"):
+            with self.subTest(event=event):
+                row, = (line for line in rows if line.startswith(f"| {event} "))
+                runs, skips = row.lower().split("|")[2:4]
+                self.assertEqual("static analysis" in runs, event == "Manual")
+                self.assertEqual("static analysis" in skips, event != "Manual")
+                self.assertEqual("two linux canaries" in runs, event != "Merge-queue")
+        for path, prefix in (("CONTRIBUTING.md", "| Linux GCC 16 canary"), ("docs/PLATFORMS.md", "| Exists | Linux arm64")):
+            with self.subTest(doc=path):
+                row, = (line for line in (ROOT / path).read_text(encoding="utf-8").splitlines() if line.startswith(prefix))
+                self.assertRegex(row.lower(), "nightly.*manual")
+
     def test_reads_the_projects_own_sources_and_a_planted_file(self) -> None:
         stubs = """
             cmake() {
@@ -7323,12 +7371,15 @@ class StaticAnalysisWiringTests(unittest.TestCase):
         """
         files = ["src/core/nk_iso.c", "src/player/main.c", "src/ui/nk_ui.c", "third_party/stb/stb.c", "tests/native/t.c"]
         listed = [{"directory": str(ROOT), "file": name, "command": f"clang -c {name}"} for name in files]
+        listed[2]["command"] = "clang -DNK_UI_WITH_SDL3 -c src/ui/nk_ui.c"
+        tests = [{"directory": str(ROOT), "file": name, "command": f"clang -DSELFTEST -c {name}",
+                  "output": f"CMakeFiles/test_ui.dir/{name}.o"} for name in (files[2], "src/ui/test_only.c")]
         for label, entries, own in (
             ("every folder", listed, ["src/core/nk_iso.c", "src/player/main.c", "src/ui/nk_ui.c", "src/rt/hle.c", "planted.c"]),
             ("no launcher source", listed[:1] + listed[2:], None),
         ):
             with self.subTest(label), tempfile.TemporaryDirectory(prefix="static analysis ") as tmp:
-                done = self.run_step(self.LIST, stubs, tmp, LISTED=json.dumps(entries)[1:-1])
+                done = self.run_step(self.LIST, stubs, tmp, LISTED=json.dumps(tests + entries)[1:-1])
                 self.assertEqual(done.returncode == 0, own is not None, done.stdout + done.stderr)
                 if own is None:
                     self.assertIn("no compile command of src/player was found", done.stderr)
@@ -7336,6 +7387,7 @@ class StaticAnalysisWiringTests(unittest.TestCase):
                 database = json.loads((Path(tmp) / "analysis/compile_commands.json").read_text(encoding="utf-8"))
                 names = [Path(entry["file"]).name if "planted" in entry["file"] else entry["file"] for entry in database]
                 self.assertEqual(names, own)
+                self.assertEqual(database[2], listed[2])
                 self.assertIn("-DSR_SDL3VK", database[3]["arguments"])
                 self.assertIn("return cells[4]", (Path(tmp) / "analysis/planted.c").read_text(encoding="utf-8"))
 
@@ -7350,6 +7402,8 @@ class StaticAnalysisWiringTests(unittest.TestCase):
         for label, missing, broken, status, passes in (
             ("findings and the planted defects", None, "", 0, True),
             ("a source clang-tidy cannot read", None, "", 1, True),
+            ("clang-tidy failed after reporting", None, "", 2, False),
+            ("clang-tidy killed after reporting", None, "", 137, False),
             *((f"{check} is missed", check, "", 0, False) for check in self.PLANTED),
             ("no cppcheck", None, "cppcheck", 0, False),
             ("no clang-tidy", None, "clang-tidy", 0, False),
@@ -7363,6 +7417,8 @@ class StaticAnalysisWiringTests(unittest.TestCase):
                     CPPCHECK="\n".join([real, *(line for check, line in lines.items() if check == self.PLANTED[0])]),
                     TIDY="\n".join(line for check, line in lines.items() if check != self.PLANTED[0]))
                 self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
+                if status > 1:
+                    self.assertEqual(done.returncode, status)
                 if passes:
                     self.assertIn("### cppcheck: 1 findings", summary.read_text(encoding="utf-8"))
                     self.assertIn("| 1 | `uninitvar` |", summary.read_text(encoding="utf-8"))
