@@ -150,6 +150,8 @@ static int g_audio_init_calls_at_guest_start = -1;
 static int g_audio_init_calls_at_timer_start = -1;
 static int g_audio_init_calls_at_last_sched_run = -1;
 static int g_sched_runs = 0;
+/* FCR31 of the first state each of the first two sched_run calls gets. */
+static uint32_t g_sched_run_fcr31[2];
 static void note_guest_start(void) {{
     if (g_audio_init_calls_at_guest_start < 0) g_audio_init_calls_at_guest_start = g_audio_init_calls;
 }}
@@ -363,6 +365,8 @@ static void synthetic_module_start(uint32_t args, uint32_t argp) {{
  * created: no guest thread ran. */
 int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {{
     note_guest_start();
+    if (g_sched_runs < 2) g_sched_run_fcr31[g_sched_runs] = s_cpu->fcr31;
+    s_cpu->fcr31 = 0x01000003u;   /* the guest's own word: a LoadExec restart must not see it */
     g_sched_runs++;
     g_audio_init_calls_at_last_sched_run = g_audio_init_calls;
     const char *fails = getenv("HARNESS_SCHED_RUN_FAILS");
@@ -899,6 +903,14 @@ int main(int argc, char **argv) {{
                             "expected 1\\n", g_sched_runs, expected_runs,
                     g_audio_init_calls_at_last_sched_run);
             return 125;
+        }}
+        /* The program's first state and a LoadExec replacement's: PSP-FPU-001 fpu-boot-fcr31. */
+        for (int run = 0; run < expected_runs; run++) {{
+            if (g_sched_run_fcr31[run] != 0x00000e00u) {{
+                fprintf(stderr, "sched_run %d started with FCR31 0x%08x, expected 0x00000e00\\n",
+                        run + 1, g_sched_run_fcr31[run]);
+                return 135;
+            }}
         }}
         if (g_audio_init_calls != 1) {{
             fprintf(stderr, "audio opens by the driver: %d, expected 1\\n", g_audio_init_calls);
