@@ -13,6 +13,7 @@
 #include "hle_internal.h"
 #include "replay_checkpoint.h" /* a recording keeps the dialogs' answers (#4969) */
 #include "../ui/nk_ui_text.h"
+#include "state_direct.h" /* direct save states: the utility modules loaded (#2146) */
 
 static uint32_t h_GetSystemParamInt(CpuState *s) {
     uint32_t id = A0, out = A1;
@@ -130,7 +131,6 @@ enum {
 #define SCE_ERROR_AV_MODULE_ALREADY_LOADED 0x80110f02u
 #define SCE_ERROR_AV_MODULE_NOT_LOADED     0x80110f03u
 #define SCE_ERROR_AV_LIBRARY_NOT_FOUND      0x8002013cu
-static unsigned s_utility_usb_loaded;
 
 /* The firmware utility modules sceUtilityLoadModule knows, with the modules each one needs
  * loaded first.  IDs, names and dependencies follow PPSSPP Core/HLE/sceUtility.cpp moduleLoadInfo
@@ -181,6 +181,7 @@ static const UtilityModuleInfo s_utility_modules[] = {
 };
 #define UTILITY_MODULE_COUNT (sizeof(s_utility_modules) / sizeof(s_utility_modules[0]))
 static uint8_t s_utility_module_loaded[UTILITY_MODULE_COUNT];
+static unsigned s_utility_usb_loaded;
 
 static int utility_module_index(uint32_t module) {
     for (size_t i = 0; i < UTILITY_MODULE_COUNT; i++)
@@ -240,6 +241,15 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
             s_utility_modules[index].name);
     fflush(stderr);
     return 0;
+}
+
+/* Direct save states (state_direct.h). The registry's settings are the host's, as for any run. */
+void hle_utility_module_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_utility_module_loaded);
+    SR_STATE_FIELD(io, s_utility_usb_loaded);
+    SR_STATE_FIELD(io, s_impose_inited);
+    SR_STATE_FIELD(io, s_impose_language);
+    SR_STATE_FIELD(io, s_impose_button);
 }
 
 static uint32_t h_UtilityLoadModule(CpuState *s) {
@@ -431,10 +441,19 @@ static int utility_param_size_ok(uint32_t param, const uint32_t *sizes, size_t c
     if (!param || !sr_guest_span_readable(param, 4u)) return 0;
     const uint32_t size = MEM_R32(param);
     for (size_t i = 0; i < count; i++)
-        if (size == sizes[i])
+        if (size && size == sizes[i])
             return sr_guest_span_readable(param, size) && sr_guest_span_writable(param, size);
     return 0;
 }
+/* InitStart and the state reader accept the same parameter versions. */
+static const uint32_t dialog_sizes[][3] = {
+    [UTILITY_SLOT_SAVEDATA] = {0x5c8u, 0x5dcu, 0x600u},
+    [UTILITY_SLOT_MSG] = {0x23cu, 0x244u, 0x2c4u},
+    [UTILITY_SLOT_NETCONF] = {0x38u, 0x40u, 0x44u},
+    [UTILITY_SLOT_GAMEDATA] = {0x590u, 0x598u},
+    [UTILITY_SLOT_GAMESHARING] = {0x50u, 0x54u, 0x64u},
+};
+
 uint32_t s_dlg_param = 0, s_dlg_param_size = 0, s_dlg_result = 0, s_dlg_generation = 0;
 unsigned s_dlg_work_started, s_dlg_work_done;
 /* The savedata dialog's list is open in the window and the person's answer has not been taken
@@ -475,9 +494,8 @@ static int savedata_list_open(uint32_t param, uint32_t size, unsigned *shown) {
 static uint32_t h_SavedataInitStart(CpuState *s) {
     /* The block's first word is its size: the 0x5c8, 0x5dc and 0x600-byte versions are
      * accepted and any other size is refused (pspautotests e2d098fc), after the busy check. */
-    static const uint32_t sizes[] = { 0x5c8u, 0x5dcu, 0x600u };
     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
-    if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
+    if (!utility_param_size_ok(A0, dialog_sizes[UTILITY_SLOT_SAVEDATA], 3)) return 0x80110004u;
     const uint32_t size = MEM_R32(A0);
     dialog_lock();
     const uint32_t claim = utility_slot_claim_locked(UTILITY_SLOT_SAVEDATA);
@@ -1365,9 +1383,8 @@ static uint32_t h_HtmlViewerShutdown(CpuState *s) {
  * 0x244 (V2) and 0x2c4 (V3) blocks and every other size from 0 to 0x800 is INVALID_PARAM_SIZE;
  * larger sizes are UNMEASURED and refused the same way. */
 static uint32_t h_MsgDialogInit(CpuState *s) {
-    static const uint32_t sizes[] = { 0x23cu, 0x244u, 0x2c4u };
     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
-    if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
+    if (!utility_param_size_ok(A0, dialog_sizes[UTILITY_SLOT_MSG], 3)) return 0x80110004u;
     const uint32_t started = utility_dialog_init(&s_msg_dialog, A0);
     if (!started) sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);   /* the slot was free: an open request is nobody's */
     return started;
@@ -1380,18 +1397,15 @@ UTILITY_DIALOG_HANDLERS(h_MsgDialog, s_msg_dialog)
 static uint32_t h_MsgDialogAbort(CpuState *s) { (void)s; return utility_dialog_abort(&s_msg_dialog); }
 /* PSPAutotests utility/dialog/sizes lists these netconf parameter versions. */
 static uint32_t h_NetDialogInit(CpuState *s) {
-    static const uint32_t sizes[] = { 0x38u, 0x40u, 0x44u };
     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
-    if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
+    if (!utility_param_size_ok(A0, dialog_sizes[UTILITY_SLOT_NETCONF], 3)) return 0x80110004u;
     return utility_dialog_init(&s_net_dialog, A0);
 }
 UTILITY_DIALOG_HANDLERS(h_NetDialog, s_net_dialog)
 /* PSPAutotests utility/dialog/sizes lists the storage dialog versions. */
 static uint32_t utility_storage_init(UtilityDialog *d, uint32_t param) {
-    static const uint32_t gamedata[] = { 0x590u, 0x598u }, sharing[] = { 0x50u, 0x54u, 0x64u };
-    const int install = d->kind == UTILITY_GAMEDATA;
     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
-    if (!utility_param_size_ok(param, install ? gamedata : sharing, install ? 2u : 3u))
+    if (!utility_param_size_ok(param, dialog_sizes[d->kind], 3))
         return 0x80110004u;
     return utility_dialog_init(d, param);
 }
@@ -1441,10 +1455,7 @@ static void utility_dialog_settle(UtilityDialog *d) {
     if (d->status == 1) {
         d->status = 2;
     } else if (d->status == 4) {
-        d->status = 0;
-        d->param = 0;
-        d->param_size = 0;
-        d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0;
+        *d = (UtilityDialog){.kind = d->kind, .generation = d->generation};
     }
 }
 void utility_slot_settle_locked(void) {
@@ -2011,6 +2022,92 @@ void sr_hle_loadexec_reset_guest_state(void) {
 
 /* Registration runs of the shared helpers in hle.c (#307). Each holds one run of this file's
  * registrations, in their order, and is called from the helper where the run stood. */
+
+/* ---- direct save states (state_direct.h): the dialogs ----
+ *
+ * A dialog is the one slot, its parameter block in guest memory and how far it is. While one waits for a
+ * person's answer in the window, the question is the host's, so a state waits for the answer. A save in
+ * progress is a thread inside its Update, which no state describes. The keyboard's calls are not held:
+ * with it in the slot there is no state. */
+
+int hle_dialog_state_quiet(char *why, size_t cap) {
+    dialog_lock();
+    const int waiting = s_dlg_list_waiting != 0u ||
+        (s_msg_dialog.status == 2 && s_msg_dialog.work_started && !s_msg_dialog.work_done) ||
+        (s_gamedata_dialog.status == 2 && s_gamedata_dialog.work_started && !s_gamedata_dialog.work_done);
+    const int network = s_net_dialog.adhoc_pending;
+    dialog_unlock();
+    if (waiting) snprintf(why, cap, "a dialog waits for an answer in the window");
+    else if (network) snprintf(why, cap, "a dialog connects to other players");
+    return !waiting && !network;
+}
+
+static int dialog_block_ok(int kind, int status, uint32_t param, uint32_t size) {
+    if (status < 0 || status > 4 || (status && s_utility_slot != kind)) return 0;
+    if (!param) return !status && !size;
+    const uint32_t *versions = dialog_sizes[kind];
+    return s_utility_slot != UTILITY_SLOT_NONE && size && (size == versions[0] || size == versions[1] ||
+           size == versions[2]) && sr_guest_span_readable(param, size) && sr_guest_span_writable(param, size);
+}
+
+/* A finished message may have been aborted before its first Update. Other
+ * dialogs finish only on an Update after the work returned. */
+static int dialog_progress_ok(const UtilityDialog *d) {
+    if (d->adhoc_pending || d->adhoc_action || d->adhoc_phase || d->adhoc_group ||
+        d->updates > MSG_DIALOG_ABORT_UPDATE || (d->work_done && !d->work_started)) return 0;
+    if (!d->status) return !d->param && !d->work_started && !d->aborted && !d->updates &&
+                           !d->result && !d->default_answer;
+    if ((d->kind == UTILITY_GAMESHARING || d->kind == UTILITY_NETCONF) &&
+        d->updates > (d->status == 2 ? 1u : 2u)) return 0;
+    if (d->kind == UTILITY_MSG) {
+        if (d->result || d->default_answer > 2 ||
+            (d->default_answer && (!d->work_done || d->param_size < 0x244u))) return 0;
+    } else if (d->aborted || d->default_answer || d->result != d->work_done) return 0;
+    if (d->status == 1) return !d->work_started && !d->aborted && !d->updates;
+    if (d->aborted) {
+        if (d->work_started && !d->updates) return 0;
+        if (d->status >= 3) return d->updates == MSG_DIALOG_ABORT_UPDATE;
+        return d->work_started == d->work_done && (d->work_started || d->updates < MSG_DIALOG_ABORT_UPDATE);
+    }
+    if (d->work_started != d->work_done) return 0;
+    if (!d->work_done) return d->status == 2 && !d->updates;
+    return d->updates >= (d->status == 2 ? 1u : 2u);
+}
+
+static void utility_state_walk(SrStateIo *io, UtilityDialog *dialog, const char *name) {
+    UtilityDialog v = *dialog;
+    SR_STATE_FIELD(io, v);
+    if (v.kind != dialog->kind || !dialog_block_ok(v.kind, v.status, v.param, v.param_size) ||
+        !dialog_progress_ok(&v))
+        sr_state_fail(io, "%s dialog has inconsistent progress", name);
+    if (io->loading && !io->failed) *dialog = v;
+}
+
+void hle_dialog_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_utility_slot);
+    if (s_utility_slot == UTILITY_SLOT_OSK) sr_state_fail(io, "OSK dialog holds the slot");
+    if (!io->failed && (s_utility_slot < UTILITY_SLOT_NONE || s_utility_slot >= UTILITY_SLOT_OSK))
+        sr_state_fail(io, "dialog %d holds the slot", s_utility_slot);
+    SR_STATE_FIELD(io, s_utility_step_vcount);
+    SR_STATE_FIELD(io, s_dlg_status);
+    SR_STATE_FIELD(io, s_dlg_param);
+    SR_STATE_FIELD(io, s_dlg_param_size);
+    SR_STATE_FIELD(io, s_dlg_result);
+    SR_STATE_FIELD(io, s_dlg_generation);
+    SR_STATE_FIELD(io, s_dlg_work_started);
+    SR_STATE_FIELD(io, s_dlg_work_done);
+    /* Savedata retains its completed block after shutdown, even after another kind starts. */
+    if (!dialog_block_ok(UTILITY_SLOT_SAVEDATA, s_dlg_status, s_dlg_param, s_dlg_param_size) ||
+        (s_utility_slot == UTILITY_SLOT_SAVEDATA && !s_dlg_param) ||
+        s_dlg_work_started > 1 || s_dlg_work_started != s_dlg_work_done ||
+        (!s_dlg_work_done && s_dlg_result) ||
+        (s_dlg_status != 2 && s_dlg_work_done != (s_dlg_status >= 3 || (!s_dlg_status && s_dlg_param))))
+        sr_state_fail(io, "savedata dialog has inconsistent progress");
+    utility_state_walk(io, &s_msg_dialog, "message");
+    utility_state_walk(io, &s_net_dialog, "netconf");
+    utility_state_walk(io, &s_gamedata_dialog, "gamedata");
+    utility_state_walk(io, &s_sharing_dialog, "game sharing");
+}
 
 /* From hle_register_partition_savedata_handlers(). */
 void hle_register_partition_savedata_utility(void) {

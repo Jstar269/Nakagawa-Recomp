@@ -11,6 +11,7 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: input and GE callbacks (#2146) */
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
 #include "../platform/n3ds/lite_log.h"
 #endif
@@ -230,8 +231,10 @@ void hle_exit_close_audio_dump(void) {
  * label is one token ([a-z0-9_]+): it is the reason= value of the space-separated key=value
  * PSMF_AV_PRESENT_FINAL and MPEG_PICTURES lines. reason is the sentence the recording's
  * run_end="..." field quotes. */
+void (*sr_run_end_note)(void);
 _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
     ge_thread_gate(GE_THREAD_WAIT_END);
+    if (sr_run_end_note) sr_run_end_note();   /* what an exit handler would have said */
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
     nk_lite_exit_reason(label, status != 0);
 #endif
@@ -1532,6 +1535,77 @@ static uint32_t auto_pulse_keys(uint32_t mask, uint32_t period, uint32_t width, 
     sr_input_start(&s_input, &press, v);
     s_pulse.next = (v / period + 1u) * period;  /* the boundary after this press */
     return mask;
+}
+
+/* Direct save states (state_direct.h). An input script is a list that starts at boot: a state holds the
+ * place in it and a SHA-256 of the script, so a load goes on with the same script or is refused. */
+int hle_ctrl_state_quiet(char *why, size_t cap) {
+    route_load_once();
+    if (!s_route_learn) return 1;
+    snprintf(why, cap, "a route is being recorded (SR_ROUTE_LEARN)");
+    return 0;
+}
+
+/* All zero without a script. What is read is what runs: the parsed steps, screens and table rows. */
+static void route_digest(uint8_t digest[32]) {
+    memset(digest, 0, 32u);
+    if (s_route_state == ROUTE_OFF) return;
+    const struct { const void *bytes; size_t size; } parts[] = {
+        { s_route_prog, (size_t)s_route_nsteps * sizeof s_route_prog[0] },
+        { s_route_cp, (size_t)s_route_ncp * sizeof s_route_cp[0] },
+        { s_route_legacy, (size_t)s_route_nlegacy * sizeof s_route_legacy[0] },
+        { &s_route_tol, sizeof s_route_tol }, { &s_route_sample_every, sizeof s_route_sample_every },
+        { &s_input_budget, sizeof s_input_budget },
+    };
+    enum { PARTS = sizeof parts / sizeof parts[0] };
+    uint8_t each[PARTS][32];
+    for (size_t i = 0; i < PARTS; i++)
+        sr_vfpu_sha256((const uint8_t *)parts[i].bytes, parts[i].size, each[i]);
+    sr_vfpu_sha256(each[0], sizeof each, digest);
+}
+
+static void route_state_walk(SrStateIo *io) {
+    static const uint8_t none[32];
+    uint8_t digest[32], held[32];
+    route_load_once();
+    route_digest(digest);
+    memcpy(held, digest, sizeof held);
+    sr_state_bytes(io, held, sizeof held);
+    if (!io->failed && memcmp(held, digest, sizeof held) != 0) {
+        sr_state_fail(io, memcmp(held, none, sizeof none) == 0 ? "a pad script (SR_PADSCRIPT) runs here and none did when it was saved" :
+                          memcmp(digest, none, sizeof none) == 0 ? "it was saved with a pad script (SR_PADSCRIPT), and none runs here" :
+                          "the pad script (SR_PADSCRIPT) here is not the one it was saved with");
+        return;
+    }
+    if (io->failed || memcmp(digest, none, sizeof none) == 0) return;
+    SR_STATE_FIELD(io, s_route_state);
+    SR_STATE_FIELD(io, s_route_pc);
+    SR_STATE_FIELD(io, s_route_step_start);
+    SR_STATE_FIELD(io, s_route_step_started);
+    SR_STATE_FIELD(io, s_route_keys);
+    SR_STATE_FIELD(io, s_route_last_attempt);
+    SR_STATE_FIELD(io, s_route_have_attempt);
+    SR_STATE_FIELD(io, s_route_while_seen);
+    SR_STATE_FIELD(io, s_route_seen);
+    SR_STATE_FIELD(io, s_route_legacy_pos);
+    SR_STATE_FIELD(io, s_route_legacy_reported);
+    SR_STATE_FIELD(io, s_route_nid_pos);
+    SR_STATE_FIELD(io, s_route_nid_start);
+    SR_STATE_FIELD(io, s_route_watch_nid);
+    SR_STATE_FIELD(io, s_route_await_armed);
+    SR_STATE_FIELD(io, s_route_await_nid);
+    SR_STATE_FIELD(io, s_route_await_seen);
+    if (!io->failed && (s_route_state <= ROUTE_OFF || s_route_state > ROUTE_FAILED || s_route_pc < 0 ||
+                        s_route_pc > s_route_nsteps || s_route_legacy_pos < 0 ||
+                        s_route_legacy_pos > s_route_legacy_nseg ||
+                        memchr(s_route_seen, 0, sizeof s_route_seen) == NULL))
+        sr_state_fail(io, "a place in the pad script that it has not");
+}
+
+void hle_route_pulse_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_pulse);
+    SR_STATE_FIELD(io, s_live_input_seen);
+    route_state_walk(io);
 }
 
 static uint32_t h_CtrlButtons(void) {
@@ -2847,6 +2921,13 @@ static int s_ge_old_suspend;
 static uint32_t s_ge_signal_owner;
 
 int ge_finish_masked_pending(void) { return s_ge_finish_masked_count || ge_signal_masked_pending(); }
+
+/* No GE callback runs, waits or is owed (hle_ge_state_quiet). */
+int hle_ge_finish_state_quiet(void) {
+    for (int i = 0; i < GE_FINISH_RUNS_MAX; i++)
+        if (s_ge_finish_runs[i].active) return 0;
+    return !ge_finish_masked_pending() && s_ge_signal_depth == 0 && !s_ge_finish_from_ge_interrupt;
+}
 
 /* The next ge_finish_callback() is raised by the GE finish interrupt itself (the SR_GE_TIMING=1
  * model's completion service), not by a list that ran to its end inside the guest's own call. */
