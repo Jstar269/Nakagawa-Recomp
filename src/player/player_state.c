@@ -23508,12 +23508,13 @@ bool player_source_root_from_cli(const char *cli, char *out, size_t out_size) {
 }
 
 /* This player's build identity from the list of a ZIP that holds its source tree packed (#4266):
-   nothing is hashed, so it can be asked on any thread. A build runs that same tree once unpacked. */
+   nothing is hashed, so it can be asked on any thread. A build runs that same tree once unpacked.
+   A source folder beside the list is an older release's, which the ZIP was extracted over. */
 static bool player_packed_build_identity(const PlayerApp *app, NkPackageBuildIdentity *out) {
     char digests[4][65];
     char cli[NK_MAX_PATH];
     /* A tree NK_INSTALL_ROOT names comes first, as in package_builder_find_cli. */
-    if (package_builder_find_cli(app->install_root, cli, sizeof(cli)) ||
+    if (package_builder_find_cli(NULL, cli, sizeof(cli)) ||
         !package_builder_packed_build_identity(app->install_root, digests)) return false;
     memcpy(out->runtime_source_digest, digests[0], sizeof(digests[0]));
     memcpy(out->analyzer_sha256, digests[1], sizeof(digests[1]));

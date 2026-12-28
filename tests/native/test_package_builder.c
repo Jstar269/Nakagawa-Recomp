@@ -3545,6 +3545,36 @@ static void test_packed_tools_update_and_older_data_folder(void) {
     free(last.list);
 }
 
+/* The ZIP extracted over an older release's folder: that one's loose source, its tools and its second
+   copies of the assets are still there, and none of them is used. */
+static void test_packed_tools_over_an_older_release(void) {
+    PackedFixture fx;
+    char root[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    char want[NATIVE_TEST_PATH_MAX];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: extracted over an older release\n");
+    packed_create(&fx, "packed-over", "one", NULL);
+    bundle_test_write(fx.package, "source/tools/nk_cli.py", "# older CLI\n");
+    bundle_test_write(fx.package, "source/src/rt/a.c", "int older;\n");
+    bundle_test_write(fx.package, "source/assets/music/m.ogg", "the older music"); /* the same size */
+    bundle_test_write(fx.package, "prereqs/bundle-inventory.txt", "older\n");
+    bundle_test_write(fx.package, "prereqs/python/python.exe", "older python");
+    assert(package_builder_tools_packed(fx.install_root));
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    packed_unpacks(&fx);
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_READY);
+    bundle_test_path(want, sizeof(want), fx.folder, "source/tools/nk_cli.py");
+    assert(package_builder_find_cli(root, path, sizeof(path)) && strcmp(path, want) == 0);
+    /* The older copy is not a way around a damaged one. */
+    assert(native_test_remove_tree(fx.folder));
+    bundle_test_write(fx.package, "bin/assets/music/m.ogg", "another music..");
+    packed_refused(&fx, "a file is not the one the release holds: source/assets/music/m.ogg");
+    /* Two equal copies: either one will do. */
+    bundle_test_write(fx.package, "source/assets/music/m.ogg", "synthetic music");
+    packed_unpacks(&fx);
+    free(fx.list);
+}
+
 static void test_packed_tools(void) {
     test_packed_tools_unpack_once_and_the_finders_use_them();
     test_packed_tools_stopped_anywhere_leave_nothing();
@@ -3552,6 +3582,7 @@ static void test_packed_tools(void) {
     test_packed_tools_damaged_list_is_refused();
     test_packed_tools_two_windows_at_once();
     test_packed_tools_update_and_older_data_folder();
+    test_packed_tools_over_an_older_release();
     puts("[PACKAGE_BUILDER_TEST] packed tools PASS");
 }
 

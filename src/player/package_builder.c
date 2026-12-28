@@ -3163,19 +3163,25 @@ static bool unpack_sync_files(UnpackJob *job) {
     return unpack_sync(job, count, unpack_sync_file);
 }
 
-/* A listed file's bytes, wherever they were read: they go to the disk only when they are the
-   ones the list names. */
-static bool unpack_put(UnpackJob *job, UnpackFile *file, const unsigned char *data, size_t size) {
-    char path[NK_MAX_PATH];
+/* Whether these are the bytes the list names. */
+static bool unpack_listed(const UnpackFile *file, const unsigned char *data, size_t size) {
     char text[65];
     NkSha256 hash;
     uint8_t digest[32];
-    if (size != file->size) return unpack_fail_package(job, "a file has the wrong size", file->path);
+    if (size != file->size) return false;
     nk_sha256_init(&hash);
     nk_sha256_update(&hash, data, size);
     nk_sha256_finish(&hash, digest);
     for (size_t i = 0; i < sizeof(digest); i++) snprintf(text + i * 2u, 3u, "%02x", digest[i]);
-    if (strcmp(text, file->sha256) != 0) {
+    return strcmp(text, file->sha256) == 0;
+}
+
+/* A listed file's bytes, wherever they were read: they go to the disk only when they are the
+   ones the list names. */
+static bool unpack_put(UnpackJob *job, UnpackFile *file, const unsigned char *data, size_t size) {
+    char path[NK_MAX_PATH];
+    if (size != file->size) return unpack_fail_package(job, "a file has the wrong size", file->path);
+    if (!unpack_listed(file, data, size)) {
         return unpack_fail_package(job, "a file is not the one the release holds", file->path);
     }
     if (!bundle_join(path, sizeof(path), job->part, file->path) ||
@@ -3233,25 +3239,37 @@ static bool unpack_archive(UnpackJob *job, const char *name) {
     return ok;
 }
 
-/* The files the ZIP holds outside its archives: the licence texts, the pages a reader can open and
-   what the library reads itself. bin/assets has the player's fonts, music and disc list for
-   source/assets too. */
-static bool unpack_copy(UnpackJob *job, UnpackFile *file) {
+/* One of the player's fonts, its music or its disc list, which the ZIP holds once, in bin/assets.
+   A ZIP extracted over an older release finds that one's copy in source/assets: the list decides. */
+static bool unpack_from_bin(const UnpackJob *job, const UnpackFile *file, const char *own, char *out,
+                            size_t out_size) {
     static const char assets[] = "source/assets/";
     char relative[NK_MAX_PATH];
-    char path[NK_MAX_PATH];
     unsigned char *data = NULL;
     size_t size = 0;
-    if (!bundle_join(path, sizeof(path), job->list->package_root, file->path)) {
+    if (strncmp(file->path, assets, sizeof(assets) - 1u) != 0) return false;
+    int n = snprintf(relative, sizeof(relative), "bin/assets/%s", file->path + sizeof(assets) - 1u);
+    if (n < 0 || (size_t)n >= sizeof(relative) ||
+        !bundle_join(out, out_size, job->list->package_root, relative) ||
+        !nk_platform_file_exists(out)) return false;
+    bool listed = file->size < SIZE_MAX &&
+                  nk_read_file_bounded(own, (size_t)file->size + 1u, &data, &size) == NK_READ_FILE_OK &&
+                  unpack_listed(file, data, size);
+    free(data);
+    return !listed;
+}
+
+/* The files the ZIP holds outside its archives: the licence texts, the pages a reader can open and
+   what the library reads itself. */
+static bool unpack_copy(UnpackJob *job, UnpackFile *file) {
+    char own[NK_MAX_PATH];
+    char bin[NK_MAX_PATH];
+    unsigned char *data = NULL;
+    size_t size = 0;
+    if (!bundle_join(own, sizeof(own), job->list->package_root, file->path)) {
         return unpack_fail_package(job, "a file path is too long", file->path);
     }
-    if (strncmp(file->path, assets, sizeof(assets) - 1u) == 0 && !nk_platform_file_exists(path)) {
-        int n = snprintf(relative, sizeof(relative), "bin/assets/%s", file->path + sizeof(assets) - 1u);
-        if (n < 0 || (size_t)n >= sizeof(relative) ||
-            !bundle_join(path, sizeof(path), job->list->package_root, relative)) {
-            return unpack_fail_package(job, "a file path is too long", file->path);
-        }
-    }
+    const char *path = unpack_from_bin(job, file, own, bin, sizeof(bin)) ? bin : own;
     NkReadFileStatus status = file->size < SIZE_MAX
         ? nk_read_file_bounded(path, (size_t)file->size + 1u, &data, &size) : NK_READ_FILE_TOO_LARGE;
     if (status == NK_READ_FILE_OUT_OF_MEMORY) return unpack_fail(job, UNPACK_NO_MEMORY);

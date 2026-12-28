@@ -23778,6 +23778,13 @@ static void test_packed_tools_build(const char *self_executable) {
            atoi(scan->identity.analyzer_sha256 + 56) == 6 &&
            atoi(scan->identity.codegen_sha256 + 56) == 7 && atoi(scan->identity.planner_sha256 + 56) == 8);
     app->outdated.scan_running = false;
+    /* Extracted over an older release, whose source folder is still there: this version's all the same. */
+    write_bundle_state_file(packed->release, "source/tools/nk_cli.py", "# older CLI\n");
+    assert(player_app_outdated_scan_begin(app, scan) && scan->identity_known);
+    assert(atoi(scan->identity.runtime_source_digest + 56) == 5 && atoi(scan->identity.planner_sha256 + 56) == 8);
+    app->outdated.scan_running = false;
+    packed_path(path, sizeof(path), packed->release, "source/tools/nk_cli.py");
+    assert(nk_remove_utf8(path) == 0);
     free(scan);
     assert(nk_platform_path_missing(packed->folder));
     player_app_tools_install_root(app, root, sizeof(root));
