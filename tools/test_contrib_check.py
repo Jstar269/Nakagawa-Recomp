@@ -177,6 +177,22 @@ class TestRouting(unittest.TestCase):
             (root / "tools" / name).write_text(text, encoding="utf-8")
         return root
 
+    def test_a_reader_by_its_own_import_comes_first_when_time_is_short(self) -> None:
+        """The test with the import only in a string is the cheaper one, and there is time for one."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "tools").mkdir()
+            for name, text in {"maker.py": "", "test_quoted.py": "CODE = 'import maker'\n",
+                               "test_reader.py": "import maker\n"}.items():
+                (root / "tools" / name).write_text(text, encoding="utf-8")
+            weights = {"tools.test_quoted": 1.0, "tools.test_reader": 2.0}
+            with mock.patch.object(contrib_check, "_module_weight", side_effect=lambda module, _data: weights[module]):
+                for seconds, run in ((3, ("tools.test_quoted", "tools.test_reader")), (2, ("tools.test_reader",))):
+                    with self.subTest(seconds=seconds), \
+                            mock.patch.object(contrib_check, "TOOL_READER_SECONDS", seconds):
+                        readers = contrib_check._tool_readers(["tools/maker.py"], root)["tools/maker.py"]
+                        self.assertEqual(readers.run, run)
+
     def test_the_users_of_a_tool_are_found_by_import_and_by_run(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = self._tool_root(scratch)

@@ -2368,18 +2368,20 @@ def _helper_text(path: str) -> str:
 
 
 @lru_cache(maxsize=4)
-def _imported_helpers(root: Path, deleted: frozenset[str] = frozenset()) -> dict[str, frozenset[str]]:
+def _imported_helpers(root: Path, deleted: frozenset[str] = frozenset(), *,
+                      lines: bool = False) -> dict[str, frozenset[str]]:
     """For each ``tools/test_*.py`` module, the ``tools/`` Python files it imports, directly or
     through another such file (#4071): ``test_native_gate_stub_link`` links the driver through
     ``codegen_gate``, and ``test_insn_trace`` reaches it through ``psp_oracle.insn_trace``, so the
-    sources ``codegen_gate`` compiles are read by both though neither names them."""
+    sources ``codegen_gate`` compiles are read by both though neither names them.  *lines*: as in
+    ``_import_targets``."""
 
     tools_dir = root / "tools"
     edges: dict[str, set[str]] = {}
 
     def imports_of(path: str) -> set[str]:
         if path not in edges:
-            edges[path] = _import_targets(tools_dir, Path(path), _helper_text(path), deleted)
+            edges[path] = _import_targets(tools_dir, Path(path), _helper_text(path), deleted, lines=lines)
         return edges[path]
 
     closures: dict[str, frozenset[str]] = {}
@@ -2697,12 +2699,13 @@ def _runs_tool(path: str) -> re.Pattern[str]:
         rf"|(?:import_module\(\s*|[\"']-m[\"'],\s*)[\"']{dotted}[\"']")
 
 
-def _tool_users(path: str, root: Path) -> set[str]:
+def _tool_users(path: str, root: Path, *, lines: bool = False) -> set[str]:
     """The test modules that import the tool at *path* or run it (``_runs_tool``); when there is none,
     those that import it through another tool.  A module with the import only in a string, or after
     something else on its line, is one more in both cases: the string can be code for another Python or
     just an example, and the line can be one that never runs, so neither takes the place of the others.
-    *path* may be a file the change deleted."""
+    With *lines* only an import that starts a line counts: the readers that come first when there is
+    not time for all.  *path* may be a file the change deleted."""
     target = str(root / path)
     deleted = frozenset() if (root / path).is_file() else frozenset({target})
     tool = PurePosixPath(path)
@@ -2713,15 +2716,15 @@ def _tool_users(path: str, root: Path) -> set[str]:
     for module_name, module_path, text in _test_module_texts(root):
         if word not in text:
             continue
-        named = target in _import_targets(root / "tools", module_path, text, deleted)
-        if (module_name not in _TOOL_NAME_ONLY and runs.search(text)) or (
-                named and target in _import_targets(root / "tools", module_path, text, deleted, statements=True)
-                and target in _import_targets(root / "tools", module_path, text, deleted, lines=True)):
+        named = target in _import_targets(root / "tools", module_path, text, deleted, lines=lines)
+        if (module_name not in _TOOL_NAME_ONLY and runs.search(text)) or named and (lines or (
+                target in _import_targets(root / "tools", module_path, text, deleted, statements=True)
+                and target in _import_targets(root / "tools", module_path, text, deleted, lines=True))):
             users.add(module_name)
         elif named:
             quoted.add(module_name)
     return quoted | (users or {
-        module for module, helpers in _imported_helpers(root, deleted).items() if target in helpers})
+        module for module, helpers in _imported_helpers(root, deleted, lines=lines).items() if target in helpers})
 
 
 def _tool_readers(paths: list[str], root: Path | None = None) -> dict[str, ToolReaders]:
@@ -2745,8 +2748,12 @@ def _tool_readers(paths: list[str], root: Path | None = None) -> dict[str, ToolR
     named = tuple(f"tools.test_{PurePosixPath(path).stem}_" for path in tools)
     run: set[str] = set()
     budget = float(TOOL_READER_SECONDS)
-    for module in sorted(set().union(*users.values()), key=lambda module: (
-            not module.startswith(named), _module_weight(module, data), module)):
+    found_by_any = set().union(*users.values())
+    first: set[str] = set()
+    if sum(_module_weight(module, data) for module in found_by_any) > budget:
+        first.update(*(_tool_users(path, active_root, lines=True) for path in tools))
+    for module in sorted(found_by_any, key=lambda module: (
+            module not in first, not module.startswith(named), _module_weight(module, data), module)):
         weight = _module_weight(module, data)
         if weight <= budget:
             budget -= weight
