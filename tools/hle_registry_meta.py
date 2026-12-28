@@ -1151,7 +1151,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): 0 with the switch on",
             "tests/native/hle_thread_selftest.c:test_console_profile_identity",
         ],
-        "limitation": "answers 0 with the address of the console profile, never a real one's; the refusal of NULL or an unwritable output is not measured",
+        "limitation": "answers 0 with the profile address. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is unmeasured.",
     },
     "h_OpenPSIDGetOpenPSID": {
         "status": "partial",
@@ -1160,7 +1160,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "probe case hle-user-misc, row misc-psid (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): answers 0, writes 16 bytes and nothing behind them, the same both times; the bytes were not recorded",
             "tests/native/hle_thread_selftest.c:test_console_profile_identity",
         ],
-        "limitation": "answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's",
+        "limitation": "answers 0 with the 16 profile bytes. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is the runtime's.",
     },
     "h_NetTerm": {
         "status": "partial",
@@ -1818,8 +1818,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_psp_measured_power_battery_20261024",
             "PPSSPP 7fab97c05f9568b17ac79c235b945f568eaf6384 scePower.cpp (model-dependent capability)",
+            "docs.rs/pspsdk sys::power::scePowerCheckWlanCoexistenceClock and WlanCoexistenceClock",
         ],
-        "limitation": "returns the derived PSP-1000 capability value 0 for every model; later model selection is not implemented",
+        "limitation": "VSH uses the installed model (PSP-1000 or PSP-2000). Games keep the PSP-1000 limit.",
     },
     "h_PowerGetBatteryChargingStatus": {
         "status": "partial",
@@ -4734,7 +4735,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sysparam_nickname_string",
             "tests/native/hle_thread_selftest.c:test_sysparam_nickname_from_launcher",
         ],
-        "limitation": "the nickname (id 1) copy with its NUL, which writes the string and its NUL only and nothing past them in the 128-byte field, and the short-buffer 0x80110102 refusal that writes nothing are measured; other string ids, a null buffer and len <= 0 return 0x80110103 without a measurement; the nickname is the registry value, by default the user-chosen SR_NICKNAME or the neutral \"Player\" (never derived from the OS), not the console's; the player's 32-byte cap is the project's setting limit (PPSSPP's Nickname editor also caps at 32), below the PSP's 128-byte field (127 characters and the NUL), and how long a nickname the PSP's own System Settings accepts is unmeasured",
+        "limitation": "The measured nickname read (id 1) writes only the string and NUL. A short buffer gets 0x80110102 and no write. Other ids, a null buffer and len <= 0 return 0x80110103 (unmeasured). The registry defaults to SR_NICKNAME if supplied, otherwise empty for VSH or \"Player\" for games. The player limits names to 32 bytes, as PPSSPP does. The PSP field holds 128 bytes including the NUL. The System Settings limit is unmeasured.",
     },
     "h_CtrlReadLatch": {
         "status": "partial",

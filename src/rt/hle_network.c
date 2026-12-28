@@ -34,8 +34,7 @@
 static uint32_t h_WlanGetEtherAddr(CpuState *s) {
     if (!A0 || !sr_guest_span_writable(A0, 6u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (!console_profile_identity())
-        return hle_unmodelled_stop("sceWlanGetEtherAddr", "has no address: the host's random "
-                                   "source is unavailable");
+        return hle_unmodelled_stop("sceWlanGetEtherAddr", "has no address: %s", console_identity_error());
     for (int i = 0; i < 6; i++) MEM_W8(A0 + (uint32_t)i, s_console.mac[i]);
     return 0;
 }
@@ -2468,8 +2467,7 @@ static uint32_t h_NetAdhocctlGetParameter(CpuState *s) {
     if (!A0 || !sr_guest_span_writable(A0, 146u))
         return hle_unmodelled_stop("sceNetAdhocctlGetParameter", "with output 0x%08x (UNMEASURED)", A0);
     if (!console_profile_identity())
-        return hle_unmodelled_stop("sceNetAdhocctlGetParameter", "has no address: the host's random "
-                                   "source is unavailable");
+        return hle_unmodelled_stop("sceNetAdhocctlGetParameter", "has no address: %s", console_identity_error());
     const uint32_t setting = sreg_systemparam_int(2u);   /* PSP_SYSTEMPARAM_ID_INT_ADHOC_CHANNEL */
     const uint32_t channel = (setting == 1u || setting == 6u || setting == 11u) ? setting : 11u;
     MEM_W32(A0, channel);
@@ -2684,8 +2682,7 @@ static uint32_t h_NetGetLocalEtherAddr(CpuState *s) {
     if (!A0 || !sr_guest_span_writable(A0, 6u))
         return hle_unmodelled_stop("sceNetGetLocalEtherAddr", "with output 0x%08x (UNMEASURED)", A0);
     if (!console_profile_identity())
-        return hle_unmodelled_stop("sceNetGetLocalEtherAddr", "has no address: the host's random "
-                                   "source is unavailable");
+        return hle_unmodelled_stop("sceNetGetLocalEtherAddr", "has no address: %s", console_identity_error());
     for (uint32_t i = 0; i < 6u; i++) MEM_W8(A0 + i, s_console.mac[i]);
     return 0u;
 }

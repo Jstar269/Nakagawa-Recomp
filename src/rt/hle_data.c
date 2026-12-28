@@ -124,6 +124,7 @@ char *sreg_overlay_path(void) {
     if (!sr_utf8_env_alloc(L"SR_SYSTEM_REGISTRY", &env, &present)) return NULL;
     if (present && env && env[0]) return env;
     free(env);
+    if (sr_vsh_model) return NULL;  /* Never inherit a game's generated identity. */
     if (!sr_wide_env_alloc(L"SR_USER_DATA_ROOT", &configured, &root_present)) return NULL;
     if (root_present && configured && configured[0]) {
         int valid = sr_wide_configured_root_wide_alloc(configured, &root) &&

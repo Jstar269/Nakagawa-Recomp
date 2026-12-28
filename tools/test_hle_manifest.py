@@ -2734,11 +2734,8 @@ static uint32_t h_SynthReal(CpuState *s) {
                 # partial with that limitation recorded in tools/hle_registry_meta.py.
                 "0x64d4540e": "sceKernelReferThreadProfiler",
                 "0x8218b4dd": "sceKernelReferGlobalProfiler",
-                # A capability value, not a success status. The current model is PSP-1000;
-                # its literal zero remains visible to the mechanical detector.
-                "0xa85880d0": "scePowerCheckWlanCoexistenceClock",
             },
-            "only named exceptions may remain fake-success: compatibility results, profiler NULL results and the PSP-1000 capability",
+            "only the two profiler NULL results may remain fake-success",
         )
 
         unsupported = {
@@ -2792,7 +2789,12 @@ static uint32_t h_SynthReal(CpuState *s) {
              for r in manifest["registrations"] if r["name"] == "sceUmdGetErrorStat"],
             [("0x20628e6f", "sceUmdGetErrorStat", "dedicated", "compatibility")],
         )
-        self.assertEqual(len(fake), 3, "expected 3 fake_success registrations in the live census")
+        self.assertEqual(
+            [(r["nid"], r["classification"], r["status"])
+             for r in manifest["registrations"] if r["name"] == "scePowerCheckWlanCoexistenceClock"],
+            [("0xa85880d0", "dedicated", "partial")],
+        )
+        self.assertEqual(len(fake), 2, "expected 2 fake_success registrations in the live census")
 
 
 class ControlledRefusalDiagnosticTests(unittest.TestCase):

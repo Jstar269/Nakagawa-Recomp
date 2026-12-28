@@ -1493,6 +1493,9 @@ extern int s_osk_field;
 void osk_abandon_request(void);
 void hle_register_utility_dialog_handlers(void);
 int console_profile_identity(void);
+static inline const char *console_identity_error(void) {
+    return sr_vsh_model ? "the VSH profile has no console identity" : "the host's random source is unavailable";
+}
 extern int s_volatile_locked;
 void hle_register_umd_callback_handlers(void);
 extern size_t s_callbacks_cap;

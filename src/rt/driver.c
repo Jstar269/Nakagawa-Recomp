@@ -20,6 +20,7 @@
  *
  * Usage: driver <elf> <ref-trace> <out-trace> [--sched] [--gui] [--expect-u32=ADDR:VALUE]
  *        driver --image <image.bin> <base-hex> <entry-hex> <ref-trace> <out-trace> [...]
+ *        driver --vsh=PSP-1000|PSP-2000 <installed-image>
  */
 
 #define _CRT_SECURE_NO_WARNINGS
@@ -258,6 +259,68 @@ static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v;
 
 static inline int range_within(size_t total, uint64_t offset, uint64_t length) {
     return offset <= total && length <= (uint64_t)total - offset;
+}
+
+/* Nakagawa's private, relocated menu image (docs/DEBUGGING.md). Read the metadata
+ * and module from one open file before starting any part of the session. */
+static const char vsh_magic[8] = "NKVSH1";
+typedef struct VshImage {
+    uint32_t base, entry, size;
+    uint8_t *bytes;
+} VshImage;
+
+static int read_vsh_image(const char *model, const char *path, VshImage *image) {
+    SrVshModel selected;
+    if (!strcmp(model, "PSP-1000")) selected = SR_VSH_PSP_1000;
+    else if (!strcmp(model, "PSP-2000")) selected = SR_VSH_PSP_2000;
+    else {
+        fprintf(stderr, "VSH_MODEL_UNSUPPORTED: Choose PSP-1000 or PSP-2000.\n");
+        return 0;
+    }
+    uint8_t header[28];
+    FILE *file = fopen(path, "rb");
+    if (!file || fread(header, 1, sizeof header, file) != sizeof header ||
+        memcmp(header, vsh_magic, sizeof vsh_magic)) {
+        if (file) fclose(file);
+        fprintf(stderr, "VSH_METADATA_INVALID: Cannot read the installed menu header.\n");
+        return 0;
+    }
+    uint32_t installed = rd32(header + 8), ram = rd32(header + 12);
+    unsigned mib = selected == SR_VSH_PSP_1000 ? 32u : 64u;
+    /* user_partition_init rounds the image end up to a page. Its heap must
+     * start below the stack ceiling on both models, even with extended RAM. */
+    const uint32_t partition_top = 0x0a000000u;
+    image->base = rd32(header + 16);
+    image->entry = rd32(header + 20);
+    image->size = rd32(header + 24);
+    if (installed != (uint32_t)selected) {
+        fprintf(stderr, "VSH_MODEL_MISMATCH: Selected %s, but the installed menu specifies model %u.\n",
+                model, installed);
+    } else if (ram != mib * 1024u * 1024u) {
+        fprintf(stderr, "VSH_RAM_MISMATCH: %s needs %u MiB of RAM. The menu specifies %u bytes.\n",
+                model, mib, ram);
+    } else if (ram != SR_GUEST_RAM_SIZE) {
+        fprintf(stderr, "VSH_RUNTIME_RAM_MISMATCH: %s needs %u MiB of RAM. This build has %u MiB.\n",
+                model, mib, SR_GUEST_RAM_SIZE >> 20);
+    } else if (getenv("SR_HEAP_BASE") || getenv("SR_PARTITION_TOP")) {
+        fprintf(stderr, "VSH_MEMORY_OVERRIDE: Remove SR_HEAP_BASE and SR_PARTITION_TOP for VSH.\n");
+    } else if (image->base < SR_RAM_BASE || image->size < 4u ||
+               !range_within(partition_top - 4096u, image->base, image->size) ||
+               (image->entry & 3u) || image->entry - image->base > image->size - 4u) {
+        fprintf(stderr, "VSH_IMAGE_INVALID: Check the menu address, size and entry point.\n");
+    } else {
+        image->bytes = malloc(image->size);
+        if (image->bytes && fread(image->bytes, 1, image->size, file) == image->size &&
+            fgetc(file) == EOF && !ferror(file)) {
+            fclose(file);
+            sr_vsh_model = selected;
+            return 1;
+        }
+        free(image->bytes);
+        fprintf(stderr, "VSH_IMAGE_INVALID: Cannot read the declared menu image.\n");
+    }
+    fclose(file);
+    return 0;
 }
 
 static int sr_redirect_quiet_stream(FILE *stream, const char *path, const char *name) {
@@ -754,6 +817,15 @@ int main(int argc, char **argv) {
      * launch exports (ace.h) before anything below reads one. */
     if (ace_lite_profile_apply() < 0) return 1;
 #endif
+    VshImage vsh = {0};
+    if (argc > 1 && !strncmp(argv[1], "--vsh", 5)) {
+        if (argc != 3 || argv[1][5] != '=') {
+            fprintf(stderr, "usage: driver --vsh=PSP-1000|PSP-2000 <installed-image>\n");
+            return 2;
+        }
+        if (!read_vsh_image(argv[1] + 6, argv[2], &vsh)) return 2;
+        argc = 1;  /* The image path cannot also be a game option. */
+    }
     sr_flight_init();
     /* The run recorder records only on the scheduler's deterministic clock (videorec.h). */
     sr_videorec_set_clock(sched_clock_deterministic);
@@ -865,6 +937,15 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    if (vsh.bytes) {
+        sr_mem_init();
+        sr_load_segment(vsh.base, vsh.bytes, vsh.size);
+        free(vsh.bytes);
+        entry = vsh.entry;
+        ref_trace = out = "none";
+        goto have_image;
+    }
+
     /* Image mode: a pre-relocated flat image (e.g. a rebased PRX from tools/prxload.py) is
      * loaded at <base> and run from <entry>. Required for relocatable PRXs, which must be
      * rebased + relocated before they have concrete addresses.
@@ -896,6 +977,11 @@ int main(int argc, char **argv) {
             exit(2);
         }
 #endif
+        if (len >= sizeof vsh_magic && !memcmp(img, vsh_magic, sizeof vsh_magic)) {
+            fprintf(stderr, "VSH_MODEL_REQUIRED: Select a PSP model with --vsh.\n");
+            free(img);
+            return 2;
+        }
         sr_mem_init();
         sr_load_segment(base, img, (uint32_t)len);
 #ifdef SR_LITE_COMPACT_MEMORY
@@ -973,7 +1059,7 @@ have_image:;
          * wrapper whose first instruction is a syscall the analyzer treats as a HLE boundary).
          * A title configuration may name that module-start address; with no configured
          * fallback there is nothing generic to try, so the existing failure path stands. */
-        uint32_t fallback = sr_title_config_fallback_entry();
+        uint32_t fallback = sr_vsh_model ? 0u : sr_title_config_fallback_entry();
         if (!fallback) {
             fprintf(stderr, "no recompiled function at entry 0x%08x "
                             "(no title fallback entry is configured)\n", entry);
@@ -1001,7 +1087,7 @@ have_image:;
     sr_driver_boot_event("BOOT_EVENT phase=index_prepare_end state=%d ready=%zu",
             data_state, sr_host_data_entry_count());
 
-    int use_sched = 0;
+    int use_sched = sr_vsh_model != SR_VSH_NONE;
     int gui_requested = 0;
     /* Set when the run without the scheduler stopped at an HLE stop (an unsupported import,
      * a guest fault, the libfont start-up stop): each longjmps to g_hle_jmp. */

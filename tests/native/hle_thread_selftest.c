@@ -586,6 +586,7 @@ extern uint32_t g_sdk_version;
 #define SCE_ERROR_AV_LIBRARY_NOT_FOUND 0x8002013cu
 
 uint8_t *g_mem;
+SrVshModel sr_vsh_model;
 static uint8_t *g_mem_base;
 
 uint32_t g_sr_debug;
@@ -13580,6 +13581,11 @@ static void test_sysreg_overlay_follows_user_data_root(void) {
                strcmp(path + len - 11u, "system.json") == 0,
            "SR_USER_DATA_ROOT sets the registry overlay's folder");
     free(path);
+    sr_vsh_model = SR_VSH_PSP_1000;
+    path = sreg_overlay_path();
+    expect(!path, "VSH does not open the game's default registry");
+    free(path);
+    sr_vsh_model = SR_VSH_NONE;
     sysreg_env(SYSREG_SCRATCH_FILE);
     path = sreg_overlay_path();
     expect(path && strcmp(path, SYSREG_SCRATCH_FILE) == 0, "SR_SYSTEM_REGISTRY wins over SR_USER_DATA_ROOT");
@@ -13607,8 +13613,26 @@ static void test_console_profile_identity(void) {
     sysreg_scratch_clean();
     sysreg_env(SYSREG_SCRATCH_FILE);
 
+    /* #5326: VSH uses only supplied profile values. A missing identity
+     * must stop before writing either guest memory or the user's overlay. */
+    sr_vsh_model = SR_VSH_PSP_2000;
+    hle_test_setenv("SR_HOST_TIME_ZONE", "60,1");
+    sysreg_restart();
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    MEM_W32(PROFILE_OUT, 0xa5a5a5a5u);
+    expect(profile_call(PROFILE_NID_ETHER_ADDR, PROFILE_OUT) == 0x80020002u &&
+               profile_call(PROFILE_NID_OPEN_PSID, PROFILE_OUT) == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops + 2u &&
+               MEM_R32(PROFILE_OUT) == 0xa5a5a5a5u && !sysreg_file_exists(SYSREG_SCRATCH_FILE),
+           "VSH leaves a missing console identity absent");
+    hle_test_setenv("SR_HOST_TIME_ZONE", NULL);
+
     expect(sysreg_write_file(SYSREG_SCRATCH_FILE, configured, sizeof(configured) - 1u),
            "the configured-identity overlay is written");
+    sysreg_restart();
+    profile_read(mac, psid);
+    expect(!memcmp(mac, want_mac, 6) && !memcmp(psid, want_psid, 16), "VSH uses a supplied identity");
+    sr_vsh_model = SR_VSH_NONE;
     sysreg_restart();
     profile_read(mac, psid);
     expect(memcmp(mac, want_mac, 6) == 0 && memcmp(psid, want_psid, 16) == 0,
@@ -14341,6 +14365,12 @@ static void test_sysparam_nickname_string(void) {
     sr_hle_init();
     hle_test_setenv("SR_NICKNAME", NULL);
     sysreg_scratch_clean();
+    sr_vsh_model = SR_VSH_PSP_1000;
+    sysreg_restart();
+    MEM_W8(SYSPARAM_STR_OUT, 0xaau);
+    expect(sysparam_string(1u, SYSPARAM_STR_OUT, 16u) == 0u && MEM_R8(SYSPARAM_STR_OUT) == 0u,
+           "VSH leaves the nickname empty when none was supplied");
+    sr_vsh_model = SR_VSH_NONE;
     sysreg_restart();
 
     /* Default: the neutral "Player" and its NUL, and nothing more. */
@@ -14485,6 +14515,18 @@ static void test_sysparam_nickname_from_launcher(void) {
         expect(capturing && strstr(log, "SR_NICKNAME is not 1 to 32 bytes of UTF-8") != NULL &&
                    !strstr(log, "is empty") && !strstr(log, "is not set"), what);
     }
+
+    /* VSH leaves the nickname empty (#5326), and an invalid value is named there too. */
+    sr_vsh_model = SR_VSH_PSP_2000;
+    sysreg_restart();
+    log[0] = '\0';
+    capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    r = sysparam_string(1u, SYSPARAM_STR_OUT, 0x80u);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    sr_vsh_model = SR_VSH_NONE;
+    expect(r == 0u && MEM_R8(SYSPARAM_STR_OUT) == 0u && capturing &&
+               strstr(log, "SR_NICKNAME is not 1 to 32 bytes of UTF-8") != NULL,
+           "VSH names an invalid SR_NICKNAME and leaves the nickname empty");
 
     /* Present but empty (a launcher that names no nickname): "Player" too, and the line says
        empty, not invalid. hle_test_setenv unsets an empty value, so it is set directly. */
@@ -36589,6 +36631,14 @@ static void test_psp_measured_power_battery_20261024(void) {
     if (sr_hle_test_is_registered(0xa85880d0u))
         expect(td24b_dispatch4(0xa85880d0u, 0u, 0u, 0u, 0u) == 0u,
                "scePowerCheckWlanCoexistenceClock reports the PSP-1000 limit");
+
+    /* docs.rs/pspsdk, sys::power::scePowerCheckWlanCoexistenceClock and
+     * WlanCoexistenceClock: 222 MHz (0) on 01g, 333 MHz (1) on Slim. */
+    sr_vsh_model = SR_VSH_PSP_1000;
+    expect(td24b_dispatch4(0xa85880d0u, 0u, 0u, 0u, 0u) == 0u, "VSH on PSP-1000 reports 222 MHz");
+    sr_vsh_model = SR_VSH_PSP_2000;
+    expect(td24b_dispatch4(0xa85880d0u, 0u, 0u, 0u, 0u) == 1u, "VSH on Slim reports 333 MHz");
+    sr_vsh_model = SR_VSH_NONE;
 
     /* On AC, battery full: online 1, exists 1, charging 0, status 0, 96 %, low 0, life time 0. */
     expect(td24b_dispatch4(NID_POWER_IS_ONLINE, 0u, 0u, 0u, 0u) == 1u,

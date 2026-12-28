@@ -53,6 +53,7 @@
 #endif
 
 uint8_t *g_mem = NULL;
+SrVshModel sr_vsh_model = SR_VSH_NONE;
 int sr_hit_hle = 0;
 int g_sr_heap_watch_storage = 0;
 extern CpuState *s_cpu;

@@ -302,6 +302,13 @@ _Static_assert(sizeof(CpuState) == 1000u, "CpuState size drift");
  * lands inside the allocation. Keeping SR_RAM_BASE at 0x08000000 means the recompiled code's
  * MEM_* macros are unchanged (no rebuild of the big object). */
 extern uint8_t *g_mem;
+/* The driver binds this once before a VSH session. Games leave it unset. */
+typedef enum SrVshModel {
+    SR_VSH_NONE = 0,
+    SR_VSH_PSP_1000 = 1000,
+    SR_VSH_PSP_2000 = 2000
+} SrVshModel;
+extern SrVshModel sr_vsh_model;
 #define SR_RAM_BASE 0x08000000u
 #define SR_PHYS(a)  ((a) & 0x1FFFFFFFu)
 #define SR_VRAM_CPU_BASE 0x04000000u

@@ -316,11 +316,15 @@ void sr_hle_power_loadexec_reset(void) {
     s_power_tick_count = 0u;
 }
 
-/* PPSSPP 7fab97c05f9568b17ac79c235b945f568eaf6384 models this as a
- * model capability.  Use its PSP-1000 value until model selection exists. */
+/* PPSSPP-derived, not PSP-measured (7fab97c05f9568b17ac79c235b945f568eaf6384,
+ * scePowerCheckWlanCoexistenceClock). PSPSDK sys::power::WlanCoexistenceClock
+ * documents both values. Games retain the PSP-1000 limit. */
 static uint32_t h_PowerCheckWlanCoexistenceClock(CpuState *s) {
+    static atomic_uint noted;
     (void)s;
-    return 0u;
+    if (!atomic_exchange(&noted, 1u))
+        fprintf(stderr, "scePowerCheckWlanCoexistenceClock: PPSSPP-derived, not PSP-measured\n");
+    return sr_vsh_model == SR_VSH_PSP_2000 ? 1u : 0u;
 }
 
 void hle_register_power_coexistence_handlers(void) {
