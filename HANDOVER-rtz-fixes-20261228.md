@@ -1,71 +1,85 @@
-# Handover: claude/rtz-fixes-20261228 (Duet A, cloud lane)
+# Handover: claude/rtz-fixes-20261228 (cloud lane "rtz-fixes")
 
-Not for landing. Every commit whose subject starts with "Handover:" only updates this file:
-leave those out when joining the branch, and take the fix commits listed below.
+Not for landing. Commits whose subject starts with "Handover:" only change this file: leave them
+out. No pull request is opened from this branch.
 
-Base: `a056151f5c3a` (claude/third-round-20261227, PR #6149's head on 2026-12-28).
-No pull request is opened from this branch.
+## How to take it in
 
-## Finished
+The branch is already joined with claude/next-pr-20261228 at `027ea6877436` (PR #6159), in the merge
+commit `4e0b2c7b`. Code head: `cd2b4c652ae2`. Merging the branch into the joint change brings only what is listed here. To take
+single commits instead, cherry-pick them in this order and read "Where the two met" for the places
+that need the merge's answer.
 
-| Issue | Commit | Tests |
+| Issue | Commit | Closes |
 | --- | --- | --- |
-| #6084 Build for 3DS: export folder replacement | `e549ab544` | see below |
-| #4027 Waves rest after 30 s without input (part of #4027) | `d70306944639` | see below |
+| #6084 Build for 3DS: the kept earlier export | `e549ab544` | yes |
+| #4027 The waves rest after 30 s without input | `d70306944` | no, see "Needs Jason" |
+| #4817 "Not used: %s." for a refused address | `3dd5fa6e` | yes |
+| #4009 "Build games when added" | `81dc5b63`, tests `122e6b49` | yes |
+| #5924 No Open data folder and Open logs on Android | `044fbd39` | yes |
+| #6154 The disc check before a rebuild runs in a worker | `cab76949`, test lists `c07fb8bf` `cd2b4c65` | yes |
+| #6109 Two recordings of one run are the same bytes | `c947a997` | yes |
+| #5103 Android asks before a download that may cost money | on claude/rtz-android-20261228 (`d35fe62b`, `5f0eb62c`) | there |
 
-### #6084
+Each has a test that fails without it and at least two killed mutants, one of them a refusal.
 
-- Clearing read-only marks in a leftover no longer goes below a link or junction.
-- The user's own files copied into the new export, its file list and the folders around the
-  swap are flushed before the old export can be deleted; a flush that fails keeps the old one.
-- A kept earlier export is named with its size, in the owner's wording of 2026-12-28:
-  "An earlier export was kept in %s (%s). Check it for saves or other files you want before
-  deleting it." The log line is `N3DS_EARLIER_EXPORT_KEPT: <that sentence>`.
-- `docs/PLATFORM_PORTABILITY.md` gives both reasons an export is kept.
-- Run on Linux, CPython 3.15.0b4: `python -m unittest tools.test_n3ds_export`: 49 tests OK,
-  3 skipped (Windows only). The 5 new or changed tests fail on the code before the fix.
-- Mutants killed: no flush of a copied user file (1 failure); the walk goes below links again
-  (1 failure, the refusal).
-- `python tools/contrib_refresh.py --base a056151f5c3a`: OK, 3 paths keep their claims.
-- markdownlint-cli2 0.24.1 on the changed page: 0 issues.
-- NOT_RUN (Windows only): `python -m unittest tools.test_n3ds_export -k junction -k not_gone_below`
-  on Windows, where the real junction case runs; the 3 Windows-only tests of that file.
-- Not added: the further tests the review listed as missing (patient rename when put back,
-  newest of several leftovers, link elsewhere, space check, plain name and `NK_BUILD_ROOT` in
-  the route). The issue's done line (a failing test for each of the three) is met without them.
+## Where the two met (`4e0b2c7b`)
 
-### #4027 (the waves' rest only; the issue stays open for its other items)
+- The new setup asks whether to build the game it adds. "Build games when added" doesn't answer for
+  it: Skip is kept with the switch on, and the setup's yes queues the game once. A test and a killed
+  mutant hold both. #4009's own setup texts are gone; the joint change's stay.
+- The queue starts the setup's own game through #6154's shared start
+  (`player_rebuild_queue_start_entry`), with the joint change's cards and its tools question.
+- `docs/PLAYER_UI_DESIGN.md`, `player_ui_nk.h`, `nk_ui.c`, `test_player_state.c` and
+  `test_player_ui.py` keep both sides.
 
-- `src/ui/nk_ui.c`: the waves keep their own clock. After 30 s without a press, pointer move or
-  stick push (`NK_UI_WAVES_REST_S` in `src/ui/nk_ui.h`) they hold and `nk_ui_next_wake` sets no
-  wake; the next input moves them on from where they stopped. A device plugged in is no press.
-- Commit says "Refs #4027", not Closes: the -O2 UI build (item 5 of the issue) is still open.
-- Run: `make GAME_NAME=ci BUILD_DIR=build/linux-runtime CC=gcc nk-ui-core-selftest`: passed;
-  `test_waves_rest_without_input` fails on the code before the fix.
-  `make ... -j4 nk-ui-player-screens-selftest`: passed (goldens unchanged).
-- Mutants killed: no rest check in the wake (rest begins 1 s late: fails at 30 s); a plugged-in
-  device counted as a press (the refusal); the rested time not left out of the clock (a jump).
-- `python tools/contrib_refresh.py --base <the handover commit before it>`: OK, 4 paths.
-- NOT_RUN: `make CC=gcc contrib-check`, `make CC=gcc PYTHON=python player-ui-regressions` and the
-  Windows and Android runs on the branch; a device check that an idle launcher's CPU use drops.
+## What a reviewer should look at
 
-## In progress
+- #4009 covers every game BUILD GAME would build, experimental ones included. A game added again
+  without a package is queued too. An automatic add never resumes a paused queue. Without build
+  tools the first automatic start shows the same question or card as BUILD GAME, then the queue waits.
+- #4009: the launcher's test build keeps the switch off unless `NK_UI_TEST_BUILD_WHEN_ADDED` is set.
+- #6154: for an encrypted game the preflight still compares its decrypted copies with the disc's
+  program files on the drawing thread. "Disc missing" after Rebuild all now appears at the game's
+  turn, not at the press. The queue page and the game's page offer Remove during the check.
+- #6154: "Checking the disc" is longer than the other words on a library card. Nobody has looked at
+  it on a screen.
+- #6109: the smoke's guest draws into its own framebuffer and uses no graphics lists.
 
-- Nothing half done. This lane is moving to a new session on 2026-12-28.
+## Tests
 
-## Next, in order
+Run on Linux with CPython 3.15.0b4, SDL3 3.4.22 and SDL3_ttf 3.2.2:
 
-- Run on the branch: `make CC=gcc contrib-check` and `make CC=gcc PYTHON=python
-  player-ui-regressions` (needs SDL3 3.4.22 and SDL3_ttf 3.2.2 built from source).
-- #4009: "Build games when added" starts switched on (owner's decision of 2026-12-28).
-- #4817: the refused online server line becomes "Not used: %s." (owner's decision of 2026-12-28).
-- #5103: before an update downloads on a connection that may charge for data, Android asks
-  "This connection may charge for data. Download the update anyway?" Checked with the Android
-  lane first.
+- `make CC=gcc contrib-check` with base `027ea6877436`, on `cd2b4c652ae2` without this file: PASS.
+  Skipped: `tools.test_matrix_report` (nightly tier).
+- `make CC=gcc PYTHON=python player-ui-regressions` before the join, on `122e6b49`: PASS, 689 tests,
+  22 skipped.
+- The same on the join `4e0b2c7b`: 703 tests, 22 skipped, 2 failed. One read the order of the
+  frame's calls, which #6154 changed; it is fixed on the branch. The other,
+  `test_remove_keeps_drawing_and_drops_presses_made_meanwhile`, ran out of its wait while the PC was
+  under full load, and passed 3 of 3 times alone. The whole suite was not run again after that.
+- `test_player_state` on the join: PASS, with cases that need Windows or a user without root left out.
+- `nk-ui-player-screens-selftest` on the join, before its last merge (which changes no screen): PASS.
+- The recording smoke in both of its forms: PASS, `repeat=MATCH`.
+
+NOT_RUN: Windows, macOS, an Android device or NDK build, hosted CI on this branch. Windows is where
+the 3 Windows-only tests of `tools.test_n3ds_export` and the junction case of #6084 run.
 
 ## Needs Jason
 
-- New player text: only the owner's own wording for #6084 above. One fallback is new and mine:
-  "size not read", shown in that sentence's brackets when the kept folder's size cannot be read.
-- Landing: this branch sits on #6149's tree, so it lands after #6149 or in the joint pull request.
+New player text, word for word:
+
+- #4009, the switch's sentence: "A game you add goes into the build queue by itself. When this is off,
+  choose BUILD GAME on the game's page." The name "Build games when added" is his.
+- #6084, only when the size can't be read, in the brackets of his sentence: "size not read".
+- #6154, no new words: "Checking the disc" now also shows on the library card, the queue's row and the
+  Build screen.
+- His own words, used as decided: "Not used: %s.", "This connection may charge for data. Download the
+  update anyway?" and the sentence about the kept export.
+
+Decisions:
+
+- #4027 can be closed by hand once this lands, if the lighter look in its second part gets an issue
+  of its own. The UI's `-O2` build, named as open there, is on `main` (`NK_UI_OPT` in `mk/nk_ui.mk`,
+  the same in CMake, held by `tools.test_build_system_parity`).
 - The rights box and landing are his.
