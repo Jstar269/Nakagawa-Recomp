@@ -4062,7 +4062,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
                          | {204, 206, 207, 208, 209, 213, 280}
-                         | {270, 271, 272, 273, 274, 1272}
+                         | {270, 271, 272, 273, 274, 290, 1272}
                          | {285, 286, 287, 288}
                          | {260, 261, 262}
                          | {240, 241, 242, 243, 244, 245}
@@ -24559,6 +24559,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-blend", "PSP-GE-EXACT-001", "MEASURED"),
             ("ge-exact-texfunc", "PSP-GE-EXACT-002", "MEASURED"),
             ("ge-exact-rest", "PSP-GE-EXACT-006", "MEASURED"),
+            ("ge-exact-prims", "PSP-GE-EXACT-008", "NOT_RUN"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),

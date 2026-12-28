@@ -3403,6 +3403,53 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-EXACT-008",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 290: 97 raw pictures of strips after a state change, mirrored 2D pictures, sloped lines and clear mode. No hardware run is cited.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_exact_prims.prx",
+        "apis": [
+          "sceGeEdramGetAddr",
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow"
+        ],
+        "diagnostic_case_ids": [
+          "ge-exact-prims"
+        ],
+        "case_ids": [
+          "nx-*",
+          "mir-*",
+          "fwd-*",
+          "swp-*",
+          "tmir-*",
+          "tfwd-*",
+          "xmir-*",
+          "xfwd-*",
+          "xtmir-*",
+          "turn-*",
+          "ln-*",
+          "cl-*",
+          "vram-restore",
+          "ge-exact-prims-done"
+        ],
+        "invariant": "#5776, #6088, #6057, #3249: project-written strips, sprites, lines and points; every cell is the raw pixels of one picture. They show whether a PRIM of type 7 keeps the earlier vertices or transforms them again after a light, material, fog, texture or shade change; which texel each pixel of a mirrored picture shows; which pixels a line at 45 degrees between two pixels lights, from either end; and what clear mode writes for a line and a point under each test.",
+        "issues": [
+          5776,
+          6088,
+          6057,
+          3249
+        ],
+        "risk": "low; VRAM is written at 0x100000 to 0x10cfff only, rows of the menu's second frame buffer, which are saved and put back; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-EXACT-003",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",

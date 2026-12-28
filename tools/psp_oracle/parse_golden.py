@@ -4924,6 +4924,32 @@ GE_EXACT_RAW: dict[str, tuple[tuple[str, int], ...]] = {
 }
 
 
+# ge-exact-prims (290, the same file, PSP-GE-EXACT-008): raw cells only, so its stream has one shape. Each head has the
+# draws made, the guard words written and the list's words (clear mode: the depth values changed) as its last three.
+GE_EXACT_PRIMS: dict[str, tuple[tuple[str, int], ...]] = {
+    # A strip of two quads: before the state change, after it, and with the change between PRIM and PRIM type 7.
+    **{f"nx-{change}": (("", 3),) for change in (
+        "none", "lit-amb", "lit-dif", "lit-dir", "lit-one", "lit-off", "lit-on", "mat-amb", "mat-emi", "mat-dif", "mat-src",
+        "fog-end", "fog-slope", "fog-col", "fog-on", "fog-off", "tex-size", "tex-small", "tex-shift", "tex-scale",
+        "tex-map", "tex-mtx", "tex-addr", "tex-on", "tex-off", "to-flat", "to-smooth", "lit-flat")},
+    # Mirrored 2D pictures and their controls, by scale: 20 on 30, 4 on 6, 8 on 12, 16 on 12, 12 on 14, 8 on 4.
+    **{f"{kind}{scale}": (("", 8),) for kind in (
+        "mir-u", "fwd-u", "swp-u", "tmir-u", "tfwd-u", "mir-v", "fwd-v", "tmir-v") for scale in range(6)},
+    **{f"{kind}{scale}": (("", 8),) for kind in ("xmir-u", "xfwd-u", "xtmir-u", "xmir-v") for scale in (0, 3)},
+    **{f"turn-{scale}": (("", 8),) for scale in range(5)},
+    # Lines, two windows of 16x16 pixels a record.
+    "ln-thru-a": (("", 24),), "ln-thru-b": (("", 16),), "ln-xf-a": (("", 24),), "ln-xf-b": (("", 16),),
+    # Clear mode: colour (-c) and depth (-z) of 20 states.
+    **{f"cl-{kind}": (("-c", 40), ("-z", 20)) for kind in ("line", "point", "spr", "tri")},
+}
+_register_campaign_probe(
+    "ge-exact-prims", "PSP-GE-EXACT-008",
+    {**{name: count for cell, records in GE_EXACT_PRIMS.items()
+        for name, count in ((cell, 8), *((f"{cell}{part}-{n}", 64) for part, rows in records for n in range(rows)))},
+     "vram-restore": 2},
+)
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},
