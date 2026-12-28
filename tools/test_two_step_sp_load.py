@@ -24,9 +24,13 @@ register at the end (#5961), or the name both stop by.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import struct
+import subprocess
+import sys
 import unittest
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -44,6 +48,7 @@ except ModuleNotFoundError:
 
 
 ROOT = Path(__file__).resolve().parent.parent
+CODEGEN = ROOT / "tools" / "codegen.py"
 CC = shutil.which("gcc")
 #: The sources a mutant here changes (a scratch copy of), by the name the probe takes.
 MUTATED_SOURCES = {
@@ -991,10 +996,10 @@ def _stack_shapes() -> dict[str, Shape]:
     return {**shapes, **_piece_shapes(), **_frame_shapes(), **_held_code_shapes()}
 
 
-def _image_of(shapes: dict[str, Shape]
+def _image_of(shapes: dict[str, Shape], base: int = boundary._PROBE_BASE
               ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-    """One image with every shape: the words, and the address of each F, of the first of each
-    shape's other entries, and of all of those.
+    """One image with every shape, from ``base``: the words, and the address of each F, of the first
+    of each shape's other entries, and of all of those.
 
     The entry body calls the F that a0 / 4 numbers with a0 % 4 and copies $sp to v1 when it
     returns. G, which they all call, sets v0 to 0x20."""
@@ -1023,7 +1028,7 @@ def _image_of(shapes: dict[str, Shape]
         others += [local(number, label) for label in shape.entries]
     items += [word for label in others for word in (_jal(label), _NOP)]      # each is an entry
     labels: dict[str, int] = {}
-    at = boundary._PROBE_BASE
+    at = base
     for item in items:
         if isinstance(item, str):
             labels[item] = at
@@ -1032,7 +1037,7 @@ def _image_of(shapes: dict[str, Shape]
     words: list[int] = []
     for item in items:
         if isinstance(item, tuple):
-            words.append(item[0](boundary._PROBE_BASE + 4 * len(words), labels[item[1]]))
+            words.append(item[0](base + 4 * len(words), labels[item[1]]))
         elif isinstance(item, int):
             words.append(item)
     return (tuple(words), tuple(labels[f"F {number}"] for number in range(count)),
@@ -1330,16 +1335,31 @@ def _chain_shapes() -> dict[str, Shape]:
              boundary._lw(_RA, 0xC, _SP), boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x10),
              "U", boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x40)], ("X", "V", "U"), there),
     }
+    # Y goes to the lowest stack and hands on to U there. K, which U hands on to, loads the pointers of
+    # two stacks between that one and F's, and X goes to one and on to the other: no way back to F's.
+    # The census wraps F, which writes no $sp but its frame's.
+    for name, jump in (("a jump", go("Y")), ("a register jump", _to("Y"))):
+        shapes[f"on to stacks in between, after {name} and a body that knows nothing"] = Shape(
+            [*_FRAME, *other(4 * _BELOW), *other(2 * _BELOW, 0x14), *other(_BELOW, 0x18), *jump,
+             "Y", load, move, *go("U"), "U", *go("K"), "K", boundary._lw(_A1, 0x14, _S1),
+             boundary._lw(_A2, 0x18, _S1), *go("X"), "X", move, boundary._addu(_SP, _A2, 0), *go("T"),
+             "T", *leaf()], ("X", "Y", "U", "K", "T"), there, census=False)
     for offset, where in ((_BELOW, "below"), (_ABOVE, "above")):
         away, pop = [*_FRAME, save, *other(offset)], _epilogue(0x20, 0x3A)
-        # X comes back to exactly F's entry $sp and makes another frame, which P frees.
-        shapes[f"{where}, back to the entry $sp, then a new frame"] = Shape(
-            [save, *_FRAME, *other(offset), load, *go("X"), "X", move, *call, back,
-             boundary._addiu(_SP, _SP, -0x20), *go("P"), "P", *pop], ("X", "P"), ((0x5A, 0),))
-        # The frame goes on above X's entry $sp, or Y's. Only the chain around it says so where Y,
-        # which loads the word, starts a chain of its own: after a register jump, or below F
-        # interpreted. Y leaves the frame itself, or leaves that to X.
+        # With a0 = 0 Y stays there for good, and with a0 = 1 it comes back. X went there, or F did.
+        for name, start in (("", [load, *go("X"), "X", move]), (" that F left", [load, move, *go("X"), "X"])):
+            shapes[f"{where}, back on one of two ways{name}"] = Shape(
+                [*away, *start, *call, *go("Y"), "Y", _if_a0("BACK"), _NOP, *go("T"),
+                 "BACK", back, *_epilogue(0x20, 0x3B), "T", *leaf()], ("X", "Y", "T"),
+                ((0x5A, offset - 0x20), (0x5B, 0)))
+        # Only the chain around X knows the end of its frame where Y, which loads the word, starts a
+        # chain of its own: after a register jump, or below F interpreted.
         for name, jump in (("a jump", go("Y")), ("a register jump", _to("Y"))):
+            # X comes back to exactly F's entry $sp and makes another frame, which P frees.
+            shapes[f"{where}, back to the entry $sp, loaded after {name}"] = Shape(
+                [save, *_FRAME, *other(offset), *jump, "Y", load, *go("X"), "X", move, *call, back,
+                 boundary._addiu(_SP, _SP, -0x20), *go("P"), "P", *pop], ("Y", "X", "P"), ((0x5A, 0),))
+            # The frame goes on above X's entry $sp, or Y's, which leaves it itself or leaves that to X.
             start = [*away, boundary._addiu(_SP, _SP, -0x10), *jump, "Y", load]
             shapes[f"{where}, back above the entry $sp, loaded after {name}"] = Shape(
                 [*start, *go("X"), "X", move, *call, back, *go("P"), "P", *pop],
@@ -1347,6 +1367,22 @@ def _chain_shapes() -> dict[str, Shape]:
             shapes[f"{where}, back above the entry $sp, left after {name}"] = Shape(
                 [*start, move, *call, *go("X"), "X", back, *go("P"), "P", *pop],
                 ("Y", "X", "P"), ((0x5A, 0),))
+        # P goes on in F's frame with one of its own, and N frees both and hands on to M, a function
+        # of its own that starts above P. M goes to the other stack, Z comes back, and T frees M's frame.
+        shapes[f"{where}, back in a function that starts above the piece before it"] = Shape(
+            [*_FRAME, *_to("P"), "P", boundary._addiu(_SP, _SP, -0x10), *go("N"),
+             "N", boundary._lw(_RA, 0x2C, _SP), boundary._addiu(_SP, _SP, 0x30), *go("M"),
+             "M", boundary._addiu(_SP, _SP, -0x10), boundary._sw(_RA, 0xC, _SP), boundary._ori(_S1, _SP, 0),
+             save, *other(offset, 0), boundary._lw(_A1, 0, _S1), move, *call, *go("Z"),
+             "Z", back, *go("T"), "T", *_epilogue(0x10, 0x3A)], ("P", "N", "M", "Z", "T"), ((0x5A, 0),))
+        # P frees the frame it was handed and takes it back by a load, before or after a trip: that
+        # goes down, but not below the $sp it was entered at, so F's restore stands.
+        again = [boundary._addiu(_SP, _SP, 0x20), boundary._lw(_SP, 0x14, _S1)]
+        trip = [move, *call, back]
+        for name, body in (("before", [*again, *trip]), ("after", [*trip, *again])):
+            shapes[f"{where}, a piece that takes the frame it freed back {name} a trip"] = Shape(
+                [*away, boundary._sw(_SP, 0x14, _S1), load, *go("X"), "X", *body, *go("P"), "P", *pop],
+                ("X", "P"), ((0x5A, 0),))
         # The bodies there make a frame on the other stack, and the last one leaves it behind.
         shapes[f"{where}, back past a frame there"] = Shape(
             [*away, load, *go("X"), "X", move, *go("Y"), "Y", boundary._addiu(_SP, _SP, -0x20), *call,
@@ -1402,8 +1438,10 @@ class ChainTests(unittest.TestCase):
                  **{f"{name}, census": (at, ("--stack-census",)) for name, at in self.labels.items()}}
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
             runs = list(pool.map(lambda tier: self._runs(*tier), tiers.values()))
-        for tier, run in zip(tiers, runs, strict=True):
+        for (tier, (_omitted, extra)), run in zip(tiers.items(), runs, strict=True):
             for (name, a0), found in run.items():
+                if "--stack-census" in extra and not self.shapes[name].census:
+                    continue
                 with self.subTest(name, a0=a0, interpreted=tier):
                     interpreted, want = found.pop("interp"), dict(expected[name, a0])
                     if tier.startswith("nothing"):
@@ -1472,6 +1510,54 @@ class ChainTests(unittest.TestCase):
                 self.assertEqual(rc, 0, output)
                 self.assertEqual((fields["interp"], fields["v0"], fields["sp"] - _PROBE_SP),
                                  (0, 0x5A, moved), output)
+
+    def test_a_body_in_a_chain_stays_in_c_and_gets_no_resume_point(self) -> None:
+        # Neither the LLVM backend nor a resume point knows what the body was handed. G is no part
+        # of the chain, in the main image or in a guest module.
+        base, module_at = 0x08900000, 0x08A00000
+        words, (f,), _firsts, (g, x) = _image_of({"": _cut_shapes()["below, for good, cut at [1]"]}, base)
+        there = [*_FRAME, boundary._lw(_A1, 0x10, _S1), boundary._addu(_SP, _A1, 0), boundary._jr(_RA), _NOP,
+                 boundary._jr(_RA), _NOP]
+        with scratch_dir.TemporaryDirectory(prefix="chain_text_") as tmp:
+            image, module = Path(tmp) / "image.elf", Path(tmp) / "module.elf"
+            boundary._write_minimal_elf(image, words, base=base)
+            boundary._write_minimal_elf(module, tuple(map(_word, there)), base=module_at, exported_entries=(
+                module_at, module_at + 0x10, module_at + 0x1C))
+            chain = {f, x, module_at, module_at + 0x10}
+
+            def generate(name: str, *args: str, mutation: tuple[str, str] | None = None) -> Path:
+                work = Path(tmp) / name
+                work.mkdir()
+                run = subprocess.run(
+                    [sys.executable, str(boundary._mutated_copy(CODEGEN, work, mutation)), str(image),
+                     str(work / "g.c"), "--base=0", "--profile=none", f"--extra-elf={module}@0x{module_at:x}",
+                     *args], cwd=ROOT, capture_output=True, text=True, check=False,
+                    env={**os.environ, "PYTHONPATH": str(ROOT / "tools")})
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                return work
+
+            def kept_in_c(work: Path) -> set[int]:
+                rows = json.loads((work / "g_llvm.json").read_text(encoding="ascii"))["fallbacks"]
+                return {int(row["address"], 16) for row in rows if "bodies of a chain" in row["reason"]}
+
+            self.assertEqual(kept_in_c(generate("llvm", "--backend=llvm")), chain)
+            for name, unhanded, lost in (
+                ("main", "dispatch_boundaries=dispatch_boundaries, handed=handed))\n            emitted", {f, x}),
+                ("module", "handed=extra_handed, **extra_boundary_args))\n                emitted",
+                 {module_at, module_at + 0x10})):
+                with self.subTest(mutant=f"the lowering of the {name} image is not told"):
+                    dropped = unhanded.replace("handed=handed", "handed=None").replace("=extra_handed", "=None")
+                    self.assertEqual(kept_in_c(generate(name, "--backend=llvm", mutation=(unhanded, dropped))),
+                                     chain - lost)
+            text = "".join(path.read_text(encoding="ascii")
+                           for path in sorted(generate("resume", "--state-resume").glob("g_[0-9]*.c")))
+            bodies = {int(name, 16): body for name, body in
+                      re.findall(r"(?ms)^void f_([0-9a-f]{8})\(CpuState \*s\) \{(.*?)^\}", text)}
+            resumable = {entry for entry, body in bodies.items() if "SR_STATE_RESUME_TEST();" in body}
+            self.assertLessEqual({g, module_at + 0x1C}, resumable)
+            self.assertTrue(resumable.isdisjoint(chain))
+            self.assertTrue(all("sr_tail_hand_on(" in bodies[entry] or "sr_tail_take(" in bodies[entry]
+                                for entry in chain))
 
     def _ends(self, shape: Shape, extra: tuple[str, ...] = (), *, interpreted: tuple[str, ...] = (),
               mutate: dict[str, tuple[str, str]] | None = None) -> tuple[int, int]:

@@ -2533,24 +2533,24 @@ static inline void sr_tail_hand_on(uint32_t loaded, uint32_t left_sp, uint32_t f
     sr_tail_transfer.frame_sp = frame_sp;
 }
 /* The start of a body at `target` that goes on where the transfer that entered it left off. The
- * values are those of a body that starts afresh, and stay so when nothing was handed to it: the
- * entry SP it judges by, the entry SP of the chain's frame, where it left that frame (0: it is in
- * it), and its verdict with the SP it names (sr_tail_record). Gives the registers that hold a
- * loaded word. */
+ * values come in as those of a body that starts afresh: its entry SP, that of the chain's frame,
+ * where it left that frame (0: it is in it), and its verdict with the SP it names
+ * (sr_tail_record). A piece entered in the frame keeps them and learns only how far up the frame
+ * goes. One entered away from it goes on for the body that left, so it judges by that body's entry
+ * SP and starts with its verdict. Gives the registers that hold a loaded word. */
 static inline uint32_t sr_tail_take(uint32_t target, uint32_t *entry, uint32_t *frame, uint32_t *left,
                                     uint32_t *verdict, uint32_t *named) {
     const SrTailHanded handed = sr_tail_handed;
     memset(&sr_tail_handed, 0, sizeof sr_tail_handed);
     if (handed.target != target) return 0u;
     if (handed.left_sp != 0u || handed.frame_sp > *entry) *frame = handed.frame_sp;
-    if ((handed.loaded | handed.left_sp) == 0u) return 0u;
-    *entry = *named = *frame;
-    *left = handed.left_sp;
-    if (handed.release_sp != 0u) {
-        *verdict = SR_TAIL_RELEASES;
-        *named = handed.release_sp;
-    } else if (handed.frame_sp != 0u) {
-        *verdict = SR_TAIL_OWES;
+    if (handed.left_sp != 0u) {
+        *left = handed.left_sp;
+        *entry = *named = *frame;
+        if (handed.release_sp != 0u) {
+            *verdict = SR_TAIL_RELEASES;
+            *named = handed.release_sp;
+        }
     }
     return handed.loaded;
 }
@@ -2585,20 +2585,28 @@ static inline uint32_t sr_sp_sum_from(uint32_t sp, uint32_t a, uint32_t b) {
  * body is still away, and where it stands decides which earlier restores are void: at or above
  * `entry` those at or below $sp, and on a stack below the frame every one. A body that went up
  * may have stayed on its own stack, as an alloca free in a piece does, and pushed a frame there
- * since: the frame it keeps then reaches down to `before`. */
-static inline int sr_sp_set_away(uint32_t entry, uint32_t before, uint32_t from, uint32_t after,
-                                 int loaded, uint32_t *left, uint32_t *verdict, uint32_t *named) {
+ * since: the frame it keeps then reaches down to `before`.
+ *
+ * For a piece of a chain's frame `entry` is the entry SP of that frame, and `own` the SP the piece
+ * was entered at, whose restore it owes again once it is back. */
+static inline int sr_sp_set_away_in(uint32_t entry, uint32_t own, uint32_t before, uint32_t from,
+                                    uint32_t after, int loaded, uint32_t *left, uint32_t *verdict,
+                                    uint32_t *named) {
     if (*left == 0u) return 0;
     if (before < *left && *named != SR_TAIL_RELEASES_ALL) *left = before;
     if ((from < after ? from : after) <= entry && (from < after ? after : from) >= *left) {
         *left = 0u;
         *verdict = SR_TAIL_OWES;
-        *named = entry;
+        *named = own;
     } else if (loaded || (*verdict == SR_TAIL_RELEASES && after >= entry)) {
         *verdict = SR_TAIL_RELEASES;
         *named = after >= entry ? after : SR_TAIL_RELEASES_ALL;
     }
     return 1;
+}
+static inline int sr_sp_set_away(uint32_t entry, uint32_t before, uint32_t from, uint32_t after,
+                                 int loaded, uint32_t *left, uint32_t *verdict, uint32_t *named) {
+    return sr_sp_set_away_in(entry, entry, before, from, after, loaded, left, verdict, named);
 }
 /* Whether a body that left its frame and releases the restores up to `named` may be on another
  * stack, so that a copy of $sp it takes counts as a loaded word (#5961): on a stack below, where

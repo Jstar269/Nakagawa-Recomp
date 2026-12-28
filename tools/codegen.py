@@ -2694,7 +2694,7 @@ def _sp_checked_line(addr, w, line, indent="    "):
         return _sp_load_check(line, indent, adjust=adjust, moved=moved)
     loads, source = addr in notes.foreign, _copy_source(w) if addr in notes.mixed else None
     if notes.again and _sets_sp(w):
-        line = _sp_set_check(line, w, indent, loads=loads, source=source)
+        line = _sp_set_check(line, w, indent, loads=loads, source=source, chain=notes.chain is not None)
     elif loads:
         line = _sp_load_check(line, indent, adjust=adjust, returns=bool(notes.again), source=source,
                               moved=moved)
@@ -2728,7 +2728,7 @@ def _leaves_frame(moved, source=None):
     return leaves if source is None else f"(_sp_loaded >> {source} & 1u) && ({leaves})"
 
 
-def _sp_set_check(line, w, indent="    ", *, loads, source=None):
+def _sp_set_check(line, w, indent="    ", *, loads, source=None, chain=False):
     """``line``, the emission of ``w``, which sets $sp (_sets_sp) in a body that may come back to
     a frame it left (_SpNotes.again), and what it makes of the frame (#5961, #5992).
 
@@ -2737,7 +2737,8 @@ def _sp_set_check(line, w, indent="    ", *, loads, source=None):
     _sp_load_check's verdict. A move of a register the body did not load is an ordinary
     adjustment and releases nothing, but above the entry $sp the body is away until it comes
     back. ``loads`` says whether ``w`` is a load or a register write that counts as one, and
-    ``source`` is as in _sp_load_check."""
+    ``source`` is as in _sp_load_check. In a ``chain`` (_Chain) the frame may go on above the
+    entry $sp."""
     moved = _moved_word(w)
     start = (f"sr_sp_sum_from({R(29)}, {R(rs(w))}, {R(rt(w))})" if _writes_sp_from_registers(w)
              else R(moved))
@@ -2747,8 +2748,9 @@ def _sp_set_check(line, w, indent="    ", *, loads, source=None):
                 f"{indent}      _sp_named = sr_tail_release_bound(_sp_named, _sp_load, {R(29)}); }}")
     above = "if (s->r[29] > _sp_entry) _sp_left = _sp_load;"
     stays = (above if not loads else released if source is None else f"{released} else {above}")
+    away = "sr_sp_set_away_in(_sp_frame, _sp_entry" if chain else "sr_sp_set_away(_sp_entry"
     return (f"{indent}{{ uint32_t _sp_load = s->r[29];\n{line}\n"
-            f"{indent}  if (!sr_sp_set_away(_sp_entry, _sp_load, {start}, s->r[29], {loaded}, "
+            f"{indent}  if (!{away}, _sp_load, {start}, s->r[29], {loaded}, "
             f"&_sp_left, &_sp_kept, &_sp_named)) {{\n{indent}    {stays} }} }}")
 
 

@@ -1921,14 +1921,15 @@ static int sets_sp(const CpuState *s, uint32_t opcode, SrRegisterSpWrite write, 
 
 /* What `opcode`, which ran, makes of the run's frame. `loads` is the result of loads_sp()
  * before it ran, and `left_sp` where $sp was when the run left its frame, 0 while it is in it.
- * Away from its frame a write that sets $sp may bring the run back (sr_sp_set_away in recomp.h,
- * generated code's rule too). In it, downward loads and register replacements release every
+ * Away from its frame a write that sets $sp may bring the run back (sr_sp_set_away_in in recomp.h,
+ * generated code's rule too), anywhere up to `chain_sp`, the entry $sp of the frame that the run
+ * shares with those before it in its chain. In it, downward loads and register replacements release every
  * frame, and at or above the entry $sp they release the restores at or below the new $sp. A move
  * above the entry $sp from a register the run did not load is an ordinary adjustment and
  * releases nothing, but the run is away until it comes back. */
 static void note_sp_load(const CpuState *s, uint32_t opcode, int loads, uint32_t before,
-                         const uint32_t *frame_sp, int *loaded_sp, uint32_t *release_sp,
-                         uint32_t *left_sp) {
+                         const uint32_t *frame_sp, uint32_t chain_sp, int *loaded_sp,
+                         uint32_t *release_sp, uint32_t *left_sp) {
     /* Most instructions name another register where every write of $sp above names it. */
     if ((((opcode >> 26) == 0u ? opcode >> 11 : opcode >> 16) & 31u) != 29u) return;
     const uint32_t after = s->r[29];
@@ -1939,7 +1940,8 @@ static void note_sp_load(const CpuState *s, uint32_t opcode, int loads, uint32_t
     if (sets) {
         uint32_t verdict = SR_TAIL_OWES;
         if (*loaded_sp) verdict = SR_TAIL_RELEASES;
-        const int away = sr_sp_set_away(*frame_sp, before, from, after, replaces, left_sp, &verdict, release_sp);
+        const int away = sr_sp_set_away_in(chain_sp, *frame_sp, before, from, after, replaces, left_sp,
+                                           &verdict, release_sp);
         *loaded_sp = verdict == SR_TAIL_RELEASES;
         if (away) return;
     }
@@ -2001,10 +2003,12 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
      * come back to it. */
     uint32_t release_sp = 0u;
     uint32_t left_sp = 0u;   /* where $sp was when it left, 0 in its frame (note_sp_load) */
-    /* A TAIL step's frame is the $sp it was entered at, as a native body's _sp_entry is, or the
-     * chain's when it goes on where the chain left off. */
+    /* A TAIL step's frame is the $sp it was entered at, as a native body's _sp_entry is, or that of
+     * the body before it that left its frame, when the step is entered away from it (sr_tail_take).
+     * The frame may go on above that: up to `chain_frame_sp` it is the chain's. */
     const uint32_t run_sp = s->r[29];
-    uint32_t tail_entry_sp = run_sp, chain_frame_sp = run_sp, verdict = SR_TAIL_OWES;
+    uint32_t tail_entry_sp = run_sp, verdict = SR_TAIL_OWES;
+    uint32_t chain_frame_sp = boundary != NULL ? boundary->entry_sp : run_sp;
     SrLoadedWords loaded_words;
     loaded_words.mask = sr_tail_take(entry, &tail_entry_sp, &chain_frame_sp, &left_sp, &verdict, &release_sp);
     for (uint32_t r = 1u; r < 32u && loaded_words.mask >> r != 0u; r++) loaded_words.value[r] = s->r[r];
@@ -2273,7 +2277,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                 copies_loaded_word(s, delay_opcode, &loaded_words, frame_sp, loaded_sp, release_sp);
             SrGuestInterpResult delay_result = execute_noncontrol(
                 s, pc + 4u, delay_opcode, &delay_store_address, &delay_store_size, fault);
-            note_sp_load(s, delay_opcode, delay_loads_sp, delay_sp, frame_sp,
+            note_sp_load(s, delay_opcode, delay_loads_sp, delay_sp, frame_sp, chain_frame_sp,
                          &loaded_sp, &release_sp, &left_sp);
             note_loaded_words(&loaded_words, s, delay_opcode, delay_source_loaded);
             s->in_delay_slot = 0u;
@@ -2392,7 +2396,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             copies_loaded_word(s, opcode, &loaded_words, frame_sp, loaded_sp, release_sp);
         SrGuestInterpResult result = execute_noncontrol(
             s, pc, opcode, &store_address, &store_size, fault);
-        note_sp_load(s, opcode, step_loads_sp, sp_before, frame_sp,
+        note_sp_load(s, opcode, step_loads_sp, sp_before, frame_sp, chain_frame_sp,
                      &loaded_sp, &release_sp, &left_sp);
         note_loaded_words(&loaded_words, s, opcode, step_source_loaded);
         if (result != SR_GUEST_INTERP_AOT_HANDOFF) {
