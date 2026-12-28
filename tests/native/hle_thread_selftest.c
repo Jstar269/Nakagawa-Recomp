@@ -432,6 +432,9 @@ extern uint32_t sr_hle_test_guest_fault_addr(void);
 extern void sr_hle_test_guest_fault_reset(void);
 int sr_vblank_subintr(uint32_t no, uint32_t *handler, uint32_t *arg);
 extern void sr_hle_test_ctrl_ring_reset(void);
+extern uint32_t ctrl_unread_taps(void);
+extern void ctrl_taps_latched(uint32_t taps, int more_owed);
+extern void hle_unlinked_import_forget_locked(uint32_t nid);
 
 /* The handler the scheduler would deliver for VBLANK sub-interrupt `no` (0 when none), and its
  * arg through *arg when one is delivered. */
@@ -3671,6 +3674,19 @@ static void rt_failed_start_import_cases(const char *alpha_guest, const char *al
     expect(rt_import_call(&cpu, RT_EXPORT_NID, 5u) && cpu.r[2] == 0x8002013au &&
                rt_import_call(&cpu, RT_EXPORT_NID ^ 1u, 5u) && cpu.r[2] == 0x8002013au,
            "failed start: the imports of two failed modules both answer 0x8002013a");
+    /* A direct save state (#2146) holds them with the modules. MUTANT: hle_module_state_walk leaves them out. */
+    SrStateIo kept = {0};
+    hle_module_state_walk(&kept);
+    hle_unlinked_import_forget_locked(RT_EXPORT_NID);
+    hle_unlinked_import_forget_locked(RT_EXPORT_NID ^ 1u);
+    const int forgot = !rt_import_call(&cpu, RT_EXPORT_NID, 5u) && !rt_import_call(&cpu, RT_EXPORT_NID ^ 1u, 5u);
+    SrStateIo given = {.loading = 1, .in = kept.out, .in_len = kept.out_len};
+    hle_module_state_walk(&given);
+    expect(!kept.failed && forgot && !given.failed && given.in_pos == kept.out_len &&
+               rt_import_call(&cpu, RT_EXPORT_NID, 5u) && cpu.r[2] == 0x8002013au &&
+               rt_import_call(&cpu, RT_EXPORT_NID ^ 1u, 5u) && cpu.r[2] == 0x8002013au,
+           "direct state: a loaded run gives the imports of both failed modules the same answer");
+    free(kept.out);
     uint32_t uid = rt_load(alpha_guest, 0u);
     expect(!rt_import_call(&cpu, RT_EXPORT_NID, 5u) &&
                rt_import_call(&cpu, RT_EXPORT_NID ^ 1u, 5u) && cpu.r[2] == 0x8002013au,
@@ -9347,7 +9363,7 @@ static void test_io_ioctl_disc0_seek_range_and_position(void) {
  * sectors between them. The primary tree names it MULTI.BIN, with a Rock Ridge name; the Joliet
  * tree gives a third name for the same extents. */
 enum {
-    DISC_IMAGE_SECTORS = 40, DISC_IMAGE_FIRST = 30, DISC_IMAGE_SECOND = 34,
+    DISC_IMAGE_SECTORS = 80, DISC_IMAGE_FIRST = 30, DISC_IMAGE_SECOND = 34,
     DISC_IMAGE_TAIL = 4, DISC_IMAGE_SIZE = 2048 + DISC_IMAGE_TAIL,
 };
 
@@ -9453,6 +9469,16 @@ static void test_io_split_file_of_a_disc_image(void) {
     const int ready = disc_image_write(path) && hle_test_setenv("PSP_ISO", path) &&
                       disc_image_init() == 0;
     expect(ready, "disc image: the production reader opens the synthetic image");
+    char *digest = hle_test_env_save("SR_DISC_DIGEST");
+    hle_test_setenv("SR_DISC_DIGEST", NULL);
+    uint8_t first[32] = {0}, again[32];
+    expect(ready && iso_digest(ISO_STEP, first) == 0 && iso_digest(ISO_CACHED, first) == 0 &&
+           iso_digest(ISO_STEP, first) == 1, "disc digest advances in bounded pieces");
+    s_disc_fault_at = 0;
+    s_disc_fault = DISC_FAULT_ERROR;
+    expect(iso_digest(ISO_FINISH, again) == 1 && !memcmp(first, again, sizeof first),
+           "a known digest needs no disc reads");
+    s_disc_fault = DISC_FAULT_NONE;
     s_disc_image_enabled = ready;
     for (size_t i = 0; ready && i < sizeof(names) / sizeof(names[0]); i++) {
         const uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, names[i], 1u);  /* RDONLY */
@@ -9484,6 +9510,29 @@ static void test_io_split_file_of_a_disc_image(void) {
     /* Without PSP_ISO the reader closes the image, so the file can go on Windows too. */
     hle_test_setenv("PSP_ISO", NULL);
     (void)disc_image_init();
+#if defined(__linux__) || defined(_WIN32)
+    char known[113] = {0};
+    FILE *file = fopen(path, "rb");
+    expect(file && disc_stamp(file, known), "stamp the verified file");
+    if (file) fclose(file);
+    for (int i = 0; i < 24; i++) snprintf(known + 64 + 2*i, 3, "%02x", first[i]);
+    hle_test_setenv("SR_DISC_DIGEST", known);
+    hle_test_setenv("PSP_ISO", path);
+    expect(disc_image_init() == 0 && iso_digest(ISO_CACHED, again) == 1 && !memcmp(first, again, 32),
+           "a matching library stamp needs no incremental read");
+    hle_test_setenv("PSP_ISO", NULL);
+    (void)disc_image_init();
+    expect(remove(path) == 0 && disc_image_write(path), "replace the image at the same path and size");
+    hle_test_setenv("PSP_ISO", path);
+    expect(disc_image_init() == 0 && iso_digest(ISO_CACHED, again) == 0, "a replacement invalidates the stamp");
+    s_disc_fault_at = 0;
+    s_disc_fault = DISC_FAULT_ERROR;
+    expect(iso_digest(ISO_STEP, again) < 0, "a digest read error is not a disc identity");
+    s_disc_fault = DISC_FAULT_NONE;
+    hle_test_setenv("PSP_ISO", NULL);
+    (void)disc_image_init();
+#endif
+    hle_test_env_restore("SR_DISC_DIGEST", digest);
     expect(remove(path) == 0, "disc image: the reader has closed the image");
     hle_test_env_restore("PSP_ISO", previous);
 }
@@ -15307,6 +15356,9 @@ static void test_sysreg_write_model(void) {
            "the created parent opens and lists the leaf as a DIR entry");
     config = sysreg_open_category(reg2, "/CONFIG", 1u, &r);
     expect(r == 0u && sysreg_keys_num(config) == 21u, "/CONFIG lists the created category after the measured ones");
+    char state_why[96] = "";
+    expect(!hle_registry_state_possible(state_why, sizeof state_why) && strstr(state_why, "changed the system registry"),
+           "direct state: a registry the program changed and did not write refuses a state by name");
     (void)sysreg_open_category(reg2, "/CONFIG/SYSTEM/XMB/language/X", 2u, &r);
     expect(r == SYSREG_E_EXIST, "an open through a value key is refused with EEXIST");
     (void)sysreg_open_category(reg2, "/CONFIG/SYSTEM/XMB/language", 1u, &r);
@@ -15775,6 +15827,8 @@ static void test_sysreg_persistence_round_trip(void) {
     expect(sysreg_set_int(xmb, "language", 1u) == 0u && sysreg_set(sys, "owner_name", neutral, 7u) == 0u &&
                sysreg_call(NID_SCE_REG_FLUSH_REGISTRY, reg, 0u, 0u, 0u, 0u) == 0u,
            "sceRegFlushRegistry persists values set back to their defaults");
+    char state_why[96] = "";
+    expect(hle_registry_state_possible(state_why, sizeof state_why), "direct state: a written registry does not");
     text = sysreg_read_file(SYSREG_SCRATCH_FILE);
     expect(text && !strstr(text, "language") && !strstr(text, "owner_name") && strstr(text, "\"/CONFIG/NAKAGAWA_RT\""),
            "default values are not recorded while created entries remain");
@@ -27248,6 +27302,9 @@ static void test_msg_dialog_in_window(void) {
         if (msg_ui_frame(&cpu, 0u) != 2u) left_running++;
     expect(left_running == 0 && sr_msgdialog_overlay_active() && msg_ui_pressed() == 0x5a5a5a5au,
            "with no press the dialog waits 300 frames and writes no answer");
+    char why[96] = "";
+    expect(!hle_dialog_state_quiet(why, sizeof why) && strstr(why, "answer in the window"),
+           "direct state: a message dialog the window shows makes a state wait, by name");
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && view->cursor == 1, "Right moves the cursor to No");
     expect(osk_latched_buttons(&cpu) == 0u,
            "while the dialog is open the title's pad reads nothing (the press went to the dialog)");
@@ -27260,6 +27317,7 @@ static void test_msg_dialog_in_window(void) {
     expect(msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u &&
                MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x23cu) == 0x10u,
            "the answered dialog is FINISHED with result 0 and its options word as written");
+    expect(hle_dialog_state_quiet(why, sizeof why), "direct state: an answered dialog no longer does");
     expect(osk_latched_buttons(&cpu) == 0u,
            "a Cross still held after it answered the dialog does not reach the title (#5246)");
     s_test_gui_buttons = 0u;
@@ -29363,6 +29421,9 @@ static void test_savedata_list_in_window(void) {
         if (sd_ui_frame(&cpu, 0u) != 2u) left_running++;
     expect(left_running == 0 && sr_savelist_overlay_active() && sdt_loaded()[0] == '\0',
            "with no press the list waits 300 frames and loads nothing");
+    char why[96] = "";
+    expect(!hle_dialog_state_quiet(why, sizeof why) && strstr(why, "answer in the window"),
+           "direct state: an open list makes a state wait, by name");
     expect(sd_ui_frame(&cpu, NK_PSP_BTN_DOWN_BIT) == 2u && view->cursor == 1 &&
                osk_latched_buttons(&cpu) == 0u,
            "Down moves the cursor, and the press does not reach the title");
@@ -38072,6 +38133,16 @@ static void test_cop0_count_follows_the_cpu_clock(void) {
            "a write to Count is what it goes on from");
     s_vtime_us += 1u;
     expect(cop0_count_now(&cpu) == 100u - 16u, "and it wraps through zero");
+    /* A direct save state (#2146) goes on from it. MUTANT: s_cpu_cycle_offset is not in hle_power_state_walk. */
+    SrStateIo saved = {0};
+    hle_power_state_walk(&saved);
+    sr_hle_test_power_reset();
+    const uint32_t anew = cop0_count_now(&cpu);
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    hle_power_state_walk(&loaded);
+    expect(!saved.failed && !loaded.failed && anew != 100u - 16u && cop0_count_now(&cpu) == 100u - 16u,
+           "direct state: a loaded run reads the same Count");
+    free(saved.out);
     sr_hle_test_power_reset();
 }
 
@@ -41307,9 +41378,14 @@ static int hle_loose_write(const char *path, const char *text) {
     return fclose(file) == 0 && ok;
 }
 
+static char s_loose_state_why[256]; /* #2146: what a direct state waits for while the file is open */
+static int s_loose_state_after;    /* and that nothing holds it up once the file is closed */
+
 static uint32_t hle_loose_read(CpuState *cpu, const char *guest, char *out, size_t capacity) {
     static const uint32_t data_addr = 0x09106000u;
     out[0] = '\0';
+    s_loose_state_why[0] = '\0';
+    s_loose_state_after = 0;
     uint32_t fd = disc_route_open(cpu, guest);
     if (fd < 3u || fd >= 64u) return fd;
     memset(cpu, 0, sizeof(*cpu)); cpu->r[4] = fd; cpu->r[5] = data_addr; cpu->r[6] = 64u;
@@ -41317,8 +41393,11 @@ static uint32_t hle_loose_read(CpuState *cpu, const char *guest, char *out, size
     size_t n = got < 64u && got < capacity ? got : 0u;
     memcpy(out, SR_HOST_LINEAR(data_addr), n);
     out[n] = '\0';
+    if (hle_io_state_quiet(s_loose_state_why, sizeof s_loose_state_why)) s_loose_state_why[0] = '\0';
     memset(cpu, 0, sizeof(*cpu)); cpu->r[4] = fd;
     sr_hle_test_io_close(cpu);
+    char why[256];
+    s_loose_state_after = hle_io_state_quiet(why, sizeof why);
     return fd;
 }
 
@@ -41412,6 +41491,10 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
         uint32_t fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
         expect(fd >= 3u && fd < 64u && strcmp(got, "loose-sound") == 0, roots_used[pass]);
         expect(sr_hle_test_data_loose_refusal() == 0, "a checked loose read records no refusal");
+        expect(strstr(s_loose_state_why, "is a file of the host, still open: ") != NULL &&
+                   strstr(s_loose_state_why, "sound/theme.bin") != NULL,
+               "direct state: an open file of a data folder makes a state wait, by its name");
+        expect(s_loose_state_after, "direct state: the closed file of a data folder no longer does");
 #ifdef _WIN32
         /* A final path that cannot be read is a refusal of its own, with the same guest result,
          * whether the data root's query fails or only the file's does (#4483). */
@@ -41451,6 +41534,8 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
         fd = hle_loose_read(&cpu, planted_guest, got, sizeof(got));
         expect(fd >= 3u && fd < 64u && strcmp(got, "archive-child") == 0,
                "a file in a folder's place is no loose override; the archive member opens");
+        expect(strstr(s_loose_state_why, "is a file of a data archive, still open: ") != NULL && s_loose_state_after,
+               "direct state: an open member of a data archive makes a state wait until it is closed");
         nk_remove_utf8(link);
         /* docs/ARCHIVE_VFS.md: a loose folder has a stat (#5928), and one read as a file is refused,
          * and stderr says so. */
@@ -52488,6 +52573,38 @@ static void test_alarm_idle_scheduler_advances_to_the_deadline(void) {
     sr_test_guest_fn_reset();
 }
 
+/* Turbo: an alarm falls due while the only thread is in a longer delay, and its handler wakes nobody. The
+ * run goes on to the delay's end; it used to stop there with 'no runnable threads left after time jump'. */
+static uint32_t s_alm_quiet_calls, s_alm_quiet_returned;
+static void alm_quiet_handler_fn(CpuState *cpu) {
+    s_alm_quiet_calls++;
+    cpu->r[2] = 3000u;   /* again and again, until the run ends */
+}
+static void alm_quiet_entry_fn(CpuState *cpu) {
+    CpuState sc;
+    memset(&sc, 0, sizeof sc);
+    sc.r[4] = 3000u;
+    sc.r[5] = ALM_IDLE_HANDLER;
+    (void)sr_syscall(&sc, NID_SCE_KERNEL_SET_ALARM);
+    cpu->r[4] = 20000u;
+    s_alm_quiet_returned = sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD) == 0u;
+    cpu->r[2] = 0u;
+}
+static void test_alarm_that_wakes_nobody_does_not_end_the_run(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    s_alm_quiet_calls = s_alm_quiet_returned = 0u;
+    sr_test_register_guest_fn(ALM_IDLE_ENTRY, alm_quiet_entry_fn);
+    sr_test_register_guest_fn(ALM_IDLE_HANDLER, alm_quiet_handler_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(ALM_IDLE_ENTRY, 0u, 0u);
+    expect(s_alm_quiet_returned == 1u, "idle: a delay ends although alarms that wake nobody came due before it");
+    expect(s_alm_quiet_calls >= 6u, "idle: each of those alarms was delivered");
+    sr_test_guest_fn_reset();
+}
+
 static volatile uint32_t s_delay_zero_worker_runs;
 static void delay_zero_worker_guest_fn(CpuState *cpu) {
     (void)cpu;
@@ -54249,6 +54366,86 @@ static void test_ctrl_new_press_marks_its_logic_update(void) {
     expect(sr_enhancement_pad_press(), "press gate: a latch read that reports a press marks its update");
     sr_enhancement_register_updates(NULL);
     expect(!sr_enhancement_pad_press(), "press gate: a program with no counter has no mark left");
+    sr_hle_test_ctrl_ring_reset();
+    sr_hle_test_ctrl_latch_reset();
+}
+
+/* Direct save states (#2146): a file's volumes, height, pitch, step and samples before are ones a voice can
+ * have, or the mix would leave the range of an int. The volumes are found in the segment by their values. */
+static void check_sound_state_walk_bounds(void) {
+    static const int32_t sides[4] = {0x7A5, -0x6B3, 0x5C1, -0x4D7};
+    SrStateIo saved = {0};
+    hle_sound_state_walk(&saved);
+    expect(!saved.failed, "direct state: the mixer saves");
+    size_t at = 0u;
+    while (at + sizeof sides <= saved.out_len && memcmp(saved.out + at, sides, sizeof sides) != 0) at += 4u;
+    expect(at + sizeof sides <= saved.out_len, "direct state: the voice's volumes are in the segment");
+    if (at + sizeof sides > saved.out_len) { free(saved.out); return; }
+    for (int side = -1; side < 4; side++) {
+        static const int32_t too_loud[2] = {0x7FFFFFFF, -0x1001};
+        for (int k = 0; k < (side < 0 ? 1 : 2); k++) {
+            if (side >= 0) memcpy(saved.out + at + 4u * (size_t)side, &too_loud[k], 4u);
+            SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+            hle_sound_state_walk(&loaded);
+            expect(!loaded.failed == (side < 0), "direct state: a volume no call sets is refused");
+            memcpy(saved.out + at, sides, sizeof sides);
+        }
+    }
+    SrStateIo back = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    hle_sound_state_walk(&back);
+    free(saved.out);
+}
+
+/* Direct save states (#2146): the mark that a track's first frame is decoded already is 0 or 1, and is added to a
+ * frame number, so a file with another one is refused. */
+int sr_hle_test_atrac_priming_held(int primed);
+static void test_atrac_state_walk_refuses_another_priming_mark(void) {
+    static const struct { int primed, good; } cases[] = {{0, 1}, {1, 1}, {2, 0}, {-1, 0}};
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        expect(sr_hle_test_atrac_priming_held(cases[i].primed) == cases[i].good,
+               "direct state: a priming mark is 0 or 1");
+}
+
+/* Direct save states (#2146): the buttons of the newest sample handed over are part of the pad's walk.
+ * A button held across a save is up in no sample the loaded run hands over first, so without them the
+ * next read of a button that never moved would count as a new press. So are the short presses that no call
+ * was handed yet and the next samples still carry. MUTANT: s_ctrl_taps is not in hle_ctrl_state_walk. */
+static void test_ctrl_state_walk_holds_the_handed_buttons(void) {
+    static uint32_t updates;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ctrl_ring_reset();
+    updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    updates++;
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT);
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    expect(sr_enhancement_pad_press(), "direct state: the press before the save is new");
+    ctrl_taps_latched(PSP_CTRL_CIRCLE_BIT, 0);
+    SrStateIo saved = {0}, again = {0};
+    hle_ctrl_state_walk(&saved);
+    expect(!saved.failed && saved.out_len > 0u, "direct state: the pad saves");
+
+    /* The loading process has handed over nothing. */
+    sr_hle_test_ctrl_ring_reset();
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    hle_ctrl_state_walk(&loaded);
+    expect(!loaded.failed && loaded.in_pos == saved.out_len, "direct state: the pad loads all of it");
+    expect(ctrl_unread_taps() == PSP_CTRL_CIRCLE_BIT, "direct state: a short press that nobody read is still there");
+    hle_ctrl_state_walk(&again);
+    expect(again.out_len == saved.out_len && memcmp(again.out, saved.out, saved.out_len) == 0,
+           "direct state: a loaded pad saves the same bytes");
+    updates++;
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT);
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    expect(!sr_enhancement_pad_press(), "direct state: a button held across the save is no new press after the load");
+    updates++;
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT | PSP_CTRL_CIRCLE_BIT);
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    expect(sr_enhancement_pad_press(), "direct state: a press after the load is new");
+    free(saved.out);
+    free(again.out);
+    sr_enhancement_register_updates(NULL);
     sr_hle_test_ctrl_ring_reset();
     sr_hle_test_ctrl_latch_reset();
 }
@@ -62237,6 +62434,7 @@ static int s_urw_bytes_ok, s_urw_gated;
 static uint32_t s_urw_read_calls;   /* disc reads the long read made */
 static uint32_t s_urw_file, s_urw_file_us, s_urw_doomed_fd, s_urw_after_doomed;
 static int s_urw_file_ok, s_urw_doomed_returned, s_urw_in_flight_parked, s_urw_in_flight_ended;
+static int s_urw_state_refused_parked;   /* #2146: a direct save state waits for the host's read */
 static int s_urw_after_doomed_ok;
 static uint32_t s_urw_gate_weak;   /* the weaker thread's count when the gated read began */
 
@@ -62327,6 +62525,8 @@ static void urw_main_fn(CpuState *cpu) {
         const uint32_t doomed = gsw_call(NID_SCE_KERNEL_CREATE_THREAD, URW_NAME, URW_DOOMED_ENTRY, 24u, 0x1000u);
         (void)gsw_call(NID_SCE_KERNEL_START_THREAD, doomed, 0u, 0u, 0u);   /* it runs and parks in its read */
         s_urw_in_flight_parked = sr_hle_test_io_disc_fetches_in_flight();
+        char why[160] = "";
+        s_urw_state_refused_parked = !hle_io_state_quiet(why, sizeof why) && strstr(why, "disc read of the host");
         (void)gsw_call(NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, doomed, 0u, 0u, 0u);
         s_urw_in_flight_ended = sr_hle_test_io_disc_fetches_in_flight();
         atomic_store(&s_umd_synthetic_gate, 2);   /* the host read returns to nobody */
@@ -62497,6 +62697,7 @@ static void test_umd_read_parks_its_thread_for_the_drives_time(void) {
            "a disc file read from the middle is fetched from the right place on the worker");
     expect(s_urw_in_flight_parked == 1 && !s_urw_doomed_returned,
            "a reader parks while the host reads for it, with its fetch in flight");
+    expect(s_urw_state_refused_parked, "a direct save state waits while the host reads for a thread");
     expect(s_urw_in_flight_ended == 0,
            "ending that reader abandons its fetch: none is left in flight");
     expect(s_urw_after_doomed == 4u && s_urw_after_doomed_ok && sr_hle_test_io_disc_fetches_in_flight() == 0,
@@ -73786,6 +73987,10 @@ static void test_sas_core_mix_preserves_caller_pcm(void) {
      * fifth argument, which stack_arg(0) reads from $t0. */
     cpu.r[4] = SAS_CORE; cpu.r[5] = 0; cpu.r[6] = SAS_VAG; cpu.r[7] = 64u; cpu.r[8] = 0;
     expect(sr_syscall(&cpu, NID_SAS_SET_VOICE) == 0, "__sceSasSetVoice accepts the stream");
+    cpu.r[4] = SAS_CORE; cpu.r[5] = 0; cpu.r[6] = 0x7A5; cpu.r[7] = (uint32_t)-0x6B3;
+    cpu.r[8] = 0x5C1; cpu.r[9] = (uint32_t)-0x4D7;
+    expect(sr_syscall(&cpu, NID_SAS_SET_VOLUME) == 0, "__sceSasSetVolume accepts four sides");
+    check_sound_state_walk_bounds();
     cpu.r[4] = SAS_CORE; cpu.r[5] = 0; cpu.r[6] = 0x1000; cpu.r[7] = 0x1000;
     cpu.r[8] = 0x1000; cpu.r[9] = 0x1000;
     expect(sr_syscall(&cpu, NID_SAS_SET_VOLUME) == 0, "__sceSasSetVolume accepts full volume");
@@ -78334,6 +78539,57 @@ static int sas_reverb_setup(CpuState *cpu, uint32_t evol_l, uint32_t evol_r) {
            sas_voice_do(NID_SAS_MIX_SET_VOLUME, 0u, 0u, 0u, 0x1000u, 0x1000u, 0) == 0u && sas_mix_envelope(cpu) == 0u &&
            sas_adsr_key_on(cpu) == 0u;
 }
+/* Direct save states (#2146): a mixer that holds all it can goes on after a load as if nothing had happened: an
+ * echo in the reverb's delay lines, noise, a voice keyed on again over its own sound, which the next grain fades out,
+ * one that starts in a few samples, and pitches that stand between two samples.
+ * MUTANT: hle_sound_state_walk leaves out s_sas_reverb, s_sas_old or s_sasv -- the grains after the load differ. */
+static void test_direct_state_goes_on_with_the_whole_mixer(void) {
+    enum { GRAINS = 12, SAMPLES = 2 * SAS_MIX_GRAIN };
+    static int16_t went_on[GRAINS][SAMPLES];
+    CpuState cpu;
+    sas_mix_cell_begin(&cpu);
+    int ok = sas_mix_init(&cpu, 0u) == 0u && sas_voice_do(NID_SAS_REV_TYPE, 4u, 0, 0, 0, 0, 0) == 0u &&
+             sas_voice_do(NID_SAS_REV_EVOL, 0x1000u, 0x0c00u, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_REV_VON, 1u, 1u, 0, 0, 0, 0) == 0u;
+    static const uint32_t pitch[4] = {0xb77u, 0x1000u, 0x1a35u, 0x0d35u};
+    for (uint32_t v = 0; v < 4u; v++)
+        ok = ok && (v == 1u ? sas_voice_do(NID_SAS_SET_NOISE, v, 0x2au, 0, 0, 0, 0) == 0u
+                            : sas_voice_sound(v, SV_VAG) == 0u && sas_voice_do(NID_SAS_MIX_SET_PITCH, v, pitch[v], 0, 0, 0, 0) == 0u) &&
+             sas_voice_do(NID_SAS_MIX_SET_VOLUME, v, 0x500u, 0x400u, v == 0u ? 0x1000u : 0u, v == 2u ? 0x800u : 0u, 0) == 0u &&
+             sas_voice_do(NID_SAS_SET_SIMPLE, v, 0x00ffu, 0x1fc0u, 0, 0, 0) == 0u;
+    for (uint32_t v = 0; v < 3u; v++) ok = ok && sas_voice_do(NID_SAS_SET_KEY_ON, v, 0, 0, 0, 0, 0) == 0u;
+    for (int g = 0; g < 9; g++) ok = ok && sas_mix_core(&cpu) == 0u;
+    ok = ok && sas_voice_do(NID_SAS_SET_KEY_OFF, 2u, 0, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_SET_KEY_ON, 2u, 0, 0, 0, 0, 0) == 0u &&
+         sas_voice_do(NID_SAS_SET_KEY_ON, 3u, 0, 0, 0, 0, 0) == 0u;
+
+    SrStateIo saved = {0}, again = {0};
+    hle_sound_state_walk(&saved);
+    expect(ok && !saved.failed, "direct state: a mixer with everything on saves");
+    int heard = 0, same = 1;
+    for (int g = 0; g < GRAINS; g++) {
+        ok = ok && sas_mix_core(&cpu) == 0u;
+        for (uint32_t i = 0; i < SAMPLES; i++) heard |= (went_on[g][i] = sas_mix_short(i));
+    }
+    sr_hle_test_sas_reset();   /* the loading process has played something else, in the same voice too */
+    ok = ok && sas_mix_init(&cpu, 0u) == 0u && sas_voice_sound(2u, SV_FLAT) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_voice_do(NID_SAS_SET_KEY_ON, 2u, 0, 0, 0, 0, 0) == 0u && sas_mix_core(&cpu) == 0u &&
+         sas_voice_do(NID_SAS_SET_KEY_OFF, 2u, 0, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_SET_KEY_ON, 2u, 0, 0, 0, 0, 0) == 0u;
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    hle_sound_state_walk(&loaded);
+    hle_sound_state_walk(&again);
+    expect(!loaded.failed && loaded.in_pos == saved.out_len && again.out_len == saved.out_len &&
+               memcmp(again.out, saved.out, saved.out_len) == 0,
+           "direct state: a loaded mixer saves the same bytes");
+    if (loaded.failed) fprintf(stderr, "  direct state: %s\n", loaded.why);
+    for (int g = 0; g < GRAINS; g++) {
+        ok = ok && sas_mix_core(&cpu) == 0u;
+        for (uint32_t i = 0; i < SAMPLES; i++) same = same && went_on[g][i] == sas_mix_short(i);
+    }
+    expect(ok && heard && same, "direct state: a loaded mixer plays the samples the saving one played");
+    free(saved.out);
+    free(again.out);
+    sr_hle_test_sas_reset();
+}
+
 /* MUTANT: the effect volume's sides are swapped. MUTANT: a voice with sas=sinc on has no reverb.
  * MUTANT: an init of another core keeps the effect. MUTANT: the reverb that isn't on is not named. */
 static void test_sas_reverb_edges(void) {
@@ -80145,6 +80401,114 @@ static void test_msgpipe_departure_serves_the_next_waiter(void) {
                !s_wait_invocations, "msgpipe departure: an unmapped receive buffer does not wait");
     SelftestMsgPipeWaiterCtx none;
     mpc_end(pipe, &none, 0);
+}
+
+/* #2146: a pipe call whose bytes moved while it waited, as a direct save state holds it: its block is over, and
+ * its thread has yet to run. It goes on from the words it left with the thread and from its arguments alone
+ * (hle_msg_pipe_restored). Whoever moved the bytes has given the call its outcome, so nothing moves again. It ends in
+ * a preemption point only if it woke a thread itself before it blocked, which only a call on a pipe without a buffer
+ * does. In a program that thread has run by then, so no guest can show it.
+ * MUTANT: leave PIPE_PARK_WOKE out of the word -- in the last round the thread whose delay is over is not readied.
+ * MUTANT: leave PIPE_PARK_DIRECT out -- in the last two rounds the time left stays as it was. */
+static void test_direct_state_goes_on_with_a_moved_pipe_call(void) {
+    /* A send into a buffer; one without a buffer; one without that gave a receiver its bytes before it blocked. */
+    for (int round = 0; round < 3; ++round) {
+        SelftestMsgPipeWaiterCtx w[2];
+        memset(w, 0, sizeof w);
+        const uint32_t size = round == 2 ? 4u : 2u, taken = round ? 2u : 4u;
+        const uint32_t pipe = mpc_begin(0u, round ? 0u : 4u);
+        mpc_fill(MPC_BUF(1), 0x44u, size);
+        if (!round)
+            expect(mpc_call(NID_SCE_KERNEL_TRY_SEND_MSG_PIPE, pipe, MPC_BUF(9), 4u, 0u) == 0u,
+                   "moved pipe fixture fills its pipe");
+        if (round == 2) mpc_wait(&w[0], 0, pipe, 0, 2u, 0u, 45);
+        mpc_wait(&w[1], 1, pipe, 1, size, 0u, 40);
+        TCB *caller = w[1].tcb;
+        const SrWaitHandle handle = caller->active_wait;
+        expect(caller->state == TH_WAIT_OBJ && caller->park_wait == SR_PARK_PIPE && sched_wait_find(handle) &&
+                   (round != 2 || w[0].tcb->state == TH_READY), "moved pipe fixture parks a sender");
+        expect(mpc_call(NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE, pipe, MPC_OUT(9), taken, 0u) == 0u &&
+                   caller->state == TH_READY && MEM_R32(MPC_RES(1)) == size,
+               "moved pipe fixture: a receive takes the sender's bytes, or makes room for them");
+        /* A weaker thread's delay has run out: a preemption point readies it. */
+        MEM_W32(MPC_TMO(1), 0xdeadbeefu);
+        s_vtime_us += 3000u;
+        TCB *late = fixture_thread(0x34020u, TH_WAIT_DELAY, 50);
+        late->wake = s_vtime_us;
+        CpuState cpu;
+        msgpipe_wait_setup(&cpu, pipe, w[1].buffer, size, 0u, w[1].resultp, w[1].toptr);
+        caller->state = TH_RUNNING;
+        s_cur = (int)(caller - s_tcb);
+        expect(hle_msg_pipe_restored(&cpu, 1, 0) == 0u && caller->park_wait == SR_PARK_NONE &&
+                   !caller->active_wait && !sched_wait_find(handle),
+               "a moved pipe call answers 0 after a load and closes its wait record");
+        SrMsgPipeState st;
+        expect(sr_hle_test_msgpipe_state(pipe, &st) && st.count == (round ? 0u : 2u) && MEM_R32(MPC_RES(1)) == size,
+               "a moved pipe call moves nothing again after a load");
+        const uint32_t left = MEM_R32(MPC_TMO(1));
+        expect(round ? left > 0u && left <= 7000u : left == 0xdeadbeefu,
+               "a moved pipe call keeps its deadline over a load, and writes the time left once");
+        expect((late->state == TH_READY) == (round == 2),
+               "a moved pipe call ends in a preemption point after a load only if it had woken a thread");
+        expect(round != 2 || (mpc_done(&w[0], 0u, 2u) && mpc_is(MPC_OUT(0), 0x44u, 2u)),
+               "moved pipe fixture: the receiver has its bytes");
+        mpc_end(pipe, w, 2);
+    }
+}
+
+/* #2146: sceKernelAllocateVpl let others run between queueing itself and blocking, and a direct save state
+ * held it there. It goes on with its wait record and its deadline: here the record has its outcome. */
+static void test_direct_state_goes_on_with_a_queued_vpl_call(void) {
+    const uint32_t timeout = 0x08050000u;
+    for (int timed = 0; timed < 2; ++timed) {
+        reset_fixture();
+        sr_hle_init();
+        TCB *owner = fixture_thread(0x33995u, TH_RUNNING, 10);
+        owner->started = 1;
+        s_cur = (int)(owner - s_tcb);
+        const SrWaitHandle handle = sched_wait_begin(0x7777u, 0u, 0, NULL);
+        WaitInvocation *w = sched_wait_find(handle);
+        expect(w != NULL, "queued VPL fixture opens a wait record");
+        if (!w) return;
+        if (!timed) {
+            w->result = 0x800201b5u;   /* WAIT_DELETE */
+            w->result_valid = 1;
+        }
+        MEM_W32(timeout, 1234u);
+        CpuState cpu = {0};
+        cpu.r[4] = 0x7777u; cpu.r[5] = 16u; cpu.r[7] = timed ? timeout : 0u;
+        owner->park_wait = SR_PARK_VPL_GRANTED;
+        owner->park_words[0] = s_vtime_us;   /* its time is up */
+        owner->park_words[1] = handle;
+        const uint32_t result = hle_vpl_wait_restored(&cpu, 0);
+        expect(result == (timed ? 0x800201a8u : 0x800201b5u),
+               timed ? "a queued VPL call keeps its deadline over a load" :
+                       "a queued VPL call finds its own wait record after a load");
+        expect(!timed || MEM_R32(timeout) == 0u, "a queued VPL call that times out writes the time left");
+        expect(sched_wait_find(handle) == NULL && owner->park_wait == SR_PARK_NONE,
+               "a queued VPL call closes its wait record after a load");
+    }
+}
+
+/* #2146: a direct save state held a thread in the time a decode takes. The call then still writes the track's
+ * new state to its context in guest memory, which a game may read (#322). */
+static void test_direct_state_goes_on_with_an_atrac_decode(void) {
+    reset_fixture();
+    sr_hle_init();
+    TCB *owner = fixture_thread(0x33996u, TH_RUNNING, 10);
+    owner->started = 1;
+    s_cur = (int)(owner - s_tcb);
+    const uint32_t id = tk_open(tk_build_at3p(0x800u));
+    const uint32_t context = id < 8u ? tk_call(0x231fc6b7u, id, 0u, 0u, 0u) : 0u;   /* _sceAtracGetContextAddress */
+    expect(context != 0u && !(context & 0x80000000u), "the fixture track has a context in guest memory");
+    if (!context || (context & 0x80000000u)) return;
+    const uint32_t loop_num = context + 0x80u + 0x28u, held = MEM_R32(loop_num);
+    MEM_W32(loop_num, held + 9u);   /* as a decode that has not been published yet leaves it */
+    owner->park_wait = SR_PARK_ATRAC;
+    owner->park_words[0] = id;
+    expect(hle_atrac_decode_restored() == 0u, "a decode that a state held answers 0 after its time");
+    expect(MEM_R32(loop_num) == held, "a decode that a state held still publishes the track's context");
+    (void)tk_call(0x61eb33f5u, id, 0u, 0u, 0u);   /* sceAtracReleaseAtracID */
 }
 
 static SrWaitHandle s_msgpipe_lifetime_parent, s_msgpipe_lifetime_child;
@@ -107214,6 +107578,10 @@ static char s_resume_park_other_detail[160];
 static SrResumeFrame s_resume_park_frames[4];
 static uint32_t s_resume_park_count;
 static char s_resume_park_detail[160];
+/* The same threads as a direct save state asks for them (state_direct.h, #2146). */
+static SrResumeStatus s_state_park_yield, s_state_park_wait, s_state_park_itself;
+static SrStateThreadPark s_state_yield, s_state_wait;
+static int s_state_quiet_while_running;
 
 static void resume_park_alarm_handler(CpuState *s) {
     /* Interrupt context, under the parking thread's own sr_yield: its point is named, and
@@ -107241,6 +107609,14 @@ static void resume_park_peer(CpuState *s) {
         s_resume_park_uid, s_resume_park_frames, 4u, &s_resume_park_count,
         s_resume_park_detail, sizeof s_resume_park_detail);
     s_resume_park_peer_itself = sched_resume_describe(sched_current_uid(), frames, 4u, &count, NULL, 0u);
+    {
+        SrStateThreadPark itself;
+        const char *why = "";
+        char quiet[96];
+        s_state_park_yield = sched_state_park(s_resume_park_uid, &s_state_yield, &why);
+        s_state_park_itself = sched_state_park(sched_current_uid(), &itself, &why);
+        s_state_quiet_while_running = sched_state_quiet(quiet, sizeof quiet);
+    }
     if (t != NULL) {
         /* The same records inside an import (a flag check: a thread at the yield's own
          * switch is in no import). */
@@ -107304,7 +107680,134 @@ static void resume_park_body(CpuState *s) {
         s_resume_park_other_switch = sched_resume_describe(
             s_resume_park_peer_uid, frames, 4u, &count,
             s_resume_park_other_detail, sizeof s_resume_park_other_detail);
+        const char *why = "";
+        s_state_park_wait = sched_state_park(s_resume_park_peer_uid, &s_state_wait, &why);
     }
+}
+
+/* The scheduler's walk (#2146) saves and loads through one list of fields: a load puts back what the
+ * save read, saves the same bytes again, and refuses a segment cut short or made under another
+ * clock setting. Called with no guest thread running and every thread ended. */
+static void check_scheduler_state_walk(void) {
+    char why[96] = "";
+    expect(sched_state_quiet(why, sizeof why), "direct state: a scheduler with nothing pending is quiet");
+    s_xfer_obj = 0x7777u;
+    expect(!sched_state_quiet(why, sizeof why) && strstr(why, "DMA") != NULL,
+           "direct state: an open DMA transfer, which the walk leaves out, is named");
+    s_xfer_obj = 0u;
+    const uint32_t alarm = sched_alarm_set(1000u, RESUME_PARK_ALARM, 0x55u);
+    expect(sched_state_quiet(why, sizeof why), "direct state: an alarm, which the walk holds, is quiet");
+    const uint64_t due = s_alarms[0].deadline;
+
+    /* A thread's places in the ready queue and in the order of waits, the stacks under an extension and where its
+     * last display wait ended, the queue's ends, and what a wait record knows of its last block.
+     * MUTANT: leave any of them out of the walk. */
+    s_tcb[0].ready_place = -41;
+    s_tcb[0].wait_order = 42u;
+    s_tcb[0].to_back = 1;
+    s_tcb[0].callback_depth = 1;   /* a thread that ended inside a callback keeps it until its next start */
+    s_tcb[0].extensions = 1;
+    s_tcb[0].under[0] = (SchedStack){0x09f00000u, 0x1000u, 0x1100u, 1};
+    s_tcb[0].vblank_waited = 1;
+    s_tcb[0].vblank_wait_vcount = 43u;
+    TCB *const waiter = tcb_by_uid(s_resume_park_peer_uid);   /* the first thread is deleted: no record is its */
+    WaitInvocation *const record = (WaitInvocation *)calloc(1, sizeof *record);
+    if (waiter == NULL || record == NULL) { expect(0, "direct state: a thread and its wait record"); free(record); return; }
+    *record = (WaitInvocation){.handle = 44u, .owner = waiter, .owner_uid = waiter->uid, .callback_woke = 1, .released = 1,
+                               .released_us = 45u, .state = SR_WAIT_BLOCKED, .next = s_wait_invocations};
+    s_wait_invocations = record;
+    waiter->active_wait = record->handle;
+    int64_t *const ends[] = {&s_ready_back, &s_ready_front};
+    uint32_t *const counts[] = {&s_dispatch_suspender, &s_vbl_handler_count, &s_vbl_handler_mark};
+    const int64_t end_was[] = {s_ready_back, s_ready_front};
+    const uint32_t count_was[] = {s_dispatch_suspender, s_vbl_handler_count, s_vbl_handler_mark};
+    const uint64_t order_was = s_wait_order;
+    for (int i = 0; i < 2; i++) *ends[i] = 51 + i;
+    for (int i = 0; i < 3; i++) *counts[i] = 53u + (uint32_t)i;
+    s_wait_order = 56u;
+
+    SrStateIo saved = {0}, again = {0};
+    const uint64_t vtime = s_vtime_us, tick = s_tick;
+    const int threads = s_ntcb;
+    TCB first = s_tcb[0];
+    sched_state_walk(&saved);
+    for (int i = 0; i < 2; i++) *ends[i] = 0;
+    for (int i = 0; i < 3; i++) *counts[i] = 0u;
+    s_wait_order = 0u;
+    expect(!saved.failed && saved.out_len > 0u, "direct state: the scheduler saves");
+    s_vtime_us += 12345u;
+    s_tick++;
+    s_ntcb = 0;
+    (void)sched_alarm_cancel(alarm);
+    s_tcb[0].priority ^= 1;
+    s_tcb[0].wakeups += 3;
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    sched_state_walk(&loaded);
+    expect(!loaded.failed && loaded.in_pos == saved.out_len, "direct state: the scheduler loads all of it");
+    expect(s_vtime_us == vtime && s_tick == tick && s_ntcb == threads && s_tcb[0].uid == first.uid &&
+               s_tcb[0].priority == first.priority && s_tcb[0].wakeups == first.wakeups &&
+               s_tcb[0].stack_base == first.stack_base,
+           "direct state: a load puts the clock and the threads back");
+    expect(s_tcb[0].ready_place == -41 && s_tcb[0].wait_order == 42u && s_tcb[0].to_back == 1 && s_tcb[0].callback_depth == 1 &&
+               s_tcb[0].extensions == 1 && memcmp(s_tcb[0].under, first.under, sizeof first.under) == 0 &&
+               s_tcb[0].vblank_waited == 1 && s_tcb[0].vblank_wait_vcount == 43u,
+           "direct state: a load puts a thread's places, its extended stack and its last display wait back");
+    expect(s_ready_back == 51 && s_ready_front == 52 && s_dispatch_suspender == 53u && s_vbl_handler_count == 54u &&
+               s_vbl_handler_mark == 55u && s_wait_order == 56u,
+           "direct state: a load puts the ready queue's ends and the scheduler's counts back");
+    const WaitInvocation *const back = s_wait_invocations;
+    expect(back != NULL && back->handle == 44u && back->owner == waiter && back->callback_woke == 1 && back->released == 1 &&
+               back->released_us == 45u && waiter->active_wait == 44u,
+           "direct state: a load puts back what a wait record knows of its last block");
+    expect(s_alarm_live == 1u && s_alarms[0].uid == alarm && s_alarms[0].deadline == due &&
+               s_alarms[0].handler == RESUME_PARK_ALARM && s_alarms[0].common == 0x55u,
+           "direct state: a load puts a pending alarm back");
+    sched_state_walk(&again);
+    expect(again.out_len == saved.out_len && memcmp(again.out, saved.out, saved.out_len) == 0,
+           "direct state: a loaded scheduler saves the same bytes");
+
+    SrStateIo cut = {.loading = 1, .in = saved.out, .in_len = saved.out_len - 1u};
+    sched_state_walk(&cut);
+    expect(cut.failed && strstr(cut.why, "ends early") != NULL, "direct state: a segment cut short is refused");
+    const uint64_t slice = s_det_slice_us;
+    s_det_slice_us = slice + 1u;
+    SrStateIo other = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    sched_state_walk(&other);
+    s_det_slice_us = slice;
+    expect(other.failed && strstr(other.why, "SR_DETERMINISTIC_SLICE_US") != NULL,
+           "direct state: a state made under another clock setting is refused by its name");
+    for (int i = 0; i < 2; i++) *ends[i] = end_was[i];
+    for (int i = 0; i < 3; i++) *counts[i] = count_was[i];
+    s_wait_order = order_was;
+    while (s_wait_invocations) {
+        WaitInvocation *const gone = s_wait_invocations;
+        s_wait_invocations = gone->next;
+        free(gone);
+    }
+    waiter->active_wait = 0u;
+    s_tcb[0].extensions = s_tcb[0].callback_depth = 0;
+    (void)sched_alarm_cancel(alarm);
+    free(saved.out);
+    free(again.out);
+}
+
+/* What sr_syscall leaves after a handler has answered, sr_hle_import_finish_restored leaves too: the
+ * same registers, and no import active, so the next capture asks the thread for its own frames. */
+static void check_restored_import_finish(void) {
+    CpuState called, restored;
+    memset(&called, 0, sizeof called);
+    for (unsigned i = 1; i < 32u; i++) called.r[i] = 0x11110000u + i;
+    called.hi = 0x22220000u;
+    called.lo = 0x33330000u;
+    restored = called;
+    const uint32_t answer = sr_syscall(&called, NID_SCE_KERNEL_GET_THREAD_ID);
+    sr_import_active = 1;
+    sr_import_nid = NID_SCE_KERNEL_GET_THREAD_ID;
+    sr_hle_import_finish_restored(&restored, NID_SCE_KERNEL_GET_THREAD_ID, answer);
+    expect(memcmp(called.r, restored.r, sizeof called.r) == 0 && called.hi == restored.hi &&
+               called.lo == restored.lo && restored.r[8] == 0xDEADBEEFu && restored.r[16] == 0x11110010u,
+           "direct state: a finished import leaves the registers a returning one leaves");
+    expect(sr_import_active == 0 && sr_import_nid == 0u, "direct state: a finished import is no longer active");
 }
 
 static void test_resume_describe_from_the_scheduler(void) {
@@ -107331,6 +107834,11 @@ static void test_resume_describe_from_the_scheduler(void) {
     s_resume_park_peer_marked_in_wait = 1;
     s_resume_park_other_detail[0] = '\0';
     s_resume_park_count = 0u;
+    s_state_park_yield = s_state_park_wait = SR_RESUME_BAD_FRAMES;
+    s_state_park_itself = SR_RESUME_OK;
+    s_state_quiet_while_running = 1;
+    memset(&s_state_yield, 0, sizeof s_state_yield);
+    memset(&s_state_wait, 0, sizeof s_state_wait);
     memset(s_resume_park_frames, 0, sizeof s_resume_park_frames);
     s_resume_park_detail[0] = '\0';
     sr_test_register_guest_fn(RESUME_PARK_ENTRY, resume_park_body);
@@ -107376,6 +107884,15 @@ static void test_resume_describe_from_the_scheduler(void) {
     expect(s_resume_park_peer_waited, "resume describe: the peer's delay ended and it finished");
     expect(s_resume_park_in_import == SR_RESUME_NOT_PARKED,
            "resume describe: a thread inside an import is not parked");
+    expect(s_state_park_yield == SR_RESUME_OK && !s_state_yield.in_import && s_state_yield.stack != NULL,
+           "direct state: a thread at its yield's own switch gives its call records");
+    expect(s_state_park_wait == SR_RESUME_OK && s_state_wait.in_import && s_state_wait.stack != NULL &&
+               s_state_wait.nid == NID_SCE_KERNEL_DELAY_THREAD && s_state_wait.wait == SR_PARK_DELAY,
+           "direct state: a thread in sceKernelDelayThread gives its import and its wait");
+    expect(s_state_park_itself == SR_RESUME_NOT_PARKED && !s_state_quiet_while_running,
+           "direct state: the running thread is refused, and so is a state while it runs");
+    check_scheduler_state_walk();
+    check_restored_import_finish();
     sr_aot_return_boundaries_reset();
     sr_test_guest_fn_reset();
 }
@@ -112283,6 +112800,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ctrl_read_latch();
     test_ctrl_peek_latch_keeps_the_latch();
     test_ctrl_new_press_marks_its_logic_update();
+    test_ctrl_state_walk_holds_the_handed_buttons();
+    test_atrac_state_walk_refuses_another_priming_mark();
     test_sysreg_persistence_round_trip();
     test_sysreg_corrupt_overlay();
     test_deterministic_identity_is_never_flushed_to_the_overlay();
@@ -112589,6 +113108,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_alarm_delivery_order_matches_the_timer_order_probe();
     test_alarm_handler_runs_under_interrupt_context_rules();
     test_alarm_idle_scheduler_advances_to_the_deadline();
+    test_alarm_that_wakes_nobody_does_not_end_the_run();
     test_dmac_semantics();
     test_dmac_active_transfer_across_threads();
     test_dmac_copy_after_wait_reads_current_vram();
@@ -112880,6 +113400,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_reverb_cells();
     test_sas_reverb_over_an_init();
     test_sas_reverb_edges();
+    test_direct_state_goes_on_with_the_whole_mixer();
     test_sas_fade_edges();
     test_sas_block_that_comes_late();
     test_sas_key_beyond_psp_sas_005();
@@ -112912,6 +113433,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_restricted_pipe_mailbox_and_module_calls();
     test_msgpipe_recorded_transfer_cells();
     test_msgpipe_departure_serves_the_next_waiter();
+    test_direct_state_goes_on_with_a_moved_pipe_call();
+    test_direct_state_goes_on_with_a_queued_vpl_call();
+    test_direct_state_goes_on_with_an_atrac_decode();
     test_msgpipe_invocation_lifetime();
     test_msgpipe_waiter_order();
     test_msgpipe_send_queues_behind_waiting_senders();

@@ -645,8 +645,8 @@ MUTANTS: tuple[Mutant, ...] = (
         "resume-call-point-skips-the-frame-above",
         "RESUME GENERATOR: a call point continues without running the frame above it",
         [(
-            'f"SR_RESUME_AT(_nk_e, SR_RESUME_POINT_CALL, 0x{callee}u); sr_resume_inner(s); "',
-            'f"SR_RESUME_AT(_nk_e, SR_RESUME_POINT_CALL, 0x{callee}u); "',
+            'f"SR_RESUME_AT(_nk_e, SR_RESUME_POINT_CALL, {callee}); sr_resume_inner(s); "',
+            'f"SR_RESUME_AT(_nk_e, SR_RESUME_POINT_CALL, {callee}); "',
             1,
         )],
         target="resume-generator",
@@ -655,7 +655,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "resume-park-names-the-branch",
         "RESUME GENERATOR: a loop edge parks naming its own PC, not the edge's target",
         [(
-            'return (f"SR_YIELD_PARK(s, {site}, {body}, 0x{target}u, SR_RESUME_POINT_YIELD, _sp_entry); "',
+            'return (f"SR_YIELD_PARK(s, {site}, {body}, {G(int(target, 16))}, SR_RESUME_POINT_YIELD, _sp_entry); "',
             'return (f"SR_YIELD_PARK(s, {site}, {body}, {site}, SR_RESUME_POINT_YIELD, _sp_entry); "',
             1,
         )],
@@ -696,10 +696,20 @@ MUTANTS: tuple[Mutant, ...] = (
         "resume-label-after-the-end-check",
         "RESUME GENERATOR: a resumed call skips its drain and its return-boundary end check",
         [(
-            '                      f"f_{callee}(s); R_{resume}: SR_TAIL_DRAIN(s); "\n'
+            '                      f"{callee_name}(s); R_{resume}: SR_TAIL_DRAIN(s); "\n'
             '                      f"if (sr_aot_return_boundary_end(s)) return;"\n',
-            '                      f"f_{callee}(s); SR_TAIL_DRAIN(s); "\n'
+            '                      f"{callee_name}(s); SR_TAIL_DRAIN(s); "\n'
             '                      f"if (sr_aot_return_boundary_end(s)) return; R_{resume}: ;"\n',
+            1,
+        )],
+        target="resume-generator",
+    ),
+    Mutant(
+        "resume-dispatched-call-skips-the-dispatch",
+        "RESUME GENERATOR: a resumed call through the dispatcher skips the rest of its dispatch",
+        [(
+            'f"if (dispatch_call_resumed(s, {resume_pc})) return; goto R_{resume};")',
+            'f"sr_resume_inner(s); goto R_{resume};")',
             1,
         )],
         target="resume-generator",

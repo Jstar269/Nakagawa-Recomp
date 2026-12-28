@@ -1035,11 +1035,15 @@ static const CosimKnownDefect SPLEAK_DEFECT = {
  * carry no restore and each wrapper restores after it has recorded the guest's value. So
  * the census counts, in lane AOT, the native `xsibmid` of both cases and, in lane MIXED,
  * the native `xsibtail` that sibcalls the interpreted `xsibmid`. A linked call into the
- * interpreter owes its entry $sp in both builds, so `xsibcall` balances in lane MIXED. */
+ * interpreter owes its entry $sp in both builds, so `xsibcall` balances in lane MIXED.
+ * `rs_frame`, `rs_jump` and `rs_leap` do so in the same way, and the census counts each once in
+ * each of the two lanes that run it natively (#2172). */
 static const struct {
     const char *name;
     uint64_t mismatches;
-} CENSUS_DECLARED_CASES[] = { { "xsibtail", 2u }, { "xsibcall", 1u }, { NULL, 0u } };
+} CENSUS_DECLARED_CASES[] = {
+    { "xsibtail", 2u }, { "xsibcall", 1u }, { "rs_frame", 2u }, { "rs_jump", 2u }, { "rs_leap", 2u }, { NULL, 0u }
+};
 
 static int census_declared_case(const char *name, uint64_t *mismatches) {
     for (unsigned i = 0; CENSUS_DECLARED_CASES[i].name != NULL; i++) {
@@ -2769,6 +2773,12 @@ typedef struct {
     uint32_t omit;
     /* The entry is the harness's trampoline, which raises exception flow to this address. */
     uint32_t raise_to;
+    /* The dispatcher's own yield point inside a body's call: it has not entered the callee yet, so
+     * the call is refused as `refusal` there and nowhere else. */
+    unsigned dispatcher_point;
+    /* Any point may also be refused: a call or a tail step no record describes, or a body with no
+     * resume points. */
+    unsigned may_refuse;
 } CosimResumeCase;
 
 /* Shapes the `rs` sweep must have met, so the cell cannot stop exercising one unnoticed. */
@@ -2815,9 +2825,13 @@ static unsigned run_resume_case(const CosimResumeCase *test, const char *ref_pat
             expected = g_park.status == SR_RESUME_NOT_PARKED ||
                        g_park.status == SR_RESUME_TAIL_CHAIN_LIVE
                 ? g_park.status : SR_RESUME_FRAME_NOT_DESCRIBED;
-        } else if (test->refused_from != 0u && ordinal >= test->refused_from) {
+        } else if ((test->refused_from != 0u && ordinal >= test->refused_from) ||
+                   (test->dispatcher_point != 0u && ordinal == test->dispatcher_point)) {
             expected = test->refusal;
         }
+        if (test->may_refuse && (g_park.status == SR_RESUME_FRAME_NOT_DESCRIBED ||
+                                 g_park.status == SR_RESUME_NOT_PARKED ||
+                                 g_park.status == SR_RESUME_TAIL_CHAIN_LIVE)) continue;
         if (g_park.status != expected) {
             snprintf(detail, sizeof detail, "describe: expected %s, got %s (%s)",
                      sr_resume_status_name(expected), sr_resume_status_name(g_park.status),
@@ -3106,8 +3120,17 @@ static void run_resume_describe_refusals(void) {
 
     RESUME_STACK_RESET();
     stack.drains_live = 1u;
+    stack.drain_body = 0x08801230u;
     resume_expect_undescribed("a tail drain running a body", &stack, &state,
                               SR_RESUME_TAIL_CHAIN_LIVE);
+    {
+        /* The refusal names that body: it is what tells which jump to look at. */
+        SrResumeFrame named[4];
+        uint32_t count = 0u;
+        char why[160] = "";
+        (void)sr_resume_describe(&stack, &state, named, 4u, &count, why, sizeof why);
+        if (strstr(why, "0x08801230") == NULL) resume_fail("a tail drain running a body", 0u, why);
+    }
 
     RESUME_STACK_RESET();
     {
@@ -3255,6 +3278,36 @@ static void run_resume_nested_entry(const char *trace_path) {
     }
 }
 
+/* A loop the interpreter runs is a yield point as a translated one is (#6087). A thread parked there has
+ * the interpreter's frame on the host stack, which no record holds: it is refused, naming the body, never
+ * described as one parked in the body's translation, which has the same loop. `entry` is rs_far, a
+ * translated caller, or rs_inner itself, which the host entry then enters. */
+static void run_resume_interpreted_loop(uint32_t entry, const char *trace_path, int resumable_build) {
+    char detail[320];
+    const int failures_before = g_resume_failures;
+    unsigned in_loop = 0u;
+    const int32_t whole = resume_run_uninterrupted(entry, COSIM_RS_INNER, 0u, 0, trace_path);
+    const unsigned points = (unsigned)(COSIM_RESUME_SLICE - whole);
+    for (unsigned ordinal = 1u; ordinal <= points; ordinal++) {
+        (void)resume_run_uninterrupted(entry, COSIM_RS_INNER, 0u, (int)ordinal, trace_path);
+        const uint32_t pc = g_park.state.pc;
+        if (!g_park.fired || pc <= COSIM_RS_INNER || pc >= COSIM_RS_INNER_END) continue;
+        in_loop++;
+        const int named = entry == COSIM_RS_INNER || !resumable_build ||
+                          strstr(g_park.detail, "interpreter runs its body") != NULL;
+        const SrResumeStatus expected = entry == COSIM_RS_INNER ? SR_RESUME_NO_FRAMES : SR_RESUME_FRAME_NOT_DESCRIBED;
+        if (g_park.status != expected || !named) {
+            snprintf(detail, sizeof detail, "parked in the interpreter's loop at 0x%08x: expected %s, got %s (%s)", pc,
+                     sr_resume_status_name(expected), sr_resume_status_name(g_park.status), g_park.detail);
+            resume_fail("interpreted loop", ordinal, detail);
+        }
+    }
+    if (in_loop < 2u) resume_fail("interpreted loop", 0u, "its loop's edge parked fewer than two threads");
+    if (g_resume_failures == failures_before)
+        fprintf(stderr, "  cosim resume OK   interpreted loop entered %s: %u thread(s) parked in it, each refused" NEWLINE,
+                entry == COSIM_RS_INNER ? "by the host" : "by a call", in_loop);
+}
+
 static int run_resume_cases(const char *trace_dir) {
 #if defined(COSIM_STATE_RESUME)
     const int resumable_build = 1;
@@ -3276,24 +3329,30 @@ static int run_resume_cases(const char *trace_dir) {
     }
     const CosimResumeCase cases[] = {
         /* Three frames and a leaf: every yield point in a body resumes. */
-        { "rs", COSIM_RS, 0u, SR_RESUME_OK, 2u, 0u, 0u },
+        { "rs", COSIM_RS, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 0u },
         /* A direct call in a conventional frame, and one behind a taken linked branch. */
-        { "link", link, 0u, SR_RESUME_OK, 2u, 0u, 0u },
-        { "zlink", zlink, 0u, SR_RESUME_OK, 2u, 0u, 0u },
-        /* rs_tail's own entry resumes (point 2); rs_inner then runs under a tail drain. */
-        { "rs_tail", COSIM_RS_TAIL, 3u, SR_RESUME_TAIL_CHAIN_LIVE, 2u, 0u, 0u },
-        /* linkr's own entry resumes (point 2); its `jalr` goes through the dispatcher, whose
-         * call record no state-resumable call site began. */
-        { "linkr", linkr, 3u, SR_RESUME_FRAME_NOT_DESCRIBED, 2u, 0u, 0u },
+        { "link", link, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 0u },
+        { "zlink", zlink, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 0u },
+        /* rs_tail leaves by a tail transfer: rs_inner, and the leaf below it, run in the host
+         * entry's own drain, which the entry's record describes. */
+        { "rs_tail", COSIM_RS_TAIL, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 0u },
+        /* linkr's `jalr` goes through the dispatcher. At the dispatcher's own yield point (3) the
+         * callee is not known yet; in the callee (4) the thread resumes under the call. */
+        { "linkr", linkr, 0u, SR_RESUME_FRAME_NOT_DESCRIBED, 2u, 0u, 0u, 3u, 0u },
+        /* A computed jump to a body that calls: below a call, below a direct jump and a call, and one below
+         * the other. Point 3 is the dispatcher's own, before it enters the jump's target. */
+        { "rs_dive", COSIM_RS_DIVE, 0u, SR_RESUME_FRAME_NOT_DESCRIBED, 2u, 0u, 0u, 3u, 0u },
+        { "rs_skip", COSIM_RS_SKIP, 0u, SR_RESUME_FRAME_NOT_DESCRIBED, 2u, 0u, 0u, 3u, 0u },
+        { "rs_deep", COSIM_RS_DEEP, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 1u },
         /* The host entry lands on a body with no translation. The interpreter runs it and
          * hands the frame to xread by `j` (points 1 and 2 are the two dispatches); xread's
          * call record returns to the host, but the interpreter's run under it still holds
          * what the call owes, so it is not a host entry's own. */
-        { "xtailmid", COSIM_XTAILMID, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, COSIM_XTAILMID, 0u },
+        { "xtailmid", COSIM_XTAILMID, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, COSIM_XTAILMID, 0u, 0u, 0u },
         /* The host entry's body leaves exception flow to rs, and the dispatcher dispatches rs
          * under the same call (points 1 and 2 are the two dispatches). The frames below rs
          * keep the call's own entry $sp, so every park in rs and under it is refused. */
-        { "flow-again", COSIM_RETURN, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, 0u, COSIM_RS },
+        { "flow-again", COSIM_RETURN, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, 0u, COSIM_RS, 0u, 0u },
     };
     fprintf(stderr, NEWLINE "cosim: resume at a PC (build: %s)" NEWLINE,
             resumable_build ? "state-resumable" : "ordinary; every thread must be refused");
@@ -3303,9 +3362,23 @@ static int run_resume_cases(const char *trace_dir) {
         resumed += run_resume_case(&cases[i], ref_path, res_path, resumable_build);
     }
     g_resume_stage_refusals = 0;
+    /* Every cell once more: whatever can be described goes on exactly as the uninterrupted run. The
+     * `rarewrite` cell ends its process in every tier, by a named stop. */
+    unsigned swept = 0u;
+    for (unsigned i = 0; resumable_build && i < g_case_count; i++) {
+        if (strcmp(g_cases[i].name, "rarewrite") == 0) continue;
+        const CosimResumeCase cell = { g_cases[i].name, g_cases[i].address, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 1u };
+        swept += run_resume_case(&cell, ref_path, res_path, resumable_build);
+    }
+    if (resumable_build) {
+        fprintf(stderr, "cosim: %u more parked threads of all cells resumed and compared" NEWLINE, swept);
+        if (swept < g_case_count) resume_fail("all cells", 0u, "fewer threads than cells were resumed");
+    }
     run_resume_nested_entry(ref_path);
+    run_resume_interpreted_loop(COSIM_RS_FAR, ref_path, resumable_build);
+    run_resume_interpreted_loop(COSIM_RS_INNER, ref_path, resumable_build);
 
-    SrResumeFrame entry_only = { COSIM_RS, COSIM_RS, SR_RESUME_POINT_ENTRY, COSIM_STACK };
+    SrResumeFrame entry_only = { COSIM_RS, COSIM_RS, SR_RESUME_POINT_ENTRY, COSIM_STACK, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
     CpuState probe_state;
     memset(&probe_state, 0, sizeof probe_state);
     install_lane(COSIM_LANE_AOT);

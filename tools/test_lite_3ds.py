@@ -440,6 +440,7 @@ int main(void) {
     scheduler_starts();
     sched_preempt_timer_above_scheduler();
     assert(asked_for == CUR_THREAD_HANDLE && asked == 0x18);
+    assert(s_host_long_sleep == 1);   /* the raise's answer is kept */
     return 0;
 }
 """

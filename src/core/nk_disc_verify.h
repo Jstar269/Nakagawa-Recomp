@@ -159,6 +159,7 @@ typedef struct {
     char sha1[NK_DISC_SHA1_HEX_CHARS + 1];
     char crc32[NK_DISC_CRC32_HEX_CHARS + 1];
     uint64_t size_bytes;
+    char stamp[65]; /* empty unless the same file version was observed before and after hashing */
 } NkDiscDigest;
 
 /* Hash a whole plain image, reading it once. callbacks (optional) report

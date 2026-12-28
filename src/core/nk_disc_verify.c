@@ -5,12 +5,16 @@
    CRC-32 is the reflected 0xEDB88320 polynomial with ~0 in and out, the CRC
    Redump and zlib list. */
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "nk_disc_verify.h"
 
+#include "nk_shared_helpers.h"
+#ifndef NK_DISC_HASH_ONLY
 #include "nk_json.h"
 #include "nk_platform.h"
 #include "nk_psp_inflate.h"
-#include "nk_shared_helpers.h"
 #include "nk_types.h"
 
 #include <stdarg.h>
@@ -36,6 +40,46 @@ static void verify_status_clear(NkDiscExpandStatus *status) {
         status->code[0] = '\0';
         status->message[0] = '\0';
     }
+}
+
+#endif
+
+/* Identify the open file across the background check and the runtime mount.
+ * A path and a length alone survive a same-size edit or replacement. */
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+static bool disc_stamp(FILE *file, char out[65]) {
+#ifdef _WIN32
+    HANDLE h = (HANDLE)_get_osfhandle(_fileno(file));
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_BASIC_INFO times;
+    if (!GetFileInformationByHandle(h, &info) ||
+        !GetFileInformationByHandleEx(h, FileBasicInfo, &times, sizeof times)) return false;
+    uint64_t fields[] = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+                         info.nFileSizeHigh, info.nFileSizeLow, times.LastWriteTime.QuadPart, times.ChangeTime.QuadPart};
+#elif defined(__linux__)
+    struct stat st;
+    if (fstat(fileno(file), &st) || !S_ISREG(st.st_mode)) return false;
+    uint64_t fields[] = {st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                         st.st_ctim.tv_sec, st.st_ctim.tv_nsec};
+#else
+    (void)file; (void)out;
+    return false;
+#endif
+#if defined(_WIN32) || defined(__linux__)
+    NkSha256 hash;
+    uint8_t bytes[32];
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, (const uint8_t *)fields, sizeof fields);
+    nk_sha256_finish(&hash, bytes);
+    for (unsigned i = 0; i < 32; ++i) snprintf(out + 2*i, 3, "%02x", bytes[i]);
+    return true;
+#endif
 }
 
 /* ---- SHA-1 ------------------------------------------------------------- */
@@ -176,6 +220,7 @@ uint32_t nk_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
     return crc32_with_tables(table, crc, data, len);
 }
 
+#ifndef NK_DISC_HASH_ONLY
 /* ---- whole-image hash -------------------------------------------------- */
 
 bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
@@ -209,6 +254,8 @@ bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
         fclose(f);
         return verify_fail(status, NK_DISC_INTERNAL, "No memory was free to hash the disc image.");
     }
+    char before[65], after[65];
+    bool stamped = disc_stamp(f, before);
     NkSha1 sha1;
     nk_sha1_init(&sha1);
     NkCrc32Tables crc_table;
@@ -238,6 +285,8 @@ bool nk_disc_hash_file(const char *path, const NkDiscExpandCallbacks *callbacks,
             break;
         }
     }
+    if (ok && stamped && disc_stamp(f, after) && !strcmp(before, after) && (uint64_t)total == done)
+        memcpy(out->stamp, before, sizeof before);
     fclose(f);
     free(buffer);
     /* The file changed size while it was read: the hash is of no one image. */
@@ -1594,5 +1643,7 @@ void nk_disc_verification_to_entry(const NkDiscVerification *check, NkGameEntry 
     }
     memcpy(entry->content_sha1, check->digest.sha1, sizeof(entry->content_sha1));
     memcpy(entry->content_crc32, check->digest.crc32, sizeof(entry->content_crc32));
+    memcpy(entry->disc_stamp, check->digest.stamp, sizeof(entry->disc_stamp));
     entry->disc_verification = (uint32_t)check->tier;
 }
+#endif /* !NK_DISC_HASH_ONLY */
