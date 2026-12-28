@@ -581,6 +581,13 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
     "tests/native/*_selftest.c": ("tools.test_env_registry",),
 }
 
+#: Keep each hosted reader's declared scan and its reason together, keyed like the other scans.
+_HOSTED_READER_SCANS: dict[str, tuple[dict[str, tuple[_Scan, ...]], str]] = {
+    "app_identity": ({"ROOT / folder": (("src", "*", True),)}, "rglobs src for one of its tests; 37 s hosted"),
+    "ci_paths": ({"ROOT": (("tests/native", "*.py", True),)},  # ci_paths._NATIVE_DOCS_READER_GLOBS
+                 "globs tests/**/*.py for one of its tests; 29 s hosted"),
+}
+
 #: The globs of a test module whose folder the drift check cannot tell (``unfollowed_globs``), by the text before
 #: ``.glob``, with the ``(directory, pattern, recursive)`` scans each runs: ``()`` when it lists no source tree.
 #: ``tree_reader_drift`` names a glob that is missing here and an entry whose glob is gone, and holds the scans
@@ -589,8 +596,7 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
 #: that a gate runs (``ci_paths._is_unexecuted_test``), and this table runs none.
 TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...]]] = {
     # A source tree, through a loop over pairs, a pattern of another module, or a parameter.
-    "app_identity": {"ROOT / folder": (("src", "*", True),)},
-    "ci_paths": {"ROOT": (("tests/native", "*.py", True),)},  # ci_paths._NATIVE_DOCS_READER_GLOBS
+    **{name: scans for name, (scans, _) in _HOSTED_READER_SCANS.items()},
     "platform_seam": {"root / scope": (("src", "*", True),)},  # tree_sources(): the scopes a caller passes
     "third_party_notices": {"directory": (("src", "*", True),)},  # the folders above a runtime source
     # No source tree: folders the test makes, builds or unpacks, or the host's own SDK and PATH.
@@ -637,10 +643,9 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
 #: (``_source_tests_for_paths``).  ``tools/test_contrib_check.py`` fails when a module that reads a tree
 #: is in neither this list nor ``TREE_READER_TESTS``, and when an entry here no longer reads one.
 TREE_READER_HOSTED_ONLY: dict[str, str] = {
-    "tools.test_app_identity": "rglobs src for one of its tests; 37 s hosted",
+    **{f"tools.test_{name}": reason for name, (_, reason) in _HOSTED_READER_SCANS.items()},
     "tools.test_build_system_parity": "rglobs src/**/*.[ch] for a few of its tests; 7.7 s hosted",
     "tools.test_build_truth": "globs src/rt/**/*.c and tests/native/*.c for a few of its tests; 88 s hosted",
-    "tools.test_ci_paths": "globs tests/**/*.py for one of its tests; 29 s hosted",
     "tools.test_compat_manifest": "globs src/rt/*.c for a few of its tests; 47 s hosted",
     "tools.test_contrib_check": (
         "globs src/player/*.h and tests/native/*.c for its strict-compile cases, which contrib-check "
@@ -2570,6 +2575,9 @@ def _registry_tests_for_paths(paths: list[str], root: Path | None = None) -> set
         name = PurePosixPath(path).name
         if path != f"tools/{name}" or not name.endswith(".py"):
             continue
+        # Hosted readers with declared scans get their full module names only when the table is built.
+        if active_root == ROOT and f"tools.{name[:-3]}" in TREE_READER_HOSTED_ONLY:
+            return {REGISTRY_TEST}
         if name.startswith("test_") and re.search(r"[\"']tools\." + re.escape(name[:-3]) + r"[\"'.]", registry):
             return {REGISTRY_TEST}
         changed = active_root / path

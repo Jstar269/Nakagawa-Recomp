@@ -14076,10 +14076,8 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
             (name, int(word, 16), operands, result) for name, word, operands, result in re.findall(
                 r'\{"([\w-]+)", 0x([0-9a-f]{8})u, (PF_\w+), (PF_\w+)\},', part)]
             for part in table[:table.index("};")].split("#else\n"))
-        nodes: list[dict[str, Any]] = []
-        json.loads((root / "tools" / "psp_oracle" / "manifest.json").read_text(encoding="utf-8"),
-                   object_hook=lambda node: (nodes.append(node), node)[1])
-        cls.rows = {node["id"]: node for node in nodes if str(node.get("id")).startswith("PSP-VFPU-PREFIX-00")}
+        manifest = json.loads((root / "tools" / "psp_oracle" / "manifest.json").read_text(encoding="utf-8"))
+        cls.rows = {test["id"]: test for test in manifest["tests"]}
 
     def test_route_and_log(self) -> None:
         for case, test_id, number in (("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", 293),
@@ -26214,7 +26212,7 @@ class At3StartsProbeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(
             encoding="utf-8")
-        self.plays = [(name, *(int(word, 0) if word != "A3C_NO_FACT" else -1 for word in words.split(", ")),
+        self.plays = [(name, [int(word, 0) if word != "A3C_NO_FACT" else -1 for word in words.split(", ")],
                        int(frames), int(loops), int(seek), int(decodes))
                       for name, words, frames, loops, seek, decodes in re.findall(
                           r'^    \{"([a-z0-9-]+)", \{(0x100[01], .+?)\}, (\d+), (-?\d+), (\d+), (\d+)\},$',
@@ -26231,7 +26229,8 @@ class At3StartsProbeTests(unittest.TestCase):
         self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["at3-starts"], 120)
 
     def test_every_track_fits_its_data_whichever_offset_counts(self) -> None:
-        for name, codec, frames, silent, _fact, offset, offset2, samples, start, end, buffer, _, _, decodes in self.plays:
+        for name, track, buffer, _, _, decodes in self.plays:
+            codec, frames, silent, _fact, offset, offset2, samples, start, end = track
             with self.subTest(cell=name):
                 per_frame, delay = (2048, 368) if codec == 0x1000 else (1024, 69)
                 self.assertEqual(silent, 0)
