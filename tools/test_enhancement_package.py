@@ -10107,6 +10107,24 @@ class TestAcePartsLoad(_AcePartsFixture):
     """ace_parts.load and its vblank_wait_skip transform (ENHANCEMENT_CONTRACT.md sections 9.8 and
     11.3.10)."""
 
+    def test_verified_ace_load_wait_stays_in_c(self) -> None:
+        address = f"0x{self.loader:08x}"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            for ace in (False, True):
+                with self.subTest(ace=ace):
+                    rc, output, files = self._codegen(
+                        tmp, f"ace-{ace}", self.package(ace=ace), self.symbols(),
+                        extra=("--backend=llvm",))
+                    self.assertEqual(rc, 0, output)
+                    manifest = json.loads(files["out_llvm.json"])
+                    if ace:
+                        self.assertIn({"address": address, "reason": "enhancement-package ace_parts site"},
+                                      manifest["fallbacks"])
+                        self.assertNotIn(address, manifest["lowered"])
+                    else:
+                        self.assertIn(address, manifest["lowered"])
+
     def test_llvm_keeps_update_boundary_function_in_c(self) -> None:
         pkg = self.package()
         # Keep the other executable rewrite outside the boundary function so that the

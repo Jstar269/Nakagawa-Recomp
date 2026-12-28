@@ -14561,10 +14561,7 @@ static void test_queue_case_not_built_twice(const char *root) {
     char disc[MAX_DISC_ID_LEN] = "";
     uint64_t taken = 0;
     int card = -1;
-    write_tree_file(root, "tools/analyze.py", "analyzer\n");
-    write_tree_file(root, "tools/analyze_cfg.py", "analyzer cfg\n");
-    write_tree_file(root, "tools/codegen.py", "codegen\n");
-    write_tree_file(root, "tools/title_codegen_plan.py", "planner\n");
+    write_translator_files(root, "\n");
     write_tree_file(root, "src/rt/runtime.c", "int runtime_fixture;\n");
     assert(nk_title_manifest_source_build_identity(root, &current));
     older = current;
@@ -57363,27 +57360,23 @@ static int run_player_state_test(int argc, char **argv) {
         /* #4179: Copy details names the renderer from this run's window_ready event, which a
            talkative game pushes out of the kept log. */
         {
-            enum { FLOOD_LINE = 4096, FLOOD_BLOCK = 256 * FLOOD_LINE };
-            static char flood[FLOOD_BLOCK];
             char report_text[PLAYER_ERROR_DETAILS_MAX + 4096];
-            memset(flood, 'x', sizeof(flood));
-            for (size_t end = FLOOD_LINE; end <= sizeof(flood); end += FLOOD_LINE) flood[end - 1u] = '\n';
             set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "9");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_LINES", "40000");
+            set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");
+            set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS",
+                                  "BOOT_EVENT phase=window_ready backend=vulkan t_ns=1");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_EVENTS", "70");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_BYTES", "41943040");
             assert(player_app_launch_game(rep, 0));
-            snprintf(hold_event_path, sizeof(hold_event_path), "%s", rep->boot_event_file_path);
+            assert(rep->launch_session.output_relay != NULL);
             rep->launch_time_ms = 52000;
             assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
-            FILE *talk = fopen(hold_event_path, "ab");
-            assert(talk != NULL);
-            assert(fwrite(flood, 1, sizeof(flood), talk) == sizeof(flood));
-            assert(fputs("BOOT_EVENT phase=window_ready backend=vulkan t_ns=1\n", talk) >= 0);
-            for (int i = 1; i <= 70; ++i) {
-                assert(fprintf(talk, "BOOT_EVENT phase=probe n=%d\n", i) > 0);
-            }
-            for (size_t sent = 0; sent <= NK_LAUNCH_RUN_LOG_MAX_BYTES; sent += sizeof(flood)) {
-                assert(fwrite(flood, 1, sizeof(flood), talk) == sizeof(flood));
-            }
-            assert(fclose(talk) == 0);
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_LINES", "");
+            set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
+            set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", "");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_EVENTS", "");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_BYTES", "");
             assert(player_app_monitor_game_session(rep, 53000));
             assert(strcmp(rep->last_error.error_code, "RUNTIME_ERROR_EXIT") == 0);
             assert(strcmp(rep->last_error.log_file_path, run_log_last) == 0);

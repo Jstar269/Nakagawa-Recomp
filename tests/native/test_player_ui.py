@@ -11510,7 +11510,7 @@ class NativePlayerUiTests(unittest.TestCase):
         b_held = ("PAD_EAST_HOLD", "WAIT_MS=1100", "PAD_EAST_UP", "WAIT_MS=50")
         ways = {"Esc": ("KEY_ESCAPE", "WAIT_MS=100"), "B": b_held,
                 "a tab": ("KEY_Q", "WAIT_MS=100"),
-                "a dropped file": (f"DROP_FILE={ROOT / 'README.md'}", "WAIT_MS=100"),
+                "a dropped file": (f"DROP_FILE={__file__}", "WAIT_MS=100"),
                 "the window": ("CLOSE", "WAIT_MS=100")}
         for name, leave in ways.items():
             with self.subTest(name):

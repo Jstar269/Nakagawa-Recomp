@@ -5482,7 +5482,8 @@ class TestSanitizedBringup(unittest.TestCase):
         nk_cli.validate_bringup_report(report)
 
     def test_saved_import_issues_follow_public_names_and_nids(self):
-        http_nid = int.from_bytes(hashlib.sha1(b"sceHttpInitCache").digest()[:4], "little")
+        # tools/nid_corpus.json names this import, but the runtime has no handler for it.
+        http_nid = int.from_bytes(hashlib.sha1(b"sceHttpGetProxy").digest()[:4], "little")
         http_imports = [("sceHttp", [http_nid])]
         other_imports = [("sceSynthetic", [0x12345678])]
         missing_http = f"HLE: unimplemented nid 0x{http_nid:08x} (unknown) (thread uid 0x1)\n"
@@ -5523,7 +5524,7 @@ class TestSanitizedBringup(unittest.TestCase):
                               report["preflight_checks"])
                 self.assertEqual(
                     report["unsupported_imports"],
-                    ([{"library": "sceHttp", "nid_name": "sceHttpInitCache"}] if imports else [])
+                    ([{"library": "sceHttp", "nid_name": "sceHttpGetProxy"}] if imports else [])
                     + ([{"library": "sceSynthetic", "nid_name": None}] if case == "mixed-analysis" else []),
                 )
                 self.assertNotIn("08800000", json.dumps(report))
