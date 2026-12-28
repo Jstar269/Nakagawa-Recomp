@@ -4211,6 +4211,31 @@ _register_campaign_probe(
     "at3-calls", "PSP-AT3-004", {case: (2 if case == "at3-calls-load" else 16) for case in AT3_CALLS_CASES},
 )
 
+# at3-starts (295, probe.c): #5634 and #5685, in run_at3_starts' order; k_a3s_plays' names and decode counts, then
+# k_a3s_fits' names.
+AT3_STARTS_PLAYS = (
+    ("w-f8-1024", 8), ("w-f8-0", 8), ("w-f4", 8), ("w-f12-1024-1208", 8), ("w-f12-1208-1024", 8),
+    ("w-f12-1024-1024", 8), ("w-f12-1024-2500", 8), ("w-f12-2500-1024", 8), ("w-f12-0-1208", 8),
+    ("w-f12-1024-0", 8), ("w-f12-500-1024", 8), ("w-f12-1024-500", 8), ("w-f16-1024-1208", 8), ("w-f8-500", 8),
+    ("w-none", 8), ("k-f8-1024", 2), ("k-f4", 2), ("k-f12-1024-1208", 2), ("k-f8-500", 2), ("l-f8-1024", 15),
+    ("l-f8-0", 15), ("l-f4", 15), ("l-f12-1024-1208", 15), ("l-f12-1208-1024", 15), ("s-f8-1024", 23),
+    ("s-f4-0", 23), ("s-f4-1024", 23), ("s-f12-1024", 23), ("s-f12-1208", 23), ("p-f8-2048", 7), ("p-f4", 7),
+    ("p-f12-2048-2232", 7), ("p-f12-2232-2048", 7), ("p-l-f8-2048", 12), ("p-l-f4", 12),
+    ("p-l-f12-2048-2232", 12),
+)
+AT3_STARTS_FITS = (
+    "f8-1024", "f8-0", "f4", "f12-1024-1208", "f12-1208-1024",
+    "f12-1024-2500", "f12-2500-1024", "f12-0-1208", "f12-1024-0", "p-f8-2048",
+    "p-f4", "p-f12-2048-2232", "p-f12-2232-2048",
+)
+_register_campaign_probe(
+    "at3-starts", "PSP-AT3-005",
+    {"at3-starts-load": 3, "at3-starts-ref": 7,
+     **{f"at3-starts-{play}-{part}": 16 for play, decodes in AT3_STARTS_PLAYS
+        for part in ("open", *(f"d{n:02d}" for n in range(decodes)))},
+     **{f"at3-starts-fit-{shape}": 7 for shape in AT3_STARTS_FITS}},
+)
+
 # audio-chan (223, probe.c): #6094, in run_audio_chan's order.
 AUDIO_CHAN_CASES = tuple(f"audio-chan-{cell}" for cell in ("free", "config", "volume", "len", "busy", "time", "end"))
 _register_campaign_probe("audio-chan", "PSP-HLE-AUDIO-CHAN-001", dict.fromkeys(AUDIO_CHAN_CASES, 16))

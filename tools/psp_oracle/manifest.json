@@ -9722,6 +9722,43 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-AT3-005",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 295: which samples an ATRAC track starts and loops with, for each shape of its fact chunk, on tracks built in RAM. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": [
+        "sceAtracGetAtracID",
+        "sceAtracSetData",
+        "sceAtracDecodeData",
+        "sceAtracAddStreamData",
+        "sceAtracGetStreamDataInfo",
+        "sceAtracGetRemainFrame",
+        "sceAtracGetNextSample",
+        "sceAtracGetNextDecodePosition",
+        "sceAtracGetSoundSample",
+        "sceAtracResetPlayPosition",
+        "sceAtracSetLoopNum",
+        "sceAtracGetLoopStatus",
+        "sceAtracReleaseAtracID"
+      ],
+      "diagnostic_case_ids": [
+        "at3-starts"
+      ],
+      "case_ids": [
+        "at3-starts-*"
+      ],
+      "invariant": "Synthetic ATRAC3 tracks whose every frame has a sound of its own; the place of each call's samples in a reference play is recorded, with the counts and state words, and none is asserted as a PSP result.",
+      "issues": [
+        5634,
+        5685
+      ],
+      "risk": "low; synthetic tracks and probe-owned buffers only, every loop bounded; the ATRAC3plus cells run only where the module loads",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-AT3-004",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",

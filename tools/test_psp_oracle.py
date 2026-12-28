@@ -4106,6 +4106,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-off"), "220")
         self.assertEqual(routes.get("sas-rest"), "221")
         self.assertEqual((routes.get("at3-calls"), routes.get("audio-chan")), ("222", "223"))
+        self.assertEqual(routes.get("at3-starts"), "295")
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
         self.assertEqual(routes.get("sas-voice"), "226")
 
@@ -24717,6 +24718,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-off", "PSP-SAS-007", "NOT_RUN"),
             ("sas-rest", "PSP-SAS-008", "NOT_RUN"),
             ("at3-calls", "PSP-AT3-004", "NOT_RUN"),
+            ("at3-starts", "PSP-AT3-005", "NOT_RUN"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "NOT_RUN"),
             ("sas-rev", "PSP-SAS-009", "NOT_RUN"),
             ("sas-rev-set", "PSP-SAS-010", "NOT_RUN"),
@@ -25356,6 +25358,41 @@ def _at3_synth_unit_model(tag: int, size: int) -> bytes:
     fields += [(value & 0x3F, 6) for value in lines]
     bits = "".join(format(value, f"0{width}b") for value, width in fields).ljust(size * 8, "0")
     return int(bits, 2).to_bytes(size, "big")
+
+
+class At3StartsProbeTests(unittest.TestCase):
+    """CASE=at3-starts (295, PSP-AT3-005) in probe.c: where a track starts for each shape of its fact chunk."""
+
+    def setUp(self) -> None:
+        self.probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(
+            encoding="utf-8")
+        self.plays = [(name, *(int(word, 0) if word != "A3C_NO_FACT" else -1 for word in words.split(", ")),
+                       int(frames), int(loops), int(seek), int(decodes))
+                      for name, words, frames, loops, seek, decodes in re.findall(
+                          r'^    \{"([a-z0-9-]+)", \{(0x100[01], .+?)\}, (\d+), (-?\d+), (\d+), (\d+)\},$',
+                          re.sub(r"\b(0x[0-9a-f]+|\d+)u\b", r"\1", self.probe), re.M)]
+
+    def test_the_registered_cells_are_the_probes(self) -> None:
+        self.assertEqual(tuple((play[0], play[-1]) for play in self.plays), parse_golden.AT3_STARTS_PLAYS)
+        fits = self.probe[self.probe.index("static const A3sFit k_a3s_fits[] = {"):]
+        self.assertEqual(tuple(re.findall(r'\{"([a-z0-9-]+)", 0x100[01]u', fits[:fits.index("};")])),
+                         parse_golden.AT3_STARTS_FITS)
+        stream = parse_campaign_probe_output(_campaign_stream("at3-starts"), "at3-starts")
+        self.assertTrue(stream.complete)
+        self.assertEqual(len(CAMPAIGN_PROBE_CASES["at3-starts"][0].semantic_cases), 433)
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["at3-starts"], 120)
+
+    def test_every_track_fits_its_data_whichever_offset_counts(self) -> None:
+        for name, codec, frames, silent, _fact, offset, offset2, samples, start, end, buffer, _, _, decodes in self.plays:
+            with self.subTest(cell=name):
+                per_frame, delay = (2048, 368) if codec == 0x1000 else (1024, 69)
+                self.assertEqual(silent, 0)
+                self.assertLessEqual(samples + max(offset, offset2, per_frame) + delay, frames * per_frame)
+                self.assertLessEqual(frames, 14 if codec == 0x1001 else 8)
+                self.assertTrue(buffer == 0 or 3 <= buffer < frames)
+                # A cell has room for the whole play, its loop included, and one call more.
+                if not name.startswith("k-"):
+                    self.assertGreaterEqual(decodes, (samples + (end - start + 1 if end else 0)) // per_frame + 2)
 
 
 @unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")
