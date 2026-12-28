@@ -1326,6 +1326,22 @@ class RunOffTheNamedCodeTests(unittest.TestCase):
             elf, 0x1000, [(0x1000, 0x1020)], {0x1000, 0x1008})
         self.assertEqual((insns, continuations), (set(range(0x1000, 0x1020, 4)), {}))
 
+    def test_entries_that_share_a_walk_keep_every_exit(self):
+        # Words that several entries reach are walked once, without an entry (#3462). That walk
+        # knows neither a branch that ended .text before it, nor that a transfer led to padding.
+        for name, named, start, owned, exits in (
+                ("a branch that ends .text", (*self.LEAF, JR_RA, 0, self.LOAD, bne(4, 0, 0x1018, 0x1000), 0),
+                 0x1014, True, {0x1018: 0x1020}),
+                ("a jump to the padding", (self.LOAD, b(0x1004, 0x1014), 0, JR_RA, 0, 0, 0),
+                 0x1000, False, {0x1018: 0x101C})):
+            with self.subTest(name):
+                elf = SectionedElf([*named, *self.LEAF], len(named))
+                ranges = [(0x1000, elf.end + (4 * len(self.LEAF) if owned else 0))]
+                args = elf, start, ranges, {start, elf.end} if owned else {start}
+                insns, labels, continuations = codegen.function_flow(*args, regions=codegen._Regions())
+                self.assertEqual(continuations, exits)
+                self.assertEqual((set(insns), labels, continuations), codegen.function_flow(*args))
+
     def test_a_line_that_runs_off_into_no_code_keeps_its_text(self):
         # The end of the segment, a data section, padding before either, or a body of nothing but
         # the padding that ends .text, which no function runs.
