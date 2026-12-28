@@ -47,6 +47,7 @@ from pathlib import Path, PurePosixPath
 
 try:  # pragma: no cover - the tests import both styles
     from . import pgf_writer
+    from .build_profile import put_in_place
 except ImportError:  # direct script execution
     # Python's embeddable distribution, which the release ZIP bundles for BUILD PACKAGE,
     # never puts the script's own folder on sys.path (its ._pth file wins), so add tools/
@@ -55,6 +56,7 @@ except ImportError:  # direct script execution
     if _TOOLS_DIR not in sys.path:
         sys.path.insert(0, _TOOLS_DIR)
     import pgf_writer  # type: ignore[no-redef]
+    from build_profile import put_in_place  # type: ignore[no-redef]
 
 CONVERTER_NAME = "ttf2pgf"
 CONVERTER_VERSION = "0.10.0"
@@ -3194,13 +3196,12 @@ def _main(argv: list[str]) -> int:
         return 2
 
     try:
-        args.output.write_bytes(conversion.image)
+        # Builds share these files. Make takes the font as done once its PGF is there, so the
+        # PGF comes last and each file appears whole.
         if args.manifest is not None:
-            args.manifest.write_bytes(manifest)
+            put_in_place(args.manifest, manifest)
+        put_in_place(args.output, conversion.image)
     except OSError as exc:
-        args.output.unlink(missing_ok=True)
-        if args.manifest is not None:
-            args.manifest.unlink(missing_ok=True)
         print(f"{CONVERTER_NAME}: cannot write output: {exc}", file=sys.stderr)
         return 1
     digest = hashlib.sha256(conversion.image).hexdigest()

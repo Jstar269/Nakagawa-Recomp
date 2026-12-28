@@ -50,6 +50,7 @@ from host_stubs import HST_SIMPLE_STUBS
 import codegen_llvm
 import compat_overrides
 import enhancement_package
+import timing_package
 import entry_frame_balance
 import miss_seeds
 from imports import ImportTableError, format_boundary
@@ -202,6 +203,10 @@ ENHANCEMENT_APPLIED: set[int] = set()
 # The verified address of the package's update_boundary (where one logic update
 # begins), or None. Gated sites count logic updates there.
 ENHANCEMENT_UPDATE_BOUNDARY: int | None = None
+# The stock interval k of a version 2 package this run planned at its own rate (contract section
+# 9.11): its gates run one update in k, counted by nk_enhancement_phase. None for a version 1
+# package, and for a version 2 one resolved through its version 1 form, whose output is version 1's.
+ENHANCEMENT_STOCK_INTERVAL: int | None = None
 # Verified executable data sites: (C guest address, stock bytes, rescaled bytes, id).
 ENHANCEMENT_DATA_PATCHES: list[tuple[str, bytes, bytes, str]] = []
 # Verified disc data files: (disc path, stock sha256, rewritten bytes, id).
@@ -335,16 +340,35 @@ def _scaled_store_line(rw: dict, stock_line: str) -> str:
             f"{stock.replace(stored, '_nk_bits')} }}")
 
 
-def _mapped_factor_stmt(mapping: str, cell: str, site_id: str, addr: int) -> str:
-    """Map a per-update factor just loaded into ``cell``. It is known only at run time:
-    inside (0, 1) it is mapped; outside it keeps its stock value, reported once per site.
-    Decay uses k / (1 + sqrt(1 - k)), equal to 1 - sqrt(1 - k) without its cancellation
-    for small k, in double and rounded once, as the lui path does; sqrtf is already exact."""
-    expr = {"decay": f"(float)((double){cell} / (1.0 + sqrt(1.0 - (double){cell})))",
-            "retention": f"sqrtf({cell})"}[mapping]
+def _mapped_factor_stmt(mapping: str, cell: str, site_id: str, addr: int, root: int = 2) -> str:
+    """Map a per-update factor just loaded into ``cell`` to its ``root``-th root's form. It is known
+    only at run time: inside (0, 1) it is mapped; outside it keeps its stock value, reported once
+    per site. Decay uses k / (1 + sqrt(1 - k)), equal to 1 - sqrt(1 - k) without its cancellation
+    for small k, in double and rounded once, as the lui path does; sqrtf is already exact. A root
+    of 4 or 8 repeats the square root in double, which every host rounds alike; any other root
+    goes through the C library, whose last bit may differ between hosts (contract section 9.11)."""
+    if root == 2:
+        expr = {"decay": f"(float)((double){cell} / (1.0 + sqrt(1.0 - (double){cell})))",
+                "retention": f"sqrtf({cell})"}[mapping]
+    elif root in (4, 8):
+        expr = f"(double){cell}"
+        for _ in range(root.bit_length() - 1):
+            expr = f"nk_enh_decay2({expr})" if mapping == "decay" else f"sqrt({expr})"
+        expr = f"(float){expr}"
+    else:
+        expr = {"decay": f"(float)-expm1(log1p(-(double){cell}) / {root}.0)",
+                "retention": f"(float)pow((double){cell}, 1.0 / {root}.0)"}[mapping]
     return (f"if ({cell} > 0.0f && {cell} < 1.0f) {{ {cell} = {expr}; }} "
             f"else {{ static int nk_kept; "
             f'nk_enhancement_factor_kept(&nk_kept, "{site_id}", 0x{addr:08x}u, {cell}); }}')
+
+
+def _gate_expr(rw: dict) -> str:
+    """Whether a gated site runs in this update: a version 1 gate on every other update, a version 2
+    gate on the one update in k its phase names (contract section 9.11)."""
+    if "period" not in rw:
+        return "nk_enhancement_gate_30hz()"
+    return f"nk_enhancement_phase == {rw['phase']}u"
 
 
 def _guest_word_read(var: str, address: str, addr: int, lle_cpu: bool) -> str:
@@ -425,10 +449,16 @@ def _launch_from_rest_lines(rw: dict, addr: int, lle_cpu: bool, ready: str) -> t
     return before, after
 
 
+def _float_cell(rw: dict) -> str:
+    """The FPR or VFPU register a one-register float rewrite changes."""
+    return f"s->f[{rw['reg']}]" if "reg" in rw else f"s->v[{vreg_indices(rw['vreg'], 1)[0]}]"
+
+
 def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: str, addr: int,
-                   lle_cpu: bool = False) -> str:
+                   lle_cpu: bool = False, split_lines: tuple[str, ...] = ()) -> str:
     """Both forms of one rewritten site: the stock statement runs unless the
-    experimental toggle is on at run time (nk_enhancement_on())."""
+    experimental toggle is on at run time (nk_enhancement_on()). ``split_lines`` are the emitted
+    lines of a ``split`` rewrite's words, one per update of a block."""
     kind = rw["kind"]
     if kind == "word":
         if word_line is None:
@@ -446,9 +476,28 @@ def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: st
         enh = (f"{{ uint32_t _nk_count = s->r[{rw['reg']}]; {word_line.strip()} "
                f"if ({odd}) {{ s->r[{rw['rt']}] = 0u; }} }}")
     elif kind == "gate":
-        enh = f"if (nk_enhancement_gate_30hz()) {{ {stock_line.strip()} }}"
+        enh = f"if ({_gate_expr(rw)}) {{ {stock_line.strip()} }}"
+    elif kind == "split":
+        # Version 2: the updates of a block add their own share of the stock step.
+        arms = [f"if (nk_enhancement_phase == {phase}u) {{ {line.strip()} }}"
+                for phase, line in enumerate(split_lines[:-1])]
+        enh = " else ".join([*arms, f"{{ {split_lines[-1].strip()} }}"])
+    elif kind == "set_gpr":
+        enh = f"{stock_line.strip()} s->r[{rw['reg']}] = 0x{rw['value']:08x}u;"
+    elif kind == "scale_int_reg" and "factor" in rw:
+        cell = f"s->r[{rw['reg']}]"
+        enh = f"{stock_line.strip()} {cell} = {cell} * {rw['factor']}u + {rw['add']}u;"
     elif kind == "scale_int_reg":
         enh = f"{stock_line.strip()} s->r[{rw['reg']}] <<= 1;"
+    elif kind in ("scale_f_reg", "scale_v_reg") and "add" in rw:
+        cell = _float_cell(rw)
+        enh = f"{stock_line.strip()} {cell} = (float)((double){cell} * {rw['factor']}.0 + {rw['add']}.0);"
+    elif kind in ("div_f_reg", "div_v_reg"):
+        enh = f"{stock_line.strip()} {_float_cell(rw)} /= {rw['divisor']}.0f;"
+    elif kind == "div_f_addend":
+        r = rw["reg"]
+        enh = (f"{{ float _nk_keep = s->f[{r}]; s->f[{r}] /= {rw['divisor']}.0f; "
+               f"{stock_line.strip()} s->f[{r}] = _nk_keep; }}")
     elif kind == "scale_int_args":
         enh = " ".join([stock_line.strip()] + [f"s->r[{r}] <<= 1;" for r in rw["regs"]])
     elif kind == "scale_f_reg":
@@ -456,14 +505,14 @@ def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: st
         enh = f"{stock_line.strip()} {_scale_stmt(cell, rw['factor'])}"
     elif kind == "map_f_reg":
         cell = f"s->f[{rw['reg']}]"
-        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], cell, site_id, addr)}"
+        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], cell, site_id, addr, rw.get('root', 2))}"
     elif kind == "scale_v_reg":
         v = vreg_indices(rw["vreg"], 1)[0]
         cell = f"s->v[{v}]"
         enh = f"{stock_line.strip()} {_scale_stmt(cell, rw['factor'])}"
     elif kind == "map_v_reg":
         v = vreg_indices(rw["vreg"], 1)[0]
-        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], f's->v[{v}]', site_id, addr)}"
+        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], f's->v[{v}]', site_id, addr, rw.get('root', 2))}"
     elif kind == "scale_vq_reg":
         scaled = " ".join(_scale_stmt(f"s->v[{v}]", rw["factor"]) for v in vreg_indices(rw["vreg"], 4))
         enh = f"{stock_line.strip()} {scaled}"
@@ -763,9 +812,10 @@ def build_entry_catalog(analyzed, ranges, profile=None, elf=None):
     a wrong or stale declaration stops the build rather than silently emitting a
     resume body whose owner does not match.
     """
+    spans = span_index(ranges)
     catalog = {
         addr: EntryInfo(addr, True, False, None, frozenset({"analyzer"}))
-        for addr in analyzed if in_ranges(addr, ranges)
+        for addr in analyzed if in_ranges(addr, spans)
     }
     if profile not in (None, "none", "hst"):
         raise ValueError(f"unknown codegen profile: {profile}")
@@ -1560,6 +1610,10 @@ def write_funcs_header(path, emitted, resume_owners=None, runtime_modules=(), re
             f.write("extern uint32_t nk_enhancement_updates;\n")
             f.write("static inline int nk_enhancement_gate_30hz(void) "
                     "{ return (nk_enhancement_updates & 1u) == 0u; }\n")
+            if ENHANCEMENT_STOCK_INTERVAL is not None:
+                # A version 2 package: the update's place in its block of k, 0 to k - 1.
+                f.write("extern uint32_t nk_enhancement_phase;\n")
+                f.write("static inline double nk_enh_decay2(double k) { return k / (1.0 + sqrt(1.0 - k)); }\n")
             f.write("void nk_enhancement_factor_kept(int *reported, const char *site, uint32_t pc, "
                     "float value);\n")
             if ENHANCEMENT_PHASE_STEPS:
@@ -3196,28 +3250,47 @@ def _vrndi_single_stmt(addr, w):
     """vrndi.s: one draw of the VFPU random unit (issue #326).
 
     The step is sr_vfpu_rnd_step (src/rt/recomp.h), the rule a PSP-3000 measured for
-    vrndi.s under identity S/T/D prefixes (PSP-HLE-ISSUES-001). A pending prefix is
-    unmeasured, so it stops the run with no state change, as sr_vfpu_interp refuses it.
+    vrndi.s under identity S/T/D prefixes (PSP-HLE-ISSUES-001). A pending prefix
+    takes the interpreter route (PSP-VFPU-PREFIX-002).
     """
     d0 = vreg_indices(w & 0x7F, 1)[0]
     return _vfpu_forms_stmt(
         addr, w, "vrndi.s", f"s->vi[{d0}]=sr_vfpu_rnd_step(&s->vfpuCtrl[8]);")
 
-def _vfpu_forms_stmt(addr, w, what, body):
-    """A form recorded under identity prefixes only (issue #326).
+_VFPU_PREFIX_PENDING = "s->vfpuCtrl[0]!=0xe4u || s->vfpuCtrl[1]!=0xe4u || s->vfpuCtrl[2]!=0u"
+
+
+def _vfpu_prefix_stop(addr, w, what, cond=_VFPU_PREFIX_PENDING):
+    """Stop by name, with no state change, when `cond` finds a prefix no PSP record covers.
+
+    sr_vfpu_interp refuses the same prefixes on the same form."""
+    return (f"if ({cond}) {{ s->pc={G(addr)}; "
+            f"fprintf(stderr, \"VFPU_UNSUPPORTED: pc=0x{addr:08x} word=0x{w:08x} issue=326\\n\"); "
+            f"sr_unimplemented({G(addr)}, \"VFPU {what} under a prefix is unmeasured; issue #326\"); "
+            "sr_end(s, 0u, 0); return; } ")
+
+
+def _vfpu_prefix_route(addr, w, body, cond=_VFPU_PREFIX_PENDING):
+    """`body`, or sr_vfpu_prefixed (src/rt/recomp.h) when `cond` finds a pending prefix: the
+    measured rules (PSP-VFPU-PREFIX-002, issue #326) are the single-step interpreter's, and what
+    it refuses stops the run by name."""
+    return (f"{{ if ({cond}) {{ s->pc={G(addr)}; if (sr_vfpu_prefixed(s,0x{w:08x}u) == SR_VFPU_OTHER) {{ "
+            f"fprintf(stderr, \"VFPU_UNSUPPORTED: pc=0x{addr:08x} word=0x{w:08x} issue=326\\n\"); "
+            f"sr_unimplemented({G(addr)}, \"VFPU form under a prefix is unmeasured; issue #326\"); "
+            f"sr_end(s, 0u, 0); return; }} }} else {{ {body} }} }}")
+
+
+def _vfpu_forms_stmt(addr, w, what, body, cond=_VFPU_PREFIX_PENDING):
+    """A form whose helper models some prefixes only (issue #326): `cond` finds the others.
 
     vh2f.s/.p, vuc2i.s, vsocp.s/.p, vwbn.s and vrndf1.s/vrndf2.s were measured on a
     PSP-3000 (2026-10-28, PSP-VFPU-FORMS-001), and vdet, vsbn.s and vuc2i with .q size bits
-    come from pspautotests e37443a6 words recorded on a PSP, all under identity S/T/D
-    prefixes only; the rules are the recomp.h helpers sr_vfpu_interp also calls. A pending
-    prefix is unrecorded, so it stops the run with no state change, as sr_vfpu_interp
-    refuses it. None of these forms writes VFPU_CC.
+    come from pspautotests e37443a6 words recorded on a PSP; the rules are the recomp.h
+    helpers sr_vfpu_interp also calls. By default every pending prefix goes to the
+    interpreter; a form that takes some consumes them in its body. None of these forms writes
+    VFPU_CC.
     """
-    return ("{ if (s->vfpuCtrl[0]!=0xe4u || s->vfpuCtrl[1]!=0xe4u || s->vfpuCtrl[2]!=0u) { "
-            f"s->pc={G(addr)}; "
-            f"fprintf(stderr, \"VFPU_UNSUPPORTED: pc=0x{addr:08x} word=0x{w:08x} issue=326\\n\"); "
-            f"sr_unimplemented({G(addr)}, \"VFPU {what} under a prefix is unmeasured; issue #326\"); "
-            "sr_end(s, 0u, 0); return; } " + body + " }")
+    return _vfpu_prefix_route(addr, w, body, cond)
 
 
 def _vfpu_forms_effect(addr, w, jump, sel, n):
@@ -3232,8 +3305,11 @@ def _vfpu_forms_effect(addr, w, jump, sel, n):
 def _vfpu_form_vwbn(addr, w):
     d0 = vreg_indices(w & 0x7F, 1)[0]
     s0 = vreg_indices((w >> 8) & 0x7F, 1)[0]
+    # A negate of lane 0 flips the source's sign bit first (PSP-VFPU-FORMS-001).
     return _vfpu_forms_stmt(addr, w, "vwbn.s",
-                            f"s->vi[{d0}]=sr_vfpu_wbn(s->vi[{s0}],{(w >> 16) & 0xFF}u);")
+                            f"s->vi[{d0}]=sr_vfpu_wbn(s->vi[{s0}]^(((s->vfpuCtrl[0]>>16)&1u)<<31),"
+                            f"{(w >> 16) & 0xFF}u);{_EAT}",
+                            "(s->vfpuCtrl[0]&0x1103u) || s->vfpuCtrl[1]!=0xe4u || s->vfpuCtrl[2]!=0u")
 
 
 def _vfpu_form_vrndf(addr, w):
@@ -3247,10 +3323,20 @@ def _vfpu_form_vh2f(addr, w):
     n = vec_size(w)
     vd, vs = w & 0x7F, (w >> 8) & 0x7F
     si, di = vreg_indices(vs, n), vreg_indices(vd, 2 * n)
-    reads = " ".join(f"uint32_t _s{i}=s->vi[{si[i]}];" for i in range(n))
-    writes = " ".join(f"s->vi[{di[2 * i]}]=sr_vfpu_h2f(_s{i}&0xFFFFu); "
-                      f"s->vi[{di[2 * i + 1]}]=sr_vfpu_h2f(_s{i}>>16);" for i in range(n))
-    return _vfpu_forms_stmt(addr, w, f"vh2f.{'sp'[n - 1]}", f"{reads} {writes}")
+    calc = " ".join(f"_d[{2 * i}]=sr_vfpu_h2f(_x[{i}]&0xFFFFu); "
+                    f"_d[{2 * i + 1}]=sr_vfpu_h2f(_x[{i}]>>16);" for i in range(n))
+    return "{ " + _vfpu_raw_unpack(si, di, calc) + " }"
+
+
+def _vfpu_raw_unpack(si, di, calc):
+    """Words _x[] read under the S prefix, `calc` to _d[], written under the D prefix.
+
+    vh2f, vuc2i.s and vus2i: S acts on the raw source words, T changes nothing and D
+    saturates each result word as a float (pspautotests 49ed32cd tests/cpu/vfpu
+    prefix_unpack.expected and prefix_consume.expected, recorded on a PSP)."""
+    return (f"float _s[4],_o[4]; uint32_t _x[4],_d[4]; "
+            f"sr_vread(_s,s,{_arr(si)},{len(si)},s->vfpuCtrl[0]); memcpy(_x,_s,{4 * len(si)}); {calc} "
+            f"memcpy(_o,_d,{4 * len(di)}); sr_vwrite(s,{_arr(di)},_o,{len(di)},s->vfpuCtrl[2]);{_EAT}")
 
 
 VUS2I_T_C000_C200 = 0xD03A8008
@@ -3265,20 +3351,22 @@ def _vfpu_form_vus2i(addr, w):
     n = min(size, 2)
     vd, vs = w & 0x7F, (w >> 8) & 0x7F
     si, di = vreg_indices(vs, n), vreg_indices(vd, 2 * n)
-    reads = " ".join(f"uint32_t _s{i}=s->vi[{si[i]}];" for i in range(n))
-    writes = " ".join(f"s->vi[{di[2 * i]}]=sr_vfpu_us2i(_s{i}); "
-                      f"s->vi[{di[2 * i + 1]}]=sr_vfpu_us2i(_s{i}>>16);" for i in range(n))
-    return _vfpu_forms_stmt(addr, w, f"vus2i.{'spt'[size - 1]}", f"{reads} {writes}")
+    calc = " ".join(f"_d[{2 * i}]=sr_vfpu_us2i(_x[{i}]); "
+                    f"_d[{2 * i + 1}]=sr_vfpu_us2i(_x[{i}]>>16);" for i in range(n))
+    return _vfpu_forms_stmt(addr, w, f"vus2i.{'spt'[size - 1]}", _vfpu_raw_unpack(si, di, calc),
+                            _VFPU_PREFIX_PENDING if size == 3
+                            else f"sr_vfpu_unpack_unrecorded(s->vfpuCtrl[0],{n})")
 
 
 def _vfpu_form_vuc2i(addr, w):
     if not _byte_unpack_source_ok(w):
         return None
     vd, vs = w & 0x7F, (w >> 8) & 0x7F
-    s0, di = vreg_indices(vs, 1)[0], vreg_indices(vd, 4)
-    writes = " ".join(f"s->vi[{di[i]}]=sr_vfpu_uc2i(_s>>{8 * i});" for i in range(4))
-    return _vfpu_forms_stmt(addr, w, f"vuc2i.{'sq'[vec_size(w) == 4]}",
-                            f"uint32_t _s=s->vi[{s0}]; {writes}")
+    si, di = vreg_indices(vs, 1), vreg_indices(vd, 4)
+    single = vec_size(w) == 1
+    calc = " ".join(f"_d[{i}]=sr_vfpu_uc2i(_x[0]>>{8 * i});" for i in range(4))
+    return _vfpu_forms_stmt(addr, w, f"vuc2i.{'qs'[single]}", _vfpu_raw_unpack(si, di, calc),
+                            "sr_vfpu_unpack_unrecorded(s->vfpuCtrl[0],1)" if single else _VFPU_PREFIX_PENDING)
 
 
 def _vfpu_form_vsocp(addr, w):
@@ -3289,7 +3377,9 @@ def _vfpu_form_vsocp(addr, w):
     calc = " ".join(f"sr_vfpu_socp(_x[{i}],&_d[{2 * i}]);" for i in range(n))
     writes = " ".join(f"s->vi[{di[i]}]=_d[{i}];" for i in range(2 * n))
     return _vfpu_forms_stmt(addr, w, f"vsocp.{'sp'[n - 1]}",
-                            f"uint32_t _x[2],_d[4]; {reads} {calc} {writes}")
+                            f"uint32_t _x[2],_d[4]; {reads} {calc} {writes}{_EAT}",
+                            # A negate and a swizzle in S change nothing (PSP-VFPU-FORMS-001).
+                            "(s->vfpuCtrl[0]&0xff00u) || s->vfpuCtrl[1]!=0xe4u || s->vfpuCtrl[2]!=0u")
 
 
 _VFPU_SPECIAL_FORM_TABLE: dict[tuple[int, int | None, int], Any] = {
@@ -3341,8 +3431,8 @@ _VCRSP_TERMS = (
 )
 
 
-def _vf_chain(terms):
-    sa = ",".join(f"{'-' if sign < 0 else ''}_s[{i}]" for sign, i, _ in terms)
+def _vf_chain(terms, s_lanes=("_s[0]", "_s[1]", "_s[2]", "_s[3]")):
+    sa = ",".join(f"{'-' if sign < 0 else ''}{s_lanes[i]}" for sign, i, _ in terms)
     sb = ",".join(f"_t[{j}]" for _, _, j in terms)
     return f"sr_vfpu_sop((const float[]){{{sa}}},(const float[]){{{sb}}},{len(terms)})"
 
@@ -3474,11 +3564,17 @@ def _vfpu4_vcmov_lane_bits(n, imm3, tf):
             f"if (((s->vfpuCtrl[3] >> _i) & 1u) == {1 - tf}u) _d[_i]=_s[_i]; ")
 
 
+def _vfpu4_vcmov_clear_bit(n, imm3, tf):
+    # Condition 7 is always clear, whatever VFPU_CC holds: vcmovt never moves and vcmovf always
+    # does (PSP-VFPU-UNMODELED-001; pspautotests 49ed32cd tests/cpu/vfpu/undefined.expected).
+    return f"for(int _i=0;_i<{n};_i++) _d[_i]=_s[_i]; " if tf else ""
+
+
 _VFPU4_VCMOV_IMM_FORMS = {
     0: _vfpu4_vcmov_control_bit, 1: _vfpu4_vcmov_control_bit,
     2: _vfpu4_vcmov_control_bit, 3: _vfpu4_vcmov_control_bit,
     4: _vfpu4_vcmov_control_bit, 5: _vfpu4_vcmov_control_bit,
-    6: _vfpu4_vcmov_lane_bits,
+    6: _vfpu4_vcmov_lane_bits, 7: _vfpu4_vcmov_clear_bit,
 }
 
 # vocp
@@ -3506,6 +3602,7 @@ def _vfpu4_vocp_direct(addr, w, options, delay_branch_pc):
             f"sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]|0xF0000u); "
             f"sr_vread(_t,s,{_arr(si)},{n},(s->vfpuCtrl[1]&~0xFFu)|0x55u|0xF000u); "
             f"for(int _i=0;_i<{n};_i++) _d[_i]=isnan(_s[_i])?sr_vfpu_from_bits(0x7f800001u):_t[_i]+_s[_i]; "
+            f"sr_vfpu_zero_outside(_d,{n},s->vfpuCtrl[0],0xe4u); "
             + _nanv(addr, "vocp.s", vd, "_d", n, "_s", n, "_t", n,
                     options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
@@ -3546,6 +3643,7 @@ def _vfpu4_vs2i(addr, w, options, delay_branch_pc):
         oz_n = 4
     num_src = sz_n
     lines = [
+        _vfpu_prefix_stop(addr, w, "vs2i", f"sr_vfpu_unpack_unrecorded(s->vfpuCtrl[0],{num_src})"),
         f"uint32_t _s[4], _d[4] = {{0}};",
         f"sr_vread((float*)_s, s, {_arr(si[:num_src])}, {num_src}, s->vfpuCtrl[0]);",
     ]
@@ -3578,10 +3676,18 @@ def _vfpu4_vi2c(addr, w, options, delay_branch_pc):
     return "{ " + " ".join(lines) + " }", None, 0
 
 
+def _vfpu_pair_pack_stop(addr, w, n):
+    """vi2us and vi2s of a pair refuse a swizzle that leaves it: it replays an earlier word of the
+    prefix unit, as on the unpacks (PSP-VFPU-PREFIX-002, vi2us.p and vi2s.p)."""
+    return "" if n > 2 else _vfpu_prefix_stop(
+        addr, w, "vi2us/vi2s", "sr_vfpu_unpack_unrecorded(s->vfpuCtrl[0],2)")
+
+
 def _vfpu4_vi2us(addr, w, options, delay_branch_pc):
     vd, vs = w & 0x7F, (w >> 8) & 0x7F
     n = vec_size(w)
-    lines = ["int32_t _s[4]; uint32_t _d[2] = {0};",
+    lines = [_vfpu_pair_pack_stop(addr, w, n),
+             "int32_t _s[4]; uint32_t _d[2] = {0};",
              f"sr_vread((float*)_s, s, {_arr(vreg_indices(vs, 4))}, 4, s->vfpuCtrl[0]);",
              f"int _elems = ({n} + 1) / 2;",
              "for (int _i = 0; _i < _elems; _i++) {",
@@ -3600,7 +3706,8 @@ def _vfpu4_vi2us(addr, w, options, delay_branch_pc):
 def _vfpu4_vi2s(addr, w, options, delay_branch_pc):
     vd, vs = w & 0x7F, (w >> 8) & 0x7F
     n = vec_size(w)
-    lines = ["int32_t _s[4]; uint32_t _d[2] = {0};",
+    lines = [_vfpu_pair_pack_stop(addr, w, n),
+             "int32_t _s[4]; uint32_t _d[2] = {0};",
              f"sr_vread((float*)_s, s, {_arr(vreg_indices(vs, 4))}, 4, s->vfpuCtrl[0]);",
              f"int _elems = ({n} + 1) / 2;",
              "for (int _i = 0; _i < _elems; _i++) {",
@@ -3670,13 +3777,18 @@ def _vfpu4_vv2op_basic(addr, w, options, delay_branch_pc):
     n = vec_size(w)
     di, si = vreg_indices(vd, n), vreg_indices(vs, n)
     optype = (w >> 16) & 0x1F
-    per = {0: "_s[_i]", 1: "fabsf(_s[_i])", 2: "-_s[_i]",
+    per = {0: "_s[_i]", 1: "_s[_i]", 2: "_s[_i]",
            4: "(_s[_i]<=0.0f?0.0f:(_s[_i]>1.0f?1.0f:_s[_i]))",
            5: "(_s[_i]<-1.0f?-1.0f:(_s[_i]>1.0f?1.0f:_s[_i]))"}[optype]
-    body = (f"float _s[4],_d[4]; sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
+    # vabs and vneg set a prefix bit of their own, and vsat1's own [-1:1] replaces the D
+    # prefix's saturation (pspautotests 49ed32cd tests/cpu/vfpu/prefix_consume.expected).
+    sprefix = {1: "sr_vfpu_abs_prefix(s->vfpuCtrl[0])",
+               2: "sr_vfpu_neg_prefix(s->vfpuCtrl[0])"}.get(optype, "s->vfpuCtrl[0]")
+    dprefix = "s->vfpuCtrl[2]&0xf00u" if optype == 5 else "s->vfpuCtrl[2]"
+    body = (f"float _s[4],_d[4]; sr_vread(_s,s,{_arr(si)},{n},{sprefix}); "
             f"for(int _i=0;_i<{n};_i++) _d[_i]={per}; "
             + _nanv(addr, "vv2op.s", vd, "_d", n, "_s", n, options=options)
-            + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
+            + f"sr_vwrite(s,{_arr(di)},_d,{n},{dprefix});{_EAT}")
     return "{ " + body + " }", None, 0
 
 
@@ -3696,11 +3808,16 @@ def _vfpu4_vv2op_transcendental(addr, w, options, delay_branch_pc):
     n = vec_size(w)
     di, si = vreg_indices(vd, n), vreg_indices(vs, n)
     optype = (w >> 16) & 0x1F
-    body = (f"float _s[4],_d[4]; sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
+    # The prefixes reach the last lane only (sr_vfpu_last_lane_read, src/rt/recomp.h). vnrcp,
+    # vnsin, vrexp2 and vnasin set the S negate bit themselves, so the user's changes nothing.
+    # The prefix rule is INFERRED for vnsin and vnasin.
+    sprefix = "s->vfpuCtrl[0]&~0x10000u" if optype in (24, 26, 28, 31) else "s->vfpuCtrl[0]"
+    body = (f"float _s[4],_d[4]; sr_vfpu_last_lane_read(_s,s,{_arr(si)},{n},{sprefix}); "
             f"for(int _i=0;_i<{n};_i++) _d[_i]={trans[optype]}; "
+            f"sr_vfpu_last_lane_zero(_d,{n},s->vfpuCtrl[0],0xe4u); "
             + _nanv(addr, _TRANS_NAME[optype], vd, "_d", n, "_s", n,
                     options=options)
-            + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
+            + f"sr_vfpu_last_lane_write(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
 
 
@@ -3709,8 +3826,7 @@ def _vfpu4_vv2op_constant(addr, w, options, delay_branch_pc):
     n = vec_size(w)
     di = vreg_indices(vd, n)
     optype = (w >> 16) & 0x1F
-    val = "0.0f" if optype == 6 else "1.0f"
-    body = (f"float _d[4]; for(int _i=0;_i<{n};_i++) _d[_i]={val}; "
+    body = (f"float _d[4]; sr_vfpu_const_read(_d,s,{n},{'0x0u' if optype == 6 else '0x55u'},s->vfpuCtrl[0]); "
             f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
 
@@ -3719,10 +3835,9 @@ def _vfpu4_vv2op_identity(addr, w, options, delay_branch_pc):
     vd = w & 0x7F
     n = vec_size(w)
     di = vreg_indices(vd, n)
-    offmask = 3 if n >= 3 else 1
-    off = vd & offmask
-    vals = ",".join("1.0f" if i == off else "0.0f" for i in range(n))
-    body = f"float _d[4]={{{vals}}}; sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}"
+    one = 1 << 2 * (vd & (3 if n >= 3 else 1))
+    body = (f"float _d[4]; sr_vfpu_const_read(_d,s,{n},0x{one:x}u,s->vfpuCtrl[0]); "
+            f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
 
 
@@ -3961,8 +4076,8 @@ def _vfpu3_sign_compare(addr, w, options, delay_branch_pc):
     # are the VFPU4 vcmov (jump 0x15) handled above. The flagship's quaternion slerp uses
     # vsge to build its sign term (2 * (dot >= 0) - 1), and the wrong decode multiplied its
     # dot product by stale scratch lanes, which is the one-frame skinned-model corruption
-    # of issue #69. vsge and vslt treat a NaN operand as unordered and write 0.0 (a
-    # denormal operand of theirs is UNMEASURED and keeps the host float compare). vscmp
+    # of issue #69. vsge and vslt treat a NaN operand as unordered and write 0.0, and a
+    # denormal one as a zero (PSP-VFPU-PREFIX-002). vscmp
     # compares raw words: a PSP-3000 orders each lane by sign and magnitude of the bit
     # patterns after flushing a denormal to a zero of its sign, so +0 equals -0, NaN vs
     # 1.5 writes +1.0, 1.5 vs NaN writes -1.0, -NaN vs 1.5 writes -1.0, NaNs order
@@ -3977,8 +4092,8 @@ def _vfpu3_sign_compare(addr, w, options, delay_branch_pc):
                 "if((_bb&0x7f800000u)==0u) _bb&=0x80000000u; "
                 f"int64_t _ka=(_ab>>31)?-{mag_a}:{mag_a},_kb=(_bb>>31)?-{mag_b}:{mag_b}; "
                 "_d[_i]=(_ka<_kb)?-1.0f:((_ka>_kb)?1.0f:0.0f); }"),
-            6: "_d[_i]=(_a[_i]>=_b[_i])?1.0f:0.0f;",
-            7: "_d[_i]=(_a[_i]<_b[_i])?1.0f:0.0f;"}[sub]
+            6: "_d[_i]=(sr_vfpu_daz(_a[_i])>=sr_vfpu_daz(_b[_i]))?1.0f:0.0f;",
+            7: "_d[_i]=(sr_vfpu_daz(_a[_i])<sr_vfpu_daz(_b[_i]))?1.0f:0.0f;"}[sub]
     body = (f"float _a[4],_b[4],_d[4]; sr_vread(_a,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
             f"sr_vread(_b,s,{_arr(ti)},{n},s->vfpuCtrl[1]); "
             f"for(int _i=0;_i<{n};_i++) {expr} "
@@ -4002,6 +4117,10 @@ def _vfpu_matrix_control_effect(addr, w, options, delay_branch_pc):
     return handler(addr, w, options, delay_branch_pc)
 
 
+# Only the constant matrices can ignore T at every width.
+_VFPU_MATRIX_PREFIX = "s->vfpuCtrl[0]!=0xe4u || s->vfpuCtrl[2]!=0u"
+
+
 def _vfpu_matrix_identity(addr, w, options, delay_branch_pc):
     vd = w & 0x7F
     side = vec_size(w)
@@ -4010,21 +4129,21 @@ def _vfpu_matrix_identity(addr, w, options, delay_branch_pc):
         for i in range(side):
             val = "1.0f" if i == j else "0.0f"
             writes.append(f"s->v[{mreg_index(vd, side, j, i)}]={val};")
-    return "{ " + " ".join(writes) + _EAT + " }", None, 0
+    return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT, _VFPU_MATRIX_PREFIX), None, 0
 
 
 def _vfpu_matrix_zero(addr, w, options, delay_branch_pc):
     vd, side = w & 0x7F, vec_size(w)
     writes = [f"s->v[{mreg_index(vd, side, j, i)}]=0.0f;"
               for j in range(side) for i in range(side)]
-    return "{ " + " ".join(writes) + _EAT + " }", None, 0
+    return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT, _VFPU_MATRIX_PREFIX), None, 0
 
 
 def _vfpu_matrix_one(addr, w, options, delay_branch_pc):
     vd, side = w & 0x7F, vec_size(w)
     writes = [f"s->v[{mreg_index(vd, side, j, i)}]=1.0f;"
               for j in range(side) for i in range(side)]
-    return "{ " + " ".join(writes) + _EAT + " }", None, 0
+    return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT, _VFPU_MATRIX_PREFIX), None, 0
 
 
 def _vfpu_matrix_move(addr, w, options, delay_branch_pc):
@@ -4035,28 +4154,32 @@ def _vfpu_matrix_move(addr, w, options, delay_branch_pc):
             writes.append(f"s->v[{mreg_index(vd, side, col, row)}] = s->v[{mreg_index(vs, side, col, row)}];")
     last_row_vs = [mreg_index(vs, side, col, side - 1) for col in range(side)]
     last_row_vd = [mreg_index(vd, side, col, side - 1) for col in range(side)]
-    writes.append(f"float _s[4]; sr_vread(_s, s, {_arr(last_row_vs)}, {side}, s->vfpuCtrl[0]);")
-    writes.append(f"sr_vwrite(s, {_arr(last_row_vd)}, _s, {side}, s->vfpuCtrl[2]);")
-    return "{ " + " ".join(writes) + _EAT + " }", None, 0
+    writes.append(f"float _s[4]; sr_vread(_s, s, {_arr(last_row_vs)}, {side}, 0xe4u);")
+    writes.append(f"sr_vwrite(s, {_arr(last_row_vd)}, _s, {side}, 0u);")
+    return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT), None, 0
 
 
 def _vfpu_matrix_scale(addr, w, options, delay_branch_pc):
-    vd, vs = w & 0x7F, (w >> 8) & 0x7F
-    which, side = (w >> 16) & 0xF, vec_size(w)
-    scalar_vidx = vreg_indices(which & 7, 1)[0]
+    return _vmscl_effect(addr, w, vreg_indices((w >> 16) & 7, 1)[0], options)
+
+
+def _vmscl_effect(addr, w, scalar_vidx, options):
+    """vmscl (op 0x3c sub 4 and its VFPUMatrix1 alias), as sr_vfpu_interp's vfpu_vmscl, which
+    runs it when a prefix is pending."""
+    vd, vs, side = w & 0x7F, (w >> 8) & 0x7F, vec_size(w)
     writes = [f"float _sc = s->v[{scalar_vidx}];"]
     for row in range(side - 1):
         for col in range(side):
             writes.append(f"s->v[{mreg_index(vd, side, col, row)}] = sr_vfpu_mul(s->v[{mreg_index(vs, side, col, row)}], _sc);")
     last_row_vs = [mreg_index(vs, side, col, side - 1) for col in range(side)]
     last_row_vd = [mreg_index(vd, side, col, side - 1) for col in range(side)]
-    writes.append(f"float _s[4], _t[4]; sr_vread(_s, s, {_arr(last_row_vs)}, {side}, s->vfpuCtrl[0]);")
-    writes.append(f"sr_vread(_t, s, (const uint8_t[]){{{scalar_vidx},{scalar_vidx},{scalar_vidx},{scalar_vidx}}}, {side}, s->vfpuCtrl[1]);")
+    writes.append(f"float _s[4], _t[4]; sr_vread(_s, s, {_arr(last_row_vs)}, {side}, 0xe4u);")
+    writes.append(f"sr_vread(_t, s, {_arr([scalar_vidx] * 4)}, {side}, 0xe4u);")
     writes.append(f"float _d[4]; for (int _i = 0; _i < {side}; _i++) _d[_i] = sr_vfpu_mul(_s[_i], _t[_i]);")
     writes.append(_nanv(addr, "vmscl", vd, "_d", side, "_s", side, "_t", side,
                         options=options))
-    writes.append(f"sr_vwrite(s, {_arr(last_row_vd)}, _d, {side}, s->vfpuCtrl[2]);")
-    return "{ " + " ".join(writes) + _EAT + " }", None, 0
+    writes.append(f"sr_vwrite(s, {_arr(last_row_vd)}, _d, {side}, 0u);")
+    return _vfpu_prefix_route(addr, w, " ".join(writes)), None, 0
 
 
 _VFPU_MATRIX_CONTROL_FORMS = {
@@ -4075,23 +4198,35 @@ def _vfpu_cross_product_effect(addr, w, options, delay_branch_pc):
 def _vfpu_vqmul_quaternion(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     si, ti, di = vreg_indices(vs, 4), vreg_indices(vt, 4), vreg_indices(vd, 4)
-    body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},4,s->vfpuCtrl[0]); "
-            f"sr_vread(_t,s,{_arr(ti)},4,s->vfpuCtrl[1]); "
+    body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},4,0xe4u); "
+            f"sr_vread(_t,s,{_arr(ti)},4,0xe4u); "
             + "".join(f"_d[{lane}]={_vf_chain(terms)}; " for lane, terms in enumerate(_VQMUL_TERMS))
             + _nanv(addr, "vqmul.q", vd, "_d", 4, "_s", 4, "_t", 4, options=options)
-            + f"sr_vwrite(s,{_arr(di)},_d,4,s->vfpuCtrl[2]);{_EAT}")
-    return "{ " + body + " }", None, 0
+            + f"sr_vwrite(s,{_arr(di)},_d,4,0u);")
+    return _vfpu_prefix_route(addr, w, body), None, 0
 
 
 def _vfpu_vcrsp_triple(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     si, ti, di = vreg_indices(vs, 3), vreg_indices(vt, 3), vreg_indices(vd, 3)
-    body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},3,s->vfpuCtrl[0]); "
-            f"sr_vread(_t,s,{_arr(ti)},3,s->vfpuCtrl[1]); "
-            + "".join(f"_d[{lane}]={_vf_chain(terms)}; " for lane, terms in enumerate(_VCRSP_TERMS))
+    # The PSP writes z, then y, then x, and each reads S from the registers as they are by then
+    # (pspautotests 49ed32cd overlap_vcrsp.expected, recorded on a PSP: three words whose
+    # destination overlaps S). Its one word with the destination on T follows no rule read here.
+    if set(di) & set(ti):
+        raise Unsupported(f"vcrsp.t with its destination on T at 0x{addr:08x}")
+    # _s keeps S as first read: the NaN trap reports it, as sr_vfpu_interp does.
+    if set(di) & set(si):
+        live = [f"s->v[{i}]" for i in si]
+        lanes = "".join(f"_d[{lane}]={_vf_chain(_VCRSP_TERMS[lane], live)}; s->v[{di[lane]}]=_d[{lane}]; "
+                        for lane in (2, 1, 0))
+    else:
+        lanes = "".join(f"_d[{lane}]={_vf_chain(_VCRSP_TERMS[lane])}; " for lane in (2, 1, 0))
+    body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},3,0xe4u); "
+            f"sr_vread(_t,s,{_arr(ti)},3,0xe4u); "
+            + lanes
             + _nanv(addr, "vcrsp.t", vd, "_d", 3, "_s", 3, "_t", 3, options=options)
-            + f"sr_vwrite(s,{_arr(di)},_d,3,s->vfpuCtrl[2]);{_EAT}")
-    return "{ " + body + " }", None, 0
+            + f"sr_vwrite(s,{_arr(di)},_d,3,0u);")
+    return _vfpu_prefix_route(addr, w, body), None, 0
 
 
 _VFPU_CROSS_SIZE_FORMS = {4: _vfpu_vqmul_quaternion, 3: _vfpu_vcrsp_triple}
@@ -4108,20 +4243,23 @@ def _vfpu_rotation_effect(addr, w, options, delay_branch_pc):
     if sine_lane == cos_lane:
         for i in range(n):
             lines.append(f"_d[{i}]=_si;")
-        lines.append(f"_d[{cos_lane}]=_co;")
     else:
-        lines.append(f"_d[{sine_lane}]=_si; _d[{cos_lane}]=_co;")
+        lines.append(f"_d[{sine_lane}]=_si;")
+    # With the angle in a destination register, the PSP writes the sine and zero lanes first and
+    # takes the cosine of what that register then holds (pspautotests 49ed32cd
+    # tests/cpu/vfpu/vrot.expected, recorded on a PSP, all 32 immediates at .p/.t/.q).
     if ((vd >> 2) & 7) == ((vs >> 2) & 7):
         dnames=vreg_names(vd,n)
         if vs in dnames:
-            lines.append(f"_d[{cos_lane}]=sr_vfpu_cos(_d[{dnames.index(vs)}]);")
+            lines.append(f"_co=sr_vfpu_cos(_d[{dnames.index(vs)}]);")
+    lines.append(f"_d[{cos_lane}]=_co;")
     # The cosine lane drops its D-prefix saturation (bits 2*lane..2*lane+1) and write-mask
     # (bit 8+lane) fields, as sr_vfpu_interp does (PPSSPP Int_Vrot at
     # 154d52379a3f205002aca1f729e6761b7e06dde7: PPSSPP-derived, not PSP-measured).
     dmask=(3<<(2*cos_lane))|(1<<(8+cos_lane))
     lines.append(_nanv(addr, "vrot", vd, "_d", n, "(&_a)", 1, options=options)
                  + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]&~0x{dmask:x}u);{_EAT}")
-    return "{ " + " ".join(lines) + " }", None, 0
+    return _vfpu_prefix_route(addr, w, " ".join(lines), "s->vfpuCtrl[0]!=0xe4u"), None, 0
 def _vfpu_binary_arithmetic(addr, w, options, delay_branch_pc):
     op = w >> 26
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
@@ -4132,13 +4270,21 @@ def _vfpu_binary_arithmetic(addr, w, options, delay_branch_pc):
     # Call literals, so tools/recomp_helper_inventory.py sees every helper the emitter writes.
     call = {(0x18, 0): "sr_vfpu_add(", (0x18, 1): "sr_vfpu_sub(", (0x18, 7): "sr_vfpu_div(",
             (0x19, 0): "sr_vfpu_mul("}[(op, sub)]
+    read = "sr_vread("
+    write = f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);"
+    # A swizzle past the width makes the lane +0, ahead of the NaN trap: it reports what is written.
+    zero = f"sr_vfpu_zero_outside(_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1]); " if n < 4 else ""
+    if sub == 7:  # vdiv: the prefixes reach the last lane only
+        read = "sr_vfpu_last_lane_read("
+        zero = f"sr_vfpu_last_lane_zero(_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1]); "
+        write = f"sr_vfpu_last_lane_write(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);"
     body = (f"float _s[4],_t[4],_d[4]; "
-            f"sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
-            f"sr_vread(_t,s,{_arr(ti)},{n},s->vfpuCtrl[1]); "
-            f"for(int _i=0;_i<{n};_i++) _d[_i]={call}_s[_i],_t[_i]); "
+            f"{read}_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
+            f"{read}_t,s,{_arr(ti)},{n},s->vfpuCtrl[1]); "
+            f"for(int _i=0;_i<{n};_i++) _d[_i]={call}_s[_i],_t[_i]); {zero}"
             + _nanv(addr, _BINOP_NAME[(op, sub)], vd, "_d", n, "_s", n, "_t", n,
                     options=options)
-            + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
+            + f"{write}{_EAT}")
     return "{ " + body + " }", None, 0
 def _vfpu_dot_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
@@ -4147,10 +4293,8 @@ def _vfpu_dot_effect(addr, w, options, delay_branch_pc):
     si = vreg_indices(vs, n)
     ti = vreg_indices(vt, n)
     dst = vreg_indices(vd, 1)[0]
-    body = (f"float _s[4],_t[4]; sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
-            f"sr_vread(_t,s,{_arr(ti)},{n},s->vfpuCtrl[1]); "
-            f"float _d=sr_vfpu_sop(_s,_t,{n}); "
-            f"float _dd[1]={{_d}};"
+    body = (f"float _s[4],_t[4]; float _dd[1]={{sr_vfpu_dot4(_s,_t,s,{_arr(si)},s->vfpuCtrl[0],"
+            f"{_arr(ti)},s->vfpuCtrl[1],{n})}};"
             + _nanv(addr, "vdot.s", vd, "_dd", 1, "_s", n, "_t", n, options=options)
             + f" sr_vwrite(s,{_arr([dst])},_dd,1,s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
@@ -4192,11 +4336,10 @@ def _vfpu_horizontal_dot_effect(addr, w, options, delay_branch_pc):
     si = vreg_indices(vs, n)
     ti = vreg_indices(vt, n)
     dst = vreg_indices(vd, 1)[0]
-    body = (f"float _s[4],_t[4]; sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
-            f"sr_vread(_t,s,{_arr(ti)},{n},s->vfpuCtrl[1]); "
-            f"float _h[4]={{{','.join([f'_s[{i}]' for i in range(n - 1)] + ['1.0f'])}}}; "
-            f"float _d=sr_vfpu_sop(_h,_t,{n}); "
-            f"float _dd[1]={{_d}};"
+    # The last lane of S is the constant 1 under the user's abs and negate
+    # (PSP-VFPU-PREFIX-002, .q. INFERRED for .s, .p and .t).
+    body = (f"float _s[4],_t[4]; float _dd[1]={{sr_vfpu_dot4(_s,_t,s,{_arr(si)},"
+            f"sr_vfpu_one_lane(s->vfpuCtrl[0],{n - 1}),{_arr(ti)},s->vfpuCtrl[1],{n})}};"
             + _nanv(addr, "vhdp.s", vd, "_dd", 1, "_s", n, "_t", n, options=options)
             + f" sr_vwrite(s,{_arr([dst])},_dd,1,s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
@@ -4209,10 +4352,10 @@ def _vfpu_cross_effect(addr, w, options, delay_branch_pc):
         raise Unsupported(f"vcrs size {n} at 0x{addr:08x}")
     ti = vreg_indices(vt, n)
     di = vreg_indices(vd, n)
-    ss, ts = (1, 2, 0, 3), (2, 0, 1, 3)
-    muls = " ".join(f"_d[{i}]=sr_vfpu_mul(_s[{ss[i]}],_t[{ts[i]}]);" for i in range(n))
-    body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
-            f"sr_vread(_t,s,{_arr(ti)},{n},s->vfpuCtrl[1]); {muls} "
+    muls = " ".join(f"_d[{i}]=sr_vfpu_mul(_s[{i}],_t[{i}]);" for i in range(n))
+    body = (f"float _s[4],_t[4],_d[4]; "
+            f"sr_vread(_s,s,{_arr(si)},{n},sr_vfpu_swizzled_prefix(s->vfpuCtrl[0],SR_VFPU_VCRS_S)); "
+            f"sr_vread(_t,s,{_arr(ti)},{n},sr_vfpu_swizzled_prefix(s->vfpuCtrl[1],SR_VFPU_VCRS_T)); {muls} "
             + _nanv(addr, "vcrs.t", vd, "_d", n, "_s", n, "_t", n, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
@@ -4235,13 +4378,13 @@ def _vfpu_matrix_multiply_effect(addr, w, options, delay_branch_pc):
             lines.append(f"float _m{a}_{b}=sr_vfpu_sop((const float[]){{{va}}},(const float[]){{{vb}}},{side});")
     writes = " ".join(f"s->v[{mreg_index(vd, side, a, b)}]=_m{a}_{b};"
                       for a in range(side) for b in range(side))
-    return "{ " + " ".join(lines) + " " + _nan_matrix(
+    return _vfpu_prefix_route(addr, w, " ".join(lines) + " " + _nan_matrix(
         addr, "vmmul", vd,
         [f"_m{a}_{b}" for a in range(side) for b in range(side)],
         [f"s->v[{mreg_index(vs, side, b, a)}]" for a in range(side) for b in range(side)]
         + [f"s->v[{mreg_index(vt, side, a, b)}]" for a in range(side) for b in range(side)],
         options=options,
-    ) + " " + writes + _EAT + " }", None, 0
+    ) + " " + writes + _EAT), None, 0
 def _vfpu_matrix_transform_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)
@@ -4264,44 +4407,28 @@ def _vfpu_matrix_transform_effect(addr, w, options, delay_branch_pc):
         lines.append(f"float _v{i}=sr_vfpu_sop((const float[]){{{','.join(va)}}},"
                      f"(const float[]){{{','.join(vb)}}},{len(va)});")
     writes = " ".join(f"s->v[{di[i]}]=_v{i};" for i in range(side))
-    return "{ " + " ".join(lines) + " " + _nan_matrix(
+    return _vfpu_prefix_route(addr, w, " ".join(lines) + " " + _nan_matrix(
         addr, "vtfm", vd,
         [f"_v{i}" for i in range(side)],
         [f"s->v[{mreg_index(vs, side, i, k)}]" for i in range(side) for k in range(side)],
         [f"s->v[{ti[k]}]" for k in range(tn)], options=options,
-    ) + " " + writes + _EAT + " }", None, 0
+    ) + " " + writes + _EAT), None, 0
 def _vfpu_scale_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)
     di, si = vreg_indices(vd, n), vreg_indices(vs, n)
     scalar = vreg_indices(vt, 1)[0]
-    body = (f"float _s[4],_d[4]; sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
-            f"float _sc=s->v[{scalar}]; "
-            f"for(int _i=0;_i<{n};_i++) _d[_i]=sr_vfpu_mul(_s[_i],_sc); "
-            + _nanv(addr, "vscl.s", vd, "_d", n, "_s", n, "(&_sc)", 1, options=options)
+    zero = f"sr_vfpu_zero_outside(_d,{n},s->vfpuCtrl[0],0xe4u); " if n < 4 else ""
+    body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
+            f"sr_vfpu_scalar_read(_t,s,{scalar},{n},s->vfpuCtrl[1]); "
+            f"for(int _i=0;_i<{n};_i++) _d[_i]=sr_vfpu_mul(_s[_i],_t[_i]); {zero}"
+            + _nanv(addr, "vscl.s", vd, "_d", n, "_s", n, "_t", n, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
 def _vfpu_matrix_scale_effect(addr, w, options, delay_branch_pc):
-    vd, vs = w & 0x7F, (w >> 8) & 0x7F
     n = vec_size(w)
-    _ = vreg_indices(vd, n), vreg_indices(vs, n)
-    vt = (w >> 16) & 0x7F
-    scalar_vidx = vreg_indices(vt, 1)[0]
-    side = n
-    writes = []
-    writes.append(f"float _sc = s->v[{scalar_vidx}];")
-    for row in range(side - 1):
-        for col in range(side):
-            writes.append(f"s->v[{mreg_index(vd, side, col, row)}] = sr_vfpu_mul(s->v[{mreg_index(vs, side, col, row)}], _sc);")
-    last_row_vs = [mreg_index(vs, side, col, side - 1) for col in range(side)]
-    last_row_vd = [mreg_index(vd, side, col, side - 1) for col in range(side)]
-    writes.append(f"float _s[4], _t[4]; sr_vread(_s, s, {_arr(last_row_vs)}, {side}, s->vfpuCtrl[0]);")
-    writes.append(f"sr_vread(_t, s, (const uint8_t[]){{{scalar_vidx},{scalar_vidx},{scalar_vidx},{scalar_vidx}}}, {side}, s->vfpuCtrl[1]);")
-    writes.append(f"float _d[4]; for (int _i = 0; _i < {side}; _i++) _d[_i] = sr_vfpu_mul(_s[_i], _t[_i]);")
-    writes.append(_nanv(addr, "vmscl", vd, "_d", side, "_s", side, "_t", side,
-                         options=options))
-    writes.append(f"sr_vwrite(s, {_arr(last_row_vd)}, _d, {side}, s->vfpuCtrl[2]);")
-    return "{ " + " ".join(writes) + _EAT + " }", None, 0
+    _ = vreg_indices(w & 0x7F, n), vreg_indices((w >> 8) & 0x7F, n)
+    return _vmscl_effect(addr, w, vreg_indices((w >> 16) & 0x7F, 1)[0], options)
 _VFPU_OPCODE_FORM_TABLE = {
     (0x37, None): _vfpu_control_immediate,
     (0x34, None): _vfpu4_effect,
@@ -4559,8 +4686,138 @@ class _WalkBudgetExceeded(Exception):
     """The unsplit walk of one entry passed its configured instruction budget."""
 
 
+class _Regions:
+    """Share the work left after the first straight run of each entry (#3462).
+
+    One instance per image and set of emission options. Keep the largest
+    remaining walk for each mode, so overlapping regions cannot fill memory.
+    """
+
+    def __init__(self, resume_owners=None):
+        self.owners = set(resume_owners.values()) if resume_owners else set()
+        self.saved = {}
+
+    def join(self, elf, start, ranges, known, owners, boundaries, split, budget, stack, head, edges):
+        # The pending targets, in order, determine the rest of the walk.
+        # Treat every entry as external. If the walk met this entry or any
+        # word already seen, only the ordinary walk can decide the join.
+        region = self.saved.get(split)
+        if region is None or region.stack != stack:
+            region = _Region(stack)
+            try:
+                region.flow = _walk_body(elf, None, ranges, known, owners, boundaries,
+                                         split, budget, region=region)
+            except _WalkBudgetExceeded:
+                pass  # The last budget check below covers this case too.
+            except Unsupported:
+                # A path through the head might never reach that relocation.
+                return None
+            if split not in self.saved or len(region.words) >= len(self.saved[split].words):
+                self.saved[split] = region
+        if start in region.boundaries or not head.isdisjoint(region.words):
+            return None
+        # A final delay slot enters the set without a budget check.
+        if budget is not None and len(head) + region.checked > budget:
+            raise _WalkBudgetExceeded
+        # Neither a labelled slot nor a frame edge may straddle the join.
+        if start - 4 in region.words or start - 8 in region.words or max(head) + 4 in region.words:
+            return None
+        _, labels, continuations = region.flow
+        return _RegionWords(head, region), labels, continuations | edges if edges else continuations
+
+
+class _Region:
+    def __init__(self, stack):
+        self.stack = stack.copy()
+        self.words = set()
+        self.boundaries = set()
+        self.checked = 0
+        self.frame = None
+        self.refusal = None
+        self.code = None
+        self.calls_body = None
+        self.skips = None
+        self.counted = []
+
+
+class _RegionWords:
+    """Two disjoint sets. Count the common words just once in each image total."""
+
+    def __init__(self, head, region):
+        self.head = head
+        self.region = region
+
+    def frame_key(self, elf):
+        # Same words in the same order, except for branches to the same
+        # pending targets. No edge of the frame walk may re-enter the head.
+        if not self.head.isdisjoint(self.region.boundaries):
+            return None
+        key = []
+        for pc in sorted(self.head):
+            w = read32(elf, pc)
+            if w is None:
+                return None
+            if is_cond_branch(w):
+                target = branch_target(pc, w)
+                if is_link(w) or target not in self.region.words:
+                    return None
+                key.append((w >> 16, target))
+            elif w >> 26 == 3:
+                return None  # A jal can read its own PC.
+            elif w >> 26 == 2:
+                target = jump_target(pc, w)
+                if target not in self.region.words:
+                    return None
+                key.append((w, target))
+            else:
+                key.append(w)
+        return tuple(key)
+
+    def emit_order(self, out, key):
+        """Emit the head in address order. Reuse the lines on either side
+        only when the frame and the position among the labels agree."""
+        region = self.region
+        head = sorted(self.head)
+        at = bisect.bisect_left(region.ordered, head[0])
+        if key is None or region.frame is None or key != region.frame[0]:
+            yield from region.ordered[:at]
+            yield from head
+            yield from region.ordered[at:]
+        elif region.code is not None and region.code[:2] == (key, at):
+            out.extend(region.code[2])
+            yield from head
+            out.extend(region.code[3])
+        else:
+            begin = len(out)
+            yield from region.ordered[:at]
+            before = out[begin:]
+            yield from head
+            begin = len(out)
+            yield from region.ordered[at:]
+            region.code = key, at, before, out[begin:]
+
+    def __contains__(self, pc):
+        return pc in self.head or pc in self.region.words
+
+    def __iter__(self):
+        yield from self.head
+        yield from self.region.words
+
+    def __len__(self):
+        return len(self.head) + len(self.region.words)
+
+
+def _count_words(total, words):
+    if isinstance(words, _RegionWords):
+        if not any(total is seen for seen in words.region.counted):
+            total.update(words.region.words)
+            words.region.counted.append(total)
+        words = words.head
+    total.update(words)
+
+
 def function_flow(elf, start, ranges, known, resume_owners=None,
-                  dispatch_boundaries=None, options=None):
+                  dispatch_boundaries=None, options=None, regions=None):
     """Ownership of the body for the entry ``start``: (insns, labels, continuations).
 
     Every caller gets the same answer for the same entry and CodegenOptions object. The body
@@ -4571,19 +4828,27 @@ def function_flow(elf, start, ranges, known, resume_owners=None,
     # in_ranges over the list), as analyze.trace_function does; both walks below share it.
     ranges = span_index(ranges)
     threshold = options.region_split_threshold
+    # A resume owner changes the boundaries. Verification, promotion and
+    # rewrites carry entry-specific state or count work even on refusal. An unaligned entry's
+    # words lie between the shared ones, so its body cannot be put together from them in address order.
+    if regions is not None and (start & 3 or start not in known or start in regions.owners
+                                or options.static_verify or options.promote_registers
+                                or ENHANCEMENT_SITES or ENHANCEMENT_ACE_SITES):
+        regions = None
     if threshold is not None and threshold > 0:
         try:
             return _walk_body(elf, start, ranges, known, resume_owners,
-                              dispatch_boundaries, split=False, budget=threshold)
+                              dispatch_boundaries, split=False, budget=threshold, regions=regions)
         except _WalkBudgetExceeded:
             pass
     return _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
-                      split=threshold is not None, budget=None)
+                      split=threshold is not None, budget=None, regions=regions)
 
 
 def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
-               split, budget):
-    insns, labels, seen = set(), set(), set()
+               split, budget, regions=None, region=None):
+    insns = set() if region is None else region.words
+    labels, seen = set(), set()
     resume_owners = resume_owners or {}
     dispatch_boundaries = dispatch_boundaries or set()
     # A translated entry may linearly run into another address-taken entry.  This is
@@ -4627,6 +4892,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
         if next_pc == start:
             return False
         if next_pc in known:
+            if region is not None:
+                region.boundaries.add(next_pc)
             return True
         if next_pc in dispatch_boundaries:
             return True
@@ -4660,8 +4927,20 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
         return False
 
     section_ends = []  # (branch, next word) where an unsplit body's branch ends the named code
-    stack = [start]
+    stack = [start] if region is None else region.stack.copy()
+    if region is not None:
+        # Preserve insertion order: computed jumps visit labels in set order.
+        for target in stack:
+            labels.add(target)
     while stack:
+        if regions is not None and insns:
+            # Which exits section_ends gives depends on the words of the whole body.
+            if labels.isdisjoint(insns) and not section_ends:
+                joined = regions.join(elf, start, ranges, known, resume_owners, dispatch_boundaries,
+                                      split, budget, stack, insns, continuations)
+                if joined is not None:
+                    return joined
+            regions = None
         pc = stack.pop()
         if pc in terminator_slots:
             # Walk the slot again as an ordinary word, by the rules any word follows (a
@@ -4681,8 +4960,11 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
             owner = pc
             seen.add(pc)
             insns.add(pc)
-            if budget is not None and len(insns) > budget:
-                raise _WalkBudgetExceeded
+            if budget is not None:
+                if region is not None:
+                    region.checked = len(insns)
+                if len(insns) > budget:
+                    raise _WalkBudgetExceeded
             w = read32(elf, pc)
             if w is None:
                 break
@@ -4702,6 +4984,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                 break
             if op == 2:  # j
                 t = jump_target(pc, w)
+                if region is not None:
+                    region.boundaries.add(t)
                 insns.add(pc + 4)
                 seen.add(pc + 4)
                 terminator_slots.add(pc + 4)
@@ -4738,6 +5022,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                 continue
             if is_cond_branch(w):
                 t = branch_target(pc, w)
+                if region is not None:
+                    region.boundaries.add(t)
                 # A conditional target is a native label only when it remains
                 # inside this translated body.  Cross-module/foreign entry
                 # targets must dispatch just like an indirect branch; adding
@@ -4770,8 +5056,10 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
         else:  # no transfer ended the line
             # A body of padding alone is what ends a section: no function runs on there, and the
             # analysis takes it for no evidence of code (_section_end_padding).
+            # The words that entries share (region) are never such a body: a transfer leads there.
             if (owner is not None and not in_ranges(pc, ranges) and runs_on_into_code(elf, pc)
-                    and not all(is_padding_word(read32(elf, addr) or 0) for addr in insns)):
+                    and (region is not None
+                         or not all(is_padding_word(read32(elf, addr) or 0) for addr in insns))):
                 leave_body(owner, pc)
     for owner, next_pc in section_ends:
         # The entry after the section keeps its words to itself: they may be no code, where the
@@ -4813,6 +5101,7 @@ def reset_unverified_vfpu_uses():
     """Start collecting for one translation. Outside one (the VFPU census classifies words
     through normal_line while it generates the table this reads) nothing is collected."""
     _UNVERIFIED_VFPU_USES.clear()
+    _PATTERNS_CACHE.clear()
     _UNVERIFIED_VFPU_COLLECTING[0] = True
 
 
@@ -4897,7 +5186,9 @@ def normal_line(addr, w, lle_cpu=None, delay_branch_pc=None, options=None):
             line = f"    nk_ace_load_update();\n{line}"
         # Late pad sampling's hook (pad=late, docs/ENHANCEMENT_CONTRACT.md section 11.3.9) runs inside
         # the same toggle; it returns at once unless the run's line asks for pad=late.
-        line = (f"    if (nk_enhancement_on()) {{ nk_enhancement_updates++; sr_enhancement_update_begin(); }}\n"
+        phase = ("" if ENHANCEMENT_STOCK_INTERVAL is None else
+                 f"nk_enhancement_phase = (nk_enhancement_phase + 1u) % {ENHANCEMENT_STOCK_INTERVAL}u; ")
+        line = (f"    if (nk_enhancement_on()) {{ nk_enhancement_updates++; {phase}sr_enhancement_update_begin(); }}\n"
                 f"{line}")
     rw = _enhancement_rewrite(addr) if w is not None else None
     if rw is None:
@@ -4907,8 +5198,10 @@ def normal_line(addr, w, lle_cpu=None, delay_branch_pc=None, options=None):
         # The trace hook keeps the stock word: guest memory still holds it.
         word_line = _plain_line(addr, rw["word"], w, delay_branch_pc=delay_branch_pc,
                                 options=options)
+    split_lines = tuple(_plain_line(addr, word, w, delay_branch_pc=delay_branch_pc, options=options)
+                        for word in rw.get("words", ()))
     return _enhanced_line(rw, line, word_line, ENHANCEMENT_SITES[addr]["id"], addr,
-                          lle_cpu=bool(options.lle_cpu))
+                          lle_cpu=bool(options.lle_cpu), split_lines=split_lines)
 
 class _PromotedLine:
     """GPRs one instruction reads and writes while it is translated with promotion."""
@@ -5408,16 +5701,17 @@ def _dup_slot_skips(elf, insns, labels):
     # the shared slot was decremented twice per entry, underfilling by one byte
     # or, for a tail count of exactly 1, wrapping to ~4GiB of writes.)
     dup_slot_skips = {}
-    for _a in insns:
+    for _ds in labels:
+        _a = _ds - 4
+        if _a not in insns or _ds + 4 not in insns:
+            continue
         _w = read32(elf, _a)
         if _w is None or not is_control(_w):
             continue
         _op, _fn = _w >> 26, _w & 0x3F
         if _op == 2 or (_op == 0 and _fn == 0x08) or is_eret(_w):
             continue  # j / jr / eret never fall through past their slot
-        _ds = _a + 4
-        if _ds in labels and _ds + 4 in insns:
-            dup_slot_skips[_a] = _ds + 4
+        dup_slot_skips[_a] = _ds + 4
     return dup_slot_skips
 
 
@@ -5631,12 +5925,12 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
             _lines.append("    } }")
             out.extend(_lines)
         elif "press" in _jal_rw:
-            out.append(f"    {{ int _nk_run = !nk_enhancement_on(){_ready} || nk_enhancement_gate_30hz();")
+            out.append(f"    {{ int _nk_run = !nk_enhancement_on(){_ready} || {_gate_expr(_jal_rw)};")
             out.extend(_press_open_lines(_jal_rw, addr, bool(lle_cpu), "!_nk_run"))
             out.append(f"    if (_nk_run || _nk_press) {{\n{_call_stmt}\n    }} }}")
         else:
             out.append(
-                f"    if (!nk_enhancement_on(){_ready} || nk_enhancement_gate_30hz()) {{\n"
+                f"    if (!nk_enhancement_on(){_ready} || {_gate_expr(_jal_rw)}) {{\n"
                 f"{_call_stmt}\n"
                 f"    }}{_held}"
             )
@@ -5893,6 +6187,19 @@ def _emit_continuation_blocks(ctx, out):
     out.append("  _sr_fallthrough_return: ;")
 
 
+def _body_labels(elf, start, insns, labels):
+    # An entry above the body's lowest address is a label too (the body jumps to it below).
+    # It joins the labels before the skips are planned: a transfer whose delay slot is that
+    # entry must skip the labelled copy on fall-through like any other labelled slot (#3163).
+    entry_label = bool(insns) and start != min(insns)
+    if entry_label:
+        labels = set(labels) | {start}
+    dup_slot_skips = _dup_slot_skips(elf, insns, labels)
+    if dup_slot_skips:
+        labels = set(labels) | set(dup_slot_skips.values())
+    return entry_label, labels, dup_slot_skips
+
+
 def emitter_seed_check(elf, profile=None, omitted=(), stack_census=False, options=None):
     """A ``seed_check`` for ``analyze`` (miss seeds, #1848): what the primary image's emission loop
     in ``main`` does with an entry set. It maps each entry that loop would emit to None for a body
@@ -5915,6 +6222,8 @@ def emitter_seed_check(elf, profile=None, omitted=(), stack_census=False, option
         known = {addr for addr, info in catalog.items() if info.callable}
         resume_owners = {addr: info.owner for addr, info in catalog.items() if info.resumable}
         emission = {}
+        regions = _Regions(resume_owners)
+        spans = span_index(ranges)
         stats = (SV_STATS, PROMOTION_STATS, STATE_RESUME_STATS)
         previous_stats = tuple(table.copy() for table in stats)
         previous_space = ADDRESS_SPACE
@@ -5931,7 +6240,7 @@ def emitter_seed_check(elf, profile=None, omitted=(), stack_census=False, option
                         emission[address] = NO_NID_IMPORT_STUB
                     continue
                 try:
-                    emit_function(elf, address, ranges, known, resume_owners=resume_owners,
+                    emit_function(elf, address, spans, known, resume_owners=resume_owners, regions=regions,
                                   resumable=catalog[address].resumable, profile=profile,
                                   dispatch_boundaries=set(omitted), stack_census=stack_census,
                                   options=options)
@@ -5948,7 +6257,7 @@ def emitter_seed_check(elf, profile=None, omitted=(), stack_census=False, option
 
 def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False,
                   profile=None, dispatch_boundaries=None, lle_cpu=None,
-                  stack_census=False, flow=None, options=None):
+                  stack_census=False, flow=None, options=None, regions=None):
     """The C body of the entry ``start``.
 
     ``flow`` is this entry's ``function_flow`` result over the same arguments when
@@ -5964,17 +6273,34 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     if flow is None:
         flow = function_flow(
             elf, start, ranges, known, resume_owners=resume_owners,
-            dispatch_boundaries=dispatch_boundaries, options=options)
+            dispatch_boundaries=dispatch_boundaries, options=options, regions=regions)
     insns, labels, continuations = flow
+    region = insns.region if isinstance(insns, _RegionWords) else None
+    refusal = region.refusal if region is not None else None
+    if refusal is not None:
+        # An earlier word in this entry can still refuse first.
+        insns = {pc for pc in insns.head if pc < refusal[0]}
     # An exit that a load of $sp, or a write of it from registers, reaches leaves $sp to the
     # guest, as a resume body's do. A body whose emission is certain to be refused gives the
     # same refusal without the walk.
-    guest_exits, exits, foreign_loads = (
-        (frozenset(), frozenset(), frozenset())
-        if resumable or _frame_walk_discarded(elf, insns, options, stack_census)
-        else _sp_exit_walk(elf, start, insns, labels, ranges=ranges))
-    notes = (_sp_notes(elf, start, insns, labels, ranges, foreign=foreign_loads) if guest_exits
-             else _SpNotes())
+    relocations = ADDRESS_SPACE.relocations
+    cache_refusal = (region is not None and not stack_census and not refusal
+                     and not (relocations and relocations.relocatable and relocations.sites))
+    key = insns.frame_key(elf) if isinstance(insns, _RegionWords) else None
+    if key is not None and region.frame is not None and region.frame[0] == key:
+        _, guest_exits, exits, foreign_loads, notes = region.frame
+    else:
+        guest_exits, exits, foreign_loads = (
+            (frozenset(), frozenset(), frozenset())
+            if refusal or resumable or _frame_walk_discarded(elf, insns, options, stack_census)
+            else _sp_exit_walk(elf, start, insns, labels, ranges=ranges))
+        notes = (_sp_notes(elf, start, insns, labels, ranges, foreign=foreign_loads) if guest_exits
+                 else _SpNotes())
+        # Only the equality of exits with guest_exits matters. Keep all
+        # address-specific checks and guest exits in the common part.
+        if (key is not None and not notes.mixed and guest_exits <= region.words
+                and foreign_loads <= region.words and notes.again <= region.words):
+            region.frame = key, guest_exits, exits, foreign_loads, notes
     # Whether a $sp load, or a register write of $sp (#3576), left the frame is known only
     # when it runs (#1935): a body with guest-owned exits keeps its entry $sp and checks each.
     # A TAIL record owes the restore exactly when every one it ran was an alloca free, and
@@ -6003,21 +6329,26 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     sp_kept = sp_kept or bool(notes.again or notes.mixed)
     if start in labels:
         _refuse_argument_site_on_a_loop(start)
-    _check_delay_slot_labels(elf, start, insns, labels, continuations, ranges)
+    if region is None or region.skips is None:
+        _check_delay_slot_labels(elf, start, insns, labels, continuations, ranges)
     # Static verification asserts translation-time constants; a runtime module's
     # relocated immediates and link values are not constants, so it carries none.
     # A variable-import site's immediate is the linker's too, so its body carries none either.
-    sv_points = ({} if ADDRESS_SPACE.runtime_module or not ADDRESS_SPACE.patched.keys().isdisjoint(insns)
+    sv_points = ({} if not options.static_verify or ADDRESS_SPACE.runtime_module
+                 or not ADDRESS_SPACE.patched.keys().isdisjoint(insns)
                  else sv_plan(elf, insns, labels, hst_profile=hst_profile, options=options, entry=start))
-    # An entry above the body's lowest address is a label too (the body jumps to it below).
-    # It joins the labels before the skips are planned: a transfer whose delay slot is that
-    # entry must skip the labelled copy on fall-through like any other labelled slot (#3163).
-    entry_label = bool(insns) and start != min(insns)
-    if entry_label:
-        labels = set(labels) | {start}
-    dup_slot_skips = _dup_slot_skips(elf, insns, labels)
-    if dup_slot_skips:
-        labels = set(labels) | set(dup_slot_skips.values())
+    if region is not None:
+        if region.skips is None:
+            region.skips = _dup_slot_skips(elf, region.words, labels)
+            region.labels = labels | set(region.skips.values())
+            region.ordered = sorted(region.words)
+        dup_slot_skips = region.skips
+        entry_label = start > region.ordered[0]
+        labels = region.labels
+        if entry_label and refusal is None:
+            labels = labels | {start}
+    else:
+        entry_label, labels, dup_slot_skips = _body_labels(elf, start, insns, labels)
     out = []
     out.append(f"void {ADDRESS_SPACE.symbol(start, resume_owners)}(CpuState *s) {{")
     out.append(f"    SR_YIELD(s, {G(start)});")   # preemption point (no-op unless scheduler active)
@@ -6045,7 +6376,8 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     try:
         consumed = set()
         promo = RegisterPromotion() if options.promote_registers else None
-        for addr in sorted(insns):
+        order = insns.emit_order(out, key) if isinstance(insns, _RegionWords) else sorted(insns)
+        for addr in order:
             if addr in consumed:
                 continue
             if addr in labels:
@@ -6073,6 +6405,8 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                 _emit_eret(out, addr, w)
                 continue
             _emit_control_transfer(ctx, out, consumed, addr, w)
+        if refusal:
+            raise Unsupported(refusal[1])
         if continuations:
             _emit_continuation_blocks(ctx, out)
         if promo is not None:
@@ -6081,14 +6415,21 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
             if declaration is not None:
                 out.insert(1, declaration)
             PROMOTION_STATS["functions"] += 1
-        falls_as_guest = any(addr not in insns for addr in guest_exits)
-        # A continuation is a TAIL, recorded in its block; only falling off the body returns.
-        falls_off_as_guest = any(addr not in insns and addr not in continuations.values()
-                                 for addr in guest_exits)
-        out.append(f"    {emit_host_fallthrough(resumable or falls_as_guest, stack_census=stack_census, sp_kept=ctx.sp_kept and falls_off_as_guest)}")
+        outside = {addr for addr in guest_exits if addr not in insns}
+        # A continuation is a TAIL. Remove all of them in one pass over the targets.
+        falls_off_as_guest = bool(outside and outside.difference(continuations.values()))
+        out.append(f"    {emit_host_fallthrough(resumable or bool(outside), stack_census=stack_census, sp_kept=ctx.sp_kept and falls_off_as_guest)}")
         out.append("}")
         out.append("")
-        if any(BODY_CALL_DRAIN in line for line in out):
+        # A head with a frame key has no jal or linked branch, so only
+        # the shared words can make a direct call.
+        if key is None:
+            calls_body = any(BODY_CALL_DRAIN in line for line in out)
+        else:
+            if region.calls_body is None:
+                region.calls_body = any(BODY_CALL_DRAIN in line for line in out)
+            calls_body = region.calls_body
+        if calls_body:
             # A direct CALL nests a native frame without entering the dispatcher, so the body
             # applies the dispatcher's host-stack bound itself, before anything else (the
             # dispatcher preflights before its own SR_YIELD). Every native recursion of
@@ -6109,6 +6450,12 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                 out = state_resume_pass(out, start)
                 if out is before:
                     STATE_RESUME_STATS["plain_bodies"] += 1
+    except Unsupported as exc:
+        # The word loop refuses independently of the frame answer (see
+        # _frame_walk_discarded). A relocation or census can need it first.
+        if cache_refusal and addr in region.words:
+            region.refusal = addr, str(exc)
+        raise
     finally:
         _BODY_SP_NOTES = None
         _BODY_SP_CHECKS.clear()
@@ -6698,7 +7045,8 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
         sys.stderr.write(f"codegen: {format_boundary(exc, module_path)}\n")
         return 1
     ranges, table_stubs = module_stub_ranges(elf, impmap, ranges, name)
-    known = {a for a in analyzed if in_ranges(a, ranges)}
+    spans = span_index(ranges)
+    known = {a for a in analyzed if in_ranges(a, spans)}
     non_code = discovery.get("non_code", {})
     non_code_words = discovery.get("non_code_words", frozenset())
     # A withdrawn address stays a boundary (a transfer there dispatches), as the analysis
@@ -6725,7 +7073,7 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
 
     space = AddressSpace(base_symbol=module.base_symbol, prefix=module.prefix,
                          relocations=relocations, patched=var_sites)
-    spans = span_index(ranges)
+    regions = _Regions()
     translated_words = set()
     walked_words = set()  # the body walk of every function, translated or not
     previous_space = ADDRESS_SPACE
@@ -6745,13 +7093,13 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
                 try:
                     # One walk serves the body and its translated-word count.
                     flow = function_flow(elf, a, spans, known, dispatch_boundaries=boundaries,
-                                         options=options)
-                    walked_words.update(flow[0])
+                                         options=options, regions=regions)
+                    _count_words(walked_words, flow[0])
                     text = "\n".join(emit_function(elf, a, spans, known, profile=profile,
                                                    dispatch_boundaries=boundaries,
                                                    flow=flow, options=options))
                     nwords = len(head_run_words(elf, a, flow[0]))
-                    translated_words.update(flow[0])
+                    _count_words(translated_words, flow[0])
                 except Unsupported as exc:
                     reason = str(exc).replace('"', "'")
                     text = (f"void {space.symbol(a)}(CpuState *s) {{  /* untranslatable: {reason} */\n"
@@ -7802,7 +8150,7 @@ def _package_symbol_map(elf, pkg_validated, pkg_path, symbols, symbol_map_path, 
         if sidecar.is_file():
             sidecar_symbols, map_digest = enhancement_package.load_symbol_map_with_digest(sidecar)
             sym_map.update(sidecar_symbols)
-    return pkg_validated, sym_map, map_digest
+    return pkg_validated, timing_package.package_symbols(pkg_validated, sym_map), map_digest
 
 
 def _refuse_uncallable_control_sites(sites):
@@ -7928,7 +8276,7 @@ def _reset_enhancement_tables() -> None:
     process (an in-process caller of ``main``, then ``emit_function`` and the like).
     """
     global ENHANCEMENT_SITES, ENHANCEMENT_PKG_META, ENHANCEMENT_UPDATE_BOUNDARY, ENHANCEMENT_STORE_KEY
-    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY
+    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY, ENHANCEMENT_STOCK_INTERVAL
     ENHANCEMENT_SITES = {}
     ENHANCEMENT_ACE_SITES = {}
     ENHANCEMENT_STORE_KEY = None
@@ -7937,6 +8285,7 @@ def _reset_enhancement_tables() -> None:
     ENHANCEMENT_PKG_META = None
     ENHANCEMENT_HOOK_META = None
     ENHANCEMENT_UPDATE_BOUNDARY = None
+    ENHANCEMENT_STOCK_INTERVAL = None
     ENHANCEMENT_APPLIED.clear()
     ENHANCEMENT_DATA_PATCHES.clear()
     ENHANCEMENT_DATA_FILES.clear()
@@ -7954,7 +8303,7 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
     verification refuses the run (fail closed).
     """
     global ENHANCEMENT_SITES, ENHANCEMENT_PKG_META, ENHANCEMENT_UPDATE_BOUNDARY, ENHANCEMENT_STORE_KEY
-    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY
+    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY, ENHANCEMENT_STOCK_INTERVAL
     _reset_enhancement_tables()
     if enhancement_pkg_path is not None:
         import hashlib
@@ -7972,14 +8321,32 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                 enhancement_data_root, _read_words, _read_loaded_data,
                 explicit_map_digest=explicit_map_digest)
 
-            ENHANCEMENT_SITES = enhancement_package.verify_and_resolve_sites(
-                pkg_validated,
-                executable_sha256=elf_sha256,
-                symbol_to_addr=sym_map,
-                read_words_fn=_read_words,
-                known_functions=sorted(known),
-                read_const_fn=enhancement_package.elf_constant_reader(elf),
-            )
+            declared = pkg_validated
+            plan = None
+            if declared["schema_version"] == timing_package.SCHEMA_VERSION:
+                plan = timing_package.resolve_package(
+                    declared, executable_sha256=elf_sha256, symbol_to_addr=sym_map,
+                    read_words_fn=_read_words, known_functions=sorted(known),
+                    imports=timing_package.import_names(primary_import_map(elf)),
+                    read_data_fn=_read_loaded_data,
+                    read_const_fn=enhancement_package.elf_constant_reader(elf))
+                if plan["delegated"]:
+                    # A stock interval of 2 whose every site has a version 1 form: from here on the
+                    # package is that version 1 declaration, so its code is version 1's.
+                    pkg_validated = enhancement_package.validate_package(plan["version_1"])
+                    plan = None
+            if plan is not None:
+                ENHANCEMENT_STOCK_INTERVAL = plan["rate"]
+                ENHANCEMENT_SITES = plan["sites"]
+            else:
+                ENHANCEMENT_SITES = enhancement_package.verify_and_resolve_sites(
+                    pkg_validated,
+                    executable_sha256=elf_sha256,
+                    symbol_to_addr=sym_map,
+                    read_words_fn=_read_words,
+                    known_functions=sorted(known),
+                    read_const_fn=enhancement_package.elf_constant_reader(elf),
+                )
             # A value_reference site pins a stock value for other sites and rewrites nothing:
             # it is resolved and checked above, and no statement is emitted for it.
             ENHANCEMENT_SITES = {a: site for a, site in ENHANCEMENT_SITES.items()
@@ -7989,7 +8356,7 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
             _number_enhancement_store_sites()
             if any(row["digests"] for row in ENHANCEMENT_STORE_SITES):
                 ENHANCEMENT_STORE_KEY = enhancement_package.published_digest_key(elf.data)
-            boundary = enhancement_package.verify_and_resolve_update_boundary(
+            boundary = plan["boundary"] if plan is not None else enhancement_package.verify_and_resolve_update_boundary(
                 pkg_validated,
                 symbol_to_addr=sym_map,
                 read_words_fn=_read_words,
@@ -8006,8 +8373,9 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                         "update_boundary: the boundary is also a rewritten site (fail-closed refusal)"
                     )
                 ENHANCEMENT_UPDATE_BOUNDARY = boundary["site_addr"]
-            ENHANCEMENT_ACE_SITES = _verified_ace_part_sites(elf, pkg_validated, sym_map, _read_words, known,
-                                                             boundary)
+            # A plan at another rate has refused every Ace part already.
+            ENHANCEMENT_ACE_SITES = {} if plan is not None else _verified_ace_part_sites(
+                elf, pkg_validated, sym_map, _read_words, known, boundary)
             # Soft-shadow textures are matched at run time, by a digest keyed by this executable.
             for texture in enhancement_package.soft_shadow_textures(pkg_validated):
                 ENHANCEMENT_SOFT_SHADOWS.append(
@@ -8015,7 +8383,7 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
             if ENHANCEMENT_SOFT_SHADOWS:
                 ENHANCEMENT_SOFT_SHADOW_KEY = enhancement_package.published_digest_key(elf.data)
 
-            for patch in enhancement_package.verify_and_resolve_data_sites(
+            for patch in plan["data_sites"] if plan is not None else enhancement_package.verify_and_resolve_data_sites(
                 pkg_validated, symbol_to_addr=sym_map, read_data_fn=_read_loaded_data,
             ):
                 ENHANCEMENT_DATA_PATCHES.append(
@@ -8030,12 +8398,14 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                 stock = enhancement_package.find_data_file(entry, enhancement_data_root)
                 ENHANCEMENT_DATA_FILES.append((
                     entry["path"], entry["sha256"],
+                    timing_package.rescale_binary_file(entry, stock, plan["rate"]) if plan is not None else
                     enhancement_package.transform_data_file(entry, stock), entry["id"]))
             ENHANCEMENT_PKG_META = {
                 "id": pkg_validated["id"],
                 "version": pkg_validated["version"],
-                "epoch": enhancement_package.AOT_ENHANCEMENT_PACKAGE_EPOCH,
-                "digest": enhancement_package.compute_package_digest(pkg_validated),
+                "epoch": (plan["epoch"] if plan is not None
+                          else enhancement_package.AOT_ENHANCEMENT_PACKAGE_EPOCH),
+                "digest": enhancement_package.compute_package_digest(declared),
                 "declaration_digest": declaration_digest,
                 "disc_id": declaration_disc_id,
                 "game_version": pkg_validated.get("game_version"),
@@ -8240,6 +8610,7 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
             "    return on;",
             "}",
             "uint32_t nk_enhancement_updates;",
+            *(["uint32_t nk_enhancement_phase;"] if ENHANCEMENT_STOCK_INTERVAL is not None else []),
             "void nk_enhancement_factor_kept(int *reported, const char *site, uint32_t pc, float value) {",
             "    if (*reported) return;",
             "    *reported = 1;",
@@ -8702,6 +9073,8 @@ def _translate(argv):
     SIMPLE_STUBS = HST_SIMPLE_STUBS if hst_profile else {}
     primary_walked_words = set()
     precomputed_stale_records = {}
+    regions = _Regions(resume_owners)
+    spans = span_index(ranges)
 
     for a in sorted(catalog):
         # The hand-written --profile=hst bodies are data: HST_CUSTOM_STUBS maps an address to
@@ -8733,12 +9106,12 @@ def _translate(argv):
         applied_before = (set(ENHANCEMENT_APPLIED) if ENHANCEMENT_SITES or ENHANCEMENT_ACE_SITES
                           else None)
         try:
-            flow = function_flow(elf, a, ranges, known, resume_owners=resume_owners,
-                                 dispatch_boundaries=dispatch_boundaries, options=options)
+            flow = function_flow(elf, a, spans, known, resume_owners=resume_owners,
+                                 dispatch_boundaries=dispatch_boundaries, options=options, regions=regions)
             if main_non_code_words:
-                primary_walked_words.update(flow[0])
+                _count_words(primary_walked_words, flow[0])
             body = "\n".join(emit_function(
-                elf, a, ranges, known, resume_owners=resume_owners,
+                elf, a, spans, known, resume_owners=resume_owners,
                 resumable=catalog[a].resumable, profile=profile,
                 dispatch_boundaries=dispatch_boundaries, stack_census=stack_census,
                 flow=flow, options=options))
@@ -8823,7 +9196,9 @@ def _translate(argv):
             sys.stderr.write(f"codegen: {format_boundary(exc, extra_elf_path)}\n")
             return 1
         extra_known = set(extra_analyzed)
-        extra_known = set(a for a in extra_known if in_ranges(a, extra_ranges))
+        spans = span_index(extra_ranges)
+        extra_known = set(a for a in extra_known if in_ranges(a, spans))
+        regions = _Regions()
         # Withdrawn seeds of an image without relocation evidence, as for the executable: no
         # entry, a dispatch boundary, and the words proven non-code out of the spans.
         extra_non_code = {a: hit for a, hit in extra_report.get("non_code", {}).items()
@@ -8891,16 +9266,16 @@ def _translate(argv):
             flow_error = None
             if extra_non_code_words:
                 try:
-                    flow = function_flow(extra_elf, a, extra_ranges, extra_known,
-                                         **extra_boundary_args, options=options)
-                    extra_walked.update(flow[0])
+                    flow = function_flow(extra_elf, a, spans, extra_known,
+                                         **extra_boundary_args, options=options, regions=regions)
+                    _count_words(extra_walked, flow[0])
                 except Unsupported as exc:
                     flow_error = exc
             try:
                 if flow_error is not None:
                     raise flow_error
                 body = "\n".join(emit_function(
-                    extra_elf, a, extra_ranges, extra_known, profile=profile,
+                    extra_elf, a, spans, extra_known, profile=profile, regions=regions,
                     stack_census=stack_census, flow=flow, options=options, **extra_boundary_args))
                 func_texts.append(llvm_body(body, extra_elf, a, extra_ranges, extra_known,
                                             **extra_boundary_args))

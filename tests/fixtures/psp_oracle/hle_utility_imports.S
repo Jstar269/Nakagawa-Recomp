@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
-/* User-mode sceUtility import block for CASE=hle-sysparam and CASE=hle-savedata-getsize.
-   Only the two system-parameter Get functions are declared for every case; no
-   SetSystemParam function is imported, so the probe cannot write a setting. Library name
+/* User-mode sceUtility imports for the utility probes. All cases declare the two
+   system-parameter getters. Case 233 can change a setting through sceImpose. Library name
    and version word match the PSPSDK libpsputility.a stubs.
 
    The rules from threadman_user_imports.S apply: IMPORT_START emits a global
@@ -31,8 +30,9 @@
    Case 204 (hle-adhocctl-switch) declares the net module pair and no dialog call.
    Case 207 (hle-adhoc-pdp) declares the same net module pair and no dialog call.
    Case 230 (hle-net-args) declares that pair too. Cases 231 (hle-user-misc) and 233
-   (hle-impose-language) declare no more sceUtility call; 233 has the language pair of sceImpose, which the
-   PSPSDK has no user stubs for. Case 232 (hle-utility-args) declares the four calls of all six dialogs; it passes only sizes no dialog accepts. Case 234
+   (hle-impose-language) add no sceUtility calls. Case 233 supplies its own sceImpose stubs for
+   the pinned PSPSDK. Case 232 (hle-utility-args) declares the four calls of all six dialogs
+   and passes only sizes no dialog accepts. Case 234
    (hle-utility-busy) declares the same, and starts only savedata, in a mode that shows nothing.
    The Makefile pins each build to exactly its sceUtility set (--exact-library). Each NID
    is the first four bytes, little-endian, of SHA-1 of the export name, and each matches

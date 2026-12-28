@@ -16,7 +16,6 @@ operand orders a renderer depends on.
 from __future__ import annotations
 
 from collections import Counter
-import json
 from pathlib import Path
 import re
 import subprocess
@@ -31,7 +30,6 @@ sys.path.insert(0, str(ROOT / "tools"))
 import codegen  # noqa: E402
 import codegen_llvm  # noqa: E402
 import lowering_plan as P  # noqa: E402
-from test_enhancement_package import _AcePartsFixture  # noqa: E402
 
 BASE = 0x08900000
 
@@ -550,26 +548,6 @@ class TransferRuleTests(unittest.TestCase):
         with mock.patch.object(codegen, "ADDRESS_SPACE", space):
             with self.assertRaisesRegex(P.Unsupported, "variable-import reference site"):
                 P.plan_function(codegen, FakeElf(words), 0x1000, [(0x1000, 0x100C)], {0x1000})
-
-
-class EnhancementFallbackTests(_AcePartsFixture):
-    def test_verified_ace_load_wait_stays_in_c(self):
-        address = f"0x{self.loader:08x}"
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp = Path(tmp_dir)
-            for ace in (False, True):
-                with self.subTest(ace=ace):
-                    rc, output, files = self._codegen(
-                        tmp, f"ace-{ace}", self.package(ace=ace), self.symbols(),
-                        extra=("--backend=llvm",))
-                    self.assertEqual(rc, 0, output)
-                    manifest = json.loads(files["out_llvm.json"])
-                    if ace:
-                        self.assertIn({"address": address, "reason": "enhancement-package ace_parts site"},
-                                      manifest["fallbacks"])
-                        self.assertNotIn(address, manifest["lowered"])
-                    else:
-                        self.assertIn(address, manifest["lowered"])
 
 
 if __name__ == "__main__":

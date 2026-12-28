@@ -131,7 +131,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | --- | --- |
 | `ghidra_scripts/` | Ghidra headless scripts: decompile to C, export the function CSV, list references. |
 | `nk_core/` | Portable preparation and runtime library shared by the tools. |
-| `psp_oracle/` | Host side of the PSP hardware oracle, runners, `oracle_matrix.py` (the one-command build, stage, qualify and run matrix), `verify_vfpu_addr.py` and `insn_trace.py` (the real-PSP instruction-trace differential). |
+| `psp_oracle/` | Host side of the PSP hardware oracle, runners, `oracle_matrix.py` (the one-command build, stage, qualify and run matrix), `user_mode_imports.py` (the import gate and, with `--inspect`, the static check of a built probe before it is loaded), `verify_vfpu_addr.py` and `insn_trace.py` (the real-PSP instruction-trace differential). |
 | `psp_threading_oracle/` | Threading analyzer, parser and evidence model. |
 
 <!-- tools-subpackages:end -->
@@ -165,6 +165,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `hle_registry_meta.py` | Curated classification metadata for the HLE registration manifest. |
 | `gen_nidnames.py` | Generate the NID name header from the tracked NID corpus. |
 | `gen_ui_assets.py` | Embed the vendored Kenney prompt glyphs and UI sounds (`third_party/kenney/`) in `src/ui/nk_ui_assets.c`; `--check` reports a stale file. |
+| `gen_badges.py` | Draw the README's own badges, `docs/images/badges/*.svg`, from the release notes, the release manifest, `docs/PLATFORMS.md` and the recorded hst-decomp figure; `--check` reports a stale one, `--refresh-hst-decomp` reads that figure again over the network. |
 | `gen_credits_table.py` | Write the launcher's Love All credits table, `src/player/ui/love_all_credits.c`, from `CREDITS.md`; `--check` reports a stale file. |
 | `nid_name_proof.py` | Independently verify and classify the entries of the generated NID name header. |
 | `nidseq.py` | Extract a trace's import sequence and verify it against an oracle trace. |
@@ -182,7 +183,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `microtest_gate.py` | Run the generated micro-tests for translator regressions. |
 | `funcdiff_cmp.py` | Fail-closed per-function trace comparison against a developer-supplied oracle trace. |
 | `verify_gates.py` | Run the optional differential verification gates without shell-specific syntax. |
-| `tracediff.py` | Diff two runtime traces in the format documented in `TRACE_FORMAT.md`. |
+| `tracediff.py` | Diff two runtime traces in the format documented in `TRACE_FORMAT.md`, instruction by instruction or at function entries only (`--function-entries`). |
 | `nksnap.py` | Read and write `nksnap` v1 snapshots and parse the snapshot runner's verdict lines (#1842). |
 | `form_sweep.py` | Census-driven sweep of every scalar ALU/FPU instruction form `codegen.py` emits: builds one synthetic function per register-aliasing and edge-value instance and reports MATCH, MISMATCH, NOT_CHECKED or MISSING against the reference interpreter (#1844). |
 | `import_audit.py` | Classify a PSP ELF's imports against the HLE registration manifest. |
@@ -224,7 +225,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `pspsdk_compare.py` | Deterministic comparison of PSPSDK declarations and Nakagawa HLE metadata. |
 | `pspsdk_sync.py` | Extract the pinned PSPSDK declarations and compare them with the HLE metadata. |
 | `psp_readiness.py` | Report local verification and PSP-oracle readiness without touching inputs. |
-| `psp_issue_matrix.py` | Generate a machine-readable classification matrix for every open GitHub issue. |
+| `psp_issue_matrix.py` | Generate a machine-readable classification matrix for every open GitHub issue from `assets/issue_routing.json`. For use by hand; `psp_readiness.py --run-focused` runs its test. |
 | `pspdev_lock.py` | Validate and report the pinned PSPDEV source/toolchain lock. |
 | `pspdev_probe.py` | Produce bounded local PSPDEV tool identity evidence without changing the lock. |
 | `validate_assets.py` | Cross-examine extracted assets against their golden references. |
@@ -246,16 +247,17 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `title_catalog_codegen.py` | Deterministic C generator for the native public title catalog. |
 | `title_runtime_config.py` | Emit the build-local runtime title configuration consumed by the runtime. |
 | `enhancement_package.py` | Validate and verify enhancement package declarations. |
+| `timing_package.py` | Plan a 60 FPS logic package for any stock rate; draft, extend and check one against an executable. |
 | `stage_runtime_dlls.py` | Stage the host runtime library closure beside a built player or title package. |
 | `make_app_icon.py` | Draw the app icon, `assets/brand/nakagawa.ico`, from the N1 mark SVG at seven sizes; `--check` reports a stale icon. |
 | `stage_install.py` | Stage a runnable player install (bin/, source/, icon) outside the build tree and write its desktop shortcut: a Windows `.lnk`, or on Linux a per-user `.desktop` entry and icon under `$XDG_DATA_HOME`. |
 | `build_profile.py` | Hash and record the build identities the native build depends on. |
-| `build_graph_snapshot.py` | Read-only snapshot of the current Make build graph. |
 | `record_toolchain.py` | Record observed live toolchain identities using the doctor's detection functions. |
 | `vulkan_sdk.py` | Vulkan SDK validation and discovery shared by the workspace doctor. |
 | `library_build.py` | Build every disc in a folder into one player data folder, with a per-title manifest, keyed by disc ID and image hash and checked against Redump's PSP list (the bundled one, or the data folder's import). |
 | `compat_table.py` | Turn a private library build into the public whole-library summary in `docs/COMPATIBILITY.md`: counts only, refusing any disc identifier. |
 | `library_sweep.py` | Run the production ISO bring-up route across a library and aggregate blockers. |
+| `library_survey.py` | Developers only: record every gap one run of a title shows, mark all that follows the first as tainted, and rank the gaps across titles. Never evidence. |
 | `library_regress.py` | Library regression net: record each title's ladder place (built, first frame, frames, how its launch ended) per run and commit, compare two runs for titles that went backwards, and run a timed boot-to-first-frame subset. |
 | `progress_tracker.py` | Run concrete gating checks against real outputs and emit a structured progress record. |
 
@@ -269,7 +271,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `public_candidate.py` | Materialize and audit an exact-ref public-safe source candidate. |
 | `public_export.py` | Single authoritative public export generator. |
 | `build_public_export.py` | Dry-runnable fresh public export generator and public-export gate verifier. |
-| `sync_drift_check.py` | Fail-closed reconciliation between a public-safe export and the public repository. |
+| `sync_drift_check.py` | Fail-closed reconciliation between a public-safe export and the public repository. For use by hand on the private side, since it needs an export of the private archive; `make check` runs its test. |
 | `provenance_ledger.py` | Build and validate the explicit public provenance ledger. |
 | `provenance_refresh.py` | Generate the public provenance controls with the hosted attestation logic. |
 | `admit_paths.py` | Admit new public paths in one command: derive each class, write the private admission and policy-delta records, build the clean candidate and run `admit-new-reviewed`, then print the push and the one refresh still to run; `--merge-profile` resolves a conflict on the profile, ledger or export in any merge mode. |
@@ -278,7 +280,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `modified_file_notice_audit.py` | Check the explicit notices recorded in the inherited-file manifest. |
 | `history_audit.py` | Non-destructive full-history secret, proprietary-material and privacy audit. |
 | `betterleaks_canary.py` | Exercise the pinned Betterleaks policy with synthetic, non-secret canaries. |
-| `gen_key_scrub_spec.py` | Generate a history-rewrite replacement spec that purges key constants. |
+| `gen_key_scrub_spec.py` | Generate a history-rewrite replacement spec that purges key constants. For use by hand, when a key has to leave the history; `verify_key_scrub.py` checks the result with the same encodings. |
 | `verify_key_scrub.py` | Check whether any key-handling constant is still reachable in Git history. |
 | `generate_sbom.py` | Generate SPDX and CycloneDX software-bill-of-materials artifacts for a release. |
 | `verify_sbom.py` | Verify dependency locks, the release manifest and the generated SBOM artifacts. |
@@ -299,7 +301,6 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `ci_required.py` | Evaluate the stable aggregate status for the path-gated CI workflow. |
 | `ci_test_shards.py` | Deterministic cost-weighted partition of the Python test modules into CI shards; weights in `tools/ci_test_weights.json`. |
 | `ci_trust_verdict.py` | Post the `Trusted CI verdict` status for a pull-request head: judges required CI jobs by producer and refuses unapproved CI changes (#373). |
-| `portability_inventory.py` | Public-safe portability inventory of the native runtime and build. |
 | `tree_lint.py` | Report tracked files that no other tracked file names; `--check` enforces the reference ratchet. |
 | `purity_gate.py` | Fail on PSP user-RAM address literals in `src/rt/` outside title config, self-tests, NIDs and its reviewed allowlist. |
 
@@ -375,6 +376,7 @@ in issue #317. The measured result snapshot is in
 | `test_analyze_import_stub_entries.py` | Import-table stubs outside the named code sections are owned function entries, with codegen bodies. |
 | `test_analyze_toml_emit.py` | Locks the analyzer TOML emitter's fail-closed string contract. |
 | `test_gen_ui_assets.py` | `src/ui/nk_ui_assets.c` embeds every vendored Kenney asset byte for byte and is current. |
+| `test_gen_badges.py` | Each README badge follows its source, a wrong version or status is refused, and the text is readable. |
 | `test_gen_credits_table.py` | `src/player/ui/love_all_credits.c` carries every section and credited name of `CREDITS.md` and is current. |
 | `test_analyzer_span_scope.py` | Regression tests for analyzer executable-span ownership. |
 | `test_codegen_continuations.py` | Linked transfers carry a resume boundary; unlinked ones stay tail dispatches. |
@@ -501,6 +503,7 @@ in issue #317. The measured result snapshot is in
 | `test_public_title_isolation.py` | Regression suite for public and private title isolation. |
 | `test_second_title_ingest.py` | Multi-title scalability: two distinct profiles ingest through one generic path. |
 | `test_showcase.py` | Source-owned showcase art and disc-image regression checks. |
+| `test_timing_package.py` | Version 2 frame-rate packages: exact images, refusals, generated code and the author commands. |
 | `test_title_catalog.py` | Title catalog generation, drift detection and native C lookup parity. |
 | `test_title_codegen_plan.py` | Title codegen plan contract: manifest-driven spans and fail-closed policy. |
 | `test_title_codegen_synthetic.py` | A source-owned manifest uses the generic planning path, deterministically. |
@@ -523,9 +526,8 @@ in issue #317. The measured result snapshot is in
 | `test_generate_benchmarks.py` | Tests for the benchmark generator: read-only, bounded and atomic. |
 | `test_lint_docs.py` | Offline deterministic tests for the documentation freshness linter, including this index. |
 | `test_mem_debug.py` | Unit tests for the interactive memory and CPU-state tool. |
-| `test_portability_inventory.py` | Tests for the public portability inventory. |
 | `test_production_smoke.py` | Regressions for the source-owned full-production smoke guest. |
-| `test_shader_embed.py` | Tests for deterministic checked-in Vulkan shader provenance. |
+| `test_shader_embed.py` | Tests for deterministic checked-in Vulkan shader provenance, and the GE shaders as OpenGL source. |
 | `test_soak_audit.py` | Contract tests for the soak run auditor. |
 | `test_vblank_ledger.py` | Contract tests for the whole-run VBLANK ledger audit. |
 | `test_evidence_model.py` | Evidence grading, revision identity and the fail-closed grade ladder. |
@@ -537,7 +539,7 @@ in issue #317. The measured result snapshot is in
 | `test_ge_flight_overhead.py` | Bench-output parsing, bootstrap interval and verdicts of the GE flight-recorder overhead driver. |
 | `test_funcdiff_cmp.py` | Fail-closed oracle trace comparison: divergence, empty and truncated traces fail. |
 | `test_gate_exit_resolution.py` | Shared exit-stub discovery and trace helpers used by the correctness gates. |
-| `test_gl_present.py` | The OpenGL presenter shows every pixel of a frame where the plan puts it, on desktop OpenGL 3.3 and OpenGL ES 3.0. |
+| `test_gl_present.py` | The OpenGL presenter shows every pixel of a frame where the plan puts it, and the GE's own shader draws the software GE's pixels, on desktop OpenGL 3.3 and OpenGL ES 3.0. |
 | `test_ge_capture.py` | GE capture route regressions. |
 | `test_ge_renderer_table.py` | The opt-in renderer table maps each operation to its own Vulkan function, and the Make switch adds the adapter only when asked. |
 | `test_ge_nonfinite_vertex.py` | Tests for the GE's fail-closed handling of a non-finite vertex. |
@@ -552,6 +554,7 @@ in issue #317. The measured result snapshot is in
 | `test_disc_verify.py` | Whole-image hashing, the Redump datafile reader (Redump's zip, refused entity-bearing lists), the bundled list against its pin, the verified retail / modified / unknown tiers, and bring-up library records keyed by disc ID plus hash. |
 | `test_library_sweep.py` | Regressions for the private, resumable library compatibility sweep. |
 | `test_library_regress.py` | The library ladder, its snapshots, the run comparer with its commit ranges, the fast subset's rotation and budget, and title slots. |
+| `test_library_survey.py` | The library survey: gap parsing, the taint marks and limit, the refusals by the evidence tools, and an opt-in run of a homebrew program. |
 | `test_matrix_disposition.py` | Guard the evidence-matrix disposition field against becoming uninformative. |
 | `test_matrix_report.py` | Generate a conservative, machine-readable unittest evidence matrix. |
 | `test_parse_fuzz.py` | Seeded, deterministic mutation fuzzing over the public offline parsers. |
@@ -617,7 +620,6 @@ in issue #317. The measured result snapshot is in
 | Module | Purpose |
 | --- | --- |
 | `test_native_core_build.py` | Checks the native-core-tests dry run: every test binary it shows being linked is run after its link and every binary run is linked, one compile per flag set. |
-| `test_build_graph_snapshot.py` | Tests for the read-only build graph snapshot. |
 | `test_build_system_parity.py` | Machine-checkable parity between the Makefile and the CMake build. |
 | `test_ci_paths.py` | Path-gated CI classification tests. |
 | `test_ci_required.py` | Required-CI status evaluation tests. |

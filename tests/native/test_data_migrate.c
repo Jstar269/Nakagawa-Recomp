@@ -274,9 +274,17 @@ static void test_rule_table(void) {
         CHECK(shown == (strcmp(c->notice, "yes") == 0), what);
         if (shown) {
             char new_root[NK_MAX_PATH];
+            char old_cfg[NK_MAX_PATH], old_data[NK_MAX_PATH], old_saves[NK_MAX_PATH];
             parent_of(g_layout.new_layout.path[NK_PATH_DATA], new_root, sizeof(new_root));
+            parent_of(g_layout.old_layout.path[NK_PATH_CONFIG], old_cfg, sizeof(old_cfg));
+            parent_of(g_layout.old_layout.path[NK_PATH_DATA], old_data, sizeof(old_data));
+            parent_of(g_layout.old_layout.path[NK_PATH_SAVES], old_saves, sizeof(old_saves));
+            const char *expected_old =
+                (old_cfg[0] && strcmp(old_cfg, old_data) == 0 && strcmp(old_data, old_saves) == 0)
+                    ? old_data
+                    : g_layout.old_layout.path[NK_PATH_DATA];
             CHECK(strncmp(notice, "Nakagawa uses ", 14u) == 0 &&
-                      strstr(notice, g_layout.old_layout.path[NK_PATH_DATA]) == notice + 14 &&
+                      strstr(notice, expected_old) == notice + 14 &&
                       strstr(notice, new_root) != NULL,
                   "the notice names the old folder in use first, then the new one");
         }

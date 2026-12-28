@@ -154,4 +154,12 @@ int nk_rename_utf8(const char *from, const char *to) {
     return rename(from, to);
 }
 
+bool nk_platform_sjis_to_host_path(const char *member, char *out_path, size_t out_size) {
+    if (!member || !out_path || out_size == 0) return false;
+    size_t length = strlen(member);
+    if (length >= out_size) return false;
+    memcpy(out_path, member, length + 1u);
+    return true;
+}
+
 #endif /* !_WIN32 */

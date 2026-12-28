@@ -15,6 +15,14 @@
 /* Shared file-open primitive also declared by nk_platform.h for platform callers. */
 FILE *nk_fopen_utf8(const char *path, const char *mode);
 
+/* POSIX file metadata (mtime/ctime in nanoseconds, size, device, inode). Lives in
+ * nk_shared_helpers.c so callers avoid Darwin st_mtimespec vs POSIX st_mtim branches.
+ * On Windows, returns false (Win32 callers use GetFileAttributesExW / Handle APIs). */
+bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
+                                   uint64_t *out_size, uint64_t *out_mtime_ns,
+                                   uint64_t *out_ctime_ns, uint64_t *out_dev,
+                                   uint64_t *out_ino);
+
 /* Whether `path` names a Windows device rather than a file or folder: the rule
  * nk_platform_path_is_device documents in nk_platform.h, which calls this on Win32. It lives
  * here so the readers linked without a platform layer (the disc reader in nk_iso.c, which the
@@ -260,6 +268,19 @@ typedef enum {
 
 const char *nk_twin_refusal_event(NkTwinRefusal reason);
 NkTwinRefusal nk_twin_refusal_event_parse(const char *line);
+
+/* An optional display part the session asked for: whether this display and graphics driver can do
+ * it. The runtime writes one line per part it was asked for, once the window is up:
+ *   BOOT_EVENT phase=display_option option=<name> state=on|unavailable
+ * and the player keeps the answer for the part's row until a later session gives another. */
+typedef enum NkDisplayOption {
+    NK_DISPLAY_OPTION_LOW_LATENCY = 0,   /* SR_LOW_LATENCY (#2299) */
+    NK_DISPLAY_OPTION_HDR,               /* SR_HDR (#2298) */
+    NK_DISPLAY_OPTION_COUNT
+} NkDisplayOption;
+const char *nk_display_option_event(NkDisplayOption option, bool available);
+/* 1 for "on", 0 for "unavailable", with the part in *option; -1 for any other line. */
+int nk_display_option_event_parse(const char *line, NkDisplayOption *option);
 
 /* A save directory the runtime's save recovery refused (#4584): it kept every file but cannot
  * use the directory, so every later load and save of it fails until it is repaired. The runtime
@@ -592,13 +613,16 @@ static inline void nk_sha256_update(NkSha256 *ctx, const uint8_t *data, size_t l
 
 static inline void nk_sha256_finish(NkSha256 *ctx, uint8_t digest[32]) {
     uint64_t bits = ctx->bit_count;
-    ctx->block[ctx->block_len++] = 0x80;
-    if (ctx->block_len > 56) {
-        memset(ctx->block + ctx->block_len, 0, sizeof(ctx->block) - ctx->block_len);
+    /* nk_sha256_update leaves less than a whole block here. GCC 14 can't see that at -O3 and warns
+     * of a write past the block (-Warray-bounds), so the limit is written out. */
+    size_t used = ctx->block_len % sizeof(ctx->block);
+    ctx->block[used++] = 0x80;
+    if (used > 56) {
+        memset(ctx->block + used, 0, sizeof(ctx->block) - used);
         nk_sha256_transform(ctx, ctx->block);
-        ctx->block_len = 0;
+        used = 0;
     }
-    memset(ctx->block + ctx->block_len, 0, 56 - ctx->block_len);
+    memset(ctx->block + used, 0, 56 - used);
     for (size_t i = 0; i < 8; i++) {
         ctx->block[63 - i] = (uint8_t)(bits >> (i * 8));
     }

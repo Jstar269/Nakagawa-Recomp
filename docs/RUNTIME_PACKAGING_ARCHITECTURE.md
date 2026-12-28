@@ -454,7 +454,7 @@ entry; a cross-volume promotion copies them. Cleanup protects every cache entry
 named by an installed package variant and retains at most one unreferenced
 previous entry per disc. AOT-stage directories share generated C by its
 generated-code digest and keep the active stages plus at most one previous
-stage. Cleanup never follows symlinks. The completion manifest contains the
+stage. Cleanup never follows symlinks or junctions. The completion manifest contains the
 canonical cache key and a SHA-256 record for every retained package file.
 Because hard-linked package and cache files share bytes, damage to an installed
 artifact also invalidates its cache copy. The next build verifies the AOT stage
@@ -493,6 +493,15 @@ diagnostics. The runtime
 therefore compiles once and serves every game, and a rebuild of an unchanged game
 compiles nothing.
 
+Each cached file (`<key>.nko`) starts with the SHA-256 of its object and is written to
+the disk before it gets its name. An object that does not match its digest is removed
+and compiled again, and the build log says how many there were. The `.o` files that
+older versions kept in the same folders have no digest: they are never used, and the
+first build that finishes compiling removes them (#5702).
+Either folder below may itself be a symlink or a junction, for example to another drive:
+builds read, store and prune through it, so its limit holds there too. A link inside the
+folder is neither used nor pruned.
+
 * `<user data>/cache/objects/` holds runtime and game objects.
   `NK_OBJECT_CACHE_MAX_BYTES` bounds it (default 2 GiB, least recently used first).
   `NK_OBJECT_CACHE_DIR=0` turns reuse off for one build.
@@ -508,8 +517,25 @@ compiles nothing.
   (`build-package --no-shared-libraries`) and clears the folder. A module carried
   twice in one build, or a stack-census build, keeps its indexed `m<k>` names inside
   the game's chunks.
+* `<user data>/cache/build-shared/fonts-<digest>/` is Make's `BUILD_ROOT` for a package build
+  (`package_cache.shared_build_root`, #5697): the project fonts and the SDL3 lookup, which every
+  build shares. **Build for 3DS** generates its code with the same folder; the 3DS program and its
+  fonts are built in the disc's own work folder. The digest covers the files the fonts are made from, because Make compares only
+  file times and a newer release's files can be older than an earlier release's fonts. Two builds
+  can use the folder at once: each file is written beside its place and renamed into it, and a
+  font's PGF, which Make looks at, comes after its licence text and manifest. The folder is no
+  part of the package cache key. A `BUILD_ROOT` the caller sets is used as it is, and where Make
+  can't take the data folder's name the folder is named the way the build's output folder is.
+* `<user data>/cache/build-shared/tools/` holds `nk_decrypt` and `nk_disc_expand`, which the Python
+  tools build when a disc's program is still encrypted or its image is compressed
+  (`package_cache.find_or_build_helper_tool`). Each has a folder named by a digest of its sources,
+  and a tool is renamed into place once it is whole. One already in the program's `build` folder,
+  as in a source checkout, is used from there.
 
-Neither folder is shipped, uploaded or shared: both stay in the player's data
+With these two folders a build needs no write access to the program's own folder. Only Python's
+`__pycache__` folders appear there, where it can write.
+
+None of these folders is shipped, uploaded or shared: all stay in the player's data
 folder like the package entries.
 
 ### Packages built by an older Nakagawa (v0.0.2)
@@ -522,7 +548,7 @@ package since v0.0.1 records it, and the native validator already requires it:
 | Value | Where the package records it | What it covers |
 | --- | --- | --- |
 | `runtime_source_digest` | `cache.key.native.components` | `src/rt`, `src/core`, `src/ui` and the third-party headers they include (`third_party/clay`, `stb`, `portable-snippets`), the `Makefile` and `mk/*.mk`, `assets/vfpu` (`package_cache.source_tree_digest`) |
-| `analyzer_sha256` | `cache.key.aot.components` | `tools/analyze.py` and `tools/analyze_cfg.py` (`package_cache.analyzer_sources_sha256`) |
+| `analyzer_sha256` | `cache.key.aot.components` | `tools/analyze.py`, the project modules the analyzer, code generator and planner use for translation, `src/rt/hle_evidence.h` and `tools/nid_corpus.json` (`package_cache.ANALYZER_SOURCES`, `analyzer_sources_sha256`) |
 | `codegen_sha256` | `cache.key.aot.components` | `tools/codegen.py` |
 | `planner_sha256` | `cache.codegen_options` | `tools/title_codegen_plan.py` |
 
@@ -637,7 +663,7 @@ What the player does (it suggests a rebuild and never forces one):
 A rebuild never removes the old package first. The build runs in the
 content-addressed cache entry, is validated, copied next to the package,
 validated again, and only then swapped in, with the old package moved back if
-the swap fails (`_promote_cache_entry` in `tools/nk_cli.py`). It also stays on
+the swap fails (`_promote_staged_package` in `tools/nk_cli.py`). It also stays on
 disk until the title's identity record is written, and goes back if that write
 fails or the build is cancelled during it (a process killed outright cannot run
 this step). A failed or
@@ -867,11 +893,11 @@ below against the option table and the variables in `docs/SETUP.md`.
 | Class | Variables | Contract and source |
 | --- | --- | --- |
 | Build and toolchain inputs | `BUILD_DIR`, `BUILD_ROOT`, `CC`, `GAME_NAME`, `MSYS_PATH`, `NK_BUILD_ROOT`, `NK_INSTALL_ROOT`, `NK_PACKAGE_JOBS`, `NK_POWERSHELL`, `PYTHON`, `SDL3_DIR`, `SDL3_DLL`, `SDL3_PATH`, `SDL3_TTF_DLL`, `TITLE_MANIFEST`, `VULKAN_SDK` | These inputs select compilers, interpreters, dependency paths, or build inputs and outputs. The Vulkan tool uses `VULKAN_SDK` after an explicit SDK path (`tools/vulkan_sdk.py`). SDL discovery consults `SDL3_DIR`, then `SDL3_PATH`, when no explicit path was given (`tools/nk_doctor_checks.py`). The staged SDL library overrides are `SDL3_DLL` and `SDL3_TTF_DLL`. |
-| Documented runtime overrides | `SR_ACE`, `SR_CHEATS`, `SR_CHEATS_FILE`, `SR_FAST_FORWARD_SPEED`, `SR_FPS_CAP`, `SR_GPU_PIPELINE_CACHE`, `SR_MEMSTICK`, `SR_MOVIE_UPSCALE`, `SR_PRESENT_SCALING`, `SR_PRESENT_UPSCALE`, `SR_RECORD`, `SR_REPLAY`, `SR_SYSTEM_REGISTRY`, `SR_TEX_SCALE_BUDGET_MB`, `SR_USER_DATA_ROOT`, `SR_VIDEO`, `SR_VIDEOREC_DIR`, `SR_WATCHDOG_EXIT` | These listed runtime controls are user-facing and follow the notice policy below. The registry carries each name's kind and default. An invalid `SR_USER_DATA_ROOT` is refused by name. Point `SR_MEMSTICK` at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. `SR_SYSTEM_REGISTRY` overrides the registry overlay path (`src/rt/hle_data.c:107-144`): an empty value falls back to the default, and a configured file that cannot be read leaves the change in memory only (`src/rt/hle.c:2190-2200`). |
+| Documented runtime overrides | `SR_ACE`, `SR_CHEATS`, `SR_CHEATS_FILE`, `SR_FAST_FORWARD_SPEED`, `SR_FPS_CAP`, `SR_GPU_PIPELINE_CACHE`, `SR_HDR`, `SR_LOW_LATENCY`, `SR_MEMSTICK`, `SR_MOVIE_UPSCALE`, `SR_PRESENT_SCALING`, `SR_PRESENT_UPSCALE`, `SR_RECORD`, `SR_REPLAY`, `SR_SYSTEM_REGISTRY`, `SR_TEX_SCALE_BUDGET_MB`, `SR_USER_DATA_ROOT`, `SR_VIDEO`, `SR_VIDEOREC_DIR`, `SR_WATCHDOG_EXIT` | These listed runtime controls are user-facing and follow the notice policy below. The registry carries each name's kind and default. An invalid `SR_USER_DATA_ROOT` is refused by name. Point `SR_MEMSTICK` at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. `SR_SYSTEM_REGISTRY` overrides the registry overlay path (`src/rt/hle_data.c:107-144`): an empty value falls back to the default, and a configured file that cannot be read leaves the change in memory only (`src/rt/hle.c:2190-2200`). |
 | Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_ID`, `SR_GAME_TITLE`, `SR_LOCAL_PLAY_HOST`, `SR_MODULE_DIR`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, online ad hoc and Local play, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
 | Inherited fallback, not a launcher export | `SR_INPUT_PROFILE` | The runtime reads it only when `NK_INPUT_PROFILE` is unset or empty (`src/core/nk_input_profile.c:2491-2493`; `src/rt/env_registry.h:173`). It is the older name and a fallback, not an alias the launcher writes; an inherited value can reach a launch whose `NK_INPUT_PROFILE` is unset. |
 | Retired runtime overrides | `SR_GLYPHS`, `SR_SMART_2D`, `SR_TEX_SCALE` | Nonempty inherited values are masked on player starts. A directly started runtime refuses nonempty values by name. These controls now use keys in `SR_ACE` (`src/rt/ace.c`). |
-| Diagnostic and developer-only | `SR_DEBUG`, `SR_GE_TIMING`, `SR_HEADLESS_ACCEPT_PRESENTED_FRAMES`, `SR_WINDOW_HIDDEN` | Diagnostic logging, the GE timing model and the frame-acceptance checkpoint are developer controls. `SR_WINDOW_HIDDEN` keeps a test or scripted run off the desktop: hidden presenter windows, and the player's message boxes written to stderr instead. `docs/DEBUGGING.md` describes other registry families, including log, flight recorder and snapshot controls. |
+| Diagnostic and developer-only | `SR_DEBUG`, `SR_GE_THREAD`, `SR_GE_TIMING`, `SR_HEADLESS_ACCEPT_PRESENTED_FRAMES`, `SR_WINDOW_HIDDEN` | Diagnostic logging, the GE thread, the GE timing model and the frame-acceptance checkpoint are developer controls. `SR_WINDOW_HIDDEN` keeps a test or scripted run off the desktop: hidden presenter windows, and the player's message boxes written to stderr instead. `docs/DEBUGGING.md` describes other registry families, including log, flight recorder and snapshot controls. |
 | Host and system | `APPDATA`, `HOME`, `LOCALAPPDATA`, `MSYS_NO_PATHCONV`, `PATH`, `SDL_VIDEO_DRIVER`, `SDL_VIDEODRIVER`, `TEMP`, `USERPROFILE`, `WINDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | Set by the host and read for their value. The runtime registry excludes `APPDATA` and `LOCALAPPDATA`, which are launcher and tooling inputs, and `MSYS_NO_PATHCONV`, which controls Git Bash path conversion. |
 | Test-only | `ATRAC3P_FIXTURE`, `CODEGEN_ORACLE`, `FUZZ_CONSTRAINT`, `FUZZ_SEED`, `FUZZ_TRIALS`, `LOCAL_COSIM_TRACE`, `MICROTEST_MODULE`, `MICROTEST_ORACLE`, `NK_RECOMPLAUNCHER_SCHEMA`, `NK_VIDEOREC_FAKE_FFMPEG`, `PSP_HARDWARE_TRACE` | Inputs to self-tests and verification tools. The oracle, microtest and trace inputs belong to build and test commands outside the runtime registry. |
 
@@ -988,7 +1014,11 @@ round-trip them, and cover the newer-file refusal for the versions they use.
 the package (`cc1`, `as`, `ld`, as `-print-prog-name` resolves them), with no
 paths: a binutils update replaces the assembler and linker without touching the
 driver, and now recompiles the native package (generated C is reused), while an
-unchanged toolchain at another path keeps the key. `runtime_source_digest` covers
+unchanged toolchain at another path keeps the key. Clang has no `cc1`, so it is named
+by its version line and by each program that `-###` says it runs; that also tells two
+NDKs apart, whose drivers are the same script. `compile_flags` ends in `SDL3_TTF=1`
+when Make finds SDL3_ttf, so a package built before it was installed is recompiled;
+a build without it keeps its key. `runtime_source_digest` covers
 what a package is compiled from: `src/rt`, `src/core`, the overlay's UI library
 `src/ui`, the third-party headers those include (`third_party/clay`, `stb`,
 `portable-snippets`), the `Makefile` and its `mk/*.mk` fragments. The player's own
@@ -1096,6 +1126,7 @@ moves all of it into one folder (`nk_platform_set_app_data_dir_override`).
 | `<user data>\title-input-identities\<DISC_ID>\` | the exact local input identity a package must match (Section 5) | `nk_cli` |
 | `<user data>\cache\packages\<DISC_ID>\` | built AOT packages, content-addressed, promoted by rename (Section 6) | `nk_cli` |
 | `<user data>\cache\objects\`, `cache\shared-libraries\` | shared compiled objects and disc libraries (#1306) | `nk_cli` |
+| `<user data>\cache\build-shared\` | the project fonts and SDL3 lookup package builds share, and the tools that decrypt and expand a disc for the Python commands (#5697) | `nk_cli` |
 | `<user data>\fonts\v2\` | fonts imported from the user's own PSP, with `manifest.json` | user |
 | `<user data>\prerequisites\` | the consented per-user prerequisite download (absent when `prereqs/` is bundled) | player |
 | `<user data>\downloads\` | a verified update ZIP and, outside a release folder, its unpacked copy | player |
@@ -1152,8 +1183,8 @@ only; the per-user folders above stay until the user deletes them.
   title inputs are not keyed on an epoch and survive.
 * **Uninstall removes only what the install wrote.** `python tools/stage_install.py --uninstall --dest
   <folder>` removes `bin/`, `source/`, the icon, the install marker and the shortcuts and desktop entries the
-  marker records, and nothing else: it never reads or deletes the per-user folders above, a file
-  the user added beside the install survives, a recorded path with a name the tool does not write is skipped, and
+  marker records that still start this copy, and nothing else: it never reads or deletes the per-user folders above, a file
+  the user added beside the install survives, a recorded shortcut of another copy is skipped, and
   a folder with no marker is refused. In portable mode `bin/data` and `bin/portable.txt` stay. An unpacked ZIP is
   removed by deleting its folder. `tools/test_stage_install.py` (`UninstallTests`) covers each rule. The
   `Setup.exe` uninstaller follows the same rule: it removes what Setup installed and keeps the per-user folders

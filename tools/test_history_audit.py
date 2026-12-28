@@ -2,6 +2,7 @@
 # Copyright (C) 2026 the Nakagawa Recomp authors
 
 from pathlib import Path
+import subprocess
 import tempfile
 import sys
 import time
@@ -167,6 +168,43 @@ class TestHistoryAudit(unittest.TestCase):
                     any(f.code == "HISTORICAL_BLOB_SECRET" for f in self._blob_findings(pem)),
                     "a " + label + " key body must still be caught",
                 )
+
+    def test_blank_lines_before_the_key_body_do_not_hide_it(self):
+        """What the two parts of the former pattern matched together, one part matches now (#6004)."""
+        body = "MIIEowIBAAKCAQEAx7Vq9kZ3mQ8Jf2pL0sYtWn4cB6dHgR1uEvXaTzKmNpQrSuVw"
+        for label in ("", "RSA ", "EC ", "OPENSSH ", "DSA ", "ENCRYPTED "):
+            begin = "-----BE" + "GIN " + label + "PRIVATE KEY-----"
+            for eol in ("\n", "\r\n"):
+                for blank_lines in (["", ""], [" ", "\t", "  "], ["short/base64+line=="]):
+                    with self.subTest(label=label, eol=eol, blank_lines=blank_lines):
+                        text = eol.join([begin + " ", *blank_lines, body[:40], ""])
+                        self.assertIsNotNone(history_audit.PEM_KEY_MATERIAL.search(text))
+                        # One character short of a full line is no key body, whatever stands before it.
+                        self.assertIsNone(history_audit.PEM_KEY_MATERIAL.search(text.replace(body[:40], body[:39])))
+
+    def test_a_megabyte_of_line_ends_after_a_key_header_is_scanned_in_seconds(self):
+        """Failing before (#6004): each blank line after a key header doubled as part of the body, so the time grew
+        with the square of their number, about two hours for these files. The scan runs in a process of its own:
+        a slow pattern cannot be interrupted, so it fails here at the limit instead of holding the suite."""
+        begin = "-----BE" + "GIN RSA PRIVATE KEY-----"
+        body = "MIIEowIBAAKCAQEAx7Vq9kZ3mQ8Jf2pL0sYtWn4cB6dHgR1uEvXaTzKmNpQrSuVw"
+        blank = begin + "\n" * (1024 * 1024)
+        scan = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import history_audit\n"
+                "for f in history_audit.audit_history_blob_contents(Path(sys.argv[2]), private_roots=()):\n"
+                "    print(f.code, f.path)\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_git(["init", "-q"], cwd=root, check=True, capture_output=True)
+            (root / "header.md").write_bytes(blank.encode())
+            (root / "key.md").write_bytes((blank + body + "\n").encode())
+            run_git(["-c", "core.autocrlf=false", "add", "."], cwd=root, check=True)
+            run_git(["commit", "-qm", "fixture"], cwd=root, check=True)
+            try:
+                done = subprocess.run([sys.executable, "-c", scan, str(Path(history_audit.__file__).parent), str(root)],
+                                      capture_output=True, text=True, timeout=60, check=False)
+            except subprocess.TimeoutExpired:
+                self.fail("two files of 1 MiB kept the audit busy for 60 s")
+        self.assertEqual((done.returncode, done.stdout), (0, "HISTORICAL_BLOB_SECRET key.md\n"), done.stderr)
 
     def test_control_character_or_stray_byte_does_not_hide_a_secret_or_path(self):
         # A vertical tab, an ANSI colour code or one cp1252 byte made the whole blob

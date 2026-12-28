@@ -36,7 +36,7 @@ SrPgd *sr_pgd_open(const uint8_t header[0x90], const uint8_t vkey[16],
 /* 1 when the first eight bytes are the PSP-EDAT magic "\0PSPEDAT". */
 int sr_pgd_is_edata(const uint8_t *head, size_t len);
 /* Open a PSP-EDAT file from its first SR_EDATA_PROBE_BYTES bytes and its stored size. keys is
- * NULL for the built-in tables, the only source the runtime uses. */
+ * NULL for the built-in tables and, for DRM type 2, the user's console file. */
 SrPgd *sr_pgd_open_edata(const uint8_t head[SR_EDATA_PROBE_BYTES], uint32_t file_size,
                          const struct NkKeystore *keys, SrPgdError *error);
 uint32_t sr_pgd_member_size(const SrPgd *p);

@@ -353,9 +353,49 @@ static uint32_t display_scanout_bytes(const DisplayFrameState *fb) {
     return (uint32_t)fb->stride * (fb->fmt == 3 ? 4u : 2u) * SCANOUT_HEIGHT;
 }
 
+/* A present of the active buffer that the display did not take: it was busy, or the output slot
+ * was already used. The window then still shows an older picture, so sr_vblank_tick presents the
+ * buffer again until the display takes it or the guest sets another one (#5631).
+ *
+ * A guest that sets a picture with sync=0 in every VBLANK period replaces the refused one before
+ * the period is over. A retry at the VBLANK would show the older picture first and use up the
+ * output slot of the newer one, which would be refused in turn and shown a VBLANK late, and so
+ * on for as long as the guest keeps that pace. So the retry of such a flip lets one VBLANK pass:
+ * it runs only once a whole period brought no new picture.
+ *
+ * Only a run paced to real time retries. Without that pacing the display is never too busy
+ * (gui_frame_may_skip_busy_display), and a run on the deterministic clock presents as it did. */
+static struct {
+    int pending;           /* the active buffer's present was refused */
+    int let_pass;          /* VBLANKs to let pass before the first retry */
+    int flipped;           /* a sync=0 flip since the last VBLANK */
+    int flipped_before;    /* a sync=0 flip in the VBLANK period before that one */
+} s_refused_present;
+
+static int display_retries_refused_present(void) {
+    extern int sched_vbl_paced(void);
+    return sched_vbl_paced() || sr_savestate_mode();
+}
+
+/* Whether this VBLANK, which applied no new flip, presents the refused buffer again. */
+static int display_refused_present_due(void) {
+    if (!s_refused_present.pending) return 0;
+    if (s_refused_present.let_pass) {
+        s_refused_present.let_pass--;
+        return 0;
+    }
+    /* Smooth motion holds this very picture and shows it itself (gui_ace_vblank). */
+    if (ace_smooth_holds_newest()) {
+        s_refused_present.pending = 0;
+        return 0;
+    }
+    return 1;
+}
+
 /* Returns 1 when the presenter accepted the active framebuffer (the frame a present trace
  * reports as HOST_PRESENT_SUBMITTED), 0 when nothing was presented. */
 static int display_present_frame(void) {
+    s_refused_present.pending = 0;
     if (!display_scanout_matches()) {
         if (s_shown_scanout.gpu) ge_watch_cpu_scanout(0, 0, 0, 0);
         s_shown_scanout.frame.addr = 0;
@@ -374,6 +414,7 @@ static int display_present_frame(void) {
     s_present_used_gpu = 0;
     int presented = gui_present(s_display_active.addr, s_display_active.fmt,
                                 (uint32_t)s_display_active.stride);
+    s_refused_present.pending = !presented && display_retries_refused_present();
     if (presented) {
         display_remember_scanout();
         if (sr_perf_enabled) sr_perf_present_frame(s_display_active.addr, display_scanout_bytes(&s_display_active),
@@ -387,7 +428,7 @@ static int display_present_frame(void) {
                     s_display_active.stride);
         ge_transition_trace_check("present", s_vcount);
     }
-    return presented;
+    return presented != 0;
 }
 
 /* A probe verdict that ends a reported dark stretch is a boot event for the player. */
@@ -421,11 +462,42 @@ static void picture_probe_collect(int block) {
  * was set, and the read count the last measured frame was charged with. A read is charged to the
  * first new frame set after it: a read after a frame's SetFrameBuf cannot be in that frame, and
  * one whose frame was presented never ages into a later one. A flip of a latched frame or of the
- * frame already shown leaves the read for the next new frame. */
+ * frame already shown leaves the read for the next new frame.
+ *
+ * Only a present the presenter took is counted. A new frame it refused is kept with its own read
+ * (s_flip_unshown): the next present it takes shows that frame for the first time, unless a newer
+ * frame replaced it. */
 static int s_flip_set;
 static uint64_t s_flip_read_seq;
 static uint64_t s_flip_input_ns;
 static uint64_t s_flip_counted_seq;
+static int s_flip_unshown;
+static uint64_t s_flip_unshown_read_seq;
+static uint64_t s_flip_unshown_input_ns;
+
+/* A flip is being submitted: the frame it shows, if new, is the one to measure. */
+static void display_latency_flip(int new_frame) {
+    if (!s_flip_set) return;
+    s_flip_set = 0;
+    if (!new_frame) return;
+    s_flip_unshown = 1;
+    s_flip_unshown_read_seq = s_flip_read_seq;
+    s_flip_unshown_input_ns = s_flip_input_ns;
+}
+
+/* The presenter took the frame submitted at now_ns. A new frame set after a read no earlier frame
+ * was charged with is measured from that read's poll. Any other present, a repeat of the frame
+ * shown, pixels the CPU changed in it, or a new frame set with no read since the last measured
+ * one, is counted, not measured: the age of an older read is not that frame's latency. */
+static void display_latency_shown(uint64_t now_ns) {
+    if (s_flip_unshown && s_flip_unshown_read_seq != s_flip_counted_seq) {
+        s_flip_counted_seq = s_flip_unshown_read_seq;
+        if (now_ns > s_flip_unshown_input_ns) ace_note_input_latency(now_ns - s_flip_unshown_input_ns);
+    } else {
+        ace_note_frame_without_read();
+    }
+    s_flip_unshown = 0;
+}
 
 /* Present the active framebuffer, then close this frame's capture (fbcap.h): the presenter
  * that showed the frame has already serviced an armed capture, and an arm nobody serviced
@@ -433,6 +505,7 @@ static uint64_t s_flip_counted_seq;
  * attempted", so a later present can never publish this frame's path with newer pixels.
  * Returns whether the presenter accepted the frame (display_present_frame). */
 static int display_present_active(int guest_flip) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     /* Dark-picture watch (fbcap.h): every SR_PICTURE_PROBE_EVERY VBLANKs, a present no file
      * capture wanted carries a picture probe. A presenter that serves it from host memory
      * does so inside this present, so its result is taken right after; one that reads it
@@ -457,20 +530,9 @@ static int display_present_active(int guest_flip) {
         new_frame = ace_flip(s_display_active.addr & 0x1FFFFFu, bytes, s_vcount,
                              sr_host_monotonic_ms() * 1000000ull);
     }
-    if (guest_flip && ace_pad_requested() && s_flip_set) {
-        /* A new frame set after a read no earlier frame was charged with is measured from that
-         * read's poll. Any other present, a repeat of the frame shown or a new frame set with no
-         * read since the last measured one, is counted, not measured: the age of an older read
-         * is not that frame's latency. */
-        const uint64_t now = sched_host_now_ns();
-        if (new_frame && s_flip_read_seq != s_flip_counted_seq) {
-            s_flip_counted_seq = s_flip_read_seq;
-            if (now > s_flip_input_ns) ace_note_input_latency(now - s_flip_input_ns);
-        } else {
-            ace_note_frame_without_read();
-        }
-        s_flip_set = 0;
-    }
+    const int measure = ace_pad_requested();
+    const uint64_t submitted_ns = measure ? sched_host_now_ns() : 0u;
+    if (measure && guest_flip) display_latency_flip(new_frame);
     if (guest_flip) {
         /* The recording and host mip-chain windows count the guest's flips
          * before the presenter's slot rule can drop any. */
@@ -478,6 +540,7 @@ static int display_present_active(int guest_flip) {
         DISPLAY_NOTE_GUEST_FLIP();
     }
     const int presented = display_present_frame();
+    if (presented && measure) display_latency_shown(submitted_ns);
     sr_capture_cancel();
     uint32_t brightest;
     if (probe && sr_capture_probe_take(&brightest)) {
@@ -677,7 +740,7 @@ invalid:
 /* Called right after display_present_active() with its answer. PASS must only ever mean a
  * presented frame, and only the presenter knows whether it took this one: it may decline
  * after every check made here (an output slot already used in this scanout, a busy display),
- * which happens to most guest flips on the deterministic clock (#3650). So the capture is
+ * which can drop most flips on the deterministic clock without a recording (#3650). The capture is
  * written only for a present the presenter accepted, from the framebuffer it was handed; no
  * guest code has run since. Every present counts, a repeat of a changed static scanout too: it
  * can take the vblank's slot, and the guest's own flip is then declined. A selected vblank with
@@ -989,6 +1052,11 @@ static void display_after_present(uint32_t armed_vcount) {
     }
 }
 
+static int s_fbdiag = -1;
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_fbdiag(int on) { s_fbdiag = on; }
+#endif
+
 static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
     static int first_present = 1;
     uint32_t addr = A0;
@@ -1043,7 +1111,9 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
          * frame is exactly the one being presented. */
         fbcap_arm_for_present(s_vcount, &s_display_active, 1, s_framebuf != 0);
         psmf_av_video_presented(s_display_active.addr, s_display_active.stride, s_display_active.fmt);
+        s_refused_present.flipped = 1;
         vramdump_after_present(s_vcount, &s_display_active, display_present_active(1));
+        s_refused_present.let_pass = s_refused_present.flipped_before;
         screenshot_after_present();
     } else {
         s_setfb.latched++;
@@ -1063,9 +1133,9 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
      * the one the GE just drew into. A mismatch means the presented framebuffer holds
      * stale/empty VRAM (black screen) while the real scene sits in another buffer. */
     {
-        static int fbd = -1;
-        if (fbd < 0) { const char *e = getenv("SR_FBDIAG"); fbd = e ? 1 : 0; }
-        if (fbd) {
+        if (s_fbdiag < 0) s_fbdiag = getenv("SR_FBDIAG") != NULL;
+        if (s_fbdiag) {
+            ge_thread_gate(GE_THREAD_WAIT_STATE);
             uint32_t ge_fb = ge_framebuffer();
             if (ge_fb && ge_fb != s_framebuf)
                 fprintf(stderr, "FRAMEBUF MISMATCH: presented=0x%08x ge_draw_target=0x%08x\n", s_framebuf, ge_fb);
@@ -1140,25 +1210,19 @@ static void dump_fb_fmt(const char *path, uint32_t fbaddr, int fmt, uint32_t str
  * 3..5 us (syscall overhead, no block) with the value 1, while
  * sceDisplayWaitVblankStart waits a full 16.669..16.693 ms period and returns 0.
  *
- * The interrupt/dispatch-disabled rejection is unchanged and still precedes
- * everything: both NIDs return CAN_NOT_WAIT there (matrix L26/L27 and L34/L35,
- * both CONFORMS). Nothing downstream runs on that path -- no thread blocks on
- * VBLANK_WAIT_OBJ and scheduler virtual time is untouched.
- *
- * Still NOT modelled, and deliberately so: the interrupt-context split, where
- * sceDisplayWaitVblank succeeds with 1 (L323) while sceDisplayWaitVblankStart
- * returns ILLEGAL_CONTEXT (L325). Those cells are `NOT RUN` against this runtime
- * in docs/PSP_INTR_WAITS_MATRIX.md and belong to the interrupt-context work.
+ * Where the caller cannot wait, only WaitVblank[CB] inside VBLANK can return 1.
+ * WaitVblankStart always needs the next edge (pspautotests display/waitcontext.expected).
  * The callback variants below use the same measured wait split, while the
  * scheduler keeps servicing callbacks until a delivered VBLANK satisfies it. */
 static uint32_t h_DisplayWaitVblankStart(CpuState *s) {
     (void)s;
     if (ge_log_on()) fprintf(stderr, "HLE: WaitVblankStart (vcount=%u)\n", s_vcount);
-    if (!sched_wait_permitted()) {
+    const uint32_t refused = hle_wait_refused();
+    if (refused) {
         /* Both flip-wait skips fall back here when waiting is forbidden. Reaching the call
          * ends the caller's pad measurement even though it never enters sched_vblank_block. */
         sr_enhancement_update_waits();
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+        return refused;
     }
     sched_wait_vblank_start();
     return 0;
@@ -1168,7 +1232,8 @@ static uint32_t h_DisplayWaitVblankStart(CpuState *s) {
  * 11.3.10), from generated code at the site's jal to sceDisplayWaitVblankStart, after its delay
  * slot. Nonzero means the call is skipped and $v0 is 0. It skips only a call the stock handler
  * above would block in: where waits are not permitted that handler returns CAN_NOT_WAIT without
- * blocking, so it returns 0 and the stock call runs, unskipped and uncounted. Otherwise it skips
+ * blocking, so it returns 0 and the stock call runs, unskipped and uncounted; so it does in an
+ * interrupt handler, which has no thread to delay. Otherwise it skips
  * while the run's load=fast is in effect (nk_ace_load_fast(), which counts the skip) and its pacing
  * guard has not fired (src/rt/ace.h: once a skip has happened in ACE_LOAD_PACING_UPDATES logic
  * updates in a row, every declared wait runs its stock call for the rest of the run). site and pc
@@ -1185,7 +1250,7 @@ static uint32_t h_DisplayWaitVblankStart(CpuState *s) {
 static int display_wait_skipped(CpuState *s);
 
 int nk_ace_load_skip_wait(CpuState *s, const char *site, uint32_t pc) {
-    if (!sched_wait_permitted()) return 0;
+    if (!sched_wait_permitted() || sched_is_intr_context()) return 0;
     if (!nk_ace_load_fast(site, pc)) return 0;
     return display_wait_skipped(s);
 }
@@ -1208,17 +1273,18 @@ static int display_wait_skipped(CpuState *s) {
  * of work from a VBLANK then takes two periods (33.4 ms) including the wait. The block is the load
  * skip's (above), for the same reason: a title may release a lock just before this wait (Hot Shots
  * Tennis signals a semaphore there), and a thread waiting on it, of any priority, must run as it
- * would during the stock wait. */
+ * would during the stock wait. In an interrupt handler there is no thread to delay, so the stock
+ * call runs. */
 int sr_enhancement_wait_skip(CpuState *s, const char *site, uint32_t pc) {
     (void)site;
     (void)pc;
-    if (!sched_wait_permitted()) return 0;
+    if (!sched_wait_permitted() || sched_is_intr_context()) return 0;
     return display_wait_skipped(s);
 }
 
-/* The public multi-wait contract blocks through the requested number of
- * vertical periods, then returns at the following VBLANK start. The CB form
- * also services the caller's callbacks in each period. */
+/* The multi-period wait: the requested number of VBLANK periods, counted from the end of the
+ * thread's last VBLANK wait (sched_wait_vblank_periods). The CB form also services the caller's
+ * callbacks in each period. */
 static uint32_t display_wait_vblank_start_periods(uint32_t periods, int callbacks) {
     if ((int32_t)periods <= 0) {
         /* The waits-matrix transcription records INVALID_VALUE (0x800001fe)
@@ -1226,13 +1292,10 @@ static uint32_t display_wait_vblank_start_periods(uint32_t periods, int callback
          * tests/display/vblankmulti.expected adds -1 and 0x80000000: the count is a signed int. */
         return 0x800001feu;
     }
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     if (sched_current_uid() == 0u) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
-    for (uint32_t period = 0; period < periods; period++) {
-        if (!callbacks) sched_wait_vblank_start();
-        else if (sched_wait_vblank_cb(1) < 0) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
-    }
-    return 0;
+    return sched_wait_vblank_periods(periods, callbacks) < 0 ? SCE_KERNEL_ERROR_CAN_NOT_WAIT : 0u;
 }
 
 static uint32_t h_DisplayWaitVblankStartMulti(CpuState *s) {
@@ -1243,24 +1306,35 @@ static uint32_t h_DisplayWaitVblankStartMultiCB(CpuState *s) {
     return display_wait_vblank_start_periods(A0, 1);
 }
 
+static uint32_t display_wait_vblank_restricted(const char *name, uint32_t refused) {
+    if (sched_display_is_vblank()) return 1u;
+    if (ge_signal_handler_running())
+        return hle_unmodelled_stop(name, "called outside the vblank interval while a GE signal "
+                                         "handler runs has no measured result");
+    return refused;
+}
+
 static uint32_t h_DisplayWaitVblank(CpuState *s) {
     (void)s;
     if (ge_log_on()) fprintf(stderr, "HLE: WaitVblank (vcount=%u)\n", s_vcount);
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return display_wait_vblank_restricted("sceDisplayWaitVblank", refused);
     /* 1 when the caller was already inside the interval and did not block. */
     return (uint32_t)sched_wait_vblank();
 }
 
 static uint32_t h_DisplayWaitVblankStartCB(CpuState *s) {
     (void)s;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     int result = sched_wait_vblank_cb(1);
     return result < 0 ? SCE_KERNEL_ERROR_CAN_NOT_WAIT : 0u;
 }
 
 static uint32_t h_DisplayWaitVblankCB(CpuState *s) {
     (void)s;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return display_wait_vblank_restricted("sceDisplayWaitVblankCB", refused);
     int result = sched_wait_vblank_cb(0);
     return result < 0 ? SCE_KERNEL_ERROR_CAN_NOT_WAIT : (uint32_t)result;
 }
@@ -1344,6 +1418,12 @@ static uint32_t h_DisplayGetFramePerSec(CpuState *s) {
 void ge_set_frame(uint32_t frame);
 
 void sr_vblank_tick(void) {
+    /* The GE thread's one regular stop (#4276): everything below may read the picture a list draws
+     * or the GE's own state (the static-scanout comparison, a present, the per-VBLANK statistics,
+     * checkpoints and samples), and reads it as it would after the synchronous call. */
+    ge_thread_gate(GE_THREAD_WAIT_VBLANK);
+    s_refused_present.flipped_before = s_refused_present.flipped;
+    s_refused_present.flipped = 0;
     if (s_display_latched_pending) {
         s_display_active = s_display_latched;
         s_display_latched_pending = 0;
@@ -1358,11 +1438,13 @@ void sr_vblank_tick(void) {
         fbcap_arm_for_present(s_vcount, &s_display_active, 1, s_framebuf != 0);
         psmf_av_video_presented(s_display_active.addr, s_display_active.stride, s_display_active.fmt);
         vramdump_after_present(s_vcount, &s_display_active, display_present_active(1));
+        s_refused_present.let_pass = 0;
         screenshot_after_present();
         display_after_present(s_vcount);
-    } else if (display_static_scanout_changed()) {
-        /* A guest may change the visible pixels without another SetFrameBuf.
-         * A refused host present leaves the old baseline for the next VBLANK. */
+    } else if (display_static_scanout_changed() || display_refused_present_due()) {
+        /* A guest may change the visible pixels without another SetFrameBuf, and a refused
+         * host present leaves the old baseline for the next VBLANK. A buffer whose own flip
+         * was refused has no baseline: s_refused_present keeps it due. */
         static int scanout_snapshots = -1;
         if (scanout_snapshots < 0)
             scanout_snapshots = getenv("SR_FBSNAP") != NULL || getenv("SR_FBSNAP_WINDOWS") != NULL;
@@ -1528,6 +1610,7 @@ void sr_vblank_tick(void) {
      * It ends the process; it never skips guest work, changes pacing, or touches rendering.
      * Exit status 0 -- reaching the requested vblank is success, unlike the watchdog abort. */
     hle_state_sample_vblank(s_vcount);
+    hle_debug_commands_vblank(s_vcount);
     hle_enhancement_speed_vblank(s_vcount);
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
     if (ge_finish_masked_pending()) sched_scanout_invalidate();

@@ -179,14 +179,21 @@ returns `PREPARATION_BUSY` while those files are in use.
 A retired folder can hold your previous install, so it is deleted only while the
 title's folder passes the same output check that a new install passes before it
 is moved into place. Otherwise the retired folder is kept, progress names it, and
-it goes once a new, checked install is in place. Progress names each folder that
-is restored, kept or removed.
+it goes once a new, checked install is in place. Before a retired folder goes, what
+`prepare` didn't make in it, such as your notes and the saves in a `memstick` folder,
+moves to the title's folder. Progress names each folder that is restored, kept or
+removed.
 
 `PREPARATION_RECOVERY_REQUIRED` names the entries and leaves them in place when:
 
 - there are several retired folders and no install;
 - an entry inside the games folder that belongs to this title is a link, a
   junction or not a directory;
+- `prepare` can't tell from its `manifest.json` that it made the title's folder for this
+  disc, or a file of yours is at a name `prepare` writes itself, such as `disc/game.iso`.
+  The title's folder is left as it was: move it, or the named files, somewhere else;
+- an older, retired folder and the title's folder both hold a file of yours with the
+  same name, such as a `memstick` folder. Both are kept;
 - a folder cannot be restored or removed. A removal failure after the new install
   was moved into place says that the new install is in place;
 - the new files could not be moved into place and the previous install could not
@@ -252,6 +259,7 @@ Do not rename, remove or rewrite modules in the original image.
 | Code | Where | Meaning |
 | --- | --- | --- |
 | `ANDROID_EXPORT_STOCK_ONLY` | player | Build for Android makes the stock package only: the app imports no enhanced or Ace package. |
+| `ANDROID_MODULE_NAME_TOO_LONG` | player | Build for Android: one of the game's own modules has a file name longer than the 64 characters that the exported file allows. The message names it. |
 | `BUILD_PACKAGE_FAILED` | report | The package could not be assembled. |
 | `ENHANCEMENT_UNAVAILABLE` | player | 60 FPS game logic is on for the game, but its enhancement package is missing or not valid. |
 | `N3DS_CODE_WINDOW_EXCEEDED` | route | Build for 3DS: the compiled game is bigger than the 63 MiB a 3DS program can have. No files are written for the SD card. |
@@ -413,7 +421,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `ANDROID_NDK_MISSING` | player | Build for Android: Google's Android NDK, at the version the app is built with, is not installed. Nakagawa does not download it; the dialog says how to install it. |
 | `ANDROID_NDK_UNUSABLE` | player | Build for Android: the NDK named for the build has no Clang for the app's arm64 target. |
 | `ANDROID_SDL3_HEADERS_MISSING` | player | Build for Android: SDL3's headers were not found beside the build tools. |
-| `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it, or the [container route](SETUP.md#build-games-on-a-read-only-system) on a system whose own files are read-only. When the check of Vulkan's files could not give an answer (no Make or compiler, a Makefile or `LIBS` that Make or the shell cannot read, or a link that reports neither a definition nor an unresolved reference of the loader's entry point `vkGetInstanceProcAddr`), the message says so and why; a check with no answer never passes. Nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
+| `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it, or the [container route](SETUP.md#build-games-on-a-read-only-system) on a system whose own files are read-only. When Vulkan's files could not be checked (no Make or compiler, a build folder that cannot be written, a Makefile or `LIBS` that Make or the shell cannot read, or a compiler or linker that stops for another reason), that is not this code: the planner prints `BUILD_LIBRARIES_UNCHECKED:` with the reason on a line of its own, and the build goes on and names the fault itself. Nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
 | `BUILD_TOOLCHAIN_MISSING` | player | Python, GCC or Make, which build a game, was not found where the player looks. The card names the first one missing and, on Linux, the package that provides it; its details say where it was looked for. On a Linux system whose own files are read-only (SteamOS, Fedora Silverblue), it names the [container route](SETUP.md#build-games-on-a-read-only-system) instead. |
 | `BUILD_TOOLS_BLOCKED` | player | Build, or Settings > Notices, found something in the downloaded build tools folder that downloading the tools again cannot replace: a folder where a tool's file belongs, a file where a folder belongs, or a link or junction inside the folder (the whole folder may be moved and replaced by a link or junction; a link to a folder that cannot be found is reported here too). No download was offered and nothing was changed. The card names the folder and the path; moving that item away, or Remove build tools in Settings, clears it. For a link to a folder that cannot be found, the card leads with connecting the drive the folder is on, then Try again where the card offers it (a build for this PC), and names Remove build tools for a folder that is gone (#4562). |
 | `BUILD_TOOLS_UNCHECKED` | player | Build, or Settings > Notices, could not finish checking the downloaded build tools: a file or folder in the build tools folder could not be read (access denied, a disconnected drive), or `installed.json` lists more files than the player checks or a GCC version it cannot read. Nothing was downloaded or changed. The card names the folder and what stopped the check, and Build offers Try again; for a record past the player's limits, which every check finds again, the card points to Remove build tools instead and offers no Try again (#4562). |
@@ -551,14 +559,20 @@ Do not rename, remove or rewrite modules in the original image.
 
 When a running game reaches something Nakagawa does not run, the runtime stops it at a
 named boundary and the player's problem report says `RUNTIME_SEMANTIC_BOUNDARY`. The boundary
-name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<name>`.
+name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<name>`. That spelling is
+the stop's name everywhere in the player. The log line of an `aot-return-` or `resume-` stop spells it
+in capitals (`SEMANTIC_BOUNDARY: AOT_RETURN_TARGET_MISMATCH`); the player reads both as one name.
 
 | Boundary | Issue | Meaning |
 | --- | --- | --- |
+| `aot-return-scope-corrupt` | 1034 | A guest callback or interrupt handler returned with the calls of the code it interrupted changed. This is a defect in Nakagawa. |
+| `aot-return-scope-pop` | 1034 | A guest callback or interrupt handler ended a call that belongs to the code it interrupted. This is a defect in Nakagawa. |
 | `aot-return-target-mismatch` | 1034 | A translated function returned to an address that is neither its caller's resume point nor the resume point of an enclosing call. |
+| `aot-return-tracking-corrupt` | 1034 | A translated call ended and the runtime's record of it was gone. This is a defect in Nakagawa. |
+| `aot-return-tracking-unavailable` | 1034 | The host had no memory for the record of another nested call. |
 | `display-unsupported` | 4545 | The game window cannot use the display: it offers no picture mode the window can show the game, its pause menu and its HUD in (a display set to HDR only, for example), its picture modes lack a use the window draws with, or their list kept changing while it was read. At the start no window opens and the game does not start; while the game runs, the display changed or the window moved to such a display. The runtime prints `DISPLAY_UNSUPPORTED`; the launcher's card says the game can't be shown on this display and to try HDR off or another display. |
 | `graphics-device-lost` | 3741 | The graphics device was lost (the driver may have reset) or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST` and stops as a closed window does; the launcher's card says the graphics device was lost. |
-| `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
+| `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. While a VBLANK handler of the game is enabled, the run ends only after the handler ran on 64 VBLANKs with nothing else ahead and no thread became ready, and the line says that it ran. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
 | `host-fiber-stack-bounds-unavailable` | 118 | The dispatcher could not measure the host fiber stack before a nested guest call. |
 | `host-fiber-stack-exhausted` | 118 | A nested guest call would leave less than the 128 KiB safety margin on the host fiber stack. |
 | `incomplete-executable-span` | 118 | An instruction fetch ran past the end of an executable span. |
@@ -570,6 +584,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | `misaligned-guest-memory-access` | 118 | The game made a misaligned memory access. |
 | `null-code-pointer` | 1375 | The game jumped to address 0, a null code pointer. |
 | `null-data-pointer` | 363 | The game read or wrote through a null pointer. |
+| `resume-fault` | 2172 | A thread restored from a direct save state (a developer switch) could not go on where it was saved. |
 | `target-not-executable` | 118 | The game jumped to an address outside executable code. |
 | `unsupported-import-<name>` | 308 | The game called the system function `<name>`, which Nakagawa does not provide. The runtime's stop line and boot event cite 1139 instead for a `sceNetAdhoc` function, and 4323 for another `sceNet`, `sceHttp` or `sceSsl` function. |
 | `unsupported-interpreter-form` | 118 | The interpreter met an instruction form it does not run. |

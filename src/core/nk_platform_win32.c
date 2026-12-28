@@ -986,7 +986,7 @@ static bool win32_directory_flush_unsupported(DWORD error) {
            error == ERROR_INVALID_PARAMETER;
 }
 
-bool nk_platform_sync_dir(const char *dir) {
+bool nk_platform_win32_sync_dir_with(const char *dir, int (__stdcall *flush)(void *handle)) {
     WCHAR wdir[32768];
     if (!dir || !*dir || !utf8_to_wide(dir, wdir, sizeof(wdir) / sizeof(wdir[0]))) return false;
     /* The directory handle needs write access for FlushFileBuffers. */
@@ -997,10 +997,14 @@ bool nk_platform_sync_dir(const char *dir) {
     BY_HANDLE_FILE_INFORMATION info;
     bool synced = GetFileInformationByHandle(handle, &info) &&
                   (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-                  (FlushFileBuffers(handle) != 0 ||
+                  (flush(handle) != 0 ||
                    win32_directory_flush_unsupported(GetLastError()));
     CloseHandle(handle);
     return synced;
+}
+
+bool nk_platform_sync_dir(const char *dir) {
+    return nk_platform_win32_sync_dir_with(dir, FlushFileBuffers);
 }
 
 /* Stops a card reader with no card raising a system dialog while the calling thread works on
@@ -3349,5 +3353,27 @@ bool nk_platform_host_startup(const char *log_tag) {
 }
 
 void nk_platform_host_shutdown(void) {}
+
+bool nk_platform_sjis_to_host_path(const char *member, char *out_path, size_t out_size) {
+    if (!member || !out_path || out_size == 0) return false;
+    int wide_count = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, member, -1, NULL, 0);
+    if (wide_count <= 0) return false;
+    WCHAR *wide = (WCHAR *)malloc((size_t)wide_count * sizeof(*wide));
+    if (!wide) return false;
+    bool okay = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, member, -1, wide, wide_count) ==
+                wide_count;
+    if (okay) {
+        int utf8_count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, NULL, 0,
+                                             NULL, NULL);
+        if (utf8_count <= 0 || (size_t)utf8_count > out_size) {
+            okay = false;
+        } else {
+            okay = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, out_path,
+                                       utf8_count, NULL, NULL) == utf8_count;
+        }
+    }
+    free(wide);
+    return okay;
+}
 
 #endif /* _WIN32 */

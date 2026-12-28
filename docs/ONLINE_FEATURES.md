@@ -434,8 +434,9 @@ default 10000).
   Android builds cannot download the live list. Check the server on the card before you choose **TURN ON**.
   The next time you start a game, it can connect to that server when it uses ad hoc play. The connection is
   unencrypted. With Online play off, neither the picker nor the game opens a socket for Online play.
-  The app cannot host a server. On Android 17 and later it also lacks permission to reach a relay on your
-  local network. Online play on an Android device remains unverified.
+  On Android 17 and later a relay on your home network also needs the
+  [local network permission](ANDROID_DEVELOPMENT.md#permissions-5103). Online play on an Android device
+  remains unverified. See the [manual check](ANDROID_DEVELOPMENT.md#online-play-experimental).
 - **Ad hoc multiplayer through a relay.** Nakagawa uses the
   [aemu_postoffice](https://github.com/Kethen/aemu_postoffice) protocol at `02abf18f`, the revision pinned by
   PPSSPP at `3bc60270`. PPSSPP 2.0 pins `5605688f` and offers an optional UDP relay mode via ENet.
@@ -497,11 +498,14 @@ default 10000).
     refused by name whatever either switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its
     system id (type 2) stops the run, since it would send a program from the game disc to another console
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
-    The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) and a few HTTP and
-    SSL calls (`sceHttpInit`, `sceHttpEnd`, `sceSslEnd` and others) are registered refusals: they return
-    `0x80010086` to the game and log one line naming the call. `sceNetApctlInit`, `Term`, `GetState`,
-    `AddHandler` and `DelHandler` run the access-point library with no access point. A network import with no
-    handler (most `sceHttp*` and `sceSsl*` calls among them) stops the run by name (`unsupported-import-<name>`),
+    The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) are registered
+    refusals: they return `0x80010086` to the game and log one line naming the call. `sceNetApctl` runs with no
+    access point: a game can start it, read its state, add handlers and end it, as often as it likes, but its
+    scans stop the run by name. `sceNetResolver` gives out resolvers, and every lookup fails at once. `sceHttp` keeps a
+    game's templates, connections and requests as on a PSP; a send fails at the host lookup and nothing is sent.
+    `sceSslInit`, `sceHttpsInit` and the calls around them succeed and do nothing, since no connection is ever
+    made ([#5679](https://github.com/Jstar269/nakagawa-recomp/issues/5679)). A network import with no
+    handler (the `sceNetInet` sockets among them) stops the run by name (`unsupported-import-<name>`),
     and so does a call with a handler that reaches a state no recording covers.
   - **Transport:** the services talk to peers through `src/core/nk_adhoc_net.h` (`NkAdhocTransportOps`: lobby,
     PDP sockets, PTP listeners/streams). `src/core/nk_adhoc_net.c` provides the in-process medium (`NkAdhocLoopNet`)
@@ -513,10 +517,10 @@ default 10000).
     play** on, `1`, the server, the user's **Port offset**, the turn-off marker file and `1` for the name's
     mark; with **Local play** on, `1`, the room's address as the server, the default port offset `10000` and the
     same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with that address and its subnet (`a.b.c.d/nn`); otherwise `0` and empty values.
-    Offline selftests (`make hle-thread-selftest`, which
-    builds and runs the whole HLE suite; the built `hle_thread_selftest.exe --adhocctl` runs only its ad hoc cases)
-    and local `127.0.0.1` loopback tests (`relay-client-selftest`, `test_adhoc_online_real_tcp_loopback_e2e`,
-    `test_adhoc_online_all_39_handlers_real_tcp`) cover the full stack without touching the internet.
+    The hosted Linux jobs for native tools and C coverage run `make CC=gcc -j4 hle-thread-selftest`.
+    The full suite calls `test_adhoc_online_real_tcp_loopback_e2e` and `test_adhoc_online_all_39_handlers_real_tcp`.
+    Both use TCP on `127.0.0.1`, as does the separate `relay-client-selftest`. None contacts a public relay.
+    To run only the suite's ad hoc cases, use the built `hle_thread_selftest.exe --adhocctl`.
 - **Where the code comes from** (`src/core/PROVENANCE.md` and `src/rt/PROVENANCE.md` have the details).
   - The relay codec (`src/core/nk_adhoc_relay.c/.h`) encodes and decodes the protocol's packets; no
     aemu_postoffice code is copied. The packet layouts and limits come from aemu_postoffice's headers. Its login

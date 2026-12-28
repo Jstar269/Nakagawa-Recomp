@@ -440,6 +440,7 @@ scheduled game run. Missing behavior should fail visibly so the HLE gap remains 
 | File | Purpose |
 | --- | --- |
 | `ge.c` | Software GE rasterizer with PPSSPP-derived behavior; dedicated `-O2` build rule |
+| `ge_thread.c` | The host thread that runs display lists beside the guest behind `SR_GE_THREAD=1`, off by default ([The GE thread](#the-ge-thread)) |
 | `ge_shared.h` | Constants/data shared by renderer paths |
 | `gpu_sdl3vk/sdl3vk.c` / `.h` | SDL3/Vulkan initialization, host window/input/presentation |
 | `gpu_sdl3vk/ge_gpu.c` / `.h` | Vulkan GE command processing |
@@ -1274,7 +1275,10 @@ new module starts at its `module_start` with its own `$gp` and the copied `argle
 new root stack.
 
 This is a synthetic program-replacement contract. Unsupported target classes and arguments fail
-closed with a named refusal, which gives a disc program's whole path. The build declares no copy of
+closed with a named refusal, which gives a disc program's whole path. A `disc0:`/`umd0:` program that the
+mounted disc does not have is not a refusal: the call returns `0x8002012f`
+(`SCE_KERNEL_ERROR_NOFILE`; PPSSPP-derived, not PSP-measured), the log names the path, and the
+game goes on. The build declares no copy of
 the main executable, so a LoadExec of one, a return to the main program included, is still refused
 ([#3519](https://github.com/Jstar269/nakagawa-recomp/issues/3519)); no network route participates in
 loading or validation.
@@ -1288,12 +1292,18 @@ delivery).
 
 Clock ownership:
 
-- **System time** — `sceKernelGetSystemTime[Low/Wide]` and `sceKernelLibcClock` read `s_vtime_us`
-  directly; the libc clock is elapsed guest time, not Unix time.
-- **RTC calendar** — `sceRtcGetCurrentTick`/current-clock map the same timeline through a one-time
+- **System time** — `sceKernelGetSystemTime[Low/Wide]` reads `s_vtime_us` directly.
+- **RTC calendar** — `sceRtcGetCurrentTick`/current-clock, and `sceKernelLibcClock` as the low word of that
+  tick (`PSP-HLE-THREAD-TIME-001`), map the same timeline through a one-time
   epoch offset (`s_rtc_epoch_tick`), sampled from the host wall clock at first RTC use and anchored
   at guest time zero. After that, RTC reads are pure guest-time arithmetic at the same 1 us/us rate
-  as system time. Host wall time never enters an ordinary read path.
+  as system time. Host wall time never enters an ordinary read path. So the calendar runs ahead of
+  the PC's by the extra guest time of fast forward and automatic loading, and falls behind by the
+  length of a pause, until the run ends. It is not set again when they end: games measure
+  intervals with the RTC tick, and one that jumped back, or stood still until the PC caught up,
+  could hold a game for that long. Save files are therefore stamped with the PC's date, read at
+  each save (`sr_savedata_stamp_tick`), and the deterministic clock stamps its own calendar
+  ([#5638](https://github.com/Jstar269/nakagawa-recomp/issues/5638)).
 - **Scheduler waits** — delay deadlines, timeout deadlines, and remaining-time computations all use
   `s_vtime_us` via the shared `sched_vtime_refresh`/`sched_vtime_deadline_after`/
   `sched_block_on_timeout` plumbing. No wait object or interrupt/precedence semantics are duplicated
@@ -1391,8 +1401,8 @@ Clock ownership:
   library) with nk_ui (`src/rt/overlay/`,
   [#1159](https://github.com/Jstar269/nakagawa-recomp/issues/1159)); v0.0.1 had no pages, and `Esc`, `F1`,
   Guide or the controller's back button (East) only resumed.
-- **libc time/gettimeofday** — seconds/usec since the standard Unix epoch, converted from the RTC
-  tick. The PSP timezone is a console setting, not the host process timezone. It lives in the
+- **libc time/gettimeofday** — converted from the RTC tick: `sceKernelLibcTime` counts seconds since
+  the standard Unix epoch, `sceKernelLibcGettimeofday` seconds and usec since midnight UTC, as a PSP does. The PSP timezone is a console setting, not the host process timezone. It lives in the
   virtual system registry (`/CONFIG/DATE/time_zone_offset` and `summer_time`), the same keys
   `sceUtilityGetSystemParamInt` reports as TIMEZONE and DAYLIGHTSAVINGS, so
   `sceRtcGetCurrentClockLocalTime`, the UTC/local conversions and the `gettimeofday` timezone
@@ -1422,7 +1432,7 @@ above. Slow frames are caught up by skipping missed vblank slots while preservin
 phase carry. The update is forward-only (`t > s_vtime_us`), so host wall-clock corrections/rollback
 cannot move guest time backward or jump it. In turbo mode (`SR_NOVBPACE=1`) time advances
 deterministically at scheduler boundaries and is never host-dependent. SDL monotonic time is used
-for pacing/profiling only; the one host wall-clock read is the RTC epoch init.
+for pacing/profiling only; the host wall clock is read for the RTC epoch and for a save's date.
 
 **Deterministic clock** ([#2037](https://github.com/Jstar269/nakagawa-recomp/issues/2037)). Paced
 guest time includes whatever the host spent between two scheduler boundaries, so two identical
@@ -1473,7 +1483,7 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | Texture-scaling workers (`src/rt/gpu_sdl3vk/tex_scale.c`, [#1273](https://github.com/Jstar269/nakagawa-recomp/issues/1273)) | Two native threads, started at the first scaling job of an Enhanced or Ace run with `texscale` on | They scale a host copy of texels the renderer already decoded and write only a host buffer. The runtime thread takes a finished copy at a later texture lookup, so nothing reaches guest memory except through the GE rendering row below, and a paused guest observes nothing. |
 | Side-by-side file opens (`src/core/nk_platform_win32.c` `nk_platform_run_slots`, [#4813](https://github.com/Jstar269/nakagawa-recomp/issues/4813), [#4820](https://github.com/Jstar269/nakagawa-recomp/issues/4820)) | Up to 15 native helper threads, Windows only, while `sr_host_data_prepare` opens 32 or more archives or loose files at game start; joined before it returns. The launcher uses the same call for its source files, in its own process | In the runtime each opens a staged archive and reads its member table into host memory, or opens and closes a loose file, writing only its own result slot. The runtime thread joins them, then mounts the archives in sorted order or publishes the loose index, before the scheduler or any guest thread exists (`src/rt/driver.c`), so there is no guest to observe them. |
 | RetroAchievements frame service (`src/core/nk_platform_win32.c`, [#1316](https://github.com/Jstar269/nakagawa-recomp/issues/1316)) | A native thread in the player's process, not the runtime's, Windows only, started when a game is launched with achievements on | At each delivered VBLANK the runtime signals it and waits on the runtime thread (`sched_set_vblank_host`) until it answers, so the guest is stopped while it reads the shared guest memory once for that frame through rcheevos. It writes no guest memory. When the player stops serving, the runtime's next VBLANK sees the stop and turns its hook off. |
-| Preemption timer (`src/rt/sched.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, paced runs started by the driver | It sleeps until the earliest timed wait of a thread stronger than the running one runs out, then ends the running slice so the next yield point enters the scheduler. It reads no guest memory and writes only the slice counter and `sr_preempt_due`, which the runtime thread resets at every switch, so a paused guest observes nothing. A yield point counts the slice with a plain load and store, not a locked read-modify-write, and also ends it while `sr_preempt_due` is raised, so a count that overwrites the timer's store still ends the slice ([#3983](https://github.com/Jstar269/nakagawa-recomp/issues/3983)). The timer's thread and the runtime thread that starts it ask the host for high priority. On Windows that needs no privilege; on Linux it means nice -10, which an ordinary session refuses (and which threads the runtime thread creates later inherit when it is granted). A refusal leaves normal priority and is logged once, with its cause. |
+| Preemption timer (`src/rt/sched.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, paced runs started by the driver | It sleeps until the earliest timed wait of a thread stronger than the running one runs out, then ends the running slice so the next yield point enters the scheduler. It reads no guest memory and writes only the slice counter and `sr_preempt_due`, which the runtime thread resets at every switch, so a paused guest observes nothing. A yield point counts the slice with a plain load and store, not a locked read-modify-write, and also ends it while `sr_preempt_due` is raised, so a count that overwrites the timer's store still ends the slice ([#3983](https://github.com/Jstar269/nakagawa-recomp/issues/3983)). The timer's thread and the runtime thread that starts it ask the host for high priority. On Windows that needs no privilege; on Linux it means nice -10, which an ordinary session refuses (and which threads the runtime thread creates later inherit when it is granted). A refusal leaves normal priority and is logged once, with its cause. On Linux and Android, when the runtime thread then reads its own nice value back as -10 or lower, it covers a paced wait with one long sleep and a short exact end, in place of SDL's 1 ms steps ([#4668](https://github.com/Jstar269/nakagawa-recomp/issues/4668)); without it the steps end on time more often on a busy host, so they stay. SDL's own answer does not decide: on Android it reports success whatever was granted. |
 | Host worker (`src/rt/sched.c` `sched_host_work_*`, [#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)) | A native thread, started at the first item of a paced run | It makes a host call that would block the runtime thread: today a `sceIoRead`'s read of the disc image (`io_disc_fetch_run` in `src/rt/hle_io.c`), into a host buffer. It reads and writes no guest memory. The guest thread that asked waits in the scheduler and copies the bytes itself when its wait ends, so a paused guest, whose threads do not run, takes nothing; the read's results, refusals and position are the same call's as without the worker. Under the turbo and deterministic clocks nothing is handed over. |
 | SDL audio output (`src/rt/audio_sdl3.c`) | SDL's audio device thread consumes the bound channel streams | The guest reads only the queue depth, on its own calls. A pause stashes each queue and puts back exactly that depth on resume. If the stash fails, the device is paused, so nothing is consumed (`audio-selftest`). The device, and with it SDL's device thread, is opened on the runtime thread by the driver once, before the scheduler runs the guest's first instruction ([#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)): the open takes 45 to 92 ms, and no guest call waits on it. In a paced run it follows the scheduler thread's priority raise, so the device thread inherits it where the host passes priority on (Linux); the turbo and deterministic clocks raise nothing. The paced clock starts no later than that raise, so the open's time passes on it before the guest's first instruction: guest time, the VBLANK count and the VBLANK episodes owed start 45 to 92 ms in (3 to 5 VBLANKs), where they started near zero and the same time passed at the first audio call. Under the turbo and deterministic clocks no host time reaches the guest. `SR_AUDIO_DISABLED=1`, `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`), or `SR_HEADLESS=1` without `SR_AUDIO_BACKEND` opens no device. A run without the scheduler opens the device at its first audio call. |
 | Audio dump (`SR_AUDIODUMP`, postmix callback) | SDL's audio device thread | It writes the mixed output to a host WAV file and reads no guest memory. |
@@ -1481,13 +1491,41 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | Window-hold watch (`src/rt/gpu_sdl3vk/sdl3vk.c` `pump_hold_watch`, [#4335](https://github.com/Jstar269/nakagawa-recomp/issues/4335)) | SDL calls it on whichever thread pushes an event; it acts only on the thread that pumps the window's events, the runtime thread, recorded before the watch is added | Inside a pump, where no guest thread runs, it takes this window's live-resize expose as a report that the window system holds the pump (moving or resizing the window): it marks the pump held and stops the audio device. It reads no guest memory. The scheduler takes the hold out of the guest timeline when the pump returns, on the same thread, so the guest resumes where it stood. An event another thread pushes changes nothing (the held-pump watch check of `gpu-capture-selftest`). |
 | Asynchronous file I/O (`sceIoReadAsync` and related calls) | The runtime thread | A request completes in `io_async_dispatch_tick`, which runs at guest syscall entry and counts syscalls, not host time. A paused guest makes no syscalls. |
 | Media decode (ATRAC3+, H.264, MP3) | The runtime thread, inside the guest's decode call | Nothing runs between calls. |
+| GE thread (`src/rt/ge_thread.c`, [#4276](https://github.com/Jstar269/nakagawa-recomp/issues/4276)) | A native thread, only with the developer switch `SR_GE_THREAD=1` in a paced run, started at the first display list | It runs a list's commands: it reads guest memory the list names, writes the pictures and transfers the list makes, and records and submits the renderer's Vulkan work. The runtime thread waits for it before it reads or writes VRAM, presents, delivers a VBLANK's host work or answers a sceGe call that could tell, so the GE has one owner at a time ([The GE thread](#the-ge-thread)). A pause waits for it before the overlay's first frame, and no list starts while paused; a completion that is ready then is delivered after the resume. |
 | GE rendering and readback (`src/rt/gpu_sdl3vk/ge_gpu.c`) | The host GPU | Results reach guest memory only through the read barrier the runtime thread takes before a guest read or a present. Its timing changes when bytes are copied, never what the guest reads. |
 
 Two source guards in `tools/test_sched_invariants.py` keep this table complete. One fails when a
-native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, texture-scaling, Windows platform and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker) or in the Windows platform's (the frame service and the file opens). The other fails when a host callback
+native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, texture-scaling, GE-thread, Windows platform and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker) or in the Windows platform's (the frame service and the file opens). The other fails when a host callback
 entry appears that is not listed above: SDL audio, timer, event-watch and dialog callbacks, OS
 thread pools, waits, timers, completion routines, and Media Foundation work queues. Before new
 host work is added, its row must say how a paused guest is kept from observing it.
+
+### The GE thread
+
+With `SR_GE_THREAD=1` (a developer switch, off by default) a display list's commands run on a host
+thread of their own (`src/rt/ge_thread.c`) while the guest goes on. The list table, the callbacks
+and every value a sceGe call returns stay on the runtime thread (`src/rt/hle_ge.c`).
+
+- **One owner.** `ge.c`, the renderer behind it and the memory a list touches belong to one thread
+  at a time. `ge_thread_gate` (`src/rt/ge_shared.h`) stands at each place where the runtime thread
+  reads or changes them, and returns once the GE thread has stopped. While it owns the GE,
+  `g_sr_vram_read_pending` stays set, so every CPU access to VRAM takes the checked path, where the
+  gates are.
+- **Order.** One list is in flight at a time. A sync call, a new enqueue, break, continue, dequeue,
+  unset callback and `sceGeGetCmd` first wait for it and do everything the synchronous path does
+  after a run (`ge_async_collect`). A list no call asks about is collected by the scheduler as a GE
+  interrupt, the source the `SR_GE_TIMING` model's completions already use. So signal and finish
+  callbacks run in list order. A stall address for the list in flight joins a queue instead: the
+  thread runs to each address in turn, as the synchronous calls would. The queue holds 64; a call that
+  finds it full waits for room, and stronger guest threads run meanwhile.
+- **What differs.** A finish callback runs after the call that enqueued its list, not inside it. Main
+  RAM has no gate: a guest that rewrites a list's vertices, texels or commands, or reads what a
+  transfer writes to RAM, without a sync races the GE, as it presumably does on a PSP (inferred, not
+  measured). A list held at a SIGNAL for its handler has drawn only up to there when a VRAM access's
+  wait ends.
+- **Where it stays off.** The turbo and deterministic clocks, so replays and recordings keep the
+  synchronous path, and the diagnostics [DEBUGGING.md](DEBUGGING.md) names. A build without SDL3 has no
+  host thread and says so.
 
 ## Environment Variables
 
@@ -1508,6 +1546,8 @@ the maintained references for exact behavior.
 | `SR_PRESENT_SCALING` | `sharp` (default) / `integer` / `bilinear` | How the Vulkan presenter scales game frames into the window: sharp bilinear (nearest to the next integer multiple, then linear), the largest integer multiple letterboxed, or plain linear; an exact integer fit is a nearest blit in every mode ([#1129](https://github.com/Jstar269/nakagawa-recomp/issues/1129)). The player's Settings set it |
 | `SR_PRESENT_UPSCALE` | `off` (default) / `fsr1` | The presentation upscaler: with `fsr1` the Vulkan presenter scales the shown picture to its place in the window with AMD FidelityFX Super Resolution 1 (EASU, then RCAS sharpening; `src/rt/gpu_sdl3vk/fsr1_pass.c`, the FidelityFX SDK v2.4.0 MIT headers in `third_party/fidelityfx_sdk/`) in place of `SR_PRESENT_SCALING`'s filter, on every frame the presenter shows except movie frames while `SR_MOVIE_UPSCALE` is on. Presentation only: the guest's frame, guest VRAM and captures are untouched. Used only when the picture is enlarged |
 | `SR_MOVIE_UPSCALE` | `off` (default) / `fsr1` / `anime4k` | The movie upscaler, for frames the CPU presents (decoded movies; every frame when the software GE draws) and GE frames that show a decoded movie (movie provenance, `src/rt/ge_shared.h`, #2111): `fsr1` scales them with FSR 1 as `SR_PRESENT_UPSCALE` does, and `anime4k` first doubles them once or twice with Anime4K's CNN x2 (M) upscaler (`src/rt/gpu_sdl3vk/anime4k_pass.c`, the MIT shader in `third_party/anime4k/`), then takes them to the window's size with FSR 1 unless the doubled picture already is that size. It overrides `SR_PRESENT_UPSCALE` for those frames. Presentation only: the decoded movie, the guest's frame, guest VRAM and captures are untouched. Used only when the picture is enlarged |
+| `SR_HDR` | `off` (default) / `80` to `500` | In an Enhanced or Ace run on a display that offers HDR10, the window's SDR picture encoded for an HDR10 swapchain with white at this many cd/m2 (`src/rt/gpu_sdl3vk/hdr_pass.c`). Captures and recordings stay SDR. The player's HDR output part sets it ([contract](ENHANCEMENT_CONTRACT.md#1027-hdr-output), [#2298](https://github.com/Jstar269/nakagawa-recomp/issues/2298)) |
+| `SR_LOW_LATENCY` | `off` (default) / `on` / `measure` | In an Enhanced or Ace run with VSync on, `on` skips one present for each frame that stays queued for the display, found with `VK_KHR_present_wait`; `measure` counts the queued frames and skips none. The player's Low latency part sets it ([contract](ENHANCEMENT_CONTRACT.md#1026-low-latency), [#2299](https://github.com/Jstar269/nakagawa-recomp/issues/2299)) |
 | `SR_LAUNCHER_DISPLAY_BOUNDS` | `<x>,<y>,<w>,<h>` or empty | Desktop bounds of the display that holds the launcher window, set by the launcher. The game window, windowed or fullscreen, opens on the display that contains the centre of that rectangle; empty, malformed or off-screen values use the primary display, and the last two are reported on stderr |
 | `SR_FBSNAP` | positive integer | Rotating PPM snapshot interval |
 | `SR_HLELOG` | present/unset | HLE dispatch diagnostics |

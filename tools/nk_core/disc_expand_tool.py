@@ -6,8 +6,8 @@
 The player expands a compressed disc image once at import into a plain .iso in
 the per-user data folder (``src/core/nk_disc_expand.c``). The Python tools reach
 the same C code through the ``nk_disc_expand`` command-line wrapper
-(``src/core/nk_disc_expand_main.c``), built and cached under ``build/`` the way
-``decrypt_tool`` builds ``nk_decrypt``. There is no second decoder in Python:
+(``src/core/nk_disc_expand_main.c``), built once and kept the way
+``decrypt_tool`` keeps ``nk_decrypt``. There is no second decoder in Python:
 this module only recognises the magic, runs the wrapper and reads its one JSON
 line.
 
@@ -26,7 +26,7 @@ import shutil
 import subprocess
 from typing import Optional, Union
 
-from . import plain_names
+from . import package_cache, plain_names
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -115,17 +115,18 @@ def _platform_source() -> str:
     return "src/core/nk_platform_win32.c" if os.name == "nt" else "src/core/nk_platform_posix.c"
 
 
-def find_or_build_tool(root: Union[Path, str] = ROOT) -> Path:
-    """Return the built ``nk_disc_expand`` binary, building it when its sources change."""
+def find_or_build_tool(root: Union[Path, str] = ROOT,
+                       data_root: Union[Path, str, None] = None) -> Path:
+    """Return the built ``nk_disc_expand`` binary, building it when its sources change.
+
+    It is built below ``data_root``, or in ``root``'s ``build`` folder without one.
+    """
     # The assembler and the linker it calls can't read every folder name on Windows (#5618).
     plain_names.use_for_tools()
     root = plain_names.NAMES.name(Path(root))
     cc = _compiler()
     if not cc:
         raise RuntimeError("no C compiler found (set CC or put gcc on PATH)")
-    suffix = ".exe" if os.name == "nt" else ""
-    out = root / "build" / f"nk_disc_expand{suffix}"
-    stamp = root / "build" / f"nk_disc_expand{suffix}.stamp"
     core = CORE_SOURCES + (_platform_source(),)
     link_flags = (
         "-std=c99", "-O2", "-Wall", "-Wextra", "-Isrc/core", "-Isrc/core/generated",
@@ -144,31 +145,29 @@ def find_or_build_tool(root: Union[Path, str] = ROOT) -> Path:
         digest.update(header.read_bytes())
     for argument in (*LIBCHDR_FLAGS, *link_flags, *link_libraries):
         digest.update(b"\0" + argument.encode("utf-8"))
-    key = digest.hexdigest()
-    if out.is_file() and stamp.is_file() and stamp.read_text(encoding="utf-8") == key:
-        return out
 
-    objects = root / "build" / "nk_disc_expand_objects"
-    objects.mkdir(parents=True, exist_ok=True)
-    object_paths = []
-    for rel in LIBCHDR_SOURCES:
-        obj = objects / (Path(rel).stem + ".o")
-        cmd = [cc, *LIBCHDR_FLAGS, "-c", rel, "-o", str(obj)]
+    def build(work: Path, out: Path) -> None:
+        object_paths = []
+        for rel in LIBCHDR_SOURCES:
+            obj = work / (Path(rel).stem + ".o")
+            cmd = [cc, *LIBCHDR_FLAGS, "-c", rel, "-o", str(obj)]
+            proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, errors="replace")
+            if proc.returncode != 0:
+                raise RuntimeError(f"failed to build libchdr ({rel}):\n{proc.stdout}{proc.stderr}")
+            object_paths.append(str(obj))
+        cmd = [cc, *link_flags, *core, *object_paths, "-o", str(out), *link_libraries]
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, errors="replace")
         if proc.returncode != 0:
-            raise RuntimeError(f"failed to build libchdr ({rel}):\n{proc.stdout}{proc.stderr}")
-        object_paths.append(str(obj))
-    cmd = [cc, *link_flags, *core, *object_paths, "-o", str(out), *link_libraries]
-    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, errors="replace")
-    if proc.returncode != 0:
-        raise RuntimeError("failed to build nk_disc_expand:\n" + proc.stdout + proc.stderr)
-    stamp.write_text(key, encoding="utf-8")
-    return out
+            raise RuntimeError("failed to build nk_disc_expand:\n" + proc.stdout + proc.stderr)
+
+    return package_cache.find_or_build_helper_tool(
+        "nk_disc_expand", digest.hexdigest(), root, data_root, build)
 
 
-def run_tool(*args: str, root: Union[Path, str] = ROOT) -> dict:
+def run_tool(*args: str, root: Union[Path, str] = ROOT,
+             data_root: Union[Path, str, None] = None) -> dict:
     """Run the wrapper and return its JSON result; a refusal raises DiscImageRefused."""
-    tool = find_or_build_tool(root)
+    tool = find_or_build_tool(root, data_root)
     proc = subprocess.run([str(tool), *args], capture_output=True, text=True, encoding="utf-8")
     try:
         result = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else None
@@ -188,7 +187,8 @@ def run_tool(*args: str, root: Union[Path, str] = ROOT) -> dict:
 def import_image(path: Union[Path, str], data_root: Union[Path, str],
                  *, root: Union[Path, str] = ROOT) -> dict:
     """Expand a compressed image into data_root once (reusing an earlier expansion)."""
-    return run_tool("import", "--data-root", str(data_root), str(path), root=root)
+    return run_tool("import", "--data-root", str(data_root), str(path), root=root,
+                    data_root=data_root)
 
 
 def ensure_plain_iso(path: Union[Path, str], data_root: Union[Path, str],

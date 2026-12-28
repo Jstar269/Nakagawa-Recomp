@@ -99,6 +99,7 @@ typedef struct {
 static const char *const k_enhanced_ssaa_labels[] = {"2x", "4x", "4x anyway", "Off"};
 static const char *const k_enhanced_texscale_labels[] = {"2x", "3x", "4x", "5x", "6x", "Off"};
 static const char *const k_enhanced_wideshape_labels[] = {"Adaptive", "16:9", "21:9", "32:9"};
+static const char *const k_enhanced_hdr_labels[] = {"200 nits", "300 nits", "400 nits", "Off"};
 static const char *const k_enhanced_ffspeed_labels[] = {"2x", "3x", "4x", "5x", "6x", "8x"};
 enum { AUTO_LOAD_CHOICE, ACE_WAITS_CHOICE, LOAD_OFF_CHOICE };
 static const char *const k_enhanced_load_labels[] = {
@@ -130,6 +131,8 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_SMART2D] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_DEPTH] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_WIDE_SHAPE] = ENHANCED_WORDS(k_enhanced_wideshape_labels),
+    [PLAYER_PART_LATENCY] = ENHANCED_WORDS(k_enhanced_switch_labels),
+    [PLAYER_PART_HDR] = ENHANCED_WORDS(k_enhanced_hdr_labels),
     [PLAYER_PART_FF_SPEED] = ENHANCED_WORDS(k_enhanced_ffspeed_labels)};
 #undef ENHANCED_WORDS
 /* The most words any part has, for the stays-put test's steps. */
@@ -434,7 +437,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_ACE_TITLE,
                /* A game's page with its own render scale while Performance mode is on. */
                FLOW_SETTINGS_ACE_TITLE_HELD,
-               FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON, FLOW_SETTINGS_REFRESH,
+               FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NEXT, FLOW_SETTINGS_REPORT_NO_PYTHON,
+               FLOW_SETTINGS_REFRESH,
                FLOW_SETTINGS_PRESET,
                FLOW_CONTROLLER,
                FLOW_CONTROLLER_GAME, FLOW_CONTROLLER_KEYS,
@@ -737,7 +741,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_ACE || which == FLOW_SETTINGS_ACE_OFF ||
                 which == FLOW_SETTINGS_ACE_TITLE || which == FLOW_SETTINGS_ACE_TITLE_HELD
             ? PLAYER_UI_SETTINGS_PAGE_ACE
-        : which == FLOW_SETTINGS_REPORT || which == FLOW_SETTINGS_REPORT_NO_PYTHON
+        : which == FLOW_SETTINGS_REPORT || which == FLOW_SETTINGS_REPORT_NEXT ||
+                which == FLOW_SETTINGS_REPORT_NO_PYTHON
             ? PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT
         : which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_FAILED ||
           which == FLOW_SETTINGS_UPDATE_NO_KEY || which == FLOW_SETTINGS_UPDATE_REFUSED ||
@@ -814,7 +819,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                 part == PLAYER_PART_SHADOW ? "Ace only" : NULL;
             /* As player_enhanced_part_experimental names them (test_player_state.c pins it). */
             settings.enhanced_rows[i].experimental =
-                part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
+                part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
+                part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR;
             CHECK(k_enhanced_words[part].count > 0,
                   "every Settings > Enhanced part has its words in this test");
             settings.enhanced_rows[i].labels = k_enhanced_words[part].labels;
@@ -999,9 +1005,20 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_SETTINGS_REPORT) {
         /* The listing the preview found, before the click that writes the ZIP. */
         settings.report_step = PLAYER_UI_REPORT_PREVIEWED;
+        settings.report_game = "Synthetic Game A";
         settings.report_lines[settings.report_line_count++] = "about.txt  (1 KB)";
         settings.report_lines[settings.report_line_count++] = "logs/developer-log.txt  (4 KB)";
         settings.report_lines[settings.report_line_count++] = "nk_doctor.txt  (2 KB)";
+    }
+    if (which == FLOW_SETTINGS_REPORT_NEXT) {
+        /* One game's ZIP is written, and another game's report waited for it (#5913). */
+        settings.report_step = PLAYER_UI_REPORT_DONE;
+        settings.report_game = "Synthetic Game A";
+        settings.report_next_game = "Synthetic Game B";
+        settings.report_path = "~/reports/report.zip";
+        for (size_t i = 0u; i < 16u; ++i)
+            settings.report_lines[settings.report_line_count++] = "logs/developer-log.txt  (4 KB)";
+        settings.report_file_total = 24u;
     }
     if (which == FLOW_SETTINGS_REPORT_NO_PYTHON) {
         settings.report_step = PLAYER_UI_REPORT_NO_PYTHON;
@@ -5207,13 +5224,14 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
 static const struct {
     const char *tab;
     int count;
-    int parts[12];
+    int parts[13];
 } k_enhanced_shown[PLAYER_UI_ENHANCED_GROUP_COUNT] = {
-    {"PICTURE", 12,
+    {"PICTURE", 13,
      {PLAYER_PART_FILTERING, PLAYER_PART_WIDE, PLAYER_PART_WIDE_SHAPE, PLAYER_PART_UPSCALE,
       PLAYER_PART_TEXPACK, PLAYER_PART_TWIN, PLAYER_PART_SSAA, PLAYER_PART_MIPS,
-      PLAYER_PART_TEXSCALE, PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT}},
-    {"MOTION", 1, {PLAYER_PART_SMOOTH}},
+      PLAYER_PART_TEXSCALE, PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT,
+      PLAYER_PART_HDR}},
+    {"MOTION", 2, {PLAYER_PART_SMOOTH, PLAYER_PART_LATENCY}},
     {"SOUND", 2, {PLAYER_PART_SAS, PLAYER_PART_PEAK}},
     {"CONTROLS", 1, {PLAYER_PART_STICK}},
     {"ON-SCREEN", 2, {PLAYER_PART_READOUT, PLAYER_PART_NOTICE}},
@@ -5751,6 +5769,8 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT, "Problem report opens its page"},
         {FLOW_SETTINGS_REPORT, PLAYER_UI_ID_REPORT_CREATE, PLAYER_UI_SETTINGS_CREATE_REPORT,
          "Create the report writes the ZIP, only when pressed"},
+        {FLOW_SETTINGS_REPORT_NEXT, PLAYER_UI_ID_REPORT_NEXT, PLAYER_UI_SETTINGS_NEXT_REPORT,
+         "a report that waited for another game's is offered once that one is written"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_ONLINE, PLAYER_UI_SETTINGS_OPEN_ONLINE,
          "Online and developer opens its page"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_NOTICES, PLAYER_UI_SETTINGS_OPEN_NOTICES,
@@ -5849,7 +5869,8 @@ static void test_settings_pages(void) {
                                      FLOW_SETTINGS_HELD, FLOW_SETTINGS_ACE,
                                      FLOW_SETTINGS_ACE_OFF, FLOW_SETTINGS_ACE_TITLE,
                                      FLOW_SETTINGS_ACE_TITLE_HELD,
-                                     FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON};
+                                     FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NEXT,
+                                     FLOW_SETTINGS_REPORT_NO_PYTHON};
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         CHECK(settings_op_is(activate_flow_button(cases[i].id, cases[i].which), cases[i].op),
               cases[i].what);
@@ -6045,6 +6066,14 @@ static void test_settings_pages(void) {
               strstr(dump, "nk_doctor.txt  (2 KB)") != NULL &&
               strstr(dump, "\"CREATE THE REPORT\"") != NULL,
           "Problem report lists every file with its size");
+    CHECK(flow_case_fits(FLOW_SETTINGS_REPORT, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"Game: Synthetic Game A\"") != NULL &&
+              strstr(dump, "Next: ") == NULL && strstr(dump, "Start next report") == NULL,
+          "the problem report page names its game, and nothing waits for it (#5913)");
+    CHECK(flow_case_fits(FLOW_SETTINGS_REPORT_NEXT, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"Game: Synthetic Game A\"") != NULL &&
+              strstr(dump, "\"Next: Synthetic Game B\"") != NULL,
+          "a full written report still fits with its game and the next one named (#5913)");
     CHECK(flow_case_fits(FLOW_SETTINGS_REPORT_NO_PYTHON, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "python tools/nk_cli.py report --title TEST00001") != NULL &&
               strstr(dump, "\"CREATE THE REPORT\"") == NULL,
@@ -6157,7 +6186,10 @@ static void test_settings_pages(void) {
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_SMART2D) == 0x4687u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_DEPTH) == 0x4688u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_WIDE_SHAPE) == 0x4689u &&
-              PLAYER_PART_COUNT >= 23,
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LATENCY) == 0x468Au &&
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_HDR) == 0x468Bu &&
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FF_SPEED) == 0x468Cu &&
+              PLAYER_PART_COUNT >= 26,
           "the part rows' ids: 13 in the first range, the rest in the second, in part order");
     /* Every part's row, on the tab that shows it: the select button steps the part, Left and
        Right set the value before and after the one marked, and a click on a value sets that
@@ -6401,7 +6433,8 @@ static void test_settings_pages(void) {
                                  PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
                                  PLAYER_PART_FILTERING, "Texture filtering", "16x"),
           "with the library Authentic the parts keep their values");
-    CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump)) &&
+    /* Tall enough for every row of a game's Picture tab, HDR output and Render scale included. */
+    CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1300, dump, sizeof(dump)) &&
               dump_says(dump, enhanced_title_lead) &&
               strstr(dump, "Library (16x)") != NULL &&
               strstr(dump, "Library (Enhanced)") != NULL &&
@@ -6449,7 +6482,9 @@ static void test_settings_pages(void) {
         static const int text_sizes[] = {100, 125, 150};
         static const struct { int part; PlayerUiEnhancedGroup tab; } parts[] = {
             {PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED},
-            {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE}};
+            {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE},
+            {PLAYER_PART_HDR, PLAYER_UI_ENHANCED_GROUP_PICTURE},
+            {PLAYER_PART_LATENCY, PLAYER_UI_ENHANCED_GROUP_MOTION}};
         static const FlowCase pages[] = {FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_TITLE};
         const int saved = g_flow_text_size_pct;
         bool whole = true;
@@ -6476,8 +6511,8 @@ static void test_settings_pages(void) {
             }
         }
         g_flow_text_size_pct = saved;
-        CHECK(whole, "Loading speed and Texture pack show the EXPERIMENTAL tag whole beside "
-                     "their names at every window and text size, and the panel tags them too");
+        CHECK(whole, "Loading speed, Texture pack, HDR output and Low latency show the "
+                     "EXPERIMENTAL tag whole beside their names at every window and text size, and the panel tags them too");
         /* Texture pack's values fit beside its name and tag at every size, so Loading speed is
            the row whose stepper form is checked. */
         CHECK(load_stepper && load_stepper_at_150,
@@ -9835,7 +9870,9 @@ static const char k_enhanced_panel_long_sentence[] =
     "the same textures as their worlds, and those menus look a little softer or sharper too. "
     "A game that draws text into a texture keeps that text as it was. If a surface flickers "
     "where it did not before, choose a lower level or turn the part off for that game alone "
-    "on its own page, and the library keeps its own choice for every other game. This sentence "
+    "on its own page, and the library keeps its own choice for every other game. The panel is as "
+    "tall as the list beside it, so a page with more rows needs more words than this one did "
+    "when it had fewer, and a wide window fits more of them on each line. This sentence "
     "is long on purpose, to be taller than the panel in every window, " ENHANCED_PANEL_LAST_WORDS;
 
 /* Sets the fixture for one stress case (or back to the plain fixture with which < 0). */
@@ -10249,9 +10286,11 @@ static void test_enhanced_walk_at_every_text_size(void) {
     for (size_t g = 0u; g < sizeof(pages) / sizeof(pages[0]); ++g) {
         for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
             for (int tab = 0; tab < PLAYER_UI_ENHANCED_GROUP_COUNT; ++tab) {
-                /* The stops from the tab down to Back, then the two rows above the strip. */
-                NkUiId stops[16];
-                const char *names[16];
+                /* The stops from the tab down to Back (the tab, its parts, at most two rows more and
+                   Back), then the two rows above the strip. */
+                enum { MAX_STOPS = 1 + sizeof(k_enhanced_shown[0].parts) / sizeof(int) + 2 + 1 };
+                NkUiId stops[MAX_STOPS];
+                const char *names[MAX_STOPS];
                 int count = 0;
                 NkUiViewport viewport = launcher_viewport(windows[w].w, windows[w].h, 1.0f);
                 NkUiScale scale;
@@ -10428,10 +10467,11 @@ static void test_enhanced_selected_value_styles(void) {
                     nk_ui_destroy(ui);
                     continue;
                 }
-                if (title && part == PLAYER_PART_LOAD) {
-                    /* #5067: on a game's page Loading speed's four values do not fit beside its
-                       name and its EXPERIMENTAL tag, so the row shows "< value >" (the stepper
-                       form the owner's decision names), with the value it marks in that box. */
+                if (title && (part == PLAYER_PART_LOAD || part == PLAYER_PART_HDR)) {
+                    /* #5067: on a game's page the values of Loading speed and HDR output do not
+                       fit beside the name and its EXPERIMENTAL tag, so the row shows "< value >"
+                       (the stepper form the owner's decision names), with the value it marks in
+                       that box. */
                     const NkUiId stepper = nk_ui_child_id(PLAYER_UI_ID_ENHANCED_PART(part), 8u);
                     const NkUiTextRun *shown = NULL;
                     char want[64];
@@ -10448,8 +10488,8 @@ static void test_enhanced_selected_value_styles(void) {
                         }
                     }
                     (void)snprintf(message, sizeof(message),
-                                   "page %d: Loading speed at %s shows that value as \"< value >\"",
-                                   (int)g, want);
+                                   "page %d: %s at %s shows that value as \"< value >\"",
+                                   (int)g, k_enhanced_parts[part].name, want);
                     CHECK(shown != NULL && shown->text != NULL && shown->length == strlen(want) &&
                               memcmp(shown->text, want, shown->length) == 0,
                           message);
@@ -12241,8 +12281,8 @@ static void test_library_render_notices(void) {
     static const char *const notices[] = {
         "Graphics features unavailable: anisotropic filtering, fragment storage.",
         "Vulkan is running on the CPU.",
-        "Vulkan is running on the CPU. Graphics features unavailable: "
-        "anisotropic filtering, fragment storage."
+        ("Vulkan is running on the CPU. Graphics features unavailable: "
+         "anisotropic filtering, fragment storage.")
     };
     static const int text_sizes[] = {100, 150};
     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
