@@ -1,0 +1,23 @@
+diff --git a/tools/test_analyze_tailcall.py b/tools/test_analyze_tailcall.py
+index f4334dc46..d86b55eee 100644
+--- a/tools/test_analyze_tailcall.py
++++ b/tools/test_analyze_tailcall.py
+@@ -407,6 +407,7 @@ class TestCodeThatRunsOffTheNamedSections(unittest.TestCase):
+                 ("line, no padding", (load, load), (), (), {0x1008}),
+                 ("call that returns", (_jal(0x1000), 0, 0), (), (0x1008,), {0x100C}),
+                 ("call to it", (_jal(0x1010), 0, ret, 0, 0, 0), (), (), {0x1018}),
++                ("call to it, behind the section", (_jal(0x1010), 0, ret, 0), (0, 0), (0x1010,), {0x1018}),
+                 ("jump to it", (0x08000404, 0, ret, 0, 0, 0), (), (), {0x1018}),
+                 ("branch between two entries", (branch, 0, ret, 0, 0, 0, 0), (), (0x1010, 0x1018),
+                  {0x101C})):
+@@ -416,6 +417,10 @@ class TestCodeThatRunsOffTheNamedSections(unittest.TestCase):
+                                                  report, padding)
+                 self.assertLessEqual({0x1000, *entries}, starts)
+                 self.assertEqual(report["run_off"], ends)
++        # With code behind the section: the build of a guest module owns .text alone, so its end counts too.
++        report = {}
++        self._analyzed((_jal(0x1010), 0, ret, 0, 0, 0), self.LEAF, report=report)
++        self.assertEqual(report["run_off"], {0x1018})
+ 
+     def test_a_discovery_that_is_undone_forgets_the_ends_it_ran_off(self):
+         d = analyze._Discovery(FakeElf({0x1000: 0x24020001, 0x1004: 0}), None, False, True)
