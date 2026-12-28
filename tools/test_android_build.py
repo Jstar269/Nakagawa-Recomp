@@ -5123,19 +5123,27 @@ import java.net.*;
 import java.util.*;
 
 public final class HttpsGetProbe {
+    static final List<String> log = Collections.synchronizedList(new ArrayList<>());
+
+    /** Waits for the request's own thread to end, as close() does not. */
+    static void ended() throws InterruptedException {
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            if (thread.getName().equals("nakagawa-https")) thread.join(10000);
+        }
+    }
+
     /** A connection that answers from the test's script and records what it was asked. */
     static final class Fake extends HttpURLConnection {
-        final List<String> log;
         final int status;
         final String location;
         final long length;
         final byte[] body;
         final boolean failConnect;
         final boolean failRead;
-        Fake(URL url, List<String> log, int status, String location, long length, byte[] body,
+        Fake(URL url, int status, String location, long length, byte[] body,
              boolean failConnect, boolean failRead) {
             super(url);
-            this.log = log; this.status = status; this.location = location; this.length = length;
+            this.status = status; this.location = location; this.length = length;
             this.body = body; this.failConnect = failConnect; this.failRead = failRead;
         }
         @Override public void connect() {}
@@ -5165,26 +5173,27 @@ public final class HttpsGetProbe {
 
     public static void main(String[] args) throws Exception {
         // args: url status location length body failConnect failRead readSize
-        List<String> log = new ArrayList<>();
         int[] opened = {0};
         HttpsGet get = HttpsGet.open(args[0], "NakagawaRecomp/Test", url -> {
             opened[0]++;
-            return new Fake(url, log, Integer.parseInt(args[1]), args[2].isEmpty() ? null : args[2],
+            return new Fake(url, Integer.parseInt(args[1]), args[2].isEmpty() ? null : args[2],
                             Long.parseLong(args[3]), args[4].getBytes("UTF-8"),
                             args[5].equals("1"), args[6].equals("1"));
         });
+        boolean answered = get != null && get.answered(10000) && get.status != HttpsGet.NO_ANSWER;
         System.out.println("opened=" + opened[0]);
-        if (get == null) {
+        if (!answered) {
             System.out.println("answer=none");
         } else {
             System.out.println("status=" + get.status + " location=" + get.location + " length=" + get.contentLength);
             byte[] buffer = new byte[8];
             StringBuilder text = new StringBuilder();
             int size = Integer.parseInt(args[7]);
-            for (int n; (n = get.read(buffer, size)) > 0; ) text.append(new String(buffer, 0, n, "UTF-8")).append('|');
-            System.out.println("read=" + text + " last=" + get.read(buffer, size));
-            get.close();
+            for (int n; (n = get.read(buffer, size, 10000)) > 0; ) text.append(new String(buffer, 0, n, "UTF-8")).append('|');
+            System.out.println("read=" + text + " last=" + get.read(buffer, size, 10000));
         }
+        if (get != null) get.close();
+        ended();
         for (String line : log) System.out.println(line);
     }
 }
@@ -5210,18 +5219,18 @@ static NkAndroidHttps answer;
 static int opened, closed;
 static const char payload[] = "synthetic response";
 
-bool nk_platform_android_https_get(const char *url, const char *agent, int *status,
-                                   char *location, size_t location_size, bool *has_length,
-                                   uint64_t *length, NkAndroidHttps **out) {
-    (void)location_size;
+bool nk_platform_android_https_get(const char *url, const char *agent, NkAndroidHttpsGoOn go_on,
+                                   void *go_on_context, NkAndroidHttpsHead *head,
+                                   NkAndroidHttps **out) {
+    assert(go_on && go_on(go_on_context) && "the wait must be able to see a cancel");
     assert((strcmp(url, NK_NEWS_URL) == 0 && strcmp(agent, NK_NEWS_USER_AGENT) == 0) ||
            (strcmp(url, NK_CHEAT_DB_SOURCES_URL) == 0 && strcmp(agent, NK_CHEAT_DB_USER_AGENT) == 0));
     ++opened;
     answer.read = false;
-    *status = 200;
-    location[0] = '\0';
-    *has_length = true;
-    *length = sizeof(payload) - 1;
+    memset(head, 0, sizeof(*head));
+    head->status = 200;
+    head->has_length = true;
+    head->length = sizeof(payload) - 1;
     *out = &answer;
     return true;
 }
@@ -5263,14 +5272,19 @@ int main(int argc, char **argv) {
     assert(!package_builder_native_transport_request(&options, url, host, "GET", NULL, NULL, 0,
                                                       &response));
     assert(opened == 1 && closed == 1);
+    assert(response.refused && strstr(response.refused, "canceled"));
+    /* No key leaves on this client. */
     package_http_cancel_destroy(options.cancel);
+    options.cancel = NULL;
+    assert(!package_builder_native_transport_get_with_key(&options, url, host, "key", &response));
+    assert(opened == 1 && closed == 1);
     return 0;
 }
 ''', encoding="utf-8")
             player = ROOT / "src" / "player"
             program = work / "probe"
-            subprocess.run(["cc", "-std=gnu11", "-D__ANDROID__", "-ffunction-sections",
-                            "-fdata-sections", "-I", str(ROOT / "src" / "core"),
+            subprocess.run(["cc", "-std=gnu11", "-Werror=incompatible-pointer-types", "-D__ANDROID__",
+                            "-ffunction-sections", "-fdata-sections", "-I", str(ROOT / "src" / "core"),
                             "-I", str(player), str(player / "package_builder.c"), str(harness),
                             "-Wl,--gc-sections", "-o", str(program)], check=True, timeout=60)
             for feature in ("news", "cheat-db"):
@@ -5278,6 +5292,209 @@ int main(int argc, char **argv) {
                     ran = subprocess.run([str(program), feature], cwd=work, check=False,
                                          capture_output=True, text=True, timeout=10)
                     self.assertEqual(ran.returncode, 0, ran.stderr)
+
+
+_HTTPS_CANCEL_JAVA = r"""package io.github.jstar269.nakagawa;
+
+import java.io.*;
+import java.net.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** The player's native request over HttpsGet, with a server that stops answering. */
+public final class HttpsCancelProbe {
+    static final CountDownLatch blocked = new CountDownLatch(1);
+    static final CountDownLatch never = new CountDownLatch(1);
+    static final AtomicInteger disconnects = new AtomicInteger();
+
+    /** Holds its caller as a stalled network does. disconnect() does not end it: the player must
+        get away whatever the system's client makes of that call. */
+    static int stall() {
+        blocked.countDown();
+        boolean interrupted = false;
+        while (true) {
+            try { never.await(); return -1; } catch (InterruptedException e) { interrupted = true; }
+        }
+    }
+
+    static final class Stalled extends HttpURLConnection {
+        final String where;
+        Stalled(URL url, String where) { super(url); this.where = where; }
+        @Override public void connect() {}
+        @Override public void disconnect() { disconnects.incrementAndGet(); }
+        @Override public boolean usingProxy() { return false; }
+        @Override public int getResponseCode() { return where.equals("answer") ? stall() : 200; }
+        @Override public String getHeaderField(String name) { return null; }
+        @Override public long getContentLengthLong() { return 64; }
+        @Override public InputStream getInputStream() {
+            return new InputStream() {
+                int given;
+                @Override public int read() { throw new AssertionError(); }
+                @Override public int read(byte[] b, int off, int len) {
+                    if (given == 0) { b[off] = 'x'; given = 1; return 1; }
+                    return where.equals("read") ? stall() : -1;
+                }
+            };
+        }
+    }
+
+    static native void begin(String url, String host);
+    static native void stop();
+    static native String end();
+
+    public static void main(String[] args) throws Exception {
+        // args: library, where it stalls (answer, read, nowhere)
+        URL.setURLStreamHandlerFactory(protocol -> !protocol.equals("https") ? null : new URLStreamHandler() {
+            @Override protected URLConnection openConnection(URL url) { return new Stalled(url, args[1]); }
+        });
+        System.load(args[0]);
+        begin("https://news.example/feed", "news.example");
+        if (!args[1].equals("nowhere")) {
+            blocked.await();
+            stop();
+        }
+        System.out.println(end() + " disconnected=" + (disconnects.get() > 0));
+        System.out.flush();
+    }
+}
+"""
+
+_HTTPS_CANCEL_C = r"""
+#include "package_builder.h"
+#include <jni.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+static char s_url[128], s_host[64], s_said[256];
+static PackageHttpOptions s_options = {"NakagawaRecomp/Test", NULL};
+static pthread_t s_thread;
+static struct timespec s_stopped, s_left;
+
+/* The player's worker: a native thread Java does not know. */
+static void *work(void *unused) {
+    PackageHttpResponse response;
+    unsigned char byte[16];
+    size_t size = 0, total = 0;
+    (void)unused;
+    bool opened = package_builder_native_transport_request(&s_options, s_url, s_host, "GET", NULL,
+                                                           NULL, 0, &response);
+    bool read = opened;
+    while (read && (read = response.read(response.context, byte, sizeof(byte), &size)) && size) total += size;
+    /* After a read that failed no other one starts. */
+    bool again = opened && !read && response.read(response.context, byte, sizeof(byte), &size);
+    if (opened) response.close(response.context);
+    clock_gettime(CLOCK_MONOTONIC, &s_left);
+    snprintf(s_said, sizeof(s_said), "opened=%d total=%zu whole=%d again=%d refused=%s failure=%s", opened,
+             total, read, again, opened || !response.refused ? "-" : response.refused,
+             opened || !response.failure ? "-" : response.failure);
+    return NULL;
+}
+
+JNIEXPORT void JNICALL Java_io_github_jstar269_nakagawa_HttpsCancelProbe_begin(
+    JNIEnv *env, jclass cls, jstring url, jstring host) {
+    (void)cls;
+    (*env)->GetStringUTFRegion(env, url, 0, (*env)->GetStringLength(env, url), s_url);
+    (*env)->GetStringUTFRegion(env, host, 0, (*env)->GetStringLength(env, host), s_host);
+    s_options.cancel = package_http_cancel_create();
+    pthread_create(&s_thread, NULL, work, NULL);
+}
+
+JNIEXPORT void JNICALL Java_io_github_jstar269_nakagawa_HttpsCancelProbe_stop(
+    JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    clock_gettime(CLOCK_MONOTONIC, &s_stopped);
+    package_http_cancel(s_options.cancel);
+}
+
+JNIEXPORT jstring JNICALL Java_io_github_jstar269_nakagawa_HttpsCancelProbe_end(JNIEnv *env, jclass cls) {
+    char line[320];
+    (void)cls;
+    pthread_join(s_thread, NULL);
+    long ms = s_stopped.tv_sec == 0 ? 0 : (s_left.tv_sec - s_stopped.tv_sec) * 1000 +
+                                          (s_left.tv_nsec - s_stopped.tv_nsec) / 1000000;
+    snprintf(line, sizeof(line), "%s ms=%ld", s_said, ms);
+    return (*env)->NewStringUTF(env, line);
+}
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+class AndroidHttpsCancelTests(unittest.TestCase):
+    """Cancel while the network holds a request (#5211): the player's native
+    transport, its JNI side and HttpsGet as shipped, in one host JVM. Only the connection is a
+    stand-in, and it never comes back from the call it stalls in."""
+
+    work: Path
+    command: list[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        headers = Path(javac).resolve().parents[1] / "include"
+        if not (headers / "jni.h").is_file():
+            raise unittest.SkipTest("the JDK's jni.h is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-https-cancel-")
+        cls.addClassCleanup(scratch.cleanup)
+        cls.work = Path(scratch.name)
+        (cls.work / "android").mkdir()
+        (cls.work / "android" / "log.h").write_text(
+            "#pragma once\n#include <stdio.h>\n"
+            "enum { ANDROID_LOG_INFO = 4, ANDROID_LOG_WARN, ANDROID_LOG_ERROR };\n"
+            "#define __android_log_print(level, tag, ...) (fprintf(stderr, __VA_ARGS__), fputc('\\n', stderr))\n"
+            '#define __android_log_write(level, tag, text) fprintf(stderr, "%s\\n", text)\n', encoding="utf-8")
+        (cls.work / "probe.c").write_text(_HTTPS_CANCEL_C, encoding="utf-8")
+        probe = cls.work / "HttpsCancelProbe.java"
+        probe.write_text(_HTTPS_CANCEL_JAVA, encoding="utf-8")
+        library, classes = cls.work / "libprobe.so", cls.work / "classes"
+        core, player = ROOT / "src" / "core", ROOT / "src" / "player"
+        # Hidden and collected: what the request does not reach (the launcher, processes) is dropped.
+        # The NDK's AttachCurrentThread takes a JNIEnv **, the JDK's a void **.
+        subprocess.run(["cc", "-std=gnu11", "-D_GNU_SOURCE", "-D__ANDROID__", "-w", "-Wno-incompatible-pointer-types",
+                        "-fPIC", "-shared", "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections",
+                        f"-I{cls.work}", f"-I{headers}", f"-I{headers / 'linux'}", f"-I{core}",
+                        f"-I{core / 'generated'}", f"-I{player}", f"-I{ROOT / 'src' / 'rt'}",
+                        str(cls.work / "probe.c"), str(core / "nk_platform_posix.c"),
+                        str(core / "nk_shared_helpers.c"), str(player / "package_builder.c"),
+                        "-Wl,--gc-sections", "-Wl,-z,defs", "-pthread", "-ldl", "-lm", "-o", str(library)],
+                       check=True, timeout=300)
+        subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8",
+                        str(ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java"), str(probe)],
+                       check=True, capture_output=True, text=True, timeout=300)
+        cls.command = [cast_str(java), "-Xcheck:jni", "-cp", str(classes),
+                       "io.github.jstar269.nakagawa.HttpsCancelProbe", str(library)]
+
+    def _ends(self, stalls: str) -> dict[str, str]:
+        ran = subprocess.run([*self.command, stalls], check=False, capture_output=True, text=True, timeout=20)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertNotIn("WARNING in native method", ran.stdout)
+        self.assertNotIn("FATAL ERROR in native method", ran.stdout + ran.stderr)
+        line = next(line for line in ran.stdout.splitlines() if line.startswith("opened="))
+        return dict(re.findall(r"(\w+)=(.*?)(?= \w+=|$)", line))
+
+    def test_a_request_that_nothing_stops_is_read_whole(self) -> None:
+        said = self._ends("nowhere")
+        self.assertEqual((said["opened"], said["total"], said["whole"]), ("1", "1", "1"))
+
+    def test_a_stall_before_the_answer_ends_at_once(self) -> None:
+        said = self._ends("answer")
+        self.assertEqual((said["opened"], said["refused"], said["failure"]),
+                         ("0", "-", "the request was cancelled"))
+        self.assertLess(int(said["ms"]), 2000)
+        self.assertEqual(said["disconnected"], "true")
+
+    def test_a_stall_inside_a_read_ends_at_once(self) -> None:
+        said = self._ends("read")
+        self.assertEqual((said["opened"], said["total"], said["whole"], said["again"]),
+                         ("1", "1", "0", "0"))
+        self.assertLess(int(said["ms"]), 2000)
+        self.assertEqual(said["disconnected"], "true")
 
 
 class AndroidHttpsGetTests(unittest.TestCase):
@@ -5363,21 +5580,26 @@ class AndroidHttpsGetTests(unittest.TestCase):
         self.assertIn('FindClass(env, "io/github/jstar269/nakagawa/HttpsGet")', posix)
         self.assertIn('"open", "(Ljava/lang/String;Ljava/lang/String;)Lio/github/jstar269/nakagawa/HttpsGet;"', posix)
         self.assertIn("static HttpsGet open(String url, String userAgent) {", source)
-        self.assertIn('"read", "([BI)I"', posix)
-        self.assertIn("int read(byte[] buffer, int length) {", source)
+        self.assertIn('"answered", "(I)Z"', posix)
+        self.assertIn("boolean answered(int waitMs) {", source)
+        self.assertIn('"read", "([BII)I"', posix)
+        self.assertIn("int read(byte[] buffer, int length, int waitMs) {", source)
+        for name, value in (("WAITING", -2), ("NO_ANSWER", -1)):
+            self.assertRegex(posix, rf"#define NK_ANDROID_HTTPS_{name} \({value}\)")
+            self.assertIn(f"static final int {name} = {value};", source)
         self.assertIn('"close", "()V"', posix)
         self.assertIn("void close() {", source)
         self.assertIn('"status", "I"', posix)
-        self.assertIn("final int status;", source)
+        self.assertIn("    int status = NO_ANSWER;", source)
         self.assertIn('"location", "Ljava/lang/String;"', posix)
-        self.assertIn("final String location;", source)
+        self.assertIn("    String location;", source)
         self.assertIn('"contentLength", "J"', posix)
-        self.assertIn("final long contentLength;", source)
+        self.assertIn("    long contentLength = -1;", source)
         builder = (ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
         android = builder[builder.index("#elif defined(__ANDROID__)"):]
         android = android[:android.index("#else")]
         self.assertIn("static const PackageHttpOpen k_native_open = android_open;", android)
-        self.assertIn("package_http_open_following(android_get_once,", android)
+        self.assertIn("return http_open_hops(android_get_once,", android)
         # The news and cheat database ask through the request form: GET only, no body.
         self.assertIn("static const PackageNativeRequest k_native_request = android_request;", android)
         self.assertIn('strcmp(method, "GET") != 0 || body || body_size != 0u', android)

@@ -1622,8 +1622,8 @@ static bool winhttp_open(void *context, const char *url, const char *allowed_hos
 #endif
 
 #if !PACKAGE_HTTP_WINHTTP
-/* Off Windows a cancel is a flag the client reads between its calls (the libcurl client between
-   its short waits, Android's before and after each platform open or read): no handle is closed
+/* Off Windows a cancel is a flag the client reads between its calls (the libcurl client and
+   Android's, between their short waits): no handle is closed
    from another thread. Read and written whole (the compiler's atomic built-ins; this file is
    also built as C99, which has no <stdatomic.h>). */
 struct PackageHttpCancel {
@@ -2297,28 +2297,28 @@ static const PackageHttpOpen k_native_open = curl_open;
 static const PackageNativeRequest k_native_request = curl_open_request;
 #elif defined(__ANDROID__)
 /* The system's own HTTPS client (HttpsGet.java through nk_platform_android_https_get), one GET
-   at a time, under the redirect rule every host keeps (package_http_open_following). It serves
-   the GET-only features (#5102): the update check and download, cover art, the server list, news
-   and the cheat database, each behind its own switch. A request with a body is refused. */
-/* The request thread owns the Java answer. Cancellation is checked between
-   bounded JNI calls, so only the request thread closes its answer. */
-static bool android_http_cancelled(const PackageHttpCancel *cancel) {
-    return cancel && __atomic_load_n(&cancel->cancelled, __ATOMIC_SEQ_CST) != 0;
-}
-
+   at a time, under the redirect rule every host keeps (http_open_hops). It serves the GET-only
+   features (#5102): the update check and download, cover art, the server list, news and the
+   cheat database, each behind its own switch. A request with a body, or with a key (Add to
+   Steam's pictures, which no Android build offers), is refused.
+   The request's own thread owns the Java answer: it reads the cancel between its
+   short waits for the network, and closes the answer itself (#5211). */
 typedef struct {
     NkAndroidHttps *answer;
-    const PackageHttpCancel *cancel;
-    char location[2048];   /* the size package_http_open_following keeps */
-    char url[2048];        /* final_url of a single-hop request */
+    NkAndroidHttpsHead head;   /* hop->location points into it */
+    PackageHttpCancel *cancel;
 } AndroidHop;
+
+static bool android_http_go_on(void *context) {
+    return !http_cancel_requested((PackageHttpCancel *)context);
+}
 
 static bool android_hop_read(void *context, unsigned char *buffer, size_t capacity,
                              size_t *bytes_read) {
     AndroidHop *hop = (AndroidHop *)context;
-    if (!android_http_cancelled(hop->cancel) &&
+    if (!http_cancel_requested(hop->cancel) &&
         nk_platform_android_https_read(hop->answer, buffer, capacity, bytes_read) &&
-        !android_http_cancelled(hop->cancel)) {
+        !http_cancel_requested(hop->cancel)) {
         return true;
     }
     if (bytes_read) *bytes_read = 0;
@@ -2333,22 +2333,28 @@ static void android_hop_close(void *context) {
 
 static bool android_get_once(void *context, const char *url, const char *user_agent,
                              PackageHttpHop *hop) {
-    const PackageHttpCancel *cancel = (const PackageHttpCancel *)context;
-    if (android_http_cancelled(cancel)) return false;
+    PackageHttpCancel *cancel = (PackageHttpCancel *)context;
+    memset(hop, 0, sizeof(*hop));
+    if (http_cancel_requested(cancel)) {
+        hop->refused = k_request_cancelled;
+        return false;
+    }
     AndroidHop *state = (AndroidHop *)calloc(1u, sizeof(*state));
     if (!state) return false;
     state->cancel = cancel;
-    if (!nk_platform_android_https_get(url, user_agent, &hop->status, state->location,
-                                       sizeof(state->location), &hop->has_content_length,
-                                       &hop->content_length, &state->answer)) {
-        free(state);
+    const bool answered = nk_platform_android_https_get(url, user_agent, android_http_go_on, cancel,
+                                                        &state->head, &state->answer);
+    if (!answered || http_cancel_requested(cancel)) {
+        /* It may have been sent, so a cancel is a failure here and no refusal. */
+        if (http_cancel_requested(cancel)) hop->failure = "the request was cancelled";
+        if (answered) android_hop_close(state);
+        else free(state);
         return false;
     }
-    if (android_http_cancelled(cancel)) {
-        android_hop_close(state);
-        return false;
-    }
-    hop->location = state->location[0] ? state->location : NULL;
+    hop->status = state->head.status;
+    hop->location = state->head.location[0] ? state->head.location : NULL;
+    hop->has_content_length = state->head.has_length;
+    hop->content_length = state->head.length;
     hop->context = state;
     hop->read = android_hop_read;
     hop->close = android_hop_close;
@@ -2358,50 +2364,23 @@ static bool android_get_once(void *context, const char *url, const char *user_ag
 static bool android_open(void *context, const char *url, const char *allowed_hosts,
                          PackageHttpResponse *response) {
     const PackageHttpOptions *options = (const PackageHttpOptions *)context;
-    return package_http_open_following(android_get_once, options ? options->cancel : NULL,
-                                       options, url, allowed_hosts, response);
+    return http_open_hops(android_get_once, options ? options->cancel : NULL, options, url,
+                          allowed_hosts, response, true, true);
 }
 
-/* The request form the news and cheat database use: GET only, since this transport sends no
-   body. Without follow_redirects it is one hop, whose 3xx answer comes back as it is, as WinHTTP's
-   does. */
+/* The request form the news and cheat database use: GET only, redirects followed, or one
+   request whose answer comes back whatever its status, as curl_open_request's. */
 static bool android_request(void *context, const char *url, const char *allowed_hosts,
                             PackageHttpResponse *response, const char *method,
                             const char *content_type, const void *body, size_t body_size,
-                            bool follow_redirects, bool require_success) {
+                            bool follow_redirects, bool require_success, const char *key) {
     const PackageHttpOptions *options = (const PackageHttpOptions *)context;
-    char agent[NK_ACH_USER_AGENT_MAX];
-    PackageHttpHop hop;
     (void)content_type;
     if (!response) return false;
     memset(response, 0, sizeof(*response));
-    response->refused = package_builder_native_session_user_agent(options, agent, sizeof(agent));
-    if (response->refused) return false;
-    if (!method || strcmp(method, "GET") != 0 || body || body_size != 0u ||
-        !allowed_url(url, allowed_hosts)) {
-        return false;
-    }
-    if (follow_redirects) {
-        if (!android_open(context, url, allowed_hosts, response)) return false;
-    } else {
-        memset(&hop, 0, sizeof(hop));
-        if (!android_get_once(options ? options->cancel : NULL, url, agent, &hop)) return false;
-        AndroidHop *state = (AndroidHop *)hop.context;
-        snprintf(state->url, sizeof(state->url), "%s", url);
-        response->final_url = state->url;
-        response->http_status = hop.status;
-        response->has_content_length = hop.has_content_length;
-        response->content_length = hop.content_length;
-        response->context = hop.context;
-        response->read = hop.read;
-        response->close = hop.close;
-    }
-    if (require_success && response->http_status != 200) {
-        if (response->close) response->close(response->context);
-        memset(response, 0, sizeof(*response));
-        return false;
-    }
-    return true;
+    if (!method || strcmp(method, "GET") != 0 || body || body_size != 0u || key) return false;
+    return http_open_hops(android_get_once, options ? options->cancel : NULL, options, url,
+                          allowed_hosts, response, follow_redirects, require_success);
 }
 
 static const PackageHttpOpen k_native_open = android_open;

@@ -123,7 +123,8 @@ already are.
   `test_linux_install` in `tests/native/test_update_check.c`.
 - **Android (Experimental, #5102 parts 4 and 5).** The same check and download run over `HttpsURLConnection`
   (`HttpsGet.java`, reached from `package_builder.c` through JNI): one anonymous request per hop, no redirects
-  followed by Java, the same host rule as Windows. The verified asset is the release's
+  followed by Java, the same host rule as Windows. A canceled request ends within about a tenth of a second, also
+  while the network holds it (#5211). The verified asset is the release's
   `nakagawa-recomp-<version>-android-arm64.apk`. INSTALL hands it to the system installer through a
   `PackageInstaller` session (`AppUpdate.java`), after checking it is signed with this app's certificate;
   Android shows its own prompt and the player confirms there. The first time, Android asks the player to allow

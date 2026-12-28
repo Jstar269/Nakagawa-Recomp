@@ -1114,17 +1114,28 @@ const char *nk_platform_android_package_inbox(void);
  *
  * One HTTPS GET through the system's own client (HttpsGet.java), for the opt-in features that
  * connect (#5102): it follows no redirect, and sends the request line, user_agent and the
- * client's own headers. True when an answer arrived: its status, its Location header (empty when
- * it has none or one of location_size bytes or more), its Content-Length when it has one, and
- * answer, which reads the body and is closed once, on the same thread. False when no answer
- * arrived (no connection, a TLS failure, a timeout) or the app's HttpsGet was not found. */
+ * client's own headers. True when an answer arrived: head, and answer, which reads the body and
+ * is closed once, on the same thread. False when no answer arrived (no connection, a TLS
+ * failure, a timeout), when go_on ended it, or when the app's HttpsGet was not found.
+ *
+ * go_on is asked on the calling thread about every NK_ANDROID_HTTPS_WAIT_MS while the call, or a
+ * read of the answer, waits for the network. False gives the request up at once, whatever the
+ * network does (#5211). It and its context are used until the answer is closed; NULL never
+ * gives up. */
+#define NK_ANDROID_HTTPS_WAIT_MS 100
 typedef struct NkAndroidHttps NkAndroidHttps;
-bool nk_platform_android_https_get(const char *url, const char *user_agent, int *status,
-                                   char *location, size_t location_size,
-                                   bool *has_length, uint64_t *length,
-                                   NkAndroidHttps **answer);
+typedef bool (*NkAndroidHttpsGoOn)(void *context);
+typedef struct {
+    int status;
+    char location[2048];   /* Location; empty when absent or too long to keep */
+    bool has_length;       /* whether the answer has a Content-Length */
+    uint64_t length;
+} NkAndroidHttpsHead;
+bool nk_platform_android_https_get(const char *url, const char *user_agent,
+                                   NkAndroidHttpsGoOn go_on, void *go_on_context,
+                                   NkAndroidHttpsHead *head, NkAndroidHttps **answer);
 /* Up to capacity bytes of the body; 0 bytes read with true at its end. False when the read
- * failed. */
+ * failed or go_on ended it, and then no later read is made. */
 bool nk_platform_android_https_read(NkAndroidHttps *answer, unsigned char *buffer,
                                     size_t capacity, size_t *bytes_read);
 void nk_platform_android_https_close(NkAndroidHttps *answer);

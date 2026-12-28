@@ -2890,6 +2890,7 @@ static unsigned s_android_launch_serial;
 /* HttpsGet (nk_platform_android_https_get) and its members. */
 static jclass s_android_https_class;
 static jmethodID s_android_https_open;
+static jmethodID s_android_https_answered;
 static jmethodID s_android_https_read;
 static jmethodID s_android_https_close;
 static jfieldID s_android_https_status;
@@ -2990,8 +2991,10 @@ static void android_https_load(JNIEnv *env) {
     if (https) {
         s_android_https_open = (*env)->GetStaticMethodID(
             env, https, "open", "(Ljava/lang/String;Ljava/lang/String;)Lio/github/jstar269/nakagawa/HttpsGet;");
-        s_android_https_read = s_android_https_open
-            ? (*env)->GetMethodID(env, https, "read", "([BI)I") : NULL;
+        s_android_https_answered = s_android_https_open
+            ? (*env)->GetMethodID(env, https, "answered", "(I)Z") : NULL;
+        s_android_https_read = s_android_https_answered
+            ? (*env)->GetMethodID(env, https, "read", "([BII)I") : NULL;
         s_android_https_close = s_android_https_read
             ? (*env)->GetMethodID(env, https, "close", "()V") : NULL;
         s_android_https_status = s_android_https_close
@@ -3587,11 +3590,16 @@ bool nk_platform_prefers_reduced_motion(void) {
 #endif
 
 #if defined(__ANDROID__)
-/* One answer of HttpsGet, read on the thread that asked for it. */
+/* One request of HttpsGet, used on the thread that made it. */
 #define NK_ANDROID_HTTPS_CHUNK 65536
+#define NK_ANDROID_HTTPS_WAITING (-2)   /* HttpsGet.WAITING */
+#define NK_ANDROID_HTTPS_NO_ANSWER (-1) /* HttpsGet.NO_ANSWER */
 struct NkAndroidHttps {
     jobject get;          /* the HttpsGet, a global reference */
     jbyteArray chunk;     /* one read's bytes, a global reference */
+    NkAndroidHttpsGoOn go_on;
+    void *go_on_context;
+    bool ended;           /* a read failed or go_on said no: no later read is made */
     bool attached;        /* this request attached its thread to Java, and detaches it */
 };
 
@@ -3615,22 +3623,44 @@ static void android_thread_detach(bool attached) {
     if (attached) (*s_android_vm)->DetachCurrentThread(s_android_vm);
 }
 
-bool nk_platform_android_https_get(const char *url, const char *user_agent, int *status,
-                                   char *location, size_t location_size,
-                                   bool *has_length, uint64_t *length,
-                                   NkAndroidHttps **answer) {
-    bool attached = false;
-    if (!url || !user_agent || !status || !location || location_size == 0 || !has_length ||
-        !length || !answer) {
-        return false;
+static bool android_https_goes_on(const NkAndroidHttps *request) {
+    return !request->go_on || request->go_on(request->go_on_context);
+}
+
+/* Waits for the answer in short steps. HttpsGet's own thread is the one the network holds, so
+   this one can ask go_on between two steps and leave (#5211). */
+static bool android_https_answered(JNIEnv *env, const NkAndroidHttps *request, jobject get) {
+    for (;;) {
+        jboolean answered = (*env)->CallBooleanMethod(env, get, s_android_https_answered,
+                                                      (jint)NK_ANDROID_HTTPS_WAIT_MS);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            return false;
+        }
+        if (answered) return true;
+        if (!android_https_goes_on(request)) return false;
     }
+}
+
+bool nk_platform_android_https_get(const char *url, const char *user_agent,
+                                   NkAndroidHttpsGoOn go_on, void *go_on_context,
+                                   NkAndroidHttpsHead *head, NkAndroidHttps **answer) {
+    bool attached = false;
+    if (!url || !user_agent || !head || !answer) return false;
     *answer = NULL;
-    location[0] = '\0';
+    memset(head, 0, sizeof(*head));
     if (!s_android_https_class) return false;
     JNIEnv *env = android_thread_env(&attached);
     if (!env) return false;
     NkAndroidHttps *result = (NkAndroidHttps *)calloc(1u, sizeof(*result));
-    jstring jurl = (*env)->NewStringUTF(env, url);
+    if (result) {
+        result->go_on = go_on;
+        result->go_on_context = go_on_context;
+        result->attached = attached;
+    }
+    /* What the read needs is made first, so a request that is sent can be read. */
+    jbyteArray chunk = result ? (*env)->NewByteArray(env, NK_ANDROID_HTTPS_CHUNK) : NULL;
+    jstring jurl = chunk ? (*env)->NewStringUTF(env, url) : NULL;
     jstring jagent = jurl ? (*env)->NewStringUTF(env, user_agent) : NULL;
     jobject get = jagent ? (*env)->CallStaticObjectMethod(env, s_android_https_class,
                                                           s_android_https_open, jurl, jagent)
@@ -3639,33 +3669,35 @@ bool nk_platform_android_https_get(const char *url, const char *user_agent, int 
         (*env)->ExceptionClear(env);
         get = NULL;
     }
-    jbyteArray chunk = get && result ? (*env)->NewByteArray(env, NK_ANDROID_HTTPS_CHUNK) : NULL;
-    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-    bool ok = result && get && chunk;
+    bool ok = get && android_https_answered(env, result, get);
     if (ok) {
-        jstring jlocation = (jstring)(*env)->GetObjectField(env, get, s_android_https_location);
-        const char *text = jlocation ? (*env)->GetStringUTFChars(env, jlocation, NULL) : NULL;
+        head->status = (int)(*env)->GetIntField(env, get, s_android_https_status);
+        ok = head->status != NK_ANDROID_HTTPS_NO_ANSWER;
+    }
+    if (ok) {
         /* A Location too long to keep is kept empty: the redirect rule then refuses it. */
-        if (text && strlen(text) < location_size) snprintf(location, location_size, "%s", text);
-        if (text) (*env)->ReleaseStringUTFChars(env, jlocation, text);
-        if (jlocation) (*env)->DeleteLocalRef(env, jlocation);
-        *status = (int)(*env)->GetIntField(env, get, s_android_https_status);
+        jstring location = (jstring)(*env)->GetObjectField(env, get, s_android_https_location);
+        const char *text = location ? (*env)->GetStringUTFChars(env, location, NULL) : NULL;
+        if (text && strlen(text) < sizeof(head->location)) {
+            snprintf(head->location, sizeof(head->location), "%s", text);
+        }
+        if (text) (*env)->ReleaseStringUTFChars(env, location, text);
+        if (location) (*env)->DeleteLocalRef(env, location);
         jlong announced = (*env)->GetLongField(env, get, s_android_https_length);
-        *has_length = announced >= 0;
-        *length = announced >= 0 ? (uint64_t)announced : 0u;
+        head->has_length = announced >= 0;
+        head->length = announced >= 0 ? (uint64_t)announced : 0u;
         result->get = (*env)->NewGlobalRef(env, get);
         result->chunk = (jbyteArray)(*env)->NewGlobalRef(env, chunk);
-        result->attached = attached;
         ok = result->get && result->chunk;
     }
     if (!ok && get) {
         (*env)->CallVoidMethod(env, get, s_android_https_close);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
-    if (chunk) (*env)->DeleteLocalRef(env, chunk);
     if (get) (*env)->DeleteLocalRef(env, get);
     if (jagent) (*env)->DeleteLocalRef(env, jagent);
     if (jurl) (*env)->DeleteLocalRef(env, jurl);
+    if (chunk) (*env)->DeleteLocalRef(env, chunk);
     if (!ok) {
         if (result) {
             if (result->get) (*env)->DeleteGlobalRef(env, result->get);
@@ -3683,26 +3715,35 @@ bool nk_platform_android_https_read(NkAndroidHttps *answer, unsigned char *buffe
                                     size_t capacity, size_t *bytes_read) {
     JNIEnv *env = NULL;
     if (bytes_read) *bytes_read = 0;
-    if (!answer || !buffer || !bytes_read || !s_android_vm ||
+    if (!answer || answer->ended || !buffer || !bytes_read || !s_android_vm ||
         (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
         return false;
     }
     if (capacity == 0) return true;
     /* At most the caller's capacity, so no byte is read that the caller cannot take. */
     jint want = capacity < NK_ANDROID_HTTPS_CHUNK ? (jint)capacity : NK_ANDROID_HTTPS_CHUNK;
-    jint n = (*env)->CallIntMethod(env, answer->get, s_android_https_read, answer->chunk, want);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
+    jint n;
+    for (;;) {
+        n = (*env)->CallIntMethod(env, answer->get, s_android_https_read, answer->chunk, want,
+                                  (jint)NK_ANDROID_HTTPS_WAIT_MS);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            n = -1;
+        }
+        if (n != NK_ANDROID_HTTPS_WAITING) break;
+        if (!android_https_goes_on(answer)) break;
+    }
+    if (n < 0 || n > want) {
+        answer->ended = true;
         return false;
     }
-    if (n < 0 || n > want) return false;
-    size_t count = (size_t)n;
-    (*env)->GetByteArrayRegion(env, answer->chunk, 0, (jsize)count, (jbyte *)buffer);
+    (*env)->GetByteArrayRegion(env, answer->chunk, 0, (jsize)n, (jbyte *)buffer);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
+        answer->ended = true;
         return false;
     }
-    *bytes_read = count;
+    *bytes_read = (size_t)n;
     return true;
 }
 
