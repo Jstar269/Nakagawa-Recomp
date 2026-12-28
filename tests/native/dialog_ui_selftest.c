@@ -17,9 +17,13 @@
 #ifndef SR_DIALOG_UI_SELFTEST
 #define SR_DIALOG_UI_SELFTEST 1
 #endif
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L   /* setenv, unsetenv */
+#endif
 #include "dialog_ui.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int s_checks;
@@ -77,6 +81,35 @@ static void test_policy(void) {
     CHECK(dialog_ui_wanted("", 1, 1, 0) == 0, "an empty SR_DIALOG_UI is the default");
     CHECK(dialog_ui_wanted("1", 0, 1, 1) == 1, "SR_DIALOG_UI=1 shows the dialog in a hidden, scripted run");
     CHECK(dialog_ui_wanted("0", 1, 0, 0) == 0, "SR_DIALOG_UI=0 never shows it");
+
+    static const struct {
+        const char *setting;
+        int interactive, hidden, automation;
+        DialogUiPath draws, cannot_draw;
+        int box;                         /* a system message box may ask instead (dialog_ui_box_allowed) */
+        const char *run;
+    } runs[] = {
+        { NULL, 1, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_UNSHOWN, 1, "path: a person at a visible window" },
+        { "1",  1, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_UNSHOWN, 1, "path: a person who asked for the dialogs" },
+        { "0",  1, 0, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, 0, "path: SR_DIALOG_UI=0" },
+        { NULL, 1, 1, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, 0, "path: a hidden window" },
+        { NULL, 0, 0, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, 0, "path: a headless presenter" },
+        { NULL, 1, 0, 1, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, 0, "path: a scripted run" },
+        { "1",  1, 1, 0, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, 0, "path: a hidden window with SR_DIALOG_UI=1" },
+        { "1",  0, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, 0, "path: a headless presenter with SR_DIALOG_UI=1" },
+        { "1",  1, 0, 1, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, 0, "path: a scripted run with SR_DIALOG_UI=1" },
+        { "1",  0, 1, 1, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, 0, "path: a hidden, headless, scripted run with SR_DIALOG_UI=1" },
+    };
+    for (size_t i = 0; i < sizeof runs / sizeof runs[0]; i++) {
+        CHECK(dialog_ui_path(runs[i].setting, runs[i].interactive, runs[i].hidden, runs[i].automation, 1) ==
+                  runs[i].draws, runs[i].run);
+        CHECK(dialog_ui_path(runs[i].setting, runs[i].interactive, runs[i].hidden, runs[i].automation, 0) ==
+                  runs[i].cannot_draw, runs[i].run);
+        /* MUTANT: dialog_ui_box_allowed returns dialog_ui_wanted(setting, ...) -- the runs that
+         * nobody watches get a box with SR_DIALOG_UI=1. */
+        CHECK(dialog_ui_box_allowed(runs[i].setting, runs[i].interactive, runs[i].hidden,
+                                    runs[i].automation) == runs[i].box, runs[i].run);
+    }
 }
 
 static void test_list_moves_and_load(void) {
@@ -388,7 +421,11 @@ static void test_session(void) {
           "session: a list is refused while the message dialog is open");
     sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
     CHECK(sr_msgdialog_overlay_active(), "session: a held Cross before the first draw writes no answer");
+    CHECK(sr_dialog_ui_awaiting_draw() && sr_dialog_ui_msg_awaiting_draw(),
+          "session: an undrawn question asks for a present");
     sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw() && !sr_dialog_ui_msg_awaiting_draw(),
+          "session: a drawn question asks for no other present");
     sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
     CHECK(sr_msgdialog_overlay_active(), "session: Cross held through the first draw still writes no answer");
     sr_dialog_ui_pad(0u, 0u);
@@ -410,6 +447,55 @@ static void test_session(void) {
     sr_dialog_ui_drawn(1);
     sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CIRCLE);
     CHECK(sr_msgdialog_overlay_poll() == 2, "session: the cancel rule is the open dialog's, not the last one's");
+
+    /* Whatever the window has not shown yet asks for a present (#5907): a message without Yes and
+     * No, the list's rows, its question, and the rows again when the question went away. */
+    CHECK(sr_dialog_ui_awaiting_draw() && !sr_dialog_ui_msg_awaiting_draw(),
+          "session: a drawn dialog that closed asks for one present without it");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: with no dialog open nothing asks for a present");
+    CHECK(sr_dialog_ui_msg_open(units("Saved."), 0, 0u, 0u, 0) == 1 && sr_dialog_ui_awaiting_draw() &&
+              !sr_dialog_ui_msg_awaiting_draw(),
+          "session: an undrawn OK message asks for a present and still takes its OK");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: the drawn OK message asks for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_poll() == 1, "session: the OK message is confirmed");
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_SAVE, s_rows, 3, 0) == 1 &&
+              sr_dialog_ui_awaiting_draw() && !sr_dialog_ui_msg_awaiting_draw(),
+          "session: the undrawn rows ask for a present");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: the drawn rows ask for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    CHECK(sr_savelist_overlay_view()->cursor == 1 && sr_dialog_ui_awaiting_draw(),
+          "session: a move to another row asks for a present");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: the drawn row asks for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_UP);
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
+              sr_dialog_ui_awaiting_draw() && sr_dialog_ui_msg_awaiting_draw(),
+          "session: the Overwrite question over drawn rows asks for its own present");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw() && !sr_dialog_ui_msg_awaiting_draw(),
+          "session: the drawn Overwrite question asks for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_LEFT);
+    CHECK(sr_savelist_overlay_view()->confirm.cursor == 0 && sr_dialog_ui_awaiting_draw() &&
+              !sr_dialog_ui_msg_awaiting_draw(),
+          "session: a move to Yes asks for a present and drops no later press");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: the drawn Yes asks for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
+    CHECK(sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_OPEN && sr_dialog_ui_awaiting_draw(),
+          "session: the rows are drawn again once the question went away");
+    sr_savelist_overlay_abandon();
+    CHECK(sr_dialog_ui_awaiting_draw(), "session: an abandoned list leaves the window with one present");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: after it an abandoned list asks for nothing");
+    CHECK(sr_dialog_ui_msg_open(units("Unseen."), 0, 0u, 0u, 0) == 1, "session: a message opens");
+    sr_msgdialog_overlay_abandon();
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: a message that was never drawn leaves nothing to clear");
 
     /* A failed draw abandons any open dialog at once and keeps later dialogs from opening (#3507). */
     sr_dialog_ui_reset_draw_failed();
@@ -448,6 +534,19 @@ static void test_session(void) {
     sr_dialog_ui_unshown("selftest: not shown whole");
     CHECK(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed() && sr_msgdialog_overlay_poll() == 2,
           "session: a question not shown whole is answered No, with no latch");
+    CHECK(sr_dialog_ui_awaiting_draw(), "session: the part of it that was drawn is still on the window");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: one present without it takes that off");
+    /* Also where the title does not take Circle: nobody saw it, so nobody said Yes (#5899). */
+    CHECK(sr_dialog_ui_msg_open(units("Delete?"), 0, 0u, 0x10u, 1) == 1,
+          "session: a question that refuses Circle opens");
+    sr_dialog_ui_unshown("selftest: not shown whole");
+    CHECK(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed() && sr_msgdialog_overlay_poll() == 2,
+          "session: it is answered No as well when it is not shown whole");
+    CHECK(sr_dialog_ui_msg_open(units("Saved"), 0, 0u, 0u, 0) == 1, "session: a message without a question opens");
+    sr_dialog_ui_unshown("selftest: not shown whole");
+    CHECK(!sr_dialog_ui_active() && sr_msgdialog_overlay_poll() == 0,
+          "session: a message without a question gets no answer of its own");
     CHECK(sr_dialog_ui_msg_open(units("Later"), 0, 0u, 0x10u, 0) == 1 && sr_dialog_ui_active(),
           "session: the next question waits for the person");
     sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
@@ -664,9 +763,200 @@ static void test_long_messages(void) {
     sr_msgdialog_overlay_set_host(0);
 }
 
+/* A long message that scrolls and a list that a finger drags change what the window shows
+ * without the cursor moving, so they ask for a present too (#5907 with #5931 and #5933): a title
+ * that shows no new picture while it waits would else never show the lines read on to, and Yes
+ * waits for the last of them.
+ * MUTANT: sr_dialog_ui_awaiting_draw compares the cursor alone -- neither asks for a present. */
+static void test_moved_text_is_shown_again(void) {
+    static SaveListEntry many[20];
+    DialogUiLines lines = { 0, 14, 60 };
+    sr_msgdialog_overlay_set_host(1);
+    sr_dialog_ui_reset_draw_failed();
+
+    CHECK(sr_dialog_ui_msg_open(units("Long"), 0, 0u, 0x10u, 0) == 1, "moved: a long question opens");
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "moved: the drawn lines ask for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    CHECK(sr_dialog_ui_msg_top() == 1 && sr_msgdialog_overlay_view()->cursor == 0 &&
+              sr_dialog_ui_awaiting_draw() && !sr_dialog_ui_msg_awaiting_draw(),
+          "moved: a line scrolled to asks for a present and holds no input back");
+    lines.first = 1;
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "moved: the drawn line asks for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_active() && sr_dialog_ui_msg_top() == 14 && sr_dialog_ui_awaiting_draw(),
+          "moved: Cross on Yes before the end moves on, and the next lines ask for a present");
+    lines.first = 14;
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "moved: once they are drawn nothing more is asked");
+    for (int i = 0; i < 40; i++) sr_dialog_ui_scroll_held(0u, 128u);
+    sr_dialog_ui_scroll_held(0u, 255u);
+    CHECK(sr_dialog_ui_msg_top() == 15 && sr_dialog_ui_awaiting_draw(),
+          "moved: the stick's line asks for a present");
+    /* A larger window shows everything: the lines stand where the frame showed them. */
+    lines = (DialogUiLines){ 0, 60, 60 };
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    CHECK(sr_dialog_ui_msg_top() == 0 && !sr_dialog_ui_awaiting_draw(),
+          "moved: a frame that showed the whole message leaves nothing to draw");
+    sr_msgdialog_overlay_abandon();
+    sr_dialog_ui_drawn(1);
+
+    /* Twenty saves: a drag that leaves the cursor on its row still moves the rows. */
+    for (int i = 0; i < 20; i++) {
+        snprintf(many[i].name, sizeof many[i].name, "MANY%d", i + 1);
+        many[i].exists = 1;
+    }
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, many, 20, 0) == 1, "moved: a long list opens");
+    const uint64_t list = sr_dialog_ui_question();
+    const SaveListOverlay *l = sr_savelist_overlay_view();
+    sr_dialog_ui_scroll(list, 5);
+    sr_dialog_ui_msg_lines(&(DialogUiLines){ 5, 6, 20 });
+    sr_dialog_ui_drawn(1);
+    CHECK(l->cursor == 5 && savelist_first_row(l) == 5 && !sr_dialog_ui_awaiting_draw(),
+          "moved: the drawn rows ask for nothing more");
+    sr_dialog_ui_scroll(list, 2);
+    CHECK(l->cursor == 5 && savelist_first_row(l) == 2 && sr_dialog_ui_awaiting_draw() &&
+              !sr_dialog_ui_msg_awaiting_draw(),
+          "moved: rows dragged under a cursor that stays ask for a present");
+    sr_dialog_ui_msg_lines(&(DialogUiLines){ 2, 6, 20 });
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "moved: the dragged rows, once drawn, ask for nothing more");
+    sr_dialog_ui_scroll(list, 2);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "moved: a drag that moves nothing asks for nothing");
+    sr_savelist_overlay_abandon();
+    sr_dialog_ui_drawn(1);
+
+    sr_dialog_ui_reset_draw_failed();
+    sr_msgdialog_overlay_set_host(0);
+}
+
+/* What the launcher sets for a session a person plays and records (src/core/nk_launch.c, the
+ * block under "Record this run while a person plays it"); tools/test_env_registry.py holds this
+ * table to that block. */
+static void test_env(const char *name, const char *value);
+static const struct { const char *name, *value; } k_launcher_recorded_play[] = {
+    { "SR_RECORD", "run.nkrec" },
+    { "SR_RECORD_PLAYED", "1" },
+    { "SR_DETERMINISTIC_CLOCK", "1" },
+    { "SR_REPLAY_CHECKPOINT_EVERY", "3600" },
+};
+
+/* A session a person plays and records is watched: it may get the message box, although the
+ * launcher puts it on the deterministic clock. The clock without that person, a recording that is
+ * not played, and any other unattended variable beside a played recording are still unwatched.
+ * MUTANT: dialog_ui_unwatched_env counts the clock in a played recording -- the person who
+ * records never gets the box. */
+static void test_recorded_play_is_watched(void) {
+    static const char *const cleared[] = { "SR_WINDOW_HIDDEN", "SR_DIALOG_UI", "SR_PADSCRIPT", "SR_PAD",
+                                           "SR_EXIT_AT_VBLANK", "SR_PAUSE_SCRIPT", "SR_REPLAY",
+                                           "SR_WATCHDOG_EXIT", "SR_LOADSTATE", "SR_SAVESTATE_AT" };
+    const size_t count = sizeof k_launcher_recorded_play / sizeof k_launcher_recorded_play[0];
+    for (size_t i = 0; i < sizeof cleared / sizeof cleared[0]; i++) test_env(cleared[i], NULL);
+    for (size_t i = 0; i < count; i++) test_env(k_launcher_recorded_play[i].name, k_launcher_recorded_play[i].value);
+    CHECK(!dialog_ui_automation_env() && !dialog_ui_unwatched_env() &&
+              dialog_ui_box_allowed(getenv("SR_DIALOG_UI"), 1, dialog_ui_window_hidden_env(),
+                                    dialog_ui_unwatched_env()) == 1,
+          "recorded play: the launcher's recorded session is a person's and may get the box");
+    test_env("SR_WATCHDOG_EXIT", "600");
+    CHECK(dialog_ui_unwatched_env(), "recorded play: another unattended variable still refuses the box");
+    test_env("SR_WATCHDOG_EXIT", NULL);
+    test_env("SR_RECORD_PLAYED", "0");
+    CHECK(dialog_ui_unwatched_env(), "recorded play: a recording nobody plays is unwatched");
+    test_env("SR_RECORD_PLAYED", "1");
+    test_env("SR_RECORD", NULL);
+    CHECK(dialog_ui_unwatched_env(), "recorded play: the clock with no recording is unwatched");
+    test_env("SR_RECORD_PLAYED", NULL);
+    CHECK(dialog_ui_unwatched_env(), "recorded play: the clock alone is unwatched");
+    for (size_t i = 0; i < count; i++) test_env(k_launcher_recorded_play[i].name, NULL);
+    CHECK(!dialog_ui_unwatched_env(), "recorded play: with nothing set a person's run is watched");
+}
+
+/* A long question the window drew while it scrolled, then shown whole some other way (the system
+ * message box, after a draw failed): the person read all of it there, so Yes is taken at once,
+ * and so is No. Without that word from the box, Cross on Yes only scrolls on, for ever.
+ * MUTANT: sr_dialog_ui_shown_whole is sr_dialog_ui_drawn(1) alone -- Yes is never taken. */
+static void test_shown_whole_takes_yes(void) {
+    const DialogUiLines lines = { 0, 3, 10 };
+    sr_msgdialog_overlay_set_host(1);
+    sr_dialog_ui_reset_draw_failed();
+    for (int answer = 0; answer < 2; answer++) {
+        CHECK(sr_dialog_ui_msg_open(units("Long"), 0, 0u, 0x10u, 0) == 1, "whole: the question opens");
+        sr_dialog_ui_msg_lines(&lines);
+        sr_dialog_ui_drawn(1);
+        CHECK(sr_dialog_ui_msg_scrolls(), "whole: it scrolls in the window");
+        sr_dialog_ui_tap(sr_dialog_ui_question(), DIALOG_TAP_YES);
+        CHECK(sr_msgdialog_overlay_active(), "whole: Yes is not taken before the end was shown");
+        sr_dialog_ui_shown_whole();
+        CHECK(!sr_dialog_ui_msg_scrolls() && sr_dialog_ui_msg_top() == 0, "whole: nothing is left to scroll");
+        sr_dialog_ui_tap(sr_dialog_ui_question(), answer ? DIALOG_TAP_NO : DIALOG_TAP_YES);
+        CHECK(!sr_msgdialog_overlay_active() && sr_msgdialog_overlay_poll() == (answer ? 2 : 1),
+              "whole: the answer given after the whole text was shown is taken");
+    }
+}
+
+static void test_env(const char *name, const char *value) {
+#ifdef _WIN32
+    (void)_putenv_s(name, value ? value : "");
+#else
+    if (value) (void)setenv(name, value, 1);
+    else (void)unsetenv(name);
+#endif
+}
+
+/* A presenter that draws no dialogs and opens no message box (the Nintendo 3DS build) answers 0
+ * for every dialog. With a person holding the device it first latches that dialogs cannot be
+ * shown, so the HLE gives a question No (hle-thread-selftest runs that route); a hidden or
+ * automated run, a run with nobody there, and SR_DIALOG_UI=0 latch nothing and keep the answer
+ * given at once.
+ * MUTANT: sr_dialog_ui_host_undrawn never abandons -- a person's unseen question keeps the
+ * game's default button. MUTANT: it abandons in every run -- a scripted run answers No. */
+static void test_host_that_draws_nothing(void) {
+    static const char *const automation[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
+                                              "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
+    test_env("SR_WINDOW_HIDDEN", NULL);
+    test_env("SR_DIALOG_UI", NULL);
+    test_env("SR_RECORD_PLAYED", NULL);
+    for (size_t i = 0; i < sizeof automation / sizeof automation[0]; i++) test_env(automation[i], NULL);
+    sr_dialog_ui_reset_draw_failed();
+    CHECK(sr_dialog_ui_host_undrawn(0) == 0 && !sr_dialog_ui_draw_failed(),
+          "undrawn host: nobody at the device latches nothing");
+    test_env("SR_WINDOW_HIDDEN", "1");
+    CHECK(sr_dialog_ui_host_undrawn(1) == 0 && !sr_dialog_ui_draw_failed(), "undrawn host: a hidden run latches nothing");
+    test_env("SR_WINDOW_HIDDEN", NULL);
+    test_env("SR_DIALOG_UI", "0");
+    CHECK(sr_dialog_ui_host_undrawn(1) == 0 && !sr_dialog_ui_draw_failed(), "undrawn host: SR_DIALOG_UI=0 latches nothing");
+    test_env("SR_DIALOG_UI", NULL);
+    for (size_t i = 0; i < sizeof automation / sizeof automation[0]; i++) {
+        test_env(automation[i], "1");
+        CHECK(sr_dialog_ui_host_undrawn(1) == 0 && !sr_dialog_ui_draw_failed(), automation[i]);
+        test_env("SR_DIALOG_UI", "1");
+        CHECK(sr_dialog_ui_host_undrawn(1) == 0 && !sr_dialog_ui_draw_failed(), automation[i]);
+        test_env("SR_DIALOG_UI", NULL);
+        test_env(automation[i], NULL);
+    }
+    CHECK(sr_dialog_ui_host_undrawn(1) == 0 && sr_dialog_ui_draw_failed(),
+          "undrawn host: a person's dialogs are latched as not shown, so a question gets No");
+    sr_dialog_ui_reset_draw_failed();
+    test_env("SR_RECORD", "run.nkrec");
+    test_env("SR_RECORD_PLAYED", "1");
+    CHECK(sr_dialog_ui_host_undrawn(1) == 0 && sr_dialog_ui_draw_failed(),
+          "undrawn host: a recording a person plays is a person's run");
+    test_env("SR_RECORD", NULL);
+    test_env("SR_RECORD_PLAYED", NULL);
+    sr_dialog_ui_reset_draw_failed();
+}
+
 int main(void) {
     rows_build();
     test_policy();
+    test_host_that_draws_nothing();
+    test_shown_whole_takes_yes();
+    test_recorded_play_is_watched();
     test_list_moves_and_load();
     test_list_overwrite_and_delete();
     test_list_open_limits();
@@ -674,6 +964,7 @@ int main(void) {
     test_touch();
     test_session();
     test_long_messages();
+    test_moved_text_is_shown_again();
     printf("dialog-ui-selftest: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
 }

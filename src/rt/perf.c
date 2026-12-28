@@ -14,6 +14,7 @@
 
 #include "perf.h"
 #include "../core/nk_shared_helpers.h"
+#include "../ui/nk_ui_text.h"
 
 #include <inttypes.h>
 #if defined(__ANDROID__)
@@ -121,6 +122,9 @@ typedef struct SrPerfMetrics {
     uint64_t vblanks;
     uint64_t presents;
     uint64_t new_frames;            /* presents of a buffer other than the previous present's, or of one rendered to since */
+    uint64_t content_changed;       /* shown frames whose colours differ from the last sampled (SR_CONTENT_CADENCE) */
+    uint64_t content_repeated;      /* ... whose colours are the same */
+    uint64_t content_missing;       /* ... with no host pixels to sample */
     uint64_t new_frame_intervals;   /* new frames with a previous new frame to measure from */
     uint64_t new_frame_vblanks;     /* VBLANKs summed over those intervals */
     uint64_t new_frame_iv[SR_PERF_FRAME_IV_COUNT];   /* those intervals by VBLANK count */
@@ -260,6 +264,11 @@ typedef struct SrPerfState {
 } SrPerfState;
 
 static SrPerfState s_perf;
+/* SR_CONTENT_CADENCE (perf.h): the last sampled frame's digest, once there is one. */
+int sr_perf_content_on;
+static uint64_t s_content_digest;
+static int s_content_sampled;
+
 /* The closed intervals the live view reads (#314). Outside s_perf so a fresh init starts it
  * empty on its own terms (sr_perf_history_reset), and filled only where the PERF line is. */
 static SrPerfHistory s_history;
@@ -1341,6 +1350,19 @@ static void perf_emit_audio_queue(const SrPerfMetrics *m) {
     }
 }
 
+/* PERF_CONTENT (SR_CONTENT_CADENCE): the interval's VBLANKs, the presents that reached the window
+ * and those that did not (present_busy, present_skips), and of the shown ones how many changed the
+ * picture, repeated it or could not be sampled. */
+static void perf_emit_content(const SrPerfMetrics *m) {
+    if (!sr_perf_content_on) return;
+    perf_emit_format("PERF_CONTENT vblanks=%llu presents=%llu new_frames=%llu present_busy=%llu "
+                     "present_skips=%llu changed=%llu repeated=%llu missing=%llu\n",
+                     (unsigned long long)m->vblanks, (unsigned long long)m->presents,
+                     (unsigned long long)m->new_frames, (unsigned long long)m->present_busy,
+                     (unsigned long long)m->present_skips, (unsigned long long)m->content_changed,
+                     (unsigned long long)m->content_repeated, (unsigned long long)m->content_missing);
+}
+
 static void report_if_due(uint64_t now) {
     if (!s_perf.enabled || s_perf.shutdown) return;
     if (!s_perf.interval_start_ns) {
@@ -1379,6 +1401,9 @@ static void report_if_due(uint64_t now) {
         live.presents = m.presents;
         live.new_frames = m.new_frames;
         live.vblanks = m.vblanks;
+        live.content_changed = m.content_changed;
+        live.content_repeated = m.content_repeated;
+        live.content_missing = m.content_missing;
         live.aot_ns = m.aot_ns;
         live.interp_ns = m.interp_ns;
         live.aot_to_interp = m.aot_to_interp;
@@ -1422,6 +1447,7 @@ static void report_if_due(uint64_t now) {
     perf_emit_ge_frontend(&m);
     perf_emit_audio_queue(&m);
     perf_emit_pacing(&m);
+    perf_emit_content(&m);
     }
     if (s_perf.csv) {
         csv_row(s_perf.csv, &m, s_perf.total_vblanks, wall_ns);
@@ -1730,8 +1756,9 @@ int sr_perf_hud_updates_text(char *out, size_t cap) {
     const uint64_t now = monotonic_now_ns();
     if (now < s_hud_start_ns) return 0;
     const uint64_t elapsed_ms = (now - s_hud_start_ns) / 1000000u;
-    int n = snprintf(out, cap, "Updates begun %" PRIu64 "  %" PRIu64 ".%03u s",
-                     sample - 1u, elapsed_ms / 1000u, (unsigned)(elapsed_ms % 1000u));
+    int n = snprintf(out, cap, NK_UI_STR(RUNTIME_HUD_UPDATES),
+                     (unsigned long long)(sample - 1u), (unsigned long long)(elapsed_ms / 1000u),
+                     (unsigned)(elapsed_ms % 1000u));
     return n > 0 && (size_t)n < cap;
 }
 #endif
@@ -1750,6 +1777,8 @@ void sr_perf_init(void) {
     sr_perf_history_reset(&s_history);
     s_perf.initialized = 1;
     s_perf_stderr_enabled = env_on("SR_PERF");
+    sr_perf_content_on = env_on("SR_CONTENT_CADENCE");
+    s_content_sampled = 0;
     /* An output path alone turns the counters on, unless SR_PERF says 0: that is how a benchmark
      * measures the runtime with the profiler off (tools/run_perf_benchmarks.py). */
     const char *perf = getenv("SR_PERF");
@@ -2296,6 +2325,27 @@ void sr_perf_present_frame(uint32_t buffer, uint32_t bytes, uint32_t vcount) {
     s_perf.last_frame_wall_ns = wall_ns;
 }
 
+void sr_perf_content_frame(const uint32_t *px, uint32_t width, uint32_t height, uint32_t stride) {
+    if (!sr_perf_content_on || !s_perf.enabled || s_perf.shutdown) return;
+    if (!px || !width || !height || stride < width) {
+        ADD(content_missing, 1);
+        return;
+    }
+    /* FNV-1a's step on whole pixels, with a shift so that high bits reach the low ones. */
+    uint64_t digest = 14695981039346656037ull;
+    for (uint32_t y = 0; y < height; y++) {
+        const uint32_t *row = px + (size_t)y * stride;
+        for (uint32_t x = 0; x < width; x++) {
+            digest = (digest ^ (row[x] & 0x00FFFFFFu)) * 1099511628211ull;
+            digest ^= digest >> 32;
+        }
+    }
+    if (s_content_sampled && digest == s_content_digest) ADD(content_repeated, 1);
+    else ADD(content_changed, 1);
+    s_content_digest = digest;
+    s_content_sampled = 1;
+}
+
 void sr_perf_aot_begin(uint32_t pc) {
     if (!s_perf.enabled || s_perf.shutdown) return;
     s_perf.last_aot_pc = pc;
@@ -2693,29 +2743,30 @@ unsigned sr_perf_live_rows(const SrPerfLiveInterval *iv, SrPerfLiveRow *rows, un
     double seconds = (double)iv->wall_ns / 1000000000.0;
     uint64_t sched_total = 0;
     for (unsigned i = 0; i < SR_PERF_SCHED_STATE_COUNT; i++) sched_total += iv->sched_ns[i];
-    live_row(&rows[0], "Frame", "%.1f game fps  %.1f ms per present",
+    live_row(&rows[0], NK_UI_STR(RUNTIME_LIVE_FRAME), NK_UI_STR(RUNTIME_LIVE_FRAME_VALUE),
              (double)iv->new_frames / seconds,
              iv->presents ? ms(iv->wall_ns) / (double)iv->presents : 0.0);
-    live_row(&rows[1], "Guest/host", "cpu %u%%  ge wait %u%%  present %u%%  idle %u%%",
+    live_row(&rows[1], NK_UI_STR(RUNTIME_LIVE_SPLIT), NK_UI_STR(RUNTIME_LIVE_SPLIT_VALUE),
              live_pct(iv->cpu_ns, iv->wall_ns), live_pct(iv->ge_wait_ns, iv->wall_ns),
              live_pct(iv->present_ns, iv->wall_ns), live_pct(iv->idle_ns, iv->wall_ns));
-    live_row(&rows[2], "Residency", "aot %u%%  interpreter %u%%",
+    live_row(&rows[2], NK_UI_STR(RUNTIME_LIVE_RESIDENCY), NK_UI_STR(RUNTIME_LIVE_RESIDENCY_VALUE),
              live_pct(iv->aot_ns, iv->wall_ns), live_pct(iv->interp_ns, iv->wall_ns));
-    live_row(&rows[3], "Transitions", "%llu to interpreter  %llu to aot",
+    live_row(&rows[3], NK_UI_STR(RUNTIME_LIVE_TRANSITIONS), NK_UI_STR(RUNTIME_LIVE_TRANSITIONS_VALUE),
              (unsigned long long)iv->aot_to_interp, (unsigned long long)iv->interp_to_aot);
     if (sched_total)
-        live_row(&rows[4], "Scheduler", "run %u%%  ready %u%%  blocked %u%%  idle %u%%",
+        live_row(&rows[4], NK_UI_STR(RUNTIME_LIVE_SCHEDULER), NK_UI_STR(RUNTIME_LIVE_SCHEDULER_VALUE),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_RUNNING], sched_total),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_RUNNABLE], sched_total),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_BLOCKED], sched_total),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_IDLE], sched_total));
     else
-        live_row(&rows[4], "Scheduler", "no thread states recorded");
-    live_row(&rows[5], "GE CPU", "%.1f ms  %llu gpu draws", ms(iv->ge_cpu_ns),
+        live_row(&rows[4], NK_UI_STR(RUNTIME_LIVE_SCHEDULER), NK_UI_STR(RUNTIME_LIVE_SCHEDULER_NONE));
+    live_row(&rows[5], NK_UI_STR(RUNTIME_LIVE_GE_CPU), NK_UI_STR(RUNTIME_LIVE_GE_CPU_VALUE), ms(iv->ge_cpu_ns),
              (unsigned long long)iv->gpu_draws);
-    live_row(&rows[6], "Vulkan", "submit %.1f wait %.1f pipeline %.1f readback %.1f ms",
+    live_row(&rows[6], NK_UI_STR(RUNTIME_LIVE_VULKAN), NK_UI_STR(RUNTIME_LIVE_VULKAN_VALUE),
              ms(iv->vk_submit_ns), ms(iv->vk_wait_ns), ms(iv->vk_pipeline_ns),
              ms(iv->vk_readback_ns));
-    live_row(&rows[7], "Audio", "%llu underruns", (unsigned long long)iv->audio_underruns);
+    live_row(&rows[7], NK_UI_STR(RUNTIME_LIVE_AUDIO), NK_UI_STR(RUNTIME_LIVE_AUDIO_VALUE),
+             (unsigned long long)iv->audio_underruns);
     return SR_PERF_LIVE_ROWS;
 }

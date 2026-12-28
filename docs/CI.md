@@ -1057,9 +1057,10 @@ texture cache, per-draw state template, filtering and blend cases against the so
 run's exit 77 also fails it, and so does a `dst-read mutant N: SKIP` line in its log (audit
 2026-11-17 F-1cbdad44). The recipe passes two kinds of SKIP with the step still green: the
 gpu-timestamps legs (its own and the twin's) and `ge-first-bad-draw-selftest` (`GE_FBD_SKIP_STATUS=0`).
-Ten of its legs (`--validation`: rtt-vram-view, rtt-depth-alias at scales 1 and 4, snapshot rtt-palette, the 4x
-snapshot points leg, submit-batch at scale 1 and with the native twin at 4x (#3559), the dst-read and logic-op
-cells on the snapshot path with the native twin, and target-image-fail for #3783) run under the
+Nineteen of its legs (`--validation`: rtt-vram-view, fb-address-switch, rtt-below-rows, rtt-depth-alias at scales 1
+and 4, snapshot rtt-palette, the 4x snapshot points leg, depth-small-access at 4x with the native twin, submit-batch at
+scale 1 and with the native twin at 4x (#3559), live-scale twice, live-scale-owed, the dst-read, logic-op and write-mask
+cells on the snapshot path with the native twin, target-image-fail for #3783, tex-evict-draw and tex-evict-submit-fail) run under the
 validation layer with synchronization validation, and an error the layer reports fails the leg (#3479). They would print a SKIP line without the layer, but the capture selftest's step before
 this one fails without it. The submit-batch leg with the native twin fails unless the case records twin ops, and on a
 device that refuses the twin it prints a SKIP line and checks nothing, so it never passes as an authentic-only run.
@@ -1071,7 +1072,8 @@ hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interloc
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
 where the shader's per-fragment mip level must not change with the render scale, and so does its
 mip-span case, where a triangle's level must be the software renderer's one value for each 4-pixel
-span of a row (at 1x it also draws random meshes), and so does its
+span of a row (at 1x it also draws random meshes), and so does its mip-sheet case, where a texture whose
+mip levels don't halve must show the software renderer's levels, and so does its
 readback-rows case, where guest memory must get the top-left device pixel of each cell while the
 rows it does not keep stay out of the staging buffer, then once more on the `SR_GPU_READBACK_FULL`
 reference path, and so does its sprite-scaled case (also at scale 3), where a nearest 1:1
@@ -1107,9 +1109,18 @@ snapshot path, and for the shader-depth state with `--depth 32`, they must split
 that textures from its own target must record the others in interlock ops apart from it. `logic-op` (#3285) runs
 alone at scales 1 and 4 on both paths and with the native twin on both: the sixteen logic operations, plain,
 blended, dithered with a channel masked and blended under a stencil test, as two overlapping sprites per state in
-each framebuffer format, and four clear-mode cells with XOR on, must equal the software GE bit for bit with no
+each framebuffer format, four clear-mode cells with XOR on, and the sixteen operations in 192 depth-tested
+stencil states that take more than one batch, must equal the software GE bit for bit with no
 `logic_op` fallback; their primitives must split where they meet on the snapshot path and share an ordered batch
-on the interlock path. The dst-read cells then run
+on the interlock path. `write-mask` (#3294) runs alone at scales 1 and 4 on both paths, with `--depth 32` and with
+the native twin on both: write masks that keep some bits of a channel, plain, blended, dithered, under a logic
+operation, under stencil states and in clear mode, and with every texture function, must equal the software GE bit for bit in each framebuffer
+format with no software fallback. `tnl-parity` runs alone on both paths, because a GPU T&L primitive whose
+stencil state reads its own writes is taken only where the interlock orders its triangles (#3297); lavapipe has no
+GPU T&L stage, so there the leg checks that decision on states it builds, not drawn pixels. `stencil-own-texture` (#3282) runs
+alone on the snapshot path and at scale 4 with the native twin: depth-tested stencil states of more than one batch
+that texture, under the alpha test, from a part of their own framebuffer that the scissor leaves out must equal
+the software GE bit for bit with no software fallback. The dst-read cells then run
 with the host twin (#2050) on, native and full colour, on both paths at scales 1 and 4, `stencil-once` with
 the native twin on the interlock path, and `stencil-order` with it on the interlock path at scales 1 and 4 and on
 the snapshot path at 4: the image and the path taken must be those of the twin-off run, a native
@@ -1120,6 +1131,13 @@ SKIP line (a leg that refuses the interlock, supersampling or the twin exits 0 w
 that every leg ran. The lavapipe step first requires
 `VK_EXT_fragment_shader_interlock` in the `vulkaninfo` output and fails without it, so the hosted interlock legs
 and mutants always run their path. The
+whole suite runs twice more with the discard-free pipelines on (#2578, `--kill-variants 1`) and pipelines made ahead
+(`--prewarm 1`: the first run writes the key list, the second starts from it), `pipeline-prewarm-cold`, `-warm` and
+`-reject` check that list and its worker alone, `pipeline-prewarm-exit` ends its process by `exit()` while the worker
+makes a pipeline and must join it first, and `kill-variants`, each
+PSP test drawn on both sides of its border, on the snapshot path, again under the validation layer. `startup-check`
+then holds the start-up check's six pictures to `ge.c` and to the device on both destination-read paths, and
+`--startup-check fail` pretends a wrong picture: the renderer must not start and the software renderer draws. The
 pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject.
 target-image-fail (#3783) then runs once more, under the validation layer (`--validation`): the case finds a Vulkan
 object left in a slot, but only the layer's count of objects left at device destroy finds an image a failed
@@ -1136,17 +1154,16 @@ snapshot path as before the shader owned depth, 16 copies the twin's shader dept
 writes depth for a batch whose depth writes are off),
 `gpu-stencil-once-mutants` breaks the write-once stencil batch three ways (`SR_GPU_STENCIL_ONCE_MUTANT`: no
 reordering, every state called write-once, no depth condition), `gpu-logic-op-mutants` breaks the GPU logic
-operation (#3285) seven ways (`SR_GPU_LOGIC_MUTANT`: no split where a logic-op batch's primitives meet, the
+operation (#3285) eight ways (`SR_GPU_LOGIC_MUTANT`: no split where a logic-op batch's primitives meet, the
 fixed-function blend kept for a blended logic-op state, the wrong operation handed to the shader, the operation run
-in clear mode, a logic-op state left out of the destination reads, no logic-op state in a stencil-pass draw
-sent to ge.c, and the logic op left out of the built-state template's key), and `gpu-line-mutants` breaks the
+in clear mode, a logic-op state left out of the destination reads, the logic op left out of the colour batch of a
+stencil-pass set and of a depth-blind pair, and the logic op left out of the built-state template's key), and `gpu-line-mutants` breaks the
 line path fifteen ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
 line, depth along the line, the major-axis choice, the footprint's filter pick, the texel-centre placement, the
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
-texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the filter
-gate's last pixel in transform mode, its threshold at exactly one texel per pixel, an antialiased line
-drawn on the GPU, `hook_line` asking the textured rule alone, so an antialiased list drawn through the
-hook reaches the GPU, and a clear-mode line drawn on the GPU with a sprite's clear state).
+texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the integer
+texel path, the footprint's threshold at exactly one texel per pixel, an antialiased line's coverage alpha and
+its texel point, and a clear-mode line drawn on the GPU with a sprite's clear state).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
@@ -2395,13 +2412,15 @@ setting, and it does this:
 3. It regenerates every output from the merged tree, stages the results and runs the same comparison
    as `--check` again. A step that fails, or an output that is still stale, makes it exit 1 with
    `refusing to finish the merge`.
-4. The provenance controls hash the staged tree against a base, `merge-base(HEAD, origin/main)`, that
-   must be an ancestor of `HEAD`. During a squash merge or a cherry-pick `HEAD` is the branch being
-   built, so it refreshes and checks them too. If they conflicted and `contrib_refresh.py` refuses to
-   refresh them (a new or removed public path, a changed profile), it exits 1: that needs the
-   maintainer's admission route. During `git merge` the base that the finished merge will have does not
-   exist yet, so the controls stay as our side (`NOT_RUN provenance controls`). After `git commit`, run
-   `python tools/regen_all.py` and commit the refresh on its own, as section 4 of `AGENTS.md` asks.
+4. The ledger merges claim by claim: a class or evidence changed on one side is kept, and a claim both
+   sides changed differently is a `CONFLICT CLAIM_CONFLICT` with its path, before anything is written.
+   The provenance controls are then refreshed against `origin/main`. During a squash merge or a
+   cherry-pick `HEAD` is the branch being built, so that happens here. If they conflicted and
+   `contrib_refresh.py` refuses to refresh them (a new or removed public path, a changed profile), it
+   exits 1: that needs the maintainer's admission route. During `git merge` the base that the finished
+   merge will have does not exist yet, so the refresh waits (`NOT_RUN provenance controls`). After
+   `git commit`, run `python tools/regen_all.py` and commit the refresh on its own, as section 4 of
+   `AGENTS.md` asks.
 
 It never commits. Hosted CI stays the gate: `python tools/regen_all.py --check` in `Generated files and
 repository lints` on a quick run, and on a full run `tools/test_regen_all.py` in `Python tooling gates`,

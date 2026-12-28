@@ -16,10 +16,11 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
-from typing import Callable, Optional, Union
+from typing import IO, Callable, Optional, Union
 
 from . import plain_names
 
@@ -100,7 +101,7 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
         raise RuntimeError(
             "failed to build nk_decrypt (built-in decryption boundary):\n" + proc.stdout + proc.stderr
         )
-    stamp.write_text(key, encoding="utf-8")
+    _write_whole(stamp, key.encode("utf-8"))
     return out
 
 
@@ -149,6 +150,116 @@ def _run_tool_member(tool: Path, iso: Path, member: str, destination: Path) -> t
     return proc.returncode, lines[-1][-300:] if lines else ""
 
 
+def _write_whole(path: Path, data: bytes) -> None:
+    """Put ``data`` at ``path`` as a new file that takes the name in one step.
+
+    The name is never opened for writing, so nothing is written through a link there or into
+    a file that has a second name, and a stopped write leaves the old file whole. A link under
+    the name goes as the link it is; the file it names stays as it was.
+    """
+    handle, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
+
+
+class StaleDecryptedCopyError(ValueError):
+    """A copy decrypted from another disc's file could not be removed, so it must not be used."""
+
+    boundary_code = "IO_FAILURE"
+
+
+def _member_sha256(stream: IO[bytes], file_size: int, extent: tuple[int, int]) -> str:
+    from . import iso_inspect as ii
+
+    digest = hashlib.sha256()
+    lba, count = extent
+    for offset in range(0, count, 1 << 20):
+        digest.update(ii._read_iso_extent(stream, file_size, lba, count, offset,
+                                          min(1 << 20, count - offset)))
+    return digest.hexdigest()
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _may_hold_notes(out_dir: Path) -> bool:
+    """False only when the folder is not there, or was listed and holds no note.
+
+    A folder that can't be listed says nothing about what is in it, so the copies are then
+    asked for by name: not seeing a note must never pass for there being none.
+    """
+    try:
+        with os.scandir(out_dir) as entries:
+            return any(entry.name.endswith(".source") for entry in entries)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def renew_decrypted_copies(iso_path: Union[Path, str], user_data_root: Union[Path, str],
+                           disc_id: str) -> None:
+    """Remove the copies decrypted from another disc with the same ID (#5583).
+
+    For the start of a build only: ``decrypt_disc`` then makes them again from this disc.
+    ``<copy>.source`` records the SHA-256 of the disc's file and of the copy as it was written
+    (player_state.c writes the same line). What is the user's own stays: a copy without that
+    record or changed since, and one whose file this disc does not hold. A copy that has a
+    record and can't be compared with this disc (its record, the copy or the disc's file can't
+    be read) raises ``StaleDecryptedCopyError`` like one that can't be removed: the build
+    stops and never takes it for this disc's.
+    """
+    from . import iso_inspect as ii
+
+    out_dir = ii.decrypted_module_dir(user_data_root, disc_id)
+    if out_dir is None or not _may_hold_notes(out_dir):
+        return
+    members: dict[str, tuple[str, ...]] = {"EBOOT.elf": ("PSP_GAME", "SYSDIR", "EBOOT.BIN")}
+    iso = ii._plain_iso_path(Path(iso_path), user_data_root)
+    try:
+        # Plain ones too: the copy in the folder is preferred to the module on the disc.
+        members.update((candidate["name"], tuple(candidate["members"][0]))
+                       for candidate in ii.list_disc_module_candidates(iso))
+    except ii.IsoInspectionError:
+        pass  # the build stops at that boundary by itself
+    size = iso.stat().st_size
+    with iso.open("rb") as stream:
+        for name, member in members.items():
+            copy = out_dir / name
+            record = copy.with_name(name + ".source")
+            try:
+                try:
+                    match = re.fullmatch(rb"sha256:([0-9a-f]{64}) sha256:([0-9a-f]{64})\s*",
+                                         record.read_bytes())
+                    if match is None or match[2].decode("ascii") != _file_sha256(copy):
+                        continue
+                except (FileNotFoundError, NotADirectoryError):
+                    continue  # no record, or no copy: nothing here was decrypted by Nakagawa
+                extent = ii._lookup_iso_file(stream, size, member)
+                if extent is None or \
+                        match[1].decode("ascii") == _member_sha256(stream, size, extent):
+                    continue
+                copy.unlink()
+            except (OSError, ii.IsoInspectionError) as exc:
+                raise StaleDecryptedCopyError(
+                    f"{name} may have been decrypted from another disc image with this disc ID "
+                    f"and could not be checked or replaced: "
+                    f"{getattr(exc, 'strerror', None) or exc}. Close the "
+                    "program that uses it, then try again.") from exc
+
+
 def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], disc_id: str,
                  tool: Union[Path, str, Callable[[], Path], None] = None, *,
                  runner: Optional[Callable[[Path, Path], tuple[int, str]]] = None) -> list[dict]:
@@ -157,7 +268,8 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
     This is the player's disc check run from the tools, with the same engine: an encrypted
     ``EBOOT.BIN`` becomes ``titles/<disc>/decrypted/EBOOT.elf`` and each encrypted guest module
     keeps its own name there, where ``inspect_compatibility_preflight`` and the bring-up look
-    for them. A decrypted copy already there is kept. Returns one row per encrypted file: the
+    for them. A decrypted copy already there is kept (``renew_decrypted_copies`` first removes the
+    ones of another disc). Returns one row per encrypted file: the
     disc member, the name written, the engine's exit status (0 for a kept copy), its decrypt
     code (``status_code``; None on success) and its last message line. A kept copy's row also
     has ``kept`` set to True, so a caller can tell it from a file decrypted now. A file the engine
@@ -229,6 +341,7 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
         for members, name in items:
             destination = out_dir / name
             row = {"member": "/".join(members), "name": name}
+            source = destination.with_name(name + ".source")
             if destination.is_file() and \
                     ii._classify_decrypted_elf_file(destination, module=(name != "EBOOT.elf")) == \
                     "PLAIN_MIPS_ELF32":
@@ -249,6 +362,7 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
                 if runner is not None:
                     lba, count = extent
                     blob = ii._read_iso_extent(stream, size, lba, count, 0, count)
+                member_sha256 = _member_sha256(stream, size, extent)
             staged_file = tempfile.NamedTemporaryFile(
                 prefix=f".{destination.name}.", suffix=".tmp", dir=out_dir, delete=False
             )
@@ -258,6 +372,9 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
                 status, message = decrypt_member(row["member"], blob,
                                                  Path(staging) / (name + ".enc"), staged_output)
                 if status == 0:
+                    # First the record, so no copy of ours is ever without one.
+                    _write_whole(source, f"sha256:{member_sha256} "
+                                         f"sha256:{_file_sha256(staged_output)}\n".encode("ascii"))
                     os.replace(staged_output, destination)
             finally:
                 staged_output.unlink(missing_ok=True)

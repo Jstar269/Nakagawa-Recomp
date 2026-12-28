@@ -15,6 +15,9 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   project-written detector for silent disc loads. The three encryption modes of PSP saves in
   [`src/core/nk_psp_savecrypt.c`](src/core/PROVENANCE.md) are translated from its `savedata_crypto.cpp`
   (Copyright (c) 2026 PSPRecomp contributors, Copyright (c) 2026 Yakumo contributors). [Upstream revision `0a506b81`](https://github.com/TeamGDB/Yakumo/tree/0a506b81af44f4c70a3a197e81795891f5567968).
+  Ideas for the Vulkan renderer come from the same revision, written anew for Nakagawa's own GE rules with
+  no code taken: pipelines without a discard for draws that can drop no pixel, a check of the GPU at start
+  that falls back to the software renderer, and pipelines made ahead from a saved list of keys.
 - **FFmpeg n4.4 — the FFmpeg developers** — LGPL-2.1-or-later. The ATRAC3 and ATRAC3+ decoder subsets in [`src/rt/atrac3p/`](src/rt/atrac3p/) and the H.264 video decoder subset in [`src/rt/h264_ffmpeg_sub/`](src/rt/h264_ffmpeg_sub/); two imported ATRAC files also carry a MIPS Technologies, Inc. BSD-3-Clause notice.
 - **pspdecrypt — John Kelley (John-K) and contributors** — GNU GPL version 3, pinned at
   `c156627db7634d395c380c0a9589130f603307fc`. The ported `~PSP` container, KIRK, AES, SHA-1 and KL4E/KL3E code of the
@@ -158,5 +161,6 @@ This credits file is a discoverability aid, not a replacement for `LICENSE`, `NO
 - **Chakra Petch** — Cadson Demak — SIL Open Font License 1.1. Static 600 and 700 files come from the pinned [Google Fonts source](https://github.com/google/fonts/tree/45e3d5269e4a17d823f6d84470bc084dc5ae46f6/ofl/chakrapetch).
 - **Geist and Geist Mono** — Andrés Briganti, Mateo Zaragoza, Guillermo Rauch, Evil Rabbit, José Rago, and Facundo Santana — SIL Open Font License 1.1. The shipped static weights are instances of the pinned [Google Fonts Geist source](https://github.com/google/fonts/tree/45e3d5269e4a17d823f6d84470bc084dc5ae46f6/ofl/geist) and [Geist Mono source](https://github.com/google/fonts/tree/45e3d5269e4a17d823f6d84470bc084dc5ae46f6/ofl/geistmono).
 - **Noto Sans JP** — Google; upstream copyright notice credits Adobe — SIL Open Font License 1.1. The static 400 file is an instance of the pinned [Google Fonts source](https://github.com/google/fonts/tree/45e3d5269e4a17d823f6d84470bc084dc5ae46f6/ofl/notosansjp). The upstream Reserved Font Name `Source` is not used as the shipped family name.
+- **Noto Sans KR** — Google; upstream copyright notice credits Adobe — SIL Open Font License 1.1. The static 400 file is byte for byte `Sans/SubsetOTF/KR/NotoSansKR-Regular.otf` of the pinned [Noto CJK release Sans2.004](https://github.com/notofonts/noto-cjk/tree/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/SubsetOTF/KR). It draws the Hangul the other fonts lack. The upstream Reserved Font Name `Source` is not used as the shipped family name.
 
 The exact file and license hashes are in [`docs/provenance/FONT_ORIGINS.md`](docs/provenance/FONT_ORIGINS.md). These fonts are project UI assets, not game data.

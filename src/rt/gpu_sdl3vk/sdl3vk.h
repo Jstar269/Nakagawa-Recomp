@@ -199,6 +199,11 @@ int sdl3vk_display_unsupported(void);
  * gui_init refuses that window too instead of starting the game without one. */
 int sdl3vk_display_unsettled(void);
 
+/* 1 when the last sdl3vk_init failed because the player closed the game while the start waited for
+ * Android to give the window its surface back (#5500). Kept and cleared as
+ * sdl3vk_display_unsupported is. */
+int sdl3vk_start_closed(void);
+
 /* How a game frame is scaled into the window (issue #1129), chosen by SR_PRESENT_SCALING:
  *   sharp    (default) fit the window keeping the 480:272 aspect; at a fractional scale the frame
  *            is first enlarged with nearest filtering to the next integer multiple (the smaller
@@ -337,7 +342,8 @@ typedef struct {
     struct DialogHitMap *dialog_hits; /* the same for an open dialog (dialog_ui.h) */
 } Sdl3VkUiPass;
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame));
-/* Whether the frame reached the presentation engine, and whether the renderer stopped.
+/* Whether the frame reached the presentation engine, and whether the renderer stopped for good (a
+ * lost device that may be made again, sdl3vk_device_lost, has not).
  * Called after a present with a UI pass, or when a present encounters a terminal renderer. */
 void sdl3vk_set_ui_done(void (*done)(int presented, int terminal));
 
@@ -367,6 +373,11 @@ void sdl3vk_set_show_done(Sdl3VkShowDone done);
  * submitted to that queue before it. So what a show pass left in a buffer of its own may be read
  * once this has reached its submission's serial. */
 uint64_t sdl3vk_present_completed(void);
+/* The present submissions the GPU has not finished now, asked of their fences without a wait. 0
+ * while presents may wait for the display (sdl3vk_set_present_nowait(0)): those runs keep every
+ * frame. A display with room lets go of an image within one of its refreshes, so one unfinished
+ * submission is usual, and two say that the GPU or the display is behind. */
+int sdl3vk_present_backlog(void);
 /* Presents what the show pass returns for no source. It pumps the SDL event loop and samples
  * window input as every present does; it takes no capture (an armed capture fails: there is no
  * source image). Returns as the other presents do, and 0 with nothing to show or no pass. */
@@ -452,6 +463,47 @@ int  sdl3vk_wait_image(void *vk_image);
  * replaced (#360), and only a replacement that fails in the foreground is. */
 int  sdl3vk_renderer_terminal(void);
 
+/* ---- a lost graphics device (#5857) ----
+ * 1 while the renderer is terminal because the device was lost (VK_ERROR_DEVICE_LOST: the driver
+ * restarted, or the graphics card is gone) and sdl3vk_device_restart may bring it back; 0 once
+ * that gave up, and for every other terminal renderer. */
+int  sdl3vk_device_lost(void);
+/* Every caller of Vulkan reports a VK_ERROR_DEVICE_LOST here, with the step that saw it. The first
+ * report prints the one line that names the step and the last work given to the device (the last
+ * sdl3vk_note_gpu_work: what, and of how many operations), and makes the renderer terminal. */
+void sdl3vk_device_lost_at(const char *step);
+void sdl3vk_note_gpu_work(const char *what, unsigned ops);
+/* Losses since sdl3vk_init, and the last one in words ("" before the first): the crash report. */
+unsigned sdl3vk_device_losses(void);
+/* Of the SDL3VK_RESTART_TRIES of a restart: those used since the graphics last proved themselves, the
+ * one under way included, and in how many of them the driver was back and made a device. */
+#define SDL3VK_RESTART_TRIES 10u
+unsigned sdl3vk_restart_tries(void);
+unsigned sdl3vk_restart_devices(void);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+void sdl3vk_selftest_restart_fails(unsigned tries);   /* the coming tries find no driver, and none waits */
+#endif
+const char *sdl3vk_device_loss_text(void);
+/* A fault seam's own: the next loss reported is made up, and the device still works. */
+void sdl3vk_device_lost_made_up(void);
+
+/* Who else holds objects on the device. release gives them all back, may be called again after
+ * itself, and must wait for nothing; make takes them again from the new device (sdl3vk_get_vk), and
+ * returns 0 when one the run cannot do without could not be made. */
+typedef struct Sdl3VkDeviceUsers {
+    void (*release)(void);
+    int  (*make)(void);
+    /* Called while a restart waits for the driver, so a paused online room stays open. It runs
+     * on the host thread, without guest code or guest time. NULL when there is no such service. */
+    void (*keep_alive)(void);
+} Sdl3VkDeviceUsers;
+/* Makes the graphics again after a lost device: the users' objects and the presenter's go, the
+ * graphics card is chosen anew, and all of it is made again, trying at most once a second and ten
+ * times in all. It returns when that ended, with the window's events taken meanwhile; the caller
+ * holds the guest's time. 1: working again (the window is black until the next present); 0: the
+ * window was closed; -1: given up, and the renderer is terminal for good. */
+int  sdl3vk_device_restart(const Sdl3VkDeviceUsers *users);
+
 /* A guest present's result when the presentation engine cannot take a frame now: every
  * swapchain image, or the present frame it would reuse, is still held by the display. The frame
  * is not shown and nothing failed; the window keeps the last frame it has. Returned while
@@ -465,8 +517,16 @@ int  sdl3vk_renderer_terminal(void);
  * time, so a FIFO (VSync) display never holds back the guest's VBLANK clock. 0 (the default):
  * the present waits, keeping every frame, which deterministic-clock and turbo runs rely on. */
 void     sdl3vk_set_present_nowait(int on);
+/* 1: the next presents repeat the picture on screen, for a system dialog drawn over it: they are
+ * neither counted as presents nor recorded (SR_VIDEOREC_DIR). 0 (the default): game frames. */
+void     sdl3vk_set_present_again(int on);
 /* Game-frame presents that returned SDL3VK_PRESENT_DISPLAY_BUSY since sdl3vk_init. */
 uint64_t sdl3vk_present_busy_count(void);
+/* 1 when the newest game-frame present met a window that can show nothing: it is minimized or has
+ * no pixels, it has no surface, or the app is in the background. Such a present may report any
+ * result (a minimized window's swapchain is out of date, so it fails), and none of them says that
+ * the device is too slow. */
+int      sdl3vk_present_unseen(void);
 
 /* Test-only present fault injection seam for selftests. Takes an int so this header
  * stays vulkan.h-free (pass VkResult value). */
@@ -499,6 +559,9 @@ void     sdl3vk_analog(uint8_t *lx, uint8_t *ly);
 int      sdl3vk_pad_present(void);
 /* The SDL id of the pad the game reads, 0 for none. The pause menu's prompts follow it (#4981). */
 uint32_t sdl3vk_pad_in_use(void);
+/* 1 when the last press the window got was a finger's, not a key's, a mouse's or a pad's. The
+ * pause menu then draws buttons to tap instead of keys (#5924). */
+int      sdl3vk_last_input_touch(void);
 
 /* Text entry for the in-window on-screen keyboard (src/rt/osk_overlay.c). While claimed, the
  * window accepts typed text, Escape cancels instead of quitting, and the editing keys are
@@ -531,15 +594,15 @@ typedef struct {
     uint64_t field;        /* CELL: the field on screen; DIALOG_*: the question on screen */
 } Sdl3VkKeyEvent;
 
-/* Only the OSK interprets the active profile's keyboard bindings as pad actions, and only for
- * keys that type nothing. */
+/* Only the OSK interprets the active profile's keyboard bindings as pad actions for keys that
+ * type nothing, and only it opens a system screen keyboard. A dialog takes typed keys but has
+ * nothing to type into (#5513). */
 enum { SDL3VK_TEXT_NONE, SDL3VK_TEXT_DIALOG, SDL3VK_TEXT_OSK };
 void sdl3vk_set_text_claim(int mode);
 /* The rows of the PSP frame, y0 (inclusive) to y1 (exclusive), that a system screen keyboard
- * must leave in view while the text input is claimed (#4003): the in-window keyboard's OK row
- * and controls line. They become SDL's text input area as the claim starts, so Android pans the
- * window to keep them above its soft keyboard instead of covering them. y1 <= y0 asks for
- * nothing (SDL's default area). */
+ * should leave in view while the text input is claimed (#4003). They become SDL's text input area
+ * as the claim starts, so Android pans the window to keep them above its soft keyboard; an area
+ * that does not fit above it moves nothing. y1 <= y0 asks for nothing (SDL's default area). */
 void sdl3vk_set_text_area_rows(int y0, int y1);
 /* The window rectangle (in window points) of frame rows y0..y1 across the picture's width, for
  * a picture placed at plan in a swapchain of pixels_per_point pixels per window point (pure).
@@ -583,13 +646,14 @@ enum {
     SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
 };
 int sdl3vk_take_pause_request(void);
-/* Unlike a pause request, this survives polling and an overlay's input claim. */
+/* Unlike a pause request, this survives polling and an overlay's input claim. 0 once the app is
+ * closed (a quit event), also in the background: no foreground event comes then. */
 int sdl3vk_app_backgrounded(void);
-/* The periods the app spent away when the background and foreground events came in one poll
- * (Android delivers both once SDL's blocking pump returns), so sdl3vk_app_backgrounded() never
- * showed them. Each is [start_ns, end_ns) in SDL_GetTicksNS time, the clock the scheduler reads
- * with SDL3: from the later of the background event and the end of the previous poll (the game
- * ran until then) to the foreground event. Fills out[0..cap) and returns how many; each is
+/* The periods the app spent away, whether the background and foreground events came in one poll or
+ * in two (Android's SDL holds the pump in between), or up to a quit in the background. Each is
+ * [start_ns, end_ns) in SDL_GetTicksNS time, the clock the scheduler reads with SDL3: from the
+ * later of the background event and the end of the previous poll (the game ran until then) to the
+ * foreground event or the poll that saw the quit. Fills out[0..cap) and returns how many; each is
  * returned once. */
 unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap);
 
@@ -608,7 +672,7 @@ int  sdl3vk_input_claimed(void);
  * its byte order (rgba 1: R,G,B,A in memory; 0: B,G,R,A); it returns 1 with the size, 0 when
  * no image can be shown now (minimised, no swapchain, or a surface format with another layout),
  * and -1 when the renderer is terminal, as when the lost window surface it replaces first
- * cannot be replaced (#360). */
+ * cannot be replaced (#360), or until a lost device is made again (sdl3vk_device_restart). */
 int  sdl3vk_overlay_extent(int *w, int *h, int *rgba);
 /* Shows the overlay image. px (w*h pixels of `pitch` bytes per row, at the current extent)
  * replaces the uploaded image; NULL shows the last one again. These presents are not game
@@ -657,6 +721,10 @@ int  sdl3vk_set_present_scaling(int mode);
 int  sdl3vk_window_scales(float *display_scale, float *pixels_per_point);
 /* The refresh period of the display the window is on, in ns; 0 when SDL does not know it. */
 uint64_t sdl3vk_display_period_ns(void);
+/* When the game's pictures reached that display, for the scheduler (SrPauseHost.take_shown). The
+ * period is 0 where that is not measured: an Authentic run, VSync off, a device without
+ * VK_KHR_present_wait, and while a video is recorded. */
+unsigned sdl3vk_take_shown(SrShown *out, unsigned cap, SrScreen *screen);
 
 /* Host input profile mapping and evaluation (#357). */
 void sdl3vk_map_gamepad(
@@ -693,9 +761,10 @@ typedef struct Sdl3VkInfo {
     /* SDL3VK_DST_READ_*: the path the device was made for. */
     int      dst_read;
     /* What vkCreateDevice was given, for the selftests' fallback pins: the extension count,
-     * whether pEnabledFeatures was set, and whether a VkPhysicalDeviceFeatures2 chain was. */
+     * whether pEnabledFeatures was set, and how many structures of features its chain had. */
     uint32_t device_extensions;
     int      device_features, device_features2;
+    int      present_ids;            /* VK_KHR_present_id and VK_KHR_present_wait are on */
 } Sdl3VkInfo;
 int sdl3vk_get_vk(Sdl3VkInfo *out);
 

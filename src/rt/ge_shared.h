@@ -249,7 +249,43 @@ static inline int ge_alpha_test_compare(uint32_t atest, int a) {
 /* A rasterized vertex: screen position, reciprocal clip-w (for persp-correct interp), UV,
  * colour, and per-vertex fog factor (1 = no fog). In transform mode u/v are stored
  * pre-multiplied by rw (texel coords over w). */
-typedef struct GeVtx { float x, y, z, rw; float u, v; float fog; int r, g, b, a; } GeVtx;
+/* TEXSIZE may declare a side of up to 32768 texels. The coordinates follow the declared size, but
+ * the GE reads at most 512 texels a side: a clamped axis repeats texel 511 past it (the public
+ * pspautotests recording gpu/textures/size, #5675), and a repeating axis takes the index's low nine
+ * bits. Both are what a side of 512 gives the same texel coordinate, so a backend may hold this
+ * many texels and sample them with the unchanged coordinate. */
+#define GE_TEX_FETCH_MAX 512
+static inline int ge_tex_fetch_size(int size) { return size > GE_TEX_FETCH_MAX ? GE_TEX_FETCH_MAX : size; }
+
+typedef struct GeVtx {
+    float x, y, z, rw; float u, v; float fog; int r, g, b, a;
+    /* 1: a projected texture coordinate (texture map mode 1, TEXGENMATRIX). Its u and v are then
+     * s and t in texels over w, not yet divided by the matrix's q, and rq is q over w: each pixel
+     * divides by the interpolated rq instead of rw (ge_tex_divide). 0: u and v are over rw. */
+    int proj;
+    float rq;
+} GeVtx;
+
+/* The texel coordinate of one pixel, from the u, v and divisor interpolated there (rq of a
+ * projected coordinate, else rw). The PSP divides s and t by q at every pixel, and where q is zero
+ * or below it takes the last texel of the texture. Evidence: the public pspautotests recording
+ * gpu/texmtx/negq (#5673), not a measurement of this project; PPSSPP agrees with it. */
+static inline void ge_tex_divide(int proj, float d, int tex_w, int tex_h, float *u, float *v) {
+    if (proj && !(d > 0.0f)) {
+        *u = (float)tex_w - 0.5f;
+        *v = (float)tex_h - 0.5f;
+    } else if (d != 0.0f) {
+        *u /= d;
+        *v /= d;
+    }
+}
+
+/* The divisor of a transform-mode sprite's corner. A sprite is divided at its two corners and runs
+ * linearly between them; how a PSP divides a projected one is unmeasured. A q of 0 counts as 1. */
+static inline float ge_vtx_corner_div(const GeVtx *v) {
+    if (v->proj && v->rq != 0.0f) return v->rq;
+    return v->rw != 0.0f ? v->rw : 1.0f;
+}
 
 /* The one fail-closed rule for a vertex that is about to be rasterized, shared by the
  * software rasterizer (ge.c) and the Vulkan rasterizer (gpu_sdl3vk/ge_gpu.c) so the two
@@ -277,7 +313,7 @@ static inline int ge_vtx_finite(const GeVtx *v) {
 }
 
 /* ---- Where the corner of a triangle or sprite goes on the grid of sixteenths of a pixel (#5832) ----
- * Measured on a PSP-3000 (PSP-GE-FAMILY-003; the record arrives with #5718): 48 cells of left, top, right
+ * Measured on a PSP-3000 (PSP-GE-FAMILY-003, docs/HARDWARE_ORACLE.md): 48 cells of left, top, right
  * and bottom edges, triangles and sprites, through mode and transform mode with w 1, viewport centres 1000,
  * 2048 and 3000 and a negative scale.
  *   - Through mode: a corner is rounded down to a sixteenth (ge_corner_snap).
@@ -294,6 +330,15 @@ static inline int ge_vtx_finite(const GeVtx *v) {
  *     short, are cut to a sixteenth beside their pixel and take the texture with them: the same pixels are
  *     lit, but a 1:1 texture with linear filtering gets softer there (ge.c's sprites keep it exact).
  * Both renderers, psp_tnl.vert and motion_tap.c follow this. */
+
+/* Does a sprite turn its texture by 90 degrees? It does when its first vertex is the top right or
+ * the bottom left corner on the screen: u then runs down the sprite, from the first vertex's row to
+ * the second's, and v across it. From the top left or the bottom right corner u runs across and v
+ * down. Both renderers follow it, in through and transform mode (#5668).
+ * PSP recording: pspautotests gpu/textures/rotate.expected (all four corner orders; nearest filter). */
+static inline int ge_sprite_turned(const GeVtx *p0, const GeVtx *p1) {
+    return (p0->x < p1->x && p0->y > p1->y) || (p0->x > p1->x && p0->y < p1->y);
+}
 
 /* `from_centre`, the position times the viewport's scale, is added to the viewport's centre with 16
  * significant bits, which cuts it off (towards the centre) at the last bit of the larger of the two, and the
@@ -400,13 +445,13 @@ static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int pe
  * the rule predicts every marked draw of the ge-aa-line probe (lines, strips, end pixels by direction
  * and end fraction, short and zero-length segments) and the e-line cells of PSP-GE-RASTER-001. The
  * vertices of those draws lie on the 1/16 grid, so taking a position to the nearest 1/16 (ge.c
- * line_aa_grid) is this file's choice, not a measurement.
+ * ge_line_aa_grid) is this file's choice, not a measurement.
  *
  * What is known of the second step, which only a tie of the first one needs:
  *   - Two measured segments decide one. The probe's line py13 ends on a lower left edge and leaves the
  *     pixel out: the step toward +x gives that, one toward -x does not. A horizontal line that runs left from
- *     exactly a pixel's left corner leaves that pixel out too (ln-long-back of PSP-GE-FAMILY-001, which
- *     arrives with #5718): the step would draw it, so ge_line_draws makes that case an exception.
+ *     exactly a pixel's left corner leaves that pixel out too (ln-long-back of
+ *     PSP-GE-FAMILY-001): the step would draw it, so ge_line_draws makes that case an exception.
  *   - UNMEASURED, each chosen so that segments that share a corner leave no gap, whichever way they run:
  *     1. The side a segment at exactly 45 degrees falls on when it runs between two pixels at every step,
  *        (100.5, 100) to (140.5, 140).
@@ -547,6 +592,76 @@ static inline void ge_line_span(float ax, float ay, float bx, float by, int xmaj
     while (hi != lo && !ge_line_draws(am, an, bm, bn, xmajor, hi)) hi -= dir;
     *first = (int)(pm + lo);
     *count = (int)((hi - lo) * dir + 1);
+}
+
+/* Keep of ge_line_span's pixels those whose major index lies in [lo, hi], the pixels the target and the
+ * scissor can take. Each pixel's values come from its own position on the segment, so a line that starts
+ * or ends far off the screen draws the same pixels on it, whatever its length (#5674). A PSP draws such
+ * a line to its end (measured, #5674). */
+static inline void ge_line_clip_span(int dir, int lo, int hi, int *first, int *count) {
+    int64_t a = *first, b = a + ((int64_t)*count - 1) * dir;
+    if (dir > 0) { if (a < lo) a = lo; if (b > hi) b = hi; }
+    else         { if (a > hi) a = hi; if (b < lo) b = lo; }
+    const int64_t n = (b - a) * dir + 1;
+    *first = (int)a;
+    *count = *count > 0 && n > 0 ? (int)n : 0;
+}
+
+/* ---- An antialiased line's coverage and texel point (PSP-GE-AALINE-001, #3325) ----
+ * The measured rule stands above ge.c line_aa_on; ge.c draw_line_vtx and the Vulkan backend's
+ * hook_line take its arithmetic from here. */
+
+/* The coverage alpha of a pixel whose centre lies `dist` pixels from the line on the minor axis. */
+static inline int ge_line_aa_alpha(float dist) {
+    const int a = (int)floorf(128.0f - 256.0f * fabsf(dist) + 0.5f);
+    return a < 0 ? 0 : a > 128 ? 128 : a;
+}
+
+/* The level-0 texel coordinate an antialiased line's pixel (x, y) samples. */
+static inline void ge_line_aa_texel(int x, int y, int xmajor, float dist, int tex_w, int tex_h,
+                                    float *u, float *v) {
+#if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 3
+    const int step = dist < 0.0f ? -1 : 1;      /* moved the other way */
+#elif defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 4
+    const int step = dist > 0.0f ? -1 : 1;      /* a centre on the line moved +1 */
+#else
+    const int step = dist < 0.0f ? 1 : -1;
+#endif
+#if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 8
+    if (xmajor) x += step; else y += step;      /* moved along the line */
+#else
+    if (xmajor) y += step; else x += step;
+#endif
+#if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 6
+    const float px = (float)x + 0.5f, py = (float)y + 0.5f;   /* the pixel's centre */
+#else
+    const float px = (float)x, py = (float)y;
+#endif
+#if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 7
+    *u = px; *v = py;                           /* not scaled by size / 512 */
+#elif defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 11
+    *u = px * (float)tex_h / 512.0f;         /* u scaled by the height */
+    *v = py * (float)tex_h / 512.0f;
+#else
+    *u = px * (float)tex_w / 512.0f;
+    *v = py * (float)tex_h / 512.0f;
+#endif
+}
+
+/* A line coordinate on the GE's 1/16-pixel grid, rounded to the nearest 1/16: ge.c's choice,
+ * which the measurement cannot distinguish (see the rule in ge.c), not the triangle snap's +0.375. */
+static inline long long ge_line_aa_grid(float v) { return (long long)floorf(v * 16.0f + 0.5f); }
+
+/* The minor-axis distance in pixels from the centre of pixel (major p, minor q) to the line through
+ * (amaj, amin) with deltas (dmaj, dmin), all on the 1/16 grid: positive below or right of the line,
+ * and exactly 0 on it. Positions are within ge.c's GE_RASTER_COORD_LIMIT (2^28 on the grid), so each
+ * product stays inside 64 bits. */
+static inline float ge_line_aa_dist(long long amaj, long long amin, long long dmaj, long long dmin,
+                                    int p, int q) {
+    const long long cmaj = 16LL * p + 8, cmin = 16LL * q + 8;
+    if (dmaj == 0) return (float)(cmin - amin) / 16.0f;
+    const long long num = (cmin - amin) * dmaj - dmin * (cmaj - amaj);   /* 16 * dmaj * d */
+    return (float)((double)num / (16.0 * (double)dmaj));
 }
 
 typedef enum GeCpuPhase {
@@ -719,7 +834,20 @@ typedef struct GeGpuHooks {
      * first + bytes): the backend's other depth surfaces over them hold older values. NULL: the
      * backend keeps none. */
     void (*depth_written)(uint32_t base, uint32_t stride, uint32_t first, uint32_t bytes);
+    /* Colour targets in main RAM (#3286). The guest's loads and stores of main RAM call no hook, so
+     * a backend may hold such a target's pixels only while no guest code runs: inside one
+     * ge_run_list. It names the span they lie in by g_ge_ram_lo and g_ge_ram_hi. ram_prepare writes
+     * the pixels that overlap a RAM span back to guest memory before ge.c reads the span, and
+     * ram_release writes every one back and gives the targets up, before ge.c moves guest bytes
+     * itself (a block transfer) and before the run returns. Each returns 0 when the pixels could not
+     * be written back. A backend that never sets the span may leave both NULL. */
+    int  (*ram_prepare)(uint32_t addr, uint32_t bytes);
+    int  (*ram_release)(void);
 } GeGpuHooks;
+
+/* The span of physical RAM addresses [lo, hi) that holds a backend's colour targets in main RAM:
+ * empty (hi 0) when it has none. Only the thread that runs GE lists reads or writes it. */
+extern uint32_t g_ge_ram_lo, g_ge_ram_hi;
 
 /* ---- GPU transform and lighting (#318) ----------------------------------------------------
  *
@@ -827,7 +955,9 @@ void      ge_set_draw_observer(GeDrawObserver fn, void *ctx);
 /* One vertex reference before the perspective divide. */
 typedef struct GeMotionVtx {
     float clip[4];                     /* clip x, y, z, w; through mode: screen x, y, z and 1 */
-    float u, v;                        /* texel coordinate, not yet multiplied by 1/w */
+    float u, v;                        /* texel coordinate, not yet multiplied by 1/w; of a projected one
+                                        * (GeVtx.proj) s and t before the division by q, which the tap
+                                        * does not pass */
     float fog_arg;                     /* the fog factor before its clamp to 0..1 (1 with fog off) */
     int   r, g, b, a;                  /* lit colour */
 } GeMotionVtx;
@@ -1070,58 +1200,76 @@ void      sr_texdump_exit_finish(void);
  * (the default, and always in an authentic run) every call is a no-op and nothing matches.
  * The media HLE (mpeg.c's sceMpegAvcDecode and 8888 sceMpegAvcCsc, hle_mpeg.c's PSMF player
  * video output) notes each picture it writes, after the write; the renderer matches a texture
- * it uploads or a target it presents against the notes. A note holds the picture's canonical
- * address, stride in pixels, GE pixel format (0 5650, 1 5551, 2 4444, 3 8888), size, a
+ * it uploads or a target it presents against the notes. A note holds the picture's movie address
+ * (sr_movie_address), stride in pixels, GE pixel format (0 5650, 1 5551, 2 4444, 3 8888), size, a
  * sequence number from one increasing clock, and a hash of its rows taken when it was written.
+ * A picture converted strip by strip, top to bottom, is one note that grows with each strip
+ * (sr_movie_note_strip), so the number of strips does not matter. A strip is known by where the
+ * decoder's planes hold its rows, never by sceMpegAvcCsc's range y, which selects no rows.
  * A note stops matching when:
  *   - its bytes change (every match re-hashes the rows: a CPU, DMA or software-GE write over
  *     any pixel, or the buffer reused for anything else);
  *   - a later picture is noted over any of its bytes (it is replaced);
  *   - its decoder is deleted or released (sr_movie_forget_owner), or tracking is turned off;
  *   - SR_MOVIE_NOTES newer pictures were noted (the oldest is dropped).
- * A picture through a swizzled VRAM view, or with a format or size outside the GE's, is never
- * noted. Every read of a picture's bytes (the hash, the copy comparison) is checked but not prepared:
- * it reads guest memory as it is and never pulls GE writes held only in the GPU's image back into
+ * A picture written through one of the two VRAM views that reorder bytes (0x042, 0x046; Hot Shots
+ * Tennis decodes this way) is noted at its address in that view and read back through it, so only a
+ * texture given through the same view, or a copy of its rows, matches it. One with a format or size
+ * outside the GE's is never noted. Every read of a picture's bytes (the hash, the copy comparison)
+ * is checked but not prepared: it reads guest memory as it is and never pulls GE writes held only in the GPU's image back into
  * guest VRAM, since that would be guest-visible. Such writes are therefore invisible to the
  * "unchanged" check; the target rule guards them with the target's write clock, and the texture
  * rule by never matching a texture the renderer serves from a target (tsrc, tsnap). The renderer adds its own rules for draws (ge_gpu.c, "Movie frames"). Guest thread
  * only, like the HLE and the GE. */
 #define SR_MOVIE_NOTES 8
 typedef struct SrMoviePicture {
-    uint32_t addr;                         /* canonical: SR_PHYS, VRAM at 0x04000000 + offset */
+    uint32_t addr;                         /* sr_movie_address of the first pixel */
     uint32_t stride, fmt, width, height;   /* stride and size in pixels */
     uint32_t owner;                        /* the decoder's guest handle */
+    uint32_t below;                        /* SrMovieRows.below of its last rows; 0: it never grows */
     uint64_t seq;                          /* > 0; later notes have larger numbers */
-    uint64_t hash;                         /* sr_movie_rows_hash of the rows when noted */
+    uint64_t first;                        /* seq when its first strip was noted; seq for one strip */
+    uint64_t hash;                         /* of the rows when noted */
+    int one_colour;                        /* every pixel is the same: never matched as a copy */
 } SrMoviePicture;
 void      sr_movie_set_tracking(int on);
 int       sr_movie_tracking(void);
 /* The last sequence number handed out (0 before the first note): a draw that stores it can
  * later tell whether a picture was noted after it. */
 uint64_t  sr_movie_clock(void);
+/* The address notes and matches use: SR_PHYS, with VRAM at 0x04000000 + offset, but a reordering
+ * view keeps its own address (0x042xxxxx, 0x046xxxxx). */
+uint32_t  sr_movie_address(uint32_t addr);
 void      sr_movie_note_picture(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
                                 uint32_t width, uint32_t height);
+/* Where a conversion's rows lie in the decoded picture: the guest address of the first row's first
+ * luma byte, of the byte the row below the last has there, and the picture's height in rows. */
+typedef struct SrMovieRows { uint32_t at, below, height; } SrMovieRows;
+/* The same for a conversion of some of a picture's rows. Rows of one owner right below a held
+ * note's, in the decoded picture and in guest memory alike, extend that note, up to the picture's
+ * height. rows NULL: a whole picture, which no strip extends. */
+void      sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
+                              uint32_t width, uint32_t height, const SrMovieRows *rows);
 void      sr_movie_forget_owner(uint32_t owner);
 /* 1 when the note with this sequence number is still held (not replaced, forgotten or dropped);
  * its bytes are not re-hashed. */
 int       sr_movie_alive(uint64_t seq);
-/* The note whose picture holds the pixel at canonical address `addr` with this stride and
+/* The note whose picture holds the pixel at movie address `addr` with this stride and
  * format, re-hashed and unchanged: 1 and *out, or 0. (x, y) is that pixel in the picture. */
 int       sr_movie_find_pixel(uint32_t addr, uint32_t stride, uint32_t fmt, SrMoviePicture *out,
                               uint32_t *x, uint32_t *y);
-/* The newest note whose picture's rows, compared byte for byte, start at canonical address `addr`
+/* The newest note whose picture's rows, compared byte for byte, start at movie address `addr`
  * with this stride and format and fit in max_w x max_h pixels, the note itself unchanged: 1 and
  * *out, or 0. A copy the game made with its own code (no HLE call sees it) is found this way; a
- * converted, scaled, swizzled or partial copy is not. A texture that is not the picture is refused
- * within its first differing bytes; a copy costs one comparison and one hash of the note. */
+ * converted, scaled, swizzled or partial copy is not, and neither is a copy of a picture of one
+ * colour (a fade to black), which any plain texture would match. A texture that is not the picture is
+ * refused within its first differing bytes; a copy costs one comparison and one hash of the note. */
 int       sr_movie_find_copy(uint32_t addr, uint32_t stride, uint32_t fmt, uint32_t max_w,
                              uint32_t max_h, SrMoviePicture *out);
 /* The newest note whose whole picture lies in canonical [lo, hi) with this stride and format,
  * noted after sequence `after`, re-hashed and unchanged: 1 and *out, or 0. */
 int       sr_movie_find_in(uint32_t lo, uint32_t hi, uint32_t stride, uint32_t fmt, uint64_t after,
                            SrMoviePicture *out);
-uint64_t  sr_movie_rows_hash(uint32_t addr, uint32_t stride, uint32_t fmt, uint32_t width,
-                             uint32_t height);
 /* Notes dropped because all SR_MOVIE_NOTES slots were held, and whether any note is held now (both
  * for the renderer's movie counts). */
 uint64_t  sr_movie_dropped(void);
@@ -1129,6 +1277,8 @@ int       sr_movie_held(void);
 void      sr_vram_mark_renderer_pending(void);
 int       ge_zbuf_prepare_current(void);
 int       ge_zbuf_materialize_current(void);
+/* The rows of a depth buffer at `base` (0x04......): 272, or the whole ones before the end of VRAM. */
+uint32_t  ge_zbuf_rows(uint32_t base, uint32_t stride);
 int       ge_zbuf_guest_span_bounds(uint32_t base, uint32_t stride,
                                      uint32_t *first, uint32_t *end);
 void      ge_zbuf_invalidate_guest_span(uint32_t addr, uint32_t bytes);
@@ -1141,13 +1291,29 @@ uint32_t  ge_state_serial(void);
  * the writer calls this before the next draw, or the consumers keep values derived from the
  * old state (ge.c's lighting inputs, the Vulkan backend's per-draw state template). */
 void      ge_state_note_external_write(void);
+/* Changes at each ge_run_list call, a resumed list's included. Guest code runs only between two
+ * calls, so main RAM a consumer has read in this run has not been rewritten by the guest since. */
+uint32_t  ge_run_serial(void);
+
+/* What the PSP's texture cache would hold, counted and never used (SR_GPU_STATS=2; ge.c's texcache_*). */
+typedef struct {
+    unsigned long long prims;        /* textured PRIMs and patches */
+    unsigned long long held;         /* of them, with a texel that the cache still held */
+    unsigned long long old_ram;      /* of the held ones, with such a texel that main RAM no longer holds */
+    unsigned long long old_vram;     /* the same in VRAM: drawn or copied over, or written by the CPU */
+    unsigned long long unsure;       /* PRIMs whose old texels only a triangle's box brought in: it may not have read them */
+    unsigned long long flushes;      /* TEXFLUSH commands */
+} GeTexcacheCounts;
+void      ge_texcache_count_enable(int on);
+void      ge_texcache_counts(GeTexcacheCounts *out);
 uint16_t *ge_zbuf_ptr(void);        /* 272*512 entries, row stride = ge_zbuf_stride() */
 uint32_t  ge_zbuf_stride(void);
 /* Colour-target pixel accesses the GE made in place and through the guest accessors. */
 void ge_fb_access_counts(unsigned long long *direct, unsigned long long *accessor);
 /* Decode the CURRENT texture (ge.tex_addr, tex_w x tex_h) to RGBA8 through the exact
- * sampler path the software rasterizer uses (swizzle + CLUT + format). out must hold
- * tex_w*tex_h words; layout is row-major, r|g<<8|b<<16|a<<24. */
+ * sampler path the software rasterizer uses (swizzle + CLUT + format). A side declared above
+ * GE_TEX_FETCH_MAX decodes that many texels (ge_tex_fetch_size). out must hold that many words
+ * a side; layout is row-major, r|g<<8|b<<16|a<<24. */
 void      ge_decode_tex_rgba(uint32_t *out);
 /* Decode mip level `level` (1-7) of the CURRENT texture the same way: the level's own
  * address, buffer width and size (tex_mip_*), with level 0's format, swizzle and CLUT

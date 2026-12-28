@@ -92,9 +92,9 @@ def _compile_object(
     out = owner._object_dir / object_name
     compile_cmd = [
         "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-        # As the make and CMake builds of test_player_state set it, for every object it links: without
-        # it the test cannot hide this machine's own MSYS2 from the build tools' search (#5236).
-        "-DNK_PLAYER_STATE_TEST_SEAMS",
+        # As the make and CMake builds of test_player_state set them, for every object it links:
+        # without all three the test leaves cases out and reports a skip (#5236, #5852).
+        "-DNK_TITLE_MANIFEST_TEST_SEAMS", "-DNK_SAVES_TEST_SEAMS", "-DNK_PLAYER_STATE_TEST_SEAMS",
         "-Isrc/core", "-Isrc/core/generated", "-Isrc/rt", *extra_flags,
         "-c", source, "-o", str(out),
     ]
@@ -472,6 +472,13 @@ class NativeHostBackendTests(unittest.TestCase):
         cls._objects["src/player/setup_staging.c"] = _compile_object(
             cls, "src/player/setup_staging.c", "setup_staging.o", ("-Isrc/player",)
         )
+        # The cheat database: test_player_state opens a Cheats panel on a file that is held.
+        cls._objects["src/player/cheat_db.c"] = _compile_object(
+            cls, "src/player/cheat_db.c", "cheat_db.o", ("-Isrc/player",)
+        )
+        cls._objects["src/core/nk_cheats.c"] = _compile_object(
+            cls, "src/core/nk_cheats.c", "nk_cheats.o"
+        )
         # Local play's LAN host (#4085): the player lists this device's home-network
         # addresses with it for the Local play card.
         cls._objects["src/core/nk_adhoc_lan_host.c"] = _compile_object(
@@ -520,6 +527,17 @@ class NativeHostBackendTests(unittest.TestCase):
         disc = Path(runtime_root) / "fonts.iso"
         archive, _ = synthetic_psar(psar_font_entries(psar_pgfs()), seal=psar_sealer(type1=True))
         disc.write_bytes(build_disc_image({PSAR_DISC_MEMBER: wrap_psar(archive)}))
+        # Its scratch files go in a folder of the run's own, which a run that passes or skips
+        # removes, so runs at once in one checkout share nothing. Below build/ and relative, as
+        # the make target's.
+        (ROOT / "build").mkdir(exist_ok=True)
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="nk_backend_state_", dir=ROOT / "build")))
+        self.enterContext(mock.patch.dict(
+            os.environ, {"NK_TEST_SCRATCH_DIR": scratch.relative_to(ROOT).as_posix()}))
+        self.addCleanup(lambda: self.assertEqual(
+            sorted(path.name for path in scratch.iterdir()), [],
+            "test_player_state left files in its scratch folder"))
         stdout = _build_and_run(
             self, "tests/native/test_player_state.c", "test_player_state",
             extra_sources=(
@@ -530,6 +548,8 @@ class NativeHostBackendTests(unittest.TestCase):
                 "src/player/iso_reader.c",
                 "src/player/package_builder.c",
                 "src/player/setup_staging.c",
+                "src/player/cheat_db.c",
+                "src/core/nk_cheats.c",
                 "src/core/nk_adhoc_lan_host.c",
                 "src/rt/texrepl.c",
             ),
@@ -834,7 +854,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
                              "thread that owns the perf counters")
         # The quit paths themselves end nothing; a deliberate fail-closed stop elsewhere in gui.c
         # would still be allowed (AGENTS.md section 6).
-        heads = ("void gui_pump(void) {",
+        heads = ("void gui_init(const char *title) {",
+                 "void gui_pump(void) {",
                  "static void gui_pump_sdl3(void) {",
                  "void gui_ace_vblank(uint32_t vcount) {",
                  "int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {",
@@ -844,6 +865,7 @@ class NativeHostExitSourceTests(unittest.TestCase):
                  "static void gui_quit_request(void) {",
                  "static SrPauseFrame gui_pause_quit(void) {",
                  "int gui_stop_requested(void) {",
+                 "static void gui_graphics_restart(void) {",
                  "static void gui_renderer_lost_check(void) {")
         # A quit site that moves to another function takes this check with it.
         definition = ""
@@ -865,17 +887,20 @@ class NativeHostExitSourceTests(unittest.TestCase):
         # gui_pump (SDL3, Win32), gui_present (GPU and software presenters), the pause overlay's
         # frame (poll, present) and leave (poll), its Quit to library (#1159), the pause's own
         # quit helper, and the named stop of a renderer that turned terminal (#3741), after
-        # either of its two stop lines (a lost device, or a display it cannot use, #4545).
+        # either of its two stop lines (a lost device, or a display it cannot use, #4545); and a
+        # start the player closed while it waited for the window's surface (#5500).
         sites = {"if (!sdl3vk_poll()) gui_quit_request();": 2,
                  "GUI_RENDERER_LOST_BOUNDARY);\n    }\n    gui_quit_request();\n}": 1,
                  "if (msg.message == WM_QUIT) { gui_quit_request(); continue; }": 1,
                  "if (gpu_action == GUI_GPU_CLOSED) gui_quit_request();": 1,
                  "if (cpu_result == 0) gui_quit_request();": 1,
+                 "if (back == 0) gui_quit_request();": 1,
                  "if (result == 0) gui_quit_request();": 1,
                  "if (!sdl3vk_poll()) return gui_pause_quit();": 1,
                  "if (presented == 0) return gui_pause_quit();": 1,
                  "gui_quit_request();\n        if (!gui_stop_requested()) s_pause_resume = 1;": 1,
-                 "    gui_quit_request();\n    return gui_stop_requested() ?": 1}
+                 "    gui_quit_request();\n    return gui_stop_requested() ?": 1,
+                 "gui_quit_request();\n                return;": 1}
         for site, count in sites.items():
             self.assertEqual(gui.count(site), count, f"quit site missing: {site}")
         self.assertEqual(gui.count("gui_quit_request();"),
@@ -948,8 +973,9 @@ class NativeHostExitSourceTests(unittest.TestCase):
         create = gdi[gdi.index("s_hwnd = gdi_window_create(title,"):]
         self.assertIn("WS_OVERLAPPEDWINDOW | (window_hidden ? 0 : WS_VISIBLE)", create)
         self.assertNotIn("WS_OVERLAPPEDWINDOW | WS_VISIBLE", gui, "a GDI window is always shown")
+        production = gui.split("/* A gate, not a debug aid: keep the assertions under release CFLAGS. */", 1)[0]
         for call in ("ShowWindow(", "SetWindowPos(", "AnimateWindow("):
-            self.assertNotIn(call, gui, f"{call} could show a window made hidden")
+            self.assertNotIn(call, production, f"{call} could show a window made hidden")
 
     def test_gdi_window_uses_no_ansi_window_function(self) -> None:
         """#5636: gui_init's title is UTF-8. One ANSI call among the class, the window, its default
@@ -961,7 +987,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertEqual(ansi.findall(gui), [])
         for call in ("RegisterClassW(", "CreateWindowW(", "DefWindowProcW(", "PeekMessageW(",
                      "DispatchMessageW("):
-            self.assertEqual(gui.count(call), 1, call)
+            # HEAD added the GDI dialog's key drain and the selftest's quit drain.
+            self.assertEqual(gui.count(call), 3 if call == "PeekMessageW(" else 1, call)
 
     @unittest.skipUnless(_WINDOWS, "WINDOWS_ONLY: the GDI window is a Win32 one")
     def test_gdi_window_shows_the_whole_title(self) -> None:

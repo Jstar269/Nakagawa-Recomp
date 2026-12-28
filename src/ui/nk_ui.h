@@ -204,8 +204,13 @@ typedef struct {
     float advance_y;
 } NkUiGlyphBitmap;
 
-/* shape writes at most `max` glyphs to `out` and returns how many it wrote;
-   renderers draw no more than `max` whatever it returns. */
+/* measure returns a width of 0 for a text it could not measure, as for one that has none.
+   shape writes at most `max` glyphs to `out` and returns how many it wrote: 0 for a text that
+   has none, such as spaces, and a negative number for one it could not lay out now but may later
+   (no memory). Renderers draw no more than `max` whatever it returns. raster returns false for a
+   glyph it could not draw, and true with no pixels for a blank one. covers is optional (NULL
+   when the backend cannot say): whether `font` or a face it falls back to has a glyph of its own
+   for the character, which a face's stand-in for a missing one is not. */
 typedef struct {
     void *user;
     NkUiTextSize (*measure)(void *user, int font, int px, const char *s, size_t n);
@@ -213,6 +218,7 @@ typedef struct {
                  NkUiGlyph *out, int max);
     bool (*raster)(void *user, int font, int px, uint32_t glyph,
                    NkUiGlyphBitmap *out);
+    bool (*covers)(void *user, int font, uint32_t codepoint);
 } NkUiTextBackend;
 
 /* A layout error Clay reported. Most leave the layout incomplete (an element,
@@ -246,6 +252,7 @@ typedef struct {
        them; a fatal one still drops its frame. */
     void (*report_error)(void *user, const NkUiLayoutError *error);
     void *report_user;
+    double final_wait_s; /* 0: NK_UI_FINAL_WAIT_S. A test build gives more, so a slow machine is still early */
 } NkUiConfig;
 
 /* The only theme shipped today. The pointer is static, never NULL, and stays
@@ -376,6 +383,10 @@ typedef struct {
        to (the one focused when it was pressed, or clicked), when a later event
        of its frame moved focus. 0 means the control focused when it is taken. */
     NkUiId target;
+    /* Set by nk_ui, never by a host: the press began no earlier than this, on nk_ui_begin's
+       clock: when the last frame began, or nk_ui_input_read said that nothing waited. A click
+       began when the button went down, not when it came up. */
+    double after_s;
 } NkUiEvent;
 
 enum {
@@ -394,8 +405,16 @@ enum {
     /* A pointer target inside a control that takes the keys (one choice in a row of
        choices): it can be hovered and clicked, and no directional move, Tab or first
        focus lands on it. The screen moves focus back to the owning control. */
-    NK_UI_BUTTON_POINTER_ONLY = 1u << 9
+    NK_UI_BUTTON_POINTER_ONLY = 1u << 9,
+    /* What it does can't be undone, moves all the user's data away or lets Nakagawa connect to the
+       internet with no further question. A press counts only when it began once the button had been
+       on the screen for NK_UI_FINAL_WAIT_S, whatever it came from: the second click of a
+       double click on the button that opened the question can land here. An earlier press does
+       nothing, and neither does one held from before. Each button has its own second, also one
+       that takes another's place on the same page. */
+    NK_UI_BUTTON_FINAL = 1u << 12
 };
+#define NK_UI_FINAL_WAIT_S 1.0
 
 /* Device scale and edge rounding are shared helpers for hosts and tests. The
    density comes from the UI scale alone; the text size is a separate factor on
@@ -413,6 +432,10 @@ void nk_ui_destroy(NkUi *ui);
 void nk_ui_set_viewport(NkUi *ui, const NkUiViewport *viewport);
 void nk_ui_set_prefs(NkUi *ui, const NkUiPrefs *prefs);
 void nk_ui_push_event(NkUi *ui, const NkUiEvent *event);
+/* The host has read all the input there was at now_s, on nk_ui_begin's clock: what it pushes from
+   here on began later. A host that draws only when something changed calls it whenever it has
+   looked for input, or NK_UI_BUTTON_FINAL would date a press by a frame long past. */
+void nk_ui_input_read(NkUi *ui, double now_s);
 /* Drops every queued event, the input a screen's first frame held for its laid-out graph
    included (nk_ui_end puts that back in the queue), and a push of the right stick: a host
    that stops passing events on never hears it let go. Called between frames. */
@@ -465,8 +488,11 @@ void nk_ui_text(NkUi *ui, NkUiId id, const char *text, const NkUiTextStyle *styl
 const char *nk_ui_frame_text(NkUi *ui, const char *text);
 /* Word-wraps text in `style` at max_width logical px and keeps at most
    max_lines lines, ending the last kept line with an ellipsis when text was cut.
-   Returns frame storage (or text itself when it already fits). Clay clips at
-   most ten containers per layout, so long names are shortened, not clipped. */
+   A word wider than max_width (a Japanese name has no spaces) is broken between
+   letters, as nk_ui_text_break breaks it, so no line is wider than max_width.
+   With more than one line, `style` has to wrap. Returns frame storage (or text
+   itself when it already fits). Clay clips at most ten containers per layout, so
+   long names are shortened, not clipped. */
 const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *style,
                              float max_width, int max_lines);
 /* Text for a wrapping box `max_width` logical px wide that shows it whole: a word (a run
@@ -491,6 +517,10 @@ const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *st
    its text storage is full (as nk_ui_frame_text). */
 const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
                                   float max_width);
+/* The same path in at most max_lines lines: one that needs more keeps its start and as much of
+   its end as fits, the file name last, with an ellipsis for what is left out between them. */
+const char *nk_ui_text_clamp_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width, int max_lines);
 /* One line of a list from *rest: text whose items are joined by " \xC2\xB7 "
    ("16x filtering \xC2\xB7 crisp keyboard"). The line is the whole items that
    fit max_width, each space a no-break space, so it is one run that is measured
@@ -528,6 +558,11 @@ void nk_ui_report_screen_cache_error(NkUi *ui);
 /* How wide `text` lays out in `style` on one line, in layout units, at the
    current text size and after the host's display rules. */
 float nk_ui_text_width(const NkUi *ui, const char *text, const NkUiTextStyle *style);
+/* Whether the text backend can draw `codepoint` in `font`: its covers answer, or, for a backend
+   without one, whether the character alone shapes to glyphs that all rasterise. A host asks
+   before it shows words that are not its own, to put a box where a character would be left
+   out. */
+bool nk_ui_text_covers(const NkUi *ui, int font, uint32_t codepoint);
 /* The logical height one line of `style` lays out in at the current text size,
    or at `text_scale` (nk_ui_text_scale_for_viewport) for a host that works out a
    layout before it has a frame. */
@@ -607,8 +642,13 @@ const NkUiDrawList *nk_ui_end(NkUi *ui);
    0 for NULL. */
 uint64_t nk_ui_draw_list_digest(const NkUiDrawList *list);
 bool nk_ui_next_wake(const NkUi *ui, double *at_s);
+/* The display's own frame in seconds, which a motion is drawn at; 0 (the start) is
+   NK_UI_MOTION_FRAME. nk_ui_frame_wait_s is what is left of it at now_s, counted from the start
+   of the last frame (nk_ui_begin's now_s), so the time spent drawing is not waited again. */
+void nk_ui_set_frame_period(NkUi *ui, double period_s);
+double nk_ui_frame_wait_s(const NkUi *ui, double now_s);
 /* How long a host may wait for input before it draws the next frame, at most
-   idle_s: one display frame (NK_UI_MOTION_FRAME) while something moves
+   idle_s: the rest of the display's frame (nk_ui_frame_wait_s) while something moves
    (nk_ui_in_motion), until the waves' next step (nk_ui_next_wake) while they
    play, none while a tapped prompt waits for the next frame, else idle_s. now_s
    is on the clock the frames are drawn with. */

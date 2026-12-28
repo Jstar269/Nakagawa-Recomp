@@ -28,12 +28,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Scratch root for the files this test writes: the checkout's build/ by default, or
- * the BUILD_ROOT the Makefile passes as -DSR_SELFTEST_BUILD_ROOT, so a scratch run never
- * touches the checkout. */
-#ifndef SR_SELFTEST_BUILD_ROOT
-#define SR_SELFTEST_BUILD_ROOT "build"
-#endif
+/* A file in this run's own temporary folder, so that two runs at once in one checkout never share
+ * one; the folder goes at exit. The name lives as long as the block that asks for it. */
+#define RUN_FILE(leaf) run_file((char[NK_MAX_PATH]){0}, (leaf))
+static const char *run_file(char *out, const char *leaf) {
+    int written = snprintf(out, NK_MAX_PATH, "%s/%s", native_test_get_root(), leaf);
+    assert(written > 0 && written < NK_MAX_PATH);
+    return out;
+}
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <direct.h>
@@ -108,7 +110,7 @@ static void test_default_load(void) {
     }
 
     /* Point to non-existent file */
-    NkResult res = input_settings_load(&state, SR_SELFTEST_BUILD_ROOT "/nonexistent_profile_12345.json");
+    NkResult res = input_settings_load(&state, RUN_FILE("nonexistent_profile_12345.json"));
     assert(res == NK_OK);
     assert(!state.loaded_from_file);
     assert(!state.has_load_diagnostic);
@@ -372,7 +374,7 @@ static void test_pad_button_names_are_plain(void) {
 static void test_corrupt_file_load_diagnostic(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 2: Corrupt file gives defaults + diagnostic...\n");
 
-    const char *corrupt_path = SR_SELFTEST_BUILD_ROOT "/test_corrupt_profile.json";
+    const char *corrupt_path = RUN_FILE("test_corrupt_profile.json");
     FILE *f = fopen(corrupt_path, "wb");
     assert(f != NULL);
     fputs("{\n  \"schema_version\": 999,\n  \"invalid\": true\n}\n", f);
@@ -531,6 +533,44 @@ static void test_capture_refuses_guide(void) {
     }
 }
 
+/* #5417: a mapping saved before Guide was refused can hold it. A swap drops it: the other
+ * button is left with nothing, or with its second input, and the note says so. Failing before:
+ * Select got HOME's Guide, "PSP Select now uses Guide (Home)", and did nothing in the game. */
+static void test_swap_never_hands_over_guide(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest: a swap never gives Guide to another button\n");
+    const NkBindingSource guide = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_GUIDE, 0 };
+    const NkBindingSource back = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_BACK, 0 };
+    const NkBindingSource paddle = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_TOUCHPAD, 0 };
+    InputSettingsState state;
+    const NkDigitalBinding *home = &state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME];
+    NkDigitalBinding *select = &state.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT];
+
+    input_settings_init(&state);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary = guide;
+    assert(input_settings_start_capture(&state, INPUT_CONTROL_BTN_HOME));
+    assert(input_settings_feed_capture_source(&state, back));
+    assert(home->primary.type == NK_BINDING_HOST_BUTTON && home->primary.index == back.index);
+    assert(select->primary.type == NK_BINDING_NONE && select->secondary.type == NK_BINDING_NONE);
+    assert(state.note_control == INPUT_CONTROL_BTN_SELECT && state.note_error);
+    assert(strcmp(state.note, "PSP Select lost Back (Select) and has no button now: choose one.") == 0);
+
+    /* The input leaves the other button's second slot: its first one stays. */
+    input_settings_init(&state);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary = guide;
+    select->secondary = paddle;
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOME, paddle));
+    assert(select->primary.index == back.index && select->secondary.type == NK_BINDING_NONE);
+    assert(state.note_control == INPUT_CONTROL_BTN_SELECT && !state.note_error);
+    assert(strstr(state.note, "PSP Select keeps Back (Select)") != NULL);
+
+    /* The button's own second input moves to its first, and Guide goes there too. */
+    input_settings_init(&state);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary = guide;
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].secondary = paddle;
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOME, paddle));
+    assert(home->primary.index == paddle.index && home->secondary.type == NK_BINDING_NONE);
+}
+
 /* -----------------------------------------------------------------------------
  * 4. A taken input swaps, and the note names the other control (#1299)
  * -------------------------------------------------------------------------- */
@@ -552,7 +592,7 @@ static void test_conflict_detection(void) {
     assert(strcmp(state.note, "PSP Cross now uses B (Circle), not A (Cross).") == 0);
     assert(state.dirty);
     assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
-    const char *tmp_save = SR_SELFTEST_BUILD_ROOT "/test_conflict_save.json";
+    const char *tmp_save = RUN_FILE("test_conflict_save.json");
     assert(input_settings_save(&state, tmp_save) == NK_OK);
     assert(!state.dirty);
     remove(tmp_save);
@@ -698,7 +738,7 @@ static void test_mouse_aim_page(void) {
     InputSettingsState state;
     char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
     char file_path[512];
-    snprintf(file_path, sizeof(file_path), "%s/mouse_aim_page_profile.json", SR_SELFTEST_BUILD_ROOT);
+    snprintf(file_path, sizeof(file_path), "%s/mouse_aim_page_profile.json", native_test_get_root());
     remove(file_path);
     input_settings_init(&state);
     snprintf(state.profile_path, sizeof(state.profile_path), "%s", file_path);
@@ -905,7 +945,7 @@ static void test_reset_to_defaults(void) {
 static void test_save_load_roundtrip(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 7: Save/load round trip...\n");
 
-    const char *tmp_file = SR_SELFTEST_BUILD_ROOT "/test_roundtrip_profile.json";
+    const char *tmp_file = RUN_FILE("test_roundtrip_profile.json");
     InputSettingsState state;
     input_settings_init(&state);
 
@@ -971,10 +1011,10 @@ static void test_sr_padscript_semantics_untouched(void) {
 
     /* Path resolution helper resolves correctly under environment overrides */
     char path_buf[512] = {0};
-    test_setenv("NK_INPUT_PROFILE", SR_SELFTEST_BUILD_ROOT "/override_profile.json");
+    test_setenv("NK_INPUT_PROFILE", RUN_FILE("override_profile.json"));
     NkResult res = nk_input_profile_resolve_path(path_buf, sizeof(path_buf));
     assert(res == NK_OK);
-    assert(strcmp(path_buf, SR_SELFTEST_BUILD_ROOT "/override_profile.json") == 0);
+    assert(strcmp(path_buf, RUN_FILE("override_profile.json")) == 0);
 
     test_setenv("NK_INPUT_PROFILE", NULL);
     test_setenv("SR_PADSCRIPT", NULL);
@@ -1135,7 +1175,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
     assert(state.profile.trigger_extreme == 31200);
 
     /* 9d. Save/load round-trip preserves calibrated fields */
-    const char *calib_file = SR_SELFTEST_BUILD_ROOT "/test_calib_profile.json";
+    const char *calib_file = RUN_FILE("test_calib_profile.json");
     assert(input_settings_save(&state, calib_file) == NK_OK);
 
     InputSettingsState loaded;
@@ -1148,7 +1188,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
     remove(calib_file);
 
     /* 9e. Backward compatibility: load profile without calibration fields */
-    const char *legacy_file = SR_SELFTEST_BUILD_ROOT "/test_legacy_profile.json";
+    const char *legacy_file = RUN_FILE("test_legacy_profile.json");
     FILE *lf = fopen(legacy_file, "w");
     assert(lf != NULL);
     fputs("{\n"
@@ -1197,7 +1237,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
 static void test_per_title_scope_and_atomic_save(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 10: per-title scope, global isolation, atomic save...\n");
 
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_per_title_settings.json";
+    const char *file_path = RUN_FILE("test_per_title_settings.json");
     remove(file_path);
 
     /* A fresh state edits the global mapping and owns no per-title entry. */
@@ -1277,6 +1317,58 @@ static void test_per_title_scope_and_atomic_save(void) {
     /* A disc ID that cannot name a file is refused and the scope is kept. */
     assert(!input_settings_set_scope(&state, "../escape"));
     assert(!input_settings_is_title_scope(&state));
+    assert(!input_settings_toggle_scope(&state, "../escape"));
+    assert(state.note_error && strcmp(state.note, "This game can't have its own mapping. "
+                                                  "It uses the global one.") == 0);
+
+    /* One game more than the document holds is refused with the reason (#5589): the button
+     * used to do nothing and say nothing. The reason goes once the page opens again. */
+    {
+        InputSettingsState full;
+        char id[NK_MAX_DISC_ID_LEN];
+        input_settings_init(&full);
+        for (int i = 0; i < NK_INPUT_MAX_PER_TITLE; i++) {
+            assert(!input_settings_title_mappings_full(&full));
+            snprintf(id, sizeof(id), "TEST9000%d", i);
+            assert(input_settings_toggle_scope(&full, id) && full.note[0] == '\0');
+        }
+        assert(input_settings_title_mappings_full(&full));
+        input_settings_open_for_disc(&full, "TEST80001");
+        full.dirty = false;
+        assert(!input_settings_toggle_scope(&full, "TEST80001"));
+        assert(!input_settings_is_title_scope(&full) && !full.dirty);
+        assert(full.file.title_count == NK_INPUT_MAX_PER_TITLE);
+        assert(full.note_error && full.note_control == -1);
+        assert(strcmp(full.note, "Only 8 games can have their own mapping. "
+                                 "Set one back to global.") == 0);
+        input_settings_open_for_disc(&full, "TEST80001");
+        assert(full.note[0] == '\0');
+        /* Dropping one makes room; the mapping being edited is not dropped. */
+        input_settings_open_for_disc(&full, "TEST90001");
+        assert(!input_settings_drop_title_mapping(&full, "TEST90001"));
+        assert(!input_settings_drop_title_mapping(&full, "TEST80001"));
+        assert(input_settings_drop_title_mapping(&full, "TEST90000") && full.dirty);
+        assert(input_settings_toggle_scope(&full, "TEST80001"));
+        assert(strcmp(full.editing_disc_id, "TEST80001") == 0 && full.note[0] == '\0');
+
+        /* The global mapping can be looked at and changed from a game with its own, which
+         * keeps it (#5648): the only way there used to be to drop the game's own. */
+        input_settings_set_deadzone(&full, NK_PSP_AXIS_ANALOG_X, 5000);
+        assert(input_settings_show_other_mapping(&full, "TEST80001"));
+        assert(!input_settings_is_title_scope(&full));
+        assert(full.file.title_count == NK_INPUT_MAX_PER_TITLE);
+        input_settings_set_deadzone(&full, NK_PSP_AXIS_ANALOG_X, 6000);
+        assert(input_settings_show_other_mapping(&full, "TEST80001"));
+        assert(strcmp(full.editing_disc_id, "TEST80001") == 0);
+        assert(full.profile.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 5000);
+        assert(full.file.global.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 6000);
+        /* A game without its own has no other mapping to show, and none is made. */
+        assert(input_settings_show_other_mapping(&full, "TEST80001"));
+        assert(!input_settings_show_other_mapping(&full, "TEST90000"));
+        assert(!input_settings_show_other_mapping(&full, NULL));
+        assert(!input_settings_is_title_scope(&full));
+        assert(full.file.title_count == NK_INPUT_MAX_PER_TITLE);
+    }
 
     /* Saving writes both mappings: the global one the user edited before, and
      * the per-title one edited after. */
@@ -1369,7 +1461,7 @@ static void test_per_title_scope_and_atomic_save(void) {
 #else
 #define NK_TEST_USER_ROOT_ENV "XDG_DATA_HOME"
 #endif
-        const char *blocker_file = SR_SELFTEST_BUILD_ROOT "/test_config_blocker";
+        const char *blocker_file = RUN_FILE("test_config_blocker");
         FILE *bf = fopen(blocker_file, "wb");
         assert(bf != NULL);
         fputs("not a directory\n", bf);
@@ -1491,9 +1583,8 @@ static void test_hostile_profile_files(void) {
     static const char kRawNulFile[] =
         "{\"schema_version\":2,\"device\":{\"guid\":\"g\0h\"}}";
     size_t hostile_count = sizeof(kHostileFiles) / sizeof(kHostileFiles[0]);
-    const char *path = SR_SELFTEST_BUILD_ROOT "/test_hostile_settings.json";
+    const char *path = RUN_FILE("test_hostile_settings.json");
 
-    assert(nk_platform_mkdir_p(SR_SELFTEST_BUILD_ROOT));
 
     for (size_t i = 0; i < hostile_count; i++) {
         InputSettingsState state;
@@ -1596,11 +1687,10 @@ static size_t read_whole_file(const char *path, char *buf, size_t cap) {
 
 static void test_unreadable_profile_is_kept(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 11b: an unreadable profile is kept before a save...\n");
-    const char *path = SR_SELFTEST_BUILD_ROOT "/test_unreadable_kept.json";
+    const char *path = RUN_FILE("test_unreadable_kept.json");
     char aside[NK_MAX_PATH + 32];
     snprintf(aside, sizeof(aside), "%s.unreadable.bak", path);
     (void)remove(aside);
-    assert(nk_platform_mkdir_p(SR_SELFTEST_BUILD_ROOT));
 
     /* A saved mapping of the user's, then its closing brace lost. */
     InputSettingsState first;
@@ -1678,7 +1768,7 @@ static void test_keyboard_keys(void) {
         "Shift", "Enter", "Up Arrow", "Right Arrow", "Down Arrow",
         "Left Arrow", "Q", "W", "S", "Z", "X", "A", "None", "None"
     };
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_keyboard_keys_profile.json";
+    const char *file_path = RUN_FILE("test_keyboard_keys_profile.json");
     const int key_c = nk_host_key_from_name("c");
     const int key_x = nk_host_key_from_name("x");
     char buf[64];
@@ -1788,7 +1878,7 @@ static void test_keyboard_keys(void) {
 static void test_stick_keys_and_saving(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 12b: stick keys, stick choice, saved as made...\n");
     static const char *const expected[4] = {"I", "K", "J", "L"};
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_stick_keys_profile.json";
+    const char *file_path = RUN_FILE("test_stick_keys_profile.json");
     char buf[64];
     char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
     InputBindingGlyph glyph;
@@ -1904,7 +1994,7 @@ static void test_stick_keys_and_saving(void) {
  * -------------------------------------------------------------------------- */
 static void test_per_title_rebind_persists(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 12c: per-title rebinds persist or say why not...\n");
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_per_title_rebind_profile.json";
+    const char *file_path = RUN_FILE("test_per_title_rebind_profile.json");
     const int key_x = nk_host_key_from_name("x");
     const int key_c = nk_host_key_from_name("c");
     char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
@@ -2424,6 +2514,7 @@ int main(void) {
     test_bind_rebind_and_capture();
     test_capture_refuses_a_button_outside_the_profile();
     test_capture_refuses_guide();
+    test_swap_never_hands_over_guide();
     test_conflict_detection();
     test_deadzone_and_trigger_bounds();
     test_reset_to_defaults();

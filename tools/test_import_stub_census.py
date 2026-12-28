@@ -62,12 +62,19 @@ class CensusOverSyntheticImages(unittest.TestCase):
     def test_every_slot_has_a_handler_or_the_named_trap(self):
         rec = self._census(self.data)
         self.assertEqual(rec["handled"] + rec["trapped"], len(self.stubs))
+        self.assertEqual(rec["trapped"], len(self.stubs))
         path = self._write(self.data)
         layout, _findings, _variables = imports.function_import_model(analyze.Elf(path, base=BASE))
         handled = frozenset(nid for _library, nid in layout.values())
         with_handlers = census.census_image(path, BASE, label="EBOOT.elf", handled=handled)
         self.assertEqual(with_handlers["handled"], len(self.stubs))
         self.assertEqual(with_handlers["trapped"], 0)
+        # trapped_imports names each trapped slot, and no slot with a handler.
+        self.assertEqual(with_handlers["trapped_imports"], [])
+        named = [{"library": library, "nid": nid} for _addr, (library, nid) in sorted(layout.items())]
+        self.assertEqual(rec["trapped_imports"], named)
+        one = census.census_image(path, BASE, label="EBOOT.elf", handled=frozenset({named[0]["nid"]}))
+        self.assertEqual(one["trapped_imports"], [row for row in named if row["nid"] != named[0]["nid"]])
 
     def test_a_stub_the_late_passes_drop_is_named_as_dropped_by_a_late_pass(self):
         # Inject the umd-io regression: the analyzer reaches each stub by a direct call

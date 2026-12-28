@@ -265,6 +265,7 @@ int gui_display_refused(void) {{ return g_display_refused; }}
 /* #5083: no presenter could open the window a launch needed (the "window_refused" mode sets it). */
 static int g_window_refused = 0;
 int gui_window_refused(void) {{ return g_window_refused; }}
+unsigned gui_graphics_losses(const char **last) {{ if (last) *last = ""; return 0u; }}
 /* Headless title-acceptance seam (gui.c, sched.c): this harness never requests an acceptance launch. */
 int gui_headless_acceptance_requested(void) {{ return 0; }}
 int gui_headless_acceptance_ready(void) {{ return 0; }}
@@ -293,7 +294,10 @@ void sr_audio_pause_leave(void) {{}}
 int sr_audio_pause_script_ready(void) {{ return 1; }}
 /* A held window pump stops and restarts the device (#4335); no device here. */
 int sr_audio_host_hold(void) {{ return 0; }}
+void sr_audio_set_rate(double rate) {{ (void)rate; }}
 int sr_audio_host_release(void) {{ return 1; }}
+/* No network code, so a paused run has nothing to leave (#4959). */
+void sr_net_paused_look(void) {{}}
 /* No audio backend in this harness: Ace Mode's peak=limit is refused (driver.c never confirms it). */
 int sr_audio_set_true_peak_limiter(int on) {{ (void)on; return 0; }}
 int sr_audio_true_peak_stats(uint64_t *pushes_wide, uint64_t *frames_wide, uint64_t *frames_limited,

@@ -49,7 +49,9 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -298,6 +300,16 @@ static bool native_temp_directory(char *out, size_t max_len) {
     while (length > 1 && (out[length - 1] == '\\' || out[length - 1] == '/')) {
         out[--length] = '\0';
     }
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* The folder itself, not a link to it (macOS's /tmp is one): the player shows and records
+     * resolved paths, and a test compares them with paths it makes below this folder. */
+    char resolved[NATIVE_TEST_PATH_MAX];
+    if (length > 0 && nk_platform_real_path(out, resolved, sizeof(resolved)) &&
+        strlen(resolved) < max_len) {
+        length = strlen(resolved);
+        memcpy(out, resolved, length + 1);
+    }
+#endif
     return length > 0;
 }
 
@@ -320,6 +332,12 @@ static int create_exclusive_directory(const char *path) {
 
 void native_test_create_root(const char *tag) {
     native_test_capture_real_config_probe();
+    /* A run that starts a second root is done with its first one, which nothing would name
+     * at exit any more. */
+    if (g_test_root_owned && !native_test_remove_tree(g_test_root)) {
+        fprintf(stderr, "NATIVE_TEST_WARNING: could not remove the temporary root '%s'\n", g_test_root);
+    }
+    g_test_root_owned = false;
     char temp_dir[NATIVE_TEST_PATH_MAX];
     assert(native_temp_directory(temp_dir, sizeof(temp_dir)));
 #if defined(_WIN32) || defined(_WIN64)
@@ -335,6 +353,10 @@ void native_test_create_root(const char *tag) {
                                process_id, attempt);
         assert(written > 0 && (size_t)written < sizeof(g_test_root));
         int result = create_exclusive_directory(g_test_root);
+        if (result < 0) {
+            fprintf(stderr, "NATIVE_TEST_ERROR: the test needs a temporary folder it can write to, "
+                    "and could not make '%s'\n", g_test_root);
+        }
         assert(result >= 0);
         created = result == 1;
     }
@@ -709,3 +731,22 @@ const char *native_test_get_real_config_probe(void) {
 const char *native_test_get_real_config_probe_at(size_t index) {
     return index < g_real_config_count ? g_real_config[index].path : "";
 }
+
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+static int g_unstoppable;
+
+void native_test_make_unstoppable(NkProcessHandle *process, NkProcessHandle *real) {
+    assert(!g_unstoppable && process->is_active && process->process_id > 0);
+    *real = *process;
+    g_unstoppable = process->process_id;
+    nk_platform_test_set_unstoppable(g_unstoppable);
+}
+
+void native_test_make_stoppable(NkProcessHandle *process, const NkProcessHandle *real) {
+    /* The handle was the child's own all along; a session that let go of it has closed it. */
+    assert(g_unstoppable > 0 && real->process_id == g_unstoppable);
+    assert(process->process_id == 0 || process->process_id == g_unstoppable);
+    nk_platform_test_set_unstoppable(0);
+    g_unstoppable = 0;
+}
+#endif

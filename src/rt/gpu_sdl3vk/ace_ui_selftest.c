@@ -56,6 +56,7 @@
 #include "../ace.h"
 #endif
 
+#include "../../core/nk_shared_helpers.h" /* the words of the toast over a refused room */
 #include "nk_ui_draw.h"
 #include "nk_ui_theme.h"
 #include "nk_ui_image.h"
@@ -122,18 +123,21 @@ static bool text_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphB
     return true;
 }
 
-static const NkUiTextBackend k_blocks = {NULL, text_measure, text_shape, text_raster};
+static const NkUiTextBackend k_blocks = {NULL, text_measure, text_shape, text_raster, NULL};
 
-/* The block glyphs with one character the text engine cannot rasterise (#3507). */
+/* The block glyphs with one character the text engine cannot rasterise (#3507), and, with
+ * s_refused_box, without the box that stands for such a character (its first byte, as this
+ * backend shapes a glyph a byte). */
 static char s_refused;
+static int s_refused_box;
 static bool text_raster_refusing(void *user, int font, int px, uint32_t glyph, NkUiGlyphBitmap *out) {
-    if (glyph == (uint32_t)(unsigned char)s_refused) {
+    if (glyph == (uint32_t)(unsigned char)s_refused || (s_refused_box && glyph == 0xE2u)) {
         memset(out, 0, sizeof(*out));
         return false;
     }
     return text_raster(user, font, px, glyph, out);
 }
-static const NkUiTextBackend k_blocks_refusing = {NULL, text_measure, text_shape, text_raster_refusing};
+static const NkUiTextBackend k_blocks_refusing = {NULL, text_measure, text_shape, text_raster_refusing, NULL};
 
 /* The same glyphs measured as a shaping font measures: a run shaped whole comes out wider than
  * its words measured one by one (here a twelfth of the type size for every eight bytes of a run).
@@ -145,7 +149,7 @@ static NkUiTextSize text_measure_shaped(void *user, int font, int px, const char
     return size;
 }
 
-static const NkUiTextBackend k_shaped = {NULL, text_measure_shaped, text_shape, text_raster};
+static const NkUiTextBackend k_shaped = {NULL, text_measure_shaped, text_shape, text_raster, NULL};
 
 /* ---- frames ---------------------------------------------------------------------------------- */
 
@@ -1065,6 +1069,73 @@ static int dialog_read(NkUi *ui, AceUiFrame *f, const char *text, const char *wh
     return panels;
 }
 
+/* A character the fonts cannot draw is shown as a box, in a question, in the save a list question
+ * is about and in a list's rows, so the dialog is read and answered instead of hidden. Without
+ * the box the words stay as they are (and the present says the question was not shown whole).
+ * MUTANT: with_boxes copies its text unchanged -- the runs keep the refused letter. */
+static const char *run_text(const NkUiDrawList *list, NkUiId id, char *out, size_t cap) {
+    out[0] = '\0';
+    for (uint32_t i = 0; i < list->ncmd; i++) {
+        const NkUiDrawCmd *c = &list->cmd[i];
+        if (c->kind != NK_UI_DRAW_TEXT || c->element_id != id) continue;
+        const NkUiTextRun *run = (const NkUiTextRun *)c->custom;
+        snprintf(out, cap, "%.*s", (int)run->length, run->text);
+    }
+    return out;
+}
+
+static void cell_dialog_boxes(void) {
+    static const char box[] = "\xE2\x96\xA1";
+    NkUiConfig config;
+    char got[256], want[64];
+    float density = 1.0f;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &k_blocks_refusing;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "nk_ui_create (boxes)");
+    if (!ui) return;
+    AceUiFrame f = frame_modal(1280, 720, 1.0f);
+    for (int without_box = 0; without_box < 2; without_box++) {
+        s_refused = 'D';
+        s_refused_box = without_box;
+        CHECK(!nk_ui_text_covers(ui, NK_UI_FONT_BODY, 'D') && nk_ui_text_covers(ui, NK_UI_FONT_BODY, 'e') &&
+              nk_ui_text_covers(ui, NK_UI_FONT_BODY, 0x25A1u) == !without_box,
+              "the text backend covers the refused letter, or not the others");
+        dialog_open_utf8("Delete it? Do.", 0x10u);
+        f.dialog = &s_dialog;
+        f.save_list = NULL;
+        snprintf(want, sizeof(want), "%selete\xC2\xA0it?\xC2\xA0%so.", without_box ? "D" : box, without_box ? "D" : box);
+        (void)run_text(build(ui, &f, &density), ACE_UI_ID_DIALOG_TEXT, got, sizeof(got));
+        CHECK(strcmp(got, want) == 0, "a question with a letter the fonts lack reads \"%s\"", got);
+        /* The save a list question is about, and the rows. */
+        s_refused = 'y';
+        save_list_open_rows(SAVELIST_MODE_DELETE, 3, 0);
+        f.dialog = NULL;
+        f.save_list = &s_save_list;
+        snprintf(want, sizeof(want), "S%snthetic", without_box ? "y" : box);
+        (void)run_text(build(ui, &f, &density), ACE_UI_ID_SAVE_LIST_ROWS + 1u, got, sizeof(got));
+        CHECK(strncmp(got, want, strlen(want)) == 0, "a save's title with a letter the fonts lack reads \"%s\"", got);
+        (void)savelist_overlay_press(&s_save_list, MSGDIALOG_KEY_SELECT);
+        (void)run_text(build(ui, &f, &density), ACE_UI_ID_DIALOG_HEAD, got, sizeof(got));
+        CHECK(strncmp(got, want, strlen(want)) == 0, "the save a question is about reads \"%s\"", got);
+    }
+    /* A zero-width space and a word joiner the fonts lack are left out, not drawn as boxes (this
+     * backend refuses their first byte, and the box's with it). */
+    s_refused = (char)0xE2;
+    s_refused_box = 0;
+    dialog_open_utf8("A\xE2\x80\x8B" "B\xE2\x81\xA0" "C?", 0x10u);
+    f.dialog = &s_dialog;
+    f.save_list = NULL;
+    (void)run_text(build(ui, &f, &density), ACE_UI_ID_DIALOG_TEXT, got, sizeof(got));
+    CHECK(strcmp(got, "ABC?") == 0, "a question with marks that draw nothing reads \"%s\"", got);
+    s_refused = 0;
+    s_refused_box = 0;
+    msgdialog_overlay_reset(&s_dialog);
+    savelist_overlay_reset(&s_save_list);
+    nk_ui_destroy(ui);
+}
+
 /* #5931: long and empty messages, in the smallest windows and at 100% and 150% display scale.
  * MUTANT: ACE_UI_DIALOG_LINES 10 -- the 12 lines scroll.
  * MUTANT: message_break cuts instead of breaking between characters -- the kana lose text.
@@ -1424,7 +1495,7 @@ static bool touch_label_raster(void *user, int font, int px, uint32_t glyph,
 static void touch_pad_label_fit(const NkUiTextBackend *text, const TouchPadCase *c,
                                 const char *what, int report) {
     TouchLabelProbe probe;
-    NkUiTextBackend probing = {&probe, touch_label_measure, touch_label_shape, touch_label_raster};
+    NkUiTextBackend probing = {&probe, touch_label_measure, touch_label_shape, touch_label_raster, NULL};
     NkUiConfig config;
     NkTouchPadView view;
     NkTouchZone z[NK_TOUCH_ZONE_COUNT];
@@ -1981,9 +2052,10 @@ static NkUiTtf *fonts_open(const char *root) {
         }
     }
     for (int font = 0; font < NK_UI_FONT_COUNT; font++) {
-        if (font == NK_UI_FONT_CJK) continue;
+        if (font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN) continue;
         if (font != NK_UI_FONT_BODY) (void)nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_BODY);
         (void)nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK);
+        (void)nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_KOREAN);
     }
     return ttf;
 }
@@ -2049,7 +2121,7 @@ static NkUiTextSize text_measure_chars(void *user, int font, int px, const char 
     return size;
 }
 
-static const NkUiTextBackend k_chars = {NULL, text_measure_chars, text_shape, text_raster};
+static const NkUiTextBackend k_chars = {NULL, text_measure_chars, text_shape, text_raster, NULL};
 
 static AceUiFrame frame_notice(int w, int h, float scale, const char *words) {
     AceUiFrame f = frame_full(w, h, scale);
@@ -2362,22 +2434,26 @@ static int near_colour(uint32_t c, const uint8_t want[3], int within) {
 
 /* One picture of the achievement toast alone, with the sample badge (variant 1), the drawn
  * trophy (variant 0), a completed set's toast with the drawn trophy (variant 2), or a loaded
- * set's (variant 3): drawn inside the window and its safe area at the toast's fixed width, the accent edge
+ * set's (variant 3), or the runtime's message that a Local play room refused this console (variant 4,
+ * no detail line): drawn inside the window and its safe area at the toast's fixed width, the accent edge
  * at its left, the icon slot inside it, every word of the eyebrow, the title (on at most two
  * lines) and the points whole and unclipped, the badge's own pixels in the slot, and nothing else
  * of the frame changed. Written to
- * <dir>/ace_ui_selftest_toast[_drawn|_completed|_loaded]_<w>x<h>_<scale %>.ppm. */
+ * <dir>/ace_ui_selftest_toast[_drawn|_completed|_loaded|_same_id]_<w>x<h>_<scale %>.ppm. */
 static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int h, float scale,
                               uint32_t frame_colour, const char *dir, int variant) {
     const int badge = variant == 1;
     const char *const want_head = variant == 2   ? k_toast_completed_head
                                   : variant == 3 ? k_toast_loaded_head
+                                  : variant == 4 ? NK_LOCAL_PLAY_SAME_ID_HEAD
                                                  : k_toast_head;
     const char *const want_words = variant == 2   ? k_toast_completed_words
                                    : variant == 3 ? k_toast_loaded_words
+                                   : variant == 4 ? NK_LOCAL_PLAY_SAME_ID_TEXT
                                                   : k_toast_words;
     const char *const want_detail = variant == 2   ? k_toast_completed_detail
                                     : variant == 3 ? k_toast_loaded_detail
+                                    : variant == 4 ? ""
                                                    : k_toast_detail;
     AceUiFrame tf;
     memset(&tf, 0, sizeof(tf));
@@ -2390,11 +2466,12 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
     tf.host_toast = want_words;
     tf.host_toast_detail = want_detail;
     tf.host_toast_badge = badge ? toast_badge() : NULL;
-    tf.host_toast_unlock = 1;
+    tf.host_toast_unlock = variant != 4;
     tf.host_toast_alpha = 1.0f;
     const char *kind = badge ? "badge"
                        : variant == 2 ? "completed set"
                        : variant == 3 ? "loaded set"
+                       : variant == 4 ? "room refused"
                                       : "drawn trophy";
     NkUiConfig config;
     memset(&config, 0, sizeof(config));
@@ -2425,7 +2502,7 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
               scale * 100.0f);
         /* Every word of the eyebrow, the title and the points shows, unclipped and not shortened. */
         int head_box[4], text_box[4], detail_box[4];
-        char head[64], words[sizeof k_toast_words + 8u], detail[80];
+        char head[64], words[128], detail[80];
         CHECK(chip_words(list, ACE_UI_ID_HOST_TOAST_HEAD, 1, "toast eyebrow", text, head_box,
                          head, sizeof head, w, h) == 1 &&
                   strcmp(head, want_head) == 0 && box_inside(head_box, chip),
@@ -2437,13 +2514,15 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
                   box_inside(text_box, chip) && text_box[1] >= head_box[3],
               "the toast at %dx%d, %.0f%% reads \"%s\" on %d line(s), not the whole title under "
               "the eyebrow", w, h, scale * 100.0f, words, lines);
-        CHECK(chip_words(list, ACE_UI_ID_HOST_TOAST_DETAIL, 1, "toast points", text, detail_box,
-                         detail, sizeof detail, w, h) == 1 &&
-                  strcmp(detail, want_detail) == 0 &&
-                  box_inside(detail_box, chip) && detail_box[1] >= text_box[3],
-              "the toast at %dx%d, %.0f%% reads \"%s\" under the title, not \"%s\"", w, h,
-              scale * 100.0f, detail, want_detail);
-        CHECK(slot[2] <= head_box[0] && slot[2] <= text_box[0] && slot[2] <= detail_box[0],
+        if (want_detail[0])
+            CHECK(chip_words(list, ACE_UI_ID_HOST_TOAST_DETAIL, 1, "toast points", text, detail_box,
+                             detail, sizeof detail, w, h) == 1 &&
+                      strcmp(detail, want_detail) == 0 &&
+                      box_inside(detail_box, chip) && detail_box[1] >= text_box[3],
+                  "the toast at %dx%d, %.0f%% reads \"%s\" under the title, not \"%s\"", w, h,
+                  scale * 100.0f, detail, want_detail);
+        CHECK(slot[2] <= head_box[0] && slot[2] <= text_box[0] &&
+                  (!want_detail[0] || slot[2] <= detail_box[0]),
               "the toast at %dx%d, %.0f%%: the words overlap the icon slot", w, h, scale * 100.0f);
         CHECK(chip[0] >= 16 && chip[1] >= 16 && chip[2] <= w - 16 && chip[3] <= h - 16,
               "the toast at %dx%d, %.0f%% leaves the safe area: %d,%d-%d,%d", w, h,
@@ -2467,7 +2546,8 @@ static void toast_picture_one(AceUi *ui, const NkUiTextBackend *text, int w, int
         char path[600];
         snprintf(path, sizeof(path), "%s%sace_ui_selftest_toast%s_%dx%d_%d.ppm", dir ? dir : "",
                  dir ? "/" : "",
-                 badge ? "" : variant == 2 ? "_completed" : variant == 3 ? "_loaded" : "_drawn", w, h,
+                 badge ? "" : variant == 2 ? "_completed" : variant == 3 ? "_loaded"
+                             : variant == 4 ? "_same_id" : "_drawn", w, h,
                  (int)(scale * 100.0f + 0.5f));
         write_ppm(path, w, h);
         printf("ace-ui-selftest: the toast (%s) written to %s\n", kind, path);
@@ -2481,6 +2561,7 @@ static void toast_picture(AceUi *ui, const NkUiTextBackend *text, int w, int h, 
     toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 0);
     toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 2);
     toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 3);
+    toast_picture_one(ui, text, w, h, scale, frame_colour, dir, 4);
 }
 
 /* The toast in a 960x540 window, on a device of that size. */
@@ -2913,24 +2994,27 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
             msgdialog_overlay_reset(&s_dialog);
             savelist_overlay_reset(&s_save_list);
         }
-        /* The delete question with one character the text engine cannot draw (#3507): the
-         * question (D), the save it is about (S), Yes (Y) or No (N) missing a glyph leaves the
-         * question unread, so the present draws but does not count as showing it; a glyph missing
-         * from the controls hint (C) does not. Each case has its own UI, so no glyph a case
-         * cached answers for the next. */
+        /* The delete question with one character the text engine cannot draw (#3507). In the
+         * question (D) or the save it is about (S) a box stands for it and the question is shown.
+         * Without the box as well (d, s) the question is unread, so the present draws but does
+         * not count as showing it. A glyph missing from the controls hint (C) does not matter.
+         * Each case has its own UI, so no glyph a case cached answers for the next. */
         {
             /* A label that cannot be drawn is the display's failure, for every question has it;
              * a character of the question or the save's title is this question's alone (#5931).
-             * MUTANT: result FAILED for a missing glyph of the question -- D and S fail. */
-            static const struct { char refused; DialogUiResult result; } cases[] = {
-                { 'D', DIALOG_UI_NO_GLYPH }, { 'S', DIALOG_UI_NO_GLYPH }, { 'Y', DIALOG_UI_FAILED },
-                { 'N', DIALOG_UI_FAILED }, { 'C', DIALOG_UI_DRAWN },
+             * MUTANT: result FAILED for a missing glyph of the question -- d and s fail.
+             * MUTANT: with_boxes copies its text unchanged -- D and S are not shown. */
+            static const struct { char refused; int no_box; DialogUiResult result; } cases[] = {
+                { 'D', 0, DIALOG_UI_DRAWN }, { 'S', 0, DIALOG_UI_DRAWN },
+                { 'D', 1, DIALOG_UI_NO_GLYPH }, { 'S', 1, DIALOG_UI_NO_GLYPH },
+                { 'Y', 0, DIALOG_UI_FAILED }, { 'N', 0, DIALOG_UI_FAILED }, { 'C', 0, DIALOG_UI_DRAWN },
             };
             AceUiInit refusing = init;
             refusing.text = &k_blocks_refusing;
             for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
                 char error_refusing[256];
                 s_refused = cases[c].refused;
+                s_refused_box = cases[c].no_box;
                 AceUi *probe = ace_ui_create(&refusing, error_refusing, sizeof(error_refusing));
                 CHECK(probe != NULL, "ace_ui_create without '%c': %s", cases[c].refused, error_refusing);
                 if (!probe) continue;
@@ -2940,9 +3024,12 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
                 modal.save_list = &s_save_list;
                 CHECK(present(probe, &modal, w, h, 0) == 1, "the delete question without '%c' drew nothing",
                       cases[c].refused);
-                CHECK(s_dialog_report.result == cases[c].result, "the delete question without '%c' reports %d",
-                      cases[c].refused, (int)s_dialog_report.result);
+                CHECK(s_dialog_report.result == cases[c].result, "the delete question without '%c'%s reports %d",
+                      cases[c].refused, cases[c].no_box ? " or the box" : "", (int)s_dialog_report.result);
                 if (c == 0) {
+                    snprintf(path, sizeof(path), "%s%sace_ui_selftest_dialog_box.ppm", dir ? dir : "",
+                             dir ? "/" : "");
+                    write_ppm(path, w, h);
                     /* A long question whose "More below" cannot be drawn is not shown whole. */
                     s_refused = 'M';
                     AceUi *more = ace_ui_create(&refusing, error_refusing, sizeof(error_refusing));
@@ -2959,7 +3046,43 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
                 savelist_overlay_reset(&s_save_list);
             }
             s_refused = 0;
+            s_refused_box = 0;
         }
+#if defined(NK_UI_WITH_SDL_TTF)
+        /* In the launcher's fonts: a Korean question is drawn in Hangul, from the Korean face
+         * after the Japanese one, and a character no bundled font has (Devanagari) as a box. Both
+         * are shown and can be answered. */
+        if (ttf) {
+            static const char hangul[] = "\xEC\xA0\x80\xEC\x9E\xA5\xED\x95\x98\xEC\x8B\x9C\xEA\xB2\xA0"
+                                         "\xEC\x8A\xB5\xEB\x8B\x88\xEA\xB9\x8C?";   /* "Save?" */
+            static const char devanagari[] = "\xE0\xA4\x95\xE0\xA4\xAF\xE0\xA4\xBE?";
+            NkUiGlyph glyphs[16];
+            const int count = ttf_text.shape(ttf_text.user, NK_UI_FONT_BODY, 16, hangul, sizeof(hangul) - 2u,
+                                             glyphs, 16);
+            int korean = count == 8;
+            for (int i = 0; i < count && i < 16; i++)
+                korean = korean && (glyphs[i].glyph >> 24) == 2u && (glyphs[i].glyph & 0x00FFFFFFu) != 0u;
+            CHECK(korean, "the Hangul of a question is not drawn from the Korean face (%d glyphs)", count);
+            CHECK(ttf_text.covers(ttf_text.user, NK_UI_FONT_BODY, 0xC800u) &&
+                  ttf_text.covers(ttf_text.user, NK_UI_FONT_BODY, 0x25A1u) &&
+                  !ttf_text.covers(ttf_text.user, NK_UI_FONT_BODY, 0x0915u),
+                  "the fonts' own account of Hangul, the box and a Devanagari letter is wrong");
+            static const struct { const char *name, *text; } scripts[] = {
+                { "hangul", hangul }, { "no_font", devanagari },
+            };
+            for (size_t k = 0; k < sizeof(scripts) / sizeof(scripts[0]); k++) {
+                AceUiFrame modal = frame_modal(w, h, 1.0f);
+                modal.dialog = &s_dialog;
+                dialog_open_utf8(scripts[k].text, 0x10u);
+                CHECK(present(ui, &modal, w, h, 0) == 1 && s_dialog_report.result == DIALOG_UI_DRAWN,
+                      "the %s question is not shown (%d)", scripts[k].name, (int)s_dialog_report.result);
+                snprintf(path, sizeof(path), "%s%sace_ui_selftest_dialog_%s.ppm", dir ? dir : "",
+                         dir ? "/" : "", scripts[k].name);
+                write_ppm(path, w, h);
+            }
+            msgdialog_overlay_reset(&s_dialog);
+        }
+#endif
 #if !defined(ACE_UI_SELFTEST_S1)
         /* The launch notice with every part on: its chip grows down from the top right, and the
          * frame beside it, under it and in the safe area stays the game's. */
@@ -2998,6 +3121,7 @@ int main(int argc, char **argv) {
     cell_cheats_marker();
     cell_dialogs();
     cell_dialog_long();
+    cell_dialog_boxes();
     cell_dialog_chips();
     cell_touch_pad();
 #if !defined(ACE_UI_SELFTEST_S1)

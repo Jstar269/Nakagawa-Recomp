@@ -234,14 +234,16 @@ rebuild with SDL3_ttf installed.
   (`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`), which the player loads when the first
   request is made. The player uses standard system library directories and refuses requests if
   a libcurl file with either name is beside its executable. Nothing links it and no build step
-  needs it. Without it the player starts as
-  usual, and the Updates page shows a "libcurl is missing" card (`UPDATE_TRANSPORT_MISSING`) with
+  needs it. Without libcurl 7.66 or newer the player starts as
+  usual, and the Updates page shows a "libcurl is missing or too old" card (`UPDATE_TRANSPORT_MISSING`) with
   the release page link. **Download** checks the release's `linux-x64.tar.gz` against its signed
   SHA-256 and keeps it in the data folder's `downloads` folder. Experimental until it has
   run on a real Linux desktop ([`SETUP.md`](SETUP.md#network-use) has the request and its limits).
 - **Download cover art**, the Online play server list, **Download cheat database** and **Show news**
   use the same libcurl transport, each only after its own switch or button. Without a libcurl it can use, the
-  server picker says so and offers the list that came with Nakagawa. RetroAchievements stays on Windows.
+  server picker says so and offers the list that came with Nakagawa, and the **Download cover art** row shows only
+  while it is stored On, to turn it off (opening its page loads libcurl to find out, which connects to nothing).
+  RetroAchievements stays on Windows.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
 - **Install** of a downloaded update works on Linux x86-64 too (Experimental until it has run on a real
@@ -253,7 +255,7 @@ rebuild with SDL3_ttf installed.
 ### Online play and ad hoc multiplayer on Linux
 
 **Online play** (ad hoc multiplayer through a relay server) and **Local play** (devices on one home
-network, Experimental) are both in the Linux build, and both are off by default. They work as on Windows:
+network) are both in the Linux build, both Experimental and both off by default. They work as on Windows:
 each has its own switch on **Settings > Online and developer**, and nothing connects or listens until
 you choose **TURN ON** on the card that names the server or address. Turning one on turns the other off.
 The game traffic is unencrypted; the server list is downloaded over HTTPS.

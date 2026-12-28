@@ -256,6 +256,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `library_build.py` | Build every disc in a folder into one player data folder, with a per-title manifest, keyed by disc ID and image hash and checked against Redump's PSP list (the bundled one, or the data folder's import). |
 | `compat_table.py` | Turn a private library build into the public whole-library summary in `docs/COMPATIBILITY.md`: counts only, refusing any disc identifier. |
 | `library_sweep.py` | Run the production ISO bring-up route across a library and aggregate blockers. |
+| `library_survey.py` | Developers only: record every gap one run of a title shows, mark all that follows the first as tainted, and rank the gaps across titles. Never evidence. |
 | `library_regress.py` | Library regression net: record each title's ladder place (built, first frame, frames, how its launch ended) per run and commit, compare two runs for titles that went backwards, and run a timed boot-to-first-frame subset. |
 | `progress_tracker.py` | Run concrete gating checks against real outputs and emit a structured progress record. |
 
@@ -552,12 +553,14 @@ in issue #317. The measured result snapshot is in
 | `test_disc_verify.py` | Whole-image hashing, the Redump datafile reader (Redump's zip, refused entity-bearing lists), the bundled list against its pin, the verified retail / modified / unknown tiers, and bring-up library records keyed by disc ID plus hash. |
 | `test_library_sweep.py` | Regressions for the private, resumable library compatibility sweep. |
 | `test_library_regress.py` | The library ladder, its snapshots, the run comparer with its commit ranges, the fast subset's rotation and budget, and title slots. |
+| `test_library_survey.py` | The library survey: gap parsing, the taint marks and limit, the refusals by the evidence tools, and an opt-in run of a homebrew program. |
 | `test_matrix_disposition.py` | Guard the evidence-matrix disposition field against becoming uninformative. |
 | `test_matrix_report.py` | Generate a conservative, machine-readable unittest evidence matrix. |
 | `test_parse_fuzz.py` | Seeded, deterministic mutation fuzzing over the public offline parsers. |
 | `test_padscript_from_log.py` | Controller log to pad script conversion: press widths, mask-change spans and stick columns. |
 | `test_perf_summary_diff.py` | Performance summary comparison within a tolerance. |
 | `test_perf_attribution.py` | Synthetic regressions for the present-cadence and cost attribution report, including source pins on the emitter formats. |
+| `test_present_pacing.py` | The player's present pacing under a synthetic producer: update rate and worst gap for producers at 59.94 Hz, 60.000 Hz and 144 Hz, a late frame, a long stall, and 1 ms and 15.6 ms wakes. |
 | `test_lite_pause_pacing.py` | A Lite build's pause menu offers no Frame pacing row and keeps the output cap its profile fixes; a default build keeps the row. |
 | `test_pgf_writer.py` | PGF writer determinism and public-reader round trip over generated glyph sets. |
 | `test_pgf_validate_parity.py` | Field-by-field parity of the native PGF validator and its Python mirror on seeded images and mutations. |

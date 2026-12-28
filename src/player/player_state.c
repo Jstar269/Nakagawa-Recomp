@@ -195,16 +195,31 @@ static bool player_join_path(char *out, size_t out_size, const char *root,
 void player_app_note_library_load(PlayerApp *app, NkResult load_result) {
     if (!app) return;
     app->library_notice[0] = '\0';
-    if (load_result != NK_ERROR_NEWER_SCHEMA) return;
-    long version = app->library.newer_schema_version;
-    snprintf(app->library_notice, sizeof(app->library_notice),
-             "Your library was saved by a newer Nakagawa (format %ld; this one reads %d). "
-             "It is kept as it is: update Nakagawa to see your games.",
-             version > 999 ? 999L : version, NK_LIBRARY_SCHEMA_VERSION);
+    app->library_not_loaded = load_result != NK_OK;
+    if (!app->library_not_loaded) return;
+    if (load_result == NK_ERROR_NEWER_SCHEMA) {
+        long version = app->library.newer_schema_version;
+        snprintf(app->library_notice, sizeof(app->library_notice),
+                 "Your library was saved by a newer Nakagawa (format %ld; this one reads %d). "
+                 "It is kept as it is: update Nakagawa to see your games.",
+                 version > 999 ? 999L : version, NK_LIBRARY_SCHEMA_VERSION);
+    } else {
+        snprintf(app->library_notice, sizeof(app->library_notice), "%s",
+                 NK_UI_STR(ADAPTER_LIBRARY_NOT_READ));
+    }
     printf("[PLAYER] %s\n", app->library_notice);
 }
 
 static bool player_saves_recover(char *error, size_t error_size);
+static void player_rebuild_queue_await_games(PlayerApp *app);
+static void player_rebuild_queue_images_are_back(PlayerApp *app);
+static void player_rebuild_queue_game_is_back(PlayerApp *app, const char *disc_id,
+                                              const char *iso_path);
+static bool player_path_within(const char *path, const char *root);
+
+static void player_factory_reset_note_left(PlayerApp *app);
+
+static void player_factory_reset_note_left(PlayerApp *app);
 
 void player_app_init(PlayerApp *app) {
     if (!app) return;
@@ -238,8 +253,9 @@ void player_app_init(PlayerApp *app) {
     }
 
     (void)player_saves_recover(NULL, 0u);
-    /* Told once at start: a game whose old folder an older Nakagawa saved to after the move. */
-    player_app_check_older_saves(app, true);
+    player_factory_reset_note_left(app);
+    /* Old folders an older Nakagawa saved to after the move are looked for once the window
+       shows (player_ui_nk_update_older_saves, #5919). */
 
     /* Initialize controller input settings (#357) */
     input_settings_init(&app->input_settings);
@@ -534,6 +550,43 @@ NkRuntimePackageStatus player_runtime_package_status_check(
 ) {
     return nk_launch_validate_runtime_package_for_launch(
         user_data_root, game, sources, info, reason, reason_size);
+}
+
+void player_online_package_facts_read(const char *user_data_root, const GameRecord *game,
+                                      bool selected_ok, const NkRuntimePackageInfo *info,
+                                      PlayerOnlinePackageFacts *out) {
+    if (!out || !game) return;
+    if (info) out->selected_ad_hoc = selected_ok && info->ad_hoc_play;
+    if (!game->enhancement_package_id[0]) {
+        out->original_available = selected_ok;
+        out->original_ad_hoc = out->selected_ad_hoc;
+        out->original_identity[0] = '\0';
+        return;
+    }
+    GameRecord original = *game;
+    original.enhancement_package_id[0] = '\0';
+    original.enhancement_hook_only = false;
+    char identity[sizeof(out->original_identity)] = "";
+    if (user_data_root && nk_launch_runtime_package_cache_identity_for_launch(
+                              user_data_root, &original, NULL, identity) &&
+        identity[0] && strcmp(identity, out->original_identity) == 0) return;
+    out->original_available = false;
+    out->original_ad_hoc = false;
+    snprintf(out->original_identity, sizeof(out->original_identity), "%s", identity);
+    if (!user_data_root) return;
+    NkRuntimePackageInfo stock;
+    memset(&stock, 0, sizeof(stock));
+    char reason[1024] = "";
+    if (player_runtime_package_status_check(user_data_root, &original, NULL, &stock, reason,
+                                            sizeof(reason)) != NK_RUNTIME_PACKAGE_OK) return;
+    out->original_available = true;
+    out->original_ad_hoc = stock.ad_hoc_play;
+}
+
+void player_app_runtime_package_cache_set_online(PlayerApp *app, int game_index,
+                                                 const PlayerOnlinePackageFacts *facts) {
+    if (!app || !facts || game_index < 0 || game_index >= app->game_count) return;
+    app->runtime_package_cache[game_index].online = *facts;
 }
 
 /* The report's Runtime source line for a package's record (#2875): "" when the package
@@ -968,24 +1021,66 @@ static bool player_display_home_matches(const char *at, const char *home, size_t
            next == ')' || next == ']' || next == ',';
 }
 
+/* The profile folder as given and as nk_platform_real_path resolves it, each with its length
+   without trailing separators; a length of 0 is a spelling not to look for. */
+typedef struct {
+    const char *text[2];
+    size_t length[2];
+} PlayerHomeSpellings;
+
+/* A profile folder can lie behind a link (/home itself is one on some Linux systems), or be given
+   by a short 8.3 name on Windows; a path that was resolved then starts with another spelling of it.
+   This runs for every text drawn and logged, so the folder is resolved only when it is not the one
+   this thread resolved last: once per run. Fewer than three characters is a root ("/", "C:") or too
+   short to tell from other text, as in the report ZIP (_path_regex). `home` must outlive the result. */
+static PlayerHomeSpellings player_home_spellings(const char *home) {
+    static _Thread_local char s_home[MAX_PATH_LEN];
+    static _Thread_local char s_real[MAX_PATH_LEN];
+    PlayerHomeSpellings found = {{home, s_real}, {0u, 0u}};
+    if (!home || !home[0]) return found;
+    if (strcmp(home, s_home) != 0) {
+        size_t size = strlen(home) + 1u;
+        s_real[0] = '\0';
+        s_home[0] = '\0';
+        if (size <= sizeof(s_home)) {
+            memcpy(s_home, home, size);
+            if (!nk_platform_path_is_absolute(home) ||
+                !nk_platform_real_path(home, s_real, sizeof(s_real))) s_real[0] = '\0';
+        }
+    }
+    for (size_t i = 0; i < 2u; ++i) {
+        size_t length = player_display_home_length(found.text[i]);
+        found.length[i] = length < 3u ? 0u : length;
+    }
+    return found;
+}
+
+/* The length of the profile folder at `at`, in the longer spelling that matches; 0 for none. */
+static size_t player_display_home_at(const char *at, const PlayerHomeSpellings *home) {
+    size_t longest = 0;
+    for (size_t i = 0; i < 2u; ++i) {
+        if (home->length[i] > longest &&
+            player_display_home_matches(at, home->text[i], home->length[i]))
+            longest = home->length[i];
+    }
+    return longest;
+}
+
 size_t player_display_text_with_home(const char *in, const char *home,
                                      char *out, size_t out_size) {
     if (!out || out_size == 0) return 0;
     out[0] = '\0';
     if (!in) return 0;
-    size_t home_len = home ? player_display_home_length(home) : 0;
+    const PlayerHomeSpellings spellings = player_home_spellings(home);
     size_t used = 0;
     const char *p = in;
     while (*p) {
-        bool hit = false;
+        /* A match must start a path component, not continue a name. */
+        bool at_boundary = p == in ||
+            !(isalnum((unsigned char)p[-1]) || p[-1] == '_' ||
+              p[-1] == '.' || p[-1] == '-');
+        size_t home_len = at_boundary ? player_display_home_at(p, &spellings) : 0u;
         if (home_len > 0) {
-            /* A match must start a path component, not continue a name. */
-            bool at_boundary = p == in ||
-                !(isalnum((unsigned char)p[-1]) || p[-1] == '_' ||
-                  p[-1] == '.' || p[-1] == '-');
-            hit = at_boundary && player_display_home_matches(p, home, home_len);
-        }
-        if (hit) {
             if (used + 2 > out_size) break;
             out[used++] = '~';
             p += home_len;
@@ -1033,6 +1128,31 @@ static void player_library_restore(NkLibrary *lib, const NkLibrary *before) {
     lib->newer_schema_version = newer_schema_version;
 }
 
+static uint64_t player_rebuild_image_key(const char *iso_path);
+static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game,
+                                            uint64_t old_image);
+
+/* The library took the file of `game` for the image whose record named another file before
+   (old_image, the key of that file, as for the queue): the same image, moved. What names that
+   image by its file follows it: the open card's Restart game, Play anyway or Try again, and
+   the build that waits for the build tools. This is the only way they come to name another
+   file; without it a card or a wait whose image left the library finds no game
+   (player_app_find_named_game). */
+static void player_named_image_moved(PlayerApp *app, const GameRecord *game, uint64_t old_image) {
+    if (!old_image) return;
+    ErrorState *error = &app->last_error;
+    if (error->subject_iso_path[0] && strcmp(error->subject_disc_id, game->disc_id) == 0 &&
+        player_rebuild_image_key(error->subject_iso_path) == old_image) {
+        snprintf(error->subject_iso_path, sizeof(error->subject_iso_path), "%s", game->iso_path);
+    }
+    if (app->prerequisites.iso_path[0] &&
+        strcmp(app->prerequisites.disc_id, game->disc_id) == 0 &&
+        player_rebuild_image_key(app->prerequisites.iso_path) == old_image) {
+        snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s",
+                 game->iso_path);
+    }
+}
+
 bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
     if (!app || !game || game->disc_id[0] == '\0') return false;
     /* A sample is shown, never added to the user's library. */
@@ -1043,8 +1163,13 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
        of the same size) and must not lend it its staged files. */
     GameRecord merged = *game;
     const GameRecord *replaced = nk_library_find_replaced(&app->library, game);
+    const bool readded = replaced != NULL;   /* its card is still there: it isn't one come back */
     if (replaced) player_merge_readded_game(replaced, &merged);
+    const uint64_t old_image = replaced ? player_rebuild_image_key(replaced->iso_path) : 0u;
     game = &merged;
+    /* The replaced record may have been the last user of an imported copy. */
+    bool left_file = replaced && (strcmp(replaced->iso_path, game->iso_path) != 0 ||
+                                  strcmp(replaced->source_image_path, game->source_image_path) != 0);
 
     /* Both the insert and the write report their result: a rejected insert
        (the 64-entry limit) or an unwritable or full user-data directory must
@@ -1079,10 +1204,25 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
        not hashed yet (one added before this check existed), so the two cards
        get their tiers and a copy of the same image is found to be one. */
     if (save_res == NK_OK) {
+        /* The commit read the file again, so the library is what it holds now. */
+        player_rebuild_queue_images_are_back(app);
+        if (app->library_not_loaded) {
+            player_app_note_library_load(app, NK_OK);
+            player_rebuild_queue_await_games(app);
+            for (int i = 0; i < app->game_count; i++)
+                player_rebuild_queue_game_is_back(app, app->games[i].disc_id,
+                                                  app->games[i].iso_path);
+        } else if (!readded) {
+            player_rebuild_queue_game_is_back(app, game->disc_id, game->iso_path);
+        }
         if (player_app_content_import_matches(app, game->iso_path) ||
             player_app_content_import_matches(app, game->source_image_path)) {
             player_app_finish_content_import(app, true);
         }
+        player_named_image_moved(app, game, old_image);
+        player_rebuild_queue_disc_added(app, game, old_image);
+        if (left_file) app->imports_cleanup_due = true;
+        player_app_clean_imports(app);
         (void)player_app_disc_check_queue(app, game);
         for (int i = 0; i < app->library.count; i++) {
             const GameRecord *other = &app->library.entries[i];
@@ -1247,9 +1387,53 @@ int player_app_find_built_game(const PlayerApp *app, const char *disc_id,
     return index;
 }
 
+bool player_app_game_is_starting(const PlayerApp *app, int index) {
+    if (!app || index < 0 || index >= app->game_count || !app->games[index].disc_id[0]) return false;
+    if (player_app_online_start_waiting(app) && app->request_launch_index == index) return true;
+    /* The disc ID first: the search for the image is only for the cards that have it. */
+    const char *disc_id = app->games[index].disc_id;
+    if (app->launch_pending && strcmp(app->launch_pending_disc_id, disc_id) == 0 &&
+        player_app_find_built_game(app, disc_id, app->launch_pending_iso_path) == index) return true;
+    /* A game stopped before its window was up is no longer starting: it runs until its program
+       has ended (player_app_game_stopping). */
+    return app->is_game_running && !app->child_window_ready && app->game_stop == PLAYER_GAME_STOP_NONE &&
+           strcmp(app->launch_session.disc_id, disc_id) == 0 &&
+           player_app_find_built_game(app, disc_id, app->running_iso_path) == index;
+}
+
+bool player_app_game_is_running(const PlayerApp *app, int index) {
+    if (!app || index < 0 || index >= app->game_count || !app->games[index].disc_id[0]) return false;
+    const char *disc_id = app->games[index].disc_id;
+    return app->is_game_running && strcmp(app->launch_session.disc_id, disc_id) == 0 &&
+           !player_app_game_is_starting(app, index) &&
+           player_app_find_built_game(app, disc_id, app->running_iso_path) == index;
+}
+
+bool player_app_other_image_is_live(const PlayerApp *app, int index) {
+    if (!app || index < 0 || index >= app->game_count || !app->games[index].disc_id[0] ||
+        (!app->is_game_running && !app->launch_pending)) return false;
+    const char *disc_id = app->games[index].disc_id;
+    return ((app->launch_pending && strcmp(app->launch_pending_disc_id, disc_id) == 0) ||
+            (app->is_game_running && strcmp(app->launch_session.disc_id, disc_id) == 0)) &&
+           !player_app_game_is_starting(app, index) && !player_app_game_is_running(app, index);
+}
+
+/* The card of an image that was named when a choice was offered for it: an error card's
+   Restart game, Play anyway or Try again, and the build that waits for the build tools. It
+   is the card with that file and no other: the one card left with the disc ID can be another
+   image (a game beside its translation), and would be started or built with what was chosen
+   for the first. A file that moved is found again once the library has taken the new file
+   for the same image (player_named_image_moved). A name without a file is the one card with
+   the disc ID. */
+static int player_app_find_named_game(const PlayerApp *app, const char *disc_id,
+                                      const char *iso_path) {
+    if (iso_path[0]) return player_app_find_game_by_image(app, disc_id, iso_path);
+    return player_app_find_built_game(app, disc_id, iso_path);
+}
+
 int player_app_error_subject_index(const PlayerApp *app, const ErrorState *error) {
     if (!app || !error || !error->subject_disc_id[0]) return -1;
-    return player_app_find_built_game(app, error->subject_disc_id, error->subject_iso_path);
+    return player_app_find_named_game(app, error->subject_disc_id, error->subject_iso_path);
 }
 
 int player_app_find_package_card(const PlayerApp *app, const GameRecord *game) {
@@ -1308,7 +1492,9 @@ bool player_app_disc_check_take(PlayerApp *app, PlayerDiscCheckItem *out,
     if (!app || !out) return false;
     PlayerDiscCheckState *check = &app->disc_check;
     if (check->running || check->count == 0) return false;
-    if (app->is_game_running || app->launch_pending || app->build_session.is_building) {
+    if (app->is_game_running || app->launch_pending || app->build_session.is_building ||
+        app->removal.running || app->android_file.busy ||
+        app->save_copy.state != PLAYER_SAVE_COPY_IDLE) {
         return false;
     }
     *out = check->queue[0];
@@ -1340,15 +1526,20 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
     /* The same image may have a record of another file (it moved, then was
        added again): that record now names this file, so it keeps what a
        re-added disc keeps. */
+    uint64_t old_image = 0u;
     const GameRecord *same = nk_library_find_by_key(&app->library, updated.disc_id,
                                                     updated.content_sha1);
-    if (same && strcmp(same->iso_path, updated.iso_path) != 0) {
+    bool merges = same && strcmp(same->iso_path, updated.iso_path) != 0;
+    if (merges) {
         (void)player_merge_readded_game(same, &updated);
+        old_image = player_rebuild_image_key(same->iso_path);
     }
     NkResult res = nk_library_add_or_update(&app->library, &updated);
     /* Under the library lock, from what the file holds now (#1768). */
     if (res == NK_OK) res = nk_library_commit_entry(&app->library, &updated, NULL);
     player_app_sync_library(app);
+    player_named_image_moved(app, &updated, old_image);
+    if (old_image) player_rebuild_queue_disc_added(app, &updated, old_image);
     if (res != NK_OK) {
         player_dev_log_add(app, "disc check", "%s: the result could not be saved to the library",
                            item->disc_id);
@@ -1356,6 +1547,7 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
                  "A disc check could not be saved");
         return;
     }
+    if (merges) app->imports_cleanup_due = true; /* the record's earlier file */
     /* The card's label, not the stored name: MODIFIED would call a store copy modified. */
     const char *label = player_disc_tier_badge(updated.disc_verification);
     player_dev_log_add(app, "disc check", "%s: %s", item->disc_id,
@@ -1417,6 +1609,7 @@ void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *resu
     } else if (!cancelled) {
         snprintf(check->note, sizeof(check->note), "A disc image could not be checked");
     }
+    player_app_clean_imports(app);
 }
 
 void player_app_disc_check_cancel(PlayerApp *app) {
@@ -1524,6 +1717,10 @@ static const char *const k_part_shadow_words[] = {"soft", "off"};
 static const char *const k_part_peak_words[] = {"limit", "off"};
 static const char *const k_part_upscale_labels[] = {"FSR 1", "Off"};
 static const char *const k_part_upscale_words[] = {"fsr1", "off"};
+static const int k_part_movie_values[] = {NK_MOVIE_UPSCALE_ANIME4K, NK_MOVIE_UPSCALE_FSR1,
+                                          NK_MOVIE_UPSCALE_OFF};
+static const char *const k_part_movie_labels[] = {"Anime4K", "FSR 1", "Off"};
+static const char *const k_part_movie_words[] = {"anime4k", "fsr1", "off"};
 static const int k_part_texscale_values[] = {2, 3, 4, 5, 6, 0};
 static const char *const k_part_texscale_labels[] = {"2x", "3x", "4x", "5x", "6x", "Off"};
 static const char *const k_part_texscale_words[] = {"2", "3", "4", "5", "6", "off"};
@@ -1653,6 +1850,17 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* Presentation speed (#2579, contract 10.15): the guest's clock keeps its own time. */
     {"ffspeed", NK_UI_STR(ADAPTER_FAST_FORWARD_SPEED), NK_UI_STR(ADAPTER_FAST_FORWARD_DESCRIPTION),
      6, k_part_ffspeed_values, k_part_ffspeed_labels, k_part_ffspeed_words, 0, false},
+    /* A guest-visible item (contract 10.13 and 11.3.5): every present commits the frame, rebuilt glyphs
+       included, to guest VRAM. Off by default and in no preset until its "nothing worse" runs exist
+       (11.2 item 4), with its own off switch in the library and each title (item 2). The sentence says
+       what it needs (a render scale of 2x to 4x) and the soft art the rebuild can get wrong. */
+    {"glyphs", "Sharp game text",
+     "Sharper text when the render scale is above 1x. Some soft shapes may get double edges.",
+     2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
+    /* Presentation only (contract section 2.2): the window and its recording, never the guest. */
+    {"movie", "Sharper movies",
+     "Uses Anime4K or FSR 1 to make movies sharper.",
+     3, k_part_movie_values, k_part_movie_labels, k_part_movie_words, NK_MOVIE_UPSCALE_OFF, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -1662,7 +1870,8 @@ const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
 /* The Experimental parts (#5067): their rows carry the "Experimental" tag beside the name. A new
    Experimental part is added here, not named in its row's name or sentence. */
 bool player_enhanced_part_experimental(int part) {
-    return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
+    return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
+           part == PLAYER_PART_GLYPHS || part == PLAYER_PART_MOVIE;
 }
 
 /* The index of `value` in the part's list, or -1. */
@@ -1764,6 +1973,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->achievements_enabled = false;
     settings->download_cover_art = false;
     settings->cheats = false;
+    settings->cheat_db_downloaded = false;
     settings->picker_folder[0] = '\0';
     settings->rebuild_prompt_version[0] = '\0';
     settings->developer_mode = false;
@@ -1771,10 +1981,14 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     snprintf(settings->online_play_server, sizeof(settings->online_play_server), "%s",
              NK_ADHOC_DEFAULT_SERVER);
     settings->online_play_consent[0] = '\0';
+    settings->online_play_update_check = false;
+    settings->online_play_consent_card = 0u;
     settings->online_play_port_offset = NK_RELAY_PORT_OFFSET;
+    settings->multiplayer_cross_play = true;
     settings->local_play = false;
     settings->local_play_address[0] = '\0';
     settings->local_play_consent[0] = '\0';
+    settings->local_play_consent_card = 0u;
     snprintf(settings->nickname, sizeof(settings->nickname), "%s", NK_NICKNAME_DEFAULT);
     settings->nickname_asked = false;
     /* Authentic until the player chooses Enhanced; the parts keep their values while it
@@ -2325,10 +2539,18 @@ static const char *player_settings_target(const PlayerApp *app, const char *file
     return resolved;
 }
 
-NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
-    if (!app) return NK_ERROR_GENERIC;
+/* A newer player wrote settings.json: it is kept, and settings_notice says so. */
+static void player_settings_note_newer(PlayerApp *app, int64_t version) {
+    app->settings_newer_schema = true;
+    snprintf(app->settings_notice, sizeof(app->settings_notice),
+             "Settings are from a newer Nakagawa (format %d); they are kept as they are, "
+             "and changes here are not saved.", (int)(version > 999 ? 999 : version));
+}
+
+static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
     app->settings_newer_schema = false;
     app->settings_unreadable = false;
+    app->settings_save_failed = false;
     int packs_dropped = 0;   /* "texture_packs" members not kept (texture_packs_read) */
     int font_notes_dropped = 0; /* "font_note_hidden" members not kept (font_note_hidden_read) */
 
@@ -2336,6 +2558,8 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     const char *target = player_settings_target(app, file_path, resolved_path,
                                                 sizeof(resolved_path));
     if (!target) {
+        /* No file to save to either: maybe_persist_settings has no path to try. */
+        app->settings_save_failed = true;
         player_app_settings_init_default(&app->settings);
         return NK_ERROR_IO;
     }
@@ -2423,10 +2647,7 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
            replace the file (nk_user_data_schema.h). */
         nk_json_free(root);
         player_app_settings_init_default(&app->settings);
-        app->settings_newer_schema = true;
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
-                 "Settings are from a newer Nakagawa (format %d); they are kept as they are, "
-                 "and changes here are not saved.", (int)(sv > 999 ? 999 : sv));
+        player_settings_note_newer(app, sv);
         return NK_ERROR_NEWER_SCHEMA;
     }
     if (!sv_node || !nk_json_get_int64(sv_node, &sv) || sv < 1) {
@@ -2531,13 +2752,15 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     /* network_mode is not read: "offline" is the only mode this build accepts, so
        any stored value, known or not, stays at the offline default. The online
        and developer switches are the user's choices, read as booleans; a value
-       of another type keeps the default (off). An "online_mode" that an older
-       file still holds is ignored: that setting was removed (#4834). */
+       of another type keeps the default (off; on for multiplayer_cross_play). An
+       "online_mode" that an older file still holds is ignored: that setting was
+       removed (#4834). */
     {
-        static const char *const keys[3] = {"online_news", "online_reports", "developer_mode"};
-        bool *fields[3] = {&app->settings.online_news, &app->settings.online_reports,
-                           &app->settings.developer_mode};
-        for (int k = 0; k < 3; ++k) {
+        static const char *const keys[4] = {"online_news", "online_reports", "developer_mode",
+                                             "multiplayer_cross_play"};
+        bool *fields[4] = {&app->settings.online_news, &app->settings.online_reports,
+                           &app->settings.developer_mode, &app->settings.multiplayer_cross_play};
+        for (int k = 0; k < 4; ++k) {
             NkJsonNode *node = nk_json_obj_get(root, keys[k]);
             bool value = false;
             if (node && nk_json_get_bool(node, &value)) *fields[k] = value;
@@ -2670,18 +2893,27 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         } else {
             app->settings.online_play_consent[0] = '\0';
         }
-        /* An answer to an older card (a file with no version is from before 2) did not agree to
-           what the card says now, so Online play reads as off until it is answered again. The
-           question stays in the file until the card was shown (online_play_ask_again). */
-        int64_t card = 0;
+        /* An answer to a card from before PLAYER_ONLINE_PLAY_CARD_OLDEST (a file with no version is
+           one) did not agree to what every login sends, so Online play reads as off until it is
+           answered again. An answer to a later one, v0.1.0's 2 say, keeps Online play on: what that
+           card did not name stays unsent (player_app_room_tag_allowed). Either way the next visit to
+           the page opens the card once. The question stays in the file until the card was shown
+           (online_play_ask_again); online_play_asked_card is the card it was last raised for. */
+        int64_t card = 0, asked = 0;
         bool ask_again = false;
         (void)nk_json_get_bool(nk_json_obj_get(root, "online_play_ask_again"), &ask_again);
         if (!nk_json_get_int64(nk_json_obj_get(root, "online_play_consent_card"), &card) ||
-            card < PLAYER_ONLINE_PLAY_CARD) {
+            card < PLAYER_ONLINE_PLAY_CARD_OLDEST) {
             if (player_app_online_play_consented(&app->settings)) ask_again = true;
             app->settings.online_play_consent[0] = '\0';
+        } else if (player_app_online_play_consented(&app->settings)) {
+            (void)nk_json_get_int64(nk_json_obj_get(root, "online_play_asked_card"), &asked);
+            if (card >= PLAYER_ONLINE_PLAY_CARD) ask_again = false;
+            else if (asked < PLAYER_ONLINE_PLAY_CARD) ask_again = true;
+            app->settings.online_play_consent_card = card < PLAYER_ONLINE_PLAY_CARD
+                                                         ? (uint32_t)card : PLAYER_ONLINE_PLAY_CARD;
         }
-        app->online_play_ask_again = ask_again && !player_app_online_play_consented(&app->settings);
+        app->online_play_ask_again = ask_again;
         if (app->settings.online_play && !player_app_online_play_consented(&app->settings)) {
             app->settings.online_play = false;
             app->settings.online_play_consent[0] = '\0';
@@ -2689,6 +2921,17 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
                                "online play read as off: the consent card was not answered for %s",
                                app->settings.online_play_server);
         }
+        /* A yes from before the card named the version check has no such key, or false. */
+        bool update_check = false;
+        app->settings.online_play_update_check =
+            app->settings.online_play &&
+            nk_json_get_bool(nk_json_obj_get(root, "online_play_update_check"), &update_check) &&
+            update_check;
+        bool update_question_asked = false;
+        app->settings.online_play_update_question_asked =
+            app->settings.online_play_update_check ||
+            (nk_json_get_bool(nk_json_obj_get(root, "online_play_update_question_asked"),
+                              &update_question_asked) && update_question_asked);
         NkJsonNode *offset_node = nk_json_obj_get(root, "online_play_port_offset");
         int64_t offset_val = 0;
         if (offset_node && nk_json_get_int64(offset_node, &offset_val) && offset_val >= 0 &&
@@ -2718,6 +2961,16 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         } else {
             app->settings.local_play_address[0] = '\0';
         }
+        /* v0.1.0 and before wrote no version: their card did not name the build ID. The room goes on
+           without it (player_app_room_tag_allowed). */
+        int64_t card = 0, asked = 0;
+        app->local_play_ask_again = false;
+        (void)nk_json_get_bool(nk_json_obj_get(root, "local_play_ask_again"), &app->local_play_ask_again);
+        (void)nk_json_get_int64(nk_json_obj_get(root, "local_play_asked_card"), &asked);
+        if (nk_json_get_int64(nk_json_obj_get(root, "local_play_consent_card"), &card) &&
+            card >= PLAYER_LOCAL_PLAY_CARD) {
+            app->settings.local_play_consent_card = PLAYER_LOCAL_PLAY_CARD;
+        }
         local_node = nk_json_obj_get(root, "local_play_consent");
         text = local_node ? nk_json_get_string(local_node) : NULL;
         if (text && player_local_play_address_problem(text, NULL) == NULL) {
@@ -2734,6 +2987,13 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
                                app->settings.online_play
                                    ? "Online play is on"
                                    : "the consent card was not answered for this address");
+        }
+        /* As Online play's question above: raised once for each new card, for a player who has it on. */
+        if (!player_app_local_play_consented(&app->settings) ||
+            app->settings.local_play_consent_card >= PLAYER_LOCAL_PLAY_CARD) {
+            app->local_play_ask_again = false;
+        } else if (asked < PLAYER_LOCAL_PLAY_CARD) {
+            app->local_play_ask_again = true;
         }
     }
 
@@ -2758,6 +3018,11 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     if (cheats_node && nk_json_get_bool(cheats_node, &cheats_val)) {
         app->settings.cheats = cheats_val;
     }
+    /* Only true counts: a file without the key, or an older version's, asks nothing (#4759). */
+    bool cheat_db_downloaded = false;
+    app->settings.cheat_db_downloaded =
+        nk_json_get_bool(nk_json_obj_get(root, "cheat_db_downloaded"), &cheat_db_downloaded) &&
+        cheat_db_downloaded;
 
     /* A folder that no longer fits is dropped, not cut short. */
     const char *picker_folder = nk_json_get_string(nk_json_obj_get(root, "picker_folder"));
@@ -2872,6 +3137,40 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     return NK_OK;
 }
 
+/* Go offline's file (#4959): "go-offline" beside the settings file, by its full path, which a game
+   with another working folder is given too. Neither the file nor its folder need exist. */
+static bool player_go_offline_path(const PlayerApp *app, char *out, size_t out_size) {
+    static const char name[] = "go-offline";
+    char folder[MAX_PATH_LEN];
+    size_t used = 0u;
+    if (!player_path_parent_folder(app->settings_path, folder, sizeof(folder)))
+        snprintf(folder, sizeof(folder), ".");   /* a bare file name */
+    if (!nk_platform_path_is_absolute(folder)) {
+        char absolute[MAX_PATH_LEN];
+        if (nk_platform_absolute_path(folder, absolute, sizeof(absolute)))
+            snprintf(folder, sizeof(folder), "%s", absolute);
+    }
+    used = strlen(folder);
+    if (used + 1u + sizeof(name) > out_size) return false;
+    memcpy(out, folder, used);
+    if (out[used - 1u] != '/' && out[used - 1u] != '\\') out[used++] = nk_platform_path_separator();
+    memcpy(out + used, name, sizeof(name));
+    return true;
+}
+
+NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
+    if (!app) return NK_ERROR_GENERIC;
+    const NkResult result = player_read_settings(app, file_path);
+    /* Before anything can connect: no feature starts until the settings are read. The switch has a
+       file of its own beside them, so neither a damaged settings file nor another launcher that
+       saves its older settings changes it. */
+    char offline_file[MAX_PATH_LEN + 16];
+    (void)nk_offline_use_file(app->settings_path[0] &&
+                                      player_go_offline_path(app, offline_file, sizeof(offline_file))
+                                  ? offline_file : NULL);
+    return result;
+}
+
 /* Writes `"key": "value",` with the value escaped for JSON, as the library
  * file does: a Windows folder is full of backslashes. */
 static void player_settings_write_string(FILE *f, const char *key, const char *value) {
@@ -2949,7 +3248,7 @@ void player_app_remember_picker_folder(PlayerApp *app, const char *picked, bool 
     if (!texpack_utf8_valid(folder)) return;
     if (strcmp(folder, app->settings.picker_folder) == 0) return;
     snprintf(app->settings.picker_folder, sizeof(app->settings.picker_folder), "%s", folder);
-    (void)player_app_save_settings(app, NULL);
+    (void)player_app_persist_settings(app);
 }
 
 NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
@@ -3024,13 +3323,28 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"online_play\": %s,\n", app->settings.online_play ? "true" : "false");
     player_settings_write_string(f, "online_play_server", app->settings.online_play_server);
     player_settings_write_string(f, "online_play_consent", app->settings.online_play_consent);
-    fprintf(f, "  \"online_play_consent_card\": %d,\n", PLAYER_ONLINE_PLAY_CARD);
+    /* The card the answer was given to; with no answer on file, the card there is. */
+    fprintf(f, "  \"online_play_consent_card\": %u,\n",
+            app->settings.online_play_consent[0] ? (unsigned)app->settings.online_play_consent_card
+                                                 : (unsigned)PLAYER_ONLINE_PLAY_CARD);
+    fprintf(f, "  \"online_play_asked_card\": %u,\n",
+            (unsigned)(app->online_play_ask_again ? app->settings.online_play_consent_card
+                                                  : PLAYER_ONLINE_PLAY_CARD));
     fprintf(f, "  \"online_play_ask_again\": %s,\n", app->online_play_ask_again ? "true" : "false");
+    fprintf(f, "  \"online_play_update_check\": %s,\n",
+            app->settings.online_play_update_check ? "true" : "false");
+    fprintf(f, "  \"online_play_update_question_asked\": %s,\n",
+            app->settings.online_play_update_question_asked ? "true" : "false");
     fprintf(f, "  \"online_play_port_offset\": %u,\n",
             (unsigned)app->settings.online_play_port_offset);
+    fprintf(f, "  \"multiplayer_cross_play\": %s,\n",
+            app->settings.multiplayer_cross_play ? "true" : "false");
     fprintf(f, "  \"local_play\": %s,\n", app->settings.local_play ? "true" : "false");
     player_settings_write_string(f, "local_play_address", app->settings.local_play_address);
     player_settings_write_string(f, "local_play_consent", app->settings.local_play_consent);
+    fprintf(f, "  \"local_play_consent_card\": %u,\n", (unsigned)app->settings.local_play_consent_card);
+    fprintf(f, "  \"local_play_asked_card\": %u,\n", (unsigned)PLAYER_LOCAL_PLAY_CARD);
+    fprintf(f, "  \"local_play_ask_again\": %s,\n", app->local_play_ask_again ? "true" : "false");
     play_settings_write(f, &app->settings);
     fprintf(f, "  \"reduce_motion\": %s,\n",
             app->settings.reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON ? "true" : "false");
@@ -3076,6 +3390,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"download_cover_art\": %s,\n",
             app->settings.download_cover_art ? "true" : "false");
     fprintf(f, "  \"cheats\": %s,\n", app->settings.cheats ? "true" : "false");
+    fprintf(f, "  \"cheat_db_downloaded\": %s,\n",
+            app->settings.cheat_db_downloaded ? "true" : "false");
     player_settings_write_string(f, "picker_folder", app->settings.picker_folder);
     player_settings_write_string(f, "rebuild_prompt_version",
                                  app->settings.rebuild_prompt_version);
@@ -3104,10 +3420,27 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     return NK_OK;
 }
 
-static void maybe_persist_settings(PlayerApp *app) {
-    if (app && app->settings_path[0]) {
-        player_app_save_settings(app, app->settings_path);
+NkResult player_app_persist_settings(PlayerApp *app) {
+    if (!app) return NK_ERROR_GENERIC;
+    NkResult saved = player_app_save_settings(app, NULL);
+    if (saved == NK_ERROR_NEWER_SCHEMA && !app->settings_newer_schema) {
+        /* A newer player wrote the file since this session read it: no free space and no
+           Done saves over it, so the notice is the one a start gives. */
+        char resolved[MAX_PATH_LEN];
+        const char *target = player_settings_target(app, NULL, resolved, sizeof(resolved));
+        player_settings_note_newer(
+            app, target ? nk_user_data_file_version(target, PLAYER_SETTINGS_MAX_BYTES) : 0);
     }
+    bool failed = saved != NK_OK && !app->settings_unreadable && !app->settings_newer_schema;
+    if (failed && !app->settings_save_failed) {
+        player_dev_log_add(app, "settings", "the settings could not be saved (%d)", (int)saved);
+    }
+    app->settings_save_failed = failed;
+    return saved;
+}
+
+static void maybe_persist_settings(PlayerApp *app) {
+    if (app && app->settings_path[0]) (void)player_app_persist_settings(app);
 }
 
 static void graphics_preset_row_edited(PlayerApp *app);
@@ -3181,9 +3514,9 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    badge, Finer patches (which changes GE timing, section 11.3.7), Short loads (which changes
    guest timing, section 11.3.10), the fast-forward speed (10.15), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
-   reach the guest and stay off by default, 11.3.3) or 32-bit depth (it reaches the guest and
-   stays off by default, 11.3.12): those stay the library's and each game's own
-   (sound covers Clean pitched sound and Unclipped sound, 10.22).
+   reach the guest and stay off by default, 11.3.3), 32-bit depth (it reaches the guest and
+   stays off by default, 11.3.12), Sharp game text (likewise, 11.3.5) or Sharper movies (its
+   look in games is not yet judged, 2.2): those stay the library's and each game's own (sound covers Clean pitched sound and Unclipped sound, 10.22).
    docs/PLAYER_UI_DESIGN.md lists the same values, and test_graphics_presets checks that every
    other part is -1, so a new part needs a choice. */
 #define PRESET_PART_LIST(X, text, upscale, twin)                                          \
@@ -3191,7 +3524,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
-    X(WIDE_SHAPE, -1) X(FF_SPEED, -1)
+    X(WIDE_SHAPE, -1) X(FF_SPEED, -1) X(GLYPHS, -1) X(MOVIE, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -3516,7 +3849,8 @@ void player_app_toggle_launcher_fullscreen(PlayerApp *app) {
 
 PlayerCloseDecision player_app_close_decision(const PlayerApp *app,
                                               bool user_confirmed) {
-    if (app && app->is_game_running && !user_confirmed) {
+    /* A game that was stopped and is still ending was answered for already. */
+    if (app && app->is_game_running && app->game_stop == PLAYER_GAME_STOP_NONE && !user_confirmed) {
         return PLAYER_CLOSE_CONFIRM_REQUIRED;
     }
     return PLAYER_CLOSE_QUIT;
@@ -3574,9 +3908,25 @@ bool player_app_boot_event_is_window_ready(const char *line) {
                     strstr(line, "BOOT_EVENT phase=first_frame") != NULL);
 }
 
+/* The game window's renderer (vulkan, gdi or offscreen) into out, which any other line leaves as
+   it is. */
+static void player_boot_event_renderer(const char *line, char *out, size_t out_size) {
+    static const char prefix[] = "BOOT_EVENT phase=window_ready backend=";
+    if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return;
+    const char *name = line + sizeof(prefix) - 1u;
+    size_t n = strcspn(name, " ");
+    if (n == 0 || n >= out_size) return;
+    memcpy(out, name, n);
+    out[n] = '\0';
+}
+
 static void player_read_boot_events(PlayerApp *app, bool live);
+static bool player_game_stop(PlayerApp *app, PlayerGameStop why, const char *details,
+                             uint64_t elapsed_ms, char *log_path, size_t log_size);
 static void player_drain_boot_events(PlayerApp *app);
 static void player_save_refusals_clear(PlayerApp *app);
+static void player_save_refused_notice_clear(PlayerApp *app);
+static void player_save_refused_settle(PlayerApp *app, const char *root, const char *name);
 
 static bool player_event_decimal(const char **cursor, const char *field) {
     size_t n = strlen(field);
@@ -3613,7 +3963,9 @@ bool player_app_local_play_hosting(const PlayerApp *app) {
 }
 
 bool player_app_child_window_ready(PlayerApp *app) {
-    if (!app || app->child_window_ready || !app->boot_event_file_path[0]) {
+    /* A stopped game's window is no longer waited for, and its late events raise no notice. */
+    if (!app || app->child_window_ready || !app->boot_event_file_path[0] ||
+        (app->is_game_running && app->game_stop != PLAYER_GAME_STOP_NONE)) {
         return app && app->child_window_ready;
     }
     /* The runtime's own output shares the session file and can come first, so
@@ -3643,6 +3995,109 @@ static bool player_session_has_boot_event(const char *path) {
     }
     fclose(events);
     return found;
+}
+
+/* ---- session recording (#4969) ----------------------------------------------------------- */
+
+static bool player_app_game_key(const PlayerApp *app, int index, char key[PLAYER_DISC_ID_KEY_LEN]) {
+    return app && index >= 0 && index < app->game_count && player_disc_id_key(app->games[index].disc_id, key);
+}
+
+bool player_app_record_next(const PlayerApp *app, int index) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    return player_app_game_key(app, index, key) && strcmp(app->record_next, key) == 0;
+}
+
+void player_app_set_record_next(PlayerApp *app, int index, bool on) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    if (!player_app_game_key(app, index, key) || app->is_game_running || app->launch_pending) return;
+    if (on) {
+        snprintf(app->record_next, sizeof(app->record_next), "%s", key);
+    } else if (strcmp(app->record_next, key) == 0) {
+        app->record_next[0] = '\0';
+    }
+}
+
+PlayerRecordingState player_app_recording_state(const PlayerApp *app, int index) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    return player_app_game_key(app, index, key) && strcmp(app->recording_disc, key) == 0
+        ? app->recording_state : PLAYER_RECORDING_NONE;
+}
+
+/* A new file in <logs>/recordings, named for the game and the time so none is replaced. False
+   with the folder in `folder` when it cannot be made or a name does not fit. */
+static bool player_recording_new_file(const char *key, char folder[NK_MAX_PATH], char path[NK_MAX_PATH]) {
+    char logs[NK_MAX_PATH], stamp[16], name[64];
+    folder[0] = path[0] = '\0';
+    if (!nk_platform_get_path(NK_PATH_LOGS, logs, sizeof(logs))) return false;
+    if (!player_join_path(folder, NK_MAX_PATH, logs, "recordings")) {
+        folder[0] = '\0';
+        return false;
+    }
+    player_app_save_stamp_now(stamp, sizeof(stamp));
+    snprintf(name, sizeof(name), "%s-%s.nkrec", key, stamp);
+    if (nk_platform_mkdir_p_private(folder) && nk_platform_dir_exists(folder) &&
+        player_join_path(path, NK_MAX_PATH, folder, name)) return true;
+    path[0] = '\0';
+    return false;
+}
+
+/* The recorded game has ended, however it did: read what its file holds. A whole recording's
+   last line is NKREC_END (src/rt/replay_checkpoint.h); one cut short has none. */
+static void player_recording_ended(PlayerApp *app) {
+    if (app->recording_state != PLAYER_RECORDING_RUNNING) return;
+    char tail[65];
+    size_t got = 0u;
+    app->recording_state = PLAYER_RECORDING_MISSING;
+    app->recording_bytes = 0u;
+    FILE *file = nk_fopen_utf8(app->recording_path, "rb");
+    if (file) {
+        int64_t size = nk_fseek64(file, 0, SEEK_END) == 0 ? nk_ftell64(file) : -1;
+        if (size > 0) {
+            app->recording_state = PLAYER_RECORDING_CUT_SHORT;
+            app->recording_bytes = (uint64_t)size;
+            int64_t from = size > 64 ? size - 64 : 0;
+            if (nk_fseek64(file, from, SEEK_SET) == 0) got = fread(tail, 1u, sizeof(tail) - 1u, file);
+        }
+        fclose(file);
+    }
+    tail[got] = '\0';
+    const char *end = strstr(tail, "\nNKREC_END frame=");
+    if (end && tail[got - 1u] == '\n') app->recording_state = PLAYER_RECORDING_WHOLE;
+    const char *name = strrchr(app->recording_path, nk_platform_path_separator());
+    name = name ? name + 1 : app->recording_path;
+    /* The developer log is in the problem report, so the report names the file; the file itself
+       is never put in it (tools/nk_core/report_bundle.py). */
+    player_dev_log_add(app, "runtime", "session recording %s: %s, %llu bytes", name,
+                       app->recording_state == PLAYER_RECORDING_WHOLE ? "whole"
+                       : app->recording_state == PLAYER_RECORDING_CUT_SHORT ? "cut short" : "not made",
+                       (unsigned long long)app->recording_bytes);
+}
+
+static bool player_read_semantic_stop(const char *path, char *boundary, size_t boundary_size,
+                                      unsigned int *issue);
+static void player_keep_startup_stop(PlayerApp *app);
+
+static bool player_game_stop_card_up(const PlayerApp *app) {
+    return app->active_view == VIEW_ERROR &&
+           strcmp(app->last_error.error_code, "GAME_STOP_FAILED") == 0;
+}
+
+/* A stopped game's end is still not seen: once PLAYER_GAME_STOP_OVERDUE_MS have passed since
+ * the first tick that saw it pending, the player is told, once. The game still counts as
+ * running, which keeps its saves and files closed to changes. */
+static void player_game_stop_watch(PlayerApp *app, uint64_t now_ms) {
+    if (app->game_stop_overdue) return;
+    if (app->game_stop_since_ms == 0u) app->game_stop_since_ms = now_ms ? now_ms : 1u;
+    if (now_ms < app->game_stop_since_ms ||
+        now_ms - app->game_stop_since_ms < PLAYER_GAME_STOP_OVERDUE_MS) return;
+    app->game_stop_overdue = true;
+    fprintf(stderr, "[PLAYER] GAME_STOP_FAILED: game process %d was not seen to end\n",
+            app->launch_session.process.process_id);
+    app->close_confirmation_pending = false;
+    player_app_set_error(app, "GAME_STOP_FAILED", NK_UI_STR(ERROR_GAME_STOP_FAILED_TITLE),
+                         NK_UI_STR(ERROR_GAME_STOP_FAILED_MESSAGE),
+                         NK_UI_STR(ERROR_BACK_TO_LIBRARY), VIEW_LIBRARY);
 }
 
 /* A running child that never writes a boot event never started: a process
@@ -3676,36 +4131,13 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     }
     if (elapsed_ms < PLAYER_GAME_START_TIMEOUT_MS) return false;
 
-    char disc_id[sizeof(app->last_error.subject_disc_id)];
-    snprintf(disc_id, sizeof(disc_id), "%s", app->launch_session.disc_id);
     player_dev_log_add(app, "runtime",
                        "no boot event from game process %d after %llu ms; stopping it",
                        app->launch_session.process.process_id,
                        (unsigned long long)elapsed_ms);
     printf("[PLAYER] Game process %d wrote no boot event in %llu ms; stopping it\n",
            app->launch_session.process.process_id, (unsigned long long)elapsed_ms);
-    nk_launch_stop(&app->launch_session);
-    player_drain_boot_events(app);
-    app->is_game_running = false;
-    app->close_confirmation_pending = false;
-    app->child_window_ready = false;
-    app->child_first_frame = false;
-    app->local_play_room_open = false;
-    char kept_log[NK_MAX_PATH] = "";
-    if (app->boot_event_file_path[0]) {
-        /* The run's output stays in the logs folder (#1303). */
-        if (nk_launch_keep_run_log(app->boot_event_file_path, disc_id,
-                                   kept_log, sizeof(kept_log))) {
-            player_dev_log_add(app, "runtime", "game output kept in %s", kept_log);
-            (void)nk_remove_utf8(app->boot_event_file_path);
-        } else {
-            player_dev_log_add(app, "runtime", "game output could not be kept in the logs folder");
-        }
-    }
-    player_app_set_game_stop_error(app, "RUNTIME_START_TIMEOUT", NULL, 0, 0, elapsed_ms,
-                                   disc_id,
-                                   kept_log[0] ? kept_log : app->boot_event_file_path);
-    return true;
+    return player_game_stop(app, PLAYER_GAME_STOP_START_TIMEOUT, NULL, elapsed_ms, NULL, 0);
 }
 
 bool player_window_fit_to_display(PlayerWindowRect requested,
@@ -3902,7 +4334,8 @@ bool player_app_launcher_game_music_on(const PlayerApp *app) {
 }
 
 bool player_app_cover_downloads_on(const PlayerApp *app) {
-    return app && app->settings.download_cover_art && !app->settings.performance_mode;
+    return app && app->settings.download_cover_art && !app->settings.performance_mode &&
+           !nk_offline();
 }
 
 void player_app_toggle_ui_sounds(PlayerApp *app) {
@@ -4359,6 +4792,8 @@ static void player_app_choose_package_variant(GameRecord *game,
                                               bool logic_60, bool cull);
 static void player_outdated_remove(PlayerApp *app, const char *disc_id);
 static int player_rebuild_active_index(const PlayerRebuildQueue *queue);
+static uint64_t player_rebuild_image_key(const char *iso_path);
+static int player_rebuild_entry_game(const PlayerApp *app, const PlayerRebuildEntry *entry);
 
 static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     GameRecord *game = &app->games[game_index];
@@ -4478,10 +4913,8 @@ void player_app_refresh_title_enhancements(PlayerApp *app) {
                                                                     : MAX_LIBRARY_GAMES);
 }
 
-/* After a change to what a title plays: read its package again (the title page is where a
-   user who just added or fixed it looks), re-select its variant, and have the other variant's
-   package checked. */
-static void player_app_title_play_changed(PlayerApp *app, int game_index) {
+/* player_app_title_play_changed for one card. */
+static void player_app_card_play_changed(PlayerApp *app, int game_index) {
     char user_root[NK_MAX_PATH];
     char shipped[NK_MAX_PATH];
     bool have_root = player_app_data_root(app, user_root, sizeof(user_root));
@@ -4494,6 +4927,20 @@ static void player_app_title_play_changed(PlayerApp *app, int game_index) {
                                 &app->title_enhancements[game_index], 1);
     player_app_select_package_variant(app, game_index);
     if (game_index == app->selected_game_index) app->request_package_status_retry = true;
+}
+
+/* After a change to what a title plays: read its package again (the title page is where a
+   user who just added or fixed it looks), re-select its variant, and have the other variant's
+   package checked. The choice is kept by disc ID, so every card with that disc ID (a retail
+   disc beside its fan translation) takes it at once (#5911). */
+static void player_app_title_play_changed(PlayerApp *app, int game_index) {
+    char key[PLAYER_DISC_ID_KEY_LEN], other[PLAYER_DISC_ID_KEY_LEN];
+    if (!player_disc_id_key(app->games[game_index].disc_id, key)) return;
+    for (int i = 0; i < app->game_count && i < MAX_LIBRARY_GAMES; i++) {
+        if (player_disc_id_key(app->games[i].disc_id, other) && strcmp(key, other) == 0) {
+            player_app_card_play_changed(app, i);
+        }
+    }
 }
 
 void player_app_set_title_60hz(PlayerApp *app, int game_index, bool on) {
@@ -4667,14 +5114,15 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
         return false;
     }
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
-        /* The upscaler travels as SR_PRESENT_UPSCALE (player_play_present_upscale), which the
-           launcher exports for every session; the runtime's SR_ACE line has no such key. Stick,
-           load, depth, ssaa, peak, texpack, pad, shadow, texscale, smart2d and cull come last, in
-           the Ace line's own order (src/rt/ace.c), whatever the enum's. */
-        if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
+        /* The upscalers travel as SR_PRESENT_UPSCALE and SR_MOVIE_UPSCALE (player_play_present_upscale,
+           player_play_movie_upscale), which the launcher exports for every session; the runtime's
+           SR_ACE line has no such key. Stick,
+           load, depth, ssaa, peak, glyphs, texpack, pad, shadow, texscale, smart2d and cull come
+           last, in the Ace line's own order (src/rt/ace.c), whatever the enum's. */
+        if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_MOVIE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
-            p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_CULL) continue;
+            p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_GLYPHS || p == PLAYER_PART_CULL) continue;
         /* The fast-forward speed travels as SR_FAST_FORWARD_SPEED (player_play_fast_forward_speed). */
         if (p == PLAYER_PART_FF_SPEED) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
@@ -4722,6 +5170,12 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
        writes it. */
     if (play->part[PLAYER_PART_PEAK] == 1) {
         if (!launch_line_append_on(out, cap, &used, PLAYER_PART_PEAK)) return false;
+    }
+    /* Sharp game text is an Enhanced part (contract 10.13, 11.3.5): a missing glyphs is off, so either
+       tier carries glyphs=on only when the part is on, after peak and before texpack, as ace_format
+       writes it. */
+    if (play->part[PLAYER_PART_GLYPHS] == 1) {
+        if (!launch_line_append_on(out, cap, &used, PLAYER_PART_GLYPHS)) return false;
     }
     /* The texture pack is an Enhanced part (contract 11.3.4): either tier carries texpack=on when
        it is on, after ssaa and before cull, as ace_format writes it. player_play_resolve leaves it
@@ -4775,6 +5229,10 @@ int player_play_present_upscale(const PlayerPlayResolved *play) {
                                                                      : NK_PRESENT_UPSCALE_OFF;
 }
 
+int player_play_movie_upscale(const PlayerPlayResolved *play) {
+    return play && play->on ? play->part[PLAYER_PART_MOVIE] : NK_MOVIE_UPSCALE_OFF;
+}
+
 int player_play_fast_forward_speed(const PlayerPlayResolved *play) {
     const int chosen = play && play->on ? play->part[PLAYER_PART_FF_SPEED] : 0;
     return chosen ? chosen : 3;
@@ -4800,6 +5258,8 @@ void player_play_config_session(const PlayerSettings *settings, const char *disc
     }
     /* Sharper enlarging (#2122): nk_launch exports it as SR_PRESENT_UPSCALE. */
     config->present_upscale = player_play_present_upscale(&play);
+    /* Sharper movies (#2111): SR_MOVIE_UPSCALE, by the same rule. */
+    config->movie_upscale = player_play_movie_upscale(&play);
     config->fast_forward_speed = player_play_fast_forward_speed(&play);
     /* The texture pack (11.3.4): its folder, which nk_launch exports as SR_TEX_REPLACE only while
        the line carries texpack=on. */
@@ -5425,6 +5885,23 @@ void player_app_close_achievements_sign_in(PlayerApp *app) {
     player_app_set_view(app, VIEW_ONLINE_SETTINGS);
 }
 
+bool player_app_ask_achievements_sign_out(PlayerApp *app, size_t unsent) {
+    if (!app || unsent == 0u) return false;
+    app->achievements_unsent = unsent;
+    app->achievements_sign_out_asked = true;
+    return true;
+}
+
+void player_app_refresh_achievements_sign_out(PlayerApp *app, size_t unsent) {
+    if (!app || !app->achievements_sign_out_asked) return;
+    app->achievements_unsent = unsent;
+    if (!app->achievements_signed_in) app->achievements_sign_out_asked = false;
+}
+
+void player_app_close_achievements_sign_out(PlayerApp *app) {
+    if (app) app->achievements_sign_out_asked = false;
+}
+
 /* Whether the game runs with its memory somewhere a PSP does not have it (#5659): its title file
    loads its image below PSP user memory, at the module's link addresses. It is the layout
    cheats_layout (src/rt/cheats.c) tells apart by the same limit, and the base read here is the one
@@ -5467,6 +5944,12 @@ bool player_app_achievements_unsupported(const PlayerApp *app, int game_index) {
            achievements_game_moved(&app->games[game_index]);
 }
 
+bool player_app_achievements_need_play(const PlayerApp *app, int game_index) {
+    return app && game_index >= 0 && game_index < app->game_count &&
+           app->achievements_store_available &&
+           !player_app_achievements_unsupported(app, game_index);
+}
+
 uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_ms) {
     if (failed_read_ms <= 1000u) return 0u;
     if (last_ms == 0u) return 30000u;
@@ -5478,6 +5961,23 @@ const char *player_launch_achievements_block(const PlayerLaunchWork *work) {
     return achievements_block_reason(achievements_game_moved(&work->game),
                                      work->settings.cheats || work->cheats_session,
                                      player_game_has_timing_package(&work->game));
+}
+
+void player_app_set_achievements_start_status(PlayerApp *app, const char *text) {
+    if (!app) return;
+    snprintf(app->achievements_start_status, sizeof(app->achievements_start_status), "%s",
+             text ? text : "");
+}
+
+const char *player_app_achievements_status_line(const PlayerApp *app) {
+    if (!app) return "";
+    return app->achievements_start_status[0] ? app->achievements_start_status
+                                             : app->achievements_status;
+}
+
+void player_app_achievements_start_over(PlayerApp *app) {
+    if (app && !app->is_game_running && !app->launch_pending)
+        player_app_set_achievements_start_status(app, NULL);
 }
 
 /* ---- RetroAchievements badge pictures (#1316) ------------------------------------------- */
@@ -5648,7 +6148,7 @@ bool player_app_discord_activity(const PlayerApp *app, NkDiscordActivity *out) {
 
 void player_app_discord_tick(PlayerApp *app, uint64_t now_ms) {
     if (!app) return;
-    if (!app->settings.discord_presence || !nk_discord_available()) {
+    if (nk_offline() || !app->settings.discord_presence || !nk_discord_available()) {
         player_app_discord_shutdown(app);
         return;
     }
@@ -5749,6 +6249,8 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     }
     app->settings.online_play = false;
     app->settings.online_play_consent[0] = '\0';
+    app->settings.online_play_update_check = false;
+    app->settings.online_play_update_question_asked = false;
     app->online_play_card_server[0] = '\0';
     if (player_game_has_settings(app) && app->running_online_play) {
         /* A game started without Online play never had a connection (#5920). */
@@ -5771,9 +6273,67 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     maybe_persist_settings(app);
 }
 
+/* Puts Go offline's file there, on the disk before this returns. The file being there is the
+   switch; its words are for someone who finds it. */
+static void player_write_go_offline(const char *file) {
+    char folder[MAX_PATH_LEN + 16];
+    if (!player_path_parent_folder(file, folder, sizeof(folder))) return;
+    if (!nk_platform_dir_exists(folder)) (void)nk_platform_mkdir_p(folder);
+    FILE *f = nk_platform_fopen_private(file, "wb");
+    if (!f) return;
+    (void)fputs("Go offline is on in Nakagawa. Without this file it is off.\n", f);
+    (void)nk_platform_sync_file(f);
+    (void)fclose(f);
+    (void)nk_platform_sync_dir(folder);
+}
+
+void player_app_set_go_offline(PlayerApp *app, bool on) {
+    if (!app) return;
+    const char *file = nk_offline_file();
+    if (file[0] && on) {
+        player_write_go_offline(file);
+    } else if (file[0] && !nk_platform_path_missing(file)) {
+        (void)nk_remove_utf8(file);
+    }
+    /* What the file says is what holds, here and in every other launcher and game. */
+    const bool now = nk_offline_look_now();
+    app->go_offline_wish = now == on ? PLAYER_OFFLINE_WISH_NONE
+                           : on      ? PLAYER_OFFLINE_WISH_ON : PLAYER_OFFLINE_WISH_OFF;
+    player_dev_log_add(app, "settings", "go offline %s%s", on ? "on" : "off",
+                       now == on ? "" : ": its file could not be changed");
+}
+
+void player_app_go_offline_changed(PlayerApp *app) {
+    if (!app || !nk_offline()) return;
+    /* A game whose launch has begun has the settings of that moment (player_game_has_settings). */
+    const bool online_game = app->is_game_running ? app->launch_session.config.online_play
+        : app->launch_pending && (player_app_online_play_consented(&app->settings) ||
+                                  player_app_local_play_consented(&app->settings));
+    if (!online_game) return;
+    /* The game finds the switch's own file. This one reaches it as well when the switch goes off
+       again before the game looked. */
+    (void)player_online_play_end_running(app);
+    snprintf(app->go_offline_game, sizeof(app->go_offline_game), "%s", app->boot_event_file_path);
+}
+
+const char *player_app_go_offline_text(const PlayerApp *app, NkHostKind host) {
+    if (!app) return NULL;
+    if (app->go_offline_wish != PLAYER_OFFLINE_WISH_NONE &&
+        nk_offline() != (app->go_offline_wish == PLAYER_OFFLINE_WISH_ON))
+        return app->go_offline_wish == PLAYER_OFFLINE_WISH_ON ? NK_UI_STR(SETTINGS_GO_OFFLINE_STILL_OFF)
+                                                              : NK_UI_STR(SETTINGS_GO_OFFLINE_STILL_ON);
+    /* Android stops a game that is not on screen, and this page can be another launcher's than the
+       one that started it. */
+    if (host == NK_HOST_ANDROID) return NK_UI_STR(SETTINGS_GO_OFFLINE_SENTENCE_ANDROID);
+    return player_game_has_settings(app) && app->go_offline_game[0] &&
+                   strcmp(app->go_offline_game, app->boot_event_file_path) == 0
+               ? NK_UI_STR(SETTINGS_GO_OFFLINE_GAME) : NULL;
+}
+
 bool player_app_online_counts_allowed(const PlayerApp *app) {
-    return app != NULL && app->online_play_list_downloadable &&
-           player_app_online_play_consented(&app->settings);
+    return app != NULL && !nk_offline() && app->online_play_list_downloadable &&
+           player_app_online_play_consented(&app->settings) &&
+           app->settings.online_play_consent_card >= PLAYER_ONLINE_PLAY_CARD;
 }
 
 bool player_app_online_play_ask_again(PlayerApp *app) {
@@ -5817,7 +6377,11 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
              app->online_play_card_server);
     snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
              app->online_play_card_server);
+    app->settings.online_play_consent_card = PLAYER_ONLINE_PLAY_CARD;
     app->settings.online_play = true;
+    /* The card names the check only where this build can make it. */
+    app->settings.online_play_update_check = app->update_check_available;
+    app->settings.online_play_update_question_asked = true;
     app->online_play_card_server[0] = '\0';
     snprintf(app->online_play_notice, sizeof(app->online_play_notice),
              player_game_has_settings(app)
@@ -5825,11 +6389,35 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
                  : "Online play is on with %s. It connects when a game uses "
                    "ad hoc play.",
              app->settings.online_play_server);
+    /* A server on the home network is behind the same permission as Local play (#5103). */
+    if (player_app_uses_local_network(&app->settings)) app->local_network_ask = true;
     player_dev_log_add(app, "settings", "online play on: TURN ON for %s",
                        app->settings.online_play_server);
     maybe_persist_settings(app);
+    if (app->online_start.phase == PLAYER_ONLINE_START_CARD) {
+        /* A launch opened the card: it goes on, with the check. */
+        app->online_start.phase = PLAYER_ONLINE_START_NONE;
+        player_app_set_view(app, VIEW_LIBRARY);
+        return true;
+    }
+    if (app->online_play_card_starts_game) {
+        /* Play online opened the card: back to the game's page, and the start goes on. A game
+           that left the library meanwhile starts nothing. */
+        const int index = player_app_resolve_game(app, &app->online_play_card_game);
+        player_app_set_view(app, VIEW_LIBRARY);
+        (void)player_app_play_online(app, index);
+        return true;
+    }
     player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
     return true;
+}
+
+void player_app_online_play_leave_servers(PlayerApp *app) {
+    if (!app) return;
+    if (!app->online_play_card_starts_game ||
+        !player_app_open_online_play_card(app, app->settings.online_play_server)) {
+        player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
+    }
 }
 
 void player_app_online_play_not_now(PlayerApp *app) {
@@ -5837,10 +6425,34 @@ void player_app_online_play_not_now(PlayerApp *app) {
     app->online_play_card_server[0] = '\0';
     player_dev_log_add(app, "settings", "%s consent card: NOT NOW",
                        app->local_play_card ? "local play" : "online play");
-    /* Back to the page whose switch opened the card. */
-    player_app_set_view(app, app->local_play_card ? VIEW_ONLINE_SETTINGS : VIEW_ONLINE_PLAY_SETTINGS);
+    if (app->online_start.phase == PLAYER_ONLINE_START_CARD) {
+        /* The launch card's NOT NOW preserves Online play and its server consent. It grants no
+           GitHub permission and the same launch does not ask this question again. */
+        const bool play_online = app->launch_online[0] != '\0';
+        app->settings.online_play_update_question_asked = true;
+        maybe_persist_settings(app);
+        if (play_online) player_app_discard_launch_request(app);
+        else app->online_start.phase = PLAYER_ONLINE_START_CLEARED;
+        player_app_set_view(app, VIEW_LIBRARY);
+        return;
+    }
+    /* Back to the page whose switch or button opened the card. */
+    player_app_set_view(app, app->local_play_card ? VIEW_ONLINE_SETTINGS
+                             : app->online_play_card_starts_game ? VIEW_LIBRARY
+                                                                 : VIEW_ONLINE_PLAY_SETTINGS);
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
+}
+
+void player_app_online_play_card_back(PlayerApp *app) {
+    if (!app) return;
+    if (app->online_start.phase != PLAYER_ONLINE_START_CARD) {
+        player_app_online_play_not_now(app);
+        return;
+    }
+    player_app_discard_launch_request(app);
+    app->online_play_card_server[0] = '\0';
+    player_app_set_view(app, VIEW_LIBRARY);
 }
 
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text) {
@@ -5863,6 +6475,14 @@ bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text) {
 refused:
     player_dev_log_add(app, "settings", "online play port offset refused: not 0 to 65535");
     return false;
+}
+
+void player_app_toggle_multiplayer_cross_play(PlayerApp *app) {
+    if (!app) return;
+    app->settings.multiplayer_cross_play = !app->settings.multiplayer_cross_play;
+    player_dev_log_add(app, "settings", "play with PSP and PPSSPP players: %s from the next game",
+                       app->settings.multiplayer_cross_play ? "on" : "off");
+    maybe_persist_settings(app);
 }
 
 /* Local play (#4085, Experimental): the same consent rule as Online play's, for an address
@@ -5900,6 +6520,37 @@ bool player_app_local_play_consented(const PlayerSettings *settings) {
            player_local_play_address_problem(settings->local_play_address, NULL) == NULL;
 }
 
+/* Whether `server` (host[:lobby[,data]]) is on the home network, as Android counts it for
+   ACCESS_LOCAL_NETWORK, as far as the text tells. Loopback is this device, never blocked. */
+static bool player_online_play_server_at_home(const char *server) {
+    static const char suffix[] = ".local";   /* mDNS names, RFC 6762 */
+    char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    uint32_t ip = 0u;
+    size_t len;
+    if (!nk_adhoc_relay_parse_server(server, host, sizeof(host), NULL, NULL)) return false;
+    if (nk_relay_parse_ipv4(host, &ip)) {
+        if ((ip >> 24) == 127u) return false;
+        return nk_relay_lan_join_ok(ip) || (ip >> 22) == (0x64400000u >> 22);   /* 100.64.0.0/10 */
+    }
+    len = strlen(host);
+    for (size_t i = 0u; i < len; ++i) host[i] = (char)tolower((unsigned char)host[i]);
+    if (strchr(host, '.') == NULL) return strcmp(host, "localhost") != 0;
+    return len >= sizeof(suffix) && strcmp(host + len - (sizeof(suffix) - 1u), suffix) == 0;
+}
+
+bool player_app_uses_local_network(const PlayerSettings *settings) {
+    return player_app_local_play_consented(settings) ||
+           (player_app_online_play_consented(settings) &&
+            player_online_play_server_at_home(settings->online_play_server));
+}
+
+bool player_app_room_tag_allowed(const PlayerSettings *settings) {
+    if (player_app_online_play_consented(settings))
+        return settings->online_play_consent_card >= PLAYER_ONLINE_PLAY_CARD_BUILD_ID;
+    return player_app_local_play_consented(settings) &&
+           settings->local_play_consent_card >= PLAYER_LOCAL_PLAY_CARD;
+}
+
 bool player_app_take_local_network_ask(PlayerApp *app) {
     if (!app || !app->local_network_ask) return false;
     app->local_network_ask = false;
@@ -5914,7 +6565,47 @@ const char *player_app_local_play_blocked_text(const PlayerApp *app) {
     return NK_UI_STR(SETTINGS_LOCAL_PLAY_NETWORK_REFUSED);
 }
 
+void player_app_check_local_play_address(PlayerApp *app) {
+    uint32_t ip = 0u;
+    unsigned prefix = 0u;
+    NkLanHostAddress other;
+    bool was_gone;
+    if (!app) return;
+    was_gone = app->local_play_address_gone;
+    /* A joining address has no prefix: it is another device's. With no address to host at, as with
+       Wi-Fi off, this one has not changed, and turning Local play off and on would find none. */
+    app->local_play_address_gone =
+        player_app_local_play_consented(&app->settings) &&
+        nk_relay_parse_ipv4_prefix(app->settings.local_play_address, &ip, &prefix) &&
+        nk_lan_host_address_missing(ip) && nk_lan_host_local_addresses(&other, 1u) != 0u;
+    if (app->local_play_address_gone && !was_gone) {
+        player_dev_log_add(app, "settings", "local play can't host: this device no longer has %s",
+                           app->settings.local_play_address);
+    }
+}
+
+const char *player_app_local_play_address_gone_text(const PlayerApp *app, bool settings_row) {
+    if (!app || !app->local_play_address_gone ||
+        !player_app_local_play_consented(&app->settings)) {
+        return NULL;
+    }
+    /* The row shows two lines, so its sentence is the shorter one. */
+    return settings_row ? NK_UI_STR(SETTINGS_LOCAL_PLAY_ADDRESS_GONE)
+                        : NK_UI_STR(TITLE_LOCAL_PLAY_ADDRESS_GONE);
+}
+
+const char *player_app_online_play_blocked_text(const PlayerApp *app) {
+    if (!app || !app->local_network_refused ||
+        !player_app_online_play_consented(&app->settings) ||
+        !player_online_play_server_at_home(app->settings.online_play_server)) {
+        return NULL;
+    }
+    return NK_UI_STR(SETTINGS_ONLINE_PLAY_NETWORK_REFUSED);
+}
+
 static void player_local_play_open_card(PlayerApp *app, const char *address) {
+    const bool asked = app->local_play_ask_again;
+    app->local_play_ask_again = false;   /* asked now: not again in a later session */
     app->local_play_card = true;
     app->online_play_card_server[0] = '\0';
     snprintf(app->local_play_card_address, sizeof(app->local_play_card_address), "%s",
@@ -5923,6 +6614,7 @@ static void player_local_play_open_card(PlayerApp *app, const char *address) {
                        app->local_play_card_address[0] ? app->local_play_card_address
                                                        : "no address");
     player_app_set_view(app, VIEW_ONLINE_PLAY_CARD);
+    if (asked) maybe_persist_settings(app);
 }
 
 bool player_app_local_play_card_host(PlayerApp *app) {
@@ -5998,6 +6690,7 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
     }
     app->settings.local_play = false;
     app->settings.local_play_consent[0] = '\0';
+    app->local_play_ask_again = false;
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
     if (player_game_has_settings(app) && app->running_local_play) {
@@ -6030,6 +6723,12 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
     maybe_persist_settings(app);
 }
 
+bool player_app_local_play_ask_again(PlayerApp *app) {
+    if (!app || !app->local_play_ask_again) return false;
+    player_app_set_local_play(app, true);   /* opens the card; Local play stays as it is */
+    return true;
+}
+
 bool player_app_local_play_turn_on(PlayerApp *app) {
     bool hosting = false;
     char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
@@ -6043,7 +6742,9 @@ bool player_app_local_play_turn_on(PlayerApp *app) {
              app->local_play_card_address);
     snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "%s",
              app->local_play_card_address);
+    app->settings.local_play_consent_card = PLAYER_LOCAL_PLAY_CARD;
     app->settings.local_play = true;
+    player_app_check_local_play_address(app);
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
     snprintf(shown, sizeof(shown), "%s", app->settings.local_play_address);
@@ -6079,19 +6780,95 @@ void player_app_set_developer_mode(PlayerApp *app, bool on) {
 
 /* ---- Developer log ---------------------------------------------------------------- */
 
-/* An account or machine name matches in any case, as in the report ZIP
-   (tools/nk_core/report_bundle.py, _name_regex; #5038). */
-static bool player_dev_log_char_eq(char a, char b) {
-    return tolower((unsigned char)a) == tolower((unsigned char)b);
+/* The length of a letter outside ASCII at `at`, as UTF-8 or as JSON escapes it ("\u00fc"), with
+   its code point in *cp; 0 for anything else. */
+static size_t player_redact_letter(const char *at, uint32_t *cp) {
+    const unsigned char *b = (const unsigned char *)at;
+    if (b[0] == '\\' && (b[1] == 'u' || b[1] == 'U')) {
+        uint32_t unit[2] = {0u, 0u};
+        size_t used = 0;
+        for (size_t i = 0; i < 2u; ++i) {
+            if (at[used] != '\\' || (at[used + 1u] != 'u' && at[used + 1u] != 'U')) break;
+            for (size_t k = 0; k < 4u; ++k) {
+                int c = tolower((unsigned char)at[used + 2u + k]);
+                if (!isxdigit(c)) return i == 0 ? 0u : 6u;
+                unit[i] = unit[i] * 16u + (uint32_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+            }
+            used += 6u;
+            if (i == 0) *cp = unit[0];
+            if (unit[0] < 0xD800u || unit[0] > 0xDBFFu) return used;
+        }
+        if (used == 12u && unit[1] >= 0xDC00u && unit[1] <= 0xDFFFu) {
+            *cp = 0x10000u + ((unit[0] - 0xD800u) << 10) + (unit[1] - 0xDC00u);
+            return used;
+        }
+        return 6u;
+    }
+    if (b[0] < 0x80u) return 0;
+    size_t len = b[0] >= 0xF0u ? 4u : b[0] >= 0xE0u ? 3u : b[0] >= 0xC0u ? 2u : 1u;
+    *cp = len == 1u ? 0x110000u + b[0] : (uint32_t)(b[0] & (0x7Fu >> len));
+    for (size_t i = 1; i < len; ++i) {
+        if ((b[i] & 0xC0u) != 0x80u) {
+            *cp = 0x110000u + b[0];
+            return 1u;
+        }
+        *cp = (*cp << 6) | (b[i] & 0x3Fu);
+    }
+    return len;
+}
+
+/* The small letter of a Latin, Greek or Cyrillic capital, else the letter itself. The C library's
+   own answer depends on the locale. */
+static uint32_t player_redact_small(uint32_t c) {
+    if ((c >= 0xC0u && c <= 0xDEu && c != 0xD7u) || (c >= 0x391u && c <= 0x3ABu) ||
+        (c >= 0x410u && c <= 0x42Fu)) return c + 0x20u;
+    if (c >= 0x400u && c <= 0x40Fu) return c + 0x50u;
+    if (c == 0x178u) return 0xFFu;
+    if ((c >= 0x139u && c <= 0x148u) || (c >= 0x179u && c <= 0x17Eu)) return c + (c & 1u);
+    if ((c >= 0x100u && c <= 0x177u && c != 0x130u && c != 0x131u && c != 0x138u) ||
+        (c >= 0x460u && c <= 0x481u) || (c >= 0x48Au && c <= 0x4BFu)) return c | 1u;
+    return c;
+}
+
+/* How much of the text at `at` is `needle`, 0 when it is not there. An account or machine name
+   matches in any case and as JSON escapes it, as in the report ZIP
+   (tools/nk_core/report_bundle.py, _literal; #5038, #5960). */
+static size_t player_redact_match(const char *at, const char *needle, size_t needle_len,
+                                  bool any_case) {
+    size_t n = 0;
+    for (size_t i = 0; i < needle_len;) {
+        uint32_t want = 0;
+        uint32_t have = 0;
+        size_t want_len = (unsigned char)needle[i] < 0x80u
+                              ? 0u : player_redact_letter(needle + i, &want);
+        if (want_len == 0) {
+            if (at[n] == '\0' || (at[n] != needle[i] &&
+                (!any_case || tolower((unsigned char)at[n]) != tolower((unsigned char)needle[i]))))
+                return 0;
+            ++n;
+            ++i;
+            continue;
+        }
+        size_t have_len = player_redact_letter(at + n, &have);
+        if (have_len == 0 || player_redact_small(have) != player_redact_small(want)) return 0;
+        n += have_len;
+        i += want_len;
+    }
+    return n;
 }
 
 static size_t player_dev_log_match(const char *at, const char *needle) {
-    size_t n = 0;
-    while (needle[n] != '\0') {
-        if (at[n] == '\0' || !player_dev_log_char_eq(at[n], needle[n])) return 0;
-        ++n;
-    }
-    return n;
+    return player_redact_match(at, needle, strlen(needle), true);
+}
+
+/* A log line can quote JSON. There an escape ("\n", "\u00fc") ends in a letter or a digit, which
+   is no part of the word at `at` (report_bundle._AFTER_ESCAPE). */
+static bool player_redact_after_escape(const char *start, const char *at) {
+    if (at - start >= 2 && at[-2] == '\\' && strchr("nrtbfNRTBF", at[-1]) != NULL) return true;
+    if (at - start < 6 || at[-6] != '\\' || (at[-5] != 'u' && at[-5] != 'U')) return false;
+    for (int i = -4; i < 0; ++i)
+        if (!isxdigit((unsigned char)at[i])) return false;
+    return true;
 }
 
 /* What continues a word around a name, as in the report ZIP's _name_regex (#5038): a letter
@@ -6099,6 +6876,12 @@ static size_t player_dev_log_match(const char *at, const char *needle) {
    "alice-pc" and "alice.iso" show the name. */
 static bool player_dev_log_word_char(char c, size_t name_len) {
     return isalnum((unsigned char)c) || (c == '_' && name_len >= 3u);
+}
+
+/* The name of name_len bytes at `at` continues a word that starts before it. */
+static bool player_redact_continues_word(const char *start, const char *at, size_t name_len) {
+    return at != start && player_dev_log_word_char(at[-1], name_len) &&
+           !player_redact_after_escape(start, at);
 }
 
 /* The name at `at` is the word inside one of the redaction's own markers, which stay as
@@ -6133,22 +6916,17 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
                            char *out, size_t out_size) {
     size_t used = 0;
     bool fits = true;
-    size_t profile_len = profile ? strlen(profile) : 0;
+    const PlayerHomeSpellings spellings = player_home_spellings(profile);
     size_t user_len = user ? strlen(user) : 0;
     const char *p = in ? in : "";
     bool audio = false;   /* past "audio: " on this line, before its first quote */
     if (!out || out_size == 0) return false;
-    /* A trailing separator on the profile path would stop a match at the end
-       of a line; trim it. */
-    while (profile_len > 0 && (profile[profile_len - 1] == '\\' || profile[profile_len - 1] == '/')) {
-        --profile_len;
-    }
     while (*p != '\0') {
         const char *put = NULL;
         size_t skip = 0;
-        if (*p == '\n') audio = false;
+        if (*p == '\n' || *p == '\r') audio = false;
         else if (strncmp(p, "audio: ", 7u) == 0 &&
-                 (p == (in ? in : "") || !player_dev_log_word_char(p[-1], 5u))) audio = true;
+                 !player_redact_continues_word(in ? in : "", p, 5u)) audio = true;
         if (audio && *p == '"') {
             put = player_redact_audio_device(p, &skip);
             audio = false;
@@ -6156,15 +6934,13 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
         /* The profile folder as whole path components only: a profile that is the start
            of another folder's name (a profile folder "Al" beside a folder "Alice") is not it
            (player_display_home_matches; audit 2026-11-17). */
-        if (put == NULL && profile_len >= 3 && player_display_home_matches(p, profile, profile_len)) {
-            skip = profile_len;
+        if (put == NULL && (skip = player_display_home_at(p, &spellings)) > 0)
             put = "%USERPROFILE%";
-        }
         /* A name of two letters or more is replaced as a whole word: text meant for a public
            report must not show it (AGENTS.md section 5). A single letter is left, so the
            words "a" and "I" stay. */
         if (put == NULL && user_len >= 2 &&
-            (p == (in ? in : "") || !player_dev_log_word_char(p[-1], user_len))) {
+            !player_redact_continues_word(in ? in : "", p, user_len)) {
             skip = player_dev_log_match(p, user);
             if (skip > 0 && !player_dev_log_word_char(p[skip], user_len) &&
                 !player_redact_in_marker(in ? in : "", p, skip)) {
@@ -6199,7 +6975,7 @@ static bool player_redact_whole_word(const char *in, const char *word, const cha
     if (!out || out_size == 0) return false;
     while (*p != '\0') {
         size_t skip = 0;
-        if (word_len >= 2 && (p == src || !player_dev_log_word_char(p[-1], word_len))) {
+        if (word_len >= 2 && !player_redact_continues_word(src, p, word_len)) {
             skip = player_dev_log_match(p, word);
             if (skip == 0 || player_dev_log_word_char(p[skip], word_len) ||
                 player_redact_in_marker(src, p, skip))
@@ -6238,19 +7014,38 @@ static void player_dev_log_identity(PlayerUserIdentity *identity, const char **p
     if (host) *host = identity->host[0] ? identity->host : NULL;
 }
 
+/* One finished line into the ring, the oldest out when it is full. */
+static void player_dev_log_put(PlayerApp *app, const char *text) {
+    size_t slot;
+    if (app->dev_log.head >= PLAYER_DEV_LOG_LINES || app->dev_log.count > PLAYER_DEV_LOG_LINES) {
+        app->dev_log.head = 0;
+        app->dev_log.count = 0;
+    }
+    if (app->dev_log.count < PLAYER_DEV_LOG_LINES) {
+        slot = (app->dev_log.head + app->dev_log.count) % PLAYER_DEV_LOG_LINES;
+        ++app->dev_log.count;
+    } else {
+        slot = app->dev_log.head;
+        app->dev_log.head = (app->dev_log.head + 1u) % PLAYER_DEV_LOG_LINES;
+    }
+    /* Truncate on a character boundary, never inside a UTF-8 sequence. */
+    size_t len = strlen(text);
+    if (len >= PLAYER_DEV_LOG_LINE_MAX) {
+        len = PLAYER_DEV_LOG_LINE_MAX - 1u;
+        while (len > 0 && ((unsigned char)text[len] & 0xC0u) == 0x80u) --len;
+    }
+    memcpy(app->dev_log.lines[slot], text, len);
+    app->dev_log.lines[slot][len] = 0;
+}
+
 void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...) {
     char raw[PLAYER_DEV_LOG_LINE_MAX * 2];
     char text[PLAYER_DEV_LOG_LINE_MAX * 2];
     const char *profile = NULL;
     const char *user = NULL;
-    size_t slot;
     int written;
     va_list args;
     if (!app || !fmt) return;
-    if (app->dev_log.head >= PLAYER_DEV_LOG_LINES || app->dev_log.count > PLAYER_DEV_LOG_LINES) {
-        app->dev_log.head = 0;
-        app->dev_log.count = 0;
-    }
     written = snprintf(raw, sizeof(raw), "[%s] ", source && source[0] ? source : "player");
     if (written < 0 || (size_t)written >= sizeof(raw)) return;
     va_start(args, fmt);
@@ -6262,23 +7057,7 @@ void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...
     PlayerUserIdentity identity;
     player_dev_log_identity(&identity, &profile, &user, NULL);
     (void)player_dev_log_redact(raw, profile, user, text, sizeof(text));
-    if (app->dev_log.count < PLAYER_DEV_LOG_LINES) {
-        slot = (app->dev_log.head + app->dev_log.count) % PLAYER_DEV_LOG_LINES;
-        ++app->dev_log.count;
-    } else {
-        slot = app->dev_log.head;
-        app->dev_log.head = (app->dev_log.head + 1u) % PLAYER_DEV_LOG_LINES;
-    }
-    {
-        /* Truncate on a character boundary, never inside a UTF-8 sequence. */
-        size_t len = strlen(text);
-        if (len >= PLAYER_DEV_LOG_LINE_MAX) {
-            len = PLAYER_DEV_LOG_LINE_MAX - 1u;
-            while (len > 0 && ((unsigned char)text[len] & 0xC0u) == 0x80u) --len;
-        }
-        memcpy(app->dev_log.lines[slot], text, len);
-        app->dev_log.lines[slot][len] = 0;
-    }
+    player_dev_log_put(app, text);
 }
 
 size_t player_dev_log_count(const PlayerApp *app) {
@@ -6384,6 +7163,7 @@ void player_app_adjust_launcher_music_volume(PlayerApp *app, int delta) {
 
 static bool player_library_uses_import(const PlayerApp *app, const char *path,
                                        const GameRecord *except) {
+    if (!path[0]) return false;
     for (int i = 0; i < app->library.count; ++i) {
         const NkGameEntry *entry = &app->library.entries[i];
         if (except && strcmp(except->disc_id, entry->disc_id) == 0 &&
@@ -6395,61 +7175,94 @@ static bool player_library_uses_import(const PlayerApp *app, const char *path,
 }
 
 static void player_remove_unused_import(PlayerApp *app, const char *path) {
-    if (!player_stage_path_is_imported_disc(path) || player_library_uses_import(app, path, NULL)) return;
+    if (player_library_uses_import(app, path, NULL) || !player_stage_path_is_imported_disc(path)) return;
     if (!player_stage_remove_imported_disc(path)) {
-        player_dev_log_add(app, "import", "The imported disc copy could not be deleted.");
+        app->imports_cleanup_due = true;
+        player_dev_log_add(app, "import", "The imported disc copy could not be deleted yet.");
     }
 }
 
-bool player_app_remove_game(PlayerApp *app, int game_index) {
-    if (!app || game_index < 0 || game_index >= app->game_count) return false;
-    const char *disc_id = app->games[game_index].disc_id;
-    if (!disc_id || disc_id[0] == '\0') return false;
-    if (player_game_is_showcase(&app->games[game_index])) return false;
+/* Whether a question, a queue or a conversion of this player still names the import at path, or
+   its library in memory does. */
+static bool player_import_wanted(void *ctx, const char *path) {
+    const PlayerApp *app = (const PlayerApp *)ctx;
+    const PlayerView view = app->active_view;
+    const bool asking = view == VIEW_SUPPORTED_TITLE || view == VIEW_EXPERIMENTAL_TITLE ||
+                        view == VIEW_UNSUPPORTED_TITLE ||
+                        (view == VIEW_SETUP_WIZARD && app->wizard.iso_selected);
+    if (player_app_content_import_matches(app, path) || player_library_uses_import(app, path, NULL) ||
+        (asking && (player_stage_same_import_path(path, app->inspecting_game.iso_path) ||
+                    player_stage_same_import_path(path, app->inspecting_game.source_image_path))) ||
+        (app->psn_conversion_active &&
+         player_stage_same_import_path(path, app->psn_package.pbp_path))) return true;
+    for (int i = 0; i < app->disc_check.count; i++) {
+        if (player_stage_same_import_path(path, app->disc_check.queue[i].iso_path)) return true;
+    }
+    return false;
+}
+
+void player_app_clean_imports(PlayerApp *app) {
+    if (!app || !app->imports_cleanup_due) return;
+    /* A game, a build or a disc copy may still read the file its record had before. */
+    if (app->is_game_running || app->launch_pending || app->build_session.is_building ||
+        app->wizard.is_extracting) return;
+    app->imports_cleanup_due = !player_stage_clean_unused_imports(app->library.library_path,
+                                                                 player_import_wanted, app);
+}
+
+/* Takes the game's own record out of the library, in memory and in the file, for the caller
+   to synchronise. False when the file did not take it: the library in memory is then as it was. */
+static bool player_library_drop_game(PlayerApp *app, const GameRecord *game) {
     /* The card's own image: two images can share a disc ID, and the disc ID
      * alone could take the other. Its hash names it when it has one, wherever
      * it is now; an unhashed card is named by its file (one file holds one
      * image), even beside another image not hashed yet. */
-    char sha1[sizeof(app->games[game_index].content_sha1)];
-    char iso[sizeof(app->games[game_index].iso_path)];
-    snprintf(sha1, sizeof(sha1), "%s", app->games[game_index].content_sha1);
-    snprintf(iso, sizeof(iso), "%s", app->games[game_index].iso_path);
-    char source[sizeof(app->games[game_index].source_image_path)];
-    snprintf(source, sizeof(source), "%s", app->games[game_index].source_image_path);
-    /* Delete only our import, and only after the library accepts removal. */
-    bool by_file = !sha1[0] && iso[0];
+    bool by_file = !game->content_sha1[0] && game->iso_path[0];
     /* As for an add: a removal the file did not take is undone in memory too,
        so the card stays while library.json keeps the title (audit 2026-11-17). */
     NkLibrary *before = (NkLibrary *)malloc(sizeof(*before));
     if (!before) return false;
     memcpy(before, &app->library, sizeof(*before));
-    NkResult removed = by_file ? nk_library_remove_by_file(&app->library, disc_id, iso)
-                               : nk_library_remove_by_key(&app->library, disc_id, sha1);
+    NkResult removed = by_file
+        ? nk_library_remove_by_file(&app->library, game->disc_id, game->iso_path)
+        : nk_library_remove_by_key(&app->library, game->disc_id, game->content_sha1);
     if (removed != NK_OK) {
         free(before);
         return false;
     }
     /* Under the library lock, from what the file holds now (#1768). */
     NkResult committed = by_file
-        ? nk_library_commit_remove_by_file(&app->library, disc_id, iso, NULL)
-        : nk_library_commit_remove_by_key(&app->library, disc_id, sha1, NULL);
-    if (committed != NK_OK) {
-        player_library_restore(&app->library, before);
-        free(before);
-        player_app_sync_library(app);
-        return false;
-    }
+        ? nk_library_commit_remove_by_file(&app->library, game->disc_id, game->iso_path, NULL)
+        : nk_library_commit_remove_by_key(&app->library, game->disc_id, game->content_sha1, NULL);
+    if (committed != NK_OK) player_library_restore(&app->library, before);
     free(before);
-    player_remove_unused_import(app, iso);
-    if (!player_stage_same_import_path(iso, source)) player_remove_unused_import(app, source);
+    return committed == NK_OK;
+}
+
+/* After a game left the library: the cards, and a selection that still names one. */
+static void player_app_sync_removed(PlayerApp *app) {
     player_app_sync_library(app);
     if (app->game_count <= 0) {
         app->selected_game_index = -1;
-    } else {
-        if (app->selected_game_index >= app->game_count) {
-            app->selected_game_index = app->game_count - 1;
-        }
+    } else if (app->selected_game_index >= app->game_count) {
+        app->selected_game_index = app->game_count - 1;
     }
+}
+
+bool player_app_remove_game(PlayerApp *app, int game_index) {
+    if (!app || game_index < 0 || game_index >= app->game_count) return false;
+    GameRecord game = app->games[game_index];
+    if (game.disc_id[0] == '\0') return false;
+    if (player_game_is_showcase(&game)) return false;
+    if (!player_library_drop_game(app, &game)) {
+        player_app_sync_library(app);
+        return false;
+    }
+    /* Delete only our import, and only after the library accepts removal. */
+    player_remove_unused_import(app, game.iso_path);
+    if (!player_stage_same_import_path(game.iso_path, game.source_image_path))
+        player_remove_unused_import(app, game.source_image_path);
+    player_app_sync_removed(app);
     return true;
 }
 
@@ -6479,15 +7292,37 @@ bool player_app_logs_dir(char *out, size_t out_size) {
     return nk_platform_get_path(NK_PATH_LOGS, out, out_size) && nk_platform_mkdir_p(out);
 }
 
+static const char s_removal_waits_for_copy[] = "Wait for the disc copy to finish first.";
+
 const char *player_app_removal_blocker(const PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return "The game is not in the library.";
     const GameRecord *game = &app->games[game_index];
     if (player_game_is_showcase(game)) return "Showcase demos come with Nakagawa and stay in the library.";
     if (!player_removal_disc_id_ok(game->disc_id)) return "This game's disc ID cannot name a folder.";
     if (app->is_game_running || app->launch_pending) return "Stop the game first.";
-    if (app->build_session.is_building) return "Wait for the package build to finish first.";
-    if (app->wizard.is_extracting) return "Wait for the disc copy to finish first.";
+    /* A picked disc's copy holds the imports lock until its page is left, and that page waits
+       for a removal's end: a removal waiting for the lock would never get it (#5531). */
+    if (app->wizard.is_extracting || app->disc_copy_running) return s_removal_waits_for_copy;
+    if (app->removal.running) return NK_UI_STR(REMOVE_OTHER_RUNNING);
+    /* Last: player_app_removal_offered tells the one reason that passes by itself. */
+    if (package_builder_is_alive(&app->build_session)) {
+        const char *stopping = player_app_build_stopping_text(app);
+        return stopping ? stopping : "Wait for the package build to finish first.";
+    }
     return NULL;
+}
+
+const char *player_app_build_stopping_text(const PlayerApp *app) {
+    if (!app || app->build_session.is_building || !package_builder_is_alive(&app->build_session))
+        return NULL;
+    return app->build_session.stop_overdue ? NK_UI_STR(BUILD_STOP_OVERDUE)
+                                           : NK_UI_STR(BUILD_STOPPING);
+}
+
+bool player_app_removal_offered(const PlayerApp *app, int game_index) {
+    const char *blocker = player_app_removal_blocker(app, game_index);
+    const char *stopping = player_app_build_stopping_text(app);
+    return !blocker || (stopping && strcmp(blocker, stopping) == 0);
 }
 
 /* Which opt-in group a removal path belongs to: none (it always goes), the saves, or the
@@ -6540,6 +7375,7 @@ static void player_removal_file(uint64_t bytes, uint32_t walks, bool every_name,
     /* Another name keeps the file (the user's own disc image, another game's
        build): deleting these folders frees nothing of it. */
     if (!every_name) return;
+    if (walks == 1u << PLAYER_REMOVAL_IMPORT_WALK) plan->imported_bytes += bytes;
     for (size_t i = 0; i < plan->path_count; ++i) {
         if ((walks & (1u << i)) &&
             (!owner || player_removal_rank(&plan->paths[i]) > player_removal_rank(owner)))
@@ -6548,21 +7384,65 @@ static void player_removal_file(uint64_t bytes, uint32_t walks, bool every_name,
     if (owner) owner->bytes += bytes;
 }
 
-_Static_assert(PLAYER_REMOVAL_PATH_CAP <= 32, "a tally walk is one bit of a 32-bit mask");
+_Static_assert(PLAYER_REMOVAL_PATH_CAP <= PLAYER_REMOVAL_IMPORT_WALK,
+               "the imported disc copies have a tally walk of their own");
+
+/* Adds one imported disc copy to the tally from the listing of its folder: a walk of the file
+   alone has no identity, so its hard links would each count as a file. */
+typedef struct {
+    NkTreeTally *tally;
+    const char *name;
+} PlayerRemovalImport;
+
+static bool player_removal_import_entry(const NkDirSizedEntry *entry, void *ctx) {
+    PlayerRemovalImport *import = (PlayerRemovalImport *)ctx;
+    NkTreeTally *tally = import->tally;
+    if (entry->kind != NK_DIR_ENTRY_FILE ||
+        nk_platform_compare_file_names(entry->name, import->name) != 0) return true;
+    NkTreeName *names = (NkTreeName *)realloc(tally->names, (tally->count + 1u) * sizeof(*names));
+    if (!names) return false;
+    tally->names = names;
+    tally->capacity = tally->count + 1u;
+    names[tally->count++] = (NkTreeName){entry->volume, entry->id_high, entry->id_low, entry->bytes,
+                                         entry->links, PLAYER_REMOVAL_IMPORT_WALK};
+    return false;
+}
+
+static bool player_removal_import_skipped(const char *name, void *ctx) {
+    (void)name;
+    (void)ctx;
+    return true;
+}
 
 /* What deleting each folder frees (#4557). The build shares a package's files with
    its cache entry by hard link, and the copied disc files hold the disc image as a
    hard link of the user's own, so each file counts once, and only when every name
-   it has is in the plan. A folder that cannot be read counts nothing. */
-static void player_removal_measure(PlayerRemovalPlan *plan) {
+   it has is in the plan. A folder that cannot be read counts nothing. An imported
+   disc copy always goes, so it has its own size unless a folder of the plan holds
+   the same file. */
+static void player_removal_measure(PlayerRemovalPlan *plan, bool (*stop)(void *ctx),
+                                   void *stop_ctx) {
     NkTreeTally tally;
     memset(&tally, 0, sizeof(tally));
     tally.want_links = true;
+    tally.stop = stop;
+    tally.stop_ctx = stop_ctx;
     for (size_t i = 0; i < plan->path_count; ++i) {
         const PlayerRemovalPath *entry = &plan->paths[i];
         (void)nk_platform_tree_tally(&tally, entry->path,
                                      entry->keep_child[0] ? entry->keep_child : NULL,
                                      (uint32_t)i);
+    }
+    for (size_t i = 0; i < sizeof(plan->imported_discs) / sizeof(plan->imported_discs[0]); ++i) {
+        char folder[NK_MAX_PATH];
+        const char *path = plan->imported_discs[i];
+        const char *name = path + strlen(path);
+        while (name > path && name[-1] != '/' && name[-1] != '\\') name--;
+        PlayerRemovalImport import = {&tally, name};
+        if (*name && player_path_parent_folder(path, folder, sizeof(folder))) {
+            (void)nk_platform_list_dir_sized(folder, player_removal_import_entry,
+                                             player_removal_import_skipped, &import);
+        }
     }
     nk_platform_tree_tally_files(&tally, player_removal_file, plan);
     nk_platform_tree_tally_free(&tally);
@@ -6573,6 +7453,9 @@ static void player_removal_measure(PlayerRemovalPlan *plan) {
         else plan->kind_bytes[entry->kind] += entry->bytes;
     }
 }
+
+static size_t player_list_save_units(const PlayerApp *app, int game_index, PlayerSaveUnit *out,
+                                     size_t cap, PlayerSaveUnitSummary *summary, bool sizes);
 
 /* Lists packages/ for one title's enhanced builds: the folders named prefix
    ("<DISC>-enhanced-") and a valid variant. */
@@ -6595,15 +7478,35 @@ static bool player_removal_variant_entry(const char *name, bool is_dir, void *ct
     return true;
 }
 
+/* The copies of a package that builds left in packages/ when they were stopped while moving
+   it into place (#5703): the folders named prefix (".<DISC>.staging-") and the eight characters
+   Python's tempfile.mkdtemp ends a name with, which is how the builder names each one
+   (tools/nk_cli.py). Any other folder that starts with the prefix is not the builder's: it
+   stays, with what is in it. A plan with no room for another leaves the rest, so they never
+   keep the game from being removed. */
+static bool player_removal_staging_entry(const char *name, bool is_dir, void *ctx) {
+    static const char made_of[] = "abcdefghijklmnopqrstuvwxyz0123456789_";
+    PlayerRemovalVariantScan *scan = (PlayerRemovalVariantScan *)ctx;
+    if (!is_dir || strncmp(name, scan->prefix, scan->prefix_length) != 0 ||
+        strlen(name + scan->prefix_length) != 8u ||
+        strspn(name + scan->prefix_length, made_of) != 8u) {
+        return true;
+    }
+    if (scan->plan->path_count >= PLAYER_REMOVAL_PATH_CAP) return false;
+    scan->ok = player_removal_add(scan->plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS,
+                                  NULL, scan->build_root, "packages", name, NULL) && scan->ok;
+    return true;
+}
+
 bool player_app_uses_portable_data(const PlayerApp *app) {
     return app != NULL && app->user_data_root[0] == '\0' && nk_portable_root_in_effect();
 }
 
-bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
+bool player_app_list_game_removal(const PlayerApp *app, int game_index,
                                   PlayerRemovalPlan *plan) {
     if (!plan) return false;
     memset(plan, 0, sizeof(*plan));
-    if (player_app_removal_blocker(app, game_index) != NULL) return false;
+    if (!player_app_removal_offered(app, game_index)) return false;
     const char *disc = app->games[game_index].disc_id;
     snprintf(plan->disc_id, sizeof(plan->disc_id), "%s", disc);
     const GameRecord *game = &app->games[game_index];
@@ -6643,6 +7546,16 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
             snprintf(record, sizeof(record), "%s.json", key);
             ok = player_removal_add(plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS, NULL,
                                     build_root, "imported-packages", record, NULL) && ok;
+        }
+        /* The record of the disc the packages were built from (#5902). It is deleted last, and
+           only when no package of the disc is left: nk_title_manifest_remove_unused_identity
+           has the rule. */
+        size_t listed = plan->path_count;
+        if (player_disc_id_key(disc, key)) {
+            ok = player_removal_add(plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS, NULL,
+                                    build_root, "title-input-identities", key,
+                                    "title-input-identity.json") && ok;
+            if (plan->path_count > listed) plan->paths[listed].input_record = true;
         }
         /* Every enhanced build of the title: the timing, culling and timing+culling
            variants, and one left from a package since removed or replaced. Each is a
@@ -6701,23 +7614,63 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                     data_root, "games", staging, "memstick") && ok;
         }
     }
+    bool record_missing = false;
     if (have_saves) {
         PlayerSaveUnitSummary units;
-        (void)player_app_list_save_units(app, game_index, NULL, 0u, &units);
+        (void)player_list_save_units(app, game_index, NULL, 0u, &units, false);
+        record_missing = units.record_missing;
         if (units.place == PLAYER_SAVES_SHARED_STICK) {
             /* On a READY shared stick (#2744) the old per-game folder is only read and stays;
                the saves that go are the game's own units on the stick. A stick whose units
                cannot be read offers none: its saves stay. */
             if (units.unit_count > 0u && !units.problem[0]) {
                 plan->has_saves = true;
-                plan->saves_bytes += units.own_bytes;
+                plan->saves_on_stick = true;
             }
         } else {
             ok = player_removal_add(plan, PLAYER_REMOVAL_EXTRACTED, PLAYER_REMOVAL_SAVES, NULL,
                                     saves_root, disc, NULL, NULL) && ok;
         }
     }
-    player_removal_measure(plan);
+    if (have_build) {
+        /* Last, so that every other folder has its place in the plan. */
+        char packages_dir[NK_MAX_PATH], folder[NK_MAX_DISC_ID_LEN];
+        PlayerRemovalVariantScan scan = {plan, build_root, "", 0u, true};
+        int n = snprintf(packages_dir, sizeof(packages_dir), "%s%cpackages", build_root,
+                         nk_platform_path_separator());
+        if (n > 0 && (size_t)n < sizeof(packages_dir) && nk_platform_dir_exists(packages_dir) &&
+            nk_title_manifest_package_dir_name(disc, NULL, folder, sizeof(folder))) {
+            snprintf(scan.prefix, sizeof(scan.prefix), ".%s.staging-", folder);
+            scan.prefix_length = strlen(scan.prefix);
+            ok = nk_platform_list_dir(packages_dir, player_removal_staging_entry, &scan) &&
+                 scan.ok && ok;
+        }
+    }
+    /* A stick without its record (#5943): a removal with saves is refused, so none is offered. */
+    if (record_missing) plan->has_saves = false;
+    return ok;
+}
+
+bool player_app_measure_game_removal(const PlayerApp *app, int game_index, PlayerRemovalPlan *plan,
+                                     bool (*stop)(void *ctx), void *stop_ctx) {
+    if (!app || !plan) return false;
+    /* An imported disc copy has a size also when the folders are another image's too. */
+    if (plan->path_count > 0u || plan->imported_discs[0][0] || plan->imported_discs[1][0])
+        player_removal_measure(plan, stop, stop_ctx);
+    if (stop && stop(stop_ctx)) return false;
+    if (plan->saves_on_stick) {
+        PlayerSaveUnitSummary units;
+        (void)player_app_list_save_units(app, game_index, NULL, 0u, &units);
+        plan->saves_bytes += units.own_bytes;
+    }
+    if (!plan->has_saves) plan->saves_bytes = 0u;
+    return !stop || !stop(stop_ctx);
+}
+
+bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
+                                  PlayerRemovalPlan *plan) {
+    bool ok = player_app_list_game_removal(app, game_index, plan);
+    if (plan) (void)player_app_measure_game_removal(app, game_index, plan, NULL, NULL);
     return ok;
 }
 
@@ -6785,25 +7738,77 @@ static PlayerLibraryFileImages player_library_file_other_image(const PlayerApp *
     return found;
 }
 
+/* Drops the own mapping of one game that is neither in this window's library nor in the
+   library file, which another player or a bring-up may have added to. A file that can't be
+   read can't say which games were removed: nothing is dropped. When it is damaged or
+   missing and its backup loads, that older list decides. */
+static bool player_controls_drop_removed_game(PlayerApp *app) {
+    InputSettingsState *input = &app->input_settings;
+    NkLibrary *disk = (NkLibrary *)malloc(sizeof(*disk));
+    bool dropped = false;
+    if (!disk) return false;
+    if (nk_library_load(disk, app->library.library_path[0] ? app->library.library_path
+                                                           : NULL) == NK_OK) {
+        for (int m = 0; m < input->file.title_count && !dropped; m++) {
+            const char *disc_id = input->file.title_disc_id[m];
+            bool listed = false;
+            for (int i = 0; i < app->game_count && !listed; i++) {
+                listed = nk_ascii_casecmp(app->games[i].disc_id, disc_id) == 0;
+            }
+            for (int i = 0; i < disk->count && !listed; i++) {
+                listed = nk_ascii_casecmp(disk->entries[i].disc_id, disc_id) == 0;
+            }
+            if (!listed) dropped = input_settings_drop_title_mapping(input, disc_id);
+        }
+    }
+    free(disk);
+    return dropped;
+}
+
+void player_app_toggle_controls_scope(PlayerApp *app) {
+    const char *disc_id = player_app_selected_disc_id(app);
+    if (!disc_id) return;
+    if (input_settings_title_mappings_full(&app->input_settings) &&
+        !input_settings_has_title_mapping(&app->input_settings, disc_id) &&
+        nk_input_profile_disc_id_safe(disc_id)) {
+        (void)player_controls_drop_removed_game(app);
+    }
+    /* A refusal leaves its reason in the page's status line. */
+    (void)input_settings_toggle_scope(&app->input_settings, disc_id);
+}
+
 /* Backs up one saves folder of the title before it is deleted (#1883); defined with the
-   other saves code below. */
+   other saves code below. On FAILED, *why (when given) says whether it cannot be made. */
 static PlayerSavesResult player_saves_zip(PlayerApp *app, const GameRecord *game,
                                           const char *folder, const char *stamp,
                                           PlayerSaveBackupKind kind, unsigned first_sequence,
-                                          char *out_path, size_t out_size, char *error, size_t error_size);
+                                          char *out_path, size_t out_size, PlayerNoBackup *why,
+                                          char *error, size_t error_size);
 /* Remove with saves on a READY shared stick (#2744), defined with the saves code below: open
-   the stick under its lock and back up the title's units, then delete its own units with
-   the other saves, then close. */
+   the stick under its lock and back up the title's units (unless `backup` is false), then delete
+   its own units with the other saves, then close. */
 struct PlayerStick;
+static void player_app_settle_save_backup(PlayerApp *app, const GameRecord *game);
 static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int game_index,
-                                                          const char *stamp, char *error,
+                                                          const char *stamp, bool backup,
+                                                          PlayerNoBackup *why, char *error,
                                                           size_t error_size);
-/* Deletes the title's own units on `stick` (NULL without one) and the plan's save folders, all
-   of them or none (#4947). `folders_backed_up`: a backup of those folders was made first. */
+/* The title's own units on `stick` (NULL without one) and the plan's save folders, all of them or
+   none (#4947). With try_only it only finds out whether each one can be moved, before a removal
+   deletes anything: each goes aside and straight back. Else they are deleted, and *deleted says
+   whether what Nakagawa made is gone already. `backup` is false when the person chose to go
+   without one (#5807); `folders_backed_up`: a backup of those folders was made first. `wait` is what
+   the moves of the whole removal may wait for programs that have a save open (#5900); each call's
+   way back has PLAYER_REMOVAL_BACK_WAIT_MS of its own, also while the launcher closes, and so have
+   the renames of its record together: its name (player_swap_write), its end and that one's way back
+   (player_removal_record_end). */
+#define PLAYER_REMOVAL_WAIT_MS 5000u
+#define PLAYER_REMOVAL_BACK_WAIT_MS 3000u
+#define PLAYER_REMOVAL_RECORD_WAIT_MS 2000u
 static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
-                                    const PlayerRemovalPlan *plan, bool folders_backed_up,
-                                    const char *stamp,
-                                    size_t *deleted, size_t *stayed_shared,
+                                    const PlayerRemovalPlan *plan, bool try_only, bool backup,
+                                    bool folders_backed_up, const char *stamp,
+                                    NkMoveWait *wait, size_t *deleted, size_t *stayed_shared,
                                     size_t *stayed_unclaimed, char *error, size_t error_size);
 static void player_saves_remove_stick_close(struct PlayerStick *stick);
 static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
@@ -6812,22 +7817,113 @@ static bool player_saves_folder_has_entries(const char *folder);
 static void player_saves_no_backup(PlayerSavesResult result, const char *done, const char *reason,
                                    char *error, size_t error_size);
 
-bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
-                                     char *error, size_t error_size) {
+const char *player_no_backup_text(PlayerNoBackup why) {
+    switch (why) {
+        case PLAYER_NO_BACKUP_DRIVE_FULL: return NK_UI_STR(REMOVE_NO_BACKUP_DRIVE_FULL);
+        case PLAYER_NO_BACKUP_TOO_BIG: return NK_UI_STR(REMOVE_NO_BACKUP_TOO_BIG);
+        case PLAYER_NO_BACKUP_NAME: return NK_UI_STR(REMOVE_NO_BACKUP_NAME);
+        case PLAYER_NO_BACKUP_FOLDER: return NK_UI_STR(REMOVE_NO_BACKUP_FOLDER);
+        case PLAYER_NO_BACKUP_UNCHECKED: return NK_UI_STR(REMOVE_NO_BACKUP_UNCHECKED);
+        case PLAYER_NO_BACKUP_NONE:
+        default: return "";
+    }
+}
+
+/* Leaves the question about a backup that could not be made (#5807); NONE asks nothing. */
+static void player_app_remove_ask_set(PlayerApp *app, int game_index, unsigned also,
+                                      PlayerNoBackup why) {
+    if (why == PLAYER_NO_BACKUP_NONE) return;
+    app->remove_ask.why = why;
+    app->remove_ask.game = player_game_identity(&app->games[game_index]);
+    app->remove_ask.also = also;
+}
+
+/* Tells the caller where the removal is. False when it is to stop. */
+static bool player_removal_step(PlayerRemovalWork *work, PlayerRemovalPhase phase, int percent) {
+    if (!work->stopped && work->step &&
+        !work->step(work->step_context, phase, work->files, percent)) work->stopped = true;
+    return !work->stopped;
+}
+
+static bool player_removal_file_gone(void *ctx) {
+    PlayerRemovalWork *work = (PlayerRemovalWork *)ctx;
+    work->files++;
+    return player_removal_step(work, PLAYER_REMOVAL_DELETING, 0);
+}
+
+static bool player_removal_import_read(void *ctx, uint64_t done, uint64_t total) {
+    int percent = total ? (int)(done * 100u / total) : 0;
+    return player_removal_step((PlayerRemovalWork *)ctx, PLAYER_REMOVAL_CHECKING_DISC, percent);
+}
+
+static bool player_removal_waits(void *ctx) {
+    return player_removal_step((PlayerRemovalWork *)ctx, PLAYER_REMOVAL_STARTING, 0);
+}
+
+static const char *player_path_base_name(const char *path);
+static void player_shorten_file_name(const char *name, char *out, size_t out_size);
+
+/* A disc copy the card said would go, and that stays. */
+static void player_removal_kept_disc(PlayerRemovalWork *work, const char *path) {
+    char name[64];
+    player_shorten_file_name(player_path_base_name(path), name, sizeof(name));
+    player_dev_log_add(work->app, "import", "The imported disc copy could not be deleted.");
+    snprintf(work->app->library_notice, sizeof(work->app->library_notice),
+             NK_UI_STR(REMOVE_KEPT_DISC_FORMAT), name);
+    work->noticed = true;
+}
+
+/* What a removal with the saves on the shared stick took and left, for the library to show once. */
+static void player_app_note_removed(PlayerApp *app, const GameRecord *game, size_t stayed_shared,
+                                    size_t stayed_unclaimed) {
+    char *notice = app->removed_notice;
+    const size_t size = sizeof(app->removed_notice);
+    snprintf(notice, size, NK_UI_STR(REMOVE_SAVES_STICK_DONE_FORMAT),
+             game->title_name[0] ? game->title_name : game->disc_id);
+    size_t used = strlen(notice);
+    if (stayed_shared == 1u) {
+        snprintf(notice + used, size - used, " %s", NK_UI_STR(REMOVE_SAVES_STICK_SHARED_ONE));
+    } else if (stayed_shared > 1u) {
+        snprintf(notice + used, size - used, " " NK_UI_STR(REMOVE_SAVES_STICK_SHARED_FORMAT),
+                 (unsigned long)stayed_shared);
+    }
+    used = strlen(notice);
+    if (stayed_unclaimed == 1u) {
+        snprintf(notice + used, size - used, " %s", NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_ONE));
+    } else if (stayed_unclaimed > 1u) {
+        snprintf(notice + used, size - used, " " NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_FORMAT),
+                 (unsigned long)stayed_unclaimed);
+    }
+}
+
+/* The removal itself, on the work's own copy of the app. The library's entry goes after the
+   files and saves, so a removal that stops or fails before it leaves the game in the library,
+   and the next Remove takes up what is left. */
+static bool player_removal_run(PlayerRemovalWork *work, char *error, size_t error_size) {
+    PlayerApp *app = work->app;
+    const int game_index = work->game_index;
+    const GameRecord game = app->games[game_index];
+    const char *stamp = work->stamp;
+    const unsigned also = work->also;
     bool delete_saves = (also & PLAYER_REMOVE_ALSO_SAVES) != 0u;
     bool delete_disc_copy = (also & PLAYER_REMOVE_ALSO_DISC_COPY) != 0u;
-    if (error && error_size) error[0] = '\0';
+    const bool backup = (also & PLAYER_REMOVE_WITHOUT_BACKUP) == 0u;
     PlayerRemovalPlan plan;
-    const char *blocker = player_app_removal_blocker(app, game_index);
-    if (blocker) {
-        if (error && error_size) snprintf(error, error_size, "%s", blocker);
-        return false;
-    }
+    if (!player_removal_step(work, PLAYER_REMOVAL_STARTING, 0)) return false;
     if (delete_saves && !player_saves_recover(error, error_size)) return false;
-    if (!player_app_plan_game_removal(app, game_index, &plan)) {
+    if (!player_app_list_game_removal(app, game_index, &plan)) {
         if (error && error_size) {
             snprintf(error, error_size, "The folders for this game could not be listed.");
         }
+        return false;
+    }
+    /* An imported copy goes only under the imports lock, which a declined copy keeps while it is
+       read whole on another worker. It is waited for here, while nothing is deleted yet: once
+       the game has left the library no Remove would come back for a copy left behind (#5531). */
+    if ((plan.imported_discs[0][0] || plan.imported_discs[1][0]) &&
+        player_stage_hold_imports(&work->imports, work->imports_wait_ms, player_removal_waits,
+                                  work) == 0) {
+        if (error && error_size) snprintf(error, error_size, "%s", s_removal_waits_for_copy);
         return false;
     }
     /* Saves on the shared stick (#2744): a removal with them waits for a READY stick, whose
@@ -6898,32 +7994,36 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
             return false;
         }
     }
-    char stamp[24];
-    player_app_save_stamp_now(stamp, sizeof(stamp));
     /* The stick's units are backed up first under the stick lock, which stays held until
        they are deleted. */
     if (on_stick) {
-        stick = player_saves_remove_stick_open(app, game_index, stamp, error, error_size);
+        PlayerNoBackup why = PLAYER_NO_BACKUP_NONE;
+        stick = player_saves_remove_stick_open(app, game_index, stamp, backup, &why, error,
+                                               error_size);
         if (!stick) {
+            player_app_remove_ask_set(app, game_index, also, why);
             if (locked) nk_platform_file_lock_release(&lock);
             return false;
         }
     }
     /* Saves that go are backed up first (#1883), into the title's backup folder, which a
        removal leaves alone: adding the game again lists them under Saves. Without a backup
-       nothing is deleted; only a folder that is empty when it is looked at needs none. */
+       nothing is deleted, unless the person chose that when it could not be made (#5807);
+       only a folder that is empty when it is looked at needs none. */
     bool folders_backed_up = false;
-    if (delete_saves && plan.path_count > 0) {
+    if (delete_saves && backup && plan.path_count > 0) {
         char reason[PLAYER_ERROR_DETAILS_MAX];
         for (size_t i = 0; i < plan.path_count; ++i) {
             if (!plan.paths[i].saves) continue;
             bool full = player_saves_folder_has_entries(plan.paths[i].path);
+            PlayerNoBackup why = PLAYER_NO_BACKUP_NONE;
             PlayerSavesResult backed_up =
                 player_saves_zip(app, &app->games[game_index], plan.paths[i].path, stamp,
-                                 PLAYER_SAVE_BACKUP_BEFORE_REMOVE, 1u, NULL, 0, reason,
+                                 PLAYER_SAVE_BACKUP_BEFORE_REMOVE, 1u, NULL, 0, &why, reason,
                                  sizeof(reason));
             if (backed_up == PLAYER_SAVES_FAILED || (full && backed_up != PLAYER_SAVES_DONE)) {
                 player_saves_no_backup(backed_up, "removed", reason, error, error_size);
+                player_app_remove_ask_set(app, game_index, also, why);
                 player_saves_remove_stick_close(stick);
                 if (locked) nk_platform_file_lock_release(&lock);
                 return false;
@@ -6931,25 +8031,75 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
             folders_backed_up = folders_backed_up || backed_up == PLAYER_SAVES_DONE;
         }
     }
-    /* Saves first when they go, so a kept Memory Stick folder never holds up
-       the extracted files around it. On the shared stick only the game's own units go. */
+    /* Before anything goes, every save is tried: one that can't be moved now stops the removal
+       with nothing removed (#4947). Then the saves go last (#5921): a build folder another program
+       holds open stops the removal with every save in place. Pass 0 deletes what Nakagawa made and
+       keeps the Memory Stick folder inside the extracted files; pass 1 is the saves, all or none,
+       on the shared stick only the game's own units; pass 2 is what the kept folder
+       left of the extracted files. The library record goes after all of it, below, so a
+       removal that stopped can be tried again from its card. */
     size_t deleted = 0;
-    if (delete_saves) {
-        bool gone = player_saves_remove_all(app, stick, &plan, folders_backed_up, stamp, &deleted,
-                                            &stayed_shared, &stayed_unclaimed, error, error_size);
+    NkMoveWait wait = {PLAYER_REMOVAL_WAIT_MS, false};
+    if (delete_saves &&
+        !player_saves_remove_all(app, stick, &plan, true, backup, folders_backed_up, stamp,
+                                 &wait, &deleted, &stayed_shared, &stayed_unclaimed, error,
+                                 error_size)) {
         player_saves_remove_stick_close(stick);
-        stick = NULL;
-        if (!gone) {
-            if (locked) nk_platform_file_lock_release(&lock);
-            return false;
+        if (locked) nk_platform_file_lock_release(&lock);
+        return false;
+    }
+    for (int pass = 0; pass < (delete_saves ? 3 : 1); ++pass) {
+        if (pass == 1) {
+            bool gone = player_removal_step(work, PLAYER_REMOVAL_DELETING, 0) &&
+                        player_saves_remove_all(app, stick, &plan, false, backup,
+                                                folders_backed_up, stamp, &wait, &deleted,
+                                                &stayed_shared, &stayed_unclaimed, error,
+                                                error_size);
+            player_saves_remove_stick_close(stick);
+            stick = NULL;
+            if (!gone) {
+                if (locked) nk_platform_file_lock_release(&lock);
+                return false;
+            }
+            continue;
+        }
+        for (size_t i = 0; i < plan.path_count; ++i) {
+            const PlayerRemovalPath *entry = &plan.paths[i];
+            if (entry->saves || entry->input_record) continue;
+            if (pass == 2 && !entry->keep_child[0]) continue;
+            if (entry->disc_copy && !delete_disc_copy) continue;
+            const char *keep = entry->keep_child[0] && pass == 0 ? entry->keep_child : NULL;
+            /* First what makes the folder a build, so that a removal that stops here leaves none
+               that looks installed (#5924). */
+            if (entry->kind == PLAYER_REMOVAL_PACKAGE) nk_title_manifest_retire_package(entry->path);
+            /* A homebrew import's record goes after the rest of its folder: until then a stopped
+               removal still knows which folder on the Memory Stick was the program's (#6002). */
+            char record[NK_MAX_PATH];
+            const bool in_order = entry->disc_copy &&
+                                  player_path_within(game.iso_path, entry->path) &&
+                                  nk_pbp_homebrew_record_name(game.iso_path, record, sizeof(record));
+            if ((in_order && !nk_platform_remove_tree_steps(entry->path, record,
+                                                            player_removal_file_gone, work)) ||
+                !nk_platform_remove_tree_steps(entry->path, keep, player_removal_file_gone, work)) {
+                if (error && error_size) {
+                    snprintf(error, error_size, "%s could not be deleted. Close any program "
+                             "using it and try again.", entry->path);
+                }
+                player_saves_remove_stick_close(stick);
+                if (locked) nk_platform_file_lock_release(&lock);
+                return false;
+            }
+            if (pass != 2) ++deleted;
         }
     }
+    /* The disc's record goes after every package that needs it, so a removal that stopped
+       above has left it, and the next one finds it here again. */
     for (size_t i = 0; i < plan.path_count; ++i) {
         const PlayerRemovalPath *entry = &plan.paths[i];
-        if (entry->saves) continue;
-        if (entry->disc_copy && !delete_disc_copy) continue;
-        const char *keep = entry->keep_child[0] && !delete_saves ? entry->keep_child : NULL;
-        if (!nk_platform_remove_tree(entry->path, keep)) {
+        char build_root[NK_MAX_PATH];
+        if (!entry->input_record) continue;
+        if (!player_app_data_root(app, build_root, sizeof(build_root)) ||
+            !nk_title_manifest_remove_unused_identity(build_root, plan.disc_id)) {
             if (error && error_size) {
                 snprintf(error, error_size, "%s could not be deleted. Close any program "
                          "using it and try again.", entry->path);
@@ -6960,11 +8110,29 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
         ++deleted;
     }
     if (locked) nk_platform_file_lock_release(&lock);
+    /* The game's imported disc copies no other entry uses. Each is read whole here, before
+       the library's entry goes: a stop during that long read can still be taken up again.
+       Between the check and the deletion only the library file is written. */
+    const char *imports[] = { game.iso_path, game.source_image_path };
+    PlayerStageImportProof proofs[2];
+    bool checked[2] = { false, false };
+    for (size_t i = 0; i < 2u; ++i) {
+        if (i > 0 && player_stage_same_import_path(imports[0], imports[1])) continue;
+        if (!player_stage_path_is_imported_disc(imports[i]) ||
+            player_library_uses_import(app, imports[i], &game)) continue;
+        checked[i] = work->imports &&
+                     player_stage_check_imported_disc(imports[i], player_removal_import_read, work,
+                                                      &proofs[i]);
+        if (work->stopped) return false;
+        if (!checked[i]) player_removal_kept_disc(work, imports[i]);
+    }
     /* A card the library file then does not let go of (read-only, locked or a
        full disk) says so, and says whether its folders are already gone, instead
        of a failure with no reason that reads as if nothing was removed
        (audit 2026-11-17). */
-    if (!player_app_remove_game(app, game_index)) {
+    work->library_written = true;
+    if (!player_library_drop_game(app, &game)) {
+        work->noticed = false;
         if (error && error_size) {
             snprintf(error, error_size, "%s the game could not be taken out of the library "
                      "because the library file could not be updated. Try Remove again.",
@@ -6972,19 +8140,119 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
         }
         return false;
     }
+    for (size_t i = 0; i < 2u; ++i) {
+        if (!checked[i] || player_library_uses_import(app, imports[i], NULL)) continue;
+        if (!player_stage_remove_checked_import(imports[i], &proofs[i], work->imports))
+            player_removal_kept_disc(work, imports[i]);
+    }
     if (on_stick) {
-        if (stayed_shared == 0u && stayed_unclaimed == 0u) {
-            snprintf(app->library_notice, sizeof(app->library_notice), "%s",
-                     NK_UI_STR(REMOVE_SAVES_STICK_DONE));
-        } else {
-            snprintf(app->library_notice, sizeof(app->library_notice),
-                     NK_UI_STR(REMOVE_SAVES_STICK_STAYED), (unsigned long)stayed_shared,
-                     (unsigned long)stayed_unclaimed);
-        }
-        if (error && error_size) snprintf(error, error_size, "%s", app->library_notice);
+        player_app_note_removed(app, &game, stayed_shared, stayed_unclaimed);
+        if (error && error_size) snprintf(error, error_size, "%s", app->removed_notice);
     }
     return true;
 }
+
+PlayerApp *player_app_worker_copy(const PlayerApp *app) {
+    PlayerApp *copy = app ? (PlayerApp *)malloc(sizeof(*copy)) : NULL;
+    if (copy) memcpy(copy, app, sizeof(*copy));
+    return copy;
+}
+
+/* A 2 GB copy on slow storage is read well within this. */
+#define PLAYER_REMOVAL_IMPORTS_WAIT_MS (10u * 60u * 1000u)
+
+bool player_app_removal_begin(PlayerApp *app, int game_index, unsigned also,
+                              PlayerRemovalWork *work, char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!work) return false;
+    memset(work, 0, sizeof(*work));
+    const char *blocker = player_app_removal_blocker(app, game_index);
+    if (blocker) {
+        if (error && error_size) snprintf(error, error_size, "%s", blocker);
+        return false;
+    }
+    work->app = player_app_worker_copy(app);
+    if (!work->app) {
+        if (error && error_size)
+            snprintf(error, error_size, "There was not enough memory to remove the game.");
+        return false;
+    }
+    /* The copy's log and notice hold only what the removal adds; finish moves them. */
+    memset(&work->app->dev_log, 0, sizeof(work->app->dev_log));
+    work->app->library_notice[0] = '\0';
+    work->app->removed_notice[0] = '\0';
+    memset(&work->app->remove_ask, 0, sizeof(work->app->remove_ask));
+    memset(&app->remove_ask, 0, sizeof(app->remove_ask));
+    work->game_index = game_index;
+    work->also = also;
+    work->imports_wait_ms = PLAYER_REMOVAL_IMPORTS_WAIT_MS;
+    player_app_save_stamp_now(work->stamp, sizeof(work->stamp));
+    memset(&app->removal, 0, sizeof(app->removal));
+    app->removal.running = true;
+    snprintf(app->removal.title, sizeof(app->removal.title), "%s",
+             app->games[game_index].title_name);
+    return true;
+}
+
+void player_removal_work_run(PlayerRemovalWork *work) {
+    if (!work || !work->app) return;
+    work->error[0] = '\0';
+    work->ok = player_removal_run(work, work->error, sizeof(work->error));
+    player_stage_release_imports(work->imports);
+    work->imports = NULL;
+    if (work->stopped)
+        snprintf(work->error, sizeof(work->error), "%s", NK_UI_STR(REMOVE_STOPPED));
+}
+
+bool player_app_removal_finish(PlayerApp *app, PlayerRemovalWork *work, char *error,
+                               size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!app || !work || !work->app) return false;
+    const GameRecord removed = app->games[work->game_index];
+    memset(&app->removal, 0, sizeof(app->removal));
+    for (size_t i = 0; i < player_dev_log_count(work->app); ++i)
+        player_dev_log_put(app, player_dev_log_line(work->app, i));
+    if (work->noticed) {
+        snprintf(app->library_notice, sizeof(app->library_notice), "%s",
+                 work->app->library_notice);
+    }
+    /* Nothing else writes the library while a removal runs (main.c holds what would, see
+       player_app_removal_running), so the copy's, which the file took or refused, is the library now. */
+    if (work->library_written) {
+        memcpy(&app->library, &work->app->library, sizeof(app->library));
+        if (work->ok) player_app_sync_removed(app);
+        else player_app_sync_library(app);
+    }
+    if (work->ok && player_app_find_game_by_disc_id(app, removed.disc_id) < 0) {
+        /* What the library said to do on its Saves page can no longer be done there. */
+        player_app_settle_save_backup(app, &removed);
+        if (strcmp(app->save_noted_disc_id, removed.disc_id) == 0)
+            player_save_refused_notice_clear(app);
+    }
+    app->remove_ask = work->app->remove_ask;
+    if (work->ok && work->app->removed_notice[0]) {
+        memcpy(app->removed_notice, work->app->removed_notice, sizeof(app->removed_notice));
+        app->removed_notice_visible = app->active_view == VIEW_LIBRARY;
+    }
+    free(work->app);
+    work->app = NULL;
+    if (error && error_size) snprintf(error, error_size, "%s", work->error);
+    return work->ok;
+}
+
+bool player_app_removal_running(const PlayerApp *app) {
+    return app && app->removal.running;
+}
+
+bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
+                                     char *error, size_t error_size) {
+    PlayerRemovalWork work;
+    if (!player_app_removal_begin(app, game_index, also, &work, error, error_size)) return false;
+    work.imports_wait_ms = 0u; /* the thread that would wait may be the one that has the lock */
+    player_removal_work_run(&work);
+    return player_app_removal_finish(app, &work, error, error_size);
+}
+
 
 /* What a cancel left the person with, for the library to show once (#4884). */
 static void player_app_note_cancel(PlayerApp *app, const char *text) {
@@ -6997,17 +8265,61 @@ static bool player_view_shows_library(PlayerView view) {
     return view == VIEW_LIBRARY || view == PLAYER_VIEW_READY_LIBRARY;
 }
 
+static const char k_cover_art_refreshing[] = "Updating covers…";
+
+/* A cover refresh goes on while Build tools and cache is closed: the page says that it still
+   runs, or once how it went. */
+static void player_app_show_cover_art_refresh(PlayerApp *app) {
+    PlayerCoverArtRefresh *refresh = &app->cover_art_refresh;
+    if (!refresh->active && !refresh->result[0]) return;
+    snprintf(app->settings_result, sizeof(app->settings_result), "%s",
+             refresh->active ? k_cover_art_refreshing : refresh->result);
+    refresh->result[0] = '\0';
+}
+
+/* A change of view that is not a move to another page: between the library and the library right
+   after a build or a copy, and back from a card, which lies over the page it opened on (#5909). */
+static bool player_view_same_page(const PlayerApp *app, PlayerView view) {
+    if (app->active_view == view) return true;
+    if (player_view_shows_library(view) && player_view_shows_library(app->active_view)) return true;
+    return app->active_view == VIEW_ERROR &&
+           (view == app->last_error.return_view || player_view_shows_library(view));
+}
+
+void player_app_set_view_by_launcher(PlayerApp *app, PlayerView view) {
+    if (!app) return;
+    const unsigned moves = app->content_flow_serial;
+    player_app_set_view(app, view);
+    app->content_flow_serial = moves;
+}
+
+/* The consent card and the server picker CHANGE SERVER opens from it. */
+static bool player_view_is_online_card(PlayerView view) {
+    return view == VIEW_ONLINE_PLAY_CARD || view == VIEW_ONLINE_PLAY_SERVERS;
+}
+
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
+    /* Play online's game waits only between the card and its picker, so a card opened later
+       from Settings starts nothing. */
+    if (!player_view_is_online_card(view) || !player_view_is_online_card(app->active_view))
+        app->online_play_card_starts_game = false;
     app->performance_page = false;
-    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
+    /* The Online play card a launch opened keeps the launch; leaving that card for anything but
+       the library ends it, and so does any view over the check or its question. */
+    const bool launch_card = app->online_start.phase == PLAYER_ONLINE_START_CARD &&
+                             view == VIEW_ONLINE_PLAY_CARD;
+    if (app->request_launch && !launch_card &&
+        ((app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY) ||
+         (app->online_start.phase != PLAYER_ONLINE_START_NONE && !player_view_shows_library(view))))
         player_app_discard_launch_request(app);
     /* The question belongs to the library and a game's page; a card over them ends it. */
     if (player_view_shows_library(app->active_view) && !player_view_shows_library(view))
         app->add_build_ask.visible = false;
+    if (!player_view_same_page(app, view)) app->content_flow_serial++;
     if (app->active_view != view) {
-        app->content_flow_serial++;
         app->asking_cancel = false;
+        app->achievements_sign_out_asked = false;
         app->asking_remove_fonts = false;
     }
     /* The summary of dropped files is for the library, once: it goes when the library is
@@ -7030,8 +8342,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     /* So is a save the last run's recovery refused (#4584). */
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
         app->save_refused_notice_visible) {
-        app->save_refused_notice[0] = '\0';
-        app->save_refused_notice_visible = false;
+        player_save_refused_notice_clear(app);
     }
     if (view == VIEW_LIBRARY && app->save_refused_notice[0]) app->save_refused_notice_visible = true;
     /* And a cancel that returned here (#4884). */
@@ -7040,6 +8351,12 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->cancel_notice_visible = false;
     }
     if (view == VIEW_LIBRARY && app->cancel_notice[0]) app->cancel_notice_visible = true;
+    /* And a game removed with its saves (#5918). */
+    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->removed_notice_visible) {
+        app->removed_notice[0] = '\0';
+        app->removed_notice_visible = false;
+    }
+    if (view == VIEW_LIBRARY && app->removed_notice[0]) app->removed_notice_visible = true;
     /* So are the games an older Nakagawa saved after the move (#4585); the library keeps
        marking them until their saves are brought in. */
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
@@ -7054,12 +8371,17 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->fonts_page_details = false;
     }
     if (view != VIEW_PREREQ_ABOUT) app->notices_from_about = false;
+    /* The second question, and its tick, are asked afresh each time (#4318). */
+    app->factory_delete_asked = false;
+    app->factory_delete_extra = false;
+    app->measure_factory_delete = false;
     if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
     /* What an action on Build tools and cache reported is for that page and shown once: it goes
        when the player leaves. The removal card hands its result to the page it returns to. */
     if (view != VIEW_BUILD_CACHE ||
         (app->active_view != VIEW_BUILD_CACHE && app->active_view != VIEW_CONFIRM_REMOVE_TOOLS)) {
         app->settings_result[0] = '\0';
+        if (view == VIEW_BUILD_CACHE) player_app_show_cover_art_refresh(app);
     }
     app->active_view = view;
 }
@@ -7082,16 +8404,50 @@ bool player_path_looks_like_disc_image(const char *path) {
     return player_path_is_pbp_package(path) || nk_disc_image_format(path) != NK_DISC_FORMAT_NONE;
 }
 
-void player_app_drop_begin(PlayerApp *app) {
-    if (!app) return;
+/* Forgets every file and count of the current batch, with its summary. */
+static void player_app_drop_reset(PlayerApp *app) {
     app->drop_count = 0;
     app->drop_next = 0;
+    app->drop_opened = 0;
     app->drop_seen = 0;
+    app->drop_new = 0;
+    app->drop_not_taken = 0;
+    app->drop_skipped = 0;
+    app->drop_skipped_name[0] = '\0';
     app->drop_too_long = 0;
     app->drop_long_name[0] = '\0';
     app->drop_long_pending = false;
     app->drop_held = false;
+    app->drop_joined = false;
+    app->drop_notice[0] = '\0';
+    app->drop_notice_visible = false;
+}
+
+/* SDL sends this as soon as anything is dragged over the window, text and a drag that leaves
+   again included, so nothing is forgotten here (#5909). */
+void player_app_drop_begin(PlayerApp *app) {
+    if (!app || app->drop_active) return;
     app->drop_active = true;
+    app->drop_new = 0;
+}
+
+/* The first file of a drop: a new batch, or, while files of the last one still wait, more files
+   for the end of that one. */
+static void player_app_drop_first_file(PlayerApp *app) {
+    const size_t waiting = app->drop_count - app->drop_next;
+    if (waiting == 0u && !app->drop_long_pending) {
+        player_app_drop_reset(app);
+        return;
+    }
+    if (app->drop_next > 0u) {
+        memmove(app->drop_paths[0], app->drop_paths[app->drop_next],
+                waiting * sizeof(app->drop_paths[0]));
+    }
+    app->drop_opened += app->drop_next;
+    app->drop_count = waiting;
+    app->drop_next = 0;
+    app->drop_long_pending = false; /* the summary names it, as one file of several */
+    app->drop_joined = true;
     app->drop_notice[0] = '\0';
     app->drop_notice_visible = false;
 }
@@ -7129,6 +8485,12 @@ static void player_shorten_file_name(const char *name, char *out, size_t out_siz
 void player_app_drop_add(PlayerApp *app, const char *path) {
     if (!app || !path || !path[0]) return;
     if (!app->drop_active) player_app_drop_begin(app);
+    if (app->drop_new == 0u) player_app_drop_first_file(app);
+    app->drop_new++;
+    /* Dropped again because the first time seemed to do nothing: it waits already. */
+    for (size_t i = app->drop_next; app->drop_joined && i < app->drop_count; ++i) {
+        if (strcmp(app->drop_paths[i], path) == 0) return;
+    }
     app->drop_seen++;
     if (strlen(path) >= sizeof(app->drop_paths[0])) {
         if (app->drop_too_long++ == 0u) {
@@ -7140,20 +8502,22 @@ void player_app_drop_add(PlayerApp *app, const char *path) {
     if (app->drop_count < PLAYER_DROP_QUEUE_MAX) {
         snprintf(app->drop_paths[app->drop_count], sizeof(app->drop_paths[0]), "%s", path);
         app->drop_count++;
+    } else {
+        app->drop_not_taken++;
     }
 }
 
-void player_app_drop_finish(PlayerApp *app) {
+bool player_app_drop_finish(PlayerApp *app) {
     size_t kept = 0;
     size_t skipped;
-    size_t not_taken;
-    char first_skipped[96] = "";
-    if (!app || !app->drop_active) return;
+    size_t discs;
+    if (!app || !app->drop_active) return false;
     app->drop_active = false;
+    if (app->drop_new == 0u) return false; /* no file came: what waits, waits on */
     if (app->drop_seen <= 1u) {
         /* A lone file takes the path it always has; one that cannot be taken says so. */
         app->drop_long_pending = app->drop_too_long > 0u;
-        return;
+        return true;
     }
     /* Keep the disc images in drop order; name the first file that is not one. */
     for (size_t i = 0; i < app->drop_count; i++) {
@@ -7162,39 +8526,39 @@ void player_app_drop_finish(PlayerApp *app) {
                 memcpy(app->drop_paths[kept], app->drop_paths[i], sizeof(app->drop_paths[0]));
             }
             kept++;
-        } else if (!first_skipped[0]) {
+        } else if (!app->drop_skipped_name[0]) {
             /* Shortened between characters, as a too-long path's name is (#4810). */
-            player_shorten_file_name(player_path_base_name(app->drop_paths[i]), first_skipped,
-                                     sizeof(first_skipped));
+            player_shorten_file_name(player_path_base_name(app->drop_paths[i]),
+                                     app->drop_skipped_name, sizeof(app->drop_skipped_name));
         }
     }
-    /* past the queue's limit; the files whose path is too long are named on their own */
-    not_taken = app->drop_seen - app->drop_count - app->drop_too_long;
-    skipped = app->drop_count - kept;
+    app->drop_skipped += app->drop_count - kept;
     app->drop_count = kept;
-    app->drop_next = 0;
+    /* The summary counts the whole batch: what opened before this drop joined it, too. */
+    skipped = app->drop_skipped;
+    discs = app->drop_opened + kept;
     {
         char *out = app->drop_notice;
         const size_t cap = sizeof(app->drop_notice);
         size_t used = 0;
         used += (size_t)snprintf(out, cap, "%zu files were dropped.", app->drop_seen);
-        if (kept == 0 && app->drop_too_long > 0u) {
+        if (discs == 0 && app->drop_too_long > 0u) {
             /* A file that could not be read may have been a disc image: do not say none was. */
             used += (size_t)snprintf(out + used, cap - used, " Nothing was opened.");
-        } else if (kept == 0) {
+        } else if (discs == 0) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " None is a disc image (.iso, .cso, .zso, .chd or .pbp), "
                                      "so nothing was opened.");
-        } else if (kept > 1) {
+        } else if (discs > 1) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " The %zu disc images open one at a time: add each "
-                                     "game, then the next one opens.", kept);
+                                     "game, then the next one opens.", discs);
         }
         if (skipped > 0 && used < cap) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " Skipped %zu file%s that %s not a disc image (%s%s).",
                                      skipped, skipped == 1 ? "" : "s",
-                                     skipped == 1 ? "is" : "are", first_skipped,
+                                     skipped == 1 ? "is" : "are", app->drop_skipped_name,
                                      skipped > 1 ? " and more" : "");
         }
         if (app->drop_too_long == 1u && used < cap) {
@@ -7205,14 +8569,25 @@ void player_app_drop_finish(PlayerApp *app) {
                                      NK_UI_STR(LIBRARY_DROP_LONG_PATH_MANY), app->drop_too_long,
                                      app->drop_long_name);
         }
-        if (not_taken > 0 && used < cap) {
-            (void)snprintf(out + used, cap - used,
-                           " Only the first %u were looked at; drop the other %zu again.",
-                           (unsigned)PLAYER_DROP_QUEUE_MAX, not_taken);
+        if (app->drop_not_taken > 0 && used < cap) {
+            if (app->drop_joined) {
+                (void)snprintf(out + used, cap - used, NK_UI_STR(LIBRARY_DROP_LIST_FULL),
+                               (unsigned)PLAYER_DROP_QUEUE_MAX, app->drop_not_taken);
+            } else {
+                (void)snprintf(out + used, cap - used,
+                               " Only the first %u were looked at; drop the other %zu again.",
+                               (unsigned)PLAYER_DROP_QUEUE_MAX, app->drop_not_taken);
+            }
         }
     }
     /* Nothing to open: the summary shows where the user already is. */
     app->drop_notice_visible = kept == 0 && app->active_view == VIEW_LIBRARY;
+    return !app->drop_joined;
+}
+
+bool player_app_drop_kept_by_controls(const PlayerApp *app) {
+    return app && !app->drop_active && app->active_view == VIEW_CONTROLLER_SETTINGS &&
+           app->drop_new > 0u && app->drop_joined && app->drop_opened == 0u && app->drop_next == 0u;
 }
 
 void player_app_drop_discard(PlayerApp *app, const char *reason) {
@@ -7223,16 +8598,8 @@ void player_app_drop_discard(PlayerApp *app, const char *reason) {
                            reason ? reason : "not taken");
     }
     bool on_library = app->active_view == VIEW_LIBRARY && app->drop_seen > 0;
-    app->drop_count = 0;
-    app->drop_next = 0;
-    app->drop_seen = 0;
-    app->drop_too_long = 0;
-    app->drop_long_name[0] = '\0';
-    app->drop_long_pending = false;
-    app->drop_held = false;
+    player_app_drop_reset(app);
     app->drop_active = false;
-    app->drop_notice[0] = '\0';
-    app->drop_notice_visible = false;
     if (on_library) {
         /* The one place a person drops files: say why nothing opened. */
         snprintf(app->drop_notice, sizeof(app->drop_notice),
@@ -7262,8 +8629,9 @@ void player_app_drop_show_refusal(PlayerApp *app) {
         player_app_set_error(app, "DISC_PATH_TOO_LONG", NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE),
                              message, "Back", VIEW_SETUP_WIZARD);
     } else {
-        player_app_set_error(app, "DISC_PATH_TOO_LONG", NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE),
-                             message, "Choose another disc", VIEW_LIBRARY);
+        player_app_set_pick_again_error(app, "DISC_PATH_TOO_LONG",
+                                        NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE), message,
+                                        VIEW_LIBRARY);
     }
 }
 
@@ -7301,7 +8669,9 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->last_error.about_launch = false;
     app->last_error.launch_package[0] = '\0';
     app->last_error.launch_runtime_source[0] = '\0';
+    app->last_error.launch_renderer[0] = '\0';
     app->last_error.leave_out_saves[0] = '\0';
+    memset(&app->last_error.launch_choices, 0, sizeof(app->last_error.launch_choices));
     app->add_build_ask.visible = false; /* a card over the question ends it */
     app->active_view = VIEW_ERROR;
     player_dev_log_add(app, "error", "%s: %s", app->last_error.error_code,
@@ -7315,22 +8685,43 @@ void player_app_set_pick_again_error(PlayerApp *app, const char *code, const cha
     app->last_error.pick_again = true;
 }
 
-void player_app_error_recover(PlayerApp *app) {
+/* The build tools download, from the user's yes to its end. Its first part, the Python runtime,
+   runs outside the build session, so build_session.is_building does not cover it (#5478). */
+static bool player_tools_download_running(const PlayerApp *app) {
+    return app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP ||
+           app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD;
+}
+
+void player_app_error_back(PlayerApp *app) {
     if (!app) return;
     player_app_discard_launch_request(app);
-    if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
-        app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
-        player_app_prereq_retry(app);
-    } else if (app->last_error.return_view == VIEW_BUILDING_PACKAGE &&
-               player_app_build_session_is_android_export(app)) {
+    PlayerView view = app->last_error.return_view;
+    if (view == VIEW_BUILDING_PACKAGE && player_tools_download_running(app)) {
+        /* The build tools download has its own screen, also while it runs in a build session. */
+        view = VIEW_PREREQ_PROGRESS;
+    } else if (view == VIEW_BUILDING_PACKAGE && player_app_build_session_is_android_export(app)) {
         /* Back to build: a build for Android has its own dialog, never the PC build's card.
            Asked here, not when the card opened, as the build can change while it is up. */
         app->android_export.open_dialog = true;
-        player_app_set_view(app, VIEW_LIBRARY);
-    } else {
-        player_app_set_view(app, app->last_error.return_view);
-        if (app->last_error.pick_again) app->request_file_picker = true;
+        view = VIEW_LIBRARY;
+    } else if (view == VIEW_PREREQ_CONSENT &&
+               app->prerequisites.phase != PLAYER_PREREQ_CONSENT) {
+        /* The question about the download has been answered: only a retry asks it again. */
+        view = VIEW_LIBRARY;
     }
+    player_app_set_view(app, view);
+}
+
+void player_app_error_recover(PlayerApp *app) {
+    if (!app) return;
+    if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
+        app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
+        player_app_discard_launch_request(app);
+        player_app_prereq_retry(app);
+        return;
+    }
+    player_app_error_back(app);
+    if (app->last_error.pick_again) app->request_file_picker = true;
 }
 
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -7340,6 +8731,22 @@ void player_app_set_error_with_details(PlayerApp *app, const char *code, const c
     player_app_set_error(app, code, title, msg, recovery_label, return_view);
     snprintf(app->last_error.details, sizeof(app->last_error.details), "%s",
              details ? details : "");
+}
+
+const char *player_saves_error_split(const char *error, char *code, size_t code_size) {
+    size_t length = strspn(error, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+    bool named = memchr(error, '_', length) != NULL && strncmp(error + length, ": ", 2u) == 0;
+    (void)snprintf(code, code_size, "%.*s", named ? (int)length : 0, error);
+    return named ? error + length + 2u : error;
+}
+
+void player_app_set_saves_error(PlayerApp *app, const char *code, const char *title,
+                                const char *error, const char *recovery_label,
+                                PlayerView return_view) {
+    char named[48];
+    const char *message = player_saves_error_split(error, named, sizeof(named));
+    player_app_set_error_with_details(app, code, title, message, named, recovery_label,
+                                      return_view);
 }
 
 void player_app_set_cli_not_found_error(PlayerApp *app,
@@ -7357,6 +8764,17 @@ void player_app_set_cli_not_found_error(PlayerApp *app,
                                            sizeof(app->last_error.details));
     fprintf(stderr, "[PLAYER] CLI_NOT_FOUND details: %s\n",
             app->last_error.details);
+}
+
+/* The app's own list of build tools is missing or damaged: one card, whichever way it was
+   found (#5056). `reason` is the loader's own line, for the details. */
+static void player_app_set_tools_list_error(PlayerApp *app, const char *reason,
+                                            const char *recovery_label, PlayerView return_view) {
+    player_app_set_error_with_details(
+        app, "PREREQUISITE_MANIFEST_INVALID", "Build tools could not be loaded",
+        "Nakagawa Recomp couldn't read its list of build tools. Install it again, "
+        "keeping its folder together.",
+        reason, recovery_label, return_view);
 }
 
 const char *player_folder_open_failure_hint(NkHostKind host) {
@@ -7391,8 +8809,7 @@ const char *player_data_dir_unavailable_text(NkHostKind host) {
         case NK_HOST_ANDROID:
             /* nk_platform_get_app_data_dir reads only NK_ANDROID_DATA_DIR there, which the
                app's activity sets (NakagawaHost.prepare); HOME and XDG are not used. */
-            return "Nakagawa could not find the app's data folder, which Android names in "
-                   "NK_ANDROID_DATA_DIR when the app starts. Start Nakagawa from its app icon";
+            return "Nakagawa could not find its data folder. Start Nakagawa from its app icon";
         case NK_HOST_LINUX:
         case NK_HOST_OTHER_POSIX:
         default:
@@ -7526,6 +8943,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"RUNTIME_PREMATURE_EXIT", "Game didn't start"},
     {"RUNTIME_ERROR_EXIT", "Game closed"},
     {"RUNTIME_START_TIMEOUT", "Game didn't start"},
+    {"GAME_STOP_FAILED", "Game not stopped"},
     {"TITLE_DATA_MISSING", "Game data needed"},
     {"RUNTIME_PACKAGE_NOT_READY", "Game not ready"},
     /* Preparing the launch stopped (player_app_launch_finish): the card leads with a sentence,
@@ -7538,6 +8956,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"PACKAGE_BUILD_FAILED", "Build stopped"},
     {"PACKAGE_BUILD_REFUSED", "Build not started"},
     {"STICK_IN_USE", "Memory Stick in use"},
+    {"OLDER_SAVE_FOUND", "Game not started"},
     {"HOMEBREW_FOLDER_TAKEN", "Homebrew folder in use"},
     {"MEMSTICK_ROOT_REFUSED", "Save folder needed"},
     {"SAVES_NOT_MOVED", "Saves not moved"},
@@ -7571,11 +8990,15 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"SAVES_BACKUP_FAILED", "Not backed up"},
     {"SAVES_PICKER_FAILED", "Picker not shown"},
     {"DISC_PICKER_FAILED", "Picker not shown"},
+    {"FONT_PICKER_FAILED", "Picker not shown"},
     {"SAVES_RESTORE_FAILED", "Not restored"},
+    {"SAVES_SET_ASIDE_FAILED", "Not set aside"},
     {"TEXTURE_PACK_PICKER_FAILED", "Picker not shown"},
     {"ANDROID_APK_PICKER_FAILED", "Picker not shown"},
     {"ANDROID_FILE_FAILED", "File not added"},
     {"LAUNCH_DETAILS_UNAVAILABLE", "Game not started"},
+    {"RECORDING_FOLDER_UNAVAILABLE", "Game not started"},
+    {"RECORDING_NEEDS_REBUILD", "Game not started"},
     {"ENHANCEMENT_UNAVAILABLE", "Enhancement unavailable"},
     {"TEXTURE_PACK_REFUSED", "Texture pack refused"},
     {"PACKAGE_REBUILD_NOT_INCOMPATIBLE", "Rebuild not needed"},
@@ -7677,73 +9100,121 @@ const char *player_error_card_details(const ErrorState *error) {
 }
 
 const char *player_error_retry_label(const ErrorState *error) {
-    if (!error || !error->subject_disc_id[0]) return NULL;
+    if (!error) return NULL;
+    if (error->retry == PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER)
+        return NK_UI_STR(SETTINGS_OPEN_DATA_FOLDER);
+    if (!error->subject_disc_id[0]) return NULL;
     switch (error->retry) {
         case PLAYER_ERROR_RETRY_RESTART_GAME: return "Restart game";
-        case PLAYER_ERROR_RETRY_BUILD: return "Try again";
+        case PLAYER_ERROR_RETRY_BUILD:
+        case PLAYER_ERROR_RETRY_QUEUE: return "Try again";
         case PLAYER_ERROR_RETRY_DELETE_KEPT: return "Delete kept copy";
         case PLAYER_ERROR_RETRY_WITHOUT_PACK: return "Play without the pack";
         case PLAYER_ERROR_RETRY_WITHOUT_SAVES:
             return error->leave_out_saves[0] ? NK_UI_STR(ERROR_SAVES_START_WITHOUT) : NULL;
+        case PLAYER_ERROR_RETRY_PLAY: return NK_UI_STR(REBUILD_PLAY_ANYWAY);
         case PLAYER_ERROR_RETRY_NONE:
         default: return NULL;
     }
 }
 
 static bool player_app_delete_kept_from_error(PlayerApp *app);
+static void player_app_queue_launch(PlayerApp *app, int game_index);
+
+/* Arms a card's choices with the request it just made, and only with that: a request refused
+   (its package rebuilding) or turned into a question leaves nothing for a later launch. */
+static void player_app_arm_launch_choices(PlayerApp *app, int index,
+                                          const PlayerLaunchChoices *choices) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    if (!app->request_launch || app->request_launch_index != index ||
+        !player_disc_id_key(app->games[index].disc_id, key)) return;
+    if (choices->without_pack)
+        memcpy(app->launch_without_pack, key, sizeof(app->launch_without_pack));
+    if (choices->add_build) memcpy(app->launch_add_build, key, sizeof(app->launch_add_build));
+    if (choices->replace_package)
+        memcpy(app->launch_replace_package, key, sizeof(app->launch_replace_package));
+    if (choices->leave_out_saves[0]) {
+        memcpy(app->launch_leave_out_key, key, sizeof(app->launch_leave_out_key));
+        app->launch_leave_out_unreadable = choices->leave_out_unreadable;
+        snprintf(app->launch_leave_out_saves, sizeof(app->launch_leave_out_saves), "%s",
+                 choices->leave_out_saves);
+    }
+}
+static void player_app_request_start(PlayerApp *app, int game_index, bool online);
+static bool player_app_start_original_build(PlayerApp *app, int game_index);
 
 bool player_app_retry_from_error(PlayerApp *app) {
     if (!app || !player_error_retry_label(&app->last_error)) return false;
     if (app->last_error.retry == PLAYER_ERROR_RETRY_DELETE_KEPT) {
         return player_app_delete_kept_from_error(app);
     }
+    if (app->last_error.retry == PLAYER_ERROR_RETRY_QUEUE) {
+        /* The queue starts the version that waited, behind the library, and goes on (#5910). */
+        player_dev_log_add(app, "error", "%s: the build queue tries %s again",
+                           app->last_error.error_code, app->last_error.subject_disc_id);
+        player_app_set_view(app, VIEW_LIBRARY);
+        return player_app_build_queue_resume(app);
+    }
     /* The card's own image: by the disc ID alone a retry could start the other
        image of it (audit 2026-11-17). */
     int index = player_app_error_subject_index(app, &app->last_error);
-    if (index < 0) return false;
+    if (index < 0) {
+        player_app_set_error(app, "LIBRARY_TITLE_NOT_FOUND", "Game not found in library",
+                             NK_UI_STR(ERROR_GAME_LEFT_LIBRARY), "Back to library", VIEW_LIBRARY);
+        return false;
+    }
     PlayerErrorRetry retry = app->last_error.retry;
     player_dev_log_add(app, "error", "%s: %s for %s", app->last_error.error_code,
                        retry == PLAYER_ERROR_RETRY_RESTART_GAME    ? "restart"
                        : retry == PLAYER_ERROR_RETRY_WITHOUT_PACK  ? "play without the texture pack"
                        : retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES ? "start without the named saves"
+                       : retry == PLAYER_ERROR_RETRY_PLAY          ? "play without bringing the save in"
                                                                    : "build again",
                        app->last_error.subject_disc_id);
     app->selected_game_index = index;
     player_app_set_view(app, VIEW_LIBRARY);
-    if (retry == PLAYER_ERROR_RETRY_WITHOUT_PACK) {
-        /* This one launch leaves the pack out; the stored choice stays for the next. It is armed
-           only once the launch is asked for, so a request refused here (its package rebuilding)
-           leaves nothing behind for a later launch. */
-        char key[PLAYER_DISC_ID_KEY_LEN];
-        if (!player_disc_id_key(app->games[index].disc_id, key)) return false;
-        player_app_request_launch(app, index);
-        if (app->request_launch && app->request_launch_index == index)
-            memcpy(app->launch_without_pack, key, sizeof(app->launch_without_pack));
-        return true;
-    }
-    if (retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES) {
-        /* The user chose it on the card that named the folders: this launch records exactly
-           those as left-by-choice before it plans the first move again (#2744). */
-        char key[PLAYER_DISC_ID_KEY_LEN];
-        if (!player_disc_id_key(app->games[index].disc_id, key)) return false;
-        const bool unreadable = app->last_error.leave_out_unreadable;
-        char folders[sizeof(app->launch_leave_out_saves)];
-        snprintf(folders, sizeof(folders), "%s", app->last_error.leave_out_saves);
-        player_app_request_launch(app, index);
-        if (app->request_launch && app->request_launch_index == index) {
-            memcpy(app->launch_leave_out_key, key, sizeof(app->launch_leave_out_key));
-            app->launch_leave_out_unreadable = unreadable;
-            snprintf(app->launch_leave_out_saves, sizeof(app->launch_leave_out_saves), "%s",
-                     folders);
+    /* The card is about the latest launch, so a Play online start is one again. */
+    char started[PLAYER_DISC_ID_KEY_LEN];
+    const bool online = player_disc_id_key(app->games[index].disc_id, started) &&
+                        strcmp(app->started_online, started) == 0;
+    if (retry == PLAYER_ERROR_RETRY_BUILD) {
+        /* A new refusal has its own card, which stays (#5912). The build of the original game for
+           Play online is tried again as that. */
+        if (player_app_build_is_original(app) &&
+            strcmp(app->build_session.disc_id, app->games[index].disc_id) == 0) {
+            (void)player_app_start_original_build(app, index);
+        } else {
+            (void)player_app_start_package_build(app, index);
         }
         return true;
     }
-    if (retry == PLAYER_ERROR_RETRY_RESTART_GAME) {
-        /* The same launch PLAY runs, on the event loop's launch worker. */
-        player_app_request_launch(app, index);
-        return true;
+    /* The same launch PLAY runs, on the event loop's launch worker, with what the refused start
+       was told and this card's own choice. */
+    PlayerLaunchChoices choices = app->last_error.launch_choices;
+    if (retry == PLAYER_ERROR_RETRY_WITHOUT_PACK) {
+        /* This one launch leaves the pack out; the stored choice stays for the next. */
+        choices.without_pack = true;
+    } else if (retry == PLAYER_ERROR_RETRY_WITHOUT_SAVES) {
+        /* The user chose it on the card that named the folders: this launch records exactly
+           those as left-by-choice before it plans the first move again (#2744). A folder an
+           earlier card named is on record by now. */
+        choices.leave_out_unreadable = app->last_error.leave_out_unreadable;
+        snprintf(choices.leave_out_saves, sizeof(choices.leave_out_saves), "%s",
+                 app->last_error.leave_out_saves);
     }
-    return player_app_start_package_build(app, index);
+    /* Add was answered for this start: the question is not asked again. */
+    if (choices.add_build) {
+        player_app_queue_launch(app, index);
+        if (online && app->request_launch && app->request_launch_index == index) {
+            char key[PLAYER_DISC_ID_KEY_LEN];
+            if (player_disc_id_key(app->games[index].disc_id, key))
+                memcpy(app->launch_online, key, sizeof(app->launch_online));
+        }
+    } else {
+        player_app_request_start(app, index, online);
+    }
+    player_app_arm_launch_choices(app, index, &choices);
+    return true;
 }
 
 /* The runtime's last-resort reporter's header (src/rt/driver.c, sr_crash_filter). A
@@ -7798,11 +9269,94 @@ static bool player_report_is_profile_name_char(char c, bool allow_backslash) {
     return strchr("\"'<>|:*?,;(){}[]\r\n\t", c) == NULL;
 }
 
+/* "\\?\" or "\\.\", also JSON-escaped (report_bundle._DEVICE_PREFIX). */
+static size_t player_report_match_device_prefix(const char *p) {
+    size_t n = strspn(p, "\\");
+    if (n < 2u || n > 4u || (p[n] != '?' && p[n] != '.') || p[n + 1u] != '\\') return 0;
+    return n + (p[n + 2u] == '\\' ? 3u : 2u);
+}
+
+/* A character as JSON escapes it ("\u00fc"), report_bundle._ESCAPED_CHAR. */
+static size_t player_report_match_escaped_char(const char *p) {
+    if (p[0] != '\\' || (p[1] != 'u' && p[1] != 'U')) return 0;
+    for (size_t i = 2; i < 6u; ++i)
+        if (!isxdigit((unsigned char)p[i])) return 0;
+    return 6u;
+}
+
+/* The known profile folder at p in any spelling a log might hold, as report_bundle._path_regex:
+   either slash, doubled slashes (JSON escapes), a "\\?\" or "file:///" prefix. */
+static size_t player_report_match_home(const char *start, const char *p, const char *home) {
+    size_t home_len = home ? strlen(home) : 0;
+    size_t letters = 0;
+    while (home_len > 0 && player_report_is_sep(home[home_len - 1u])) --home_len;
+    for (size_t i = 0; i < home_len; ++i) letters += ((unsigned char)home[i] & 0xC0u) != 0x80u;
+    if (letters < 3u) return 0;
+    const bool drive = isalpha((unsigned char)home[0]) && home[1] == ':';
+    const char *cur = p;
+    size_t i = 0;
+    if (drive) {
+        size_t prefix = player_report_match_device_prefix(cur);
+        if (prefix == 0 && player_report_ci_prefix(cur, "file:/") > 0)
+            prefix = 5u + strspn(cur + 5, "/");
+        if (prefix == 0) prefix = player_report_ci_prefix(cur, "/mnt/");
+        if (prefix == 0 && *cur == '/') prefix = 1u;
+        cur += prefix;
+        if (tolower((unsigned char)*cur) != tolower((unsigned char)home[0]) || cur[1] != ':')
+            return 0;
+        cur += 2;
+        i = 2;
+    } else if (p > start && (isalnum((unsigned char)p[-1]) || strchr("_.-", p[-1]) != NULL) &&
+               !player_redact_after_escape(start, p)) {
+        return 0;
+    }
+    for (bool first = true; i < home_len; first = false) {
+        size_t seps = 0;
+        size_t part = 0;
+        bool sep_wanted = drive || !first || player_report_is_sep(home[i]);
+        while (i < home_len && player_report_is_sep(home[i])) ++i;
+        while (i + part < home_len && !player_report_is_sep(home[i + part])) ++part;
+        if (part == 0) return 0;
+        if (sep_wanted) {
+            while (player_report_is_sep(cur[seps])) ++seps;
+            if (seps == 0) return 0;
+        }
+        size_t hit = player_redact_match(cur + seps, home + i, part, drive);
+        /* The last backslash can belong to an escaped first letter. */
+        if (hit == 0 && seps > 1u && cur[seps - 1u] == '\\')
+            hit = player_redact_match(cur + --seps, home + i, part, drive);
+        if (hit == 0) return 0;
+        cur += seps + hit;
+        i += part;
+    }
+    if (isalnum((unsigned char)*cur) || *cur == '_' || *cur == '-') return 0;
+    return (size_t)(cur - p);
+}
+
+/* The apostrophe of "O'Neil" at p, with a character before it, is part of the name; as a quote it
+   has no letter on one of its sides (report_bundle._APOSTROPHE). */
+static bool player_report_is_apostrophe(const char *p) {
+    unsigned char before = (unsigned char)p[-1];
+    unsigned char after = (unsigned char)p[1];
+    return *p == '\'' && (isalnum(before) || before >= 0x80u) && (isalpha(after) || after >= 0x80u);
+}
+
+/* The next path at `at`, inside a match that began at `start`: a drive or a "\\?\" prefix, where a
+   user folder's name ends (report_bundle._NEXT_PATH). */
+static bool player_report_is_next_path(const char *start, const char *at) {
+    if (player_report_match_device_prefix(at) > 0) return true;
+    return isalpha((unsigned char)at[0]) && at[1] == ':' && player_report_is_sep(at[2]) &&
+           (!isalnum((unsigned char)at[-1]) || player_redact_after_escape(start, at));
+}
+
 /* Matches report_bundle._USERS_DIR at p (case-insensitive). */
 static size_t player_report_match_users_dir(const char *p, bool *is_generic_out) {
     const char *cur = p;
-    if (cur[0] == '\\' && cur[1] == '\\' && (cur[2] == '?' || cur[2] == '.') && cur[3] == '\\') {
-        cur += 4;
+    size_t device = player_report_match_device_prefix(cur);
+    if (device > 0) {
+        cur += device;
+        if (!player_report_is_sep(*cur) && cur[-2] == '\\' &&
+            !(isalpha((unsigned char)cur[0]) && cur[1] == ':')) --cur;
     } else if (player_report_ci_prefix(cur, "file:/")) {
         const char *slash_start = cur + 5;
         const char *slash_end = slash_start;
@@ -7835,7 +9389,12 @@ static size_t player_report_match_users_dir(const char *p, bool *is_generic_out)
     if (!player_report_is_sep(*cur)) return 0;
     while (player_report_is_sep(*cur)) ++cur;
     const char *name_start = cur;
-    while (player_report_is_profile_name_char(*cur, false)) ++cur;
+    while (!player_report_is_next_path(p, cur)) {
+        size_t escaped = player_report_match_escaped_char(cur);
+        if (escaped == 0 && !player_report_is_profile_name_char(*cur, false) &&
+            !player_report_is_apostrophe(cur)) break;
+        cur += escaped > 0 ? escaped : 1u;
+    }
     size_t name_len = (size_t)(cur - name_start);
     if (name_len == 0) return 0;
     if (is_generic_out) {
@@ -7849,7 +9408,8 @@ static size_t player_report_match_posix_home(const char *start, const char *p,
                                              bool *is_generic_out) {
     if (p > start) {
         char prev = p[-1];
-        if (isalnum((unsigned char)prev) || prev == '_' || prev == '.' || prev == '-') {
+        if ((isalnum((unsigned char)prev) || prev == '_' || prev == '.' || prev == '-') &&
+            !player_redact_after_escape(start, p)) {
             return 0;
         }
     }
@@ -7863,7 +9423,9 @@ static size_t player_report_match_posix_home(const char *start, const char *p,
         return 0;
     }
     const char *name_start = cur;
-    while (player_report_is_profile_name_char(*cur, true)) ++cur;
+    while (!player_report_is_next_path(p, cur) &&
+           (player_report_is_profile_name_char(*cur, true) || player_report_is_apostrophe(cur)))
+        ++cur;
     size_t name_len = (size_t)(cur - name_start);
     if (name_len == 0) return 0;
     if (is_generic_out) {
@@ -7872,7 +9434,32 @@ static size_t player_report_match_posix_home(const char *start, const char *p,
     return (size_t)(cur - p);
 }
 
-/* Matches report_bundle._OUTSIDE_PATH_START at p. */
+/* The server at p, with its two backslashes, or four when JSON-escaped; what follows is a
+   separator, or the "~" that hid a user folder directly on the server
+   (report_bundle._UNC_HOST). */
+static size_t player_report_match_unc_host(const char *p) {
+    if (p[0] != '\\' || p[1] != '\\') return 0;
+    const char *cur = p + (p[2] == '\\' && p[3] == '\\' ? 4 : 2);
+    const char *share = NULL;
+    for (const char *first = cur;; ) {
+        size_t escaped = player_report_match_escaped_char(cur);
+        unsigned char c = (unsigned char)*cur;
+        if (escaped > 0) {
+            if (cur > first && share == NULL) share = cur;
+            cur += escaped;
+        } else if (isalnum(c) || c >= 0x80u || c == '_' || c == '$' ||
+                   (cur > first && (c == '.' || c == '-'))) {
+            ++cur;
+        } else {
+            if (cur == first) return 0;
+            break;
+        }
+    }
+    if (player_report_is_sep(*cur) || *cur == '~') return (size_t)(cur - p);
+    return share != NULL ? (size_t)(share - p) : 0;
+}
+
+/* Matches report_bundle._OUTSIDE_PATH_START's own paths at p. */
 static size_t player_report_match_outside_start(const char *start, const char *p) {
     if (p > start) {
         char prev = p[-1];
@@ -7883,9 +9470,11 @@ static size_t player_report_match_outside_start(const char *start, const char *p
         if (word_before && !escaped_break) return 0;
     }
     const char *cur = p;
-    if (cur[0] == '\\' && cur[1] == '\\' && (cur[2] == '?' || cur[2] == '.') &&
-        cur[3] == '\\' && isalpha((unsigned char)cur[4]) && cur[5] == ':') {
-        cur += 6;
+    size_t device = player_report_match_device_prefix(cur);
+    if (device > 0 && isalpha((unsigned char)cur[device]) && cur[device + 1u] == ':') {
+        cur += device + 2u;
+    } else if (device > 0 && player_report_ci_prefix(cur + device, "unc") > 0) {
+        cur += device + 3u;
     } else if (strncmp(cur, "file:/", 6) == 0) {
         const char *q = cur + 6;
         while (*q == '/') ++q;
@@ -7895,21 +9484,95 @@ static size_t player_report_match_outside_start(const char *start, const char *p
         cur += 2;
     } else if (strncmp(cur, "/mnt/", 5) == 0 && isalpha((unsigned char)cur[5])) {
         cur += 6;
-    } else if (cur[0] == '\\' && cur[1] == '\\') {
-        const char *q = cur + 2;
-        if (q[0] == '\\' && q[1] == '\\') q += 2;
-        if (!(isalnum((unsigned char)*q) || *q == '_' || *q == '$')) return 0;
-        ++q;
-        while (isalnum((unsigned char)*q) || *q == '.' || *q == '_' || *q == '$' || *q == '-') {
-            ++q;
-        }
-        cur = q;
     } else {
-        return 0;
+        size_t host = player_report_match_unc_host(cur);
+        if (host == 0) return 0;
+        cur += host;
+        if (*cur == '~') return host;
     }
     if (!player_report_is_sep(*cur)) return 0;
     while (player_report_is_sep(*cur)) ++cur;
     return (size_t)(cur - p);
+}
+
+/* The JSON-escaped folders below the profile folder from the "~" at p ("~\\AppData\\Local"), up to
+   the last one: their double backslashes are no UNC share (#5960; "below" in
+   report_bundle._OUTSIDE_PATH_START). No folder name ends in a space, so after one a share can
+   start. 0 when none follow. */
+static size_t player_report_match_below_home(const char *p) {
+    const char *cur = p + 1;
+    if (*p != '~') return 0;
+    while (cur[0] == '\\' && cur[1] == '\\' && cur[2] != '\\') {
+        const char *name = cur + 2;
+        const char *end = name;
+        for (;;) {
+            size_t escaped = player_report_match_escaped_char(end);
+            if (escaped == 0 && (*end == '\0' || strchr("\\/\r\n\t\"'<>|:*?,;", *end) != NULL))
+                break;
+            end += escaped > 0 ? escaped : 1u;
+        }
+        cur = name;
+        if (end == name || end[-1] == ' ' || end[0] != '\\' || end[1] != '\\' || end[2] == '\\')
+            break;
+        cur = end;
+    }
+    return cur == p + 1 ? 0u : (size_t)(cur - p);
+}
+
+/* The suffix of a file at p (report_bundle._FILE_SUFFIX), 0 for none. */
+static size_t player_report_match_file_suffix(const char *p) {
+    static const char *const k_suffixes[] = {".iso", ".cso", ".chd", ".zip", ".7z", ".pbp",
+                                             ".prx", ".elf", ".bin", ".exe", ".dll", ".jsonl",
+                                             ".json", ".txt", ".log", ".py"};
+    for (size_t i = 0; *p == '.' && i < sizeof(k_suffixes) / sizeof(k_suffixes[0]); ++i) {
+        size_t n = player_report_ci_prefix(p, k_suffixes[i]);
+        if (n > 0 && !isalnum((unsigned char)p[n])) return n;
+    }
+    return 0;
+}
+
+/* Where the outside path at p ends, its drive or server ending at `body`; the rule and its
+   reasons are report_bundle._outside_path_end's. */
+static const char *player_report_outside_end(const char *p, const char *body) {
+    const char *end = body;
+    while (*end != '\0' && (strchr("\r\n\t\"'<>|*,;", *end) == NULL ||
+                            player_report_is_apostrophe(end))) {
+        /* A question mark between backslashes is the next "\\?\", and a colon after a lone letter
+           and before a slash the next drive. */
+        if (*end == '?' && (end[-1] != '\\' || end[1] != '\\')) break;
+        if (*end == ':' && !(isalpha((unsigned char)end[-1]) && !isalnum((unsigned char)end[-2]) &&
+                             player_report_is_sep(end[1]))) break;
+        ++end;
+    }
+    const char *line_end = end + strcspn(end, "\r\n\"");
+    size_t doubled = 0;
+    for (const char *q = p; q < end;) {
+        size_t run = strspn(q, "\\");
+        if (run == 0) {
+            ++q;
+            continue;
+        }
+        /* A share or a device path as it is, not JSON-escaped (report_bundle._FOLDER_END). */
+        if (run == 2u && (q == p || !(isalnum((unsigned char)q[-1]) || (unsigned char)q[-1] >= 0x80u ||
+                                      strchr("_:)]", q[-1]) != NULL))) break;
+        q += run;
+        if (run % 2u == 0) {
+            ++doubled;
+            continue;
+        }
+        if ((*q == '"' && doubled > 0) ||
+            ((*q == 'n' || *q == 'r' || *q == 't') && doubled > 1u)) end = line_end = q - 1;
+        break;
+    }
+    const char *file_end = NULL;
+    for (const char *q = body; q < end; ++q) {
+        size_t suffix = player_report_match_file_suffix(q);
+        if (suffix > 0 && q[suffix] == ' ' && q + suffix < end) file_end = q + suffix;
+    }
+    if (file_end == NULL) return end;
+    for (const char *q = file_end; q < line_end; ++q)
+        if (player_report_is_sep(*q) || player_report_match_file_suffix(q) > 0) return end;
+    return file_end;
 }
 
 static bool player_report_buf_append(char *out, size_t out_size, size_t *used,
@@ -7918,6 +9581,27 @@ static bool player_report_buf_append(char *out, size_t out_size, size_t *used,
     memcpy(out + *used, data, len);
     *used += len;
     return true;
+}
+
+static void player_report_redact_home(const char *in, const char *home, char *out,
+                                      size_t out_size) {
+    size_t used = 0;
+    if (out_size == 0) return;
+    for (const char *p = in; *p != '\0';) {
+        size_t len = player_report_match_home(in, p, home);
+        if (!player_report_buf_append(out, out_size, &used, len > 0 ? "~" : p, 1u)) break;
+        p += len > 0 ? len : 1u;
+    }
+    out[used] = '\0';
+}
+
+/* "~" for the user folder that ends at `end`, and the space or "=" its match ends in: no folder name
+   does, so it parts the folder from the next path. Without it, a share there would touch the "~" and
+   look like a JSON-escaped folder below it (users_dir in report_bundle.redact_text). */
+static bool player_report_append_home(char *out, size_t out_size, size_t *used, const char *end) {
+    const char shown[2] = {'~', end[-1]};
+    return player_report_buf_append(out, out_size, used, shown,
+                                    end[-1] == ' ' || end[-1] == '=' ? 2u : 1u);
 }
 
 static void player_report_redact_users_dir(const char *in, char *out, size_t out_size) {
@@ -7931,7 +9615,7 @@ static void player_report_redact_users_dir(const char *in, char *out, size_t out
             if (is_generic) {
                 if (!player_report_buf_append(out, out_size, &used, p, len)) break;
             } else {
-                if (!player_report_buf_append(out, out_size, &used, "~", 1u)) break;
+                if (!player_report_append_home(out, out_size, &used, p + len)) break;
             }
             p += len;
             continue;
@@ -7953,7 +9637,7 @@ static void player_report_redact_posix_home(const char *in, char *out, size_t ou
             if (is_generic) {
                 if (!player_report_buf_append(out, out_size, &used, p, len)) break;
             } else {
-                if (!player_report_buf_append(out, out_size, &used, "~", 1u)) break;
+                if (!player_report_append_home(out, out_size, &used, p + len)) break;
             }
             p += len;
             continue;
@@ -7969,6 +9653,12 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
     const char *p = in;
     if (out_size == 0) return;
     while (*p != '\0') {
+        size_t below_len = player_report_match_below_home(p);
+        if (below_len > 0) {
+            if (!player_report_buf_append(out, out_size, &used, p, below_len)) break;
+            p += below_len;
+            continue;
+        }
         size_t start_len = player_report_match_outside_start(in, p);
         if (start_len > 0) {
             bool is_generic = false;
@@ -7978,8 +9668,7 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
                 p += shape_len;
                 continue;
             }
-            const char *end = p + start_len;
-            while (*end != '\0' && strchr("\r\n\t\"'<>|:*?,;", *end) == NULL) ++end;
+            const char *end = player_report_outside_end(p, p + start_len);
             if (!player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
             p = end;
             continue;
@@ -7990,12 +9679,40 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
     out[used] = '\0';
 }
 
+/* The company in One Drive's folder name becomes "<path>" (report_bundle._ONEDRIVE_COMPANY). */
+static void player_report_redact_onedrive(const char *in, char *out, size_t out_size) {
+    size_t used = 0;
+    const char *p = in;
+    if (out_size == 0) return;
+    while (*p != '\0') {
+        size_t len = p > in && player_report_is_sep(p[-1]) ? player_report_ci_prefix(p, "One" "Drive")
+                                                           : 0u;
+        if (len > 0 && p[len] == ' ') ++len;
+        if (len == 0 || p[len] != '-') {
+            if (!player_report_buf_append(out, out_size, &used, p, 1u)) break;
+            ++p;
+            continue;
+        }
+        ++len;
+        if (p[len] == ' ') ++len;
+        if (!player_report_buf_append(out, out_size, &used, p, len)) break;
+        const char *name = p + len;
+        for (p = name;;) {
+            size_t escaped = player_report_match_escaped_char(p);
+            if (escaped == 0 && (*p == '\0' || strchr("\\/\r\n\t\"<>|:*?", *p) != NULL)) break;
+            p += escaped > 0 ? escaped : 1u;
+        }
+        if (p > name && !player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
+    }
+    out[used] = '\0';
+}
+
 /* Copy details and the report link share one redaction, following the report ZIP's
    order (tools/nk_core/report_bundle.py, redact_text): the known profile folder as
    "~", other accounts' Windows/POSIX profile shapes as "~" (generic profile names
    such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/ or
-   UNC path as "<path>", then the account name as a whole word as "<user>", then the
-   machine name as a whole word as "<host>". */
+   UNC path as "<path>", the company in a One Drive folder's name too, then the account name as a
+   whole word as "<user>", then the machine name as a whole word as "<host>". */
 static bool player_report_redact(const char *in, const char *profile, const char *user,
                                  const char *host, char *out, size_t out_size) {
     if (!out || out_size == 0) return false;
@@ -8003,30 +9720,30 @@ static bool player_report_redact(const char *in, const char *profile, const char
     const char *src = in ? in : "";
     size_t src_len = strlen(src);
     if (src_len > (SIZE_MAX - 64u) / 3u) return false;
-    size_t shrink_cap = src_len + 16u;
-    size_t path_cap = src_len * 2u + 64u;
-    size_t user_cap = src_len * 3u + 64u;
-    char *buf_a = (char *)malloc(shrink_cap);
-    char *buf_b = (char *)malloc(shrink_cap);
-    char *buf_c = (char *)malloc(path_cap);
-    char *buf_d = (char *)malloc(user_cap);
-    if (!buf_a || !buf_b || !buf_c || !buf_d) {
+    /* The longest replacement needs three times what it replaces ("<user>" for two letters). */
+    size_t cap = src_len * 3u + 64u;
+    char *buf_a = (char *)malloc(cap);
+    char *buf_b = (char *)malloc(cap);
+    if (!buf_a || !buf_b) {
         free(buf_a);
         free(buf_b);
-        free(buf_c);
-        free(buf_d);
         return false;
     }
-    (void)player_display_text_with_home(src, profile, buf_a, shrink_cap);
-    player_report_redact_users_dir(buf_a, buf_b, shrink_cap);
-    player_report_redact_posix_home(buf_b, buf_a, shrink_cap);
-    player_report_redact_outside_paths(buf_a, buf_c, path_cap);
-    (void)player_dev_log_redact(buf_c, NULL, user, buf_d, user_cap);
-    (void)player_redact_whole_word(buf_d, host, "<host>", out, out_size);
+    /* The sound device first, as in the report ZIP: a path can hide the "audio:" before it. */
+    (void)player_dev_log_redact(src, NULL, NULL, buf_b, cap);
+    /* Both spellings of the profile folder (player_home_spellings), the longer one first. */
+    const PlayerHomeSpellings homes = player_home_spellings(profile);
+    const int longer = homes.length[1] > homes.length[0];
+    player_report_redact_home(buf_b, homes.length[longer] ? homes.text[longer] : NULL, buf_a, cap);
+    player_report_redact_home(buf_a, homes.length[!longer] ? homes.text[!longer] : NULL, buf_b, cap);
+    player_report_redact_users_dir(buf_b, buf_a, cap);
+    player_report_redact_posix_home(buf_a, buf_b, cap);
+    player_report_redact_outside_paths(buf_b, buf_a, cap);
+    player_report_redact_onedrive(buf_a, buf_b, cap);
+    (void)player_dev_log_redact(buf_b, NULL, user, buf_a, cap);
+    (void)player_redact_whole_word(buf_a, host, "<host>", out, out_size);
     free(buf_a);
     free(buf_b);
-    free(buf_c);
-    free(buf_d);
     return true;
 }
 
@@ -8154,13 +9871,13 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     char events[8][PLAYER_DEV_LOG_LINE_MAX];
     size_t event_count = 0;
     size_t event_next = 0;
-    char renderer[32] = "";
+    char renderer[sizeof(error->launch_renderer)];
+    snprintf(renderer, sizeof(renderer), "%s", error->launch_renderer);
     bool native_crash_reported = false;
     FILE *run_log = error->log_file_path[0]
         ? nk_fopen_utf8(error->log_file_path, "rb") : NULL;
     if (run_log) {
         static const char event_prefix[] = "BOOT_EVENT ";
-        static const char window_prefix[] = "BOOT_EVENT phase=window_ready backend=";
         char chunk[PLAYER_DEV_LOG_LINE_MAX];
         bool at_line_start = true;
         while (fgets(chunk, sizeof(chunk), run_log)) {
@@ -8183,15 +9900,7 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
                 while (len > 0 && (chunk[len - 1] == '\n' || chunk[len - 1] == '\r')) {
                     chunk[--len] = '\0';
                 }
-                /* The game window's renderer: vulkan, gdi or offscreen. */
-                if (strncmp(chunk, window_prefix, sizeof(window_prefix) - 1u) == 0) {
-                    const char *name = chunk + sizeof(window_prefix) - 1u;
-                    size_t n = strcspn(name, " ");
-                    if (n > 0 && n < sizeof(renderer)) {
-                        memcpy(renderer, name, n);
-                        renderer[n] = '\0';
-                    }
-                }
+                player_boot_event_renderer(chunk, renderer, sizeof(renderer));
                 /* Keep the last eight: a ring, read back oldest first. */
                 memcpy(events[event_next], chunk, len + 1u);
                 event_next = (event_next + 1u) % 8u;
@@ -8217,6 +9926,26 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
         return 0;
     }
     return strlen(out);
+}
+
+size_t player_app_format_log_report(const PlayerApp *app, const char *version,
+                                    char *out, size_t out_size) {
+    size_t used = player_app_format_error_report(app, version, out, out_size);
+    const size_t count = player_dev_log_count(app);
+    size_t first = count, room;
+    if (used == 0u || count == 0u) return used;
+    player_report_append(out, out_size, &used, "", "Latest log lines:");
+    room = out_size - used - 1u;
+    while (first > 0u && count - first < PLAYER_LOG_REPORT_LINES) {
+        const size_t length = strlen(player_dev_log_line(app, first - 1u)) + 3u;
+        if (length > room) break;
+        room -= length;
+        --first;
+    }
+    for (; first < count; ++first) {
+        player_report_append(out, out_size, &used, "  ", player_dev_log_line(app, first));
+    }
+    return used;
 }
 
 /* ---- Report this game -------------------------------------------------------
@@ -8309,6 +10038,9 @@ bool player_error_offers_report(const ErrorState *error) {
         /* A launch that could not prepare or start the game's program (#5056). */
         "RUNTIME_NOT_FOUND", "STAGED_EXECUTABLE_INVALID", "MANIFEST_MISMATCH",
         "PROCESS_SPAWN_FAILED",
+        /* A game's build that found Nakagawa's own build files missing or damaged, or could
+           not start the package builder (#5056). */
+        "CLI_NOT_FOUND", "PREREQUISITE_MANIFEST_INVALID", "SPAWN_FAILED",
     };
     if (!error || !error->subject_disc_id[0]) return false;
     for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
@@ -8575,6 +10307,43 @@ const char *player_runtime_stop_feature(const char *boundary) {
     return "a system feature";
 }
 
+bool player_vulkan_missing(NkHostKind host, const char *answer) {
+    return host == NK_HOST_ANDROID && answer && strcmp(answer, "0") == 0;
+}
+
+void player_early_exit_details(NkHostKind host, int exit_code, uint64_t elapsed_ms, char *out,
+                               size_t out_size) {
+    /* Elsewhere a program's own 126 and 127 mean nothing the player knows. */
+    const char *meaning = host != NK_HOST_ANDROID ? ""
+                          : exit_code == 126 ? NK_UI_STR(ERROR_EXIT_FILES_REFUSED)
+                          : exit_code == 127 ? NK_UI_STR(ERROR_EXIT_NOT_STARTED)
+                                             : "";
+    if (!out || out_size == 0u) return;
+    snprintf(out, out_size, "%s%sExit code %d after %llu ms.", meaning, meaning[0] ? " " : "",
+             exit_code, (unsigned long long)elapsed_ms);
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+NkHostKind (*g_player_state_test_run_host)(void) = NULL;
+#endif
+
+/* The host whose exit codes a finished run's card reads. */
+static NkHostKind player_run_host(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_player_state_test_run_host) return g_player_state_test_run_host();
+#endif
+    return nk_platform_host_kind();
+}
+
+PlayerCardText player_window_unavailable_card_for_host(NkHostKind host) {
+    if (host == NK_HOST_ANDROID) {
+        return (PlayerCardText){ NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_TITLE_DEVICE),
+                                 NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_MESSAGE_DEVICE) };
+    }
+    return (PlayerCardText){ NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_TITLE),
+                             NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_MESSAGE) };
+}
+
 void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                                     const char *boundary, unsigned int issue,
                                     int exit_code, uint64_t elapsed_ms,
@@ -8622,8 +10391,9 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
         /* No presenter could open the game window, so the game was not started (#5083, gui.c
            gui_window_unavailable_stop). The card says what to check; the cause is in the log,
            whose path the card shows. */
-        player_app_set_error(app, code, NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_TITLE),
-                             NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_MESSAGE),
+        const PlayerCardText card = player_window_unavailable_card_for_host(nk_platform_host_kind());
+        player_app_set_error(app, code, card.title,
+                             app->vulkan_missing ? NK_UI_STR(ERROR_NO_VULKAN) : card.message,
                              NK_UI_STR(ERROR_BACK_TO_LIBRARY), VIEW_LIBRARY);
         snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                  NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_REASON_FORMAT), where);
@@ -8689,8 +10459,8 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                              "again. If it keeps happening, use Copy details and include the "
                              "report when you ask for help.",
                              "Back to library", VIEW_LIBRARY);
-        snprintf(app->last_error.details, sizeof(app->last_error.details),
-                 "Exit code %d after %llu ms.", exit_code, (unsigned long long)elapsed_ms);
+        player_early_exit_details(player_run_host(), exit_code, elapsed_ms,
+                                  app->last_error.details, sizeof(app->last_error.details));
     } else if (strcmp(code, "RUNTIME_START_TIMEOUT") == 0) {
         player_app_set_error(app, code, "Game couldn't start",
                              "The game didn't start, so it was stopped. Press Restart game to "
@@ -8722,6 +10492,8 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
         if (strcmp(disc_id, app->launch_session.disc_id) == 0) {
             snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path),
                      "%s", app->running_iso_path);
+            snprintf(app->last_error.launch_renderer, sizeof(app->last_error.launch_renderer),
+                     "%s", app->child_renderer);
             if (app->launch_session.package_launch) {
                 player_package_report_line(NK_RUNTIME_PACKAGE_OK,
                                            app->launch_session.package_identity,
@@ -8875,6 +10647,7 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     if (!app) return false;
 
     app->boot_event_read_offset = 0;
+    app->child_renderer[0] = '\0';
     app->startup_stop[0] = '\0';
     app->startup_reason[0] = '\0';
     app->startup_stop_open_page = false;
@@ -8962,16 +10735,33 @@ void player_launcher_note_presented(PlayerLauncherShown *shown, uint64_t key, ui
     shown->at_ms = now_ms;
 }
 
-/* The game a launch card is about, for its Report and retry buttons: its disc ID and its own
-   image (two images can share a disc ID). Both buttons need the disc ID, so a launch that
-   named no game gets neither. */
+/* The game a card is about, for its Report and retry buttons: its disc ID and its own
+   image (two images can share a disc ID). Both buttons need the disc ID, so a card that
+   names no game gets neither. */
+static void player_error_set_subject(PlayerApp *app, const char *disc_id, const char *iso_path,
+                                     PlayerErrorRetry retry) {
+    snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
+             disc_id);
+    snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
+             iso_path);
+    app->last_error.retry = retry;
+}
+
 static void player_error_set_launch_subject(PlayerApp *app, const GameRecord *game,
                                             PlayerErrorRetry retry) {
-    snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
-             game->disc_id);
-    snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
-             game->iso_path);
-    app->last_error.retry = retry;
+    player_error_set_subject(app, game->disc_id, game->iso_path, retry);
+}
+
+/* Keeps on a refused start's card what that start was told, for the card's own retry (#5912).
+   A build it already installed from the inbox needs no Add again. */
+static void player_error_keep_launch_choices(PlayerApp *app, const PlayerLaunchWork *work) {
+    PlayerLaunchChoices *choices = &app->last_error.launch_choices;
+    choices->without_pack = work->without_pack;
+    choices->add_build = work->add_android_package && !work->installed_android_package;
+    choices->replace_package = work->replace_android_package && !work->installed_android_package;
+    choices->leave_out_unreadable = work->stick_leave_out_unreadable;
+    snprintf(choices->leave_out_saves, sizeof(choices->leave_out_saves), "%s",
+             work->stick_leave_out);
 }
 
 /* Copies a boundary reason into the error card. The card holds a whole launcher reason; a
@@ -9014,8 +10804,8 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     /* "Play without the pack" covers this launch only, so it is taken now, whatever follows. */
     char game_key[PLAYER_DISC_ID_KEY_LEN];
     const bool have_key = player_disc_id_key(game->disc_id, game_key);
-    const bool without_pack = have_key && app->launch_without_pack[0] &&
-                              strcmp(app->launch_without_pack, game_key) == 0;
+    work->without_pack = have_key && app->launch_without_pack[0] &&
+                         strcmp(app->launch_without_pack, game_key) == 0;
     /* So does Add in the question about the inbox's build; "Replace and play" (#4498) needs it. */
     work->add_android_package = have_key && app->launch_add_build[0] &&
                                 strcmp(app->launch_add_build, game_key) == 0;
@@ -9028,17 +10818,19 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
         snprintf(work->stick_leave_out, sizeof(work->stick_leave_out), "%s",
                  app->launch_leave_out_saves);
     }
+    const bool online = have_key && strcmp(app->launch_online, game_key) == 0;
+    snprintf(app->started_online, sizeof(app->started_online), "%s", online ? game_key : "");
     player_app_discard_launch_request(app);
     /* Empty until the recovery writes its reason, so a refusal that writes none never shows
        stack bytes (#5029). */
     char recovery[PLAYER_ERROR_DETAILS_MAX] = "";
     if (!player_saves_recover(recovery, sizeof(recovery))) {
-        player_app_set_error(app, "SAVES_LAYOUT_IO", "Check your saves", recovery,
-                             "Back to library", VIEW_LIBRARY);
+        player_app_set_saves_error(app, "SAVES_LAYOUT_IO", "Check your saves", recovery,
+                                   "Back to library", VIEW_LIBRARY);
         return false;
     }
     snprintf(work->stick_written_by, sizeof(work->stick_written_by), "%s", app->player_version);
-    if (app->headless_accept_presented_frames == 0u &&
+    if (app->headless_accept_presented_frames == 0u && !online &&
         player_app_title_60hz_blocked(app, game_index)) {
         /* 60 FPS game logic is on and its package is gone: the original game
            is not started in its place. */
@@ -9053,7 +10845,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
        longer reads is never used, whole or in part (contract section 6). The card says why and
        offers "Play without the pack", which starts this run with the pack left out and keeps the
        stored choice. The acceptance checkpoint runs authentic, so it has no pack. */
-    if (app->headless_accept_presented_frames == 0u && !without_pack) {
+    if (app->headless_accept_presented_frames == 0u && !work->without_pack) {
         PlayerPlayResolved play;
         player_play_resolve(&app->settings, game->disc_id, &play);
         const char *pack = play.on && play.part[PLAYER_PART_TEXPACK] == 1
@@ -9076,6 +10868,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
                 snprintf(app->last_error.subject_iso_path,
                          sizeof(app->last_error.subject_iso_path), "%s", game->iso_path);
                 app->last_error.retry = PLAYER_ERROR_RETRY_WITHOUT_PACK;
+                player_error_keep_launch_choices(app, work);
             }
             return false;
         }
@@ -9085,6 +10878,15 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     app->launch_session.config.gui_mode = !app->launch_headless;
     work->game_index = game_index;
     player_app_select_launch_game(app, game, &work->game);
+    work->check_older_save = game->disc_id[0] && app->older_saves_state != PLAYER_OLDER_SAVES_KNOWN &&
+                             !player_app_older_save(app, game_index);
+    work->hold_for_older_save = work->check_older_save;
+    if (work->check_older_save)
+        snprintf(work->older_save.slot, sizeof(work->older_save.slot), "%s", game->disc_id);
+    if (online) {
+        work->game.enhancement_package_id[0] = '\0';
+        work->game.enhancement_hook_only = false;
+    }
     if (work->game.enhancement_package_id[0]) {
         player_app_enhancement_sources(app, &work->enhancement_sources);
     }
@@ -9093,13 +10895,10 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
         work->has_package_root = true;
     }
     work->settings = app->settings;
-    /* From here on this game can go online, or have a room, whatever the switches say later. */
-    app->running_online_play = player_app_online_play_consented(&work->settings);
-    app->running_local_play = player_app_local_play_consented(&work->settings);
     if (work->settings.save_backup_keep > 0) {
         player_app_save_stamp_now(work->save_backup_stamp, sizeof(work->save_backup_stamp));
     }
-    if (without_pack && player_settings_title_pack(&work->settings, game->disc_id)) {
+    if (work->without_pack && player_settings_title_pack(&work->settings, game->disc_id)) {
         /* Only this launch's copy forgets the pack, so the runtime gets no folder and texpack is
            off on its line; the stored choice is unchanged. */
         (void)title_pack_store(&work->settings, game_key, NULL);
@@ -9108,8 +10907,15 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     }
     work->launch_headless = app->launch_headless;
     work->headless_accept_presented_frames = app->headless_accept_presented_frames;
-    work->cheats_session = app->cheats_session;
-    snprintf(work->cheats_file, sizeof(work->cheats_file), "%s", app->cheats_session_file);
+    if (online) {
+        /* Only this launch's copy changes: the game's page and Cheats stay as they are. */
+        player_settings_original_game(&work->settings, game->disc_id);
+        player_dev_log_add(app, "launch", "%s: Play online starts the original game, without "
+                           "cheats or 60 FPS game logic", game_key);
+    } else {
+        work->cheats_session = app->cheats_session;
+        snprintf(work->cheats_file, sizeof(work->cheats_file), "%s", app->cheats_session_file);
+    }
     /* The runtime's pause overlay draws with the UI fonts in the player's folder. */
     snprintf(work->ui_root, sizeof(work->ui_root), "%s", app->install_root);
     memcpy(work->launcher_display_bounds, app->launcher_display_bounds,
@@ -9137,6 +10943,27 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     }
     snprintf(work->boot_event_file_path, sizeof(work->boot_event_file_path), "%s",
              app->boot_event_file_path);
+    if (have_key && app->headless_accept_presented_frames == 0u && strcmp(app->record_next, game_key) == 0) {
+        char folder[NK_MAX_PATH];
+        if (!player_recording_new_file(game_key, folder, work->record_path)) {
+            char details[PLAYER_ERROR_DETAILS_MAX];
+            snprintf(details, sizeof(details), NK_UI_STR(ERROR_RECORDING_FOLDER_FORMAT), folder);
+            player_app_set_error_with_details(app, "RECORDING_FOLDER_UNAVAILABLE",
+                                              NK_UI_STR(ERROR_RECORDING_TITLE),
+                                              NK_UI_STR(ERROR_RECORDING_FOLDER_MESSAGE), details,
+                                              "Back to library", VIEW_LIBRARY);
+            return false;
+        }
+        /* Only this launch's copy: a recording has to replay without them. */
+        work->settings.cheats = false;
+        work->settings.online_play = false;
+        work->settings.local_play = false;
+        work->cheats_session = false;
+        app->started_online[0] = '\0';
+    }
+    /* The running flags describe the launch copy after recording has disabled networking. */
+    app->running_online_play = player_app_online_play_consented(&work->settings);
+    app->running_local_play = player_app_local_play_consented(&work->settings);
     snprintf(app->render_path_disc, sizeof(app->render_path_disc), "%s", game->disc_id);
     (void)player_resolve_input_profile(app, game, work->input_profile_path,
                                        sizeof(work->input_profile_path));
@@ -9156,8 +10983,29 @@ void player_launch_work_release(PlayerLaunchWork *work) {
     free(work->save_backup_library);
     work->save_backup_library = NULL;
     work->save_backup_library_count = 0u;
+    player_older_saves_check_release(&work->older_save);
 }
 
+/* Before anything of the start is done: an older Nakagawa's save in this game's old folder that
+   nobody has been told of (#5919). False when the start ends here. */
+static bool player_launch_check_older_save(PlayerLaunchWork *work) {
+    PlayerOlderSavesCheck *check = &work->older_save;
+    if (!work->check_older_save) return true;
+    player_older_saves_check_run(check);
+    /* The launcher closes. */
+    if (check->stop && check->stop(check->stop_context)) {
+        player_older_saves_check_release(check);
+        return false;
+    }
+    if (!check->count) return true;
+    printf("[PLAYER] OLDER_SAVES_AFTER_MOVE: %s has a save an older Nakagawa wrote to its old "
+           "folder after the move\n", work->game.disc_id);
+    return !work->hold_for_older_save;
+}
+
+/* The automatic backup's line for a game whose own saves cannot be told from others' (#5945). */
+#define SAVE_BACKUP_UNSURE_FORMAT "%lu saves on the shared Memory Stick are no known game's and are " \
+    "not in this backup: nothing records which saves this game made"
 static void player_save_backup_before_launch(PlayerLaunchWork *work);
 static const char save_backup_redirected[] =
     "This launch uses a different save folder from the game's Saves page.";
@@ -9179,15 +11027,11 @@ static const char *player_android_package_inbox(const char *root, const GameReco
         game->is_sample || player_game_is_showcase(game) || !game->iso_path[0] ||
         game->enhancement_package_id[0]) return NULL;
     const char *inbox = player_android_inbox_folder();
-    char disc[PLAYER_DISC_ID_KEY_LEN], relative[64], path[NK_MAX_PATH];
-    if (!inbox || !player_disc_id_key(game->disc_id, disc)) return NULL;
-    snprintf(relative, sizeof(relative), "packages/%s", disc);
-    if (!player_join_path(path, sizeof(path), root, relative) ||
-        !nk_platform_path_missing(path)) return NULL;
+    char disc[PLAYER_DISC_ID_KEY_LEN];
+    if (!inbox || !player_disc_id_key(game->disc_id, disc) ||
+        !nk_title_manifest_no_package(root, disc)) return NULL;
     return nk_title_manifest_inbox_ready(inbox, disc) ? inbox : NULL;
 }
-
-static void player_app_queue_launch(PlayerApp *app, int game_index);
 
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game) {
     char root[NK_MAX_PATH];
@@ -9227,12 +11071,29 @@ bool player_app_request_replace_and_play(PlayerApp *app, int index) {
     return true;
 }
 
+/* Whether the build now in the inbox for `game` is one that this run unpacked from a file after
+   Add; that answer covers one import, so it is used up. */
+static bool player_app_android_file_take_yes(PlayerApp *app, const GameRecord *game) {
+    char stamp[65];
+    if (!nk_title_manifest_inbox_stamp(player_android_inbox_folder(), game->disc_id, stamp)) return false;
+    for (size_t i = 0; i < PLAYER_ANDROID_FILE_YES_MAX; ++i) {
+        if (strcmp(app->android_file.yes[i], stamp) != 0) continue;
+        app->android_file.yes[i][0] = '\0';
+        return true;
+    }
+    return false;
+}
+
 void player_app_ask_add_build(PlayerApp *app, int index, bool replace) {
     if (!app || index < 0 || index >= app->game_count) return;
     player_app_discard_launch_request(app);
     app->add_build_ask.game = player_game_identity(&app->games[index]);
     app->add_build_ask.replace = replace;
+    app->add_build_ask.online = false;
+    app->add_build_ask.file = false;
     app->add_build_ask.visible = true;
+    /* Add was chosen for the exported file this build was unpacked from: not a second time. */
+    if (player_app_android_file_take_yes(app, &app->games[index])) player_app_add_build_answer(app, true);
 }
 
 bool player_app_add_build_ask_first(PlayerApp *app, int index) {
@@ -9255,9 +11116,13 @@ bool player_app_add_build_asked(const PlayerApp *app) {
 void player_app_add_build_answer(PlayerApp *app, bool add) {
     char key[PLAYER_DISC_ID_KEY_LEN];
     if (!app || !app->add_build_ask.visible) return;
-    const bool replace = app->add_build_ask.replace;
+    const bool replace = app->add_build_ask.replace, online = app->add_build_ask.online;
     const int index = player_app_resolve_game(app, &app->add_build_ask.game);
     app->add_build_ask.visible = false;
+    if (app->add_build_ask.file) {
+        app->android_file.start = add && index >= 0 && !app->android_file.busy;
+        return;
+    }
     if (!add || index < 0 || !player_disc_id_key(app->games[index].disc_id, key)) return;
     if (!replace || player_app_can_replace_and_play(app, index)) player_app_queue_launch(app, index);
     if (!app->request_launch) {
@@ -9268,6 +11133,14 @@ void player_app_add_build_answer(PlayerApp *app, bool add) {
     /* Armed after the request, which clears what an earlier one armed. */
     memcpy(app->launch_add_build, key, sizeof(app->launch_add_build));
     if (replace) memcpy(app->launch_replace_package, key, sizeof(app->launch_replace_package));
+    if (online) memcpy(app->launch_online, key, sizeof(app->launch_online));
+}
+
+/* The results the page offers Replace and play for: a different build, and the same build when the
+   installed copy of it has lost files, which nothing else on the page could put right (#5924). */
+static bool player_android_inbox_offers(const NkAndroidInboxReport *report) {
+    return report->result == NK_ANDROID_INBOX_DIFFERENT ||
+           (report->result == NK_ANDROID_INBOX_SAME && !report->installed_plays);
 }
 
 /* THE RULE for the inbox notice (#4498). The page offers Replace and play only when every
@@ -9292,7 +11165,7 @@ NkAndroidInboxComparison player_android_package_recheck(
         game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION,
         cancel, rechecking, cancel_user, previous, out);
     out->library_shared = false;
-    if (result != NK_ANDROID_INBOX_DIFFERENT) return result;
+    if (!player_android_inbox_offers(out)) return result;
     /* Clause 1 for the library file: another image of this disc in it shares the package,
        which Replace would change for that entry too, so it is not offered; a file that
        cannot be read offers nothing. Not part of the stamp, so it is read on every check
@@ -9317,12 +11190,22 @@ NkAndroidInboxComparison player_android_package_probe(
                                           previous, out);
 }
 
+NkInboxCopy player_android_inbox_check(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    if (player_android_package_recheck(inbox, root, library, game, cancel, rechecking, cancel_user,
+                                       previous, out) == NK_ANDROID_INBOX_CANCELLED)
+        return NK_INBOX_PENDING;
+    return nk_title_manifest_inspect_inbox(inbox, game->disc_id);
+}
+
 bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size) {
     return app && out && out_size && player_library_file_path(app, out, out_size);
 }
 
 bool player_android_inbox_pending(NkAndroidInboxReport *report) {
-    if (!report->inbox_imported && report->result != NK_ANDROID_INBOX_DIFFERENT &&
+    if (!report->inbox_imported && !player_android_inbox_offers(report) &&
         report->result != NK_ANDROID_INBOX_BLOCKED &&
         report->result != NK_ANDROID_INBOX_UNUSABLE) return false;
     report->result = NK_ANDROID_INBOX_UNKNOWN;
@@ -9330,6 +11213,12 @@ bool player_android_inbox_pending(NkAndroidInboxReport *report) {
     report->installed_plays = false;
     report->inbox_imported = false;
     report->stamp_ok = false;
+    return true;
+}
+
+bool player_android_inbox_log_unreadable(const NkAndroidInboxReport *report, bool *logged) {
+    if (report->result != NK_ANDROID_INBOX_UNREADABLE || *logged) return false;
+    *logged = true;
     return true;
 }
 
@@ -9346,27 +11235,41 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
                                  PlayerAndroidInboxNotice *out) {
     memset(out, 0, sizeof(*out));
     if (!player_android_inbox_same_game(checked, shown)) return false;
+    /* A folder that can't be read shows no build, so the page claims none (#5902). The log
+       names it (player_ui_nk_update_inbox). */
+    if (report->result == NK_ANDROID_INBOX_UNREADABLE) return false;
     /* The inbox copy is the build Import or Replace installed before, and the installed build
        that plays has replaced it (#4942): it is older and not needed. One line, and no offer of
-       Replace and play, which would switch back to it. The comparison sets this only for a
-       DIFFERENT result. */
+       Replace and play, which would switch back to it. The comparison sets this for a DIFFERENT
+       result, and for a copy this app now refuses (#5423), which no longer reads as damaged. */
     if (report->inbox_imported && report->installed_plays) {
         out->state = NK_UI_STR(TITLE_INBOX_IMPORTED);
         return true;
     }
+    /* The installed build itself: nothing to offer, only, right after the user chose its file, that
+       it is installed (#5532). */
+    if (report->result == NK_ANDROID_INBOX_SAME && !player_android_inbox_offers(report)) {
+        if (report->just_added) out->state = NK_UI_STR(TITLE_INBOX_INSTALLED);
+        return out->state != NULL;
+    }
     switch (report->result) {
+    case NK_ANDROID_INBOX_SAME:
     case NK_ANDROID_INBOX_DIFFERENT:
     case NK_ANDROID_INBOX_BLOCKED:
         /* A refused identity record may differ only in its formatting: the build is not
            called different. */
         out->state = report->result == NK_ANDROID_INBOX_BLOCKED ? NK_UI_STR(TITLE_INBOX_BLOCKED)
-                                                                : NK_UI_STR(TITLE_INBOX_DIFFERENT);
+                     : report->result == NK_ANDROID_INBOX_SAME ? NK_UI_STR(TITLE_INBOX_REPAIR)
+                                                               : NK_UI_STR(TITLE_INBOX_DIFFERENT);
         if (report->result == NK_ANDROID_INBOX_BLOCKED) {
             out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_RECORD);
         } else if (disc_id_shared || report->library_shared) {
             /* Another entry of the disc ID uses the package, in this window's library or in
                the library file the check reads: Replace would change it for both. */
             out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_SHARED);
+            /* No Replace and play here, so the sentence doesn't name it. */
+            if (report->result == NK_ANDROID_INBOX_SAME)
+                out->state = NK_UI_STR(TITLE_INBOX_REPAIR_BLOCKED);
         } else {
             out->replace = NK_UI_STR(TITLE_INBOX_REPLACE);
         }
@@ -9396,7 +11299,13 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     work->failed_step = PLAYER_LAUNCH_STEP_NONE;
     work->result = NK_OK;
     work->save_backup_error[0] = '\0';
+    work->save_backup_unsure = 0u;
     work->save_backup_redirected = false;
+    work->save_backup_worked = false;
+    if (!player_launch_check_older_save(work)) {
+        work->failed_step = PLAYER_LAUNCH_STEP_OLDER_SAVE;
+        return;
+    }
     if (!package_root) {
         if (nk_platform_get_app_data_dir(default_root, sizeof(default_root))) {
             package_root = default_root;
@@ -9501,6 +11410,13 @@ void player_launch_work_run(PlayerLaunchWork *work) {
         session->config.cheats = false;
         session->config.cheats_file[0] = '\0';
     }
+    if (work->record_path[0]) {
+        if (!nk_launch_runtime_records_play(session->executable_path)) {
+            work->failed_step = PLAYER_LAUNCH_STEP_RECORDING;
+            return;
+        }
+        snprintf(session->config.record_path, sizeof(session->config.record_path), "%s", work->record_path);
+    }
     /* The play mode (#2055, src/rt/ace.h): this title's SR_ACE line, and in Enhanced or Ace the
        folder of the runtime's per-run report. The acceptance checkpoint is evidence, so it runs
        authentic. */
@@ -9558,6 +11474,9 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     } else if (work->save_backup_redirected) {
         fprintf(stderr, "[PLAYER] SAVE_BACKUP_SKIPPED: %s: %s\n",
                 game->disc_id, save_backup_redirected);
+    } else if (work->save_backup_unsure > 0u) {
+        fprintf(stderr, "[PLAYER] SAVE_BACKUP_UNSURE: %s: " SAVE_BACKUP_UNSURE_FORMAT "\n",
+                game->disc_id, (unsigned long)work->save_backup_unsure);
     }
 
     printf("[PLAYER] Spawning runtime: %s (ISO: %s)\n", session->executable_path, session->iso_path);
@@ -9675,11 +11594,11 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     if (!out || out_size == 0u) return;
     out[0] = '\0';
     if (!app) return;
-    const char *notices[] = {app->content_import_notice,
-                             app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
+    const char *notices[] = {app->save_backup_notice,
+                             app->settings_save_failed ? NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
                              app->cli_notice, app->kept_copies_notice, app->save_refused_notice,
-                             app->cancel_notice, app->older_saves_notice};
+                             app->cancel_notice, app->removed_notice, app->older_saves_notice};
     for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
         if (notices[i][0] == '\0') continue;
         size_t used = strlen(out);
@@ -9687,12 +11606,22 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     }
 }
 
+void player_app_settings_notices_join(const PlayerApp *app, char *out, size_t out_size) {
+    if (!out || out_size == 0u) return;
+    out[0] = '\0';
+    if (!app) return;
+    snprintf(out, out_size, "%s%s%s", app->settings_notice,
+             app->settings_notice[0] && app->settings_save_failed ? " " : "",
+             app->settings_save_failed ? NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED) : "");
+}
+
 /* The first move's kept copies (#2744), named once on the library: at most three saves, then
    how many more. Names only: the old folders and the save's place on the stick, never a path
-   on this computer. */
+   on this computer. A start that failed shows its card first, so the library has not shown the
+   notice yet and keeps it for the return. */
 #define PLAYER_KEPT_NOTICE_LINES 3u
-static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSession *session) {
-    if (!session->stick_kept_count) return;
+static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSession *session,
+                                              bool started) {
     char *notice = app->kept_copies_notice;
     const size_t size = sizeof(app->kept_copies_notice);
     size_t shown = 0u;
@@ -9706,13 +11635,15 @@ static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSess
         line += span + (line[span] ? 1u : 0u);
         char *stick = strchr(row, '\t');
         char *kept = stick ? strchr(stick + 1, '\t') : NULL;
-        if (!kept) break;
+        char *store = kept ? strchr(kept + 1, '\t') : NULL;
+        if (!store) break;
         *stick++ = '\0';
         *kept++ = '\0';
+        *store++ = '\0';
         size_t used = strlen(notice);
         char text[sizeof(app->kept_copies_notice)];
         int n = snprintf(text, sizeof(text), NK_UI_STR(STICK_KEPT_NOTICE_LINE_FORMAT), row, stick,
-                         kept, kept, row);
+                         kept, store, row);
         if (n < 0 || (size_t)n + 1u >= size - used) break;
         snprintf(notice + used, size - used, " %s", text);
         ++shown;
@@ -9724,9 +11655,9 @@ static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSess
                  (unsigned long)(session->stick_kept_count - shown));
         if (strlen(more) + 1u < size - used) snprintf(notice + used, size - used, " %s", more);
     }
-    app->kept_copies_notice_visible = app->active_view == VIEW_LIBRARY;
-    printf("[PLAYER] STICK_KEPT_COPIES: %lu saves of the first move are kept beside the shared "
-           "Memory Stick\n", (unsigned long)session->stick_kept_count);
+    app->kept_copies_notice_visible = started && app->active_view == VIEW_LIBRARY;
+    printf("[PLAYER] STICK_KEPT_COPIES: %lu saves of the old folders are not on the shared Memory "
+           "Stick; their versions are in Kept copies\n", (unsigned long)session->stick_kept_count);
 }
 
 static bool player_launch_code_is(const char *reason, const char *code) {
@@ -9746,9 +11677,20 @@ static bool player_stick_reason_names(const char *reason, const char *code) {
     return false;
 }
 
+bool player_launch_move_shown(size_t groups_done, size_t groups_total, bool cancelled) {
+    return cancelled || groups_done < groups_total;
+}
+
+void player_app_cancel_saves_move(PlayerApp *app) {
+    if (!app) return;
+    player_app_discard_launch_request(app);
+    if (app->launch_pending && app->stick_move_active) app->stick_move_cancel_requested = true;
+}
+
 /* The shared stick's refusals of a start (#2744), each on its own card, with the code and the
-   named reason in the details. None names a path: saves paths stay out of the card, stdout
-   and stderr. Cancel of the first move goes back to the library with no card. */
+   named reason in the details. Saves paths stay out of the details, stdout and stderr, and of
+   every card but the two whose remedy is in a folder: a missing record and a stick that cannot
+   be written (#5943). Cancel of the first move goes back to the library with no card. */
 static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWork *work) {
     const char *reason = app->launch_session.last_error;
     if (player_launch_code_is(reason, "SAVES_MOVE_CANCELLED")) {
@@ -9781,6 +11723,7 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
         return true;
     }
     if (!player_launch_code_is(reason, "SAVES_NOT_MOVED") &&
+        !player_launch_code_is(reason, "SAVES_STICK_NOT_WRITABLE") &&
         strncmp(reason, "SAVES_LAYOUT_", sizeof("SAVES_LAYOUT_") - 1u) != 0 &&
         strncmp(reason, "MIGRATION_", sizeof("MIGRATION_") - 1u) != 0) return false;
     const char *folders = app->launch_session.stick_move_folders;
@@ -9816,12 +11759,25 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     const char *title = NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE);
     if (!folders[0]) {
         const char *text = NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE);
+        NkMemstickPaths paths;
+        char named[sizeof(message)];
+        if (!nk_memstick_layout_resolve_paths(&paths)) memset(&paths, 0, sizeof(paths));
         if (player_stick_reason_names(reason, "SAVES_LAYOUT_NEWER")) {
             title = NK_UI_STR(ERROR_SAVES_LAYOUT_NEWER_TITLE);
             text = NK_UI_STR(ERROR_SAVES_LAYOUT_NEWER_MESSAGE);
         } else if (player_stick_reason_names(reason, "SAVES_LAYOUT_DAMAGED")) {
             title = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_TITLE);
             text = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE);
+        } else if (player_stick_reason_names(reason, "SAVES_LAYOUT_RECORD_MISSING")) {
+            title = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_TITLE);
+            snprintf(named, sizeof(named), NK_UI_STR(ERROR_SAVES_RECORD_MISSING_MESSAGE_FORMAT),
+                     paths.saves);
+            text = named;
+        } else if (player_stick_reason_names(reason, "SAVES_STICK_NOT_WRITABLE")) {
+            title = NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_TITLE);
+            snprintf(named, sizeof(named), NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_MESSAGE_FORMAT),
+                     paths.stick);
+            text = named;
         } else if (player_stick_reason_names(reason, "MIGRATION_NO_SPACE")) {
             title = NK_UI_STR(ERROR_SAVES_NO_SPACE_TITLE);
             text = NK_UI_STR(ERROR_SAVES_NO_SPACE_MESSAGE);
@@ -9865,13 +11821,43 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
         app->last_error.leave_out_unreadable =
             player_stick_reason_names(reason, "MIGRATION_SOURCE_UNREADABLE");
         app->last_error.retry = PLAYER_ERROR_RETRY_WITHOUT_SAVES;
+        player_error_keep_launch_choices(app, work);
     }
     return true;
 }
 
-const char *player_package_not_ready_text(NkHostKind host) {
-    return host == NK_HOST_ANDROID ? NK_UI_STR(ADAPTER_IMPORT_FAILED)
-                                   : NK_UI_STR(ADAPTER_PACKAGE_NOT_READY);
+const char *player_package_not_ready_text(NkHostKind host, const PlayerLaunchWork *work) {
+    if (strcmp(work->package_error, NK_UI_STR(ADAPTER_IMPORT_NO_SPACE)) == 0)
+        return NK_UI_STR(ADAPTER_IMPORT_NO_SPACE);
+    if (work->replace_refused) return NK_UI_STR(ADAPTER_REPLACE_REFUSED);
+    if (host != NK_HOST_ANDROID) return NK_UI_STR(ADAPTER_PACKAGE_NOT_READY);
+    return work->add_android_package ? NK_UI_STR(ADAPTER_IMPORT_FAILED)
+                                     : NK_UI_STR(ADAPTER_INSTALLED_NOT_READY);
+}
+
+const char *player_android_import_refusal_text(const char *reason, bool replace) {
+    static const struct { const char *code, *import, *replace; } refusals[] = {
+        {"ANDROID_IMPORT_NO_BUILD", NK_UI_STR(ADAPTER_IMPORT_NO_BUILD),
+         NK_UI_STR(ADAPTER_REPLACE_NO_BUILD)},
+        {"ANDROID_IMPORT_INSTALLED", NK_UI_STR(ADAPTER_IMPORT_INSTALLED), NULL},
+        /* A full device has its own sentence before this one (#4932), so Import's names no free
+           space; Replace's says that the installed build was kept. */
+        {"ANDROID_IMPORT_COPY", NK_UI_STR(ADAPTER_IMPORT_COPY), NK_UI_STR(ADAPTER_REPLACE_COPY)},
+        {"ANDROID_IMPORT_PROFILE", NK_UI_STR(ADAPTER_IMPORT_PROFILE),
+         NK_UI_STR(ADAPTER_REPLACE_PROFILE)},
+        {"ANDROID_IMPORT_UNUSABLE", NK_UI_STR(ADAPTER_IMPORT_UNUSABLE), NULL},
+        {"ANDROID_IMPORT_RECORD", NK_UI_STR(ADAPTER_IMPORT_RECORD), NULL},
+        {"ANDROID_IMPORT_SAVE", NK_UI_STR(ADAPTER_IMPORT_SPACE), NK_UI_STR(ADAPTER_REPLACE_SPACE)},
+    };
+    /* A file of the new build that is missing or can't be read: the reason names it, with no code. */
+    static const char unread[] = NK_UI_STR(ADAPTER_IMPORT_FILE_FORMAT);
+    if (replace && reason && strncmp(reason, unread, sizeof(unread) - sizeof("%s")) == 0)
+        return NK_UI_STR(ADAPTER_REPLACE_COPY);
+    for (size_t i = 0u; reason && i < sizeof(refusals) / sizeof(refusals[0]); ++i) {
+        if (player_launch_code_is(reason, refusals[i].code))
+            return replace ? refusals[i].replace : refusals[i].import;
+    }
+    return NULL;
 }
 
 /* Whether adding the disc again puts the game's data folder back: only a title whose data
@@ -9885,26 +11871,86 @@ static bool player_game_data_comes_from_disc(const PlayerApp *app, const GameRec
     return from_disc;
 }
 
+/* The card for a start held because of an older Nakagawa's save: it names the day, and the
+   player chooses. */
+static void player_app_set_older_save_card(PlayerApp *app, const PlayerLaunchWork *work,
+                                           int64_t saved_at) {
+    char date[64], message[512];
+    if (player_app_save_date_text(saved_at, date, sizeof(date)))
+        snprintf(message, sizeof(message), NK_UI_STR(ERROR_OLDER_SAVE_MESSAGE_FORMAT), date);
+    else
+        snprintf(message, sizeof(message), "%s", NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE));
+    player_app_set_error(app, "OLDER_SAVE_FOUND", NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE), message,
+                         "Back to library", VIEW_LIBRARY);
+    player_error_set_launch_subject(app, &work->game, PLAYER_ERROR_RETRY_PLAY);
+    player_error_keep_launch_choices(app, work);
+}
+
+/* The sentence has its room beside the longest title and reason: what to do comes last. */
+typedef char player_save_backup_notice_fits[
+    sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED_FORMAT)) <=
+    PLAYER_SAVE_BACKUP_NOTICE_MAX - MAX_TITLE_LEN - PLAYER_SAVE_BACKUP_ERROR_MAX ? 1 : -1];
+
+/* The backup before play failed: the library names the game and why, and what to do. */
+static void player_app_note_save_backup_failed(PlayerApp *app, const GameRecord *game,
+                                               const char *error) {
+    char code[48];
+    app->save_backup_failed = true;
+    snprintf(app->save_backup_disc_id, sizeof(app->save_backup_disc_id), "%s", game->disc_id);
+    snprintf(app->save_backup_notice, sizeof(app->save_backup_notice),
+             NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED_FORMAT),
+             game->title_name[0] ? game->title_name : game->disc_id,
+             player_saves_error_split(error, code, sizeof(code)));
+}
+
+/* A backup of the game worked, or it left the library: nothing is left to do about a failure. */
+static void player_app_settle_save_backup(PlayerApp *app, const GameRecord *game) {
+    if (strcmp(app->save_backup_disc_id, game->disc_id) != 0) return;
+    app->save_backup_failed = false;
+    app->save_backup_disc_id[0] = '\0';
+    app->save_backup_notice[0] = '\0';
+}
+
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (!app || !work) return false;
+    if (work->check_older_save) {
+        const bool found = work->older_save.count != 0u;
+        const int64_t saved_at = found ? work->older_save.found[0].saved_at : 0;
+        /* A stopped look has no answer to keep. */
+        if (work->failed_step != PLAYER_LAUNCH_STEP_OLDER_SAVE || found)
+            player_app_older_saves_check_finish(app, &work->older_save, false);
+        if (work->failed_step == PLAYER_LAUNCH_STEP_OLDER_SAVE) {
+            player_launch_work_release(work);
+            if (found) player_app_set_older_save_card(app, work, saved_at);
+            return false;
+        }
+    }
     player_launch_work_release(work);
     /* A refused replace can still have changed the installed package (its reason says how). */
     if (work->installed_android_package || work->replace_refused)
         player_app_runtime_package_cache_invalidate(app);
     int game_index = work->game_index;
-    app->save_backup_failed = work->save_backup_error[0] != '\0';
-    if (app->save_backup_failed) {
+    /* A failure stays said until a later backup of the same game settles it. */
+    if (work->save_backup_error[0]) {
+        player_app_note_save_backup_failed(app, &work->game, work->save_backup_error);
         player_dev_log_add(app, "saves", "SAVE_BACKUP_FAILED: %s: %s",
                            work->game.disc_id, work->save_backup_error);
-    } else if (work->save_backup_redirected) {
+    } else if (work->save_backup_worked) {
+        player_app_settle_save_backup(app, &work->game);
+    }
+    if (!work->save_backup_error[0] && work->save_backup_redirected) {
         player_dev_log_add(app, "saves", "SAVE_BACKUP_SKIPPED: %s: %s",
                            work->game.disc_id, save_backup_redirected);
+    } else if (work->save_backup_unsure > 0u) {
+        player_dev_log_add(app, "saves", "SAVE_BACKUP_UNSURE: %s: " SAVE_BACKUP_UNSURE_FORMAT,
+                           work->game.disc_id, (unsigned long)work->save_backup_unsure);
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE) {
+        const char *refusal = player_android_import_refusal_text(work->package_error,
+                                                                 work->replace_refused);
         player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", "Game not ready",
-                             work->replace_refused
-                                 ? NK_UI_STR(ADAPTER_REPLACE_REFUSED)
-                                 : player_package_not_ready_text(nk_platform_host_kind()),
+                             refusal ? refusal
+                                     : player_package_not_ready_text(nk_platform_host_kind(), work),
                              "Back to library", VIEW_LIBRARY);
         player_set_boundary_text(app, work->package_error[0] ? work->package_error :
                                      "The game build is missing or incompatible.");
@@ -9934,6 +11980,10 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     memset(&work->session.shared_stick_lock, 0, sizeof(work->session.shared_stick_lock));
     app->stick_move_active = false;
     app->stick_move_cancel_requested = false;
+    /* The first move ends once, whether this start then runs the game or not (#5918). */
+    if (app->launch_session.stick_kept_count)
+        player_app_set_kept_copies_notice(app, &app->launch_session,
+                                          work->failed_step == PLAYER_LAUNCH_STEP_NONE);
     if (work->failed_step == PLAYER_LAUNCH_STEP_PREPARE) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
         if (work->result == NK_ERROR_MEMSTICK_ROOT_REFUSED) {
@@ -9974,6 +12024,12 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
         player_error_set_launch_subject(app, &work->game, PLAYER_ERROR_RETRY_NONE);
         return false;
     }
+    if (work->failed_step == PLAYER_LAUNCH_STEP_RECORDING) {
+        if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
+        player_app_set_error(app, "RECORDING_NEEDS_REBUILD", NK_UI_STR(ERROR_RECORDING_TITLE),
+                             NK_UI_STR(ERROR_RECORDING_REBUILD_MESSAGE), "Back to library", VIEW_LIBRARY);
+        return false;
+    }
     if (work->failed_step == PLAYER_LAUNCH_STEP_START) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
         if (player_app_stick_start_failure(app, work)) return false;
@@ -10004,11 +12060,20 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
                                           : "The operating system could not start the game's program.");
         /* The card says to try again and to report it: both are buttons (#5056). */
         player_error_set_launch_subject(app, &work->game, PLAYER_ERROR_RETRY_RESTART_GAME);
+        player_error_keep_launch_choices(app, work);
         return false;
     }
 
     app->is_game_running = true;
     app->launch_time_ms = 0;
+    if (work->record_path[0]) {
+        /* The switch covers this one start. */
+        app->record_next[0] = '\0';
+        (void)player_disc_id_key(work->game.disc_id, app->recording_disc);
+        snprintf(app->recording_path, sizeof(app->recording_path), "%s", work->record_path);
+        app->recording_state = PLAYER_RECORDING_RUNNING;
+        app->recording_bytes = 0u;
+    }
     /* What Discord status shows while it runs (#2259): the title from the disc's own
        metadata, the play mode and the start time; nothing else about the game or the PC. */
     snprintf(app->running_title, sizeof(app->running_title), "%s", work->game.title_name);
@@ -10061,7 +12126,6 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
             }
         }
     }
-    player_app_set_kept_copies_notice(app, &app->launch_session);
     printf("[PLAYER] Game started successfully (PID: %d)!\n", app->launch_session.process.process_id);
     player_dev_log_add(app, "launch", "started %s (%s)", work->game.disc_id,
                        work->game.title_name);
@@ -10074,6 +12138,7 @@ bool player_app_launch_game(PlayerApp *app, int game_index) {
     if (!work) return false;
     bool started = player_app_launch_begin(app, game_index, work);
     if (started) {
+        work->hold_for_older_save = false;
         player_launch_work_run(work);
         started = player_app_launch_finish(app, work);
     }
@@ -10083,7 +12148,9 @@ bool player_app_launch_game(PlayerApp *app, int game_index) {
 
 void player_app_discard_launch_request(PlayerApp *app) {
     app->request_launch = false;
+    app->online_start.phase = PLAYER_ONLINE_START_NONE;
     app->launch_without_pack[0] = '\0';
+    app->launch_online[0] = '\0';
     app->launch_replace_package[0] = '\0';
     app->launch_add_build[0] = '\0';
     app->launch_leave_out_key[0] = '\0';
@@ -10095,13 +12162,141 @@ int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding) 
     if (!app->request_launch) return -1;
     int index = app->request_launch_index;
     app->request_launch = false;
+    app->online_start.phase = PLAYER_ONLINE_START_NONE;
     if (launch_job_outstanding || app->launch_pending || app->is_game_running ||
+        app->removal.running || app->save_copy.state == PLAYER_SAVE_COPY_PREPARING ||
         index < 0 || index >= app->game_count) {
         player_app_discard_launch_request(app);
         return -1;
     }
     /* Leave the choices for launch_begin to copy into the work. */
     return index;
+}
+
+/* The newer release a launch may offer: not one whose files were refused, nor Play anyway's. */
+static bool player_online_start_offers(const PlayerApp *app) {
+    return app->update.check.newer && !player_update_release_refused(&app->update) &&
+           strcmp(app->update.check.newest.tag, app->online_start.played_tag) != 0;
+}
+
+/* A download or an installed update is never replaced by a launch's check. */
+static bool player_online_start_check_due(const PlayerUpdateState *update, uint64_t now_ms) {
+    const bool idle = update->phase == PLAYER_UPDATE_IDLE || update->phase == PLAYER_UPDATE_CURRENT ||
+                      update->phase == PLAYER_UPDATE_AVAILABLE ||
+                      (update->phase == PLAYER_UPDATE_FAILED &&
+                       update->failed_step == PLAYER_UPDATE_CHECKING);
+    return idle && (!update->asked || now_ms - update->asked_ms >= PLAYER_ONLINE_START_AGAIN_MS);
+}
+
+static PlayerOnlineStartStep player_online_start_decide(PlayerApp *app) {
+    PlayerOnlineStart *start = &app->online_start;
+    if (!player_online_start_offers(app)) {
+        start->phase = PLAYER_ONLINE_START_CLEARED;
+        return PLAYER_ONLINE_START_GO;
+    }
+    start->phase = PLAYER_ONLINE_START_ASKING;
+    app->update.notice = false;   /* the question says it */
+    player_dev_log_add(app, "launch", "online play: %s is out, asking before the game starts",
+                       app->update.check.newest.tag);
+    return PLAYER_ONLINE_START_WAIT;
+}
+
+PlayerOnlineStartStep player_app_online_start_step(PlayerApp *app, uint64_t now_ms) {
+    PlayerOnlineStart *start = &app->online_start;
+    PlayerUpdateState *update = &app->update;
+    /* With Go offline on (#4959) the game connects to nobody, so nothing is asked: no card, no
+       request to GitHub and no question about a release an earlier check found. */
+    if (!app->request_launch || start->phase == PLAYER_ONLINE_START_CLEARED ||
+        app->is_game_running || app->launch_pending || !app->update_check_available ||
+        nk_offline() || !player_app_online_play_consented(&app->settings)) {
+        return PLAYER_ONLINE_START_GO;
+    }
+    /* Recording this launch never asks a server, even if Online play is enabled globally. */
+    if (app->request_launch_index >= 0 && app->request_launch_index < app->game_count &&
+        app->record_next[0]) {
+        char key[PLAYER_DISC_ID_KEY_LEN];
+        if (player_disc_id_key(app->games[app->request_launch_index].disc_id, key) &&
+            strcmp(app->record_next, key) == 0) return PLAYER_ONLINE_START_GO;
+    }
+    /* A view that came up by itself (an error card, F12's developer log) ends the launch, so
+       nothing starts behind it and no question waits below it. */
+    if (start->phase != PLAYER_ONLINE_START_NONE &&
+        (start->phase == PLAYER_ONLINE_START_CARD
+             ? app->active_view != VIEW_ONLINE_PLAY_CARD
+             : !player_view_shows_library(app->active_view))) {
+        player_app_discard_launch_request(app);
+        return PLAYER_ONLINE_START_WAIT;
+    }
+    switch (start->phase) {
+    case PLAYER_ONLINE_START_CARD:
+    case PLAYER_ONLINE_START_ASKING:
+        return PLAYER_ONLINE_START_WAIT;
+    case PLAYER_ONLINE_START_CHECKING:
+        if (update->phase == PLAYER_UPDATE_CHECKING) {
+            if (now_ms - start->since_ms < PLAYER_ONLINE_START_LIMIT_MS)
+                return PLAYER_ONLINE_START_WAIT;
+        } else if (update->answered_ms <= start->since_ms + PLAYER_ONLINE_START_LIMIT_MS) {
+            /* The thread's own clock: a slow frame here never makes a timely answer late. */
+            return player_online_start_decide(app);
+        }
+        /* The check goes on; what it finds is there for the next game. */
+        player_dev_log_add(app, "launch", "online play: no answer about a newer version in time");
+        start->phase = PLAYER_ONLINE_START_CLEARED;
+        return PLAYER_ONLINE_START_GO;
+    case PLAYER_ONLINE_START_NONE:
+    case PLAYER_ONLINE_START_CLEARED:
+    default:
+        break;
+    }
+    if (!app->settings.online_play_update_check) {
+        /* A yes to an older card (v0.1.0's) stays as #4952 leaves it: Online play is on, nothing
+           new is sent or asked, and the Online play page shows the newer card once, where NOT NOW
+           changes nothing. Only a yes to the newest card, from before it named this check, opens
+           the card here. */
+        if (app->settings.online_play_consent_card < PLAYER_ONLINE_PLAY_CARD_BUILD_ID ||
+            app->settings.online_play_update_question_asked) {
+            start->phase = PLAYER_ONLINE_START_CLEARED;
+            return PLAYER_ONLINE_START_GO;
+        }
+        start->phase = PLAYER_ONLINE_START_CARD;
+        if (player_app_open_online_play_card(app, app->settings.online_play_server))
+            return PLAYER_ONLINE_START_WAIT;
+        start->phase = PLAYER_ONLINE_START_CLEARED;
+        return PLAYER_ONLINE_START_GO;
+    }
+    if (player_online_start_offers(app)) return player_online_start_decide(app);
+    start->since_ms = now_ms;
+    if (update->phase == PLAYER_UPDATE_CHECKING) {
+        start->phase = PLAYER_ONLINE_START_CHECKING;   /* one is under way already: wait for it */
+        return PLAYER_ONLINE_START_WAIT;
+    }
+    if (!player_online_start_check_due(update, now_ms)) return player_online_start_decide(app);
+    start->phase = PLAYER_ONLINE_START_CHECKING;
+    return PLAYER_ONLINE_START_ASK_GITHUB;
+}
+
+bool player_app_online_start_waiting(const PlayerApp *app) {
+    return app && app->request_launch && app->online_start.phase == PLAYER_ONLINE_START_CHECKING;
+}
+
+bool player_app_online_update_asked(const PlayerApp *app) {
+    return app && app->request_launch && app->online_start.phase == PLAYER_ONLINE_START_ASKING;
+}
+
+bool player_app_online_update_answer(PlayerApp *app, PlayerOnlineUpdateAnswer answer,
+                                     bool updates_itself) {
+    if (!player_app_online_update_asked(app)) return false;
+    if (answer == PLAYER_ONLINE_UPDATE_PLAY) {
+        snprintf(app->online_start.played_tag, sizeof(app->online_start.played_tag), "%s",
+                 app->update.check.newest.tag);
+        app->online_start.phase = PLAYER_ONLINE_START_CLEARED;
+        return false;
+    }
+    player_app_discard_launch_request(app);
+    if (answer != PLAYER_ONLINE_UPDATE_UPDATE) return false;
+    if (!updates_itself) return true;
+    player_app_set_view(app, VIEW_UPDATES);
+    return false;
 }
 
 void player_app_request_launch(PlayerApp *app, int game_index) {
@@ -10112,6 +12307,21 @@ void player_app_request_launch(PlayerApp *app, int game_index) {
     if (!player_app_game_build_running(app, &app->games[game_index]) &&
         player_app_add_build_ask_first(app, game_index)) return;
     player_app_queue_launch(app, game_index);
+}
+
+/* player_app_request_launch, armed for the original game when `online`. When it asks about a build
+   in the inbox first, the question keeps that for its answer. */
+static void player_app_request_start(PlayerApp *app, int game_index, bool online) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    if (online && app && game_index >= 0 && game_index < app->game_count &&
+        player_disc_id_key(app->games[game_index].disc_id, key) &&
+        strcmp(app->record_next, key) == 0) online = false;
+    player_app_request_launch(app, game_index);
+    if (app->add_build_ask.visible) app->add_build_ask.online = online;
+    if (online && app->request_launch && app->request_launch_index == game_index &&
+        player_disc_id_key(app->games[game_index].disc_id, key)) {
+        memcpy(app->launch_online, key, sizeof(app->launch_online));
+    }
 }
 
 static void player_app_queue_launch(PlayerApp *app, int game_index) {
@@ -10233,12 +12443,23 @@ bool player_app_add_inspected_game(PlayerApp *app) {
     if (!app) return false;
     if (player_app_inspected_game_needs_staging(app)) {
         player_app_start_setup_wizard(app);
+        app->wizard.from_disc_card = true;
         player_app_wizard_begin_extraction(app);
         return true;
     }
     if (!player_app_add_game(app, &app->inspecting_game)) return false;
-    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_show_added_game(app);
     return true;
+}
+
+void player_app_show_added_game(PlayerApp *app) {
+    if (!app) return;
+    int index = player_app_find_added_game(app, &app->inspecting_game);
+    player_app_set_view(app, VIEW_LIBRARY);
+    if (index < 0) return;
+    app->selected_game_index = index;
+    app->added_title = player_game_identity(&app->games[index]);
+    app->open_added_title = true;
 }
 
 bool player_app_register_staged_game(PlayerApp *app) {
@@ -10250,9 +12471,137 @@ bool player_app_register_staged_game(PlayerApp *app) {
     int index = player_app_find_added_game(app, &app->inspecting_game);
     if (index < 0) return false;
     app->selected_game_index = index;
+    if (app->wizard.from_disc_card) player_app_show_added_game(app);
     app->wizard.step = WIZARD_STEP_READY_LAUNCH;
     app->active_view = PLAYER_VIEW_READY_LIBRARY;
     return true;
+}
+
+/* The game's program is gone after a stop: the one place that ends the session, whether the
+   program ended within the stop's own wait or later. The run's log, its card and
+   is_game_running all wait for this, so nothing takes "stopped" for "ended" (#5952). */
+static void player_game_stop_finish(PlayerApp *app, char *log_path, size_t log_size) {
+    const PlayerGameStop why = app->game_stop;
+    char disc_id[sizeof(app->launch_session.disc_id)];
+    snprintf(disc_id, sizeof(disc_id), "%s", app->launch_session.disc_id);
+    const int code = app->launch_session.exit_code;
+    nk_launch_stop(&app->launch_session);   /* ended: only its handles are left to close */
+    app->game_stop = PLAYER_GAME_STOP_NONE;
+    app->game_stop_since_ms = 0u;
+    app->game_stop_overdue = false;
+    /* The card that said the game could not be stopped is out of date. */
+    if (player_game_stop_card_up(app)) player_app_set_view(app, VIEW_LIBRARY);
+    player_drain_boot_events(app);
+    player_recording_ended(app);
+    /* Nobody asked for the end that the start limit's stop brought, so it keeps its reasons:
+       a stop event of the runtime, or a diagnostic before a code that is not 0, is named on
+       its own card. A game that started late after all (a boot event or a diagnostic) and ended
+       with code 0 was played and quit: no card. Anything else is the start that timed out. */
+    char boundary[96 + sizeof(app->startup_stop)] = "";
+    unsigned int boundary_issue = 0;
+    bool named = false, late_start = false;
+    if (why == PLAYER_GAME_STOP_START_TIMEOUT) {
+        named = player_read_semantic_stop(app->boot_event_file_path, boundary, sizeof(boundary),
+                                          &boundary_issue);
+        if (!named && !app->startup_stop[0] && app->startup_reason[0] && code != 0) {
+            memcpy(app->startup_stop, app->startup_reason, sizeof(app->startup_stop));
+            player_keep_startup_stop(app);
+        }
+        if (!named && app->startup_stop[0]) {
+            snprintf(boundary, sizeof(boundary), "%s", app->startup_stop);
+            named = true;
+        }
+        late_start = !named && code == 0 &&
+                     (app->startup_reason[0] ||
+                      player_session_has_boot_event(app->boot_event_file_path));
+    }
+    app->is_game_running = false;
+    app->close_confirmation_pending = false;
+    app->child_window_ready = false;
+    app->child_first_frame = false;
+    app->local_play_room_open = false;
+    player_clear_stalled_game_notice(app, true);
+    player_dev_log_add(app, "runtime", "stopped game ended with code %d", code);
+    char kept_log[NK_MAX_PATH] = "";
+    if (app->boot_event_file_path[0]) {
+        /* The run's output stays in the logs folder (#1303). */
+        if (nk_launch_keep_run_log(app->boot_event_file_path, disc_id, kept_log,
+                                   sizeof(kept_log))) {
+            player_dev_log_add(app, "runtime", "game output kept in %s", kept_log);
+            (void)nk_remove_utf8(app->boot_event_file_path);
+            if (log_path && log_size) snprintf(log_path, log_size, "%s", kept_log);
+        } else {
+            /* The cache file is then the run's only output: it stays, as on the
+               other stop paths (audit 2026-11-17). */
+            player_dev_log_add(app, "runtime",
+                               "game output could not be kept in the logs folder");
+        }
+    }
+    const char *card = why == PLAYER_GAME_STOP_START_TIMEOUT ? "RUNTIME_START_TIMEOUT"
+                       : why == PLAYER_GAME_STOP_NO_PICTURE  ? "RUNTIME_NO_PICTURE"
+                       : why == PLAYER_GAME_STOP_NO_NEW_FRAMES ? "RUNTIME_NO_NEW_FRAMES" : NULL;
+    if (named) {
+        player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", boundary, boundary_issue,
+                                       code, app->game_stop_elapsed_ms, disc_id,
+                                       kept_log[0] ? kept_log : app->boot_event_file_path);
+    } else if (card && !late_start) {
+        player_app_set_game_stop_error(app, card,
+                                       app->game_stop_details[0] ? app->game_stop_details : NULL,
+                                       0u, code, app->game_stop_elapsed_ms, disc_id,
+                                       kept_log[0] ? kept_log : app->boot_event_file_path);
+    }
+}
+
+/* Stops the running game. True when its program is gone and the session has ended; false while
+   the program still ends (player_app_game_stopping): the game then counts as running, with its
+   saves in use, until player_app_monitor_game_session sees it gone. A stop asked again while one
+   is pending only looks, without a wait, and keeps the first one's reason. Once the player was
+   told that the game could not be stopped (player_app_game_stop_overdue), a stop asked again
+   asks the program to end again, with the wait, and the time until the card starts anew. */
+static bool player_game_stop(PlayerApp *app, PlayerGameStop why, const char *details,
+                             uint64_t elapsed_ms, char *log_path, size_t log_size) {
+    const bool first = app->game_stop == PLAYER_GAME_STOP_NONE;
+    const bool again = !first && app->game_stop_overdue;
+    if (first) {
+        app->game_stop = why;
+        app->game_stop_elapsed_ms = elapsed_ms;
+        snprintf(app->game_stop_details, sizeof(app->game_stop_details), "%s",
+                 details ? details : "");
+    }
+    if (first || again) {
+        app->game_stop_since_ms = 0u;
+        app->game_stop_overdue = false;
+    }
+    if (again) {
+        if (player_game_stop_card_up(app)) player_app_set_view(app, VIEW_LIBRARY);
+        (void)nk_launch_stop_again(&app->launch_session);
+    } else {
+        (void)nk_launch_stop(&app->launch_session);
+    }
+    if (!app->launch_session.stop_pending) {
+        player_game_stop_finish(app, log_path, log_size);
+        return true;
+    }
+    if (first) {
+        player_dev_log_add(app, "runtime", "game process %d has not ended yet after the stop",
+                           app->launch_session.process.process_id);
+    }
+    app->close_confirmation_pending = false;
+    app->local_play_room_open = false;
+    app->startup_stop_open_page = false;
+    /* The stop answers the notice, and there is no game window to go back to. */
+    player_clear_stalled_game_notice(app, false);
+    return false;
+}
+
+bool player_app_game_stopping(const PlayerApp *app) {
+    return app && app->is_game_running && app->game_stop != PLAYER_GAME_STOP_NONE &&
+           !app->game_stop_overdue;
+}
+
+bool player_app_game_stop_overdue(const PlayerApp *app) {
+    return app && app->is_game_running && app->game_stop != PLAYER_GAME_STOP_NONE &&
+           app->game_stop_overdue;
 }
 
 void player_app_stop_game(PlayerApp *app) {
@@ -10268,29 +12617,7 @@ void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size) {
         return;
     }
     printf("[PLAYER] Stopping active game session...\n");
-    nk_launch_stop(&app->launch_session);
-    player_drain_boot_events(app);
-    app->is_game_running = false;
-    app->close_confirmation_pending = false;
-    app->child_window_ready = false;
-    app->child_first_frame = false;
-    app->local_play_room_open = false;
-    player_clear_stalled_game_notice(app, true);
-    if (app->boot_event_file_path[0]) {
-        /* The run's output stays in the logs folder (#1303). */
-        char kept_log[NK_MAX_PATH];
-        if (nk_launch_keep_run_log(app->boot_event_file_path, app->launch_session.disc_id,
-                                   kept_log, sizeof(kept_log))) {
-            player_dev_log_add(app, "runtime", "game output kept in %s", kept_log);
-            (void)nk_remove_utf8(app->boot_event_file_path);
-            if (path && size) snprintf(path, size, "%s", kept_log);
-        } else {
-            /* The cache file is then the run's only output: it stays, as on the
-               other stop paths (audit 2026-11-17). */
-            player_dev_log_add(app, "runtime",
-                               "game output could not be kept in the logs folder");
-        }
-    }
+    (void)player_game_stop(app, PLAYER_GAME_STOP_REQUESTED, NULL, 0u, path, size);
 }
 
 /* The problem report's Details for a stopped stall. The original fields keep their order; a
@@ -10318,38 +12645,13 @@ static void player_format_stall_details(const PlayerApp *app, char *out, size_t 
 void player_app_stop_stalled_game(PlayerApp *app) {
     if (!app || !app->is_game_running || !app->stalled_game_notice_visible) return;
 
-    char disc_id[sizeof(app->launch_session.disc_id)];
-    snprintf(disc_id, sizeof(disc_id), "%s", app->launch_session.disc_id);
-    char stall_details[384];
+    char stall_details[sizeof(app->game_stop_details)];
     player_format_stall_details(app, stall_details, sizeof(stall_details));
 
     printf("[PLAYER] Stopping stalled game session...\n");
-    nk_launch_stop(&app->launch_session);
-    player_drain_boot_events(app);
-    app->is_game_running = false;
-    app->close_confirmation_pending = false;
-    app->child_window_ready = false;
-    app->child_first_frame = false;
-    app->local_play_room_open = false;
-
-    char kept_log[NK_MAX_PATH] = "";
-    if (app->boot_event_file_path[0]) {
-        if (nk_launch_keep_run_log(app->boot_event_file_path, disc_id,
-                                   kept_log, sizeof(kept_log))) {
-            player_dev_log_add(app, "runtime", "game output kept in %s", kept_log);
-            (void)nk_remove_utf8(app->boot_event_file_path);
-        } else {
-            player_dev_log_add(app, "runtime",
-                               "game output could not be kept in the logs folder");
-        }
-    }
-    const char *run_log = kept_log[0] ? kept_log : app->boot_event_file_path;
-    player_app_set_game_stop_error(app,
-                                   app->stalled_game_dark_picture ? "RUNTIME_NO_PICTURE"
-                                                                  : "RUNTIME_NO_NEW_FRAMES",
-                                   stall_details,
-                                   0u, 0, 0u, disc_id, run_log);
-    player_clear_stalled_game_notice(app, true);
+    (void)player_game_stop(app, app->stalled_game_dark_picture ? PLAYER_GAME_STOP_NO_PICTURE
+                                                               : PLAYER_GAME_STOP_NO_NEW_FRAMES,
+                           stall_details, 0u, NULL, 0);
 }
 
 void player_app_keep_waiting_for_stalled_game(PlayerApp *app) {
@@ -10375,6 +12677,8 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     config->online_play_name_mark = config->online_play; /* the card says so; never Local play */
     config->online_play_port_offset = settings->online_play_port_offset <= 65535u
         ? settings->online_play_port_offset : NK_RELAY_PORT_OFFSET;
+    config->adhoc_cross_play = settings->multiplayer_cross_play;
+    config->adhoc_room_tag = player_app_room_tag_allowed(settings);
     if (config->online_play) {
         snprintf(config->online_play_server, sizeof(config->online_play_server), "%s",
                  settings->online_play_server);
@@ -10398,6 +12702,14 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
             snprintf(config->local_play_host, sizeof(config->local_play_host), "%s",
                      settings->local_play_address);
         }
+    }
+    config->offline = nk_offline();
+    if (config->offline) {
+        config->online_play = false;
+        config->online_play_name_mark = false;
+        config->adhoc_room_tag = false;
+        config->online_play_server[0] = '\0';
+        config->local_play_host[0] = '\0';
     }
     config->cheats = settings->cheats;
     snprintf(config->nickname, sizeof(config->nickname), "%s", settings->nickname);
@@ -10978,6 +13290,19 @@ static void player_save_refusals_clear(PlayerApp *app) {
     app->save_refused_total = 0ul;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+size_t g_player_state_test_save_refused_rows_max = SIZE_MAX;
+#endif
+
+/* The list with room for cap rows, or NULL, the list unchanged, when there is no memory. */
+static void *player_save_refusals_grow(PlayerApp *app, size_t cap) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (cap > g_player_state_test_save_refused_rows_max) return NULL;
+#endif
+    return cap > SIZE_MAX / sizeof(*app->save_refused)
+        ? NULL : realloc(app->save_refused, cap * sizeof(*app->save_refused));
+}
+
 /* The save folders the running launch's save recovery refused (#4584): a refused line adds one, a
    recovered line drops the same folder, so the run's end names only the ones still refused. The
    list grows with the run, so every folder still refused keeps its name. Each line also carries
@@ -10998,8 +13323,7 @@ static void player_consume_savedata_event_line(PlayerApp *app, const char *line)
         if (i < app->save_refused_count) return;
         if (app->save_refused_count == app->save_refused_cap) {
             const size_t cap = app->save_refused_cap ? app->save_refused_cap * 2u : 8u;
-            void *grown = cap > SIZE_MAX / sizeof(*app->save_refused)
-                ? NULL : realloc(app->save_refused, cap * sizeof(*app->save_refused));
+            void *grown = player_save_refusals_grow(app, cap);
             if (grown) {
                 app->save_refused = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
                 app->save_refused_cap = cap;
@@ -11020,43 +13344,201 @@ static void player_consume_savedata_event_line(PlayerApp *app, const char *line)
     player_dev_log_add(app, "saves", "save %s recovered", shown);
 }
 
-/* At the end of a run (#4584): the save folders it left refused become the library's one notice
-   about them, which names the game and up to PLAYER_SAVE_REFUSED_MAX saves, never a path, says
-   how many more there are, that every file was kept and what to do. The named line goes to
-   stdout and the developer log. */
-static void player_app_publish_save_refusals(PlayerApp *app) {
-    unsigned long total = app->save_refused_total;
-    if (total < app->save_refused_count) total = (unsigned long)app->save_refused_count;
-    const size_t shown = app->save_refused_count < PLAYER_SAVE_REFUSED_MAX
-                             ? app->save_refused_count : PLAYER_SAVE_REFUSED_MAX;
-    char names[PLAYER_SAVE_REFUSED_MAX * (NK_SAVEDATA_EVENT_NAME_MAX + 2u) + 64u] = "";
+/* The library's notice about saves a run refused, and the list it names, are gone. */
+static void player_save_refused_notice_clear(PlayerApp *app) {
+    free(app->save_noted);
+    app->save_noted = NULL;
+    app->save_noted_count = 0u;
+    app->save_noted_unnamed = 0ul;
+    app->save_noted_disc_id[0] = '\0';
+    app->save_noted_title[0] = '\0';
+    app->save_refused_notice[0] = '\0';
+    app->save_refused_notice_visible = false;
+}
+
+/* The saves the last run of each game left refused, for Set this save aside (#4850). */
+
+/* Whether the run that just ended kept its saves where the game's Saves page works: on the shared
+   stick, or in the game's own folder. An SR_MEMSTICK or a developer's folder is neither, and the
+   page must not touch a save of the same name that the run never saw. */
+static bool player_run_saves_are_the_pages(const PlayerApp *app) {
+    const NkLaunchSession *session = &app->launch_session;
+    char managed[NK_MAX_PATH], expected[NK_MAX_PATH], actual[NK_MAX_PATH];
+    if (session->shared_stick_saves[0]) return true;
+    const int index = player_app_find_game_by_disc_id(app, session->disc_id);
+    return index >= 0 && session->memstick_root[0] &&
+           player_app_save_folder(&app->games[index], managed, sizeof(managed)) &&
+           nk_platform_real_path(managed, expected, sizeof(expected)) &&
+           nk_platform_real_path(session->memstick_root, actual, sizeof(actual)) &&
+           strcmp(actual, expected) == 0;
+}
+
+static void player_refused_save_drop(PlayerApp *app, size_t at) {
+    --app->refused_save_count;
+    memmove(&app->refused_saves[at], &app->refused_saves[at + 1u],
+            (app->refused_save_count - at) * sizeof(app->refused_saves[0]));
+}
+
+/* The run's refusals replace what an earlier run of the same game left. With no room, the oldest
+   entry goes: that save is offered again after the next run that refuses it. */
+static void player_refused_saves_remember(PlayerApp *app) {
+    const NkLaunchSession *session = &app->launch_session;
+    if (!session->disc_id[0]) return;
+    for (size_t i = app->refused_save_count; i-- > 0u;) {
+        if (nk_ascii_casecmp(app->refused_saves[i].disc_id, session->disc_id) == 0)
+            player_refused_save_drop(app, i);
+    }
+    if (app->save_refused_count == 0u || !player_run_saves_are_the_pages(app)) return;
+    for (size_t i = 0u; i < app->save_refused_count; ++i) {
+        const char *name = app->save_refused[i];
+        /* One folder's name, never a path out of PSP/SAVEDATA. */
+        if (strpbrk(name, "/\\") || nk_zip_check_name(name, strlen(name), NULL) != NK_ZIP_OK)
+            continue;
+        if (app->refused_save_count == PLAYER_REFUSED_SAVES_MAX) player_refused_save_drop(app, 0u);
+        PlayerRefusedSave *save = &app->refused_saves[app->refused_save_count++];
+        memset(save, 0, sizeof(*save));
+        snprintf(save->disc_id, sizeof(save->disc_id), "%s", session->disc_id);
+        memcpy(save->name, name, strlen(name) + 1u);
+        save->on_stick = session->shared_stick_saves[0] != '\0';
+    }
+}
+
+/* The refused save `name` (all of the game's when NULL) was replaced or moved, or is gone from
+   the Memory Stick `root`: it is offered no more, and the library's notice no longer names it. A
+   caller that settles the notice itself gives no root. */
+static void player_refused_save_settled(PlayerApp *app, const char *disc_id, const char *name,
+                                        const char *root) {
+    for (size_t i = app->refused_save_count; i-- > 0u;) {
+        if (nk_ascii_casecmp(app->refused_saves[i].disc_id, disc_id) == 0 &&
+            (!name || nk_ascii_casecmp(app->refused_saves[i].name, name) == 0))
+            player_refused_save_drop(app, i);
+    }
+    if (root && nk_ascii_casecmp(app->save_noted_disc_id, disc_id) == 0)
+        player_save_refused_settle(app, root, name);
+}
+
+/* A save written to PSP/SAVEDATA took the place of a refused one of that name. */
+static void player_refused_unit_settled(PlayerApp *app, const char *disc_id, const char *unit) {
+    static const char savedata[] = "PSP/SAVEDATA/";
+    const size_t length = sizeof(savedata) - 1u;
+    char parent[sizeof(savedata)];
+    if (strlen(unit) <= length) return;
+    memcpy(parent, unit, length);
+    parent[length] = '\0';
+    if (nk_ascii_casecmp(parent, savedata) == 0)
+        player_refused_save_settled(app, disc_id, unit + length, NULL);
+}
+
+/* Writes the notice for the noted list: the game and up to PLAYER_SAVE_REFUSED_MAX saves, never a
+   path, how many more there are, that every file was kept and what to do. names gets the saves as
+   the notice says them. An empty list clears the notice. */
+static void player_save_refused_notice_write(PlayerApp *app, char *names, size_t names_size) {
+    const unsigned long total = (unsigned long)app->save_noted_count + app->save_noted_unnamed;
+    const size_t shown = app->save_noted_count < PLAYER_SAVE_REFUSED_MAX
+                             ? app->save_noted_count : PLAYER_SAVE_REFUSED_MAX;
     size_t used = 0u;
+    names[0] = '\0';
+    if (total == 0ul) {
+        player_save_refused_notice_clear(app);
+        return;
+    }
     for (size_t i = 0u; i < shown; ++i) {
         char name[NK_SAVEDATA_EVENT_NAME_MAX];
-        player_save_name_for_display(app->save_refused[i], name, sizeof(name));
-        const int n = snprintf(names + used, sizeof(names) - used, "%s%s", used ? ", " : "", name);
-        if (n < 0 || (size_t)n >= sizeof(names) - used) break;
+        player_save_name_for_display(app->save_noted[i], name, sizeof(name));
+        const int n = snprintf(names + used, names_size - used, "%s%s", used ? ", " : "", name);
+        if (n < 0 || (size_t)n >= names_size - used) break;
         used += (size_t)n;
     }
-    player_save_refusals_clear(app);
-    if (total == 0ul) return;
     /* Only a folder the list had no memory left to keep can stay refused with no name. */
     const int more = used == 0u
-        ? snprintf(names, sizeof(names), "%s", NK_UI_STR(SAVE_RECOVERY_REFUSED_SOME))
-        : total > shown ? snprintf(names + used, sizeof(names) - used,
+        ? snprintf(names, names_size, "%s", NK_UI_STR(SAVE_RECOVERY_REFUSED_SOME))
+        : total > shown ? snprintf(names + used, names_size - used,
                                    NK_UI_STR(SAVE_RECOVERY_REFUSED_MORE_FORMAT),
                                    total - (unsigned long)shown)
                         : 0;
     if (more < 0) names[used] = '\0';
     /* The title (under NK_MAX_TITLE_LEN) and four names fit the notice with room to spare. Only
-       an encoding error, which plain %s cannot raise, leaves it empty; the line below still
-       names the saves. */
+       an encoding error, which plain %s cannot raise, leaves it empty. */
     const int written =
         snprintf(app->save_refused_notice, sizeof(app->save_refused_notice),
                  NK_UI_STR(SAVE_RECOVERY_REFUSED_NOTICE_FORMAT),
-                 app->running_title[0] ? app->running_title : NK_UI_STR(SAVE_RECOVERY_REFUSED_GAME),
+                 app->save_noted_title[0] ? app->save_noted_title
+                                          : NK_UI_STR(SAVE_RECOVERY_REFUSED_GAME),
                  names);
     if (written < 0) app->save_refused_notice[0] = '\0';
+}
+
+/* Whether name begins with prefix, ASCII case aside. */
+static bool player_name_begins(const char *name, const char *prefix) {
+    while (*prefix && nk_ascii_lower((unsigned char)*name) == nk_ascii_lower((unsigned char)*prefix)) {
+        ++name;
+        ++prefix;
+    }
+    return *prefix == '\0';
+}
+
+/* An entry of a save folder that makes the runtime refuse it (src/rt/savedata.c): what a save that
+   stopped half way left. The copies recovery itself kept aside refuse nothing. */
+static bool player_save_unfinished_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    if (player_name_begins(name, ".nakagawa-") && !player_name_begins(name, ".nakagawa-kept-"))
+        *(bool *)ctx = true;
+    return true;
+}
+
+/* A save the notice names is settled once its folder on the Memory Stick `root` is gone or holds
+   no unfinished save. After a restore put `name` in place, only that one is looked at; after a
+   later run of the game that refused none, name is NULL and each one is. A save the game did not
+   touch keeps its unfinished files, so it stays in the notice (#5918). */
+static void player_save_refused_settle(PlayerApp *app, const char *root, const char *name) {
+    char names[PLAYER_SAVE_REFUSED_NAMES_MAX];
+    const char sep = nk_platform_path_separator();
+    size_t left = 0u;
+    if (!app->save_refused_notice[0]) return;
+    for (size_t i = 0u; i < app->save_noted_count; ++i) {
+        char folder[NK_MAX_PATH * 2];
+        bool unfinished = false;
+        const char *noted = app->save_noted[i];
+        if (!name || nk_ascii_casecmp(name, noted) == 0) {
+            snprintf(folder, sizeof(folder), "%s%cPSP%cSAVEDATA%c%s", root, sep, sep, sep, noted);
+            if (nk_platform_path_missing(folder)) continue;
+            if (nk_platform_list_dir(folder, player_save_unfinished_entry, &unfinished) &&
+                !unfinished) continue;
+        }
+        if (left != i) memcpy(app->save_noted[left], noted, sizeof(app->save_noted[0]));
+        ++left;
+    }
+    app->save_noted_count = left;
+    if (!name) app->save_noted_unnamed = 0ul;
+    player_save_refused_notice_write(app, names, sizeof(names));
+}
+
+/* At the end of a run (#4584): the save folders it left refused become the library's one notice
+   about them, and the named line goes to stdout and the developer log. A run that refused none
+   settles what an earlier run of the same game left there. */
+static void player_app_publish_save_refusals(PlayerApp *app) {
+    char names[PLAYER_SAVE_REFUSED_NAMES_MAX];
+    /* A run that showed no picture met no save, so what an earlier one left refused stands. */
+    if (app->save_refused_total != 0ul || app->save_refused_count != 0u || app->child_first_frame)
+        player_refused_saves_remember(app);
+    if (app->save_refused_total == 0ul && app->save_refused_count == 0u) {
+        player_save_refusals_clear(app);
+        if (app->child_first_frame &&
+            strcmp(app->save_noted_disc_id, app->launch_session.disc_id) == 0)
+            player_save_refused_settle(app, app->launch_session.memstick_root, NULL);
+        return;
+    }
+    player_save_refused_notice_clear(app);
+    app->save_noted = app->save_refused;
+    app->save_noted_count = app->save_refused_count;
+    if (app->save_refused_total > app->save_refused_count)
+        app->save_noted_unnamed = app->save_refused_total - (unsigned long)app->save_refused_count;
+    snprintf(app->save_noted_disc_id, sizeof(app->save_noted_disc_id), "%s",
+             app->launch_session.disc_id);
+    snprintf(app->save_noted_title, sizeof(app->save_noted_title), "%s", app->running_title);
+    app->save_refused = NULL;
+    player_save_refusals_clear(app);
+    player_save_refused_notice_write(app, names, sizeof(names));
     app->save_refused_notice_visible = app->active_view == VIEW_LIBRARY;
     printf("[PLAYER] SAVEDATA_RECOVERY_REFUSED: %s: %s\n", app->launch_session.disc_id, names);
     player_dev_log_add(app, "saves", "SAVEDATA_RECOVERY_REFUSED: %s: %s",
@@ -11130,6 +13612,7 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
                 }
                 if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
+                player_boot_event_renderer(line, app->child_renderer, sizeof(app->child_renderer));
                 player_consume_savedata_event_line(app, line);
                 const int scale = nk_render_scale_event_parse(line);
                 if (scale) player_keep_session_render_scale(app, scale);
@@ -11217,6 +13700,15 @@ bool player_app_take_ace_offer(PlayerApp *app, int game_index) {
 
 bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     if (!app || !app->is_game_running) return false;
+    if (app->game_stop != PLAYER_GAME_STOP_NONE) {
+        /* Stopped, and still ending when last looked: its exit is the stop's, never a crash. */
+        if (nk_launch_is_running(&app->launch_session)) {
+            player_game_stop_watch(app, now_ms);
+            return false;
+        }
+        player_game_stop_finish(app, NULL, 0);
+        return true;
+    }
     if (app->launch_time_ms == 0) {
         app->launch_time_ms = now_ms;
     }
@@ -11243,6 +13735,12 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        exit 0 after the first frame is a short but successful run (#306).
        window_ready alone is not that: it is written before guest code runs. */
     bool premature_exit = elapsed_ms < 500 && (code != 0 || !app->child_first_frame);
+    /* On Android the title's process says itself that its runtime never ran. It may take longer
+       than 500 ms to say so: the process, its activity and SDL start first (#4872). */
+    if (player_run_host() == NK_HOST_ANDROID && (code == 126 || code == 127) &&
+        !player_session_has_boot_event(app->boot_event_file_path)) {
+        premature_exit = true;
+    }
     bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
     /* The run failed before its first frame without a stop event: its last diagnostic names why. */
     if (runtime_failed && !app->startup_stop[0] && app->startup_reason[0]) {
@@ -11263,6 +13761,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        memset silently discarded the stale handle, leaking one process and
        one job handle per finished game in the long-lived player (#511). */
     nk_launch_stop(&app->launch_session);
+    player_recording_ended(app);
     app->child_window_ready = false;
     app->child_first_frame = false;
     app->local_play_room_open = false;
@@ -11328,10 +13827,11 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
    replace (BLOCKED): neither is offered a download (#4477). The card names the folder and
    what the check found, and says what the player can do, the likely cause first where the
    check knows it (#4562); from a build, Try again checks once more, except for a record
-   the player cannot check, which only Remove build tools changes. */
+   the player cannot check, which only Remove build tools changes. retry says what Try again
+   starts: the build, or the queue it waits in. */
 static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
                                  PackageToolsCause cause, const char *root,
-                                 const char *problem, bool settings, bool retry_build) {
+                                 const char *problem, bool settings, PlayerErrorRetry retry) {
     const bool unchecked = status == PACKAGE_TOOLS_UNCHECKED;
     const char *back = settings ? "Back to settings" : "Back to library";
     const PlayerView view = settings ? VIEW_SETTINGS : VIEW_LIBRARY;
@@ -11344,13 +13844,13 @@ static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
             : "Nakagawa can't check the list of installed build tools in the folder below, so "
               "it downloaded and changed nothing. Choose Remove build tools in Settings, then "
               "build the game again.";
-        retry_build = false;
+        retry = PLAYER_ERROR_RETRY_NONE;
     } else if (!unchecked && cause == PACKAGE_TOOLS_CAUSE_LINK_TARGET_MISSING) {
         message = settings
             ? "The build tools folder below links to a folder Nakagawa can't find. Connect the "
               "drive it is on, then open these notices again. If that folder is gone, choose "
               "Remove build tools in Settings."
-            : retry_build
+            : retry != PLAYER_ERROR_RETRY_NONE
             ? "The build tools folder below links to a folder Nakagawa can't find. Connect the "
               "drive it is on, then choose Try again. If that folder is gone, choose Remove "
               "build tools in Settings."
@@ -11363,7 +13863,7 @@ static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
             ? "Nakagawa couldn't finish checking the build tools in the folder below, so it "
               "downloaded and changed nothing. Make sure the folder's drive is connected and "
               "that you can open the folder, then open these notices again."
-            : retry_build
+            : retry != PLAYER_ERROR_RETRY_NONE
             ? "Nakagawa couldn't finish checking the build tools in the folder below, so it "
               "downloaded and changed nothing. Make sure the folder's drive is connected and "
               "that you can open the folder, then choose Try again."
@@ -11376,7 +13876,7 @@ static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
             ? "Something in the build tools folder below is in the way, and downloading the "
               "tools again can't replace it. Move it out of the way, or choose Remove build "
               "tools in Settings, then build a game."
-            : retry_build
+            : retry != PLAYER_ERROR_RETRY_NONE
             ? "Something in the build tools folder below is in the way, and downloading the "
               "tools again can't replace it. Move it out of the way, or choose Remove build "
               "tools in Settings, then choose Try again."
@@ -11397,12 +13897,12 @@ static bool player_tools_problem(PlayerApp *app, PackageToolsStatus status,
                                           back, view);
     player_dev_log_add(app, "build", "%s: %s: %s", app->last_error.error_code, root ? root : "",
                        problem && problem[0] ? problem : "no detail was recorded");
-    if (retry_build && app->build_session.disc_id[0]) {
+    if (retry != PLAYER_ERROR_RETRY_NONE && app->build_session.disc_id[0]) {
         snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
                  app->build_session.disc_id);
         snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
                  app->build_session.iso_path);
-        app->last_error.retry = PLAYER_ERROR_RETRY_BUILD;
+        app->last_error.retry = retry;
     }
     return false;
 }
@@ -11420,13 +13920,30 @@ static bool player_tools_bundle_invalid(PlayerApp *app, const char *details, boo
     return false;
 }
 
+/* The card for a Python the system refused to start (#5898), or false when that is not why there
+   is none. It offers no build tools: a new download would be refused too. */
+static bool player_python_blocked(PlayerApp *app, const PackagePythonCheck *check) {
+    NkSpawnBlockReport block;
+    if (check->status != PACKAGE_PYTHON_BLOCKED ||
+        !nk_launch_describe_spawn_block(check->spawn_error, "the build tools' Python",
+                                        "build tools", check->path, &block)) return false;
+    player_app_set_error(app, block.code, block.title, block.message,
+                         "Back to library", VIEW_LIBRARY);
+    player_set_boundary_text(app, block.details);
+    fprintf(stderr, "[PLAYER] %s: %s\n", block.code, block.details);
+    return true;
+}
+
 /* BUILD PACKAGE shows the build card; a Rebuild all build (show_build_view
    false) runs behind whatever the user looks at. A build that needs the tool
-   download still opens its consent card: only the user can agree to it. */
+   download still opens its consent card: only the user can agree to it. A pinned `entry`
+   names the package to build, the queue's own (from_queue) or Play online's; NULL builds the
+   one PLAY starts. */
 static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                                                 bool show_build_view,
                                                 const char *android_apk,
-                                                const PlayerRebuildEntry *queued) {
+                                                const PlayerRebuildEntry *entry,
+                                                bool from_queue) {
     if (!app) return false;
     /* Also cover non-screen requests, including a queued build or a retry. */
     if (!title_page_can_build_here(nk_platform_host_kind())) {
@@ -11435,7 +13952,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                              VIEW_LIBRARY);
         return false;
     }
-    if (app->build_session.is_building) {
+    if (app->build_session.is_building || player_tools_download_running(app)) {
         player_app_set_error(
             app, "PACKAGE_BUILD_IN_PROGRESS", "Build already running",
             "A build is already running. Wait for it to finish before starting another.",
@@ -11452,12 +13969,21 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
             "Back to library", VIEW_LIBRARY);
         return false;
     }
+    /* Starting here would take the session from a finished build whose package check has not
+       reported, and a queued one would wait again with the queue paused (#5910). */
+    if (player_app_build_check_outstanding(app)) {
+        player_app_set_error(
+            app, "PACKAGE_BUILD_IN_PROGRESS", NK_UI_STR(ERROR_BUILD_CHECK_RUNNING_TITLE),
+            NK_UI_STR(ERROR_BUILD_CHECK_RUNNING), NK_UI_STR(ERROR_BACK_TO_LIBRARY), VIEW_LIBRARY);
+        return false;
+    }
     if (game_index < 0 || game_index >= app->game_count) return false;
     /* A build for Android is the stock package, so the entry's enhancement has no say. */
     GameRecord target;
-    bool pinned = queued && queued->pinned;
-    if (pinned && !player_rebuild_target(app, game_index, queued->variant, &target)) {
-        player_app_set_build_error(app, "preflight", "This build is no longer available.", "");
+    bool pinned = entry && entry->pinned;
+    if (pinned && !player_rebuild_target(app, game_index, entry->variant, &target)) {
+        player_app_set_build_refusal(app, &app->games[game_index], false,
+                                     "This build is no longer available.");
         return false;
     }
     if (!android_apk && !pinned && player_app_title_60hz_blocked(app, game_index)) {
@@ -11473,7 +13999,9 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         const PlayerPreflightCheck *blocker =
             player_app_package_build_preflight_blocker(app, game_index);
         if (blocker) {
-            player_app_set_build_error(app, "preflight", blocker->message, "");
+            /* Try again is this PC's build: not the one for Android, nor the queue's (#5056). */
+            player_app_set_build_refusal(app, &app->games[game_index], !android_apk && !from_queue,
+                                         blocker->message);
             nk_shared_text_copy(app->last_error.message, sizeof(app->last_error.message),
                                 player_preflight_plain_message(blocker),
                                 NK_SHARED_TEXT_COPY_TRUNCATE);
@@ -11484,6 +14012,8 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
 
     package_builder_init_session(&app->build_session, game->disc_id, game->title_name);
     app->build_check_source_generation = app->build_session.session_generation;
+    app->original_build_generation =
+        pinned && !from_queue ? app->build_session.session_generation : 0u;
     app->build_check_game = *game;
     app->build_check_had_siblings = player_app_count_games_with_disc_id(app, game->disc_id) > 1;
     snprintf(app->build_session.enhancement_package_id,
@@ -11505,6 +14035,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
         player_app_set_cli_not_found_error(app, "Back to library",
                                            VIEW_LIBRARY);
+        player_error_set_subject(app, game->disc_id, game->iso_path, PLAYER_ERROR_RETRY_NONE);
         return false;
     }
 
@@ -11535,8 +14066,10 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     PackageBundledTools bundled;
     PackageBundleStatus bundle_status =
         package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled);
-    if (bundle_status == PACKAGE_BUNDLE_INVALID)
+    if (bundle_status == PACKAGE_BUNDLE_INVALID) {
+        if (player_python_blocked(app, &bundled.python_check)) return false;
         return player_tools_bundle_invalid(app, bundled.error, false);
+    }
     PackageToolsStatus tools = PACKAGE_TOOLS_OK;
     if (bundle_status == PACKAGE_BUNDLE_ABSENT && package_builder_toolchain_download_available()) {
         char problem[PACKAGE_TOOLS_PROBLEM_MAX];
@@ -11548,7 +14081,9 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
             player_tools_folder(user_data_root, folder, sizeof(folder));
             /* Try again starts this PC's build, so a build for Android offers none. */
             return player_tools_problem(app, tools, cause, folder, problem, false,
-                                        android_apk == NULL);
+                                        android_apk ? PLAYER_ERROR_RETRY_NONE
+                                        : from_queue ? PLAYER_ERROR_RETRY_QUEUE
+                                                    : PLAYER_ERROR_RETRY_BUILD);
         }
     }
     bool have_python;
@@ -11562,8 +14097,11 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                  sizeof(app->build_session.prerequisites_root), "%s", bundled.root);
         have_python = have_gcc = have_make = true;
     } else {
-        have_python = package_builder_find_python_in_root(app->install_root, user_data_root,
-                                                          python_path, sizeof(python_path));
+        PackagePythonCheck python_check;
+        have_python = package_builder_check_python_in_root(
+                          app->install_root, user_data_root, python_path, sizeof(python_path),
+                          &python_check) == PACKAGE_PYTHON_OK;
+        if (player_python_blocked(app, &python_check)) return false;
         have_gcc = package_builder_find_tool_in_root("gcc", user_data_root,
                                                      gcc_path, sizeof(gcc_path));
         have_make = package_builder_find_tool_in_root(package_builder_make_tool_name(),
@@ -11612,20 +14150,18 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         char manifest_error[512];
         if (!package_builder_load_prerequisites(cli_path, &list,
                                                 manifest_error, sizeof(manifest_error))) {
-            player_app_set_error_with_details(
-                app, "PREREQUISITE_MANIFEST_INVALID", "Build tools could not be loaded",
-                "Nakagawa Recomp couldn't read its list of build tools. Install it again, "
-                "keeping its folder together.",
-                manifest_error, "Back to library", VIEW_LIBRARY);
+            player_app_set_tools_list_error(app, manifest_error, "Back to library", VIEW_LIBRARY);
+            player_error_set_subject(app, game->disc_id, game->iso_path,
+                                     PLAYER_ERROR_RETRY_NONE);
             return false;
         }
         if (!player_app_prereq_begin(app, game_index, !have_python,
                                      missing_toolchain)) return false;
-        app->prerequisites.from_queue = queued != NULL;
+        app->prerequisites.from_queue = from_queue;
         app->prerequisites.pinned = pinned;
         if (pinned) {
             snprintf(app->prerequisites.variant, sizeof(app->prerequisites.variant), "%s",
-                     queued->variant);
+                     entry->variant);
         }
         app->android_export.resume_after_tools = android_apk != NULL;
         app->prerequisites.repair = tools == PACKAGE_TOOLS_INCOMPLETE;
@@ -11668,6 +14204,17 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                 "Back to build", VIEW_BUILDING_PACKAGE);
             return false;
         }
+        /* The card below tells how this session ended, so the main loop doesn't put its general
+           card over it (#5912). A build for Android also ends in its dialog, once. */
+        if (!android_apk)
+            app->build_outcome_handled_generation = app->build_session.session_generation;
+        if (!android_apk && res != NK_ERROR_PROCESS_SPAWN && app->build_session.is_failed) {
+            /* Stopped before the builder's program was asked for: its reason is the session's. */
+            player_app_set_build_error(app, "build", app->build_session.failure_boundary,
+                                       app->build_session.log_file_path);
+            if (from_queue) app->last_error.retry = PLAYER_ERROR_RETRY_NONE;
+            return false;
+        }
         NkSpawnBlockReport block;
         if (nk_launch_describe_spawn_block(app->build_session.process.spawn_error,
                                            "the package builder", "package builder",
@@ -11683,15 +14230,12 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                              "Close other programs, then try again. If it keeps happening, "
                              "copy the details and report it.",
                              "Back to library", VIEW_LIBRARY);
-        /* Try again is the same build (#5056). Try again starts neither a build for Android
-           nor the queue's build (the queue has its own Resume), so those cards keep Back. */
-        if (!android_apk && !queued) {
-            snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id),
-                     "%s", game->disc_id);
-            snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path),
-                     "%s", game->iso_path);
-            app->last_error.retry = PLAYER_ERROR_RETRY_BUILD;
-        }
+        /* The card says to try again and to report it (#5056). Try again is the same build: it
+           starts neither a build for Android nor the queue's build (the queue has its own
+           Resume), so those cards have Report without it. */
+        player_error_set_subject(app, game->disc_id, game->iso_path,
+                                 !android_apk && !from_queue ? PLAYER_ERROR_RETRY_BUILD
+                                                         : PLAYER_ERROR_RETRY_NONE);
         return false;
     }
 
@@ -11700,7 +14244,20 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
 }
 
 bool player_app_start_package_build(PlayerApp *app, int game_index) {
-    return player_app_start_package_build_view(app, game_index, true, NULL, NULL);
+    return player_app_start_package_build_view(app, game_index, true, NULL, NULL, false);
+}
+
+/* BUILD GAME for the original game's package, whichever one PLAY starts. */
+static bool player_app_start_original_build(PlayerApp *app, int game_index) {
+    PlayerRebuildEntry original;
+    memset(&original, 0, sizeof(original));
+    original.pinned = true;
+    return player_app_start_package_build_view(app, game_index, true, NULL, &original, false);
+}
+
+bool player_app_build_is_original(const PlayerApp *app) {
+    return app && app->original_build_generation != 0u &&
+           app->original_build_generation == app->build_session.session_generation;
 }
 
 bool player_app_can_build_for_android_on(const PlayerApp *app, int game_index,
@@ -11744,7 +14301,7 @@ bool player_app_android_export_replaces_other_image(const PlayerApp *app, int ga
 }
 
 bool player_app_android_export_blocked(const PlayerApp *app, int game_index) {
-    return app && app->build_session.is_building &&
+    return app && (app->build_session.is_building || player_tools_download_running(app)) &&
            player_app_android_export_state_for(app, game_index) != PLAYER_ANDROID_EXPORT_BUILDING;
 }
 
@@ -11757,6 +14314,8 @@ void player_app_android_export_leave_ndk(PlayerApp *app) {
 bool player_app_start_android_export(PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count ||
         !app->android_export.apk_path[0] || app->build_session.is_building ||
+        /* android_export can hold what that download is for: nothing here may change it. */
+        player_tools_download_running(app) ||
         !player_app_can_build_for_android(app, game_index)) {
         return false;
     }
@@ -11771,7 +14330,8 @@ bool player_app_start_android_export(PlayerApp *app, int game_index) {
     export_state->log_file_path[0] = '\0';
     export_state->resume_after_tools = false;
     /* The dialog shows the build, so the build card does not open. */
-    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path, NULL) ||
+    if (!player_app_start_package_build_view(app, game_index, false, export_state->apk_path, NULL,
+                                             false) ||
         !app->build_session.is_building) {
         return false;
     }
@@ -12001,6 +14561,11 @@ bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
     const PackageBuildSession *build = &app->build_session;
     if (*generation != 0 && *generation == build->session_generation &&
         disc_id[0] && strcmp(disc_id, build->disc_id) == 0) return false;
+    /* What follows the check of a build from a game's page takes the screen: the page of the
+       ready game, or the card of a check that failed. Behind an open card it would take that
+       card's choices away, so the check is taken once the card is closed. The queue's own
+       build reports to the queue and changes no screen: it goes on. */
+    if (app->active_view == VIEW_ERROR && !player_app_rebuild_queue_owns_build(app)) return false;
 
     snprintf(disc_id, MAX_DISC_ID_LEN, "%s", build->disc_id);
     *generation = build->session_generation;
@@ -12144,7 +14709,7 @@ bool player_app_prereq_begin(PlayerApp *app, int game_index,
 }
 
 void player_app_prereq_accept(PlayerApp *app, bool bootstrap_python) {
-    if (!app || app->prerequisites.phase != PLAYER_PREREQ_CONSENT) return;
+    if (!app || app->prerequisites.phase != PLAYER_PREREQ_CONSENT || nk_offline()) return;
     app->prerequisite_cancel_sent = false;
     app->prerequisites.phase = bootstrap_python
         ? PLAYER_PREREQ_BOOTSTRAP : PLAYER_PREREQ_DOWNLOAD;
@@ -12181,9 +14746,7 @@ void player_app_prereq_complete(PlayerApp *app) {
     app->active_view = VIEW_LIBRARY;
 }
 
-void player_app_prereq_fail(PlayerApp *app, const char *code,
-                            const char *message) {
-    if (!app) return;
+static void player_prereq_set_failed(PlayerApp *app, const char *code, const char *message) {
     snprintf(app->prerequisites.error_code, sizeof(app->prerequisites.error_code),
              "%s", code && code[0] ? code : "PREREQUISITE_INSTALL_FAILED");
     snprintf(app->prerequisites.error_message, sizeof(app->prerequisites.error_message),
@@ -12192,15 +14755,38 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
              "disk space, then try again.");
     app->asking_cancel = false;
     app->prerequisites.phase = PLAYER_PREREQ_FAILED;
+}
+
+void player_app_prereq_fail(PlayerApp *app, const char *code,
+                            const char *message) {
+    if (!app) return;
+    player_prereq_set_failed(app, code, message);
     if (strcmp(app->prerequisites.error_code, "CLI_NOT_FOUND") == 0) {
         player_app_set_cli_not_found_error(app, "Retry download",
                                            VIEW_PREREQ_CONSENT);
+        player_error_set_subject(app, app->prerequisites.disc_id, app->prerequisites.iso_path,
+                                 PLAYER_ERROR_RETRY_NONE);
+    } else if (strcmp(app->prerequisites.error_code, "PREREQUISITE_MANIFEST_INVALID") == 0) {
+        player_app_set_tools_list_error(app, app->prerequisites.error_message, "Retry download",
+                                        VIEW_PREREQ_CONSENT);
+        player_error_set_subject(app, app->prerequisites.disc_id, app->prerequisites.iso_path,
+                                 PLAYER_ERROR_RETRY_NONE);
     } else {
         player_app_set_error(app, app->prerequisites.error_code,
                              "Build tools could not be installed",
                              app->prerequisites.error_message,
                              "Retry download", VIEW_PREREQ_CONSENT);
     }
+}
+
+void player_app_prereq_no_python(PlayerApp *app, const PackagePythonCheck *check) {
+    if (!app || !check) return;
+    if (player_python_blocked(app, check)) {
+        player_prereq_set_failed(app, app->last_error.error_code, app->last_error.message);
+        return;
+    }
+    player_app_prereq_fail(app, "PYTHON_NOT_FOUND",
+        "The downloaded Python isn't available. Download the build tools again.");
 }
 
 void player_app_prereq_start_failed(PlayerApp *app, const PackageBuildSession *session) {
@@ -12223,9 +14809,15 @@ bool player_app_prereq_start_fetch(PlayerApp *app, const char *python_path,
     /* Another build holds the session, a Build for Android say. The fetcher would be refused,
        and taking the session's generation first would make that build read as this download,
        so its outcome would be lost (#4655). The card asks for Retry download once it ends. */
-    if (app->build_session.is_building || app->build_session.stop_pending) {
+    if (package_builder_is_alive(&app->build_session)) {
         player_app_prereq_fail(app, "PACKAGE_BUILD_IN_PROGRESS",
             "A build is already running. Wait for it to finish before starting another.");
+        return false;
+    }
+    /* Nor may the fetcher take the session from a finished build that is still checked. */
+    if (player_app_build_check_outstanding(app)) {
+        player_app_prereq_fail(app, "PACKAGE_BUILD_IN_PROGRESS",
+                               NK_UI_STR(ERROR_BUILD_CHECK_RUNNING_DOWNLOAD));
         return false;
     }
     app->prerequisite_session_generation = app->build_session.session_generation;
@@ -12287,7 +14879,7 @@ bool player_app_prereq_take_resume(PlayerApp *app) {
 
 int player_app_prereq_resume_game(const PlayerApp *app) {
     if (!app || !app->prerequisites.disc_id[0]) return -1;
-    return player_app_find_built_game(app, app->prerequisites.disc_id,
+    return player_app_find_named_game(app, app->prerequisites.disc_id,
                                       app->prerequisites.iso_path);
 }
 
@@ -12324,9 +14916,14 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
                    !player_app_build_session_is_prerequisite_fetch(app) ||
                    strcmp(entry->disc_id, app->prerequisites.disc_id) != 0 ||
                    entry->pinned != app->prerequisites.pinned ||
-                   strcmp(entry->variant, app->prerequisites.variant) != 0)) return false;
+                   strcmp(entry->variant, app->prerequisites.variant) != 0 ||
+                   /* The entry's own image is the one the tools were fetched for. */
+                   player_rebuild_entry_game(app, entry) != game_index)) return false;
+    if (!queued && app->prerequisites.pinned) {
+        return player_app_start_original_build(app, game_index);
+    }
     bool started = player_app_start_package_build_view(app, game_index, !queued, NULL,
-                                                       queued ? entry : NULL);
+                                                       queued ? entry : NULL, queued);
     /* As the queue's own start does: the build is the queue's from here, so one that ends
        before the queue's next step still reaches the queue, not an error card. */
     if (started && queued && app->build_session.is_building) {
@@ -12369,11 +14966,7 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
         return false;
     }
     if (!package_builder_load_prerequisites(cli_path, &list, error, sizeof(error))) {
-        player_app_set_error_with_details(
-            app, "PREREQUISITE_MANIFEST_INVALID", "Build tools could not be loaded",
-            "Nakagawa Recomp couldn't read its list of build tools. Install it again, "
-            "keeping its folder together.",
-            error, "Back to settings", VIEW_SETTINGS);
+        player_app_set_tools_list_error(app, error, "Back to settings", VIEW_SETTINGS);
         return false;
     }
     /* A verified release bundle (#1285) is what BUILD PACKAGE uses, so list it
@@ -12403,7 +14996,8 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
         return player_tools_problem(app, list.status,
                                     bundle == PACKAGE_BUNDLE_VALID ? PACKAGE_TOOLS_CAUSE_NONE
                                                                    : list.cause,
-                                    folder, list.problem, true, false);
+                                    folder, list.problem, true,
+                                    PLAYER_ERROR_RETRY_NONE);
     app->prerequisites.items = list;
     snprintf(app->prerequisites.bundle_root, sizeof(app->prerequisites.bundle_root), "%s",
              bundle_root);
@@ -12750,8 +15344,10 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                  "A package build you cancelled has not stopped yet, so it may still be "
                  "using the build tools. Wait a moment, then try again. If it does not "
                  "stop, end process %d in your system's task manager or restart the "
-                 "computer, then remove the build tools.",
-                 app->build_session.process.process_id);
+                 "%s, then remove the build tools.",
+                 app->build_session.process.process_id,
+                 nk_device_is_pc(nk_platform_host_kind(), nk_platform_device_form()) ? "computer"
+                                                                                     : "device");
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use", why,
                              "Back to settings", VIEW_SETTINGS);
         return;
@@ -12807,17 +15403,36 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                          "Back to settings", VIEW_SETTINGS);
 }
 
+/* What parts the folders of a path on this host: '/', and on Windows '\\' too. Elsewhere a
+   backslash is a character of a name, so "discs\\mine.iso" is a file beside the folder discs. */
+static bool player_host_is_sep(char c) {
+    return c == '/' || (c == '\\' && nk_platform_path_separator() == '\\');
+}
+
 /* True when `path` is `root` or lies inside it. */
 static bool player_path_within(const char *path, const char *root) {
     size_t n = strlen(root);
-    while (n > 0 && (root[n - 1] == '/' || root[n - 1] == '\\')) --n;
+    while (n > 0 && player_host_is_sep(root[n - 1])) --n;
     if (n == 0 || strlen(path) < n) return false;
     for (size_t i = 0; i < n; ++i) {
         char a = path[i];
         char b = root[i];
         if (!nk_platform_path_chars_equal(a, b)) return false;
     }
-    return path[n] == '\0' || path[n] == '/' || path[n] == '\\';
+    return path[n] == '\0' || player_host_is_sep(path[n]);
+}
+
+/* player_path_parent_folder with this host's separators: where a stay goes back to. */
+static bool player_reset_parent_folder(const char *path, char *out, size_t out_size) {
+    size_t length = strlen(path);
+    while (length > 0u && !player_host_is_sep(path[length - 1u])) --length;
+    if (length == 0u) return false;
+    size_t keep = length - 1u;
+    if (keep == 0u || (keep == 2u && path[1] == ':')) keep = length;
+    if (keep >= out_size) return false;
+    memcpy(out, path, keep);
+    out[keep] = '\0';
+    return true;
 }
 
 /* The folders a reset may move that exist now, resolved and never created (looking does
@@ -12884,9 +15499,9 @@ static bool player_factory_reset_known_layout(void) {
    or filesystem root ("/", "C:/"). */
 static bool player_factory_reset_folder_movable(const char *path) {
     size_t n = strlen(path);
-    while (n > 0u && player_report_is_sep(path[n - 1u])) --n;
+    while (n > 0u && player_host_is_sep(path[n - 1u])) --n;
     for (size_t i = 0; i < n; i++) {
-        if (player_report_is_sep(path[i])) return true;
+        if (player_host_is_sep(path[i])) return true;
     }
     return false;
 }
@@ -12923,7 +15538,17 @@ static bool player_factory_reset_check_root(PlayerApp *app) {
                                       player_factory_reset_unverified_text(
                                           nk_platform_host_kind(), details[0] != '\0'),
                                       details, "Back to settings", VIEW_SETTINGS);
+    if (have_data && nk_platform_dir_exists(data) && nk_platform_host_kind() != NK_HOST_ANDROID)
+        app->last_error.retry = PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER;
     return false;
+}
+
+bool player_app_open_error_folder(PlayerApp *app) {
+    char data[NK_MAX_PATH];
+    if (!app || app->last_error.retry != PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER) return false;
+    if (nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data)))
+        (void)player_app_request_open_folder(app, data);
+    return true;
 }
 
 void player_app_open_factory_reset(PlayerApp *app) {
@@ -12959,38 +15584,716 @@ size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_
     return kept < cap ? kept : cap;
 }
 
-bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
-    if (!app || !stamp || !stamp[0]) return false;
-    /* A problem report reads and writes in the user data, and a package age scan reads
-       the packages there: either would run on into the moved or the fresh folders. */
-    if (app->is_game_running || app->launch_pending || app->build_session.is_building ||
-        app->prerequisite_job_started || app->prerequisite_fetcher_started ||
-        app->update.phase == PLAYER_UPDATE_CHECKING ||
-        app->update.phase == PLAYER_UPDATE_DOWNLOADING ||
-        app->update.phase == PLAYER_UPDATE_INSTALLING ||
-        app->report.phase == PLAYER_REPORT_PREVIEWING ||
-        app->report.phase == PLAYER_REPORT_CREATING || app->outdated.scan_running) {
-        player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
-                             "Stop the game, and let any build, tool download, update or "
-                             "problem report finish, then reset again. Nothing was moved.",
-                             "Back to settings", VIEW_SETTINGS);
+/* What a reset that deletes leaves where it is, unless the user ticks the box (#4318): the
+   logs, the discs/ and imports/ folders and every other disc image that lies in a folder the
+   reset deletes, in the library or not. `tail` is its path below folders[folder], as it is on
+   disk. */
+typedef struct {
+    size_t folder;
+    char tail[NK_MAX_PATH];
+} PlayerResetStay;
+
+struct PlayerFactoryDeletePlan {
+    char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    char real[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH]; /* where each one really is */
+    size_t folder_count;
+    char logs[NK_MAX_PATH]; /* the logs folder when it is in none of the folders, else "" */
+    PlayerResetStay *stays;
+    size_t stay_count, stay_capacity;
+    /* Something that may be, or hold, a disc image could not be read (unread names it), so
+       what stays is not known: only a reset that deletes the images too may go on. */
+    bool stays_unknown;
+    char unread[NK_MAX_PATH];
+    /* The library file the stays were read from and what it held then (player_reset_library_mark),
+       or "" when the reset keeps no image or the file was not read. */
+    char library[NK_MAX_PATH];
+    uint64_t library_mark;
+};
+
+void player_factory_delete_plan_free(PlayerFactoryDeletePlan *plan) {
+    if (!plan) return;
+    free(plan->stays);
+    free(plan);
+}
+
+static size_t player_reset_trimmed_length(const char *path) {
+    size_t n = strlen(path);
+    while (n > 0u && player_host_is_sep(path[n - 1u])) --n;
+    return n;
+}
+
+static void player_reset_stays_unknown(PlayerFactoryDeletePlan *plan, const char *path) {
+    if (!plan->stays_unknown)
+        snprintf(plan->unread, sizeof(plan->unread), "%.*s", (int)sizeof(plan->unread) - 1, path);
+    plan->stays_unknown = true;
+}
+
+static bool player_reset_tail_stays(const PlayerFactoryDeletePlan *plan, size_t folder,
+                                    const char *tail) {
+    for (size_t i = 0; i < plan->stay_count; ++i) {
+        if (plan->stays[i].folder == folder && player_path_within(tail, plan->stays[i].tail))
+            return true;
+    }
+    return false;
+}
+
+/* Adds what is at `path`, `tail` below that folder, unless a stay holds it already. */
+static void player_reset_add_tail(PlayerFactoryDeletePlan *plan, size_t folder, const char *tail,
+                                  const char *path) {
+    if (player_reset_tail_stays(plan, folder, tail)) return;
+    if (plan->stay_count == plan->stay_capacity) {
+        size_t capacity = plan->stay_capacity ? plan->stay_capacity * 2u : 8u;
+        PlayerResetStay *grown = (PlayerResetStay *)realloc(plan->stays, capacity * sizeof(*grown));
+        if (!grown) {
+            player_reset_stays_unknown(plan, path);
+            return;
+        }
+        plan->stays = grown;
+        plan->stay_capacity = capacity;
+    }
+    PlayerResetStay *stay = &plan->stays[plan->stay_count];
+    int n = snprintf(stay->tail, sizeof(stay->tail), "%s", tail);
+    if (n <= 0 || (size_t)n >= sizeof(stay->tail)) {
+        player_reset_stays_unknown(plan, path);
+        return;
+    }
+    stay->folder = folder;
+    ++plan->stay_count;
+}
+
+/* Whether nothing is at `path`. Windows also calls a path that is too long for it missing. */
+static bool player_reset_surely_missing(const char *path, NkEntryKind kind) {
+    return kind == NK_ENTRY_MISSING && !nk_platform_path_exceeds_limit(path, false);
+}
+
+/* Adds `path` when it lies in one of the folders. A path elsewhere, or that does not exist,
+   needs nothing; one that is there but does not say where leaves the stays unknown. */
+static void player_reset_add_stay(PlayerFactoryDeletePlan *plan, const char *path) {
+    char actual[NK_MAX_PATH];
+    uint64_t size = 0u;
+    if (!path[0]) return;
+    if (!nk_platform_real_path(path, actual, sizeof(actual))) {
+        if (!player_reset_surely_missing(path, nk_platform_inspect_target(path, &size)))
+            player_reset_stays_unknown(plan, path);
+        return;
+    }
+    for (size_t i = 0; i < plan->folder_count; ++i) {
+        if (!player_path_within(actual, plan->real[i]) || player_path_within(plan->real[i], actual))
+            continue;
+        player_reset_add_tail(plan, i, actual + player_reset_trimmed_length(plan->real[i]), path);
+        return;
+    }
+}
+
+/* The names the player takes a disc image under (WIZARD_DISC_REQUIREMENT). An image under any
+   other name stays when the library has it. */
+static bool player_reset_image_name(const char *name) {
+    static const char *const extensions[] = {".iso", ".cso", ".zso", ".chd", ".pbp"};
+    const char *dot = strrchr(name, '.');
+    if (!dot || strlen(dot) != 4u) return false;
+    for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); ++i) {
+        size_t n = 1u;
+        while (n < 4u && tolower((unsigned char)dot[n]) == extensions[i][n]) ++n;
+        if (n == 4u) return true;
+    }
+    return false;
+}
+
+typedef struct {
+    PlayerFactoryDeletePlan *plan;
+    size_t folder, root_length;
+    char path[4096];
+    bool (*cancelled)(void *context);
+    void *context;
+} PlayerResetImages;
+
+static bool player_reset_images_entry(const NkDirSizedEntry *entry, void *ctx);
+static bool player_reset_images_skipped(const char *name, void *ctx);
+
+static bool player_reset_images_push(PlayerResetImages *w, const char *name, size_t *length) {
+    *length = strlen(w->path);
+    int n = snprintf(w->path + *length, sizeof(w->path) - *length, "%c%s",
+                     nk_platform_path_separator(), name);
+    if (n > 0 && (size_t)n < sizeof(w->path) - *length) return true;
+    w->path[*length] = '\0';
+    player_reset_stays_unknown(w->plan, w->path);
+    return false;
+}
+
+static void player_reset_images_in(PlayerResetImages *w) {
+    if (player_reset_tail_stays(w->plan, w->folder, w->path + w->root_length)) return;
+    if (!nk_platform_list_dir_sized(w->path, player_reset_images_entry,
+                                    player_reset_images_skipped, w))
+        player_reset_stays_unknown(w->plan, w->path);
+}
+
+/* A link goes without what it leads to, so only an image it names inside the folders counts. */
+static bool player_reset_images_entry(const NkDirSizedEntry *entry, void *ctx) {
+    PlayerResetImages *w = (PlayerResetImages *)ctx;
+    size_t length;
+    if (w->cancelled && w->cancelled(w->context)) player_reset_stays_unknown(w->plan, w->path);
+    if (w->plan->stays_unknown || !player_reset_images_push(w, entry->name, &length)) return false;
+    if (entry->kind == NK_DIR_ENTRY_DIR) {
+        player_reset_images_in(w);
+    } else if (player_reset_image_name(entry->name)) {
+        if (entry->kind == NK_DIR_ENTRY_LINK) player_reset_add_stay(w->plan, w->path);
+        else player_reset_add_tail(w->plan, w->folder, w->path + w->root_length, w->path);
+    }
+    w->path[length] = '\0';
+    return !w->plan->stays_unknown;
+}
+
+/* What the listing cannot size: a cloud file that is not on this computer, among others. */
+static bool player_reset_images_skipped(const char *name, void *ctx) {
+    PlayerResetImages *w = (PlayerResetImages *)ctx;
+    size_t length;
+    uint64_t size = 0u;
+    if (!player_reset_images_push(w, name, &length)) return false;
+    NkEntryKind kind = nk_platform_inspect_entry(w->path, &size);
+    if (kind == NK_ENTRY_DIRECTORY) {
+        player_reset_images_in(w);
+    } else if (kind == NK_ENTRY_UNKNOWN ||
+               (kind == NK_ENTRY_OTHER && nk_platform_dir_exists(w->path)) ||
+               (kind == NK_ENTRY_MISSING && !player_reset_surely_missing(w->path, kind))) {
+        player_reset_stays_unknown(w->plan, w->path);
+    } else if (kind != NK_ENTRY_MISSING && player_reset_image_name(name)) {
+        player_reset_add_tail(w->plan, w->folder, w->path + w->root_length, w->path);
+    }
+    w->path[length] = '\0';
+    return !w->plan->stays_unknown;
+}
+
+/* Adds every disc image in the folders to what stays. False when that is not known. */
+static bool player_reset_find_images(PlayerFactoryDeletePlan *plan,
+                                     bool (*cancelled)(void *context), void *context) {
+    PlayerResetImages *w = (PlayerResetImages *)calloc(1, sizeof(*w));
+    if (!w) {
+        player_reset_stays_unknown(plan, "");
         return false;
     }
-    if (!player_factory_reset_check_root(app)) return false;
+    w->plan = plan;
+    w->cancelled = cancelled;
+    w->context = context;
+    for (size_t i = 0; i < plan->folder_count && !plan->stays_unknown; ++i) {
+        w->folder = i;
+        w->root_length = player_reset_trimmed_length(plan->folders[i]);
+        snprintf(w->path, sizeof(w->path), "%.*s", (int)w->root_length, plan->folders[i]);
+        player_reset_images_in(w);
+    }
+    free(w);
+    return !plan->stays_unknown;
+}
+
+PlayerFactoryDeletePlan *player_app_factory_delete_plan(const PlayerApp *app) {
+    if (!app) return NULL;
+    PlayerFactoryDeletePlan *plan = (PlayerFactoryDeletePlan *)calloc(1, sizeof(*plan));
+    if (!plan) return NULL;
+    char data[NK_MAX_PATH];
+    char logs[NK_MAX_PATH];
+    plan->folder_count =
+        player_app_factory_reset_folders(app, plan->folders, PLAYER_FACTORY_RESET_FOLDERS);
+    for (size_t i = 0; i < plan->folder_count; ++i) {
+        if (nk_platform_real_path(plan->folders[i], plan->real[i], sizeof(plan->real[i]))) continue;
+        player_factory_delete_plan_free(plan);
+        return NULL;
+    }
+    if (nk_platform_resolve_path(NK_PATH_LOGS, logs, sizeof(logs))) {
+        size_t before = plan->stay_count;
+        bool holds_folder = false;
+        player_reset_add_stay(plan, logs);
+        for (size_t i = 0; i < plan->folder_count; ++i) {
+            if (player_path_within(plan->folders[i], logs)) holds_folder = true;
+        }
+        if (plan->stay_count == before && !holds_folder)
+            snprintf(plan->logs, sizeof(plan->logs), "%s", logs);
+    }
+    if (nk_platform_resolve_app_data_dir(data, sizeof(data))) {
+        static const char *const image_folders[] = {"discs", "imports"};
+        for (size_t i = 0; i < sizeof(image_folders) / sizeof(image_folders[0]); ++i) {
+            char path[NK_MAX_PATH + 16];
+            snprintf(path, sizeof(path), "%s%c%s", data, nk_platform_path_separator(),
+                     image_folders[i]);
+            player_reset_add_stay(plan, path);
+        }
+    }
+    /* A library that did not load can name an image that no file name shows. */
+    if (app->library_not_loaded) player_reset_stays_unknown(plan, app->library.library_path);
+    for (int i = 0; i < app->game_count; ++i) {
+        player_reset_add_stay(plan, app->games[i].iso_path);
+        player_reset_add_stay(plan, app->games[i].source_image_path);
+    }
+    return plan;
+}
+
+/* What a file holds, as one number: 0 when nothing is at the path. False when it is there and
+   cannot be read. */
+static bool player_reset_file_mark(const char *path, uint64_t *mark) {
+    uint64_t size = 0u;
+    unsigned char block[4096];
+    size_t got;
+    *mark = 0u;
+    if (player_reset_surely_missing(path, nk_platform_inspect_entry(path, &size))) return true;
+    FILE *file = nk_fopen_utf8(path, "rb");
+    if (!file) return false;
+    uint64_t hash = 1469598103934665603ull; /* FNV-1a */
+    while ((got = fread(block, 1, sizeof(block), file)) > 0u) {
+        for (size_t i = 0; i < got; ++i) hash = (hash ^ block[i]) * 1099511628211ull;
+    }
+    const bool read = !ferror(file);
+    fclose(file);
+    *mark = hash | 1u;
+    return read;
+}
+
+/* The same for the library file and the .bak a load falls back to. */
+static bool player_reset_library_mark(const char *library, uint64_t *mark) {
+    char backup[NK_MAX_PATH * 2 + 80];
+    uint64_t file = 0u, kept = 0u;
+    int n = snprintf(backup, sizeof(backup), "%s.bak", library);
+    if (n <= 0 || (size_t)n >= sizeof(backup) || !player_reset_file_mark(library, &file) ||
+        !player_reset_file_mark(backup, &kept))
+        return false;
+    *mark = file * 1099511628211ull + kept;
+    return true;
+}
+
+/* How long a reset waits for another program that is writing the library file. */
+#define PLAYER_RESET_LIBRARY_WAIT_MS 2000u
+
+/* The images of the library file as it is now, added to what stays. Another Nakagawa window or
+   a bring-up may have added a game since this window read its list, and its image may have no
+   name that gives it away. The file is read under the library's lock, so never half-written;
+   a file that cannot be read, or that another program keeps locked, leaves the stays unknown.
+   The lock is a file in the data folder, so it is let go again before the folders move (Windows
+   moves no folder with an open file in it): what the file held is kept in the plan, and the
+   reset looks at it once more after the move (player_factory_reset_delete_moved). */
+static void player_reset_read_library_file(const PlayerApp *app, PlayerFactoryDeletePlan *plan) {
+    char path[NK_MAX_PATH];
+    char backup[NK_MAX_PATH + 8];
+    NkFileLock lock;
+    int n;
+    if (app->library.library_path[0]) {
+        n = snprintf(path, sizeof(path), "%s", app->library.library_path);
+    } else {
+        char data[NK_MAX_PATH];
+        if (!nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data))) return;
+        n = snprintf(path, sizeof(path), "%.*s%clibrary.json", (int)sizeof(path) - 16, data,
+                     nk_platform_path_separator());
+    }
+    if (n <= 0 || (size_t)n >= sizeof(path)) return;
+    snprintf(backup, sizeof(backup), "%s.bak", path);
+    /* No library yet: nothing to read, and no lock folder is made for it. */
+    const bool there = !nk_platform_path_missing(path) || !nk_platform_path_missing(backup);
+    if (there) {
+        if (nk_library_lock_acquire(&lock, path, PLAYER_RESET_LIBRARY_WAIT_MS) != NK_OK) {
+            player_reset_stays_unknown(plan, path);
+            return;
+        }
+        NkLibrary *disk = (NkLibrary *)malloc(sizeof(*disk));
+        if (!disk || nk_library_load(disk, path) != NK_OK) {
+            player_reset_stays_unknown(plan, path);
+        } else {
+            for (int i = 0; i < disk->count; ++i) {
+                player_reset_add_stay(plan, disk->entries[i].iso_path);
+                player_reset_add_stay(plan, disk->entries[i].source_image_path);
+            }
+        }
+        free(disk);
+    }
+    if (player_reset_library_mark(path, &plan->library_mark)) {
+        snprintf(plan->library, sizeof(plan->library), "%s", path);
+    } else {
+        player_reset_stays_unknown(plan, path);
+    }
+    if (there) nk_platform_file_lock_release(&lock);
+}
+
+typedef struct {
+    const PlayerFactoryDeletePlan *plan;
+    size_t folder;
+    size_t root_length;
+    char path[NK_MAX_PATH * 2];
+    unsigned depth;
+    bool failed; /* an entry could not be measured; a listing it stopped still says true */
+    NkTreeTally tally;
+    bool (*cancelled)(void *context);
+    void *context;
+} PlayerResetMeasure;
+
+static bool player_reset_measure_entry(const char *name, bool is_dir, void *ctx);
+
+/* A link, or an entry the listing cannot size, counts as nothing, as in the tally. */
+static bool player_reset_measure_skipped(const char *name, void *ctx) {
+    (void)name;
+    (void)ctx;
+    return true;
+}
+
+/* Walk 0 is what the reset deletes, walk 1 what stays unless the box is ticked. A folder is
+   listed here down to one folder per game, and further on the way to a stay, so a walk can be
+   cancelled between games. */
+static bool player_reset_measure_at(PlayerResetMeasure *m, bool is_dir) {
+    const char *tail = m->path + m->root_length;
+    bool holds_stay = false;
+    if (m->cancelled && m->cancelled(m->context)) return false;
+    for (size_t i = 0; i < m->plan->stay_count; ++i) {
+        const PlayerResetStay *stay = &m->plan->stays[i];
+        if (stay->folder != m->folder) continue;
+        if (tail[0] && player_path_within(tail, stay->tail))
+            return nk_platform_tree_tally(&m->tally, m->path, NULL, 1u);
+        if (!tail[0] || player_path_within(stay->tail, tail)) holds_stay = true;
+    }
+    if (is_dir && (m->depth < 2u || holds_stay)) {
+        ++m->depth;
+        bool ok = nk_platform_list_dir_report_skipped(m->path, player_reset_measure_entry,
+                                                      player_reset_measure_skipped, m) &&
+                  !m->failed && !(m->cancelled && m->cancelled(m->context));
+        --m->depth;
+        return ok;
+    }
+    return nk_platform_tree_tally(&m->tally, m->path, NULL, 0u);
+}
+
+static bool player_reset_measure_entry(const char *name, bool is_dir, void *ctx) {
+    PlayerResetMeasure *m = (PlayerResetMeasure *)ctx;
+    size_t length = strlen(m->path);
+    int n = snprintf(m->path + length, sizeof(m->path) - length, "%c%s",
+                     nk_platform_path_separator(), name);
+    bool ok = n > 0 && (size_t)n < sizeof(m->path) - length && player_reset_measure_at(m, is_dir);
+    m->path[length] = '\0';
+    if (!ok) m->failed = true;
+    return ok;
+}
+
+/* A file whose other name is outside the walks (the user's own disc image) frees nothing, and
+   one that also stays frees nothing until the box is ticked. */
+static void player_reset_measure_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    uint64_t *totals = (uint64_t *)ctx;
+    if (every_name) totals[(walks & 2u) ? 1u : 0u] += bytes;
+}
+
+bool player_factory_delete_plan_measure(PlayerFactoryDeletePlan *plan,
+                                        bool (*cancelled)(void *context), void *context,
+                                        uint64_t *bytes, uint64_t *extra_bytes) {
+    if (!plan || !bytes || !extra_bytes || !player_reset_find_images(plan, cancelled, context))
+        return false;
+    PlayerResetMeasure *m = (PlayerResetMeasure *)calloc(1, sizeof(*m));
+    if (!m) return false;
+    uint64_t totals[2] = {0u, 0u};
+    bool ok = true;
+    m->plan = plan;
+    m->cancelled = cancelled;
+    m->context = context;
+    m->tally.want_links = true;
+    for (size_t i = 0; i < plan->folder_count && ok; ++i) {
+        m->folder = i;
+        m->root_length = player_reset_trimmed_length(plan->folders[i]);
+        snprintf(m->path, sizeof(m->path), "%.*s", (int)m->root_length, plan->folders[i]);
+        ok = player_reset_measure_at(m, true);
+    }
+    if (ok && plan->logs[0]) ok = nk_platform_tree_tally(&m->tally, plan->logs, NULL, 1u);
+    if (ok) {
+        nk_platform_tree_tally_files(&m->tally, player_reset_measure_file, totals);
+        *bytes = totals[0];
+        *extra_bytes = totals[1];
+    }
+    nk_platform_tree_tally_free(&m->tally);
+    free(m);
+    return ok;
+}
+
+/* Whether `folder` is a folder in the place its name says: neither it nor the folder Nakagawa
+   names above it (%LOCALAPPDATA%\\Nakagawa\\data, $XDG_STATE_HOME/nakagawa-recomp/logs) is a link
+   or a junction. Else `place` is the one that is not. A player may have put such a folder on
+   another drive with a link, and what a link leads to may as well be somebody else's "data" or
+   "logs": the name alone does not say that Nakagawa made what is in it. What lies above those
+   two is the host's or the player's own choice (LOCALAPPDATA, an XDG home, a data folder given
+   by name) and is taken as it is. */
+static bool player_reset_folder_is_plain(const char *folder, char *place, size_t place_size) {
+    static const char *const ours[] = {NK_APP_DATA_FOLDER, NK_APP_DESKTOP_ID, NK_APP_COMPACT_ID};
+    char parent[NK_MAX_PATH];
+    uint64_t size = 0u;
+    snprintf(place, place_size, "%s", folder);
+    if (nk_platform_inspect_entry(folder, &size) != NK_ENTRY_DIRECTORY) return false;
+    if (!player_reset_parent_folder(folder, parent, sizeof(parent))) return true;
+    const char *name = parent + strlen(parent);
+    while (name > parent && !player_host_is_sep(name[-1])) --name;
+    for (size_t i = 0; i < sizeof(ours) / sizeof(ours[0]); ++i) {
+        if (nk_platform_compare_file_names(name, ours[i]) != 0) continue;
+        snprintf(place, place_size, "%s", parent);
+        return nk_platform_inspect_entry(parent, &size) == NK_ENTRY_DIRECTORY;
+    }
+    return true;
+}
+
+/* Renaming or deleting a link leaves what it leads to, and a folder behind a link may be
+   somebody else's, so a reset that deletes refuses both. */
+static bool player_factory_delete_check_links(PlayerApp *app) {
     char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
-    char moved[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH + 64];
     size_t count = player_app_factory_reset_folders(app, folders, PLAYER_FACTORY_RESET_FOLDERS);
     for (size_t i = 0; i < count; ++i) {
-        /* A backup from an earlier reset in the same second keeps its name. */
-        int written = snprintf(moved[i], sizeof(moved[i]), "%s-backup-%s", folders[i], stamp);
+        char place[NK_MAX_PATH];
+        if (player_reset_folder_is_plain(folders[i], place, sizeof(place))) continue;
+        char details[NK_MAX_PATH + 32];
+        snprintf(details, sizeof(details), NK_UI_STR(ERROR_FACTORY_RESET_FOLDER_FORMAT), place);
+        player_app_set_error_with_details(app, "FACTORY_RESET_UNVERIFIED_ROOT",
+                                          NK_UI_STR(ERROR_FACTORY_DELETE_LINK_TITLE),
+                                          NK_UI_STR(ERROR_FACTORY_DELETE_LINK_MESSAGE),
+                                          details, "Back to settings", VIEW_SETTINGS);
+        return false;
+    }
+    return true;
+}
+
+void player_app_open_factory_delete(PlayerApp *app) {
+    if (!app || !player_factory_reset_check_root(app) || !player_factory_delete_check_links(app))
+        return;
+    player_app_set_view(app, VIEW_CONFIRM_FACTORY_RESET);
+    app->factory_delete_asked = true;
+    app->measure_factory_delete = true;
+    app->factory_delete_size = PLAYER_FACTORY_DELETE_MEASURING;
+}
+
+void player_app_toggle_factory_delete_extra(PlayerApp *app) {
+    if (app && app->factory_delete_asked) app->factory_delete_extra = !app->factory_delete_extra;
+}
+
+/* Names something the reset could not delete, one path a line. */
+static void player_factory_reset_leftover(PlayerApp *app, const char *path) {
+    size_t used = strlen(app->factory_reset_leftover);
+    snprintf(app->factory_reset_leftover + used, sizeof(app->factory_reset_leftover) - used,
+             "%s%s", used ? "\n" : "", path);
+    player_dev_log_add(app, "settings", "factory reset: could not delete %s", path);
+    fprintf(stderr, "[PLAYER] Factory reset: could not delete %s\n", path);
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static unsigned s_factory_reset_fail_delete_at;
+static unsigned s_factory_reset_fail_stay_at;
+static bool s_factory_reset_skip_length_check;
+
+void player_factory_reset_test_fail(unsigned delete_nth, unsigned stay_nth) {
+    s_factory_reset_fail_delete_at = delete_nth;
+    s_factory_reset_fail_stay_at = stay_nth;
+}
+
+void player_factory_reset_test_skip_length_check(bool skip) {
+    s_factory_reset_skip_length_check = skip;
+}
+
+static void (*s_factory_reset_before_move)(void *context);
+static void *s_factory_reset_before_move_context;
+
+void player_factory_reset_test_before_move(void (*fn)(void *context), void *context) {
+    s_factory_reset_before_move = fn;
+    s_factory_reset_before_move_context = context;
+}
+
+static bool player_factory_reset_remove_tree(const char *path) {
+    if (s_factory_reset_fail_delete_at != 0u && --s_factory_reset_fail_delete_at == 0u) return false;
+    return nk_platform_remove_tree(path, NULL);
+}
+
+static bool player_factory_reset_put_back(const char *from, const char *to) {
+    if (s_factory_reset_fail_stay_at != 0u && --s_factory_reset_fail_stay_at == 0u) return false;
+    return nk_platform_path_missing(to) && nk_rename_utf8(from, to) == 0;
+}
+#else
+static bool player_factory_reset_remove_tree(const char *path) {
+    return nk_platform_remove_tree(path, NULL);
+}
+
+static bool player_factory_reset_put_back(const char *from, const char *to) {
+    return nk_platform_path_missing(to) && nk_rename_utf8(from, to) == 0;
+}
+#endif
+
+typedef struct {
+    PlayerApp *app;
+    const char *folder;
+} PlayerResetLogs;
+
+/* One entry of the logs folder. The player's own output file (main.c names it to
+   nk_platform_setup_standard_streams) can still be open on Windows: the fresh copy starts it
+   empty. */
+static bool player_factory_reset_delete_log(const char *name, void *ctx) {
+    PlayerResetLogs *logs = (PlayerResetLogs *)ctx;
+    char path[NK_MAX_PATH * 2];
+    int n = snprintf(path, sizeof(path), "%s%c%s", logs->folder, nk_platform_path_separator(), name);
+    if ((n <= 0 || (size_t)n >= sizeof(path) || !player_factory_reset_remove_tree(path)) &&
+        strcmp(name, "player-output.txt") != 0) {
+        player_factory_reset_leftover(logs->app, path);
+    }
+    return true;
+}
+
+static bool player_factory_reset_delete_log_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    return player_factory_reset_delete_log(name, ctx);
+}
+
+/* A game start refuses a shared Memory Stick that has no layout record
+   (SAVES_LAYOUT_RECORD_MISSING). When a disc image goes back into it, the fresh, empty
+   stick and its record are made first. */
+static void player_factory_reset_fresh_stick(const PlayerApp *app,
+                                             const PlayerFactoryDeletePlan *plan) {
+    NkMemstickPaths paths;
+    char err[256] = "";
+    bool needed = false;
+    if (!nk_memstick_layout_resolve_paths(&paths)) return;
+    for (size_t i = 0; i < plan->stay_count && !needed; ++i) {
+        const PlayerResetStay *stay = &plan->stays[i];
+        char to[NK_MAX_PATH * 2];
+        snprintf(to, sizeof(to), "%.*s%s",
+                 (int)player_reset_trimmed_length(plan->folders[stay->folder]),
+                 plan->folders[stay->folder], stay->tail);
+        needed = player_path_within(to, paths.stick) || player_path_within(to, paths.staging);
+    }
+    if (!needed) return;
+    NkMemstickSavePlan nothing_to_move;
+    memset(&nothing_to_move, 0, sizeof(nothing_to_move));
+    nothing_to_move.complete_legacy_scope = true;
+    if (!nk_platform_mkdir_p(paths.saves) ||
+        nk_memstick_prepare_shared(paths.saves, &nothing_to_move,
+                                   app->player_version[0] ? app->player_version : "unknown", err,
+                                   sizeof(err)) != NK_MEMSTICK_SHARED_READY)
+        fprintf(stderr, "[PLAYER] Factory reset: no fresh Memory Stick: %s\n", err);
+}
+
+/* Where a stay is while its folder is named `folder`. */
+static void player_reset_stay_path(char *out, size_t size, const char *folder,
+                                   const PlayerResetStay *stay) {
+    snprintf(out, size, "%.*s%s", (int)player_reset_trimmed_length(folder), folder, stay->tail);
+}
+
+/* Whether everything that stays can still be reached once its folder has its longer name in
+   `moved`. If not, the card names the first that cannot; nothing has moved yet. */
+static bool player_factory_reset_check_lengths(PlayerApp *app, const PlayerFactoryDeletePlan *plan,
+                                               char moved[][NK_MAX_PATH + 64]) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (s_factory_reset_skip_length_check) return true;
+#endif
+    for (size_t i = 0; i < plan->stay_count; ++i) {
+        const PlayerResetStay *stay = &plan->stays[i];
+        char path[NK_MAX_PATH * 2 + 64];
+        char details[sizeof(path) + 32];
+        player_reset_stay_path(path, sizeof(path), moved[stay->folder], stay);
+        if (!nk_platform_path_exceeds_limit(path, false)) continue;
+        player_reset_stay_path(path, sizeof(path), plan->folders[stay->folder], stay);
+        snprintf(details, sizeof(details), NK_UI_STR(ERROR_FACTORY_DELETE_LONG_PATH_FORMAT), path);
+        player_app_set_error_with_details(app, "FACTORY_RESET_FAILED",
+                                          "Factory reset didn't finish",
+                                          NK_UI_STR(ERROR_FACTORY_DELETE_LONG_PATH_MESSAGE),
+                                          details, "Back to settings", VIEW_SETTINGS);
+        return false;
+    }
+    return true;
+}
+
+/* Whether the library file is still the one the stays were read from, now that its folder has
+   the name in `moved` and no other program can write it under the old one. */
+static bool player_factory_reset_library_unchanged(const PlayerFactoryDeletePlan *plan,
+                                                   char moved[][NK_MAX_PATH + 64]) {
+    char path[NK_MAX_PATH * 2 + 64];
+    uint64_t mark = 0u;
+    if (!plan->library[0]) return true;
+    snprintf(path, sizeof(path), "%s", plan->library);
+    for (size_t i = 0; i < plan->folder_count; ++i) {
+        if (!player_path_within(plan->library, plan->folders[i])) continue;
+        snprintf(path, sizeof(path), "%s%s", moved[i],
+                 plan->library + player_reset_trimmed_length(plan->folders[i]));
+        break;
+    }
+    return player_reset_library_mark(path, &mark) && mark == plan->library_mark;
+}
+
+/* Deletes the folders the reset moved to `moved`, once everything that stays is back in its
+   place. A folder that something could not be put back from is not deleted. All that stays was
+   there when the plan was made, so one that seems missing now is not put back either. When
+   another program wrote the library file between the reading of it and the move, it may name
+   an image that is in none of the stays: then no folder is deleted, and each is named. */
+static void player_factory_reset_delete_moved(PlayerApp *app, const PlayerFactoryDeletePlan *plan,
+                                              char moved[][NK_MAX_PATH + 64], bool extra) {
+    bool holds_stay[PLAYER_FACTORY_RESET_FOLDERS] = {false};
+    if (!extra && !player_factory_reset_library_unchanged(plan, moved)) {
+        for (size_t i = 0; i < plan->folder_count; ++i) holds_stay[i] = true;
+        player_dev_log_add(app, "settings", "factory reset: another program changed the library "
+                           "while the folders moved, so none of them was deleted");
+        fprintf(stderr, "[PLAYER] Factory reset: another program changed the library while the "
+                        "folders moved, so none of them was deleted\n");
+    }
+    if (!extra) player_factory_reset_fresh_stick(app, plan);
+    for (size_t i = 0; i < plan->stay_count && !extra; ++i) {
+        const PlayerResetStay *stay = &plan->stays[i];
+        char from[NK_MAX_PATH * 2 + 64];
+        char to[NK_MAX_PATH * 2];
+        char parent[NK_MAX_PATH * 2];
+        player_reset_stay_path(from, sizeof(from), moved[stay->folder], stay);
+        player_reset_stay_path(to, sizeof(to), plan->folders[stay->folder], stay);
+        if (!player_reset_parent_folder(to, parent, sizeof(parent)) ||
+            !nk_platform_mkdir_p(parent) || !player_factory_reset_put_back(from, to)) {
+            holds_stay[stay->folder] = true;
+            fprintf(stderr, "[PLAYER] Factory reset: could not put back %s\n", to);
+        }
+    }
+    for (size_t i = 0; i < plan->folder_count; ++i) {
+        if (holds_stay[i] || !player_factory_reset_remove_tree(moved[i])) {
+            player_factory_reset_leftover(app, moved[i]);
+        } else {
+            printf("[PLAYER] Factory reset: deleted %s\n", plan->folders[i]);
+        }
+    }
+    if (!extra || !plan->logs[0]) return;
+    uint64_t size = 0u;
+    char place[NK_MAX_PATH];
+    NkEntryKind logs_kind = nk_platform_inspect_entry(plan->logs, &size);
+    if (logs_kind == NK_ENTRY_DIRECTORY &&
+        player_reset_folder_is_plain(plan->logs, place, sizeof(place))) {
+        PlayerResetLogs logs = {app, plan->logs};
+        if (!nk_platform_list_dir_report_skipped(plan->logs, player_factory_reset_delete_log_entry,
+                                                 player_factory_reset_delete_log, &logs)) {
+            player_factory_reset_leftover(app, plan->logs);
+        }
+        (void)nk_platform_remove_empty_dir(plan->logs);
+    } else if (logs_kind != NK_ENTRY_MISSING) {
+        /* A link, a folder that a link leads to, or something that cannot be looked into: what
+           it holds stays. */
+        player_factory_reset_leftover(app, plan->logs);
+    }
+}
+
+/* The one reset behind both choices: the folders move aside together or not at all, and only
+   then does a reset with `plan` delete them. */
+static bool player_factory_reset_run(PlayerApp *app, const char *stamp,
+                                     const PlayerFactoryDeletePlan *plan, bool extra) {
+    const char *kind = plan ? "deleting" : "backup";
+    char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    char moved[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH + 64];
+    bool named[PLAYER_FACTORY_RESET_FOLDERS] = {false};
+    size_t count;
+    if (plan) {
+        count = plan->folder_count;
+        memcpy(folders, plan->folders, sizeof(folders));
+    } else {
+        count = player_app_factory_reset_folders(app, folders, PLAYER_FACTORY_RESET_FOLDERS);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        /* A folder an earlier reset left in the same second keeps its name. */
+        int written = snprintf(moved[i], sizeof(moved[i]), "%s-%s-%s", folders[i], kind, stamp);
         for (int n = 2; written > 0 && (size_t)written < sizeof(moved[i]) && n < 100 &&
                         (nk_platform_dir_exists(moved[i]) || nk_platform_file_exists(moved[i]));
              ++n) {
-            written = snprintf(moved[i], sizeof(moved[i]), "%s-backup-%s-%d", folders[i],
-                               stamp, n);
+            written = snprintf(moved[i], sizeof(moved[i]), "%s-%s-%s-%d", folders[i],
+                               kind, stamp, n);
         }
-        bool renamed = written > 0 && (size_t)written < sizeof(moved[i]) &&
-                       !nk_platform_dir_exists(moved[i]) &&
+        named[i] = written > 0 && (size_t)written < sizeof(moved[i]);
+    }
+    if (plan && !extra && !player_factory_reset_check_lengths(app, plan, moved)) return false;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (s_factory_reset_before_move) s_factory_reset_before_move(s_factory_reset_before_move_context);
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        bool renamed = named[i] && !nk_platform_dir_exists(moved[i]) &&
                        nk_rename_utf8(folders[i], moved[i]) == 0;
         if (!renamed) {
             int os_error = nk_platform_last_os_error();
@@ -12999,14 +16302,16 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
             /* Put back what already moved, newest first. */
             bool restored = true;
             for (size_t j = i; j > 0; --j) {
-                if (nk_rename_utf8(moved[j - 1], folders[j - 1]) != 0) restored = false;
+                if (!player_factory_reset_put_back(moved[j - 1], folders[j - 1])) restored = false;
             }
             char message[PLAYER_ERROR_DETAILS_MAX];
             snprintf(message, sizeof(message),
                      "%s could not be moved aside%s%s. A program may be using a file in it: "
                      "close it and reset again. %s",
                      folders[i], reason[0] ? ": " : "", reason,
-                     restored ? "Nothing was moved."
+                     restored ? (plan ? "Nothing was deleted." : "Nothing was moved.")
+                     : plan   ? "Nothing was deleted, but some folders could not be put back; "
+                                "their names end in \"-deleting-\" and the date."
                               : "Some folders could not be put back; their names end in "
                                 "\"-backup-\" and the date.");
             player_dev_log_add(app, "settings", "factory reset stopped at %s (%s)", folders[i],
@@ -13017,21 +16322,22 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
         }
         printf("[PLAYER] Factory reset: moved %s to %s\n", folders[i], moved[i]);
     }
-    /* Logs stay where they are. If they were inside a folder that moved, put them back.
-       If that fails, the logs are in the backup and both stderr and the developer log say so. */
+    /* A backup leaves the logs where they are. If they were inside a folder that moved, put
+       them back. If that fails, the logs are in the backup and both stderr and the developer log say so. */
     char logs[NK_MAX_PATH];
-    if (nk_platform_resolve_path(NK_PATH_LOGS, logs, sizeof(logs))) {
+    if (plan) {
+        player_factory_reset_delete_moved(app, plan, moved, extra);
+    } else if (nk_platform_resolve_path(NK_PATH_LOGS, logs, sizeof(logs))) {
         for (size_t i = 0; i < count; ++i) {
             if (!player_path_within(logs, folders[i]) || player_path_within(folders[i], logs))
                 continue;
-            size_t n = strlen(folders[i]);
-            while (n > 0 && (folders[i][n - 1] == '/' || folders[i][n - 1] == '\\')) --n;
+            size_t n = player_reset_trimmed_length(folders[i]);
             char moved_logs[NK_MAX_PATH + 64 + NK_MAX_PATH];
             char parent[NK_MAX_PATH];
             int w = snprintf(moved_logs, sizeof(moved_logs), "%s%s", moved[i], logs + n);
             if (w <= 0 || (size_t)w >= sizeof(moved_logs) || !nk_platform_dir_exists(moved_logs))
                 break;
-            if (player_path_parent_folder(logs, parent, sizeof(parent)) &&
+            if (player_reset_parent_folder(logs, parent, sizeof(parent)) &&
                 nk_platform_mkdir_p(parent) && nk_rename_utf8(moved_logs, logs) == 0) {
                 printf("[PLAYER] Factory reset: kept the logs at %s\n", logs);
             } else {
@@ -13048,6 +16354,167 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
     return true;
 }
 
+bool player_app_factory_reset_asked(const PlayerApp *app) {
+    return app && (app->request_factory_reset || app->request_factory_delete);
+}
+
+PlayerFactoryResetStep player_app_factory_reset_step(PlayerApp *app, bool busy, bool settling,
+                                                     uint64_t now_ms) {
+    if (!app || !player_app_factory_reset_asked(app)) return PLAYER_FACTORY_RESET_NONE;
+    const bool deletes = app->request_factory_delete;
+    if (now_ms == 0u) now_ms = 1u;
+    /* Back from the second question takes its request back too. */
+    bool left = app->active_view != VIEW_CONFIRM_FACTORY_RESET ||
+                (deletes && !app->factory_delete_asked);
+    if (!left && !busy && settling) {
+        if (app->factory_reset_waiting_since_ms == 0u)
+            app->factory_reset_waiting_since_ms = now_ms;
+        if (now_ms - app->factory_reset_waiting_since_ms < PLAYER_FACTORY_RESET_WAIT_MS)
+            return PLAYER_FACTORY_RESET_WAIT;
+    }
+    app->request_factory_reset = app->request_factory_delete = false;
+    app->factory_reset_waiting_since_ms = 0u;
+    if (left) return PLAYER_FACTORY_RESET_NONE;
+    if (!busy && !settling) return PLAYER_FACTORY_RESET_GO;
+    /* A worker may still have a file in the user data open. */
+    player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
+                         deletes ? NK_UI_STR(ERROR_FACTORY_DELETE_WORKING_MESSAGE)
+                                 : "Nakagawa Recomp is still checking or setting up a "
+                                   "game, or writing a problem report. Wait a moment, "
+                                   "then reset again. Nothing was moved.",
+                         "Back to settings", VIEW_SETTINGS);
+    return PLAYER_FACTORY_RESET_NONE;
+}
+
+/* The Python install's worker, by its handle: a new consent card clears
+   prerequisite_job_started while a worker it no longer polls may still write. */
+static bool player_bootstrap_worker_runs(PlayerApp *app) {
+    bool finished = true;
+    if (!app->bootstrap_session.thread_handle) return false;
+    (void)package_builder_bootstrap_python_poll(&app->bootstrap_session, NULL, &finished, NULL,
+                                                NULL, 0, NULL, 0);
+    return !finished;
+}
+
+/* Whether nothing is at work in the user data; else the card that says to wait. */
+static bool player_factory_reset_idle(PlayerApp *app, bool deletes) {
+    /* A problem report reads and writes in the user data, and a package age scan reads
+       the packages there: either would run on into the moved or the fresh folders. A cancelled
+       build that has not stopped still writes into the folders (package_builder_is_alive). */
+    if (app->is_game_running || app->launch_pending ||
+        package_builder_is_alive(&app->build_session) || player_bootstrap_worker_runs(app) ||
+        app->prerequisite_job_started || app->prerequisite_fetcher_started ||
+        app->update.phase == PLAYER_UPDATE_CHECKING ||
+        app->update.phase == PLAYER_UPDATE_DOWNLOADING ||
+        app->update.phase == PLAYER_UPDATE_INSTALLING ||
+        app->report.phase == PLAYER_REPORT_PREVIEWING ||
+        app->report.phase == PLAYER_REPORT_CREATING || app->outdated.scan_running ||
+        app->removal.running) {
+        player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
+                             deletes ? NK_UI_STR(ERROR_FACTORY_DELETE_BUSY_MESSAGE)
+                                     : "Stop the game, and let any build, tool download, update or "
+                                       "problem report finish, then reset again. Nothing was moved.",
+                             "Back to settings", VIEW_SETTINGS);
+        return false;
+    }
+    return true;
+}
+
+typedef struct {
+    PlayerApp *app;
+    const char *parent;
+    const char *prefix; /* "<folder's name>-deleting-" */
+} PlayerResetLeft;
+
+static bool player_factory_reset_left_entry(const char *name, bool is_dir, void *ctx) {
+    const PlayerResetLeft *left = (const PlayerResetLeft *)ctx;
+    const size_t length = strlen(left->prefix);
+    if (!is_dir || strncmp(name, left->prefix, length) != 0 ||
+        strspn(name + length, "0123456789") != 8u || name[length + 8u] != '-') return true;
+    fprintf(stderr, "[PLAYER] Factory reset: an earlier reset left what it didn't delete in %s%c%s\n",
+            left->parent, nk_platform_path_separator(), name);
+    player_dev_log_add(left->app, "settings",
+                       "factory reset: an earlier reset left what it didn't delete in %s%c%s",
+                       left->parent, nk_platform_path_separator(), name);
+    return true;
+}
+
+/* A reset that deletes can stop half-way, in a power cut for one, and then its folders stay under
+   the names it gave them, with the saves in them. The next start looks like a first run, so the
+   log names each one. Where a host has two layouts (nk_data_migrate.h) it looks beside the
+   folders of both: a reset of the older layout moves every folder that makes it the one in use,
+   so the start after it is in the newer one, whose folders are somewhere else. */
+static void player_factory_reset_note_left(PlayerApp *app) {
+    static const NkPathType types[] = {
+        NK_PATH_CONFIG, NK_PATH_DATA, NK_PATH_CACHE, NK_PATH_SAVES
+    };
+    enum { TYPES = sizeof(types) / sizeof(types[0]), PLACES = TYPES * 3 };
+    if (!player_factory_reset_known_layout()) return;
+    char (*seen)[NK_MAX_PATH] = (char (*)[NK_MAX_PATH])calloc(PLACES, sizeof(*seen));
+    NkUserDataLayout *layout = (NkUserDataLayout *)calloc(1, sizeof(*layout));
+    size_t count = 0u;
+    if (seen && layout) {
+        const bool two = nk_platform_user_data_layout(layout);
+        for (size_t i = 0; i < TYPES; ++i) {
+            if (nk_platform_resolve_path(types[i], seen[count], NK_MAX_PATH)) ++count;
+            if (!two) continue;
+            memcpy(seen[count++], layout->new_layout.path[types[i]], NK_MAX_PATH);
+            memcpy(seen[count++], layout->old_layout.path[types[i]], NK_MAX_PATH);
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        char parent[NK_MAX_PATH];
+        char prefix[NK_MAX_PATH + 16];
+        PlayerResetLeft left = {app, parent, prefix};
+        bool again = false;
+        size_t n = player_reset_trimmed_length(seen[i]);
+        seen[i][n] = '\0';
+        for (size_t j = 0; j < i && !again; ++j) again = strcmp(seen[i], seen[j]) == 0;
+        if (again || n == 0u || !player_reset_parent_folder(seen[i], parent, sizeof(parent))) continue;
+        while (n > 0u && !player_host_is_sep(seen[i][n - 1u])) --n;
+        (void)snprintf(prefix, sizeof(prefix), "%s-deleting-", seen[i] + n);
+        (void)nk_platform_list_dir(parent, player_factory_reset_left_entry, &left);
+    }
+    free(layout);
+    free(seen);
+}
+
+bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
+    if (!app || !stamp || !stamp[0]) return false;
+    if (!player_factory_reset_idle(app, false) || !player_factory_reset_check_root(app)) return false;
+    return player_factory_reset_run(app, stamp, NULL, false);
+}
+
+bool player_app_factory_delete(PlayerApp *app, const char *stamp, bool extra) {
+    if (!app || !stamp || !stamp[0]) return false;
+    if (!player_factory_reset_idle(app, true) || !player_factory_reset_check_root(app) ||
+        !player_factory_delete_check_links(app)) {
+        return false;
+    }
+    PlayerFactoryDeletePlan *plan = player_app_factory_delete_plan(app);
+    if (!plan) {
+        player_app_set_error(app, "FACTORY_RESET_FAILED", "Factory reset didn't finish",
+                             NK_UI_STR(ERROR_FACTORY_DELETE_PLAN_MESSAGE), "Back to settings",
+                             VIEW_SETTINGS);
+        return false;
+    }
+    if (!extra) player_reset_read_library_file(app, plan);
+    if (!extra && !player_reset_find_images(plan, NULL, NULL)) {
+        char details[NK_MAX_PATH + 32];
+        snprintf(details, sizeof(details), NK_UI_STR(ERROR_FACTORY_DELETE_UNREAD_FORMAT),
+                 plan->unread);
+        player_app_set_error_with_details(app, "FACTORY_RESET_FAILED",
+                                          "Factory reset didn't finish",
+                                          NK_UI_STR(ERROR_FACTORY_DELETE_IMAGES_MESSAGE), details,
+                                          "Back to settings", VIEW_SETTINGS);
+        player_factory_delete_plan_free(plan);
+        return false;
+    }
+    bool done = player_factory_reset_run(app, stamp, plan, extra);
+    player_factory_delete_plan_free(plan);
+    return done;
+}
+
 /* ---- Saves: back up, restore, add a save (#1883; player_state.h) ---- */
 
 static const char *const k_save_backup_suffix[PLAYER_SAVE_BACKUP_KIND_COUNT] = {
@@ -13062,15 +16529,70 @@ static void player_saves_error(char *error, size_t error_size, const char *forma
     va_end(args);
 }
 
-/* "<lead> <what nk_zip refused> The file: <name>." */
+const char *player_saves_step(NkHostKind host, PlayerSavesStep step) {
+    const bool android = host == NK_HOST_ANDROID;
+    switch (step) {
+    case PLAYER_SAVES_STEP_WRITE:
+        return android ? NK_UI_STR(ADAPTER_SAVES_SPACE_STEP_DEVICE)
+                       : NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP);
+    case PLAYER_SAVES_STEP_READ:
+        return android ? NK_UI_STR(ADAPTER_SAVES_REOPEN_STEP_DEVICE)
+                       : NK_UI_STR(ADAPTER_SAVES_DRIVE_STEP);
+    case PLAYER_SAVES_STEP_IN_USE:
+        return android ? NK_UI_STR(ADAPTER_SAVES_REOPEN_STEP_DEVICE)
+                       : NK_UI_STR(ADAPTER_SAVES_IN_USE_STEP);
+    case PLAYER_SAVES_STEP_NONE: break;
+    }
+    return "";
+}
+
+/* The step for this host. */
+static const char *player_saves_step_here(PlayerSavesStep step) {
+    return player_saves_step(nk_platform_host_kind(), step);
+}
+
+/* "<lead> <what nk_zip refused> <step> The file: <name>.", the step (#4886) only for a file
+   that could not be read or written: no other refusal is about the drive. */
+static void player_saves_zip_step_error(char *error, size_t error_size, const char *lead,
+                                        const NkZipError *zerr, PlayerSavesStep io_step) {
+    const char *step =
+        zerr->status == NK_ZIP_ERR_IO ? player_saves_step_here(io_step) : "";
+    player_saves_error(error, error_size, "%s %s%s%s%s%s%s", lead,
+                       nk_zip_status_message(zerr->status), step[0] ? " " : "", step,
+                       zerr->entry[0] ? " The file: " : "", zerr->entry,
+                       zerr->entry[0] ? "." : "");
+}
+
+/* The same while an archive's files are unpacked. */
 static void player_saves_zip_error(char *error, size_t error_size, const char *lead,
                                    const NkZipError *zerr) {
-    if (zerr->entry[0]) {
-        player_saves_error(error, error_size, "%s %s The file: %s.", lead,
-                           nk_zip_status_message(zerr->status), zerr->entry);
-    } else {
-        player_saves_error(error, error_size, "%s %s", lead, nk_zip_status_message(zerr->status));
-    }
+    player_saves_zip_step_error(error, error_size, lead, zerr, PLAYER_SAVES_STEP_WRITE);
+}
+
+static const char *player_host_name(void) {
+    return nk_platform_host_kind() == NK_HOST_WINDOWS ? "Windows" : "this system";
+}
+
+/* What a backup says when a path it needs is over the system's limit (#6040). The path comes last,
+   where a card that is too small for all of it cuts. */
+static void player_saves_too_long(char *error, size_t error_size, const char *path) {
+    player_saves_error(error, error_size, "The path to Nakagawa's data folder is too long for %s, so "
+                       "the saves could not be backed up. Move that folder to a shorter path, then "
+                       "try again. The file or folder: %s",
+                       player_host_name(), path);
+}
+
+/* Whether a backup of `folder` failed because this path in it ("" for the folder itself) is over
+   that limit; then the error says so. A folder is listed through a name in it, which has to fit. */
+static bool player_saves_path_too_long(const char *folder, const char *entry, char *error,
+                                       size_t error_size) {
+    char path[NK_MAX_PATH * 2];
+    int n = snprintf(path, sizeof(path), "%s%s%s", folder, entry[0] ? "/" : "", entry);
+    if (n <= 0 || (size_t)n + 2u >= sizeof(path)) return false;
+    if (nk_platform_dir_exists(path)) memcpy(path + n, "/*", 3u);
+    if (!nk_platform_path_exceeds_limit(path, false)) return false;
+    player_saves_too_long(error, error_size, entry[0] ? entry : folder);
+    return true;
 }
 
 /* Count save and archive moves separately from publishing the recovery marker. */
@@ -13078,9 +16600,11 @@ static void player_saves_zip_error(char *error, size_t error_size, const char *l
 static unsigned s_saves_rename_calls;
 static unsigned s_saves_rename_fail_at;
 static bool s_saves_rename_fail_after;
+static bool s_saves_rename_done;    /* the one that fails was carried out */
 
 void player_saves_test_fail_rename(unsigned nth) {
     s_saves_rename_fail_at = nth;
+    s_saves_rename_done = false;
     s_saves_rename_fail_after = false;
     s_saves_rename_calls = 0;
 }
@@ -13090,20 +16614,59 @@ void player_saves_test_fail_renames_from(unsigned nth) {
     s_saves_rename_fail_after = nth != 0u;
 }
 
-static int player_saves_move(const char *from, const char *to, bool replace) {
+void player_saves_test_lose_rename_replies(unsigned nth, bool all_after) {
+    player_saves_test_fail_rename(nth);
+    s_saves_rename_fail_after = all_after;
+    s_saves_rename_done = nth != 0u;
+}
+
+bool (*g_player_saves_test_refuse_record_name)(void);
+
+static bool s_saves_swap_finish_fails;
+static bool s_saves_stop;       /* a rename that fails is a stop: no record goes after it */
+static bool s_saves_stopped;
+
+void player_saves_test_stop_at_rename(unsigned nth) {
+    player_saves_test_fail_renames_from(nth);
+    s_saves_stop = nth != 0u;
+    s_saves_stopped = false;
+}
+
+void player_saves_test_fail_swap_finish(bool fails) {
+    s_saves_swap_finish_fails = fails;
+}
+
+void (*g_player_saves_test_before_move)(const char *from);
+
+static bool player_saves_move_refused(const char *from, const char *to,
+                                      int (*move)(const char *, const char *)) {
+    if (g_player_saves_test_before_move) g_player_saves_test_before_move(from);
     if (s_saves_rename_fail_at != 0u) {
         ++s_saves_rename_calls;
         if (s_saves_rename_calls == s_saves_rename_fail_at ||
             (s_saves_rename_fail_after && s_saves_rename_calls > s_saves_rename_fail_at)) {
-            return -1;
+            s_saves_stopped = s_saves_stop;
+            if (s_saves_rename_done) (void)move(from, to);
+            return true;
         }
     }
-    return replace ? nk_rename_utf8(from, to) : nk_rename_noreplace_utf8(from, to);
+    return false;
 }
-#define player_saves_rename(from, to) player_saves_move(from, to, false)
-#define player_saves_publish(from, to) player_saves_move(from, to, true)
+
+static int player_saves_move(const char *from, const char *to, int (*move)(const char *, const char *)) {
+    return player_saves_move_refused(from, to, move) ? -1 : move(from, to);
+}
+
+static int player_saves_rename_within(const char *from, const char *to, NkMoveWait *wait) {
+    return player_saves_move_refused(from, to, nk_rename_noreplace_locked_utf8)
+        ? -1 : nk_rename_locked_within_utf8(from, to, wait);
+}
+#define player_saves_rename(from, to) player_saves_move(from, to, nk_rename_noreplace_locked_utf8)
+#define player_saves_publish(from, to) player_saves_move(from, to, nk_rename_utf8)
+#define player_saves_publish_wait(from, to) player_saves_move(from, to, nk_replace_wait_utf8)
 
 void (*g_player_saves_test_before_backup)(const char *folder);
+void (*g_player_saves_test_copy_written)(const char *zip);
 
 static unsigned s_saves_sync_dir_calls;
 static unsigned s_saves_sync_dir_fail_at;
@@ -13113,31 +16676,68 @@ void player_saves_test_fail_sync_dir(unsigned nth) {
     s_saves_sync_dir_calls = 0;
 }
 
+void (*g_player_saves_test_watch_disk)(const char *step, const char *path);
+
 static bool player_saves_sync_dir(const char *path) {
     if (s_saves_sync_dir_fail_at != 0u && ++s_saves_sync_dir_calls == s_saves_sync_dir_fail_at) {
         return false;
     }
+    if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("sync", path);
     return nk_platform_sync_dir(path);
 }
 
 static unsigned s_saves_remove_calls;
 static unsigned s_saves_remove_fail_at;
+static bool s_saves_remove_fail_after;
 
 void player_saves_test_fail_remove(unsigned nth) {
     s_saves_remove_fail_at = nth;
+    s_saves_remove_fail_after = false;
     s_saves_remove_calls = 0;
 }
 
-static bool player_saves_remove_tree(const char *path) {
-    if (s_saves_remove_fail_at != 0u && ++s_saves_remove_calls == s_saves_remove_fail_at) {
+void player_saves_test_fail_removes_from(unsigned nth) {
+    player_saves_test_fail_remove(nth);
+    s_saves_remove_fail_after = nth != 0u;
+}
+
+bool (*g_player_saves_test_refuse_aside)(const char *path, bool folder);
+
+static bool player_saves_aside_mkdir(const char *folder) {
+    if (g_player_saves_test_refuse_aside && g_player_saves_test_refuse_aside(folder, true)) {
         return false;
     }
+    return nk_platform_mkdir_p(folder);
+}
+
+static int player_saves_aside_rename(const char *from, const char *to, NkMoveWait *wait) {
+    if (g_player_saves_test_refuse_aside && g_player_saves_test_refuse_aside(to, false)) return -1;
+    return player_saves_rename_within(from, to, wait);
+}
+
+static bool player_saves_remove_tree(const char *path) {
+    if (s_saves_remove_fail_at != 0u) {
+        ++s_saves_remove_calls;
+        if (s_saves_remove_calls == s_saves_remove_fail_at ||
+            (s_saves_remove_fail_after && s_saves_remove_calls > s_saves_remove_fail_at)) {
+            return false;
+        }
+    }
+    if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("delete", path);
     return nk_platform_remove_tree(path, NULL);
 }
 #else
 #define player_saves_remove_tree(path) nk_platform_remove_tree((path), NULL)
-#define player_saves_rename nk_rename_noreplace_utf8
+/* Every caller holds the stick's lock, for a game's own folder too, so a file also moves on a
+   drive with neither hard links nor a no-replace rename (#5948). */
+#define player_saves_rename nk_rename_noreplace_locked_utf8
 #define player_saves_publish nk_rename_utf8
+#define player_saves_aside_mkdir nk_platform_mkdir_p
+/* A removal's moves, there and back, and the backup before it or before Play. Both run on a worker, so
+   they wait for a program that has a file open for a moment (#5900). */
+#define player_saves_rename_within nk_rename_locked_within_utf8
+#define player_saves_aside_rename nk_rename_locked_within_utf8
+#define player_saves_publish_wait nk_replace_wait_utf8
 #define player_saves_sync_dir nk_platform_sync_dir
 #endif
 
@@ -13175,6 +16775,23 @@ bool player_app_save_folder(const GameRecord *game, char *out, size_t out_size) 
         return false;
     }
     return true;
+}
+
+static void player_saves_measured_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    (void)walks;
+    (void)every_name;
+    *(uint64_t *)ctx += bytes;
+}
+
+bool player_app_measure_saves(const char *folder, uint64_t *bytes) {
+    NkTreeTally tally;
+    if (!bytes) return false;
+    *bytes = 0u;
+    memset(&tally, 0, sizeof(tally));
+    bool whole = nk_platform_tree_tally(&tally, folder, NULL, 0u) && tally.unsized == 0u;
+    nk_platform_tree_tally_files(&tally, player_saves_measured_file, bytes);
+    nk_platform_tree_tally_free(&tally);
+    return whole;
 }
 
 bool player_app_save_backup_folder(const GameRecord *game, char *out, size_t out_size) {
@@ -13233,6 +16850,50 @@ NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_ind
         return NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
     if (!player_saves_recover(NULL, 0u)) return NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
     return nk_memstick_savedata_bring_in(root, app->games[game_index].disc_id, offer);
+}
+
+void player_bring_in_problem(NkHostKind host, NkMemstickCollisionResult result, bool checking,
+                             char *out, size_t out_size) {
+    if (!out || out_size == 0u) return;
+    if (result == NK_MEMSTICK_COLLISION_STICK_IN_USE) {
+        snprintf(out, out_size, "%s", NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY));
+        return;
+    }
+    const char *failed = checking ? NK_UI_STR(REMOVE_SAVES_BRING_IN_INSPECT_FAILED)
+                                  : NK_UI_STR(REMOVE_SAVES_BRING_IN_FAILED);
+    const bool android = host == NK_HOST_ANDROID;
+    const char *step = NULL; /* none: only a report helps, so the code is there to report */
+    switch (result) {
+    case NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED:
+    case NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE:
+        step = player_saves_step(host, PLAYER_SAVES_STEP_READ);
+        break;
+    case NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT:
+        if (!android) step = NK_UI_STR(REMOVE_SAVES_BRING_IN_STEP_CONFLICT);
+        break;
+    case NK_MEMSTICK_COLLISION_PATH_TOO_LONG:
+        if (!android) step = NK_UI_STR(REMOVE_SAVES_BRING_IN_STEP_PATH);
+        break;
+    case NK_MEMSTICK_COLLISION_JOURNAL_MISSING:
+    case NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED:
+        break;
+    case NK_MEMSTICK_COLLISION_INVALID:
+    case NK_MEMSTICK_COLLISION_SOURCE_CHANGING:
+    case NK_MEMSTICK_COLLISION_COPY_MISMATCH:
+        /* The page has read the saves again: a new look, or the offer as it is now. */
+        step = checking ? NK_UI_STR(REMOVE_SAVES_BRING_IN_STEP_REOPEN)
+                        : NK_UI_STR(REMOVE_SAVES_BRING_IN_STEP_AGAIN);
+        break;
+    default: /* a file or folder that could not be read or written */
+        step = player_saves_step(host, checking ? PLAYER_SAVES_STEP_READ
+                                                : PLAYER_SAVES_STEP_WRITE);
+        break;
+    }
+    if (step)
+        snprintf(out, out_size, "%s %s", failed, step);
+    else
+        snprintf(out, out_size, NK_UI_STR(REMOVE_SAVES_BRING_IN_REPORT_FORMAT), failed,
+                 nk_memstick_bring_in_result_code(result));
 }
 
 void player_app_save_stamp_now(char *out, size_t out_size) {
@@ -13473,23 +17134,57 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
                                                const char *folder, const char *const *paths,
                                                size_t path_count, const char *stamp,
                                                PlayerSaveBackupKind kind, unsigned first_sequence,
-                                               char *out_path, size_t out_size, char *error,
+                                               char *out_path, size_t out_size,
+                                               PlayerNoBackup *why, char *error,
                                                size_t error_size);
 
 static PlayerSavesResult player_saves_zip(PlayerApp *app, const GameRecord *game,
                                           const char *folder, const char *stamp,
                                           PlayerSaveBackupKind kind, unsigned first_sequence,
-                                          char *out_path, size_t out_size, char *error, size_t error_size) {
+                                          char *out_path, size_t out_size, PlayerNoBackup *why,
+                                          char *error, size_t error_size) {
     return player_saves_zip_into(app, game, folder, NULL, 0u, stamp, kind, first_sequence,
-                                 out_path, out_size, error, error_size);
+                                 out_path, out_size, why, error, error_size);
+}
+
+/* Why a backup whose own folder or file failed cannot be made. */
+static PlayerNoBackup player_saves_output_reason(int os_error) {
+    return nk_platform_os_error_is_disk_full(os_error) ? PLAYER_NO_BACKUP_DRIVE_FULL
+                                                       : PLAYER_NO_BACKUP_FOLDER;
+}
+
+/* Why the archive writer cannot make the backup, or NONE when another try may work or a save was
+   the trouble: one that cannot be read or is gone, or an entry the backup leaves out. */
+static PlayerNoBackup player_saves_archive_reason(const NkZipError *zerr) {
+    if (zerr->output == NK_ZIP_OUTPUT_FULL) return PLAYER_NO_BACKUP_DRIVE_FULL;
+    if (zerr->output == NK_ZIP_OUTPUT_FAILED) return PLAYER_NO_BACKUP_FOLDER;
+    switch (zerr->status) {
+        case NK_ZIP_ERR_TOO_LARGE:
+        case NK_ZIP_ERR_TOO_MANY_ENTRIES:
+            return PLAYER_NO_BACKUP_TOO_BIG;
+        case NK_ZIP_ERR_NAME_TOO_LONG:
+        case NK_ZIP_ERR_NAME_BACKSLASH:
+        case NK_ZIP_ERR_NAME_DRIVE:
+        case NK_ZIP_ERR_NAME_CHARACTER:
+        case NK_ZIP_ERR_NAME_RESERVED:
+        case NK_ZIP_ERR_NAME_ENCODING:
+        case NK_ZIP_ERR_NAME_TOO_DEEP:
+        case NK_ZIP_ERR_NAME_DUPLICATE:
+        case NK_ZIP_ERR_NAME_CONFLICT:
+            return PLAYER_NO_BACKUP_NAME;
+        default:
+            return PLAYER_NO_BACKUP_NONE;
+    }
 }
 
 static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord *game,
                                                const char *folder, const char *const *paths,
                                                size_t path_count, const char *stamp,
                                                PlayerSaveBackupKind kind, unsigned first_sequence,
-                                               char *out_path, size_t out_size, char *error,
+                                               char *out_path, size_t out_size,
+                                               PlayerNoBackup *why, char *error,
                                                size_t error_size) {
+    PlayerNoBackup unused;
     char backups[NK_MAX_PATH];
     char base[NK_MAX_PATH + 96];
     char path[NK_MAX_PATH + 128];
@@ -13501,24 +17196,40 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     uint16_t dos_time = 0;
     size_t entries = 0;
     uint64_t bytes = 0;
+    if (!why) why = &unused;
+    *why = PLAYER_NO_BACKUP_NONE;
     if (out_path && out_size) out_path[0] = '\0';
 #if defined(NK_SAVES_TEST_SEAMS)
     if (g_player_saves_test_before_backup) g_player_saves_test_before_backup(folder);
 #endif
-    if (!nk_platform_dir_exists(folder) ||
-        (paths ? path_count == 0u : !player_saves_folder_has_entries(folder))) {
+    if (nk_platform_path_missing(folder)) return PLAYER_SAVES_NOTHING;
+    if (!nk_platform_dir_exists(folder)) {
+        /* It is there, so what the caller deletes next may be in it: that is no empty folder. */
+        if (!player_saves_path_too_long(folder, "", error, error_size))
+            player_saves_error(error, error_size, "The save folder %s could not be read.", folder);
+        return PLAYER_SAVES_FAILED;
+    }
+    if (paths ? path_count == 0u : !player_saves_folder_has_entries(folder)) {
         return PLAYER_SAVES_NOTHING;
     }
     if (!player_app_save_backup_folder(game, backups, sizeof(backups)) ||
         !nk_platform_mkdir_p_private(backups)) {
-        player_saves_error(error, error_size, "The backup folder %s could not be made.",
-                           backups[0] ? backups : "for this game");
+        const int os_error = backups[0] ? nk_platform_last_os_error() : 0;
+        if (backups[0] && nk_platform_path_exceeds_limit(backups, true)) {
+            player_saves_too_long(error, error_size, backups);
+        } else {
+            *why = player_saves_output_reason(os_error);
+            player_saves_error(error, error_size, "The backup folder could not be made. %s%s%s",
+                               player_saves_step_here(PLAYER_SAVES_STEP_WRITE),
+                               backups[0] ? " Folder: " : "", backups);
+        }
         return PLAYER_SAVES_FAILED;
     }
     snprintf(base, sizeof(base), "%s%c%s-saves-%s%s", backups, nk_platform_path_separator(),
              game->disc_id, stamp, k_save_backup_suffix[kind]);
     unsigned last_sequence = kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH ? PLAYER_SAVES_LAUNCH_SEQUENCE_LAST : 99u;
     if (!player_saves_free_path(path, sizeof(path), base, ".zip", first_sequence, last_sequence)) {
+        *why = PLAYER_NO_BACKUP_FOLDER;
         player_saves_error(error, error_size, "No free name for a backup in %s.", backups);
         return PLAYER_SAVES_FAILED;
     }
@@ -13530,13 +17241,23 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     } else {
         snprintf(part, sizeof(part), "%s.part", path);
     }
+    if (nk_platform_path_exceeds_limit(part, false)) {
+        player_saves_too_long(error, error_size, part);
+        return PLAYER_SAVES_FAILED;
+    }
     (void)nk_remove_utf8(part);
     player_saves_dos_time(stamp, &dos_date, &dos_time);
     status = paths ? nk_zip_write_paths(folder, paths, path_count, part, dos_date, dos_time,
                                         &entries, &bytes, &zerr)
                    : nk_zip_write_folder(folder, part, dos_date, dos_time, &entries, &bytes, &zerr);
     if (status != NK_ZIP_OK) {
-        player_saves_zip_error(error, error_size, "The saves could not be backed up.", &zerr);
+        *why = player_saves_archive_reason(&zerr);
+        /* ZIP_IO is the archive that could not be written, or a save that could not be read
+           (nk_zip.h): each has its own advice. */
+        if (!player_saves_path_too_long(folder, zerr.entry, error, error_size))
+            player_saves_zip_step_error(error, error_size, "The saves could not be backed up.", &zerr,
+                                        zerr.output == NK_ZIP_OUTPUT_OK ? PLAYER_SAVES_STEP_READ
+                                                                        : PLAYER_SAVES_STEP_WRITE);
         player_dev_log_add(app, "saves", "backup of %s refused: %s %s", folder,
                            nk_zip_status_code(status), zerr.entry);
         return PLAYER_SAVES_FAILED;
@@ -13549,20 +17270,26 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     }
     if (status != NK_ZIP_OK) {
         (void)nk_remove_utf8(part);
-        player_saves_zip_error(error, error_size, "The backup did not read back whole.", &zerr);
+        if (status != NK_ZIP_ERR_NO_MEMORY) *why = PLAYER_NO_BACKUP_UNCHECKED;
+        player_saves_zip_step_error(error, error_size, "The backup could not be read back.", &zerr,
+                                    PLAYER_SAVES_STEP_READ);
         return PLAYER_SAVES_FAILED;
     }
-    if (player_saves_publish(part, path) != 0) {
+    const bool worker = kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH || kind == PLAYER_SAVE_BACKUP_BEFORE_REMOVE;
+    if ((worker ? player_saves_publish_wait(part, path) : player_saves_publish(part, path)) != 0) {
+        *why = player_saves_output_reason(nk_platform_last_os_error());
         (void)nk_remove_utf8(part);
-        player_saves_error(error, error_size, "The backup could not be saved as %s.", path);
+        player_saves_error(error, error_size, "The backup could not be saved as %s. %s", path,
+                           player_saves_step_here(PLAYER_SAVES_STEP_WRITE));
         return PLAYER_SAVES_FAILED;
     }
     /* The archive's bytes are on the disk (nk_zip_write_folder); so is its name before
        anything that trusts the backup deletes or replaces the saves. */
     if (!player_saves_sync_dir(backups)) {
+        *why = PLAYER_NO_BACKUP_UNCHECKED;
         player_saves_error(error, error_size,
-                           "The backup %s was written, but could not be confirmed on the disk.",
-                           path);
+                           "The backup was written, but could not be confirmed on the disk. "
+                           "%s File: %s", player_saves_step_here(PLAYER_SAVES_STEP_WRITE), path);
         player_dev_log_add(app, "saves", "backup %s: folder sync failed", path);
         return PLAYER_SAVES_FAILED;
     }
@@ -13623,7 +17350,8 @@ static void player_saves_snapshot_locked(const GameRecord *game, const char *fol
         NkZipStatus status = paths ? nk_zip_paths_digest(folder, paths, path_count, source, &zerr)
                                    : nk_zip_folder_digest(folder, source, &zerr);
         if (status != NK_ZIP_OK) {
-            player_saves_zip_error(error, error_size, "The saves could not be read.", &zerr);
+            player_saves_zip_step_error(error, error_size, "The saves could not be read.", &zerr,
+                                        PLAYER_SAVES_STEP_READ);
             return;
         }
         NkZipReader *reader = NULL;
@@ -13654,7 +17382,7 @@ static void player_saves_snapshot_locked(const GameRecord *game, const char *fol
         }
         PlayerSavesResult result = player_saves_zip_into(
             NULL, game, folder, paths, path_count, stamp, PLAYER_SAVE_BACKUP_BEFORE_LAUNCH,
-            sequence, NULL, 0, error, error_size);
+            sequence, NULL, 0, NULL, error, error_size);
         if (result == PLAYER_SAVES_FAILED) return;
         if (result == PLAYER_SAVES_NOTHING) {
             player_saves_error(error, error_size, "The save folder changed while it was being backed up.");
@@ -13692,12 +17420,15 @@ static void player_save_backup_snapshot(PlayerLaunchWork *work, const char *fold
              nk_platform_path_separator());
     NkFileLock lock;
     if (!nk_platform_file_lock_acquire(&lock, lock_path, 0u)) {
-        player_saves_error(error, error_size, "The automatic save backup lock could not be acquired.");
+        player_saves_error(error, error_size, "%s", lock.failure == NK_FILE_LOCK_HELD
+                               ? "Another Nakagawa window is backing them up."
+                               : "The save backup folder could not be used.");
         return;
     }
     player_saves_snapshot_locked(&work->game, folder, paths, path_count, backups,
                                  work->save_backup_stamp,
                                  (size_t)work->settings.save_backup_keep, error, error_size);
+    work->save_backup_worked = error[0] == '\0';
     nk_platform_file_lock_release(&lock);
 }
 
@@ -13725,7 +17456,7 @@ static void player_save_backup_before_launch(PlayerLaunchWork *work) {
             return;
         }
         if (!player_app_save_folder(&work->game, old, sizeof(old))) {
-            player_saves_error(error, error_size, "The save folder could not be resolved.");
+            player_saves_error(error, error_size, "The save folder could not be found.");
             return;
         }
         if (nk_platform_path_missing(old) || nk_zip_folder_state(old) == NK_ZIP_FOLDER_EMPTY) {
@@ -13742,12 +17473,12 @@ static void player_save_backup_before_launch(PlayerLaunchWork *work) {
        restore action swaps the managed slot, so only archive saves from that slot. */
     if (!player_app_save_folder(&work->game, managed, sizeof(managed)) ||
         !nk_platform_real_path(folder, actual, sizeof(actual))) {
-        player_saves_error(error, error_size, "The save folder could not be resolved.");
+        player_saves_error(error, error_size, "The save folder could not be found.");
         return;
     }
     bool managed_resolved = nk_platform_real_path(managed, expected, sizeof(expected));
     if (!managed_resolved && !nk_platform_path_missing(managed)) {
-        player_saves_error(error, error_size, "The managed save folder could not be resolved.");
+        player_saves_error(error, error_size, "The save folder could not be found.");
         return;
     }
     if (!managed_resolved || strcmp(actual, expected) != 0) {
@@ -13780,8 +17511,11 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
         const char *code = NULL;
         PlayerSavesPlace place = player_app_saves_place(&code);
         if (place == PLAYER_SAVES_SHARED_STICK) {
-            return player_saves_back_up_stick(app, game_index, stamp, kind, out_path,
-                                              out_path_size, error, error_size);
+            PlayerSavesResult result = player_saves_back_up_stick(
+                app, game_index, stamp, kind, out_path, out_path_size, error, error_size);
+            if (result == PLAYER_SAVES_DONE)
+                player_app_settle_save_backup(app, &app->games[game_index]);
+            return result;
         }
         if (place == PLAYER_SAVES_REFUSED) {
             player_saves_place_refusal(place, code, "Nothing was backed up.", error, error_size);
@@ -13789,11 +17523,14 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
         }
     }
     if (!player_app_save_folder(&app->games[game_index], folder, sizeof(folder))) {
-        player_saves_error(error, error_size, "The save folder could not be found.");
+        player_saves_error(error, error_size, "The save folder could not be found. %s",
+                           player_saves_step_here(PLAYER_SAVES_STEP_READ));
         return PLAYER_SAVES_FAILED;
     }
-    return player_saves_zip(app, &app->games[game_index], folder, stamp, kind, 1u, out_path,
-                            out_path_size, error, error_size);
+    PlayerSavesResult result = player_saves_zip(app, &app->games[game_index], folder, stamp, kind,
+                                                1u, out_path, out_path_size, NULL, error, error_size);
+    if (result == PLAYER_SAVES_DONE) player_app_settle_save_backup(app, &app->games[game_index]);
+    return result;
 }
 
 /* Why a restore or a removal stops when the saves it would replace or delete have no backup;
@@ -13874,7 +17611,7 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
     if (status != NK_ZIP_OK) {
         nk_zip_reader_close(reader);
         snprintf(sub, sizeof(sub), "Nothing was restored: the backup %s was refused.", name);
-        player_saves_zip_error(error, error_size, sub, &zerr);
+        player_saves_zip_step_error(error, error_size, sub, &zerr, PLAYER_SAVES_STEP_READ);
         player_dev_log_add(app, "saves", "restore of %s refused: %s %s", backup_path,
                            nk_zip_status_code(status), zerr.entry);
         return PLAYER_SAVES_FAILED;
@@ -13887,7 +17624,8 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
         !player_path_parent_folder(folder, parent, sizeof(parent))) {
         nk_zip_reader_close(reader);
         player_saves_error(error, error_size,
-                           "The save folder could not be found. Nothing was restored.");
+                           "The save folder could not be found. Nothing was restored. %s",
+                           player_saves_step_here(PLAYER_SAVES_STEP_READ));
         return PLAYER_SAVES_FAILED;
     }
     had = nk_platform_dir_exists(folder);
@@ -13895,7 +17633,7 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
     if (full) {
         PlayerSavesResult backed_up =
             player_saves_zip(app, game, folder, stamp, PLAYER_SAVE_BACKUP_BEFORE_RESTORE, 1u, NULL,
-                             0, sub, sizeof(sub));
+                             0, NULL, sub, sizeof(sub));
         if (backed_up != PLAYER_SAVES_DONE) {
             nk_zip_reader_close(reader);
             player_saves_no_backup(backed_up, "restored", sub, error, error_size);
@@ -13908,8 +17646,8 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
     if (!player_saves_free_path(temp, sizeof(temp), base, "", 1u, 99u) || !nk_platform_mkdir_p(temp)) {
         nk_zip_reader_close(reader);
         player_saves_error(error, error_size,
-                           "A folder for the restore could not be made in %s. Nothing was "
-                           "restored.", parent);
+                           "A folder for the restore could not be made. Nothing was restored. %s "
+                           "Folder: %s", player_saves_step_here(PLAYER_SAVES_STEP_WRITE), parent);
         return PLAYER_SAVES_FAILED;
     }
     status = nk_zip_reader_extract(reader, temp, &zerr);
@@ -13927,8 +17665,9 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
         if (!nk_platform_remove_tree(folder, NULL)) {
             (void)nk_platform_remove_tree(temp, NULL);
             player_saves_error(error, error_size,
-                               "The empty save folder %s could not be replaced. Nothing was "
-                               "restored.", folder);
+                               "The empty save folder could not be replaced. Nothing was "
+                               "restored. %s Folder: %s",
+                               player_saves_step_here(PLAYER_SAVES_STEP_IN_USE), folder);
             return PLAYER_SAVES_FAILED;
         }
         had = false;
@@ -13941,9 +17680,9 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
                                                 sizeof(reason));
             (void)nk_platform_remove_tree(temp, NULL);
             player_saves_error(error, error_size,
-                               "Your save folder could not be moved aside%s%s. A program may be "
-                               "using a file in it: close it and try again. Nothing was restored.",
-                               reason[0] ? ": " : "", reason);
+                               "Your save folder could not be moved aside%s%s. Nothing was "
+                               "restored. %s", reason[0] ? ": " : "", reason,
+                               player_saves_step_here(PLAYER_SAVES_STEP_IN_USE));
             return PLAYER_SAVES_FAILED;
         }
     }
@@ -13956,7 +17695,8 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
         if (back) {
             player_saves_error(error, error_size,
                                "The restored saves could not be put in place%s%s. Your saves "
-                               "are as they were.", reason[0] ? ": " : "", reason);
+                               "are as they were. %s", reason[0] ? ": " : "", reason,
+                               player_saves_step_here(PLAYER_SAVES_STEP_IN_USE));
         } else {
             player_saves_error(error, error_size,
                                "The restored saves could not be put in place%s%s, and your "
@@ -13977,7 +17717,10 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
         player_dev_log_add(app, "saves", "restore of %s: folder sync failed", folder);
     }
     if (had) player_swap_finish(marker);
+    player_refused_save_settled(app, game->disc_id, NULL, NULL);
     if (kept && kept_size && had) snprintf(kept, kept_size, "%s", aside);
+    if (strcmp(app->save_noted_disc_id, game->disc_id) == 0)
+        player_save_refused_settle(app, folder, NULL);
     player_dev_log_add(app, "saves", "restored %s into %s%s%s", backup_path, folder,
                        had ? "; the old saves are in " : "", had ? aside : "");
     return PLAYER_SAVES_DONE;
@@ -14093,6 +17836,7 @@ typedef struct {
     size_t entries;
     uint64_t bytes;
     char problem[NK_MAX_PATH + 320];  /* a target path (NK_MAX_PATH + 256) and words */
+    PlayerSavesStep step;             /* what helps with it, or NONE */
 } PlayerSavesCopy;
 
 static bool player_saves_copy_file(const char *from, const char *to, PlayerSavesCopy *copy) {
@@ -14102,12 +17846,14 @@ static bool player_saves_copy_file(const char *from, const char *to, PlayerSaves
     bool ok = true;
     if (!in) {
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be read.", from);
+        copy->step = PLAYER_SAVES_STEP_READ;
         return false;
     }
     out = nk_fopen_utf8(to, "wb");
     if (!out) {
         fclose(in);
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be written.", to);
+        copy->step = PLAYER_SAVES_STEP_WRITE;
         return false;
     }
     for (;;) {
@@ -14122,12 +17868,14 @@ static bool player_saves_copy_file(const char *from, const char *to, PlayerSaves
         }
         if (fwrite(buffer, 1, got, out) != got) {
             snprintf(copy->problem, sizeof(copy->problem), "%s could not be written.", to);
+            copy->step = PLAYER_SAVES_STEP_WRITE;
             ok = false;
             break;
         }
     }
     if (ok && ferror(in)) {
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be read.", from);
+        copy->step = PLAYER_SAVES_STEP_READ;
         ok = false;
     }
     if (ok) {
@@ -14139,11 +17887,13 @@ static bool player_saves_copy_file(const char *from, const char *to, PlayerSaves
     }
     if (ok && !nk_platform_sync_file(out)) {
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be written to the disk.", to);
+        copy->step = PLAYER_SAVES_STEP_WRITE;
         ok = false;
     }
     fclose(in);
     if (fclose(out) != 0 && ok) {
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be written.", to);
+        copy->step = PLAYER_SAVES_STEP_WRITE;
         ok = false;
     }
     return ok;
@@ -14167,6 +17917,7 @@ static bool player_saves_copy_tree(const char *from, const char *to, unsigned de
     if (!nk_platform_list_dir_counted(from, player_saves_list_add, &list, &skipped) ||
         list.failed) {
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be read.", from);
+        copy->step = PLAYER_SAVES_STEP_READ;
         ok = false;
     } else if (skipped > 0u) {
         snprintf(copy->problem, sizeof(copy->problem),
@@ -14190,6 +17941,7 @@ static bool player_saves_copy_tree(const char *from, const char *to, unsigned de
             ok = nk_platform_mkdir_p(target);
             if (!ok) {
                 snprintf(copy->problem, sizeof(copy->problem), "%s could not be made.", target);
+                copy->step = PLAYER_SAVES_STEP_WRITE;
             } else {
                 ok = player_saves_copy_tree(source, target, depth + 1u, copy);
             }
@@ -14199,6 +17951,7 @@ static bool player_saves_copy_tree(const char *from, const char *to, unsigned de
     }
     if (ok && !player_saves_sync_dir(to)) {
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be written to the disk.", to);
+        copy->step = PLAYER_SAVES_STEP_WRITE;
         ok = false;
     }
     for (size_t i = 0; i < list.count; ++i) free(list.items[i].name);
@@ -14230,26 +17983,41 @@ PlayerSavesPlace player_app_saves_place(const char **code) {
     return place;
 }
 
+static bool player_stick_is_held(void);
+
 /* Why a Saves action cannot run in this place, ending in `tail` ("Nothing was restored."). */
 static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
                                        const char *tail, char *error, size_t error_size) {
-    const char *why = "the record of the shared Memory Stick (nakagawa-saves.json) could not be "
+    const char *why = "The record of the shared Memory Stick (nakagawa-saves.json) could not be "
                       "read";
     if (place == PLAYER_SAVES_MOVING) {
-        player_saves_error(error, error_size,
-                           "SAVES_NOT_MOVED: the saves are being moved to the shared Memory Stick. "
-                           "Try again when the move is done. %s", tail);
+        /* The mover holds the stick lock. Without a holder the move was cancelled or stopped, and
+           only a game's start goes on with it (#5918). */
+        player_saves_error(error, error_size, "SAVES_NOT_MOVED: %s %s",
+                           player_stick_is_held() ? NK_UI_STR(ADAPTER_SAVES_MOVING)
+                                                  : NK_UI_STR(ADAPTER_SAVES_MOVE_STOPPED), tail);
+        return;
+    }
+    if (code &&
+        strcmp(code, nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_RECORD_MISSING)) == 0) {
+        NkMemstickPaths paths;
+        char missing[NK_MAX_PATH + 256];
+        if (!nk_memstick_layout_resolve_paths(&paths)) memset(&paths, 0, sizeof(paths));
+        snprintf(missing, sizeof(missing), NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT),
+                 paths.saves);
+        player_saves_error(error, error_size, "%s: %s%s%s", code, tail,
+                           tail[0] ? " " : "", missing);
         return;
     }
     if (code && strcmp(code, nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_NEWER)) == 0) {
-        why = "a newer version of Nakagawa set up the shared Memory Stick, so use that version";
+        why = "A newer version of Nakagawa set up the shared Memory Stick, so use that version";
     } else if (code &&
                strcmp(code, nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_DAMAGED)) == 0) {
-        why = "the record of the shared Memory Stick (nakagawa-saves.json) is damaged";
+        why = "The record of the shared Memory Stick (nakagawa-saves.json) is damaged";
     }
-    player_saves_error(error, error_size, "%s: %s. %s",
+    player_saves_error(error, error_size, "%s: %s.%s%s",
                        code ? code : nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_IO), why,
-                       tail);
+                       tail[0] ? " " : "", tail);
 }
 
 static bool player_homebrew_key_valid(const char *key);
@@ -14284,6 +18052,7 @@ typedef struct {
     const char *slots[2];
     const char *homebrew_folders[1];
     char homebrew[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
+    NkPbpHomebrewUnread unread;   /* its import can't tell: homebrew may be its folder */
 } PlayerStickOwner;
 
 /* A READY stick opened for one title: its paths, the stick lock when taken, and the title's
@@ -14293,6 +18062,9 @@ typedef struct PlayerStick {
     NkMemstickGameUnits units;
     NkFileLock lock;
     bool locked;
+    /* Another homebrew program's import can't be read, and nothing says which PSP/GAME folder
+       it uses: a removal keeps them all (#6002). */
+    bool game_folders_unsure;
 } PlayerStick;
 
 static void player_stick_close(PlayerStick *stick) {
@@ -14320,18 +18092,35 @@ static bool player_stick_take_lock(const NkMemstickPaths *paths, NkFileLock *loc
     return false;
 }
 
+/* Whether a game, a move or another window holds the stick lock now. Makes no lock file. */
+static bool player_stick_is_held(void) {
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    bool io = false;
+    if (!nk_memstick_layout_resolve_paths(&paths) || nk_platform_path_missing(paths.lock))
+        return false;
+    if (!player_stick_take_lock(&paths, &lock, &io)) return !io;
+    nk_platform_file_lock_release(&lock);
+    return false;
+}
+
 /* The refusal when the stick's lock was not taken: held by a game or another window, or a lock
-   file that cannot be opened or locked (the code Launch gives, SAVES_LAYOUT_IO). */
-static void player_stick_lock_refusal(bool io, const char *tail, char *error,
+   file that cannot be opened or locked (the code Launch gives, SAVES_LAYOUT_IO). The log names
+   the lock file; the player's sentence does not. */
+static void player_stick_lock_refusal(PlayerApp *log_app, bool io, const char *tail, char *error,
                                       size_t error_size) {
     if (io) {
+        static const char logged[] =
+            "SAVES_LAYOUT_IO: the lock file of the shared Memory Stick could not be opened";
+        fprintf(stderr, "[PLAYER] %s\n", logged);
+        player_dev_log_add(log_app, "saves", "%s", logged);
         player_saves_error(error, error_size,
-                           "SAVES_LAYOUT_IO: the lock file of the shared Memory Stick could not "
+                           "SAVES_LAYOUT_IO: A file of the shared Memory Stick could not "
                            "be opened.%s%s", tail[0] ? " " : "", tail);
         return;
     }
     player_saves_error(error, error_size,
-                       "STICK_IN_USE: the shared Memory Stick is in use by a game or by another "
+                       "STICK_IN_USE: The shared Memory Stick is in use by a game or by another "
                        "Nakagawa window. Stop the game and try again.%s%s", tail[0] ? " " : "",
                        tail);
 }
@@ -14339,7 +18128,8 @@ static void player_stick_lock_refusal(bool io, const char *tail, char *error,
 /* Every library game once (two images of one disc ID, a retail disc and its fan translation,
    are one owner: they use the same saves), with its disc ID (rule b), its claims record
    (rule c), its old folders (rule a: the disc ID and a different title ID) and, for an imported
-   homebrew program whose seed record claims the stick's copy, its PSP/GAME folder (rule d). */
+   homebrew program whose files are in the stick's copy, its PSP/GAME folder (rule d): two
+   versions of one program, picked from the same place, share it. */
 static NkMemstickOwnershipResult player_stick_read_units(const PlayerStickLibraryGame *library,
                                                          size_t library_count, size_t game_index,
                                                          PlayerStick *stick, char *detail,
@@ -14386,21 +18176,90 @@ static NkMemstickOwnershipResult player_stick_read_units(const PlayerStickLibrar
         entry->slot_count = slots;
         if (game->iso_path[0] && player_homebrew_key_valid(game->disc_id) &&
             nk_pbp_homebrew_find_view(game->iso_path, owner->homebrew, sizeof(owner->homebrew)) ==
-                NK_PBP_HB_VIEW_FOUND &&
-            nk_pbp_homebrew_stick_owner(game->iso_path, owner->homebrew, stick->paths.stick) ==
-                NK_PBP_HB_STICK_SEEDED) {
-            owner->homebrew_folders[0] = owner->homebrew;
-            entry->homebrew_folders = owner->homebrew_folders;
-            entry->homebrew_folder_count = 1u;
+                NK_PBP_HB_VIEW_FOUND) {
+            /* SAME_PROGRAM: another version of it started last, or it changed its EBOOT.PBP. */
+            NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(
+                game->iso_path, owner->homebrew, stick->paths.stick);
+            if (owned == NK_PBP_HB_STICK_SEEDED || owned == NK_PBP_HB_STICK_SAME_PROGRAM) {
+                owner->homebrew_folders[0] = owner->homebrew;
+                entry->homebrew_folders = owner->homebrew_folders;
+                entry->homebrew_folder_count = 1u;
+            }
         }
         if (i == game_index) queried = used;
         ++used;
+        if (game->iso_path[0] && player_homebrew_key_valid(game->disc_id) &&
+            entry->homebrew_folder_count == 0u) {
+            owner->unread = nk_pbp_homebrew_unread_folder(game->iso_path, stick->paths.stick,
+                                                          owner->homebrew, sizeof(owner->homebrew));
+        }
+    }
+    /* A program whose import can't be read still counts as a user of its folder (#6002), so
+       another one's removal keeps it. For itself the folder isn't listed: it may be another's. */
+    for (size_t i = 0; i < used; ++i) {
+        if (i == queried || owners[i].unread == NK_PBP_HB_UNREAD_NONE) continue;
+        if (owners[i].unread == NK_PBP_HB_UNREAD_ANY) {
+            stick->game_folders_unsure = true;
+            continue;
+        }
+        owners[i].homebrew_folders[0] = owners[i].homebrew;
+        games[i].homebrew_folders = owners[i].homebrew_folders;
+        games[i].homebrew_folder_count = 1u;
     }
     result = nk_memstick_read_game_units(stick->paths.saves, games, used, queried, &stick->units,
                                          detail, detail_size);
     free(games);
     free(owners);
     return result;
+}
+
+/* The first of the title's own saves the reader had to leave out, or NULL. */
+static const NkMemstickOwnedUnit *player_stick_own_left_out(const NkMemstickGameUnits *units) {
+    for (size_t i = 0; i < units->left_out_count; ++i) {
+        if (units->left_out[i].rules) return &units->left_out[i];
+    }
+    return NULL;
+}
+
+/* Whether a backup of the title's units is one of all its saves: false, with the sentence in
+   error, when one of them had to be left out. */
+static bool player_stick_backup_whole(const NkMemstickGameUnits *units, char *error,
+                                      size_t error_size) {
+    const NkMemstickOwnedUnit *own = player_stick_own_left_out(units);
+    if (!own) return true;
+    player_saves_error(error, error_size, NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_OWN_FORMAT), own->path);
+    return false;
+}
+
+/* The saves no game claims, when they may be the title's: no record names a save it made. */
+static size_t player_stick_unsure(const NkMemstickGameUnits *units) {
+    static const char savedata[] = "PSP/SAVEDATA/";
+    size_t count = 0u;
+    for (size_t i = 0; !units->names_recorded && i < units->unclaimed_count; ++i) {
+        const char *path = units->unclaimed[i].path;
+        size_t at = 0u;
+        if (units->unclaimed[i].kind != NK_MEMSTICK_UNIT_TREE) continue;   /* a save is a folder */
+        while (savedata[at] && nk_ascii_lower((unsigned char)path[at]) ==
+                                   nk_ascii_lower((unsigned char)savedata[at])) ++at;
+        if (!savedata[at]) ++count;
+    }
+    return count;
+}
+
+/* One log line names the entries no game claims that were left out, until they change. */
+static void player_stick_log_left_out(PlayerApp *app, const NkMemstickGameUnits *units) {
+    const char *first = NULL;
+    size_t count = 0u;
+    for (size_t i = 0; i < units->left_out_count; ++i) {
+        if (units->left_out[i].rules) continue;
+        if (!first) first = units->left_out[i].path;
+        ++count;
+    }
+    if (!first || strcmp(first, app->saves_left_out) == 0) return;
+    snprintf(app->saves_left_out, sizeof(app->saves_left_out), "%s", first);
+    player_dev_log_add(app, "saves", "SAVES_ENTRY_LEFT_OUT: %s on the shared stick is a link, or its "
+                       "name cannot be a save's; %lu such in all, and no game is known to use them",
+                       first, (unsigned long)count);
 }
 
 /* The READY stick for the title: its paths, the stick lock when `lock` (no wait), and the
@@ -14421,8 +18280,8 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
         !nk_memstick_layout_paths(real, &stick->paths)) {
         if (code_out) *code_out = nk_memstick_ownership_result_code(NK_MEMSTICK_OWNERSHIP_NOT_READY);
         player_saves_error(error, error_size,
-                           "SAVES_STICK_NOT_READY: the shared Memory Stick could not be found. %s",
-                           tail);
+                           "SAVES_STICK_NOT_READY: The shared Memory Stick could not be found.%s%s",
+                           tail[0] ? " " : "", tail);
         return false;
     }
     if (lock) {
@@ -14433,7 +18292,7 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
                                : nk_memstick_bring_in_result_code(
                                      NK_MEMSTICK_COLLISION_STICK_IN_USE);
             }
-            player_stick_lock_refusal(io, tail, error, error_size);
+            player_stick_lock_refusal(log_app, io, tail, error, error_size);
             return false;
         }
         stick->locked = true;
@@ -14454,10 +18313,12 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
         if (code_out) *code_out = nk_memstick_ownership_result_code(read);
         player_saves_error(error, error_size,
                            "%s: Nakagawa could not tell which saves on the shared Memory Stick are "
-                           "this game's. %s", nk_memstick_ownership_result_code(read), tail);
+                           "this game's.%s%s", nk_memstick_ownership_result_code(read),
+                           tail[0] ? " " : "", tail);
         player_stick_close(stick);
         return false;
     }
+    if (log_app) player_stick_log_left_out(log_app, &stick->units);
     return true;
 }
 
@@ -14472,8 +18333,9 @@ static bool player_stick_open(PlayerApp *log_app, const PlayerApp *app, int game
         memset(stick, 0, sizeof(*stick));
         if (code_out) *code_out = nk_memstick_ownership_result_code(NK_MEMSTICK_OWNERSHIP_IO);
         player_saves_error(error, error_size,
-                           "SAVES_OWNERSHIP_IO: there was not enough memory to tell which saves "
-                           "on the shared Memory Stick are this game's. %s", tail);
+                           "SAVES_OWNERSHIP_IO: There was not enough memory to tell which saves "
+                           "on the shared Memory Stick are this game's.%s%s",
+                           tail[0] ? " " : "", tail);
         return false;
     }
     opened = player_stick_open_library(log_app, library, count,
@@ -14506,15 +18368,43 @@ static const NkMemstickOwnedUnit *player_stick_find(const NkMemstickOwnedUnit *u
     return NULL;
 }
 
-static uint64_t player_stick_unit_bytes(const char *stick, const NkMemstickOwnedUnit *unit) {
+/* The walks of a title's units in one tally: its own ones, and those another game uses too. */
+enum { PLAYER_STICK_WALK_OWN, PLAYER_STICK_WALK_SHARED };
+
+static void player_stick_unit_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    (void)walks;
+    (void)every_name;
+    *(uint64_t *)ctx += bytes;
+}
+
+/* One file counts once in the totals, however many units name it (#4892). One that a shared
+   unit names too stays when the title's own units go. */
+static void player_stick_total_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    PlayerSaveUnitSummary *summary = (PlayerSaveUnitSummary *)ctx;
+    (void)every_name;
+    summary->bytes += bytes;
+    if (walks == 1u << PLAYER_STICK_WALK_OWN) summary->own_bytes += bytes;
+}
+
+/* Adds the unit's files to the tally and gives its own size, 0 when it cannot be read. */
+static uint64_t player_stick_unit_bytes(const char *stick, const NkMemstickOwnedUnit *unit,
+                                        NkTreeTally *tally, bool *unread) {
     char host[NK_MAX_PATH * 2];
+    const size_t before = tally->count, unsized = tally->unsized;
+    const uint32_t walk = unit->owner == NK_MEMSTICK_OWNER_SHARED ? PLAYER_STICK_WALK_SHARED
+                                                                  : PLAYER_STICK_WALK_OWN;
     uint64_t bytes = 0u;
-    if (!player_stick_join(stick, unit->path, host, sizeof(host))) return 0u;
-    if (unit->kind == NK_MEMSTICK_UNIT_FILE) {
-        int64_t size = nk_platform_get_file_size(host);
-        return size > 0 ? (uint64_t)size : 0u;
+    if (!player_stick_join(stick, unit->path, host, sizeof(host)) ||
+        !nk_platform_tree_tally(tally, host, NULL, walk)) {
+        *unread = true;
+        return 0u;
     }
-    return nk_platform_tree_size(host, NULL, &bytes) ? bytes : 0u;
+    if (tally->unsized != unsized) *unread = true; /* something in it is no file a copy can read (#5948) */
+    if (tally->count == before) return 0u;
+    /* The names this walk added, as a tally of their own. */
+    NkTreeTally added = {.names = tally->names + before, .count = tally->count - before};
+    nk_platform_tree_tally_files(&added, player_stick_unit_file, &bytes);
+    return bytes;
 }
 
 typedef struct {
@@ -14522,6 +18412,7 @@ typedef struct {
     char spelling[NK_MAX_PATH];
     bool is_dir;
     unsigned found;
+    unsigned skipped;   /* entries of that name that are no plain file or folder */
 } PlayerStickLookup;
 
 static bool player_stick_lookup_entry(const char *name, bool is_dir, void *ctx) {
@@ -14534,10 +18425,16 @@ static bool player_stick_lookup_entry(const char *name, bool is_dir, void *ctx) 
     return true;
 }
 
+static bool player_stick_lookup_skipped(const char *name, void *ctx) {
+    PlayerStickLookup *lookup = (PlayerStickLookup *)ctx;
+    if (nk_ascii_casecmp(name, lookup->name) == 0) ++lookup->skipped;
+    return true;
+}
+
 /* `relative` under the stick as the stick spells each part that is there (ASCII case aside, as
    FAT compares names), the rest as given, in out. *exists and *is_dir say what its last part is.
-   False when a part above the last is a file, a folder holds the name twice or an entry it cannot
-   account for (a link), or a folder cannot be listed. */
+   False when a part above the last is a file, a folder holds the name twice or as a link, or a
+   folder cannot be listed. Another name's link beside it is no reason to refuse. */
 static bool player_stick_resolve(const char *stick, const char *relative, char *out,
                                  size_t out_size, bool *exists, bool *is_dir) {
     char host[NK_MAX_PATH * 2];
@@ -14566,9 +18463,9 @@ static bool player_stick_resolve(const char *stick, const char *relative, char *
         memset(&lookup, 0, sizeof(lookup));
         lookup.name = part;
         if (present) {
-            size_t skipped = 0u;
-            if (!nk_platform_list_dir_counted(host, player_stick_lookup_entry, &lookup, &skipped) ||
-                skipped != 0u || lookup.found > 1u) {
+            if (!nk_platform_list_dir_report_skipped(host, player_stick_lookup_entry,
+                                                     player_stick_lookup_skipped, &lookup) ||
+                lookup.skipped != 0u || lookup.found > 1u) {
                 return false;
             }
             if (lookup.found == 1u) {
@@ -14600,6 +18497,11 @@ static bool player_stick_resolve(const char *stick, const char *relative, char *
    (before the first rename or after the second). Otherwise put the old save back.
    Recovery never removes either copy or assumes that staging finished. */
 #define PLAYER_SWAP_MARKER ".nakagawa-save-swap"
+/* Room for the names of every save one removal moves. */
+#define PLAYER_SWAP_RECORD_MAX (256u * 1024u)
+static void player_saves_drop_empty(const char *saves, char *folder);
+/* Between the disc ID and the stamp of a folder that holds a save set aside (#4850). */
+#define PLAYER_SET_ASIDE "-aside-"
 
 /* Strip -<stamp>[-<sequence>] and the operation from a name made by
    player_saves_free_path. Work backwards: save names can contain hyphens. */
@@ -14632,7 +18534,8 @@ static bool player_swap_live(const char *aside, bool shared, char *live, size_t 
         char *unit = strchr(slash, '/');
         if (!unit) return false;
         *unit++ = '\0';
-        if ((!player_swap_strip(slash, "-restore-") && !player_swap_strip(slash, "-add-")) ||
+        if ((!player_swap_strip(slash, "-restore-") && !player_swap_strip(slash, "-add-") &&
+             !player_swap_strip(slash, PLAYER_SET_ASIDE)) ||
             !player_removal_disc_id_ok(slash) ||
             nk_zip_check_name(unit, strlen(unit), NULL) != NK_ZIP_OK) return false;
         return player_stick_join(NK_MEMSTICK_STICK_NAME, unit, live, size);
@@ -14642,6 +18545,12 @@ static bool player_swap_live(const char *aside, bool shared, char *live, size_t 
                nk_shared_text_copy(live, size, name, NK_SHARED_TEXT_COPY_REQUIRE_FIT);
     }
     *slash++ = '\0';
+    if (player_swap_strip(name, PLAYER_SET_ASIDE)) {
+        /* <disc ID>-aside-<stamp>/PSP/SAVEDATA/<save>, set aside from the game's own folder. */
+        return player_removal_disc_id_ok(name) &&
+               nk_zip_check_name(slash, strlen(slash), NULL) == NK_ZIP_OK &&
+               player_stick_join(name, slash, live, size);
+    }
     const char prefix[] = "PSP/SAVEDATA/.";
     if (!player_removal_disc_id_ok(name) || strncmp(slash, prefix, sizeof(prefix) - 1u) != 0)
         return false;
@@ -14653,13 +18562,78 @@ static bool player_swap_live(const char *aside, bool shared, char *live, size_t 
 }
 
 static void player_swap_finish(const char *marker) {
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_saves_swap_finish_fails || s_saves_stopped) return;
+    if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("end", marker);
+#endif
     if (nk_remove_utf8(marker) != 0)
         fprintf(stderr, "[PLAYER] Save recovery: could not clear %s\n", marker);
 }
 
+/* The file a record is written to before it gets its name: the marker's name with ".part", then
+   "-2.part" and so on, as player_saves_free_path numbers them. A record of a removal that ends gets a
+   name of its own in the same way, which is never read: its saves are being deleted. */
+#define PLAYER_SWAP_PARTS 99u
+#define PLAYER_SWAP_NEW ".part"
+#define PLAYER_SWAP_ENDED ".ended"
+static bool player_swap_part(const char *marker, const char *ext, unsigned n, char *out, size_t size) {
+    const int length = n == 1u ? snprintf(out, size, "%s%s", marker, ext)
+                               : snprintf(out, size, "%s-%u%s", marker, n, ext);
+    return length > 0 && (size_t)length < size;
+}
+
+/* What keeps a removal's saves where they are, though none of them is held itself. */
+typedef enum {
+    PLAYER_RECORD_FINE = 0,
+    PLAYER_RECORD_HELD,            /* a rename of the record was refused: a program has it open */
+    PLAYER_RECORD_UNCONFIRMED      /* the drive didn't confirm the record, the moves or its end */
+} PlayerRecordTrouble;
+
+static bool player_saves_moved_anyway(const char *from, const char *to);
+
+/* Gives the new record its name, waiting within `wait` for a program that has the fresh file open. */
+static int player_swap_name(const char *temp, const char *marker, NkMoveWait *wait) {
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (g_player_saves_test_refuse_record_name && g_player_saves_test_refuse_record_name()) return -1;
+#endif
+    return nk_rename_locked_within_utf8(temp, marker, wait);
+}
+
+/* Puts the recovery record on the disk whole, or not at all. The caller holds the stick's lock. In the
+   window `wait` and `trouble` are NULL, and the record's name is tried once. For a removal *trouble says
+   when no save may move: the record was refused its name, or the drive didn't confirm it. A drive with
+   no room for a record is no trouble (#5807). A file under its first name that can't go is: the next
+   start would read it, also when its saves are half deleted by then. */
+static bool player_swap_write(const char *root, const char *text, const char *marker, NkMoveWait *wait,
+                              PlayerRecordTrouble *trouble) {
+    NkMoveWait once = {0u, false};
+    char temp[NK_MAX_PATH * 2];
+    if (!player_saves_free_path(temp, sizeof(temp), marker, PLAYER_SWAP_NEW, 1u, PLAYER_SWAP_PARTS)) return false;
+    FILE *file = nk_fopen_utf8(temp, "wbx");
+    if (!file) return false;
+    bool ok = fprintf(file, "%s\n", text) > 0 && nk_platform_sync_file(file);
+    if (fclose(file) != 0) ok = false;
+    if (ok && player_swap_name(temp, marker, wait ? wait : &once) != 0) {
+        const bool full = nk_platform_os_error_is_disk_full(nk_platform_last_os_error());
+        ok = player_saves_moved_anyway(temp, marker);
+        if (!ok && !full && trouble) *trouble = PLAYER_RECORD_HELD;
+    }
+    const bool gone = nk_platform_path_missing(temp) || nk_remove_utf8(temp) == 0;
+    if (!gone && trouble) *trouble = PLAYER_RECORD_HELD;
+    if (!ok) return false;
+    if (!gone && trouble) {
+        player_swap_finish(marker);
+        return false;
+    }
+    if (player_saves_sync_dir(root)) return true;
+    if (trouble) *trouble = PLAYER_RECORD_UNCONFIRMED;
+    player_swap_finish(marker);
+    return false;
+}
+
 static bool player_swap_begin(const char *root, bool shared, const char *live, const char *aside,
                               char *marker, size_t size) {
-    char relative[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2], temp[NK_MAX_PATH * 2];
+    char relative[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2];
     size_t offset = strlen(root) + 1u;
     if (!player_stick_join(root, PLAYER_SWAP_MARKER, marker, size) ||
         !player_path_within(aside, root) || strlen(aside) <= offset ||
@@ -14671,16 +18645,8 @@ static bool player_swap_begin(const char *root, bool shared, const char *live, c
     if (!player_swap_live(relative, shared, target, sizeof(target)) ||
         !player_path_within(live, root) || strlen(live) <= offset ||
         strcmp(live + offset, target) != 0 ||
-        !player_saves_free_path(temp, sizeof(temp), marker, ".part", 1u, 99u)) return false;
-    FILE *file = nk_fopen_utf8(temp, "wbx");
-    if (!file) return false;
-    bool ok = fprintf(file, "%s\n", relative) > 0 && nk_platform_sync_file(file);
-    if (fclose(file) != 0) ok = false;
-    if (!ok || nk_rename_noreplace_utf8(temp, marker) != 0) {
-        (void)nk_remove_utf8(temp);
-        return false;
-    }
-    if (!player_saves_sync_dir(root) || player_saves_rename(live, aside) != 0) {
+        !player_swap_write(root, relative, marker, NULL, NULL)) return false;
+    if (player_saves_rename(live, aside) != 0) {
         player_swap_finish(marker);
         return false;
     }
@@ -14700,12 +18666,289 @@ static NkEntryKind player_swap_entry(char *path, size_t start) {
     return nk_platform_inspect_entry(path, &bytes);
 }
 
-/* Whether an old-folder swap record, "<disc ID>-backup-..." or "<disc ID>/PSP/SAVEDATA/...", is
-   for this game. All games share one marker, so the page open may be another game's. */
+/* Whether an old-folder swap record, "<disc ID>-backup-...", "<disc ID>-aside-..." or
+   "<disc ID>/PSP/SAVEDATA/...", is for this game. All games share one marker, so the page open may be another game's. */
 static bool player_swap_is_for(const char *record, const char *disc_id) {
     size_t length = disc_id ? strlen(disc_id) : 0u;
     if (!length || strncmp(record, disc_id, length) != 0) return false;
-    return record[length] == '/' || strncmp(record + length, "-backup-", 8u) == 0;
+    return record[length] == '/' || strncmp(record + length, "-backup-", 8u) == 0 ||
+           strncmp(record + length, PLAYER_SET_ASIDE, sizeof(PLAYER_SET_ASIDE) - 1u) == 0;
+}
+
+/* ---- The record of a removal that moves saves (#4947) ----
+
+   Its first line is <disc ID>-remove-<stamp>, the name of the folder in the saves folder that the
+   units go into, less its dot. Then a line for each save: "unit <n> <path on the stick>" (n: how
+   many units before it have the same last name), "folder <name aside>" in the saves folder, or
+   "disc <name aside>" in the data folder's games/. */
+#define PLAYER_REMOVAL_RECORD "-remove-"
+
+typedef struct {
+    char live[NK_MAX_PATH * 2];
+    char aside[NK_MAX_PATH * 2];
+    char apart[NK_MAX_PATH * 2];   /* where a unit goes instead on a full drive, or "" */
+    char base[NK_MAX_PATH];        /* the folder both are in */
+    bool unit;
+} PlayerRemovedSave;
+
+/* The disc ID the record of a removal is for, or false for another record. */
+static bool player_removal_record_disc(const char *head, char *disc, size_t size) {
+    const size_t length = strlen(head);
+    if (!length || length >= size) return false;
+    memcpy(disc, head, length + 1u);
+    return player_swap_strip(disc, PLAYER_REMOVAL_RECORD) && player_removal_disc_id_ok(disc);
+}
+
+/* Whether relative, "/"-separated, stays inside the folder it is joined to. */
+static bool player_removal_record_path_ok(const char *relative) {
+    for (const char *part = relative;; ++part) {
+        const size_t length = strcspn(part, "/");
+        if (length == 0u || (length <= 2u && strspn(part, ".") >= length)) return false;
+        for (size_t i = 0u; i < length; ++i) {
+            if (part[i] == '\\' || part[i] == ':' || (unsigned char)part[i] < 0x20u) return false;
+        }
+        part += length;
+        if (!*part) return true;
+    }
+}
+
+/* Where a unit goes that finds no room in the units' folder (#5807). */
+static bool player_removal_apart(const char *units_aside, const char *unit, unsigned twin,
+                                 char *out, size_t size) {
+    const char *leaf = strrchr(unit, '/');
+    leaf = leaf ? leaf + 1 : unit;
+    const int n = twin ? snprintf(out, size, "%s-%s-%u", units_aside, leaf, twin + 1u)
+                       : snprintf(out, size, "%s-%s", units_aside, leaf);
+    return n > 0 && (size_t)n < size;
+}
+
+/* A line of the record. It holds only names, never a destination to trust. */
+static bool player_removal_record_line(const char *root, const char *head, char *line,
+                                       PlayerRemovedSave *save) {
+    char name[NK_MAX_PATH * 2], games[NK_MAX_PATH + 16];
+    memset(save, 0, sizeof(*save));
+    if (strncmp(line, "unit ", 5u) == 0) {
+        char dotted[NK_MAX_PATH];
+        char units_aside[NK_MAX_PATH * 2];
+        char *unit = strchr(line + 5, ' ');
+        if (!unit || unit == line + 5 || unit > line + 8 ||
+            strspn(line + 5, "0123456789") != (size_t)(unit - (line + 5)) ||
+            !player_removal_record_path_ok(unit + 1)) return false;
+        save->unit = true;
+        const int n = snprintf(dotted, sizeof(dotted), ".%s", head);
+        const int m = snprintf(save->base, sizeof(save->base), "%s", root);
+        return n > 0 && (size_t)n < sizeof(dotted) && m > 0 && (size_t)m < sizeof(save->base) &&
+               player_stick_join(root, dotted, units_aside, sizeof(units_aside)) &&
+               player_stick_join(units_aside, unit + 1, save->aside, sizeof(save->aside)) &&
+               player_removal_apart(units_aside, unit + 1,
+                                    (unsigned)strtoul(line + 5, NULL, 10), save->apart,
+                                    sizeof(save->apart)) &&
+               player_stick_join(root, NK_MEMSTICK_STICK_NAME, games, sizeof(games)) &&
+               player_stick_join(games, unit + 1, save->live, sizeof(save->live));
+    }
+    const bool disc_files = strncmp(line, "disc ", 5u) == 0;
+    const char *leaf = line + (disc_files ? 5 : 7);
+    if ((!disc_files && strncmp(line, "folder ", 7u) != 0) || leaf[0] != '.' ||
+        strlen(leaf) >= sizeof(name) || !player_removal_record_path_ok(leaf) ||
+        strchr(leaf, '/')) return false;
+    memcpy(name, leaf + 1, strlen(leaf));
+    if (!player_swap_strip(name, PLAYER_REMOVAL_RECORD)) return false;
+    if (!disc_files) {
+        const int m = snprintf(save->base, sizeof(save->base), "%s", root);
+        return m > 0 && (size_t)m < sizeof(save->base) && player_removal_disc_id_ok(name) &&
+               player_stick_join(root, name, save->live, sizeof(save->live)) &&
+               player_stick_join(root, leaf, save->aside, sizeof(save->aside));
+    }
+    /* games/<disc ID>/memstick, or that of a copy of the disc that stopped part way. */
+    static const char memstick[] = "-memstick", staging[] = ".staging_", retired[] = ".retired";
+    char disc[NK_MAX_PATH * 2];
+    size_t length = strlen(name);
+    if (length < sizeof(memstick) ||
+        strcmp(name + length - (sizeof(memstick) - 1u), memstick) != 0) return false;
+    length -= sizeof(memstick) - 1u;
+    name[length] = '\0';
+    if (strncmp(name, staging, sizeof(staging) - 1u) == 0) {
+        memcpy(disc, name + sizeof(staging) - 1u, length - (sizeof(staging) - 1u) + 1u);
+        const size_t rest = strlen(disc);
+        if (rest >= sizeof(retired) - 1u &&
+            strcmp(disc + rest - (sizeof(retired) - 1u), retired) == 0)
+            disc[rest - (sizeof(retired) - 1u)] = '\0';
+    } else {
+        memcpy(disc, name, length + 1u);
+    }
+    char folder[NK_MAX_PATH * 2];
+    return player_removal_disc_id_ok(disc) &&
+           nk_platform_get_app_data_dir(save->base, sizeof(save->base)) &&
+           player_stick_join(save->base, "games", games, sizeof(games)) &&
+           player_stick_join(games, name, folder, sizeof(folder)) &&
+           player_stick_join(folder, "memstick", save->live, sizeof(save->live)) &&
+           player_stick_join(games, leaf, save->aside, sizeof(save->aside));
+}
+
+/* Whether a save of the record is at path. A unit lies on the stick, where a link could lead anywhere,
+   so none is followed. The other names are fixed: a link on their way, such as games/ on a bigger
+   drive, is one the person made and the removal went through, and a rename moves a link as itself. */
+static bool player_removal_save_at(const PlayerRemovedSave *save, char *path) {
+    uint64_t bytes;
+    const NkEntryKind kind = save->unit ? player_swap_entry(path, strlen(save->base) + 1u)
+                                        : nk_platform_inspect_entry(path, &bytes);
+    return kind == NK_ENTRY_DIRECTORY || kind == (save->unit ? NK_ENTRY_FILE : NK_ENTRY_OTHER);
+}
+
+/* Whether the folders on the way to a unit are folders as far as they exist, so that making the rest
+   makes nothing outside the stick. */
+static bool player_removal_way_ok(const PlayerRemovedSave *save, char *path) {
+    uint64_t bytes;
+    if (!save->unit) return true;
+    for (char *p = path + strlen(save->base) + 1u; *p; ++p) {
+        if (*p != nk_platform_path_separator()) continue;
+        *p = '\0';
+        const NkEntryKind kind = nk_platform_inspect_entry(path, &bytes);
+        *p = nk_platform_path_separator();
+        if (kind == NK_ENTRY_MISSING) return true;
+        if (kind != NK_ENTRY_DIRECTORY) return false;
+    }
+    return true;
+}
+
+/* One save of the record back to its place, when it is not there. */
+static bool player_removal_put_back(const char *root, PlayerRemovedSave *save) {
+    char parent[NK_MAX_PATH * 2], left[NK_MAX_PATH * 2];
+    char *aside = save->aside;
+    if (save->unit && !player_removal_save_at(save, aside) &&
+        !nk_platform_path_missing(save->apart)) aside = save->apart;
+    const bool there = player_removal_save_at(save, aside);
+    if (!nk_platform_path_missing(save->live)) {
+        if (there)
+            fprintf(stderr, "[PLAYER] Save recovery: kept the live save. Old copy: %s\n", aside);
+        else if (save->unit && player_path_parent_folder(save->aside, left, sizeof(left)))
+            player_saves_drop_empty(root, left);
+        return player_removal_save_at(save, save->live);
+    }
+    /* A removal that went on without the saves may have taken the folder they were in. */
+    if (!there || !player_path_parent_folder(save->live, parent, sizeof(parent)) ||
+        !player_removal_way_ok(save, save->live) || !nk_platform_mkdir_p(parent) ||
+        !nk_platform_path_missing(save->live) ||
+        player_saves_rename(aside, save->live) != 0 || !player_saves_sync_dir(parent)) {
+        if (aside != save->aside) memcpy(save->aside, aside, strlen(aside) + 1u);
+        return false;
+    }
+    /* Also for one that went beside the folder: a full drive can have made a part of it. */
+    if (save->unit && player_path_parent_folder(save->aside, left, sizeof(left)))
+        player_saves_drop_empty(root, left);
+    return true;
+}
+
+/* A removal stopped while it moved saves: each goes back to its place, also when one before it
+   can't. A line that can't be read ends it: the record is damaged. where: what to check first. */
+static bool player_removal_recover(const char *root, char *record, const char *disc_id,
+                                   PlayerSaveUnitSummary *summary, char *where, size_t size) {
+    char disc[NK_MAX_PATH];
+    PlayerRemovedSave *save = (PlayerRemovedSave *)malloc(sizeof(*save));
+    char *line = strchr(record, '\n');
+    bool left = false;
+    bool ok = save != NULL && line != NULL;
+    if (ok) *line++ = '\0';
+    ok = ok && player_removal_record_disc(record, disc, sizeof(disc));
+    if (ok && summary) {
+        if (strncmp(line, "unit ", 5u) == 0)
+            summary->problem_kind = PLAYER_SAVE_UNITS_RECOVERY_SHARED;
+        else if (disc_id && strcmp(disc, disc_id) == 0)
+            summary->problem_kind = PLAYER_SAVE_UNITS_RECOVERY_OLD;
+    }
+    for (char *next; ok && *line; line = next) {
+        next = strchr(line, '\n');
+        if (next) *next++ = '\0';
+        else next = line + strlen(line);
+        if (!player_removal_record_line(root, record, line, save)) {
+            ok = false;
+        } else if ((save->unit && player_app_saves_place(NULL) != PLAYER_SAVES_SHARED_STICK) ||
+                   !player_removal_put_back(root, save)) {
+            if (!left) snprintf(where, size, "%s", save->aside);
+            left = true;
+        }
+    }
+    ok = ok && !left;
+    free(save);
+    return ok;
+}
+
+/* The text of a whole record without its last line's end, or NULL. The caller frees it. */
+static char *player_swap_read(const char *path) {
+    FILE *file = nk_platform_open_regular_file(path);
+    if (!file) return NULL;
+    char *record = (char *)malloc(PLAYER_SWAP_RECORD_MAX);
+    const size_t n = record ? fread(record, 1, PLAYER_SWAP_RECORD_MAX, file) : 0u;
+    const bool whole = feof(file) && !ferror(file);
+    fclose(file);
+    if (!whole || n < 2u || record[n - 1u] != '\n' || memchr(record, '\0', n)) {
+        free(record);
+        return NULL;
+    }
+    record[n - 1u] = '\0';
+    return record;
+}
+
+/* The record of a removal in `path` when it is whole and a save it names is out of its place and where
+   the removal put it, else NULL. The caller frees it. */
+static char *player_swap_hides(const char *root, const char *path) {
+    char head[NK_MAX_PATH], disc[NK_MAX_PATH], line[NK_MAX_PATH * 2 + 32];
+    char *record = player_swap_read(path);
+    PlayerRemovedSave *save = (PlayerRemovedSave *)malloc(sizeof(*save));
+    const char *next = record ? strchr(record, '\n') : NULL;
+    bool ok = save && next && (size_t)(next - record) < sizeof(head);
+    bool hides = false;
+    if (ok) {
+        memcpy(head, record, (size_t)(next - record));
+        head[next - record] = '\0';
+        ok = player_removal_record_disc(head, disc, sizeof(disc));
+    }
+    while (ok && next) {
+        const char *start = next + 1;
+        next = strchr(start, '\n');
+        const size_t length = next ? (size_t)(next - start) : strlen(start);
+        ok = length < sizeof(line);
+        if (!ok) break;
+        memcpy(line, start, length);
+        line[length] = '\0';
+        ok = player_removal_record_line(root, head, line, save);
+        hides = hides || (ok && nk_platform_path_missing(save->live) &&
+                          (player_removal_save_at(save, save->aside) ||
+                           (save->unit && !nk_platform_path_missing(save->apart))));
+    }
+    free(save);
+    if (ok && hides) return record;
+    free(record);
+    return NULL;
+}
+
+/* How many files of one kind lie beside the marker. They are numbered without a gap. */
+static unsigned player_swap_count(const char *marker, const char *ext) {
+    char part[NK_MAX_PATH + 96];
+    unsigned count = 0u;
+    while (count < PLAYER_SWAP_PARTS && player_swap_part(marker, ext, count + 1u, part, sizeof(part)) &&
+           !nk_platform_path_missing(part)) ++count;
+    return count;
+}
+
+/* The last goes first, and one that stays keeps those before it, so there is never a gap. The caller
+   holds the stick's lock, under which they are written. */
+static void player_swap_clear(const char *marker, const char *ext) {
+    char part[NK_MAX_PATH + 96];
+    for (unsigned n = player_swap_count(marker, ext); n > 0u; --n) {
+        if (!player_swap_part(marker, ext, n, part, sizeof(part)) || nk_remove_utf8(part) != 0) return;
+    }
+}
+
+/* The first record still under its first name that hides a save, as player_swap_hides, from the `*n`th on. */
+static char *player_swap_next_hiding(const char *root, const char *marker, unsigned *n, char *part,
+                                     size_t size) {
+    for (const unsigned count = player_swap_count(marker, PLAYER_SWAP_NEW); *n <= count; ++*n) {
+        char *record = player_swap_part(marker, PLAYER_SWAP_NEW, *n, part, size)
+                           ? player_swap_hides(root, part) : NULL;
+        if (record) return record;
+    }
+    return NULL;
 }
 
 /* A failure's place and path go to summary when it is not NULL; disc_id is the game shown. */
@@ -14713,17 +18956,36 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
                                        const char *disc_id, PlayerSaveUnitSummary *summary) {
     char marker[NK_MAX_PATH + 64];
     if (!player_stick_join(root, PLAYER_SWAP_MARKER, marker, sizeof(marker))) return false;
-    char record[NK_MAX_PATH * 2], relative[NK_MAX_PATH * 2];
-    char aside[NK_MAX_PATH * 2], live[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+    char *record = NULL;
+    char relative[NK_MAX_PATH * 2];
+    char aside[NK_MAX_PATH * 2] = "", live[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+    char part[NK_MAX_PATH + 96] = "";
     const char *where = marker;
+    /* A record that never got its name is one all the same while a save it names is hidden: a program
+       can hold the file, and a removal of before #5900 went on then. It is read where it is, as it
+       may still be held, and goes when its saves are back. Any other is a stop while it was written. */
+    for (unsigned n = 1u; (record = player_swap_next_hiding(root, marker, &n, part, sizeof(part))) != NULL; ++n) {
+        if (!player_removal_recover(root, record, disc_id, summary, aside, sizeof(aside))) {
+            where = aside[0] && !nk_platform_path_missing(aside) ? aside : part;
+            goto failed;
+        }
+        free(record);
+    }
+    player_swap_clear(marker, PLAYER_SWAP_NEW);
+    player_swap_clear(marker, PLAYER_SWAP_ENDED);
     if (nk_platform_path_missing(marker)) return true;
-    FILE *file = nk_platform_open_regular_file(marker);
-    if (!file) goto failed;
-    size_t n = fread(record, 1, sizeof(record), file);
-    bool whole = feof(file) && !ferror(file);
-    fclose(file);
-    if (!whole || n < 2u || record[n - 1u] != '\n' || memchr(record, '\0', n)) goto failed;
-    record[n - 1u] = '\0';
+    record = player_swap_read(marker);
+    if (!record) goto failed;
+    if (strchr(record, '\n')) {
+        if (!player_removal_recover(root, record, disc_id, summary, aside, sizeof(aside))) {
+            /* A save that is in neither place: the record is what is left to look at. */
+            if (aside[0] && !nk_platform_path_missing(aside)) where = aside;
+            goto failed;
+        }
+        free(record);
+        player_swap_finish(marker);
+        return true;
+    }
     bool shared = strncmp(record, NK_MEMSTICK_KEPT_COPIES_NAME "/",
                           sizeof(NK_MEMSTICK_KEPT_COPIES_NAME)) == 0;
     if (!player_swap_live(record, shared, relative, sizeof(relative)) ||
@@ -14749,9 +19011,11 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
     } else if (old != NK_ENTRY_MISSING) {
         fprintf(stderr, "[PLAYER] Save recovery: kept the live save. Old copy: %s\n", aside);
     }
+    free(record);
     player_swap_finish(marker);
     return true;
 failed:
+    free(record);
     fprintf(stderr, "[PLAYER] Save recovery failed. Check %s\n", where);
     if (summary) snprintf(summary->recovery_path, sizeof(summary->recovery_path), "%s", where);
     player_saves_error(error, error_size, "Couldn't recover your save. Check %s", where);
@@ -14760,16 +19024,32 @@ failed:
 
 static bool player_saves_recover_detail(char *error, size_t error_size, const char *disc_id,
                                         PlayerSaveUnitSummary *summary) {
-    char marker[NK_MAX_PATH + 64];
+    char marker[NK_MAX_PATH + 64], part[NK_MAX_PATH + 96];
     NkMemstickPaths paths;
     NkFileLock lock;
     bool io;
     if (!nk_memstick_layout_resolve_paths(&paths) ||
-        !player_stick_join(paths.saves, PLAYER_SWAP_MARKER, marker, sizeof(marker)) ||
-        nk_platform_path_missing(marker)) return true;
+        !player_stick_join(paths.saves, PLAYER_SWAP_MARKER, marker, sizeof(marker))) return true;
+    if (nk_platform_path_missing(marker)) {
+        unsigned n = 1u;
+        char *record = player_swap_next_hiding(paths.saves, marker, &n, part, sizeof(part));
+        free(record);
+        if (!record) {
+            /* Nothing to recover; files of records that never were or are over go when the lock is free. */
+            if ((player_swap_count(marker, PLAYER_SWAP_NEW) != 0u ||
+                 player_swap_count(marker, PLAYER_SWAP_ENDED) != 0u) &&
+                player_stick_take_lock(&paths, &lock, &io)) {
+                const bool cleared = player_swap_recover_locked(paths.saves, error, error_size, disc_id,
+                                                                summary);
+                nk_platform_file_lock_release(&lock);
+                return cleared;
+            }
+            return true;
+        }
+    }
     /* A busy lock is not a failed recovery: its own reason (STICK_IN_USE) stays the problem. */
     if (!player_stick_take_lock(&paths, &lock, &io)) {
-        player_stick_lock_refusal(io, "", error, error_size);
+        player_stick_lock_refusal(NULL, io, "", error, error_size);
         fprintf(stderr, "[PLAYER] Save recovery waiting for the lock. Check %s\n", marker);
         return false;
     }
@@ -14804,16 +19084,26 @@ bool player_app_save_date_text(int64_t when, char *out, size_t out_size) {
     return true;
 }
 
+/* Where `slot` is in the ordered list, or belongs. The slot is the old folder's own spelling,
+   which Bring In matches without case. The library asks for every game on every frame. */
+static size_t player_older_save_place(const PlayerApp *app, const char *slot) {
+    size_t low = 0u, high = app->older_save_count;
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2u;
+        if (nk_ascii_casecmp(app->older_saves[middle].slot, slot) < 0) low = middle + 1u;
+        else high = middle;
+    }
+    return low;
+}
+
 const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count ||
         !app->games[game_index].disc_id[0])
         return NULL;
-    for (size_t i = 0u; i < app->older_save_count; ++i) {
-        /* The slot is the old folder's own spelling, which Bring In matches without case. */
-        if (nk_ascii_casecmp(app->older_saves[i].slot, app->games[game_index].disc_id) == 0)
-            return &app->older_saves[i];
-    }
-    return NULL;
+    const size_t at = player_older_save_place(app, app->games[game_index].disc_id);
+    return at < app->older_save_count &&
+           nk_ascii_casecmp(app->older_saves[at].slot, app->games[game_index].disc_id) == 0
+        ? &app->older_saves[at] : NULL;
 }
 
 /* The notice's closing sentence for the `extra` games it does not name (#4585). */
@@ -14825,6 +19115,14 @@ void player_older_saves_more_text(unsigned long extra, char *out, size_t size) {
         snprintf(out, size, NK_UI_STR(OLDER_SAVES_NOTICE_MORE_FORMAT), extra);
 }
 
+
+void player_saves_unclaimed_text(unsigned long count, char *out, size_t size) {
+    if (!out || !size) return;
+    if (count == 1u)
+        snprintf(out, size, "%s", NK_UI_STR(REMOVE_SAVES_UNCLAIMED_ONE));
+    else
+        snprintf(out, size, NK_UI_STR(REMOVE_SAVES_UNCLAIMED_FORMAT), count);
+}
 
 /* The notice after the player starts: up to PLAYER_OLDER_SAVES_NOTICE_GAMES library games by
    title and date, then how many more. A folder no library game uses is not named: there is no
@@ -14864,55 +19162,138 @@ static void player_app_set_older_saves_notice(PlayerApp *app) {
                "to their old folder after the move\n", games);
 }
 
-void player_app_check_older_saves(PlayerApp *app, bool announce) {
-    if (!app) return;
-    app->older_save_count = 0u;
-    if (announce) {
-        app->older_saves_notice[0] = '\0';
-        app->older_saves_notice_visible = false;
-    }
+void player_older_saves_check_release(PlayerOlderSavesCheck *check) {
+    if (!check) return;
+    free(check->found);
+    check->found = NULL;
+    check->count = 0u;
+}
+
+void player_older_saves_check_run(PlayerOlderSavesCheck *check) {
+    if (!check) return;
+    player_older_saves_check_release(check);
+    check->saves[0] = '\0';
+    check->record_current = true;
+    check->result = NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
     NkMemstickPaths paths;
     if (!nk_memstick_layout_resolve_paths(&paths) || nk_platform_path_missing(paths.record))
         return;
-    NkMemstickChangedSource *found = NULL;
+    const NkMemstickChangedLook look = {check->slot[0] ? check->slot : NULL, check->stop,
+                                        check->stop_context};
+    snprintf(check->saves, sizeof(check->saves), "%s", paths.saves);
+    check->result = nk_memstick_look_changed_after_move(paths.saves, &look, &check->found,
+                                                        &check->count, &check->record_current);
+}
+
+/* The record follows the finding while the stick is free; a busy stick keeps its record until a
+   later check, and the finding is shown either way. Only the UI thread takes the lock for it, so
+   it is never in the way of the launcher's own work on the stick. */
+static void player_older_saves_record(const PlayerOlderSavesCheck *check) {
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    bool io = true;
+    if (nk_memstick_layout_paths(check->saves, &paths) &&
+        player_stick_take_lock(&paths, &lock, &io)) {
+        NkMemstickLayoutResult marked =
+            nk_memstick_mark_changed_after_move(paths.saves, check->found, check->count, NULL, 0u);
+        nk_platform_file_lock_release(&lock);
+        if (marked != NK_MEMSTICK_LAYOUT_OK)
+            printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
+                   nk_memstick_layout_result_code(marked));
+    } else {
+        printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
+               io ? "SAVES_LAYOUT_IO" : "STICK_IN_USE");
+    }
+}
+
+static int player_older_save_order(const void *left, const void *right) {
+    return nk_ascii_casecmp(((const PlayerOlderSave *)left)->slot,
+                            ((const PlayerOlderSave *)right)->slot);
+}
+
+/* The finding becomes the list. False, with the list as it was, without the memory for it. */
+static bool player_app_keep_older_saves(PlayerApp *app, const PlayerOlderSavesCheck *check) {
+    const bool one = check->slot[0] != '\0';
+    const size_t kept = one ? app->older_save_count : 0u;
+    PlayerOlderSave *list = (PlayerOlderSave *)calloc(kept + check->count + 1u, sizeof(*list));
     size_t count = 0u;
-    bool current = true;
-    NkMemstickCollisionResult result =
-        nk_memstick_find_changed_after_move(paths.saves, &found, &count, &current);
-    if (result == NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED) return;
-    if (result != NK_MEMSTICK_COLLISION_COPIED) {
+    if (!list) return false;
+    for (size_t i = 0u; i < kept; ++i) {
+        if (nk_ascii_casecmp(app->older_saves[i].slot, check->slot) != 0)
+            list[count++] = app->older_saves[i];
+    }
+    for (size_t i = 0u; i < check->count; ++i) {
+        const size_t length = strlen(check->found[i].slot);
+        /* A library game's folder is its disc ID; a longer name is no game's. */
+        if (length >= sizeof(list[0].slot)) continue;
+        memcpy(list[count].slot, check->found[i].slot, length + 1u);
+        list[count++].saved_at = check->found[i].saved_at;
+    }
+    qsort(list, count, sizeof(*list), player_older_save_order);
+    free(app->older_saves);
+    app->older_saves = list;
+    app->older_save_count = count;
+    return true;
+}
+
+void player_app_older_saves_check_finish(PlayerApp *app, PlayerOlderSavesCheck *check,
+                                         bool announce) {
+    if (!app || !check) return;
+    const bool all = !check->slot[0];
+    bool answered = check->result == NK_MEMSTICK_COLLISION_COPIED ||
+                    check->result == NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
+    if (!answered) {
         printf("[PLAYER] OLDER_SAVES_UNCHECKED: %s: the old save folders could not be checked "
                "for saves an older Nakagawa wrote after the move\n",
-               nk_memstick_bring_in_result_code(result));
-        return;
+               nk_memstick_bring_in_result_code(check->result));
+    } else if (!player_app_keep_older_saves(app, check)) {
+        answered = false;
+        printf("[PLAYER] OLDER_SAVES_UNCHECKED: out of memory\n");
+    } else if (all && !check->record_current) {
+        player_older_saves_record(check);
     }
-    /* The record follows the finding while the stick is free; a busy stick keeps its record
-       until a later check, and the finding is shown either way. */
-    if (!current) {
-        NkFileLock lock;
-        bool io;
-        if (player_stick_take_lock(&paths, &lock, &io)) {
-            NkMemstickLayoutResult marked =
-                nk_memstick_mark_changed_after_move(paths.saves, found, count, NULL, 0u);
-            nk_platform_file_lock_release(&lock);
-            if (marked != NK_MEMSTICK_LAYOUT_OK)
-                printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
-                       nk_memstick_layout_result_code(marked));
-        } else {
-            printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
-                   io ? "SAVES_LAYOUT_IO" : "STICK_IN_USE");
+    if (all) {
+        app->older_saves_state = answered ? PLAYER_OLDER_SAVES_KNOWN : PLAYER_OLDER_SAVES_FAILED;
+        if (announce) {
+            player_app_set_older_saves_notice(app);
+            app->older_saves_announced = true;
         }
     }
-    for (size_t i = 0u; i < count && app->older_save_count < PLAYER_OLDER_SAVES_MAX; ++i) {
-        size_t length = strlen(found[i].slot);
-        /* A library game's folder is its disc ID; a longer name is no game's. */
-        if (length >= sizeof(app->older_saves[0].slot)) continue;
-        PlayerOlderSave *older = &app->older_saves[app->older_save_count++];
-        memcpy(older->slot, found[i].slot, length + 1u);
-        older->saved_at = found[i].saved_at;
-    }
-    free(found);
-    if (announce) player_app_set_older_saves_notice(app);
+    player_older_saves_check_release(check);
+}
+
+void player_app_check_older_saves(PlayerApp *app, bool announce) {
+    PlayerOlderSavesCheck check;
+    if (!app) return;
+    memset(&check, 0, sizeof(check));
+    player_older_saves_check_run(&check);
+    player_app_older_saves_check_finish(app, &check, announce);
+}
+
+void player_app_recheck_older_save(PlayerApp *app, int game_index) {
+    PlayerOlderSavesCheck check;
+    if (!app || game_index < 0 || game_index >= app->game_count ||
+        !app->games[game_index].disc_id[0])
+        return;
+    memset(&check, 0, sizeof(check));
+    snprintf(check.slot, sizeof(check.slot), "%s", app->games[game_index].disc_id);
+    player_older_saves_check_run(&check);
+    player_app_older_saves_check_finish(app, &check, false);
+    app->older_saves_state = PLAYER_OLDER_SAVES_UNKNOWN;
+}
+
+bool player_app_older_saves_check_due(const PlayerApp *app, uint32_t frames_shown) {
+    return app && frames_shown != 0u && app->older_saves_state == PLAYER_OLDER_SAVES_UNKNOWN &&
+           !app->launch_pending && !app->is_game_running && !app->should_quit &&
+           /* Both move or delete the folders it reads; it looks again after them. */
+           !player_app_removal_running(app) && !player_app_factory_reset_asked(app);
+}
+
+void player_app_free_older_saves(PlayerApp *app) {
+    if (!app) return;
+    free(app->older_saves);
+    app->older_saves = NULL;
+    app->older_save_count = 0u;
 }
 
 void player_app_bring_in_words(const NkMemstickPlanUnit *offer, char *question,
@@ -14973,11 +19354,13 @@ static bool player_saves_name_is_games(const char *name, const NkMemstickGameUni
 static PlayerSavesResult player_saves_zip_stick(PlayerApp *app, const GameRecord *game,
                                                 const PlayerStick *stick, const char *stamp,
                                                 PlayerSaveBackupKind kind, char *out_path,
-                                                size_t out_size, char *error, size_t error_size) {
+                                                size_t out_size, PlayerNoBackup *why, char *error,
+                                                size_t error_size) {
     size_t count = stick->units.unit_count;
     const char **paths;
     PlayerSavesResult result;
     if (out_path && out_size) out_path[0] = '\0';
+    if (!player_stick_backup_whole(&stick->units, error, error_size)) return PLAYER_SAVES_FAILED;
     if (count == 0u) return PLAYER_SAVES_NOTHING;
     if (count > SIZE_MAX / sizeof(*paths) ||
         !(paths = (const char **)malloc(count * sizeof(*paths)))) {
@@ -14986,7 +19369,7 @@ static PlayerSavesResult player_saves_zip_stick(PlayerApp *app, const GameRecord
     }
     for (size_t i = 0; i < count; ++i) paths[i] = stick->units.units[i].path;
     result = player_saves_zip_into(app, game, stick->paths.stick, paths, count, stamp, kind, 1u,
-                                   out_path, out_size, error, error_size);
+                                   out_path, out_size, why, error, error_size);
     free(paths);
     return result;
 }
@@ -15004,9 +19387,238 @@ static PlayerSavesResult player_saves_back_up_stick(PlayerApp *app, int game_ind
         return PLAYER_SAVES_FAILED;
     }
     result = player_saves_zip_stick(app, &app->games[game_index], &stick, stamp, kind, out_path,
-                                    out_size, error, error_size);
+                                    out_size, NULL, error, error_size);
     player_stick_close(&stick);
     return result;
+}
+
+/* "<title> <disc ID> 2026-12-23 14-05-09": only characters every provider and FAT keep, so the
+   provider has no reason to change the name (a change stops the copy). */
+static void player_save_copy_folder(const GameRecord *game, const char *stamp, char *out,
+                                    size_t out_size) {
+    char title[41];
+    size_t used = 0u;
+    for (const char *c = game->title_name; *c && used < sizeof(title) - 1u; ++c) {
+        bool keep = (*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z') ||
+                    (*c >= 'a' && *c <= 'z') || *c == '-' || *c == '_';
+        if (keep) title[used++] = *c;
+        else if (used > 0u && title[used - 1u] != ' ') title[used++] = ' ';
+    }
+    while (used > 0u && title[used - 1u] == ' ') --used;
+    title[used] = '\0';
+    (void)snprintf(out, out_size, "%s%s%.16s %.4s-%.2s-%.2s %.2s-%.2s-%.2s", title,
+                   used > 0u ? " " : "", game->disc_id, stamp, stamp + 4, stamp + 6, stamp + 9,
+                   stamp + 11, stamp + 13);
+}
+
+/* The one private ZIP of a copy to a folder. */
+static bool player_save_copy_zip_path(char *out, size_t out_size) {
+    char cache[NK_MAX_PATH];
+    if (!nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache))) return false;
+    int written = snprintf(out, out_size, "%s%csave-copy.zip", cache, nk_platform_path_separator());
+    return written > 0 && (size_t)written < out_size;
+}
+
+void player_app_clear_save_copy(void) {
+    char zip[NK_MAX_PATH];
+    if (player_save_copy_zip_path(zip, sizeof(zip))) (void)nk_remove_utf8(zip);
+}
+
+/* Saves that a ZIP can't hold: known before any of them is read. The writer counts too, for a save
+   that grows meanwhile. */
+static bool player_save_copy_too_big(uint64_t bytes, char *error, size_t error_size) {
+    if (bytes <= NK_ZIP_MAX_TOTAL_BYTES) return false;
+    player_saves_error(error, error_size, "%s", NK_UI_STR(ADAPTER_SAVES_COPY_TOO_BIG));
+    return true;
+}
+
+PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, const char *stamp,
+                                               const NkZipWatch *watch, PlayerSaveCopy *copy,
+                                               char *error, size_t error_size) {
+    static const char tail[] = "Nothing was copied.";
+    char cache[NK_MAX_PATH];
+    char folder[NK_MAX_PATH];
+    const char *code = NULL;
+    const char *blocker = player_app_saves_blocker(app, game_index);
+    const char **paths = NULL;
+    size_t count = 0u;
+    PlayerStick stick;
+    NkZipError zerr;
+    NkZipReader *check = NULL;
+    NkZipStatus status;
+    uint16_t dos_date = 0, dos_time = 0;
+    size_t entries = 0u;
+    uint64_t bytes = 0u;
+    if (error && error_size) error[0] = '\0';
+    memset(copy, 0, sizeof(*copy));
+    if (blocker) {
+        player_saves_error(error, error_size, "%s", blocker);
+        return PLAYER_SAVES_FAILED;
+    }
+    if (!player_saves_recover(error, error_size)) return PLAYER_SAVES_FAILED;
+    const GameRecord *game = &app->games[game_index];
+    if (!player_saves_stamp_ok(stamp) || !nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)) ||
+        !nk_platform_mkdir_p_private(cache) ||
+        !player_save_copy_zip_path(copy->zip, sizeof(copy->zip)) || !player_app_save_folder(game, folder, sizeof(folder))) {
+        player_saves_error(error, error_size, "The copy could not be prepared. %s", tail);
+        return PLAYER_SAVES_FAILED;
+    }
+    player_save_copy_folder(game, stamp, copy->folder, sizeof(copy->folder));
+    (void)snprintf(copy->file, sizeof(copy->file), "%s-saves-%s.zip", game->disc_id, stamp);
+    player_saves_dos_time(stamp, &dos_date, &dos_time);
+    /* What a stopped run left there; a copy that still reads it keeps its open file. */
+    (void)nk_remove_utf8(copy->zip);
+    PlayerSavesPlace place = player_app_saves_place(&code);
+    if (place == PLAYER_SAVES_REFUSED) {
+        player_saves_place_refusal(place, code, tail, error, error_size);
+        return PLAYER_SAVES_FAILED;
+    }
+    if (place == PLAYER_SAVES_SHARED_STICK) {
+        if (!player_stick_open(app, app, game_index, true, &stick, tail, NULL, error, error_size)) {
+            return PLAYER_SAVES_FAILED;
+        }
+        count = stick.units.unit_count;
+        paths = count > 0u ? (const char **)calloc(count, sizeof(*paths)) : NULL;
+        uint64_t total = 0u;
+        NkTreeTally tally;
+        bool unread = false; /* the copy itself names what it cannot read */
+        memset(&tally, 0, sizeof(tally));
+        tally.want_links = true; /* a loose file has an identity only then */
+        for (size_t i = 0; paths && i < count; ++i) {
+            paths[i] = stick.units.units[i].path;
+            total += player_stick_unit_bytes(stick.paths.stick, &stick.units.units[i], &tally, &unread);
+        }
+        nk_platform_tree_tally_free(&tally);
+        if (paths && player_save_copy_too_big(total, error, error_size)) {
+            player_stick_close(&stick);
+            free(paths);
+            return PLAYER_SAVES_FAILED;
+        }
+        if (paths) {
+            status = nk_zip_write_watched(stick.paths.stick, paths, count, copy->zip, dos_date,
+                                          dos_time, &entries, &bytes, watch, &zerr);
+        }
+        player_stick_close(&stick);
+        if (count == 0u) return PLAYER_SAVES_NOTHING;
+        if (!paths) {
+            player_saves_error(error, error_size, "There was not enough memory to copy the saves.");
+            return PLAYER_SAVES_FAILED;
+        }
+        free(paths);
+    } else {
+        if (!nk_platform_dir_exists(folder) || !player_saves_folder_has_entries(folder)) {
+            return PLAYER_SAVES_NOTHING;
+        }
+        uint64_t total = 0u;
+        if (nk_platform_tree_size(folder, NULL, &total) &&
+            player_save_copy_too_big(total, error, error_size)) return PLAYER_SAVES_FAILED;
+        status = nk_zip_write_watched(folder, NULL, 0u, copy->zip, dos_date, dos_time, &entries,
+                                      &bytes, watch, &zerr);
+    }
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (g_player_saves_test_copy_written) g_player_saves_test_copy_written(copy->zip);
+#endif
+    const bool written_whole = status == NK_ZIP_OK;
+    if (status == NK_ZIP_OK) status = nk_zip_reader_open_file(&check, copy->zip, &zerr);
+    if (status == NK_ZIP_OK) {
+        nk_zip_reader_watch(check, watch);
+        status = nk_zip_reader_verify(check, &zerr);
+        nk_zip_reader_close(check);
+    }
+    if (status != NK_ZIP_OK) {
+        (void)nk_remove_utf8(copy->zip);
+        if (status == NK_ZIP_ERR_STOPPED) return PLAYER_SAVES_STOPPED;
+        if (status == NK_ZIP_ERR_TOO_LARGE && !written_whole) {
+            player_saves_error(error, error_size, "%s", NK_UI_STR(ADAPTER_SAVES_COPY_TOO_BIG));
+            return PLAYER_SAVES_FAILED;
+        }
+        player_saves_zip_error(error, error_size, "The saves could not be read.", &zerr);
+        return PLAYER_SAVES_FAILED;
+    }
+    copy->state = PLAYER_SAVE_COPY_ASKED;
+    return PLAYER_SAVES_DONE;
+}
+
+bool player_app_save_copy_begin(PlayerApp *app, int game_index, PlayerSaveCopyWork *work) {
+    memset(work, 0, sizeof(*work));
+    work->result = PLAYER_SAVES_FAILED;
+    if (app->save_copy.state != PLAYER_SAVE_COPY_IDLE) return false;
+    const char *blocker = player_app_saves_blocker(app, game_index);
+    if (blocker || !(work->app = (PlayerApp *)malloc(sizeof(*work->app)))) {
+        snprintf(work->error, sizeof(work->error), "%s",
+                 blocker ? blocker : "There was not enough memory to copy the saves.");
+        return false;
+    }
+    memcpy(work->app, app, sizeof(*work->app));
+    /* The copy's log holds only what the work adds; finish moves it. */
+    memset(&work->app->dev_log, 0, sizeof(work->app->dev_log));
+    work->game_index = game_index;
+    player_app_save_stamp_now(work->stamp, sizeof(work->stamp));
+    app->save_copy.state = PLAYER_SAVE_COPY_PREPARING;
+    return true;
+}
+
+void player_save_copy_work_run(PlayerSaveCopyWork *work) {
+    work->result = player_app_prepare_save_copy(work->app, work->game_index, work->stamp, &work->watch,
+                                                &work->copy, work->error, sizeof(work->error));
+}
+
+PlayerSavesResult player_app_save_copy_finish(PlayerApp *app, PlayerSaveCopyWork *work, bool keep) {
+    for (size_t i = 0u; i < player_dev_log_count(work->app); ++i)
+        player_dev_log_put(app, player_dev_log_line(work->app, i));
+    free(work->app);
+    work->app = NULL;
+    if (work->result == PLAYER_SAVES_DONE && !keep) {
+        (void)nk_remove_utf8(work->copy.zip);
+        work->result = PLAYER_SAVES_STOPPED;
+    }
+    if (work->result == PLAYER_SAVES_DONE) app->save_copy = work->copy;
+    else app->save_copy.state = PLAYER_SAVE_COPY_IDLE;
+    return work->result;
+}
+
+bool player_app_save_copy_text(const PlayerSaveCopyResult *result, char *out, size_t out_size) {
+    const char *folder = result->folder;
+    switch (result->end) {
+    case PLAYER_SAVE_COPY_DONE:
+        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_DONE_FORMAT), folder);
+        return true;
+    case PLAYER_SAVE_COPY_CANCELLED:
+        out[0] = '\0';
+        break;
+    case PLAYER_SAVE_COPY_STOPPED:
+        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_STOPPED_FORMAT), folder);
+        break;
+    case PLAYER_SAVE_COPY_BUSY:
+        (void)snprintf(out, out_size, "%s", NK_UI_STR(ADAPTER_SAVES_COPY_BUSY));
+        break;
+    case PLAYER_SAVE_COPY_NO_FOLDER:
+        (void)snprintf(out, out_size, "%s", NK_UI_STR(ADAPTER_SAVES_COPY_NO_FOLDER));
+        break;
+    case PLAYER_SAVE_COPY_RENAMED:
+        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_RENAMED_FORMAT), folder);
+        break;
+    case PLAYER_SAVE_COPY_NOT_WRITTEN:
+        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_NOT_WRITTEN_FORMAT), folder);
+        break;
+    case PLAYER_SAVE_COPY_NOT_CHECKED:
+        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_NOT_CHECKED_FORMAT), folder);
+        break;
+    case PLAYER_SAVE_COPY_SHARED:
+        if (result->other[0]) {
+            (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_SHARED_FORMAT), folder,
+                           result->other);
+        } else {
+            (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_SHARED_UNNAMED_FORMAT),
+                           folder);
+        }
+        break;
+    case PLAYER_SAVE_COPY_UNAVAILABLE:
+    default:
+        (void)snprintf(out, out_size, "%s", NK_UI_STR(ADAPTER_SAVES_COPY_UNAVAILABLE));
+        break;
+    }
+    return false;
 }
 
 /* The automatic backup before Play on a READY stick (#3951): the title's units, as Back up on
@@ -15033,8 +19645,9 @@ static void player_save_backup_before_launch_stick(PlayerLaunchWork *work) {
                                    error_size)) {
         return;
     }
+    work->save_backup_unsure = player_stick_unsure(&stick.units);
     count = stick.units.unit_count;
-    if (count > 0u) {
+    if (player_stick_backup_whole(&stick.units, error, error_size) && count > 0u) {
         if (count > SIZE_MAX / sizeof(*paths) ||
             !(paths = (const char **)malloc(count * sizeof(*paths)))) {
             player_saves_error(error, error_size,
@@ -15049,7 +19662,8 @@ static void player_save_backup_before_launch_stick(PlayerLaunchWork *work) {
 }
 
 static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int game_index,
-                                                          const char *stamp, char *error,
+                                                          const char *stamp, bool backup,
+                                                          PlayerNoBackup *why, char *error,
                                                           size_t error_size) {
     char sub[PLAYER_ERROR_DETAILS_MAX];
     PlayerStick *stick = (PlayerStick *)calloc(1u, sizeof(*stick));
@@ -15063,10 +19677,11 @@ static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int ga
         return NULL;
     }
     /* A title with no units on the stick has nothing to back up. */
-    if (stick->units.unit_count > 0u) {
+    if (backup && stick->units.unit_count > 0u) {
         PlayerSavesResult backed_up =
             player_saves_zip_stick(app, &app->games[game_index], stick, stamp,
-                                   PLAYER_SAVE_BACKUP_BEFORE_REMOVE, NULL, 0u, sub, sizeof(sub));
+                                   PLAYER_SAVE_BACKUP_BEFORE_REMOVE, NULL, 0u, why, sub,
+                                   sizeof(sub));
         if (backed_up != PLAYER_SAVES_DONE) {
             player_saves_no_backup(backed_up, "removed", sub, error, error_size);
             player_stick_close(stick);
@@ -15077,19 +19692,37 @@ static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int ga
     return stick;
 }
 
-/* "A, B and 3 more" into a bounded note. */
-static void player_saves_name_note(char *note, size_t note_size, size_t *named, const char *name) {
-    size_t used = strlen(note);
-    if (*named < 6u) {
-        (void)snprintf(note + used, note_size - used, "%s%s", *named ? ", " : "", name);
-    }
-    ++*named;
+static bool player_stick_unit_in_game(const NkMemstickOwnedUnit *unit) {
+    char start[sizeof("PSP/GAME/")];
+    snprintf(start, sizeof(start), "%.9s", unit->path);
+    return nk_ascii_casecmp(start, "PSP/GAME/") == 0;
 }
 
-static void player_saves_name_note_end(char *note, size_t note_size, size_t named) {
-    size_t used = strlen(note);
-    if (named > 6u) {
-        (void)snprintf(note + used, note_size - used, " and %lu more", (unsigned long)(named - 6u));
+/* "A, B and 3 more" into a bounded note: the first six names, or fewer when no more fit whole. */
+typedef struct {
+    size_t count;                  /* every name given */
+    size_t named;                  /* those in the note */
+} PlayerSavesNamed;
+
+#define PLAYER_SAVES_NOTE_MORE_MAX sizeof(" and 18446744073709551615 more")
+
+static void player_saves_name_note(char *note, size_t note_size, PlayerSavesNamed *names,
+                                   const char *name) {
+    const size_t used = strlen(note);
+    if (names->named == names->count && names->named < 6u &&
+        used + strlen(name) + sizeof(", ") + PLAYER_SAVES_NOTE_MORE_MAX <= note_size) {
+        (void)snprintf(note + used, note_size - used, "%s%s", names->named ? ", " : "", name);
+        ++names->named;
+    }
+    ++names->count;
+}
+
+static void player_saves_name_note_end(char *note, size_t note_size,
+                                       const PlayerSavesNamed *names) {
+    const size_t used = strlen(note);
+    if (names->count > names->named) {
+        (void)snprintf(note + used, note_size - used, "%s%lu more", names->named ? " and " : "",
+                       (unsigned long)(names->count - names->named));
     }
 }
 
@@ -15098,6 +19731,8 @@ typedef struct {
     char live[NK_MAX_PATH * 2];
     char aside[NK_MAX_PATH * 2];
     const char *unit;              /* the unit's path on the stick, or NULL */
+    unsigned twin;                 /* how many units before it have the same last name */
+    bool apart;                    /* aside is this save's alone, not in the units' folder */
     bool moved;
 } PlayerSavesAside;
 
@@ -15107,35 +19742,243 @@ typedef enum {
     PLAYER_SAVES_ASIDE_LEFT        /* the same, but a save could not go back (its moved is set) */
 } PlayerSavesAsideResult;
 
-/* A removal deletes a title's saves together or not at all (#4947). A save a program has open
-   cannot move, so all of them move aside before the first is deleted, and one that cannot
-   (*refused) sends the others back. The caller has backed them up. */
-static PlayerSavesAsideResult player_saves_set_aside(PlayerSavesAside *items, size_t count,
-                                                     size_t *refused) {
-    size_t i;
-    PlayerSavesAsideResult result = PLAYER_SAVES_ASIDE_PUT_BACK;
-    for (i = 0; i < count; ++i) {
-        char parent[NK_MAX_PATH * 2];
-        if (nk_platform_path_missing(items[i].live)) continue;
-        if (!player_path_parent_folder(items[i].aside, parent, sizeof(parent)) ||
-            !nk_platform_mkdir_p(parent) || !nk_platform_path_missing(items[i].aside) ||
-            player_saves_publish(items[i].live, items[i].aside) != 0) {
-            break;
-        }
-        items[i].moved = true;
+/* Whether a rename that failed was carried out all the same: a network drive can lose the answer.
+   `to` was free before it, so the save being there and gone from `from` settles it. */
+static bool player_saves_moved_anyway(const char *from, const char *to) {
+    uint64_t bytes;
+    const NkEntryKind kind = nk_platform_inspect_entry(to, &bytes);
+    return kind != NK_ENTRY_UNKNOWN && kind != NK_ENTRY_MISSING && nk_platform_path_missing(from);
+}
+
+/* Moves `live` to `aside`, making the folder it goes into. False: *os_error is why, or 0. */
+static bool player_saves_move_to(const char *live, const char *aside, NkMoveWait *wait, int *os_error) {
+    char parent[NK_MAX_PATH * 2];
+    *os_error = 0;
+    if (!player_path_parent_folder(aside, parent, sizeof(parent))) return false;
+    if (player_saves_aside_mkdir(parent)) {
+        if (!nk_platform_path_missing(aside)) return false;
+        if (player_saves_aside_rename(live, aside, wait) == 0) return true;
+        *os_error = nk_platform_last_os_error();
+        return player_saves_moved_anyway(live, aside);
     }
-    if (i == count) return PLAYER_SAVES_ASIDE_ALL;
-    *refused = i;
-    while (i-- > 0u) {
-        if (!items[i].moved) continue;
-        if (nk_platform_path_missing(items[i].live) &&
-            player_saves_publish(items[i].aside, items[i].live) == 0) {
-            items[i].moved = false;
+    *os_error = nk_platform_last_os_error();
+    return false;
+}
+
+/* Moves one save aside. A drive without a free block has no room for the folders a stick unit
+   goes into, but a rename beside `units_aside` needs none, so the unit then goes there by itself
+   (item->apart). *drive_full: neither worked, for want of room (#5807). */
+static bool player_saves_move_one_aside(PlayerSavesAside *item, const char *units_aside,
+                                    NkMoveWait *wait, bool *drive_full) {
+    char aside[NK_MAX_PATH * 2];
+    int os_error;
+    *drive_full = false;
+    if (player_saves_move_to(item->live, item->aside, wait, &os_error)) return true;
+    if (!nk_platform_os_error_is_disk_full(os_error)) return false;
+    *drive_full = true;
+    if (item->apart) return false;
+    if (!player_removal_apart(units_aside, item->unit, item->twin, aside, sizeof(aside)))
+        return false;
+    if (!player_saves_move_to(item->live, aside, wait, &os_error)) {
+        /* A name too long to stand beside the stick would have fitted in the folder. */
+        *drive_full = nk_platform_os_error_is_disk_full(os_error) ||
+                      nk_platform_os_error_is_path_too_long(os_error);
+        return false;
+    }
+    memcpy(item->aside, aside, sizeof(aside));
+    item->apart = true;
+    return true;
+}
+
+/* The first `count` saves back to their places, as far as they are aside. */
+static PlayerSavesAsideResult player_saves_put_back(PlayerSavesAside *items, size_t count,
+                                                    NkMoveWait *back) {
+    PlayerSavesAsideResult result = PLAYER_SAVES_ASIDE_PUT_BACK;
+    while (count-- > 0u) {
+        if (!items[count].moved) continue;
+        if (nk_platform_path_missing(items[count].live) &&
+            (player_saves_rename_within(items[count].aside, items[count].live, back) == 0 ||
+             player_saves_moved_anyway(items[count].aside, items[count].live))) {
+            items[count].moved = false;
         } else {
             result = PLAYER_SAVES_ASIDE_LEFT;
         }
     }
     return result;
+}
+
+/* The empty folders of units that are not in them go, from the inside out. Only empty ones: a save
+   that is in one after all, such as one a drive moved and said it hadn't, stays (#4947). */
+static void player_saves_drop_units(const char *saves, const char *units_aside,
+                                    const PlayerSavesAside *items, size_t count) {
+    char unit[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].unit && (items[i].apart || !items[i].moved) &&
+            player_stick_join(units_aside, items[i].unit, unit, sizeof(unit)) &&
+            player_path_parent_folder(unit, parent, sizeof(parent)))
+            player_saves_drop_empty(saves, parent);
+    }
+}
+
+/* Records every save a removal is about to move, so that one that stops with a save out of its
+   place has it put back at the next start. A record a full drive has no room for stops nothing: that
+   is why the removal goes on without a backup (#5807). `wait` and *trouble as in player_swap_write. */
+static bool player_removal_record(const char *saves, const char *units_aside,
+                                  const PlayerSavesAside *items, size_t count, char *marker,
+                                  size_t marker_size, NkMoveWait *wait,
+                                  PlayerRecordTrouble *trouble) {
+    const char sep = nk_platform_path_separator();
+    PlayerRemovedSave *check = (PlayerRemovedSave *)malloc(sizeof(*check));
+    char *text = (char *)malloc(PLAYER_SWAP_RECORD_MAX);
+    char head[NK_MAX_PATH], line[NK_MAX_PATH * 2 + 32], disc[NK_MAX_PATH];
+    const char *leaf = strrchr(units_aside, sep);
+    size_t used = 0u;
+    bool ok = check && text && leaf && leaf[1] == '.' && strlen(leaf + 2) < sizeof(head) &&
+              player_stick_join(saves, PLAYER_SWAP_MARKER, marker, marker_size);
+    if (ok) {
+        memcpy(head, leaf + 2, strlen(leaf + 2) + 1u);
+        used = strlen(head);
+        memcpy(text, head, used + 1u);
+        ok = player_removal_record_disc(head, disc, sizeof(disc));
+    }
+    for (size_t i = 0; ok && i < count; ++i) {
+        const PlayerSavesAside *item = &items[i];
+        int n;
+        if (nk_platform_path_missing(item->live)) continue;
+        leaf = strrchr(item->aside, sep);
+        if (item->unit) n = snprintf(line, sizeof(line), "unit %u %s", item->twin, item->unit);
+        else n = snprintf(line, sizeof(line), "%s %s",
+                          player_path_within(item->live, saves) ? "folder" : "disc",
+                          leaf ? leaf + 1 : "");
+        ok = n > 0 && (size_t)n < sizeof(line) &&
+             used + (size_t)n + 3u < PLAYER_SWAP_RECORD_MAX;
+        if (!ok) break;
+        text[used++] = '\n';
+        memcpy(text + used, line, (size_t)n + 1u);
+        used += (size_t)n;
+        /* Only what the recovery reads as these very places. */
+        ok = player_removal_record_line(saves, head, line, check) &&
+             strcmp(check->live, item->live) == 0 && strcmp(check->aside, item->aside) == 0 &&
+             player_removal_save_at(check, check->live);
+    }
+    ok = ok && strchr(text, '\n') != NULL && player_swap_write(saves, text, marker, wait, trouble);
+    free(text);
+    free(check);
+    return ok;
+}
+
+/* The end of that record, on the disk before the first save is deleted: after a power cut it must
+   not be back and put a half deleted save in its place. With saves back in their places, those
+   are on the disk first. It ends by a rename to a name no recovery reads, so that one move brings it
+   back when the drive doesn't confirm that. Both wait within `wait` for a program that has the new
+   file open, as a virus scanner has for a moment (#5900). Where the file is counts here too, not the
+   answer (player_saves_moved_anyway). Not FINE: it is there still, or again, for the saves to go back
+   under. */
+static PlayerRecordTrouble player_removal_record_end(const char *saves, const char *units_aside,
+                                                     const PlayerSavesAside *items, size_t count,
+                                                     const char *marker, NkMoveWait *wait) {
+    char parent[NK_MAX_PATH * 2], last[NK_MAX_PATH * 2] = "", ended[NK_MAX_PATH * 2];
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].moved || !player_path_parent_folder(items[i].live, parent, sizeof(parent)) ||
+            strcmp(parent, last) == 0 || !nk_platform_dir_exists(parent)) continue;
+        (void)player_saves_sync_dir(parent);
+        memcpy(last, parent, sizeof(last));
+    }
+    /* The empty folders of units that are back go while the record still stands: after a stop here
+       the next start clears them, and without a record nothing would. */
+    player_saves_drop_units(saves, units_aside, items, count);
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("cleared", saves);
+#endif
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_saves_swap_finish_fails || s_saves_stopped) return PLAYER_RECORD_HELD;
+    if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("end", marker);
+#endif
+    if (!player_saves_free_path(ended, sizeof(ended), marker, PLAYER_SWAP_ENDED, 1u,
+                                PLAYER_SWAP_PARTS) ||
+        (nk_replace_within_utf8(marker, ended, wait) != 0 &&
+         !player_saves_moved_anyway(marker, ended))) return PLAYER_RECORD_HELD;
+    if (!player_saves_sync_dir(saves)) {
+        /* Also while the launcher closes: saves that are aside need it. */
+        NkMoveWait back = {wait->left_ms, true};
+        (void)nk_replace_within_utf8(ended, marker, &back);
+        wait->left_ms = back.left_ms;
+        return PLAYER_RECORD_UNCONFIRMED;
+    }
+    (void)nk_remove_utf8(ended);   /* one that stays goes with the next start's recovery */
+    return PLAYER_RECORD_FINE;
+}
+
+/* Every move on the disk: the new folders from the inside out, up to saves/ or games/, then the
+   folder each save came from. Without this a power cut on a drive that doesn't keep the order of
+   its changes could leave a save in its old place with some of its files deleted. */
+static bool player_removal_moves_synced(const char *saves, const PlayerSavesAside *items,
+                                        size_t count) {
+    char folder[NK_MAX_PATH * 2], to[NK_MAX_PATH * 2] = "", from[NK_MAX_PATH * 2] = "";
+    for (size_t i = 0; i < count; ++i) {
+        if (!items[i].moved) continue;
+        if (!player_path_parent_folder(items[i].aside, folder, sizeof(folder))) return false;
+        if (strcmp(folder, to) != 0) {
+            memcpy(to, folder, sizeof(to));
+            if (!player_saves_sync_dir(folder)) return false;
+            while (strlen(folder) > strlen(saves) && player_path_within(folder, saves)) {
+                char *cut = strrchr(folder, nk_platform_path_separator());
+                if (!cut) return false;
+                *cut = '\0';
+                if (!player_saves_sync_dir(folder)) return false;
+            }
+        }
+        if (!player_path_parent_folder(items[i].live, folder, sizeof(folder))) return false;
+        if (strcmp(folder, from) != 0) {
+            memcpy(from, folder, sizeof(from));
+            if (!player_saves_sync_dir(folder)) return false;
+        }
+    }
+    return true;
+}
+
+/* A removal deletes a title's saves together or not at all (#4947). A save a program has open
+   cannot move, so all of them move aside before the first is deleted, and one that cannot
+   (*refused, and *drive_full as above) sends the others back. */
+static PlayerSavesAsideResult player_saves_set_aside(PlayerSavesAside *items, size_t count,
+                                                     const char *units_aside, NkMoveWait *wait,
+                                                     NkMoveWait *back, size_t *refused,
+                                                     bool *drive_full) {
+    size_t i;
+    for (i = 0; i < count; ++i) {
+        if (nk_platform_path_missing(items[i].live)) continue;
+        if (!player_saves_move_one_aside(&items[i], units_aside, wait, drive_full)) break;
+        items[i].moved = true;
+    }
+    if (i == count) return PLAYER_SAVES_ASIDE_ALL;
+    *refused = i;
+    return player_saves_put_back(items, i, back);
+}
+
+/* Whether every one of a title's saves can be moved, before a removal deletes anything: each goes
+   aside and straight back, so never more than one is out of its place. PUT_BACK: *refused can't
+   be moved, and *drive_full as above. LEFT: it could not go back. Its way back also waits within
+   `wait`, and within `back` only when that is used up. Then no further save goes aside: one that
+   does always has the whole of `back` to come home. */
+static PlayerSavesAsideResult player_saves_try_aside(PlayerSavesAside *items, size_t count,
+                                                     const char *units_aside, NkMoveWait *wait,
+                                                     NkMoveWait *back, size_t *refused,
+                                                     bool *drive_full) {
+    const uint32_t whole = back->left_ms;
+    for (size_t i = 0; i < count; ++i) {
+        if (nk_platform_path_missing(items[i].live)) continue;
+        if (back->left_ms < whole) return PLAYER_SAVES_ASIDE_PUT_BACK;   /* *refused is the slow one */
+        *refused = i;
+        if (!player_saves_move_one_aside(&items[i], units_aside, wait, drive_full))
+            return PLAYER_SAVES_ASIDE_PUT_BACK;
+        if (player_saves_rename_within(items[i].aside, items[i].live, wait) != 0 &&
+            player_saves_rename_within(items[i].aside, items[i].live, back) != 0 &&
+            !player_saves_moved_anyway(items[i].aside, items[i].live)) {
+            items[i].moved = true;
+            return PLAYER_SAVES_ASIDE_LEFT;
+        }
+    }
+    return PLAYER_SAVES_ASIDE_ALL;
 }
 
 /* A save folder's place aside: hidden, beside it, so the move is a rename on one disk. One that
@@ -15176,37 +20019,71 @@ static const char *player_saves_aside_name(const PlayerSavesAside *item) {
     return leaf ? leaf + 1 : item->unit;
 }
 
-static void player_saves_no_aside_name(PlayerApp *app, const PlayerSavesAside *item, char *error,
-                                       size_t error_size) {
-    player_saves_error(error, error_size, "\"%s\" couldn't be moved aside, so nothing was removed.",
-                       player_saves_aside_name(item));
+/* Whether a save can't move aside because that place, or the folder made for it, is over the
+   system's limit (#6040). */
+static bool player_saves_aside_too_long(const PlayerSavesAside *item) {
+    char parent[NK_MAX_PATH * 2];
+    return nk_platform_path_exceeds_limit(item->aside, false) ||
+           (player_path_parent_folder(item->aside, parent, sizeof(parent)) &&
+            nk_platform_path_exceeds_limit(parent, true));
+}
+
+static void player_saves_no_aside_name(PlayerApp *app, const PlayerSavesAside *item,
+                                       const char *stayed, char *error, size_t error_size) {
+    player_saves_error(error, error_size, "\"%s\" couldn't be moved aside, %s",
+                       player_saves_aside_name(item), stayed);
     player_dev_log_add(app, "saves", "removal stopped: no free name to move %s aside",
                        item->unit ? item->unit : item->live);
 }
 
-/* The title's shared units and the unclaimed ones stay. Its own ones move aside outside the
-   stick, where no game lists them, into one folder. */
+/* Adds a place where a removal left saves: the card names the first six and counts the rest, the
+   log has a line for each. The save's own name comes first there, as a line is cut at its end. */
+static void player_saves_note_left(PlayerApp *app, char *note, size_t note_size,
+                                   PlayerSavesNamed *names, const char *path) {
+    const char *leaf = strrchr(path, nk_platform_path_separator());
+    player_saves_name_note(note, note_size, names, path);
+    player_dev_log_add(app, "saves", "the removal left saves in %s: %s", leaf ? leaf + 1 : path,
+                       path);
+}
+
+/* The title's shared units and the unclaimed ones stay, and so does a PSP/GAME folder that a
+   program Nakagawa can't tell the folder of may use too. Its own ones move aside outside the
+   stick, where no game lists them, into one folder, or beside it on a full drive. */
 static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
-                                    const PlayerRemovalPlan *plan, bool folders_backed_up,
-                                    const char *stamp,
-                                    size_t *deleted, size_t *stayed_shared,
+                                    const PlayerRemovalPlan *plan, bool try_only, bool backup,
+                                    bool folders_backed_up, const char *stamp,
+                                    NkMoveWait *wait, size_t *deleted, size_t *stayed_shared,
                                     size_t *stayed_unclaimed, char *error, size_t error_size) {
     const size_t unit_count = stick ? stick->units.unit_count : 0u;
-    /* An open stick with units has their backup (player_saves_remove_stick_open). Folders that
-       were empty have none, and then the messages below name none. */
+    /* An open stick with units has their backup (player_saves_remove_stick_open), unless none was
+       wanted. Folders that were empty have none, and then the messages below name none. */
+    const bool made_gone = *deleted > 0u;
+    const char *made_note = made_gone ? " What Nakagawa made for the game was already deleted." : "";
+    const char *stayed = made_gone
+        ? "so the saves and the game stayed. What Nakagawa made for the game was already deleted."
+        : "so nothing was removed.";
     const char *backup_note =
-        folders_backed_up || unit_count > 0u ? " A full backup was made first." : "";
+        folders_backed_up || (backup && unit_count > 0u) ? " A full backup was made first." : "";
     PlayerSavesAside *items =
         (PlayerSavesAside *)calloc(unit_count + PLAYER_REMOVAL_PATH_CAP, sizeof(*items));
     char base[NK_MAX_PATH + 96];
     char units_aside[NK_MAX_PATH + 128] = "";
-    char left[NK_MAX_PATH * 6] = "";
+    char marker[NK_MAX_PATH + 64];
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    bool lock_io = false;
+    /* The rest is for the sentences around the names, so the card has all of its text. */
+    char left[PLAYER_ERROR_DETAILS_MAX - 256] = "";
     size_t on_stick;
     size_t count = 0u;
     size_t refused = 0u;
-    size_t named = 0u;
+    PlayerSavesNamed names = {0u, 0u};
     bool units_left = false;
+    bool drive_full = false;
+    PlayerRecordTrouble trouble = PLAYER_RECORD_FINE;
     bool ok = false;
+    NkMoveWait back = {PLAYER_REMOVAL_BACK_WAIT_MS, true};
+    NkMoveWait record_wait = {PLAYER_REMOVAL_RECORD_WAIT_MS, false};
     PlayerSavesAsideResult moved;
     *stayed_shared = 0u;
     *stayed_unclaimed = stick ? stick->units.unclaimed_count : 0u;
@@ -15214,12 +20091,15 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         player_saves_error(error, error_size, "There was not enough memory to remove the game.");
         return false;
     }
-    if (stick) {
-        snprintf(base, sizeof(base), "%s%c.%s-remove-%s", stick->paths.saves,
+    const bool placed = stick != NULL || nk_memstick_layout_resolve_paths(&paths);
+    if (stick) paths = stick->paths;
+    if (placed) {
+        snprintf(base, sizeof(base), "%s%c.%s-remove-%s", paths.saves,
                  nk_platform_path_separator(), plan->disc_id, stamp);
-        if (!player_saves_free_path(units_aside, sizeof(units_aside), base, "", 1u, 99u)) {
-            player_saves_error(error, error_size, "The saves in %s couldn't be moved aside, so "
-                               "nothing was removed.", stick->paths.saves);
+        if (!player_saves_free_path(units_aside, sizeof(units_aside), base, "", 1u, 99u) &&
+            stick) {
+            player_saves_error(error, error_size, "The saves in %s couldn't be moved aside, %s",
+                               stick->paths.saves, stayed);
             player_dev_log_add(app, "saves", "removal stopped: no free name for %s", base);
             goto done;
         }
@@ -15227,15 +20107,21 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     for (size_t i = 0; i < unit_count; ++i) {
         const NkMemstickOwnedUnit *unit = &stick->units.units[i];
         PlayerSavesAside *item = &items[count];
-        if (unit->owner != NK_MEMSTICK_OWNER_OWN) {
+        if (unit->owner != NK_MEMSTICK_OWNER_OWN ||
+            (stick->game_folders_unsure && player_stick_unit_in_game(unit))) {
             ++*stayed_shared;
             continue;
         }
         item->unit = unit->path;
         if (!player_stick_join(stick->paths.stick, unit->path, item->live, sizeof(item->live)) ||
             !player_stick_join(units_aside, unit->path, item->aside, sizeof(item->aside))) {
-            player_saves_no_aside_name(app, item, error, error_size);
+            player_saves_no_aside_name(app, item, stayed, error, error_size);
             goto done;
+        }
+        for (size_t j = 0; j < count; ++j) {
+            const char *one = strrchr(items[j].unit, '/'), *two = strrchr(item->unit, '/');
+            if (nk_ascii_casecmp(one ? one : items[j].unit, two ? two : item->unit) == 0)
+                ++item->twin;
         }
         ++count;
     }
@@ -15243,48 +20129,119 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     for (size_t i = 0; i < plan->path_count; ++i) {
         PlayerSavesAside *item = &items[count];
         if (!plan->paths[i].saves) continue;
+        item->apart = true;
         snprintf(item->live, sizeof(item->live), "%s", plan->paths[i].path);
         if (!player_saves_folder_aside(plan, item->live, stamp, item->aside,
                                        sizeof(item->aside))) {
-            player_saves_no_aside_name(app, item, error, error_size);
+            player_saves_no_aside_name(app, item, stayed, error, error_size);
             goto done;
         }
         ++count;
     }
-    moved = player_saves_set_aside(items, count, &refused);
-    if (moved != PLAYER_SAVES_ASIDE_ALL) {
-        for (size_t i = 0; i < on_stick; ++i) units_left = units_left || items[i].moved;
-        if (units_left) player_saves_name_note(left, sizeof(left), &named, units_aside);
-        else if (on_stick > 0u) (void)nk_platform_remove_tree(units_aside, NULL);
-        for (size_t i = on_stick; i < count; ++i) {
-            if (items[i].moved) player_saves_name_note(left, sizeof(left), &named, items[i].aside);
+    /* From before the first move until every save is back, or all are aside and go for good, a stop
+       of Nakagawa or of the PC leaves this record, and the next start puts the saves back. The
+       stick's lock keeps another window from doing that meanwhile. */
+    const bool locked = placed && !stick && player_stick_take_lock(&paths, &lock, &lock_io);
+    const bool recorded = (stick || locked) && units_aside[0] &&
+                          player_removal_record(paths.saves, units_aside, items, count, marker,
+                                                sizeof(marker), &record_wait, &trouble);
+    if (!recorded && trouble == PLAYER_RECORD_FINE && count > 0u)
+        player_dev_log_add(app, "saves", "%s: the saves are moved without a recovery record",
+                           plan->disc_id);
+    if (trouble != PLAYER_RECORD_FINE) {
+        /* No save moves without its record: after a stop nothing would bring it back. A drive that
+           doesn't confirm the record wouldn't confirm the moves either. */
+        moved = PLAYER_SAVES_ASIDE_PUT_BACK;
+    } else {
+        moved = try_only
+            ? player_saves_try_aside(items, count, units_aside, wait, &back, &refused, &drive_full)
+            : player_saves_set_aside(items, count, units_aside, wait, &back, &refused, &drive_full);
+    }
+    if (!try_only && moved == PLAYER_SAVES_ASIDE_ALL &&
+        !player_removal_moves_synced(placed ? paths.saves : "", items, count)) {
+        moved = player_saves_put_back(items, count, &back);
+        refused = 0u;
+        trouble = PLAYER_RECORD_UNCONFIRMED;
+    }
+    if (recorded) {
+        PlayerRecordTrouble end = player_removal_record_end(paths.saves, units_aside, items, count,
+                                                            marker, &record_wait);
+        if (end != PLAYER_RECORD_FINE && moved == PLAYER_SAVES_ASIDE_ALL) {
+            /* The next recovery could look for these saves, so they are not deleted. */
+            moved = player_saves_put_back(items, count, &back);
+            refused = 0u;
+            trouble = end;
+            end = player_removal_record_end(paths.saves, units_aside, items, count, marker,
+                                            &record_wait);
         }
+        if (end != PLAYER_RECORD_FINE) player_swap_finish(marker);
+    }
+    if (locked) nk_platform_file_lock_release(&lock);
+    if (moved != PLAYER_SAVES_ASIDE_ALL) {
+        for (size_t i = 0; i < on_stick; ++i) {
+            units_left = units_left || (items[i].moved && !items[i].apart);
+        }
+        if (units_left) player_saves_note_left(app, left, sizeof(left), &names, units_aside);
+        else if (on_stick > 0u) player_saves_drop_units(paths.saves, units_aside, items, on_stick);
+        for (size_t i = 0; i < count; ++i) {
+            if (items[i].moved && items[i].apart)
+                player_saves_note_left(app, left, sizeof(left), &names, items[i].aside);
+        }
+        player_saves_name_note_end(left, sizeof(left), &names);
         if (moved == PLAYER_SAVES_ASIDE_LEFT) {
             player_saves_error(error, error_size, "Not all saves could be deleted, so the game "
-                               "wasn't removed. Some are now in %s.%s", left, backup_note);
+                               "wasn't removed. Some are now in %s.%s%s", left, made_note,
+                               backup_note);
+        } else if (trouble == PLAYER_RECORD_HELD) {
+            player_saves_error(error, error_size, "\"%s\" couldn't be deleted, %s Close programs "
+                               "that use it and try again.", PLAYER_SWAP_MARKER, stayed);
+        } else if (trouble == PLAYER_RECORD_UNCONFIRMED) {
+            player_saves_error(error, error_size, "The drive didn't confirm the change, %s Check the "
+                               "drive, then try again.", stayed);
+        } else if (player_saves_aside_too_long(&items[refused])) {
+            player_saves_error(error, error_size, "\"%s\" couldn't be moved aside, %s The path to "
+                               "Nakagawa's data folder is too long for %s. Move that folder to a "
+                               "shorter path, then try again.",
+                               player_saves_aside_name(&items[refused]), stayed,
+                               player_host_name());
+        } else if (drive_full) {
+            player_saves_error(error, error_size, "\"%s\" couldn't be moved aside, %s %s",
+                               player_saves_aside_name(&items[refused]), stayed,
+                               NK_UI_STR(REMOVE_NO_BACKUP_DRIVE_FULL));
         } else {
-            player_saves_error(error, error_size, "\"%s\" couldn't be deleted, so nothing was "
-                               "removed. Close programs that use it and try again.",
-                               player_saves_aside_name(&items[refused]));
+            player_saves_error(error, error_size, "\"%s\" couldn't be deleted, %s Close programs "
+                               "that use it and try again.",
+                               player_saves_aside_name(&items[refused]), stayed);
         }
-        player_dev_log_add(app, "saves", "removal stopped at %s%s%s", items[refused].live,
-                           left[0] ? "; not moved back: " : "", left);
+        player_dev_log_add(app, "saves", "removal stopped at %s",
+                           trouble == PLAYER_RECORD_HELD ? marker : items[refused].live);
+        goto done;
+    }
+    if (try_only) {
+        /* Only the empty folders a unit went into are left there. */
+        if (on_stick > 0u) player_saves_drop_units(paths.saves, units_aside, items, on_stick);
+        ok = true;
         goto done;
     }
     if (on_stick > 0u && !player_saves_remove_tree(units_aside))
-        player_saves_name_note(left, sizeof(left), &named, units_aside);
-    for (size_t i = on_stick; i < count; ++i) {
-        if (items[i].moved && !player_saves_remove_tree(items[i].aside))
-            player_saves_name_note(left, sizeof(left), &named, items[i].aside);
+        player_saves_note_left(app, left, sizeof(left), &names, units_aside);
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].moved && items[i].apart && !player_saves_remove_tree(items[i].aside))
+            player_saves_note_left(app, left, sizeof(left), &names, items[i].aside);
     }
-    if (named > 0u) {
+    if (names.count > 0u) {
+        player_saves_name_note_end(left, sizeof(left), &names);
         player_saves_error(error, error_size, "The saves were removed, but %s couldn't be deleted. "
                            "Delete it yourself, then remove the game again.%s", left, backup_note);
-        player_dev_log_add(app, "saves", "removed saves not deleted: %s", left);
+        player_dev_log_add(app, "saves", "removal stopped: saves moved aside could not be deleted");
         goto done;
     }
     *deleted += count;
     ok = true;
+    if (!backup) {
+        player_dev_log_add(app, "saves", "%s: the saves were deleted without a backup, as chosen",
+                           plan->disc_id);
+    }
     if (stick) {
         player_dev_log_add(app, "saves", "removed the game's own units from the shared stick; %lu "
                            "shared and %lu unclaimed stayed", (unsigned long)*stayed_shared,
@@ -15337,7 +20294,7 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
             !nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) ||
             !nk_memstick_layout_paths(saves, &paths)) {
             player_saves_error(error, error_size, "The shared Memory Stick could not be found. %s",
-                               NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
+                               player_saves_step_here(PLAYER_SAVES_STEP_READ));
             return false;
         }
         if (nk_platform_dir_exists(out)) return true;
@@ -15356,7 +20313,7 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
         /* Making the folder is a write on the stick: it holds the lock. */
         bool io = false;
         if (!player_stick_take_lock(&paths, &lock, &io)) {
-            player_stick_lock_refusal(io, "", error, error_size);
+            player_stick_lock_refusal(NULL, io, "", error, error_size);
             out[0] = '\0';
             return false;
         }
@@ -15366,14 +20323,14 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
             player_saves_error(error, error_size,
                                "The shared Memory Stick's PSP/SAVEDATA folder could not be "
                                "made. %s",
-                               NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
+                               player_saves_step_here(PLAYER_SAVES_STEP_WRITE));
             out[0] = '\0';
         }
         return made;
     }
     if (!player_app_save_folder(&app->games[game_index], out, out_size)) {
         player_saves_error(error, error_size, "The save folder could not be found. %s",
-                           NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
+                           player_saves_step_here(PLAYER_SAVES_STEP_READ));
         return false;
     }
     /* While the move runs, making a folder there would change what it planned to copy. */
@@ -15385,7 +20342,7 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
     }
     if (!nk_platform_mkdir_p(out)) {
         player_saves_error(error, error_size, "The save folder could not be made. %s",
-                           NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
+                           player_saves_step_here(PLAYER_SAVES_STEP_WRITE));
         out[0] = '\0';
         return false;
     }
@@ -15394,10 +20351,15 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
 
 size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSaveUnit *out,
                                   size_t cap, PlayerSaveUnitSummary *summary) {
+    return player_list_save_units(app, game_index, out, cap, summary, true);
+}
+
+/* Without sizes no unit's files are walked, and every size is 0. */
+static size_t player_list_save_units(const PlayerApp *app, int game_index, PlayerSaveUnit *out,
+                                     size_t cap, PlayerSaveUnitSummary *summary, bool sizes) {
     PlayerSaveUnitSummary local;
     PlayerStick stick;
     const char *code = NULL;
-    char error[256];
     size_t written = 0u;
     if (!summary) summary = &local;
     memset(summary, 0, sizeof(*summary));
@@ -15410,25 +20372,29 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
     }
     summary->place = player_app_saves_place(&code);
     if (summary->place == PLAYER_SAVES_REFUSED) {
-        snprintf(summary->problem, sizeof(summary->problem), "%s", code ? code : "");
+        summary->record_missing = code && strcmp(code, nk_memstick_layout_result_code(
+                                              NK_MEMSTICK_LAYOUT_RECORD_MISSING)) == 0;
+        player_saves_place_refusal(summary->place, code, "", summary->problem,
+                                   sizeof(summary->problem));
         return 0u;
     }
     if (summary->place != PLAYER_SAVES_SHARED_STICK || !app || game_index < 0 ||
         game_index >= app->game_count) {
         return 0u;
     }
-    if (!player_stick_open(NULL, app, game_index, false, &stick, "", &code, error,
-                           sizeof(error))) {
-        snprintf(summary->problem, sizeof(summary->problem), "%s", code ? code : "");
+    if (!player_stick_open(NULL, app, game_index, false, &stick, "", NULL, summary->problem,
+                           sizeof(summary->problem))) {
         return 0u;
     }
+    NkTreeTally tally;
+    memset(&tally, 0, sizeof(tally));
+    tally.want_links = true; /* a loose file has an identity only then */
     for (size_t i = 0; i < stick.units.unit_count; ++i) {
         const NkMemstickOwnedUnit *unit = &stick.units.units[i];
-        uint64_t bytes = player_stick_unit_bytes(stick.paths.stick, unit);
+        uint64_t bytes = sizes ? player_stick_unit_bytes(stick.paths.stick, unit, &tally,
+                                                         &summary->part_unread) : 0u;
         bool shared = unit->owner == NK_MEMSTICK_OWNER_SHARED;
-        summary->bytes += bytes;
         if (shared) summary->shared_count++;
-        else summary->own_bytes += bytes;
         if (out && written < cap) {
             snprintf(out[written].path, sizeof(out[written].path), "%s", unit->path);
             out[written].bytes = bytes;
@@ -15436,8 +20402,18 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
             ++written;
         }
     }
+    nk_platform_tree_tally_files(&tally, player_stick_total_file, summary);
+    nk_platform_tree_tally_free(&tally);
     summary->unit_count = stick.units.unit_count;
     summary->unclaimed_count = stick.units.unclaimed_count;
+    summary->unsure_count = player_stick_unsure(&stick.units);
+    summary->left_out_count = stick.units.left_out_count;
+    if (stick.units.left_out_count > 0u) {
+        const NkMemstickOwnedUnit *own = player_stick_own_left_out(&stick.units);
+        summary->left_out_own = own != NULL;
+        memcpy(summary->left_out, own ? own->path : stick.units.left_out[0].path,
+               sizeof(summary->left_out));
+    }
     player_stick_close(&stick);
     return written;
 }
@@ -15451,32 +20427,113 @@ static bool player_kept_slot_is(const char *slot, const char *name) {
     return *slot == '\0' && *name == '\0';
 }
 
+/* Whether the first move took this version from one of the game's old folders, as it named them:
+   its disc ID and its title ID. */
+static bool player_kept_copy_is_games(const NkMemstickKeptCopy *kept, const GameRecord *game) {
+    return player_kept_slot_is(kept->kept_slot, game->disc_id) ||
+           player_kept_slot_is(kept->kept_slot, game->title_id);
+}
+
+/* The saves a game set aside, found on the disk: <disc ID>-aside-<stamp>/PSP/SAVEDATA/<save> in
+   Kept copies, and beside the game's own folder from before it used the shared stick. */
+typedef struct {
+    const char *disc_id;
+    const char *saves;       /* the saves folder on the host */
+    const char *store;       /* "Kept copies/" or "": where the folders are, from there */
+    char folder[NK_MAX_PATH]; /* the folder being read, from the saves folder */
+    char (*items)[NK_MAX_PATH];
+    size_t count;
+    size_t capacity;
+} PlayerAsideList;
+
+static bool player_aside_save_entry(const char *name, bool is_dir, void *ctx) {
+    PlayerAsideList *list = (PlayerAsideList *)ctx;
+    if (!is_dir) return true;
+    if (list->count == list->capacity) {
+        const size_t capacity = list->capacity ? list->capacity * 2u : 8u;
+        void *grown = realloc(list->items, capacity * sizeof(*list->items));
+        if (!grown) return false;
+        list->items = (char (*)[NK_MAX_PATH])grown;
+        list->capacity = capacity;
+    }
+    const int n = snprintf(list->items[list->count], sizeof(list->items[0]), "%s/%s",
+                           list->folder, name);
+    if (n > 0 && (size_t)n < sizeof(list->items[0])) ++list->count;
+    return true;
+}
+
+static bool player_aside_folder_entry(const char *name, bool is_dir, void *ctx) {
+    PlayerAsideList *list = (PlayerAsideList *)ctx;
+    char disc[NK_MAX_PATH], host[NK_MAX_PATH * 2];
+    if (!is_dir || strlen(name) >= sizeof(disc)) return true;
+    memcpy(disc, name, strlen(name) + 1u);
+    if (!player_swap_strip(disc, PLAYER_SET_ASIDE) || nk_ascii_casecmp(disc, list->disc_id) != 0)
+        return true;
+    const int n = snprintf(list->folder, sizeof(list->folder), "%s%s/PSP/SAVEDATA", list->store,
+                           name);
+    if (n > 0 && (size_t)n < sizeof(list->folder) &&
+        player_stick_join(list->saves, list->folder, host, sizeof(host)))
+        (void)nk_platform_list_dir(host, player_aside_save_entry, list);
+    return true;
+}
+
+/* Newest first, by the stamp and then the number after it (none is the first). Every listed name
+   holds PLAYER_SET_ASIDE and a whole stamp (player_swap_strip). */
+static int player_aside_newer(const void *a, const void *b) {
+    const char *left = strstr((const char *)a, PLAYER_SET_ASIDE) + sizeof(PLAYER_SET_ASIDE) - 1u;
+    const char *right = strstr((const char *)b, PLAYER_SET_ASIDE) + sizeof(PLAYER_SET_ASIDE) - 1u;
+    const int stamp = strncmp(right, left, 15u);
+    if (stamp != 0) return stamp;
+    const long left_number = left[15] == '-' ? strtol(left + 16, NULL, 10) : 1;
+    const long right_number = right[15] == '-' ? strtol(right + 16, NULL, 10) : 1;
+    if (left_number != right_number) return left_number < right_number ? 1 : -1;
+    return strcmp((const char *)a, (const char *)b);
+}
+
 size_t player_app_list_kept_copies(const PlayerApp *app, int game_index,
                                    char (*out)[NK_MAX_PATH], size_t cap, size_t *total) {
     size_t written = 0u, found = 0u;
-    char saves[NK_MAX_PATH];
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH * 2];
     NkMemstickKeptCopy *kept = NULL;
     size_t count = 0u;
     if (total) *total = 0u;
     if (!app || game_index < 0 || game_index >= app->game_count ||
-        player_app_saves_place(NULL) != PLAYER_SAVES_SHARED_STICK ||
-        !nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) ||
-        nk_memstick_first_move_kept(saves, &kept, &count) != NK_MEMSTICK_COLLISION_COPIED)
+        !nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)))
         return 0u;
     const GameRecord *game = &app->games[game_index];
-    const char sep = nk_platform_path_separator();
+    if (player_removal_disc_id_ok(game->disc_id)) {
+        PlayerAsideList list = {0};
+        list.disc_id = game->disc_id;
+        list.saves = saves;
+        list.store = "";
+        (void)nk_platform_list_dir(saves, player_aside_folder_entry, &list);
+        list.store = NK_MEMSTICK_KEPT_COPIES_NAME "/";
+        if (player_stick_join(saves, NK_MEMSTICK_KEPT_COPIES_NAME, path, sizeof(path)))
+            (void)nk_platform_list_dir(path, player_aside_folder_entry, &list);
+        if (list.count) qsort(list.items, list.count, sizeof(*list.items), player_aside_newer);
+        for (size_t i = 0u; out && i < list.count && written < cap; ++i)
+            memcpy(out[written++], list.items[i], sizeof(list.items[i]));
+        found = list.count;
+        free(list.items);
+    }
+    if (player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK &&
+        nk_memstick_first_move_kept(saves, &kept, &count) != NK_MEMSTICK_COLLISION_COPIED)
+        count = 0u;
     for (size_t i = 0; i < count; ++i) {
-        /* This game's old folders, as the first move named them: its disc ID and title ID. */
-        if (!player_kept_slot_is(kept[i].kept_slot, game->disc_id) &&
-            !player_kept_slot_is(kept[i].kept_slot, game->title_id)) continue;
-        char relative[NK_MAX_PATH], path[NK_MAX_PATH * 2];
-        int n = snprintf(relative, sizeof(relative), "%s/%s/%s", NK_MEMSTICK_KEPT_COPIES_NAME,
-                         kept[i].kept_slot, kept[i].path);
-        if (n < 0 || (size_t)n >= sizeof(relative)) continue;
-        snprintf(path, sizeof(path), "%s%c%s", saves, sep, relative);
-        for (char *at = path + strlen(saves) + 1u; *at; ++at) {
-            if (*at == '/') *at = sep;
+        if (!player_kept_copy_is_games(&kept[i], game)) continue;
+        /* Both old folders of the game can share one kept copy: it is listed once. */
+        bool listed = false;
+        for (size_t earlier = 0; !listed && earlier < i; ++earlier) {
+            listed = player_kept_copy_is_games(&kept[earlier], game) &&
+                     !strcmp(kept[earlier].store_slot, kept[i].store_slot) &&
+                     !strcmp(kept[earlier].path, kept[i].path);
         }
+        if (listed) continue;
+        char relative[NK_MAX_PATH];
+        int n = snprintf(relative, sizeof(relative), "%s/%s/%s", NK_MEMSTICK_KEPT_COPIES_NAME,
+                         kept[i].store_slot, kept[i].path);
+        if (n < 0 || (size_t)n >= sizeof(relative) ||
+            !player_stick_join(saves, relative, path, sizeof(path))) continue;
         /* Only a copy that is still there. */
         if (nk_platform_path_missing(path)) continue;
         ++found;
@@ -15532,7 +20589,138 @@ typedef struct {
     char stick_path[NK_MAX_PATH];  /* as the stick spells it */
     bool write;                    /* false: another game's or a shared unit, not written */
     bool replace;                  /* the stick has it: it moves to Kept copies first */
+    bool own;                      /* the one it replaces is the game's, so the backup made first
+                                      holds it; an unclaimed one is only in Kept copies */
+    bool kept;                     /* the one it replaces is in Kept copies now */
+    bool written;
 } PlayerRestoreUnit;
+
+/* A unit as the player knows it: a save's own folder name, any other unit's path. */
+static const char *player_restore_unit_name(const PlayerRestoreUnit *unit) {
+    static const char saves[] = "PSP/SAVEDATA/";
+    return unit->stick_path + (player_name_begins(unit->stick_path, saves) ? sizeof(saves) - 1u : 0u);
+}
+
+/* After a restore that stopped part way, in error behind why: how many saves it restored, and where
+   each one it replaced is now (#5918). */
+static void player_restore_say_where(const PlayerRestoreUnit *units, size_t count, size_t written,
+                                     size_t to_write, const char *kept_dir, char *error,
+                                     size_t error_size) {
+    char kept[400] = "";
+    char backed_up[400] = "";
+    PlayerSavesNamed kept_names = {0u, 0u};
+    PlayerSavesNamed backed_up_names = {0u, 0u};
+    const char *folder = kept_dir + strlen(kept_dir);
+    if (!error || error_size == 0u) return;
+    while (folder > kept_dir && folder[-1] != nk_platform_path_separator()) --folder;
+    for (size_t i = 0; i < count; ++i) {
+        if (!units[i].kept) continue;
+        const char *name = player_restore_unit_name(&units[i]);
+        player_saves_name_note(kept, sizeof(kept), &kept_names, name);
+        if (units[i].own)
+            player_saves_name_note(backed_up, sizeof(backed_up), &backed_up_names, name);
+    }
+    player_saves_name_note_end(kept, sizeof(kept), &kept_names);
+    player_saves_name_note_end(backed_up, sizeof(backed_up), &backed_up_names);
+    size_t used = strlen(error);
+    player_saves_error(error + used, error_size - used,
+                       " " NK_UI_STR(ADAPTER_SAVES_RESTORE_STOPPED_COUNT_FORMAT),
+                       (unsigned long)written, (unsigned long)to_write);
+    used = strlen(error);
+    if (kept_names.count > 0u) {
+        player_saves_error(error + used, error_size - used,
+                           " " NK_UI_STR(ADAPTER_SAVES_RESTORE_STOPPED_KEPT_FORMAT),
+                           NK_MEMSTICK_KEPT_COPIES_NAME, folder, kept);
+        used = strlen(error);
+    }
+    if (backed_up_names.count > 0u) {
+        player_saves_error(error + used, error_size - used,
+                           " " NK_UI_STR(ADAPTER_SAVES_RESTORE_STOPPED_BACKUP_FORMAT), backed_up);
+    }
+}
+
+/* The units a restore put on the stick are the game's: they come from its own backup. One that no
+   rule gives to any library game (a save whose name does not begin with the disc ID, #5918) goes
+   into the game's claims record by its whole name, which the Saves page, the backups and Remove
+   all read. One that a rule gives to another library game stays that game's: a claim would make
+   it a shared one. Those are named in others. The caller holds the stick lock. False when the
+   record could not take one. */
+static bool player_restore_claim(PlayerApp *app, int game_index, const PlayerStick *stick,
+                                 const PlayerRestoreUnit *units, size_t count, char *others,
+                                 size_t others_size, PlayerSavesNamed *others_names) {
+    const GameRecord *game = &app->games[game_index];
+    char file[NK_MAX_PATH];
+    char detail[512] = "";
+    const char *code = NULL;
+    size_t library_count = 0u;
+    PlayerStickLibraryGame *library = player_stick_library_copy(app, &library_count);
+    PlayerStick now = {0};
+    NkMemstickOwnershipResult read = NK_MEMSTICK_OWNERSHIP_IO;
+    NkMemstickClaims claims;
+    NkMemstickClaimsResult result = NK_MEMSTICK_CLAIMS_OK;
+    bool changed = false;
+    int os_error = 0;
+    memset(&claims, 0, sizeof(claims));
+    /* Who has the units now that they are on the stick. */
+    now.paths = stick->paths;
+    if (library) {
+        read = player_stick_read_units(library, library_count, (size_t)game_index, &now, detail,
+                                       sizeof(detail));
+    }
+    free(library);
+    if (read != NK_MEMSTICK_OWNERSHIP_OK) {
+        code = nk_memstick_ownership_result_code(read);
+    } else if (!nk_memstick_claims_file(stick->paths.saves, game->disc_id, file)) {
+        result = NK_MEMSTICK_CLAIMS_INVALID;
+    } else {
+        result = nk_memstick_claims_read_file(file, &claims, detail, sizeof(detail));
+        if (result == NK_MEMSTICK_CLAIMS_ABSENT && nk_memstick_claims_init(&claims, game->disc_id))
+            result = NK_MEMSTICK_CLAIMS_OK;
+    }
+    for (size_t i = 0; !code && i < count; ++i) {
+        const char *path = units[i].stick_path;
+        const char *name = player_restore_unit_name(&units[i]);
+        bool added = false;
+        if (!units[i].written ||
+            player_stick_find(now.units.units, now.units.unit_count, path)) continue;
+        if (!player_stick_find(now.units.unclaimed, now.units.unclaimed_count, path)) {
+            player_saves_name_note(others, others_size, others_names, name);
+            continue;
+        }
+        if (result == NK_MEMSTICK_CLAIMS_OK)
+            result = name != path ? nk_memstick_claims_add_save_folder(&claims, name, &added)
+                                  : nk_memstick_claims_add_path(&claims, path, &added);
+        if (result != NK_MEMSTICK_CLAIMS_OK) code = nk_memstick_claims_result_code(result);
+        changed = changed || added;
+    }
+    player_saves_name_note_end(others, others_size, others_names);
+    if (changed) {
+        result = nk_memstick_claims_write_file(file, &claims, &os_error);
+        if (result != NK_MEMSTICK_CLAIMS_OK) code = nk_memstick_claims_result_code(result);
+    }
+    nk_memstick_claims_free(&claims);
+    nk_memstick_game_units_free(&now.units);
+    if (code) {
+        player_dev_log_add(app, "saves", "%s: the restored saves of %s were not recorded as its own",
+                           code, game->disc_id);
+    }
+    return code == NULL;
+}
+
+/* What a restore that finished can leave in `error`, each sentence once and each list of names
+   full. All of it fits the buffer the Saves page gives (PLAYER_ERROR_DETAILS_MAX), and the page's
+   status has room for that buffer whole (player_ui_nk.c): a list that lost its end named saves
+   the page does not show. */
+#define PLAYER_RESTORE_NAMES_MAX 400u
+#define PLAYER_RESTORE_SKIPPED_FORMAT \
+    "Not restored, because another game uses them or they are shared: %s."
+#define PLAYER_RESTORE_UNCONFIRMED \
+    "The change could not be confirmed on the disk, so keep the saves in Kept copies."
+_Static_assert(sizeof(PLAYER_RESTORE_SKIPPED_FORMAT) + PLAYER_RESTORE_NAMES_MAX +
+               sizeof(PLAYER_RESTORE_UNCONFIRMED) +
+               sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_OTHERS_FORMAT)) + PLAYER_RESTORE_NAMES_MAX +
+               sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_NOT_RECORDED)) <= PLAYER_ERROR_DETAILS_MAX,
+               "a finished restore's sentences fit the buffer the Saves page gives");
 
 /* Restore on a READY stick (player_state.h). Takes the verified reader and closes it. */
 static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_index,
@@ -15548,8 +20736,10 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     size_t capacity = 0u;
     size_t to_write = 0u;
     size_t written = 0u;
-    size_t skipped = 0u;
-    char skipped_note[400] = "";
+    PlayerSavesNamed skipped = {0u, 0u};
+    char skipped_note[PLAYER_RESTORE_NAMES_MAX] = "";
+    char others_note[PLAYER_RESTORE_NAMES_MAX] = "";
+    PlayerSavesNamed others = {0u, 0u};
     char base[NK_MAX_PATH + 96];
     char staging[NK_MAX_PATH + 128];
     char kept_dir[NK_MAX_PATH + 128];
@@ -15604,7 +20794,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         memcpy(units[count].path, unit, strlen(unit) + 1u);
         ++count;
     }
-    /* What each unit meets on the stick: nothing (written), the title's own or an unclaimed unit
+    /* What each unit meets on the stick: nothing (written), a unit only the title uses or an unclaimed one
        (replaced, the old one to Kept copies), or another game's or a shared one (not written). */
     for (size_t i = 0; i < count; ++i) {
         PlayerRestoreUnit *unit = &units[i];
@@ -15624,10 +20814,11 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             continue;
         }
         mine = player_stick_find(stick.units.units, stick.units.unit_count, unit->stick_path);
-        if ((mine && mine->owner == NK_MEMSTICK_OWNER_OWN) ||
+        if ((mine && mine->owner != NK_MEMSTICK_OWNER_SHARED) ||
             (!mine && player_stick_find(stick.units.unclaimed, stick.units.unclaimed_count,
                                         unit->stick_path))) {
             unit->write = unit->replace = true;
+            unit->own = mine != NULL;
             ++to_write;
             continue;
         }
@@ -15639,9 +20830,9 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         }
         player_saves_name_note(skipped_note, sizeof(skipped_note), &skipped, unit->path);
     }
-    player_saves_name_note_end(skipped_note, sizeof(skipped_note), skipped);
+    player_saves_name_note_end(skipped_note, sizeof(skipped_note), &skipped);
     if (to_write == 0u) {
-        if (skipped > 0u) {
+        if (skipped.count > 0u) {
             player_saves_error(error, error_size, "Nothing was restored: every save in the backup "
                                "is another game's or shared with one (%s).", skipped_note);
         } else {
@@ -15654,7 +20845,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     if (stick.units.unit_count > 0u) {
         PlayerSavesResult backed_up =
             player_saves_zip_stick(app, game, &stick, stamp, PLAYER_SAVE_BACKUP_BEFORE_RESTORE,
-                                   NULL, 0u, sub, sizeof(sub));
+                                   NULL, 0u, NULL, sub, sizeof(sub));
         if (backed_up != PLAYER_SAVES_DONE) {
             player_saves_no_backup(backed_up, "restored", sub, error, error_size);
             goto done;
@@ -15667,7 +20858,8 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     if (!player_saves_free_path(staging, sizeof(staging), base, "", 1u, 99u) ||
         !nk_platform_mkdir_p(staging)) {
         player_saves_error(error, error_size, "A folder for the restore could not be made in the "
-                           "saves folder. Nothing was restored.");
+                           "saves folder. Nothing was restored. %s",
+                           player_saves_step_here(PLAYER_SAVES_STEP_WRITE));
         goto done;
     }
     status = nk_zip_reader_extract(reader, staging, &zerr);
@@ -15707,9 +20899,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
               !player_path_parent_folder(aside, parent, sizeof(parent)) ||
               !nk_platform_mkdir_p(parent)))) {
             player_saves_error(error, error_size, "A folder for %s could not be made, so the "
-                               "restore stopped. %lu of its %lu saves were restored before it; "
-                               "your saves from before are the newest backup.", unit->path,
-                               (unsigned long)written, (unsigned long)to_write);
+                               "restore stopped.", unit->path);
             break;
         }
         if (unit->replace) {
@@ -15718,13 +20908,11 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
                                                     sizeof(reason));
                 player_saves_error(error, error_size,
                                    "The save %s could not be moved to Kept copies%s%s, so the "
-                                   "restore stopped; it is as it was. %lu of the backup's %lu "
-                                   "saves were restored before it; your saves from before are "
-                                   "the newest backup.", unit->stick_path, reason[0] ? ": " : "",
-                                   reason, (unsigned long)written, (unsigned long)to_write);
+                                   "restore stopped. It is as it was.", unit->stick_path,
+                                   reason[0] ? ": " : "", reason);
                 break;
             }
-            moved_any = true;
+            moved_any = unit->kept = true;
             if (!player_path_parent_folder(aside, parent, sizeof(parent)) ||
                 !player_saves_sync_dir(parent)) {
                 sync_failed = true;
@@ -15737,26 +20925,27 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             back = !unit->replace || player_saves_rename(aside, to) == 0;
             if (unit->replace && back) player_swap_finish(marker);
             keep_staging = !back;
+            if (back) unit->kept = false;
             if (back) {
                 player_saves_error(error, error_size,
                                    "The save %s could not be put in place%s%s, so the restore "
-                                   "stopped; it is as it was. %lu of the backup's %lu saves were "
-                                   "restored before it; your saves from before are the newest "
-                                   "backup.", unit->stick_path, reason[0] ? ": " : "", reason,
-                                   (unsigned long)written, (unsigned long)to_write);
+                                   "stopped. It is as it was.", unit->stick_path,
+                                   reason[0] ? ": " : "", reason);
             } else {
                 player_saves_error(error, error_size,
                                    "The save %s could not be put in place%s%s, and the save it "
-                                   "replaces could not be moved back: it is in %s, and in the "
-                                   "newest backup. %lu of the backup's %lu saves were restored "
-                                   "before it.", unit->stick_path, reason[0] ? ": " : "", reason,
-                                   aside, (unsigned long)written, (unsigned long)to_write);
+                                   "replaces could not be moved back.", unit->stick_path,
+                                   reason[0] ? ": " : "", reason);
             }
             player_dev_log_add(app, "saves", "restore onto the shared stick stopped at %s (%s)",
                                unit->stick_path, back ? "put back" : "left in Kept copies");
             break;
         }
         ++written;
+        player_refused_unit_settled(app, game->disc_id, unit->stick_path);
+        unit->written = true;
+        if (player_name_begins(unit->stick_path, "PSP/SAVEDATA/"))
+            player_save_refused_settle(app, stick.paths.stick, unit->stick_path + strlen("PSP/SAVEDATA/"));
         if (!player_path_parent_folder(to, parent, sizeof(parent)) ||
             !player_saves_sync_dir(parent)) {
             sync_failed = true;
@@ -15765,20 +20954,38 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     }
     if (!keep_staging) (void)nk_platform_remove_tree(staging, NULL);
     if (kept && kept_size && moved_any) snprintf(kept, kept_size, "%s", kept_dir);
-    if (written < to_write) goto done;
+    const bool claimed = player_restore_claim(app, game_index, &stick, units, count,
+                                              others_note, sizeof(others_note), &others);
+    if (written < to_write) {
+        player_restore_say_where(units, count, written, to_write, kept_dir, error, error_size);
+        if (written > 0u) {
+            app->saves_restore_written = written;
+            app->saves_restore_to_write = to_write;
+        }
+        goto done;
+    }
     if (error && error_size) error[0] = '\0';
-    if (skipped > 0u) {
-        player_saves_error(error, error_size, "Not restored, because another game uses them or "
-                           "they are shared: %s.", skipped_note);
+    if (skipped.count > 0u) {
+        player_saves_error(error, error_size, PLAYER_RESTORE_SKIPPED_FORMAT, skipped_note);
     }
     if (sync_failed && error && error_size) {
         size_t used = strlen(error);
+        player_saves_error(error + used, error_size - used, "%s%s", used ? " " : "",
+                           PLAYER_RESTORE_UNCONFIRMED);
+    }
+    if (others.count > 0u && error && error_size) {
+        size_t used = strlen(error);
         player_saves_error(error + used, error_size - used,
-                           "%sThe change could not be confirmed on the disk, so keep the saves "
-                           "in Kept copies.", used ? " " : "");
+                           "%s" NK_UI_STR(ADAPTER_SAVES_RESTORE_OTHERS_FORMAT),
+                           used ? " " : "", others_note);
+    }
+    if (!claimed && error && error_size) {
+        size_t used = strlen(error);
+        player_saves_error(error + used, error_size - used, "%s%s", used ? " " : "",
+                           NK_UI_STR(ADAPTER_SAVES_RESTORE_NOT_RECORDED));
     }
     player_dev_log_add(app, "saves", "restored %s onto the shared stick: %lu written, %lu not "
-                       "written%s%s", name, (unsigned long)written, (unsigned long)skipped,
+                       "written%s%s", name, (unsigned long)written, (unsigned long)skipped.count,
                        moved_any ? "; the replaced ones are in " : "", moved_any ? kept_dir : "");
     result = PLAYER_SAVES_DONE;
 done:
@@ -15825,7 +21032,8 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     if (!player_stick_resolve(stick.paths.stick, relative, stick_relative, sizeof(stick_relative),
                               &exists, &is_dir)) {
         player_saves_error(error, error_size, "The shared Memory Stick's PSP/SAVEDATA folder could "
-                           "not be read. No save was added.");
+                           "not be read. No save was added. %s",
+                           player_saves_step_here(PLAYER_SAVES_STEP_READ));
         goto done;
     }
     if (exists) {
@@ -15855,12 +21063,13 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
         !player_path_parent_folder(target, savedata, sizeof(savedata)) ||
         !nk_platform_mkdir_p(savedata)) {
         player_saves_error(error, error_size, "The shared Memory Stick's PSP/SAVEDATA folder could "
-                           "not be made. No save was added.");
+                           "not be made. No save was added. %s",
+                           player_saves_step_here(PLAYER_SAVES_STEP_WRITE));
         goto done;
     }
     if (exists &&
         player_saves_zip_stick(app, game, &stick, stamp, PLAYER_SAVE_BACKUP_BEFORE_ADD, NULL, 0u,
-                               sub, sizeof(sub)) == PLAYER_SAVES_FAILED) {
+                               NULL, sub, sizeof(sub)) == PLAYER_SAVES_FAILED) {
         player_saves_error(error, error_size, "Your saves could not be backed up first, so \"%s\" "
                            "was not replaced. %s", name, sub);
         goto done;
@@ -15869,14 +21078,17 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     snprintf(base, sizeof(base), "%s%c.%s-add-%s", stick.paths.saves, sep, name, stamp);
     if (!player_saves_free_path(temp, sizeof(temp), base, "", 1u, 99u) || !nk_platform_mkdir_p(temp)) {
         player_saves_error(error, error_size, "A folder for the copy could not be made in the "
-                           "saves folder. No save was added.");
+                           "saves folder. No save was added. %s",
+                           player_saves_step_here(PLAYER_SAVES_STEP_WRITE));
         goto done;
     }
     memset(&copy, 0, sizeof(copy));
     if (!player_saves_copy_tree(picked, temp, 1u, &copy)) {
         (void)nk_platform_remove_tree(temp, NULL);
-        player_saves_error(error, error_size, "\"%s\" could not be copied: %s No save was added.",
-                           name, copy.problem);
+        player_saves_error(error, error_size,
+                           "\"%s\" could not be copied. No save was added. %s%s%s",
+                           name, player_saves_step_here(copy.step),
+                           copy.step == PLAYER_SAVES_STEP_NONE ? "" : " ", copy.problem);
         goto done;
     }
     aside[0] = '\0';
@@ -15893,8 +21105,8 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
             (void)nk_platform_remove_tree(temp, NULL);
             player_saves_error(error, error_size,
                                "The save \"%s\" already there could not be moved to Kept "
-                               "copies%s%s. Nothing was changed.", name, reason[0] ? ": " : "",
-                               reason);
+                               "copies%s%s. Nothing was changed. %s", name, reason[0] ? ": " : "",
+                               reason, player_saves_step_here(PLAYER_SAVES_STEP_IN_USE));
             goto done;
         }
     }
@@ -15905,10 +21117,11 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
         if (exists && back) player_swap_finish(marker);
         if (back) (void)nk_platform_remove_tree(temp, NULL);
         player_saves_error(error, error_size,
-                           back ? "\"%s\" could not be put in place%s%s. Nothing was changed."
+                           back ? "\"%s\" could not be put in place%s%s. Nothing was changed. %s"
                                 : "\"%s\" could not be put in place%s%s, and the save there "
                                   "could not be moved back: it is in %s.",
-                           name, reason[0] ? ": " : "", reason, aside);
+                           name, reason[0] ? ": " : "", reason,
+                           back ? player_saves_step_here(PLAYER_SAVES_STEP_IN_USE) : aside);
         goto done;
     }
     if (!player_saves_sync_dir(savedata) ||
@@ -15919,6 +21132,7 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
                            exists ? " The save it replaced is in " : "", exists ? aside : "");
     }
     if (exists) player_swap_finish(marker);
+    player_refused_save_settled(app, game->disc_id, name, stick.paths.stick);
     player_dev_log_add(app, "saves", "added save %s to the shared stick from %s (%lu entries, "
                        "%llu bytes)%s%s", name, picked, (unsigned long)copy.entries,
                        (unsigned long long)copy.bytes, exists ? "; the one it replaced is in " : "",
@@ -15966,7 +21180,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     if (!picked_folder || !picked_folder[0] || strlen(picked_folder) >= sizeof(picked) ||
         !nk_platform_dir_exists(picked_folder)) {
         player_saves_error(error, error_size, "The folder you picked could not be read. No "
-                           "save was added.");
+                           "save was added. %s", player_saves_step_here(PLAYER_SAVES_STEP_READ));
         return PLAYER_SAVES_FAILED;
     }
     snprintf(picked, sizeof(picked), "%s", picked_folder);
@@ -16026,7 +21240,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     }
     if (!player_app_save_folder(game, folder, sizeof(folder))) {
         player_saves_error(error, error_size, "The save folder could not be found. No save was "
-                           "added.");
+                           "added. %s", player_saves_step_here(PLAYER_SAVES_STEP_READ));
         return PLAYER_SAVES_FAILED;
     }
     if (player_path_within(picked, folder)) {
@@ -16039,13 +21253,14 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     exists = !nk_platform_path_missing(target);
     if (exists && !replace) return PLAYER_SAVES_EXISTS;
     if (!nk_platform_mkdir_p(savedata)) {
-        player_saves_error(error, error_size, "%s could not be made. No save was added.",
-                           savedata);
+        player_saves_error(error, error_size, "The save folder could not be made. No save was "
+                           "added. %s Folder: %s",
+                           player_saves_step_here(PLAYER_SAVES_STEP_WRITE), savedata);
         return PLAYER_SAVES_FAILED;
     }
     if (exists &&
-        player_saves_zip(app, game, folder, stamp, PLAYER_SAVE_BACKUP_BEFORE_ADD, 1u, NULL, 0, sub,
-                         sizeof(sub)) == PLAYER_SAVES_FAILED) {
+        player_saves_zip(app, game, folder, stamp, PLAYER_SAVE_BACKUP_BEFORE_ADD, 1u, NULL, 0, NULL,
+                         sub, sizeof(sub)) == PLAYER_SAVES_FAILED) {
         player_saves_error(error, error_size,
                            "Your saves could not be backed up first, so \"%s\" was not "
                            "replaced. %s", name, sub);
@@ -16053,15 +21268,18 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     }
     snprintf(base, sizeof(base), "%s%c.%s-add-%s", savedata, sep, name, stamp);
     if (!player_saves_free_path(temp, sizeof(temp), base, "", 1u, 99u) || !nk_platform_mkdir_p(temp)) {
-        player_saves_error(error, error_size, "A folder for the copy could not be made in %s. "
-                           "No save was added.", savedata);
+        player_saves_error(error, error_size, "A folder for the copy could not be made. No save "
+                           "was added. %s Folder: %s",
+                           player_saves_step_here(PLAYER_SAVES_STEP_WRITE), savedata);
         return PLAYER_SAVES_FAILED;
     }
     memset(&copy, 0, sizeof(copy));
     if (!player_saves_copy_tree(picked, temp, 1u, &copy)) {
         (void)nk_platform_remove_tree(temp, NULL);
-        player_saves_error(error, error_size, "\"%s\" could not be copied: %s No save was added.",
-                           name, copy.problem);
+        player_saves_error(error, error_size,
+                           "\"%s\" could not be copied. No save was added. %s%s%s",
+                           name, player_saves_step_here(copy.step),
+                           copy.step == PLAYER_SAVES_STEP_NONE ? "" : " ", copy.problem);
         return PLAYER_SAVES_FAILED;
     }
     old[0] = '\0';
@@ -16075,7 +21293,8 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
             (void)nk_platform_remove_tree(temp, NULL);
             player_saves_error(error, error_size,
                                "The save \"%s\" already there could not be moved aside%s%s. "
-                               "Nothing was changed.", name, reason[0] ? ": " : "", reason);
+                               "Nothing was changed. %s", name, reason[0] ? ": " : "", reason,
+                               player_saves_step_here(PLAYER_SAVES_STEP_IN_USE));
             return PLAYER_SAVES_FAILED;
         }
     }
@@ -16086,10 +21305,11 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
         if (exists && back) player_swap_finish(marker);
         if (back) (void)nk_platform_remove_tree(temp, NULL);
         player_saves_error(error, error_size,
-                           back ? "\"%s\" could not be put in place%s%s. Nothing was changed."
+                           back ? "\"%s\" could not be put in place%s%s. Nothing was changed. %s"
                                 : "\"%s\" could not be put in place%s%s, and the save there "
                                   "could not be moved back: it is in %s.",
-                           name, reason[0] ? ": " : "", reason, old);
+                           name, reason[0] ? ": " : "", reason,
+                           back ? player_saves_step_here(PLAYER_SAVES_STEP_IN_USE) : old);
         return PLAYER_SAVES_FAILED;
     }
     /* The swap on the disk before the copy it replaced goes. */
@@ -16103,6 +21323,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
                            "The old copy of \"%s\" could not be deleted: it is in %s.", name, old);
     }
     if (exists) player_swap_finish(marker);
+    player_refused_save_settled(app, game->disc_id, name, folder);
     player_dev_log_add(app, "saves", "added save %s from %s (%lu entries, %llu bytes)%s", name,
                        picked, (unsigned long)copy.entries, (unsigned long long)copy.bytes,
                        exists ? ", replacing the one there" : "");
@@ -16115,8 +21336,8 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
    lock is held for an old-folder write; true without it when the place is no longer the old
    folder (the action then uses the stick or refuses by its place); false with the refusal in
    error. */
-static bool player_saves_hold_old_folder(NkFileLock *lock, bool *held, const char *tail,
-                                         char *error, size_t error_size) {
+static bool player_saves_hold_old_folder(PlayerApp *log_app, NkFileLock *lock, bool *held,
+                                         const char *tail, char *error, size_t error_size) {
     char saves[NK_MAX_PATH];
     char real[NK_MAX_PATH];
     NkMemstickPaths paths;
@@ -16126,11 +21347,12 @@ static bool player_saves_hold_old_folder(NkFileLock *lock, bool *held, const cha
     if (!nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) ||
         !nk_platform_mkdir_p(saves) || !nk_platform_real_path(saves, real, sizeof(real)) ||
         !nk_memstick_layout_paths(real, &paths)) {
-        player_saves_error(error, error_size, "The save folder could not be found. %s", tail);
+        player_saves_error(error, error_size, "The save folder could not be found. %s %s", tail,
+                           player_saves_step_here(PLAYER_SAVES_STEP_READ));
         return false;
     }
     if (!player_stick_take_lock(&paths, lock, &io)) {
-        player_stick_lock_refusal(io, tail, error, error_size);
+        player_stick_lock_refusal(log_app, io, tail, error, error_size);
         return false;
     }
     *held = true;
@@ -16153,12 +21375,25 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
     bool held = false;
     if (error && error_size) error[0] = '\0';
     if (kept && kept_size) kept[0] = '\0';
-    if (!player_saves_hold_old_folder(&lock, &held, "Nothing was restored.", error, error_size))
+    if (app) app->saves_restore_written = app->saves_restore_to_write = 0u;
+    if (!player_saves_hold_old_folder(app, &lock, &held, "Nothing was restored.", error,
+                                      error_size))
         return PLAYER_SAVES_FAILED;
     PlayerSavesResult result = player_saves_restore_held(app, game_index, backup_path, stamp,
                                                          kept, kept_size, error, error_size);
     if (held) nk_platform_file_lock_release(&lock);
     return result;
+}
+
+void player_app_restore_failed_title(const PlayerApp *app, char *title, size_t title_size) {
+    if (!title || title_size == 0u) return;
+    if (app && app->saves_restore_written > 0u) {
+        (void)snprintf(title, title_size, NK_UI_STR(ADAPTER_SAVES_RESTORE_STOPPED_COUNT_FORMAT),
+                       (unsigned long)app->saves_restore_written,
+                       (unsigned long)app->saves_restore_to_write);
+    } else {
+        (void)snprintf(title, title_size, "%s", NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE));
+    }
 }
 
 PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char *picked_folder,
@@ -16169,7 +21404,7 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
     bool held = false;
     if (error && error_size) error[0] = '\0';
     if (added && added_size) added[0] = '\0';
-    if (!player_saves_hold_old_folder(&lock, &held, "No save was added.", error, error_size))
+    if (!player_saves_hold_old_folder(app, &lock, &held, "No save was added.", error, error_size))
         return PLAYER_SAVES_FAILED;
     PlayerSavesResult result = player_saves_add_held(app, game_index, picked_folder, replace,
                                                      other_name, stamp, added, added_size, error,
@@ -16178,11 +21413,252 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
     return result;
 }
 
+/* ---- Set this save aside (#4850; player_state.h) ---- */
+
+/* Where the refused save `name` is under `root` (a Memory Stick folder), as the disk spells it.
+   *gone when there is nothing of that name; false for that and for anything that is not one
+   plain folder. */
+static bool player_refused_save_find(const char *root, const char *name, char *relative,
+                                     size_t size, bool *gone) {
+    char wanted[NK_SAVEDATA_EVENT_NAME_MAX + 16u];
+    bool exists, is_dir;
+    *gone = false;
+    snprintf(wanted, sizeof(wanted), "PSP/SAVEDATA/%s", name);
+    if (nk_platform_path_missing(root)) {
+        *gone = true;
+        return false;
+    }
+    if (!player_stick_resolve(root, wanted, relative, size, &exists, &is_dir)) return false;
+    *gone = !exists;
+    return exists && is_dir;
+}
+
+/* Only the title's own save or one no game claims: another game reads a shared one. */
+static bool player_refused_save_is_ours(const PlayerStick *stick, const char *relative) {
+    const NkMemstickOwnedUnit *mine =
+        player_stick_find(stick->units.units, stick->units.unit_count, relative);
+    if (mine) return mine->owner == NK_MEMSTICK_OWNER_OWN;
+    return player_stick_find(stick->units.unclaimed, stick->units.unclaimed_count, relative) != NULL;
+}
+
+static const PlayerRefusedSave *player_refused_save_named(const PlayerApp *app,
+                                                          const char *disc_id, const char *name,
+                                                          bool on_stick) {
+    for (size_t i = 0u; name && i < app->refused_save_count; ++i) {
+        const PlayerRefusedSave *save = &app->refused_saves[i];
+        if (save->on_stick == on_stick && nk_ascii_casecmp(save->disc_id, disc_id) == 0 &&
+            strcmp(save->name, name) == 0) return save;
+    }
+    return NULL;
+}
+
+size_t player_app_list_refused_saves(PlayerApp *app, int game_index,
+                                     char (*out)[NK_SAVEDATA_EVENT_NAME_MAX], size_t cap,
+                                     size_t *total) {
+    size_t written = 0u, found = 0u;
+    char root[NK_MAX_PATH], relative[NK_MAX_PATH], error[256];
+    char saves[NK_MAX_PATH], marker[NK_MAX_PATH + 64];
+    PlayerStick stick;
+    if (total) *total = 0u;
+    if (!app || game_index < 0 || game_index >= app->game_count || app->refused_save_count == 0u)
+        return 0u;
+    const GameRecord *game = &app->games[game_index];
+    const PlayerSavesPlace place = player_app_saves_place(NULL);
+    const bool shared = place == PLAYER_SAVES_SHARED_STICK;
+    bool any = false;
+    for (size_t i = 0u; i < app->refused_save_count; ++i) {
+        any = any || (app->refused_saves[i].on_stick == shared &&
+                      nk_ascii_casecmp(app->refused_saves[i].disc_id, game->disc_id) == 0);
+    }
+    if (!any || (!shared && place != PLAYER_SAVES_OLD_FOLDER)) return 0u;
+    if (shared) {
+        if (!player_stick_open(NULL, app, game_index, false, &stick, "", NULL, error,
+                               sizeof(error))) return 0u;
+        memcpy(root, stick.paths.stick, sizeof(root));
+        memcpy(saves, stick.paths.saves, sizeof(saves));
+    } else if (!player_app_save_folder(game, root, sizeof(root)) ||
+               !player_path_parent_folder(root, saves, sizeof(saves))) {
+        return 0u;
+    }
+    /* While a swap waits for its recovery, a save it moved only looks gone. */
+    const bool settled = player_stick_join(saves, PLAYER_SWAP_MARKER, marker, sizeof(marker)) &&
+                         nk_platform_path_missing(marker);
+    for (size_t i = 0u; i < app->refused_save_count;) {
+        const PlayerRefusedSave save = app->refused_saves[i];
+        bool gone = false;
+        if (save.on_stick != shared || nk_ascii_casecmp(save.disc_id, game->disc_id) != 0) {
+            ++i;
+            continue;
+        }
+        const bool there = player_refused_save_find(root, save.name, relative, sizeof(relative),
+                                                    &gone);
+        if (gone && settled) {
+            /* What stands there later is another save. */
+            player_refused_save_settled(app, save.disc_id, save.name, root);
+            continue;
+        }
+        ++i;
+        if (!there || (shared && !player_refused_save_is_ours(&stick, relative))) continue;
+        ++found;
+        if (out && written < cap) memcpy(out[written++], save.name, sizeof(save.name));
+    }
+    if (shared) player_stick_close(&stick);
+    if (total) *total = found;
+    return written;
+}
+
+/* Takes back the empty folders made for a move that did not happen, up to the saves folder. */
+static void player_saves_drop_empty(const char *saves, char *folder) {
+    while (strlen(folder) > strlen(saves) && player_path_within(folder, saves) &&
+           (nk_platform_path_missing(folder) || nk_platform_remove_empty_dir(folder))) {
+        char *cut = strrchr(folder, nk_platform_path_separator());
+        if (!cut) return;
+        *cut = '\0';
+    }
+}
+
+/* Moves <root>/<relative> whole to <base>/<relative>, or <base>-2 and on when that is taken, by
+   one rename under the swap record: until the record is gone, a stop leaves a save that the next
+   recovery puts back. The caller holds the stick's lock. */
+static bool player_saves_move_aside(const char *saves, bool shared, const char *root,
+                                    const char *relative, const char *base, const char *name,
+                                    char *kept, size_t kept_size, char *error,
+                                    size_t error_size) {
+    char live[NK_MAX_PATH * 2], aside[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+    char live_parent[NK_MAX_PATH * 2], made[NK_MAX_PATH * 2], up[NK_MAX_PATH * 2];
+    char folder[NK_MAX_PATH + 128], marker[NK_MAX_PATH + 64];
+    char reason[160] = "";
+    bool ready = player_saves_free_path(folder, sizeof(folder), base, "", 1u, 99u) &&
+                 player_stick_join(root, relative, live, sizeof(live)) &&
+                 player_stick_join(folder, relative, aside, sizeof(aside)) &&
+                 player_path_parent_folder(live, live_parent, sizeof(live_parent)) &&
+                 player_path_parent_folder(aside, parent, sizeof(parent));
+    if (!ready) {
+        player_saves_error(error, error_size, "There is no free name to keep \"%s\" under. "
+                           "Nothing was changed.", name);
+        return false;
+    }
+    memcpy(made, parent, sizeof(made));
+    ready = nk_platform_mkdir_p(parent);
+    /* The new folders' own names reach the disk before the save's only copy goes into them. */
+    memcpy(up, parent, sizeof(up));
+    while (ready) {
+        char *cut = strrchr(up, nk_platform_path_separator());
+        if (cut) *cut = '\0';
+        if (!cut || strlen(up) <= strlen(saves)) break;
+        ready = player_saves_sync_dir(up);
+    }
+    if (!ready || !player_swap_begin(saves, shared, live, aside, marker, sizeof(marker))) {
+        (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason, sizeof(reason));
+        player_saves_drop_empty(saves, made);
+        player_saves_error(error, error_size, "\"%s\" could not be moved%s%s. Nothing was "
+                           "changed.", name, reason[0] ? ": " : "", reason);
+        return false;
+    }
+    const bool synced = player_saves_sync_dir(parent) && player_saves_sync_dir(live_parent);
+    player_swap_finish(marker);
+    if (!nk_platform_path_missing(marker)) {
+        /* With its record left, the next recovery would undo the move: undo it now, and say so. */
+        const bool back = player_saves_rename(aside, live) == 0;
+        if (back) player_saves_drop_empty(saves, made);
+        player_saves_error(error, error_size,
+                           back ? "The move of \"%s\" could not be finished, so it was put back."
+                                : "The move of \"%s\" could not be finished. Nakagawa puts it "
+                                  "back the next time it opens your saves.", name);
+        return false;
+    }
+    if (!player_saves_sync_dir(saves) || !synced)
+        player_saves_error(error, error_size, "The change could not be confirmed on the disk.");
+    if (kept && kept_size) snprintf(kept, kept_size, "%s", aside);
+    return true;
+}
+
+PlayerSavesResult player_app_set_save_aside(PlayerApp *app, int game_index, const char *name,
+                                            const char *stamp, char *kept, size_t kept_size,
+                                            char *error, size_t error_size) {
+    static const char tail[] = "The save was not set aside.";
+    char root[NK_MAX_PATH], saves[NK_MAX_PATH], relative[NK_MAX_PATH], base[NK_MAX_PATH + 96];
+    char save[NK_SAVEDATA_EVENT_NAME_MAX];
+    const char *blocker = player_app_saves_blocker(app, game_index);
+    const char *code = NULL;
+    PlayerStick stick;
+    NkFileLock lock;
+    bool held = false, gone = false, done = false;
+    if (error && error_size) error[0] = '\0';
+    if (kept && kept_size) kept[0] = '\0';
+    if (blocker) {
+        player_saves_error(error, error_size, "%s %s", blocker, tail);
+        return PLAYER_SAVES_FAILED;
+    }
+    if (!name || !player_saves_stamp_ok(stamp)) {
+        player_saves_error(error, error_size, "%s", tail);
+        return PLAYER_SAVES_FAILED;
+    }
+    if (!player_saves_hold_old_folder(app, &lock, &held, tail, error, error_size))
+        return PLAYER_SAVES_FAILED;
+    const GameRecord *game = &app->games[game_index];
+    const char sep = nk_platform_path_separator();
+    const PlayerSavesPlace place = player_app_saves_place(&code);
+    const bool shared = place == PLAYER_SAVES_SHARED_STICK;
+    if (!shared && !held) {
+        player_saves_place_refusal(place, code, tail, error, error_size);
+        return PLAYER_SAVES_FAILED;
+    }
+    if (shared && !player_stick_open(app, app, game_index, true, &stick, tail, NULL, error,
+                                     error_size)) return PLAYER_SAVES_FAILED;
+    const PlayerRefusedSave *refused = player_refused_save_named(app, game->disc_id, name, shared);
+    if (!refused) {
+        player_saves_error(error, error_size, "\"%s\" is not a save this game could not use the "
+                           "last time it ran. %s", name, tail);
+        goto out;
+    }
+    memcpy(save, refused->name, sizeof(save));
+    int n;
+    if (shared) {
+        memcpy(root, stick.paths.stick, sizeof(root));
+        memcpy(saves, stick.paths.saves, sizeof(saves));
+        n = snprintf(base, sizeof(base), "%s%c%s" PLAYER_SET_ASIDE "%s", stick.paths.kept_copies,
+                     sep, game->disc_id, stamp);
+    } else if (player_app_save_folder(game, root, sizeof(root)) &&
+               player_path_parent_folder(root, saves, sizeof(saves))) {
+        n = snprintf(base, sizeof(base), "%s" PLAYER_SET_ASIDE "%s", root, stamp);
+    } else {
+        n = -1;
+    }
+    if (n <= 0 || (size_t)n >= sizeof(base)) {
+        player_saves_error(error, error_size, "The save folder could not be found. %s", tail);
+        goto out;
+    }
+    if (!player_refused_save_find(root, save, relative, sizeof(relative), &gone)) {
+        player_saves_error(error, error_size,
+                           gone ? "\"%s\" is no longer there. Nothing was changed."
+                                : "\"%s\" could not be read. Nothing was changed.", save);
+        if (gone) player_refused_save_settled(app, game->disc_id, save, root);
+        goto out;
+    }
+    if (shared && !player_refused_save_is_ours(&stick, relative)) {
+        player_saves_error(error, error_size, "Another game uses \"%s\" too. %s", save, tail);
+        goto out;
+    }
+    done = player_saves_move_aside(saves, shared, root, relative, base, save, kept, kept_size,
+                                   error, error_size);
+    if (done) {
+        player_refused_save_settled(app, game->disc_id, save, root);
+        player_dev_log_add(app, "saves", "set the refused save %s of %s aside", save,
+                           game->disc_id);
+    }
+out:
+    if (shared) player_stick_close(&stick);
+    if (held) nk_platform_file_lock_release(&lock);
+    return done ? PLAYER_SAVES_DONE : PLAYER_SAVES_FAILED;
+}
+
 void player_app_clear_shared_library_cache(PlayerApp *app) {
     if (!app) return;
     app->settings_result[0] = '\0';
-    if (app->build_session.is_building) {
-        snprintf(app->settings_result, sizeof(app->settings_result),
+    if (package_builder_is_alive(&app->build_session)) {
+        const char *stopping = player_app_build_stopping_text(app);
+        snprintf(app->settings_result, sizeof(app->settings_result), "%s", stopping ? stopping :
                  "A package is building. Clear the shared library cache when it finishes.");
         return;
     }
@@ -16231,32 +21707,209 @@ void player_app_toggle_download_cover_art(PlayerApp *app) {
     maybe_persist_settings(app);
 }
 
-void player_app_refresh_cover_art_cache(PlayerApp *app) {
-    char data_root[NK_MAX_PATH];
-    char code[48];
+void player_app_cheat_db_replaced(PlayerApp *app, bool downloaded) {
+    if (!app || app->settings.cheat_db_downloaded == downloaded) return;
+    app->settings.cheat_db_downloaded = downloaded;
+    maybe_persist_settings(app);
+}
+
+/* The user turned the feature on, whether or not Go offline holds it. */
+static bool player_online_check_chosen(const PlayerApp *app, PlayerOnlineCheckFeature feature) {
+    if (!app) return false;
+    switch (feature) {
+        case PLAYER_ONLINE_CHECK_ONLINE_PLAY: return player_app_online_play_consented(&app->settings);
+        case PLAYER_ONLINE_CHECK_COVER_ART: return app->settings.download_cover_art;
+        case PLAYER_ONLINE_CHECK_CHEAT_DB:
+            return app->settings.cheats && app->settings.cheat_db_downloaded &&
+                   app->cheat_db.installed[0] != '\0';
+        case PLAYER_ONLINE_CHECK_ACHIEVEMENTS: return app->settings.achievements_enabled;
+        case PLAYER_ONLINE_CHECK_NEWS: return app->settings.online_news;
+        case PLAYER_ONLINE_CHECK_UPDATES: return app->settings.check_updates_at_start;
+        case PLAYER_ONLINE_CHECK_COUNT: break;
+    }
+    return false;
+}
+
+bool player_app_online_check_on(const PlayerApp *app, PlayerOnlineCheckFeature feature) {
+    return !nk_offline() && player_online_check_chosen(app, feature);
+}
+
+PlayerOnlineCheckState player_app_online_check_off(const PlayerApp *app,
+                                                   PlayerOnlineCheckFeature feature) {
+    if (player_online_check_chosen(app, feature)) return PLAYER_ONLINE_CHECK_OFFLINE;
+    return app && feature == PLAYER_ONLINE_CHECK_CHEAT_DB && app->settings.cheats
+               ? PLAYER_ONLINE_CHECK_NO_DATABASE : PLAYER_ONLINE_CHECK_OFF;
+}
+
+void player_app_online_check_reset(PlayerApp *app) {
     if (!app) return;
-    app->settings_result[0] = '\0';
-    if (!nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
-        snprintf(app->settings_result, sizeof(app->settings_result),
-                 "Nakagawa's data folder isn't available. No cover art was removed.");
-        return;
+    for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+        PlayerOnlineCheckLine *line = &app->online_check.lines[i];
+        line->state = player_app_online_check_on(app, (PlayerOnlineCheckFeature)i)
+                          ? PLAYER_ONLINE_CHECK_READY
+                          : player_app_online_check_off(app, (PlayerOnlineCheckFeature)i);
+        line->detail[0] = '\0';
     }
-    /* A failed removal may have cleared part of the folder. */
-    player_app_request_storage_sizes(app, false, true);
-    if (!nk_cover_art_clear_cache(data_root, code, sizeof(code),
-                                  app->settings_result, sizeof(app->settings_result))) {
-        return;
+}
+
+const char *player_online_check_name(PlayerOnlineCheckFeature feature) {
+    switch (feature) {
+        case PLAYER_ONLINE_CHECK_ONLINE_PLAY: return NK_UI_STR(SETTINGS_ONLINE_PLAY);
+        case PLAYER_ONLINE_CHECK_COVER_ART: return NK_UI_STR(SETTINGS_ONLINE_CHECK_COVER_ART);
+        case PLAYER_ONLINE_CHECK_CHEAT_DB: return NK_UI_STR(SETTINGS_CHEAT_DB);
+        case PLAYER_ONLINE_CHECK_ACHIEVEMENTS: return NK_UI_STR(SETTINGS_ACHIEVEMENTS);
+        case PLAYER_ONLINE_CHECK_NEWS: return NK_UI_STR(SETTINGS_ONLINE_CHECK_NEWS);
+        case PLAYER_ONLINE_CHECK_UPDATES: return NK_UI_STR(SETTINGS_ONLINE_CHECK_UPDATES);
+        case PLAYER_ONLINE_CHECK_COUNT: break;
     }
-    memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
-    nk_cover_art_misses_clear(&app->cover_art_misses);
-    app->cover_art_generation++;
-    nk_cover_art_format_size(0u, app->cover_art_cache_size_label,
-                             sizeof(app->cover_art_cache_size_label));
+    return "";
+}
+
+const char *player_online_check_text(PlayerOnlineCheckFeature feature,
+                                     PlayerOnlineCheckState state) {
+    const bool play = feature == PLAYER_ONLINE_CHECK_ONLINE_PLAY;
+    switch (state) {
+        case PLAYER_ONLINE_CHECK_OFF:
+            return feature == PLAYER_ONLINE_CHECK_CHEAT_DB
+                       ? NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF_CHEATS)
+                   : feature == PLAYER_ONLINE_CHECK_UPDATES
+                       ? NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF_UPDATES)
+                       : NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF);
+        case PLAYER_ONLINE_CHECK_OFFLINE: return NK_UI_STR(SHARED_OFFLINE);
+        case PLAYER_ONLINE_CHECK_NO_DATABASE:
+            return NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF_DATABASE);
+        case PLAYER_ONLINE_CHECK_READY: return NK_UI_STR(SETTINGS_ONLINE_CHECK_READY);
+        case PLAYER_ONLINE_CHECK_RUNNING: return NK_UI_STR(SETTINGS_ONLINE_CHECK_RUNNING);
+        case PLAYER_ONLINE_CHECK_OK:
+            return play || feature == PLAYER_ONLINE_CHECK_ACHIEVEMENTS
+                       ? NK_UI_STR(SETTINGS_ONLINE_CHECK_CONNECTED)
+                       : NK_UI_STR(SETTINGS_ONLINE_CHECK_WORKING);
+        case PLAYER_ONLINE_CHECK_NOT_SIGNED_IN:
+            return NK_UI_STR(SETTINGS_ONLINE_CHECK_NOT_SIGNED_IN);
+        case PLAYER_ONLINE_CHECK_UNAVAILABLE: return NK_UI_STR(SETTINGS_ONLINE_CHECK_UNAVAILABLE);
+        case PLAYER_ONLINE_CHECK_NO_CLIENT: return NK_UI_STR(SETTINGS_ONLINE_CHECK_NO_CLIENT);
+        case PLAYER_ONLINE_CHECK_LOCAL_CURL: return NK_UI_STR(SETTINGS_ONLINE_CHECK_LOCAL_CURL);
+        case PLAYER_ONLINE_CHECK_NOT_REACHED:
+            return play ? NK_UI_STR(SETTINGS_ONLINE_CHECK_RELAY_NOT_REACHED)
+                        : NK_UI_STR(SETTINGS_ONLINE_CHECK_NOT_REACHED);
+        case PLAYER_ONLINE_CHECK_BAD_ANSWER: return NK_UI_STR(SETTINGS_ONLINE_CHECK_BAD_ANSWER);
+        case PLAYER_ONLINE_CHECK_TIMED_OUT: return NK_UI_STR(SETTINGS_ONLINE_CHECK_TIMED_OUT);
+        case PLAYER_ONLINE_CHECK_CANCELLED: return NK_UI_STR(SETTINGS_ONLINE_CHECK_CANCELLED);
+        case PLAYER_ONLINE_CHECK_NOT_STARTED: return NK_UI_STR(SETTINGS_ONLINE_CHECK_NOT_STARTED);
+    }
+    return "";
+}
+
+void player_app_refresh_cover_art(PlayerApp *app) {
+    char data_root[NK_MAX_PATH];
+    if (!app) return;
+    app->cover_art_refresh.active = false;
+    app->cover_art_refresh.result[0] = '\0';
+    const char *refused = NULL;
+    if (!app->cover_art_available) {
+        refused = NK_UI_STR(SETTINGS_COVER_ART_STORED_ON);
+    } else if (nk_offline()) {
+        refused = NK_UI_STR(SHARED_OFFLINE_REASON);
+    } else if (!app->settings.download_cover_art) {
+        refused = "Turn on Download cover art in Online and developer first.";
+    } else if (!player_app_cover_downloads_on(app)) {
+        /* Performance mode downloads no covers (#5339), so a refresh would ask for none. */
+        refused = NK_UI_STR(SETTINGS_PERFORMANCE_HELD_SENTENCE);
+    } else if (!nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
+        refused = "Nakagawa's data folder isn't available. No covers were changed.";
+    }
     snprintf(app->settings_result, sizeof(app->settings_result), "%s",
-             player_app_cover_downloads_on(app)
-                 ? "Cover art cache cleared. Covers for every verified disc download again now."
-                 : "Cover art cache cleared.");
-    player_dev_log_add(app, "settings", "cover art cache cleared");
+             refused ? refused : k_cover_art_refreshing);
+    if (refused) return;
+    /* A cover that is shown stays shown; every other disc is looked at again. */
+    for (int g = 0; g < app->game_count; g++) {
+        if (app->cover_art_state[g] != PLAYER_COVER_CACHED) {
+            app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
+        }
+    }
+    nk_cover_art_misses_clear(&app->cover_art_misses);
+    memset(&app->cover_art_refresh, 0, sizeof(app->cover_art_refresh));
+    app->cover_art_refresh.active = true;
+    app->cover_art_generation++;
+    player_dev_log_add(app, "covers", "refresh started");
+}
+
+bool player_app_cover_art_refresh_due(const PlayerApp *app, const char *sha1) {
+    return app && app->cover_art_refresh.active &&
+           !nk_cover_art_misses_contains(&app->cover_art_refresh.done, sha1);
+}
+
+void player_app_cover_art_result(PlayerApp *app, const char *sha1, NkCoverArtStatus status,
+                                 bool had_picture) {
+    if (!app || !sha1) return;
+    const bool there = had_picture || status == NK_COVER_ART_OK ||
+                       status == NK_COVER_ART_UNCHANGED || status == NK_COVER_ART_OWN_PICTURE;
+    const bool cancelled = status == NK_COVER_ART_CANCELLED;
+    const char *disc_id = "";
+    /* Linux found no libcurl it can use: nothing is asked for again this session. */
+    if (status == NK_COVER_ART_UNSUPPORTED) app->cover_art_available = false;
+    for (int g = 0; g < app->game_count; g++) {
+        if (strcmp(app->games[g].content_sha1, sha1) != 0) continue;
+        disc_id = app->games[g].disc_id;
+        if (there && !cancelled) {
+            app->cover_art_state[g] = PLAYER_COVER_CACHED;
+        } else if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
+            app->cover_art_state[g] = cancelled ? PLAYER_COVER_UNCHECKED
+                                                : PLAYER_COVER_UNAVAILABLE;
+        }
+    }
+    if (cancelled) return;
+    /* Not requested again this session (a library sync resets cover_art_state); Refresh
+       forgets it. */
+    if (!there) (void)nk_cover_art_misses_add(&app->cover_art_misses, sha1);
+    player_dev_log_add(app, "covers", "%s: %s%s", disc_id, nk_cover_art_status_name(status),
+                       had_picture && status != NK_COVER_ART_OK ? ", the old cover stays" : "");
+    if (!player_app_cover_art_refresh_due(app, sha1)) return;
+    PlayerCoverArtRefresh *refresh = &app->cover_art_refresh;
+    if (!nk_cover_art_misses_add(&refresh->done, sha1)) return;
+    switch (status) {
+        case NK_COVER_ART_OK: refresh->updated++; break;
+        case NK_COVER_ART_UNCHANGED: refresh->unchanged++; break;
+        case NK_COVER_ART_OWN_PICTURE: refresh->kept++; break;
+        case NK_COVER_ART_NO_MATCH:
+        case NK_COVER_ART_NOT_FOUND: refresh->missing++; break;
+        case NK_COVER_ART_UNREACHABLE: refresh->unreachable++; break;
+        default: refresh->failed++; break;
+    }
+}
+
+void player_app_finish_cover_art_refresh(PlayerApp *app) {
+    if (!app || !app->cover_art_refresh.active) return;
+    PlayerCoverArtRefresh *refresh = &app->cover_art_refresh;
+    const int failed = refresh->unreachable + refresh->failed;
+    char *out = refresh->result;
+    const size_t cap = sizeof(refresh->result);
+    refresh->active = false;
+    if (!app->cover_art_available) {
+        snprintf(out, cap, "%s", NK_UI_STR(SETTINGS_COVER_ART_STORED_ON));
+    } else if (failed > 0 && refresh->updated > 0) {
+        snprintf(out, cap, "%d cover%s updated. %d couldn't be downloaded. Try again later.",
+                 refresh->updated, refresh->updated == 1 ? "" : "s", failed);
+    } else if (failed > 0 && refresh->unchanged + refresh->kept + refresh->missing > 0) {
+        snprintf(out, cap, "%d cover%s couldn't be downloaded. Try again later.", failed,
+                 failed == 1 ? "" : "s");
+    } else if (failed > 0) {
+        snprintf(out, cap, "Couldn't download covers. Nothing was removed. %s",
+                 refresh->unreachable == failed
+                     ? "Check your internet connection, then try again." : "Try again later.");
+    } else if (refresh->updated > 0) {
+        snprintf(out, cap, "%d cover%s updated.", refresh->updated,
+                 refresh->updated == 1 ? "" : "s");
+    } else if (refresh->unchanged > 0) {
+        snprintf(out, cap, "Your covers are up to date.");
+    } else {
+        snprintf(out, cap, "No new covers found.");
+    }
+    player_dev_log_add(app, "covers",
+                       "refresh ended: %d updated, %d the same, %d your own, %d not at the source, "
+                       "%d out of reach, %d failed", refresh->updated, refresh->unchanged,
+                       refresh->kept, refresh->missing, refresh->unreachable, refresh->failed);
+    if (app->active_view == VIEW_BUILD_CACHE) player_app_show_cover_art_refresh(app);
 }
 
 void player_app_set_build_error(
@@ -16352,6 +22005,17 @@ void player_app_set_build_error(
     }
 }
 
+void player_app_set_build_refusal(PlayerApp *app, const GameRecord *game, bool retry,
+                                  const char *reason) {
+    if (!app) return;
+    player_app_set_build_error(app, "preflight", reason, "");
+    snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
+             game ? game->disc_id : "");
+    snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
+             game ? game->iso_path : "");
+    app->last_error.retry = game && retry ? PLAYER_ERROR_RETRY_BUILD : PLAYER_ERROR_RETRY_NONE;
+}
+
 void player_app_set_package_revalidation_error(PlayerApp *app, const char *reason,
                                                const char *log_file_path) {
     if (!app) return;
@@ -16393,6 +22057,12 @@ bool player_app_apply_build_outcome(PlayerApp *app) {
         session->session_generation == app->build_outcome_handled_generation) {
         return false;
     }
+    /* A build from a game's page that failed has its own card. It waits while another card
+       is open, whose Restart game, Play anyway or Try again it would take away: nothing is
+       consumed, and it comes when that card is closed. The queue's build makes no card. */
+    if (session->is_failed && app->active_view == VIEW_ERROR &&
+        !player_app_build_session_is_prerequisite_fetch(app) &&
+        !player_app_rebuild_queue_owns_build(app)) return false;
     app->build_outcome_handled_generation = session->session_generation;
     /* The prerequisite fetcher reuses the session; its own card already
        reported the outcome. */
@@ -16476,8 +22146,7 @@ void player_app_start_setup_wizard(PlayerApp *app) {
     app->active_view = VIEW_SETUP_WIZARD;
 }
 
-void player_app_wizard_next(PlayerApp *app) {
-    if (!app) return;
+static void player_app_wizard_step_forward(PlayerApp *app) {
     switch (app->wizard.step) {
         case WIZARD_STEP_WELCOME:
             app->wizard.step = WIZARD_STEP_ONLINE_OPTIONS;
@@ -16533,6 +22202,17 @@ void player_app_wizard_next(PlayerApp *app) {
     }
 }
 
+void player_app_wizard_next(PlayerApp *app) {
+    if (!app) return;
+    const PlayerView view = app->active_view;
+    const WizardStep step = app->wizard.step;
+    player_app_wizard_step_forward(app);
+    /* On to another step: the player's own move, as back is. */
+    if (view == VIEW_SETUP_WIZARD && (app->wizard.step != step || app->active_view != view)) {
+        app->content_flow_serial++;
+    }
+}
+
 void player_app_wizard_begin_extraction(PlayerApp *app) {
     if (!app) return;
     app->wizard.iso_selected = true;
@@ -16554,20 +22234,82 @@ void player_app_wizard_begin_extraction(PlayerApp *app) {
 
 bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
                                      WizardStep step, unsigned serial) {
-    return app->content_flow_serial == serial && app->active_view == view &&
+    const bool same_view = app->active_view == view ||
+                           (player_view_shows_library(view) &&
+                            player_view_shows_library(app->active_view));
+    return app->content_flow_serial == serial && same_view &&
            (view != VIEW_SETUP_WIZARD || app->wizard.step == step);
+}
+
+static bool player_pick_page_shows(const PlayerApp *app, const PlayerPickTicket *ticket) {
+    return player_app_content_flow_current(app, (PlayerView)ticket->view,
+                                           (WizardStep)ticket->wizard_step, ticket->flow_serial);
+}
+
+PlayerImportPlace player_app_content_import_place(const PlayerApp *app, PlayerView view,
+                                                  WizardStep step, unsigned serial) {
+    const bool current = player_app_content_flow_current(app, view, step, serial);
+    if (view == VIEW_SETUP_WIZARD && !current) return PLAYER_IMPORT_LEFT;
+    return player_app_card_may_open(app) &&
+           (current || player_view_shows_library(app->active_view)) ? PLAYER_IMPORT_OPENS
+                                                                    : PLAYER_IMPORT_WAITS;
+}
+
+bool player_app_card_may_open(const PlayerApp *app) {
+    if (app->wizard.is_extracting || app->psn_conversion_active || app->add_build_ask.visible)
+        return false;
+    switch (app->active_view) {
+        case VIEW_ERROR:
+        case VIEW_INSPECTING:
+        case VIEW_BUILDING_PACKAGE:
+        case VIEW_PREREQ_CONSENT:
+        case VIEW_PREREQ_PROGRESS:
+        case VIEW_CONFIRM_REMOVE_TOOLS:
+        case VIEW_CONFIRM_FACTORY_RESET:
+        case VIEW_ONLINE_PLAY_CARD:
+        case VIEW_ACHIEVEMENTS_CARD:
+        case VIEW_ACHIEVEMENTS_SIGN_IN:
+        case VIEW_CHEAT_DB_CONFIRM:
+        case VIEW_CHEAT_DB_BUSY:
+            return false;
+        default:
+            return true;
+    }
+}
+
+bool player_app_failure_may_open(const PlayerApp *app) {
+    return player_app_card_may_open(app) && !app->pending_content_import &&
+           app->active_view != VIEW_SUPPORTED_TITLE &&
+           app->active_view != VIEW_EXPERIMENTAL_TITLE &&
+           app->active_view != VIEW_UNSUPPORTED_TITLE;
 }
 
 unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial) {
     if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return 0u;
     if (++app->pick_serial == 0u) ++app->pick_serial;
+    app->pick_ticket[kind].serial = app->pick_serial;
+    player_app_pick_ask_again(app, kind, nav_serial);
+    return app->pick_serial;
+}
+
+void player_app_pick_ask_again(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial) {
     PlayerPickTicket *ticket = &app->pick_ticket[kind];
-    ticket->serial = app->pick_serial;
     ticket->view = (int)app->active_view;
     ticket->wizard_step = (int)app->wizard.step;
     ticket->flow_serial = app->content_flow_serial;
     ticket->nav_serial = nav_serial;
-    return ticket->serial;
+    ticket->held = false;
+    return;
+}
+
+bool player_app_pick_waits(const PlayerApp *app, PlayerPickKind kind) {
+    if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return false;
+    const PlayerPickTicket *ticket = &app->pick_ticket[kind];
+    if (ticket->serial == 0u || ticket->flow_serial != app->content_flow_serial) return false;
+    if (ticket->held) return false;
+    if (app->active_view == VIEW_ERROR) return true;
+    return !player_pick_page_shows(app, ticket) && !player_view_shows_library(app->active_view) &&
+           app->active_view != VIEW_SETUP_WIZARD;
 }
 
 bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
@@ -16577,10 +22319,17 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
     const char *why = NULL;
     if (serial == 0u || serial != ticket->serial) {
         why = "a newer request replaced it";
-    } else if (!player_app_content_flow_current(app, (PlayerView)ticket->view,
-                                                (WizardStep)ticket->wizard_step,
-                                                ticket->flow_serial) ||
-               nav_serial != ticket->nav_serial) {
+    } else if (ticket->held) {
+        /* Accepted when it came (player_app_pick_hold): the page is not asked again. */
+        ticket->serial = 0u;
+        ticket->held = false;
+        return true;
+    } else if (nav_serial != ticket->nav_serial ||
+               (!player_pick_page_shows(app, ticket) &&
+                /* The launcher took the player from the page that asked to the library, where
+                   every answer has its place too. */
+                !(ticket->flow_serial == app->content_flow_serial &&
+                  player_view_shows_library(app->active_view)))) {
         why = "the screen that asked for it was left";
         ticket->serial = 0u;
     } else {
@@ -16591,12 +22340,30 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
     return false;
 }
 
+bool player_app_pick_hold(PlayerApp *app, PlayerPickKind kind, unsigned serial,
+                          unsigned nav_serial) {
+    if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return false;
+    PlayerPickTicket *ticket = &app->pick_ticket[kind];
+    if (ticket->held && serial != 0u && serial == ticket->serial) return true;
+    if (!player_app_pick_accept(app, kind, serial, nav_serial)) return false;
+    ticket->serial = serial;
+    ticket->held = true;
+    return true;
+}
+
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why) {
     const char *name = kind == PLAYER_PICK_APK ? "APK file"
-                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file" : "disc";
+                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file"
+                       : kind == PLAYER_PICK_INPUT_FILES ? "program file"
+                       : kind == PLAYER_PICK_FONTS ? "font"
+                       : kind == PLAYER_PICK_SAVE ? "save" : "disc";
     fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
             why);
     if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);
+}
+
+void player_app_note_disc_not_opened(PlayerApp *app) {
+    if (app) player_app_note_cancel(app, NK_UI_STR(LIBRARY_DISC_PICK_LEFT));
 }
 
 void player_app_disc_picker_failed(PlayerApp *app, const char *reason) {
@@ -16609,13 +22376,52 @@ void player_app_disc_picker_failed(PlayerApp *app, const char *reason) {
                                                                      : app->active_view);
 }
 
+void player_app_font_picker_failed(PlayerApp *app, const char *reason) {
+    if (!app) return;
+    const char *why = reason && reason[0] ? reason : "The system gave no reason.";
+    fprintf(stderr, "[PLAYER] FONT_PICKER_FAILED: the file picker could not open: %s\n", why);
+    player_app_set_error_with_details(app, "FONT_PICKER_FAILED", NK_UI_STR(FONT_PICKER_FAILED_TITLE),
+                                      NK_UI_STR(FONT_PICKER_FAILED_BODY), why, "Back",
+                                      app->active_view == VIEW_ERROR ? VIEW_LIBRARY
+                                                                     : app->active_view);
+}
+
+void player_app_save_copy_failed(PlayerApp *app, const char *check) {
+    static const struct { const char *check; const char *message; } reasons[] = {
+        {"folder-name", NK_UI_STR(ERROR_SAVE_FOLDER)},
+        {"param-sfo", NK_UI_STR(ERROR_SAVE_NO_PARAM_SFO)},
+        {"too-large", NK_UI_STR(ERROR_SAVE_TOO_LARGE)},
+        {"file-name", NK_UI_STR(ERROR_SAVE_FILE_NAME)},
+        {"changed", NK_UI_STR(ERROR_SAVE_CHANGED)},
+        {"storage", NK_UI_STR(ERROR_SAVE_NO_ROOM)},
+        {"busy", NK_UI_STR(ERROR_SAVE_BUSY)},
+    };
+    const char *message = NK_UI_STR(ERROR_SAVE_UNREADABLE);
+    const char *known = "read";
+    char details[64];
+    if (!app) return;
+    for (size_t i = 0; check && i < sizeof(reasons) / sizeof(reasons[0]); ++i) {
+        if (strcmp(check, reasons[i].check) == 0) {
+            message = reasons[i].message;
+            known = reasons[i].check;
+        }
+    }
+    snprintf(details, sizeof(details), "Failed check: %s.", known);
+    player_app_set_error_with_details(app, "SAVES_ADD_FAILED", NK_UI_STR(ERROR_SAVE_NOT_ADDED),
+                                      message, details, "Back",
+                                      app->active_view == VIEW_ERROR ? VIEW_LIBRARY
+                                                                     : app->active_view);
+}
+
 bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial) {
     const bool dropped = reply->state != PLAYER_PICK_REPLY_NONE;
     reply->latest = serial;
+    reply->open = true;
     reply->serial = 0u;
     reply->state = PLAYER_PICK_REPLY_NONE;
     reply->path[0] = '\0';
     reply->error[0] = '\0';
+    player_font_pick_free(player_pick_reply_take_files(reply));
     return dropped;
 }
 
@@ -16638,6 +22444,7 @@ PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *se
                                             char *text, size_t text_size) {
     PlayerPickReplyState state = reply->state;
     if (state == PLAYER_PICK_REPLY_NONE) return state;
+    reply->open = false;
     if (serial) *serial = reply->serial;
     if (text && text_size) {
         snprintf(text, text_size, "%s",
@@ -16647,12 +22454,44 @@ PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *se
     return state;
 }
 
+bool player_pick_reply_put_files(PlayerPickReply *reply, unsigned serial, PlayerFontPick *files) {
+    if (!player_pick_reply_put(reply, serial, PLAYER_PICK_REPLY_PICKED, NULL)) return false;
+    player_font_pick_free(reply->files);
+    reply->files = files;
+    return true;
+}
+
+PlayerFontPick *player_pick_reply_take_files(PlayerPickReply *reply) {
+    PlayerFontPick *files = reply->files;
+    reply->files = NULL;
+    return files;
+}
+
 bool player_app_android_file_ask(PlayerApp *app, int index) {
     if (!app || app->android_file.busy || index < 0 || index >= app->game_count) return false;
     const char *disc_id = app->games[index].disc_id;
     if (!disc_id[0]) return false;
     snprintf(app->android_file.disc_id, sizeof(app->android_file.disc_id), "%s", disc_id);
+    app->android_file.game = player_game_identity(&app->games[index]);
+    app->android_file.start = false;
     app->android_file.request_picker = true;
+    return true;
+}
+
+void player_app_android_file_picked(PlayerApp *app, const char *source) {
+    if (!app || app->android_file.busy || !source) return;
+    snprintf(app->android_file.picked, sizeof(app->android_file.picked), "%s", source);
+    app->android_file.start = false;
+    app->add_build_ask.game = app->android_file.game;
+    app->add_build_ask.replace = false;
+    app->add_build_ask.file = true;
+    app->add_build_ask.visible = true;
+}
+
+bool player_app_android_file_take(PlayerApp *app, char *source, size_t source_size) {
+    if (!app || !app->android_file.start) return false;
+    app->android_file.start = false;
+    snprintf(source, source_size, "%s", app->android_file.picked);
     return true;
 }
 
@@ -16670,9 +22509,34 @@ void player_app_android_file_end(PlayerApp *app, bool unpacked) {
     app->android_file.percent = -1;
     if (unpacked) {
         ++app->android_file.finished_serial;
-        /* The question was about the build this file replaced in the inbox. */
-        app->add_build_ask.visible = false;
+        /* A question about this game was about the build this file replaced in the inbox; one
+           about another game stays (#5923). */
+        if (strcmp(app->add_build_ask.game.disc_id, app->android_file.disc_id) == 0)
+            app->add_build_ask.visible = false;
+        app->android_file.note = true;
     }
+}
+
+void player_app_android_file_remember_yes(PlayerApp *app, const char *stamp) {
+    if (!stamp[0]) return;
+    snprintf(app->android_file.yes[app->android_file.yes_next++ % PLAYER_ANDROID_FILE_YES_MAX],
+             sizeof(app->android_file.yes[0]), "%s", stamp);
+}
+
+void player_app_android_file_page(PlayerApp *app, unsigned nav_serial) {
+    if (app->android_file.page == nav_serial) return;
+    app->android_file.page = nav_serial;
+    app->android_file.note = false;
+}
+
+void player_app_android_file_note_end(PlayerApp *app) {
+    app->android_file.note = false;
+}
+
+bool player_app_android_file_just_added(const PlayerApp *app, const GameRecord *game,
+                                        unsigned checked_serial) {
+    return app->android_file.note && checked_serial == app->android_file.finished_serial &&
+           strcmp(app->android_file.disc_id, game->disc_id) == 0;
 }
 
 /* The copy's callbacks get this, which forwards to the job's. */
@@ -16712,7 +22576,7 @@ static bool android_file_consume(void *ctx, const char *path, const char *name, 
         if (error && error_size) snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_IS_DISC));
         return false;
     }
-    if (job->unpack(path, job->disc_id, job->inbox, error, error_size)) return true;
+    if (job->unpack(path, job->disc_id, job->inbox, job->stamp, error, error_size)) return true;
     if (error && error_size && !error[0]) {
         snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_UNREADABLE));
     }
@@ -16732,6 +22596,7 @@ bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_
     PlayerStageImportOptions options = {
         .max_bytes = NK_ANDROID_FILE_MAX_BYTES,
         .expected_bytes = -1,
+        .too_large = NK_UI_STR(ANDROID_FILE_TOO_LARGE),
         .keep_digest = false,
         .lease = NULL,
         .library_path = NULL,
@@ -16741,6 +22606,7 @@ bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_
         .callback_ctx = &ctx,
     };
     const bool ok = job->copy(job->source, job->dest_dir, &options, error, error_size);
+    if (!ok && job->stamp) job->stamp[0] = '\0';
     if (!ok && error && error_size && !error[0] && !android_file_cancelled(&ctx)) {
         snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_UNREADABLE));
     }
@@ -16754,13 +22620,39 @@ void player_app_content_import_progress(PlayerApp *app, bool font, int percent) 
         status = app->wizard.font_message;
         size = sizeof(app->wizard.font_message);
         app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
-    } else if (app->active_view == VIEW_SETUP_WIZARD) {
-        status = app->wizard.status_message;
-        size = sizeof(app->wizard.status_message);
     }
     if (percent == 100) snprintf(status, size, "Checking the copied file...");
     else if (percent >= 0) snprintf(status, size, "Copying the picked file (%d%%)...", percent);
     else snprintf(status, size, "Copying the picked file...");
+}
+
+void player_app_content_import_end(PlayerApp *app, bool cancelled) {
+    if (!app) return;
+    app->content_import_notice[0] = '\0';
+    if (cancelled && !app->inspecting_game.disc_id[0] &&
+        (app->active_view == VIEW_SUPPORTED_TITLE || app->active_view == VIEW_EXPERIMENTAL_TITLE ||
+         app->active_view == VIEW_UNSUPPORTED_TITLE)) {
+        player_app_set_view(app, VIEW_LIBRARY);
+    }
+}
+
+void player_app_content_import_line_end(PlayerApp *app, bool font, bool in_setup, bool left) {
+    const char *text = left ? "Import canceled." : "";
+    if (font) {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s", text);
+        app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
+        return;
+    }
+    app->content_import_notice[0] = '\0';
+    if (in_setup) {
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%s", text);
+    }
+}
+
+void player_app_note_fonts_wait(PlayerApp *app) {
+    snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
+             NK_UI_STR(SETTINGS_PSP_FONTS_AFTER_COPY));
+    app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
 }
 
 bool player_app_content_import_matches(const PlayerApp *app, const char *path) {
@@ -16781,6 +22673,12 @@ bool player_app_disc_copy_info(const PlayerApp *app, const GameRecord *game,
     return true;
 }
 
+void player_app_note_import_unfinished(PlayerApp *app) {
+    snprintf(app->library_notice, sizeof(app->library_notice),
+             "The imported disc's write record could not be finalized. Restart to recover it.");
+    fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: %s\n", app->library_notice);
+}
+
 void player_app_finish_content_import(PlayerApp *app, bool committed) {
     if (!app->pending_content_import) return;
     if (!committed &&
@@ -16790,13 +22688,14 @@ void player_app_finish_content_import(PlayerApp *app, bool committed) {
         player_app_wizard_reset_extraction(app);
         app->wizard.iso_selected = false;
     }
-    if (!player_stage_finish_import(app->pending_content_import, committed)) {
-        snprintf(app->library_notice, sizeof(app->library_notice),
-                 "The imported disc's write record could not be finalized. Restart to recover it.");
-        fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: %s\n", app->library_notice);
+    if (!committed && app->declines_on_worker && !app->declined_content_import) {
+        app->declined_content_import = app->pending_content_import;
+    } else if (!player_stage_finish_import(app->pending_content_import, committed)) {
+        player_app_note_import_unfinished(app);
     }
     app->pending_content_import = NULL;
     app->pending_content_path[0] = '\0';
+    player_app_clean_imports(app);
 }
 
 void player_app_content_import_inspected(PlayerApp *app) {
@@ -17318,7 +23217,7 @@ static bool player_is_usable_mips_elf32(const char *path, bool module) {
         return false;
     }
     long file_size = ftell(file);
-    if (file_size < 0 || file_size > 512L * 1024L * 1024L) {
+    if (file_size < 0 || (uint64_t)file_size > PLAYER_PROGRAM_FILE_MAX_BYTES) {
         fclose(file);
         return false;
     }
@@ -17354,7 +23253,220 @@ bool player_disc_keys_load(NkKeystore *keys, bool module, char *error, size_t er
            nk_keystore_load_builtin_disc_libraries(keys, error, error_size) == NK_PSP_OK;
 }
 
-static const char *player_decrypt_disc_file(const char *iso_path, const char *member_path,
+/* Which disc file a decrypted copy came from (#5583). "<copy>.source" beside it holds the
+   SHA-256 of the disc's file and of the copy as it was written. A copy without that record, or
+   changed since, is the user's own. */
+static void player_sha256_hex(NkSha256 *hash, char hex[65]) {
+    uint8_t digest[32];
+    nk_sha256_finish(hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) snprintf(hex + i * 2u, 3, "%02x", digest[i]);
+}
+
+static bool player_hash_disc_member(NkIsoReader *reader, const char *member_path, char hex[65]) {
+    enum { CHUNK = 64 * 1024 };
+    uint32_t lba = 0, size = 0;
+    bool is_dir = false;
+    NkSha256 hash;
+    uint8_t *chunk;
+    bool ok;
+    if (!reader || nk_iso_reader_lookup(reader, member_path, &lba, &size, &is_dir) != 0 ||
+        is_dir || size > PLAYER_DECRYPT_MAX_INPUT) return false;
+    chunk = (uint8_t *)malloc(CHUNK);
+    ok = chunk != NULL;
+    nk_sha256_init(&hash);
+    for (uint32_t at = 0; ok && at < size;) {
+        uint32_t take = size - at < CHUNK ? size - at : CHUNK;
+        ok = nk_iso_reader_read(reader, lba, at, chunk, take) == (int)take;
+        if (ok) nk_sha256_update(&hash, chunk, take);
+        at += take;
+    }
+    free(chunk);
+    if (ok) player_sha256_hex(&hash, hex);
+    return ok;
+}
+
+static bool player_hash_file(const char *path, char hex[65]) {
+    uint8_t chunk[4096];
+    size_t got;
+    NkSha256 hash;
+    FILE *file = nk_fopen_utf8(path, "rb");
+    if (!file) return false;
+    nk_sha256_init(&hash);
+    while ((got = fread(chunk, 1, sizeof(chunk), file)) > 0) nk_sha256_update(&hash, chunk, got);
+    bool ok = !ferror(file);
+    fclose(file);
+    if (ok) player_sha256_hex(&hash, hex);
+    return ok;
+}
+
+static bool player_decrypted_source_path(const char *copy, char *out, size_t out_size) {
+    int written = snprintf(out, out_size, "%s.source", copy);
+    return written > 0 && (size_t)written < out_size;
+}
+
+/* The decrypted copies are shared by every dump that has the disc ID, and a build reads them
+   while it holds the title's build lock: <data>/locks/build-package-<ID>.lock, which nk_cli.py
+   build-package keeps from its own disc check until it ends (the lock
+   nk_platform_file_lock_acquire takes). So a check changes them only while it holds that lock
+   itself. While a build of this disc runs, in this launcher or in any other program, it
+   removes no copy and writes none, and says so. The lock is taken when the first copy has to
+   change and is kept until the check has done with the copies. */
+typedef struct {
+    char folder[NK_MAX_PATH * 2];
+    char path[NK_MAX_PATH * 2 + 48];   /* empty: the disc ID names no title folder */
+    NkFileLock lock;
+    bool tried;
+    bool held;
+} PlayerCopiesLock;
+
+static void player_copies_lock_init(PlayerCopiesLock *copies, const char *runtime_root,
+                                    const char *disc_id) {
+    const char sep = nk_platform_path_separator();
+    char canonical_id[10];
+    int written;
+    memset(copies, 0, sizeof(*copies));
+    if (!runtime_root || !runtime_root[0] || !disc_id || strlen(disc_id) != 9u) return;
+    /* The title folder's own rule (player_decrypted_eboot_paths), and the lock's name as
+       nk_cli.py spells it. */
+    for (size_t i = 0; i < 9u; i++) {
+        unsigned char ch = (unsigned char)disc_id[i];
+        if (ch > 0x7f || (i < 4u ? !isalpha(ch) : !isdigit(ch))) return;
+        canonical_id[i] = (char)toupper(ch);
+    }
+    canonical_id[9] = '\0';
+    written = snprintf(copies->folder, sizeof(copies->folder), "%s%clocks", runtime_root, sep);
+    if (written < 0 || (size_t)written >= sizeof(copies->folder)) return;
+    written = snprintf(copies->path, sizeof(copies->path), "%s%cbuild-package-%s.lock",
+                       copies->folder, sep, canonical_id);
+    if (written < 0 || (size_t)written >= sizeof(copies->path)) copies->path[0] = '\0';
+}
+
+/* True when this check holds the title's build lock, taking it on the first call. */
+static bool player_copies_lock_take(PlayerCopiesLock *copies) {
+    if (copies->held || copies->tried) return copies->held;
+    copies->tried = true;
+    copies->lock.failure = NK_FILE_LOCK_IO;
+    if (!copies->path[0] || !nk_platform_mkdir_p_private(copies->folder)) return false;
+    copies->held = nk_platform_file_lock_acquire(&copies->lock, copies->path, 0);
+    return copies->held;
+}
+
+static void player_copies_lock_release(PlayerCopiesLock *copies) {
+    if (copies->held) nk_platform_file_lock_release(&copies->lock);
+    copies->held = false;
+}
+
+/* Why a copy was left as it is: the words of nk_cli.py's refusal of a second build. */
+static const char *player_copies_lock_refusal(const PlayerCopiesLock *copies) {
+    return copies->lock.failure == NK_FILE_LOCK_HELD
+               ? "this disc is already being built; wait for that build to finish, then try again"
+               : "the build lock could not be taken";
+}
+
+/* What became of a decrypted copy when a build asked for this disc's own. */
+typedef enum {
+    PLAYER_COPY_KEPT = 0,      /* no copy, the user's own, this disc's, or removed to be made again */
+    PLAYER_COPY_STALE,         /* another disc's (never returned to a caller) */
+    PLAYER_COPY_NOT_REPLACED,  /* another disc's, and it could not be removed */
+    PLAYER_COPY_NOT_CHECKED,   /* it has a note, and whose it is could not be found out */
+    PLAYER_COPY_IN_A_BUILD     /* another disc's, and the title's build lock is not this check's */
+} PlayerCopyRenewal;
+
+static const char *const PLAYER_COPY_NOT_CHECKED_TEXT =
+    "the decrypted copy may be another disc's and could not be checked";
+
+/* Removes a copy this player decrypted from another disc's file, so the disc's own is decrypted
+   again. What is the user's own stays: a copy without a note, or changed since the note was
+   written. Not being able to look is not that: when the note is there and it, the copy or the
+   disc's file can't be read, the copy is NOT_CHECKED, and like one that can't be removed it must
+   not be used, whatever the build then reads from it.
+   *reader is opened on the first copy that has a note; the caller closes it. */
+static PlayerCopyRenewal player_check_decrypted_copy(NkIsoReader **reader, const char *iso_path,
+                                                     const char *member_path, const char *copy) {
+    char record_path[NK_MAX_PATH * 2 + 340];
+    char from[65] = "", as_written[65] = "", now[65];
+    FILE *record;
+    int fields;
+    bool read_failed;
+    if (!player_decrypted_source_path(copy, record_path, sizeof(record_path))) return PLAYER_COPY_KEPT;
+    if (nk_platform_path_missing(copy)) return PLAYER_COPY_KEPT;
+    record = nk_fopen_utf8(record_path, "rb");
+    if (!record) {
+        return nk_platform_path_missing(record_path) ? PLAYER_COPY_KEPT : PLAYER_COPY_NOT_CHECKED;
+    }
+    fields = fscanf(record, "sha256:%64[0-9a-f] sha256:%64[0-9a-f]", from, as_written);
+    read_failed = ferror(record) != 0;
+    fclose(record);
+    if (read_failed) return PLAYER_COPY_NOT_CHECKED;
+    if (fields != 2 || strlen(from) != 64u || strlen(as_written) != 64u) return PLAYER_COPY_KEPT;
+    if (!*reader) *reader = nk_iso_reader_open(iso_path);
+    if (!player_hash_disc_member(*reader, member_path, now)) return PLAYER_COPY_NOT_CHECKED;
+    if (strcmp(now, from) == 0) return PLAYER_COPY_KEPT;
+    if (!player_hash_file(copy, now)) {
+        return nk_platform_path_missing(copy) ? PLAYER_COPY_KEPT : PLAYER_COPY_NOT_CHECKED;
+    }
+    return strcmp(now, as_written) != 0 ? PLAYER_COPY_KEPT : PLAYER_COPY_STALE;
+}
+
+/* The removal itself, under the title's build lock. The copy is looked at once more after the
+   lock is taken: a build that held it may have put its own there since. */
+static PlayerCopyRenewal player_drop_stale_decrypted_copy(PlayerCopiesLock *copies,
+                                                          NkIsoReader **reader,
+                                                          const char *iso_path,
+                                                          const char *member_path,
+                                                          const char *copy) {
+    PlayerCopyRenewal state = player_check_decrypted_copy(reader, iso_path, member_path, copy);
+    if (state != PLAYER_COPY_STALE) return state;
+    if (!copies->held) {
+        if (!player_copies_lock_take(copies)) return PLAYER_COPY_IN_A_BUILD;
+        state = player_check_decrypted_copy(reader, iso_path, member_path, copy);
+        if (state != PLAYER_COPY_STALE) return state;
+    }
+    return nk_remove_utf8(copy) == 0 ? PLAYER_COPY_KEPT : PLAYER_COPY_NOT_REPLACED;
+}
+
+/* What the check says of a copy that was not renewed. */
+static const char *player_copy_renewal_text(PlayerCopyRenewal renewal,
+                                            const PlayerCopiesLock *copies, bool module) {
+    if (renewal == PLAYER_COPY_NOT_CHECKED) return PLAYER_COPY_NOT_CHECKED_TEXT;
+    if (renewal == PLAYER_COPY_IN_A_BUILD) return player_copies_lock_refusal(copies);
+    return module ? "the copy of another disc's module could not be replaced"
+                  : "the copy of another disc's program could not be replaced";
+}
+
+/* Written before the copy takes its place, so no copy of this player's is ever without one. The
+   note is a new file that takes the name in one step. The name itself is never opened for
+   writing, so nothing is written through a link there or into a file that has a second name: a
+   link under the name goes as the link it is, and the file it names stays as it was. */
+static bool player_record_decrypted_source(const char *iso_path, const char *member_path,
+                                           const char *staged, const char *destination) {
+    char record_path[NK_MAX_PATH * 2 + 340];
+    char fresh[NK_MAX_PATH * 2 + 352];
+    char from[65], as_written[65];
+    NkIsoReader *reader;
+    FILE *record;
+    bool ok;
+    int written;
+    if (!player_decrypted_source_path(destination, record_path, sizeof(record_path))) return false;
+    written = snprintf(fresh, sizeof(fresh), "%s.writing", record_path);
+    if (written < 0 || (size_t)written >= sizeof(fresh)) return false;
+    reader = nk_iso_reader_open(iso_path);
+    ok = player_hash_disc_member(reader, member_path, from) && player_hash_file(staged, as_written);
+    if (reader) nk_iso_reader_close(reader);
+    if (!ok) return false;
+    (void)nk_remove_utf8(fresh);   /* what a stopped write left */
+    record = nk_platform_fopen_private(fresh, "wbx");
+    if (!record) return false;
+    ok = fprintf(record, "sha256:%s sha256:%s\n", from, as_written) > 0 &&
+         nk_platform_sync_file(record);
+    if (fclose(record) != 0) ok = false;
+    if (ok) ok = nk_rename_utf8(fresh, record_path) == 0;
+    if (!ok) (void)nk_remove_utf8(fresh);
+    return ok;
+}
+
+static const char *player_decrypt_disc_file(PlayerCopiesLock *copies,
+                                            const char *iso_path, const char *member_path,
                                             uint32_t size, const char *directory,
                                             const char *destination, bool module,
                                             const NkKeystore *shared_keys,
@@ -17392,13 +23504,22 @@ static const char *player_decrypt_disc_file(const char *iso_path, const char *me
         if (detail && detail_size) snprintf(detail, detail_size, "%.300s", ctx.message);
         return nk_psp_status_name(rc);
     }
+    /* Nothing is written into the title's folder while a build of this disc reads it. */
+    if (!player_copies_lock_take(copies)) {
+        free(plain);
+        if (detail && detail_size) {
+            snprintf(detail, detail_size, "%s", player_copies_lock_refusal(copies));
+        }
+        return "IO_FAILURE";
+    }
     if (!nk_platform_mkdir_p_private(directory)) {
         free(plain);
         if (detail && detail_size) snprintf(detail, detail_size, "the title's folder could not be made");
         return "IO_FAILURE";
     }
+    /* A new file, as the note is: what a stopped run left under the name goes first. */
     (void)nk_remove_utf8(staged);
-    out = nk_fopen_utf8(staged, "wb");
+    out = nk_platform_fopen_private(staged, "wbx");
     if (out == NULL || fwrite(plain, 1, plain_size, out) != plain_size) {
         if (out) fclose(out);
         free(plain);
@@ -17423,6 +23544,11 @@ static const char *player_decrypt_disc_file(const char *iso_path, const char *me
     if (!nk_platform_path_missing(destination)) {
         (void)nk_remove_utf8(staged);
         return "OUTPUT_EXISTS";
+    }
+    if (!player_record_decrypted_source(iso_path, member_path, staged, destination)) {
+        (void)nk_remove_utf8(staged);
+        if (detail && detail_size) snprintf(detail, detail_size, "the decrypted file could not be written");
+        return "IO_FAILURE";
     }
     if (nk_rename_utf8(staged, destination) != 0) {
         (void)nk_remove_utf8(staged);
@@ -17457,8 +23583,8 @@ static const char *player_decrypt_plain_reason(const char *status) {
 }
 
 /* The disc's EBOOT.BIN, decrypted into the title's folder as EBOOT.elf. */
-static const char *player_decrypt_disc_eboot(const char *iso_path, const char *directory,
-                                             const char *elf_path,
+static const char *player_decrypt_disc_eboot(PlayerCopiesLock *copies, const char *iso_path,
+                                             const char *directory, const char *elf_path,
                                              char *detail, size_t detail_size) {
     uint32_t lba = 0, size = 0;
     bool is_dir = false;
@@ -17470,8 +23596,8 @@ static const char *player_decrypt_disc_eboot(const char *iso_path, const char *d
         if (detail && detail_size) snprintf(detail, detail_size, "EBOOT.BIN could not be found on the disc");
         return "IO_FAILURE";
     }
-    return player_decrypt_disc_file(iso_path, "PSP_GAME/SYSDIR/EBOOT.BIN", size, directory,
-                                    elf_path, false, NULL, detail, detail_size);
+    return player_decrypt_disc_file(copies, iso_path, "PSP_GAME/SYSDIR/EBOOT.BIN", size,
+                                    directory, elf_path, false, NULL, detail, detail_size);
 }
 
 /* ---- PSN releases of UMD games (#295 phase 2) ------------------------------
@@ -17776,11 +23902,15 @@ bool player_app_delete_kept_homebrew(PlayerApp *app, const char *key, char *erro
         }
         return false;
     }
-    if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root)) ||
-        !player_psn_disc_iso_path(iso_path, sizeof(iso_path), data_root, key)) {
+    if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {
         if (error && error_size) {
-            snprintf(error, error_size, "Nakagawa's data folder could not be found.");
+            snprintf(error, error_size, NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND_FORMAT),
+                     player_data_dir_unavailable_text(nk_platform_host_kind()));
         }
+        return false;
+    }
+    if (!player_psn_disc_iso_path(iso_path, sizeof(iso_path), data_root, key)) {
+        if (error && error_size) snprintf(error, error_size, "%s", NK_DATA_FOLDER_PATH_LONG_TEXT);
         return false;
     }
     /* Another player may have added the title since this library was read: the file is read
@@ -17947,21 +24077,26 @@ static bool player_homebrew_package_inspect(const char *pbp_path, const NkPbpInf
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "Nakagawa's data folder could not be found.");
+                          NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND_FORMAT),
+                          player_data_dir_unavailable_text(nk_platform_host_kind()));
+        return false;
+    }
+    if (strlen(pbp_path) >= sizeof(package->pbp_path)) {
+        player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
+                          "%s", NK_UI_STR(ERROR_PACKAGE_PATH_LONG));
         return false;
     }
     if (!player_psn_disc_iso_path(package->iso_path, sizeof(package->iso_path), data_root,
-                                  program.key) ||
-        strlen(pbp_path) >= sizeof(package->pbp_path)) {
+                                  program.key)) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "The path to Nakagawa's data folder is too long.");
+                          "%s", NK_DATA_FOLDER_PATH_LONG_TEXT);
         return false;
     }
     /* The folder the package is in comes with it, as the program's Memory Stick folder. */
     if (!nk_pbp_homebrew_view_root(package->iso_path, view_root, sizeof(view_root))) {
         package->iso_path[0] = '\0';
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "The path to Nakagawa's data folder is too long.");
+                          "%s", NK_DATA_FOLDER_PATH_LONG_TEXT);
         return false;
     }
     if (!nk_pbp_homebrew_check_folder(pbp_path, view_root, problem, sizeof(problem)) ||
@@ -18057,14 +24192,19 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "Nakagawa's data folder could not be found.");
+                          NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND_FORMAT),
+                          player_data_dir_unavailable_text(nk_platform_host_kind()));
+        return false;
+    }
+    if (strlen(pbp_path) >= sizeof(package->pbp_path)) {
+        player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
+                          "%s", NK_UI_STR(ERROR_PACKAGE_PATH_LONG));
         return false;
     }
     if (!player_psn_disc_iso_path(package->iso_path, sizeof(package->iso_path), data_root,
-                                  info.disc_id) ||
-        strlen(pbp_path) >= sizeof(package->pbp_path)) {
+                                  info.disc_id)) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "The path to Nakagawa's data folder is too long.");
+                          "%s", NK_DATA_FOLDER_PATH_LONG_TEXT);
         return false;
     }
     snprintf(package->pbp_path, sizeof(package->pbp_path), "%s", pbp_path);
@@ -18118,6 +24258,7 @@ static bool player_homebrew_package_convert(const PlayerPsnPackage *package,
     bridge.callbacks = callbacks;
     hooks.on_progress = player_psn_bridge_progress;
     hooks.is_cancelled = player_psn_bridge_cancelled;
+    hooks.replace = nk_replace_wait_utf8;
     hooks.user = &bridge;
     nk_psp_ctx_init(&ctx, NULL);
     rc = nk_pbp_identify_file(&ctx, package->pbp_path, &info);
@@ -18245,6 +24386,15 @@ static void player_psn_identity_failed(const NkDiscExpandStatus *status, bool im
                       status->message);
 }
 
+/* A package that has gone since it was checked. A PC names the drive it may be on; a phone or a
+   handheld has none to connect (#4922). */
+static void player_psn_unreadable(const char *pc_text, char *code, size_t code_size,
+                                  char *message, size_t message_size) {
+    player_psn_result(code, code_size, NK_DISC_READ_FAILED, message, message_size, "%s",
+                      nk_platform_host_kind() == NK_HOST_ANDROID
+                          ? NK_UI_STR(WIZARD_PSN_UNREADABLE_DEVICE) : pc_text);
+}
+
 /* The retail conversion while the caller holds the package open with writes denied. Its
    stamp is taken before anything reads it; its identity is read whole on the worker on
    every add, and the image in place is used only when its record names this identity
@@ -18271,9 +24421,9 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     int rc;
     bridge.callbacks = callbacks;
     if (!nk_disc_source_stamp(package->pbp_path, &stamp)) {
-        player_psn_result(code, code_size, NK_DISC_READ_FAILED, message, message_size,
-                          "The package could not be read. Check that the drive it is on is "
-                          "connected, then add it again.");
+        player_psn_unreadable("The package could not be read. Check that the drive it is on is "
+                              "connected, then add it again.", code, code_size, message,
+                              message_size);
         return false;
     }
     if (!nk_disc_file_identity(package->pbp_path, &identity_hooks, identity, NULL,
@@ -18300,6 +24450,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     }
     hooks.on_progress = player_psn_bridge_progress;
     hooks.is_cancelled = player_psn_bridge_cancelled;
+    hooks.replace = nk_replace_wait_utf8;
     hooks.user = &bridge;
     nk_psp_ctx_init(&ctx, keys);
     /* The record of the earlier package goes first, so an image this conversion does not
@@ -18309,7 +24460,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
         if (!player_psn_source_path(sidecar, sizeof(sidecar), package->iso_path)) {
             nk_keystore_free(keys);
             player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                              "The path to Nakagawa's data folder is too long.");
+                              "%s", NK_DATA_FOLDER_PATH_LONG_TEXT);
             return false;
         }
         (void)nk_remove_utf8(sidecar);
@@ -18402,13 +24553,16 @@ bool player_psn_package_convert(const PlayerPsnPackage *package,
     errno = 0;
     held = nk_platform_open_read_deny_writes(package->pbp_path, &shared);
     if (held == NULL) {
-        player_psn_result(code, code_size, NK_DISC_READ_FAILED, message, message_size,
-                          errno == EACCES
-                              ? "Access to the package was denied, so it could not be read. "
-                                "Check that your account may read the file (its permissions), "
-                                "then add it again."
-                              : "The package could not be opened for reading. Check that the "
-                                "drive it is on is connected, then add it again.");
+        if (errno == EACCES) {
+            player_psn_result(code, code_size, NK_DISC_READ_FAILED, message, message_size,
+                              "Access to the package was denied, so it could not be read. "
+                              "Check that your account may read the file (its permissions), "
+                              "then add it again.");
+        } else {
+            player_psn_unreadable("The package could not be opened for reading. Check that the "
+                                  "drive it is on is connected, then add it again.", code,
+                                  code_size, message, message_size);
+        }
         return false;
     }
     if (shared) {
@@ -18437,7 +24591,8 @@ bool player_disc_image_inspect(const char *image_path, PlayerPsnPackage *package
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "Nakagawa's data folder could not be found.");
+                          NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND_FORMAT),
+                          player_data_dir_unavailable_text(nk_platform_host_kind()));
         return false;
     }
     if (!nk_disc_import_probe(image_path, data_root, &probe, &status)) {
@@ -18469,7 +24624,8 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "Nakagawa's data folder could not be found.");
+                          NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND_FORMAT),
+                          player_data_dir_unavailable_text(nk_platform_host_kind()));
         return false;
     }
     /* The library as saved now: a prototype disc whose entry holds its v1 key is
@@ -18522,7 +24678,11 @@ void player_app_psn_conversion_begin_for_host(PlayerApp *app, const PlayerPsnPac
     int written;
     if (app == NULL || package == NULL) return;
     app->psn_package = *package;
-    app->psn_conversion_return_view = app->active_view;
+    if (!app->psn_conversion_active) {
+        app->psn_conversion_return_view = app->active_view;
+        app->psn_conversion_return_game = app->inspecting_game;
+        app->psn_conversion_return_selected = app->wizard.iso_selected;
+    }
     app->psn_conversion_active = true;
     app->psn_conversion_requested = true;
     player_app_wizard_reset_extraction(app);
@@ -18580,15 +24740,24 @@ void player_app_psn_conversion_progress(PlayerApp *app, uint64_t done_bytes,
 }
 
 void player_app_psn_conversion_finish(PlayerApp *app) {
-    if (app == NULL) return;
+    if (app == NULL || !app->psn_conversion_active) return;
     app->psn_conversion_active = false;
     app->psn_conversion_requested = false;
     player_app_wizard_reset_extraction(app);
     app->wizard.status_message[0] = '\0';
     app->active_view = app->psn_conversion_return_view;
+    /* The disc the card or the wizard showed, whole, in place of the package's (#5921). */
+    app->inspecting_game = app->psn_conversion_return_game;
+    memset(&app->psn_conversion_return_game, 0, sizeof(app->psn_conversion_return_game));
+    bool have_disc = app->inspecting_game.iso_path[0] != '\0';
     if (app->active_view == VIEW_SETUP_WIZARD) {
         app->wizard.step = WIZARD_STEP_SELECT_GAME;
-        app->wizard.iso_selected = false;
+        app->wizard.iso_selected = app->psn_conversion_return_selected && have_disc;
+    } else if (!have_disc && (app->active_view == VIEW_SUPPORTED_TITLE ||
+                              app->active_view == VIEW_EXPERIMENTAL_TITLE ||
+                              app->active_view == VIEW_UNSUPPORTED_TITLE)) {
+        /* A card with no disc: the picked file's import took it (content_import_poll). */
+        app->active_view = VIEW_LIBRARY;
     }
 }
 
@@ -18993,7 +25162,8 @@ static PlayerModuleScanStatus player_scan_disc_modules(
    each unusable user copy is recorded in preflight->input. */
 static bool player_check_guest_modules(const GameRecord *game,
                                        PlayerCompatibilityPreflight *preflight,
-                                       const char *runtime_root) {
+                                       const char *runtime_root, bool renew_copies,
+                                       PlayerCopiesLock *copies) {
     PlayerInputReport *input = &preflight->input;
     PlayerModuleCandidate *modules = NULL;
     char decrypted_dir[NK_MAX_PATH * 2];
@@ -19010,6 +25180,7 @@ static bool player_check_guest_modules(const GameRecord *game,
     bool listed = true;
     NkKeystore *module_keys = NULL;
     bool module_keys_tried = false;
+    NkIsoReader *reader = NULL;
     if (!game || !game->iso_path[0] || !game->disc_id[0]) {
         return true;
     }
@@ -19066,6 +25237,22 @@ static bool player_check_guest_modules(const GameRecord *game,
             }
             continue;
         }
+        PlayerCopyRenewal renewal = renew_copies
+            ? player_drop_stale_decrypted_copy(copies, &reader, game->iso_path, module->rel_path,
+                                               module_path)
+            : PLAYER_COPY_KEPT;
+        if (renewal != PLAYER_COPY_KEPT) {
+            if (module->encrypted) input->encrypted_total++;
+            player_input_note_file(input, module->name, module->rel_path,
+                                   PLAYER_INPUT_FILE_UNUSABLE);
+            not_ready++;
+            if (first_name[0] == '\0') {
+                snprintf(first_name, sizeof(first_name), "%.200s", module->name);
+                snprintf(first_detail, sizeof(first_detail), "%s",
+                         player_copy_renewal_text(renewal, copies, true));
+            }
+            continue;
+        }
         /* A user-supplied plain module always wins and is never overwritten. */
         existing = nk_fopen_utf8(module_path, "rb");
         if (module->encrypted) input->encrypted_total++;
@@ -19109,7 +25296,7 @@ static bool player_check_guest_modules(const GameRecord *game,
                 }
             }
             const char *status = player_decrypt_disc_file(
-                game->iso_path, module->rel_path, module->size, decrypted_dir,
+                copies, game->iso_path, module->rel_path, module->size, decrypted_dir,
                 module_path, true, module_keys, decrypt_detail, sizeof(decrypt_detail));
             if (strcmp(status, "VALIDATED_DECRYPTED") == 0) {
                 input->encrypted_ready++;
@@ -19130,6 +25317,7 @@ static bool player_check_guest_modules(const GameRecord *game,
         }
     }
     nk_keystore_free(module_keys);
+    if (reader) nk_iso_reader_close(reader);
     if (not_ready == 0) {
         if (decrypted > 0) {
             snprintf(message, sizeof(message),
@@ -19187,13 +25375,14 @@ static bool player_check_guest_modules(const GameRecord *game,
 /* Append text to a bounded buffer, never past its end. */
 static void player_font_append(char *out, size_t out_len, const char *text) {
     size_t used;
-    size_t room;
+    size_t length;
     if (!out || out_len == 0 || !text) return;
     used = strlen(out);
     if (used >= out_len - 1u) return;
-    room = out_len - 1u - used;
-    strncpy(out + used, text, room);
-    out[used + room] = '\0';
+    length = strlen(text);
+    if (length > out_len - 1u - used) length = out_len - 1u - used;
+    memcpy(out + used, text, length);
+    out[used + length] = '\0';
 }
 
 /* The PSP system fonts in registry order: Japanese, the 16 Latin indices, Korean. */
@@ -19350,7 +25539,11 @@ void player_app_refresh_font_status(PlayerApp *app) {
     }
 }
 
-bool player_app_fonts_import_folder(PlayerApp *app, const char *folder) {
+static bool player_font_import_note(PlayerApp *app, const NkFontImportResult *result,
+                                    const char *error, size_t reserve);
+
+/* As player_app_fonts_import_folder; the message leaves `reserve` bytes for words before it. */
+static bool player_fonts_import_folder(PlayerApp *app, const char *folder, size_t reserve) {
     NkFontImportResult result;
     char error[NK_FONT_DETAIL_MAX] = "";
     char root[NK_MAX_PATH];
@@ -19362,7 +25555,11 @@ bool player_app_fonts_import_folder(PlayerApp *app, const char *folder) {
     }
     if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
     bool ok = nk_font_import_folder(root, folder, NULL, &result, error, sizeof(error));
-    return player_app_note_font_import(app, ok ? &result : NULL, error);
+    return player_font_import_note(app, ok ? &result : NULL, error, reserve);
+}
+
+bool player_app_fonts_import_folder(PlayerApp *app, const char *folder) {
+    return player_fonts_import_folder(app, folder, 0u);
 }
 
 const GameRecord *player_app_fonts_disc(const PlayerApp *app) {
@@ -19476,7 +25673,9 @@ static void player_font_list_close(char *list, size_t list_size, int left_out) {
     player_font_append(list, list_size, more);
 }
 
-bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error) {
+/* The outcome's message, short enough to leave `reserve` bytes for words put before it. */
+static bool player_font_import_note(PlayerApp *app, const NkFontImportResult *result,
+                                    const char *error, size_t reserve) {
     if (!app) return false;
     if (!result) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
@@ -19491,6 +25690,7 @@ bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *resul
        design (not_game_font) is none, and is only named, unless nothing at all was imported.
        The lists are sized so that the whole message fits font_message: nothing is cut. */
     char failed_list[600] = "";
+    const size_t failed_size = sizeof(failed_list) - reserve;
     char unneeded_list[200] = "";
     int failed = 0;
     int failed_left_out = 0;
@@ -19517,11 +25717,11 @@ bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *resul
         if (strncmp(why, "not imported: ", 14) == 0) why += 14;
         snprintf(entry, sizeof(entry), "%.*s (%.*s)", player_font_utf8_fit(name, 100u), name,
                  player_font_utf8_fit(why, 200u), why);
-        player_font_list_add(failed_list, sizeof(failed_list), entry, &failed_left_out);
+        player_font_list_add(failed_list, failed_size, entry, &failed_left_out);
         failed++;
     }
     if (failed + unneeded > 0) fflush(stderr);
-    player_font_list_close(failed_list, sizeof(failed_list), failed_left_out);
+    player_font_list_close(failed_list, failed_size, failed_left_out);
     player_font_list_close(unneeded_list, sizeof(unneeded_list), unneeded_left_out);
     if (none && result->file_count > 0) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
@@ -19567,6 +25767,10 @@ bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *resul
     }
     player_app_refresh_font_status(app);
     return result->imported_count > 0;
+}
+
+bool player_app_note_font_import(PlayerApp *app, const NkFontImportResult *result, const char *error) {
+    return player_font_import_note(app, result, error, 0u);
 }
 
 PlayerFontPick *player_font_pick_from_list(const char *const *filelist) {
@@ -19805,11 +26009,15 @@ static void psp_font_source_words(const char *folder, char *out, size_t out_size
     }
 }
 
-const char *player_psp_fonts_not_found_text(NkHostKind host) {
+const char *player_psp_fonts_not_found_text(NkHostKind host, NkDeviceForm form) {
     if (host == NK_HOST_ANDROID) {
         return "No PSP fonts were found on this device. Copy the .pgf files from flash0:/font "
                "on your PSP to this device as docs/SETUP.md, \"Copying the fonts from your "
                "PSP\", describes, then pick them with Choose font files.";
+    }
+    if (!nk_device_is_pc(host, form)) {
+        return "No PSP fonts were found on this device's drives. Connect your PSP by USB as "
+               "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.";
     }
     return "No PSP fonts were found on this PC's drives. Connect your PSP by USB as "
            "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.";
@@ -19819,6 +26027,7 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
                                             int root_count) {
     char folder[NK_MAX_PATH];
     char source[128];
+    char lead[sizeof(source) + 64u];
     char outcome[NK_FONT_TEXT_MAX];
     int found;
     bool imported;
@@ -19827,16 +26036,21 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
                           : nk_font_find_psp_folder(folder, sizeof(folder));
     if (found <= 0) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
-                 player_psp_fonts_not_found_text(nk_platform_host_kind()));
+                 player_psp_fonts_not_found_text(nk_platform_host_kind(),
+                                                 nk_platform_device_form()));
         app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
         player_app_refresh_font_status(app);
         return false;
     }
-    imported = player_app_fonts_import_folder(app, folder);
     psp_font_source_words(folder, source, sizeof(source));
+    snprintf(lead, sizeof(lead), "From %s%s: ", source,
+             found > 1 ? ", the first of several drives with PSP fonts" : "");
+    /* The outcome names whole files only and counts the rest, so it is told the lead's length
+       and goes after it uncut. */
+    imported = player_fonts_import_folder(app, folder, strlen(lead));
     snprintf(outcome, sizeof(outcome), "%s", app->wizard.font_message);
-    snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "From %s%s: %.400s",
-             source, found > 1 ? ", the first of several drives with PSP fonts" : "", outcome);
+    snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s", lead);
+    player_font_append(app->wizard.font_message, sizeof(app->wizard.font_message), outcome);
     return imported;
 }
 
@@ -19928,10 +26142,13 @@ static void player_classify_input(const GameRecord *game, const char *runtime_ro
     }
 }
 
+/* renew_copies: a decrypted copy made from another disc's file is made again from this one
+   (#5583). Only the check that starts a build asks for it: a disc that is just looked at must
+   not take the copies of the game in the library, which a build may be reading. */
 static void player_build_compatibility_preflight_for_game(
     PlayerApp *app, const GameRecord *game,
     PlayerCompatibilityPreflight *preflight, bool disc_readable,
-    bool param_sfo_parsed, const NkIsoExecutableReport *executables) {
+    bool param_sfo_parsed, const NkIsoExecutableReport *executables, bool renew_copies) {
     if (!app || !game || !preflight) return;
     memset(preflight, 0, sizeof(*preflight));
     char runtime_root[NK_MAX_PATH];
@@ -19947,6 +26164,9 @@ static void player_build_compatibility_preflight_for_game(
                                    player_data_dir_unavailable_text(nk_platform_host_kind()));
         return;
     }
+    /* Taken only when a decrypted copy has to change; released once the copies are checked. */
+    PlayerCopiesLock copies;
+    player_copies_lock_init(&copies, runtime_root, game->disc_id);
     /* The Fonts step reads the user's imports from the per-user font root; the project fonts
      * come from the folder the launch names as SR_FONTDIR: under the runtime root, else the
      * app's bundled files (player_project_font_root). */
@@ -20004,12 +26224,28 @@ static void player_build_compatibility_preflight_for_game(
         static const unsigned int issues[] = { 308 };
         char decrypted_dir[NK_MAX_PATH * 2];
         char decrypted_elf[NK_MAX_PATH * 2];
+        PlayerCopyRenewal renewal = PLAYER_COPY_KEPT;
+        if (renew_copies && disc_readable && game->iso_path[0] &&
+            player_decrypted_eboot_paths(runtime_root, game->disc_id, decrypted_dir,
+                                         sizeof(decrypted_dir), decrypted_elf,
+                                         sizeof(decrypted_elf))) {
+            NkIsoReader *reader = NULL;
+            renewal = player_drop_stale_decrypted_copy(
+                &copies, &reader, game->iso_path, "PSP_GAME/SYSDIR/EBOOT.BIN", decrypted_elf);
+            if (reader) nk_iso_reader_close(reader);
+        }
         PlayerDecryptedEbootState decrypted_state = player_find_decrypted_eboot(
             runtime_root, game->disc_id, decrypted_dir,
             sizeof(decrypted_dir), decrypted_elf, sizeof(decrypted_elf));
         const char *decrypt_status = "";
         char decrypt_detail[320] = "";
-        if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && device_path) {
+        if (renewal != PLAYER_COPY_KEPT) {
+            decrypted_state = PLAYER_DECRYPTED_EBOOT_MISSING;
+            decrypt_status = "IO_FAILURE";
+            (void)nk_shared_text_copy(decrypt_detail, sizeof(decrypt_detail),
+                                      player_copy_renewal_text(renewal, &copies, false),
+                                      NK_SHARED_TEXT_COPY_TRUNCATE);
+        } else if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && device_path) {
             /* Never opened (#3337): the result of a disc that cannot be read, with why. */
             decrypt_status = "IO_FAILURE";
             (void)nk_shared_text_copy(decrypt_detail, sizeof(decrypt_detail),
@@ -20020,7 +26256,7 @@ static void player_build_compatibility_preflight_for_game(
                    game->iso_path[0]) {
             /* No EBOOT.elf yet: decrypt the disc's own with the built-in
              * tables (#295). A copy the user put there is never replaced. */
-            decrypt_status = player_decrypt_disc_eboot(game->iso_path, decrypted_dir,
+            decrypt_status = player_decrypt_disc_eboot(&copies, game->iso_path, decrypted_dir,
                                                        decrypted_elf, decrypt_detail,
                                                        sizeof(decrypt_detail));
             if (strcmp(decrypt_status, "VALIDATED_DECRYPTED") == 0) {
@@ -20157,9 +26393,11 @@ static void player_build_compatibility_preflight_for_game(
         }
     }
 
-    if (disc_readable && !player_check_guest_modules(game, preflight, runtime_root)) {
+    if (disc_readable &&
+        !player_check_guest_modules(game, preflight, runtime_root, renew_copies, &copies)) {
         input_unsupported = true;
     }
+    player_copies_lock_release(&copies);
     player_classify_input(game, runtime_root, input, input_unsupported);
 
     if (!game->title_id[0]) {
@@ -20263,9 +26501,10 @@ void player_app_build_compatibility_preflight(
     PlayerApp *app, bool disc_readable, bool param_sfo_parsed,
     const NkIsoExecutableReport *executables) {
     if (!app) return;
+    app->input_files.note[0] = '\0';
     player_build_compatibility_preflight_for_game(
         app, &app->inspecting_game, &app->wizard.preflight,
-        disc_readable, param_sfo_parsed, executables);
+        disc_readable, param_sfo_parsed, executables, false);
     player_dev_log_add(app, "disc", "%.16s program input: %s, %u of %u encrypted files have "
                        "a decrypted copy, %u still to supply",
                        app->inspecting_game.disc_id[0] ? app->inspecting_game.disc_id : "disc",
@@ -20333,6 +26572,239 @@ bool player_app_recheck_inspected_disc(PlayerApp *app) {
                                              inspected.param_sfo_parsed,
                                              &inspected.executables);
     return player_preflight_blocking_check(&app->wizard.preflight) == NULL;
+}
+
+/* ---- Decrypted program files chosen in a file picker (#4871) ---- */
+
+typedef enum {
+    INPUT_PICK_PENDING = 0,
+    INPUT_PICK_DONE,       /* in the folder, moved there now or already good */
+    INPUT_PICK_NOT_ASKED,
+    INPUT_PICK_SAME_NAME,
+    INPUT_PICK_UNUSABLE,
+    INPUT_PICK_FAILED
+} InputPickOutcome;
+
+typedef struct {
+    const PlayerInputFilesJob *job;
+    const PlayerInputFile *file;   /* what the document being copied is for */
+    InputPickOutcome outcome;
+    int step, steps;
+    int placed;
+} InputPickCtx;
+
+static bool input_pick_cancelled(void *ctx) {
+    const PlayerInputFilesJob *job = ((const InputPickCtx *)ctx)->job;
+    return job->cancelled && job->cancelled(job->ctx);
+}
+
+static void input_pick_progress(void *ctx, uint64_t copied, int64_t expected) {
+    const InputPickCtx *pick = (const InputPickCtx *)ctx;
+    if (!pick->job->progress || expected <= 0) return;
+    const int one = copied >= (uint64_t)expected ? 100 : (int)(copied * 100u / (uint64_t)expected);
+    pick->job->progress(pick->job->ctx, (pick->step * 100 + one) / pick->steps);
+}
+
+static const PlayerInputFile *input_pick_wanted(const PlayerInputReport *needed, const char *name) {
+    for (size_t i = 0; i < needed->file_count && i < PLAYER_INPUT_FILES_MAX; i++) {
+        if (player_name_equals_ignore_case(needed->files[i].name, name)) return &needed->files[i];
+    }
+    return NULL;
+}
+
+/* The checked private copy, under the inbox's lock: into the game's folder when the disc check
+   will accept it. What stays in the inbox is deleted by the caller. */
+static bool input_pick_place(void *ctx, const char *path, const char *name, char *error,
+                             size_t error_size) {
+    InputPickCtx *pick = (InputPickCtx *)ctx;
+    const PlayerInputReport *needed = pick->job->needed;
+    const bool module = strcmp(pick->file->name, "EBOOT.elf") != 0;
+    char destination[NK_MAX_PATH * 2 + PLAYER_INPUT_FILE_NAME_MAX + 2];
+    if (input_pick_cancelled(ctx)) return false;
+    /* The provider was asked for the name twice, and may have answered otherwise. */
+    if (!player_name_equals_ignore_case(pick->file->name, name) ||
+        !player_is_usable_mips_elf32(path, module)) {
+        pick->outcome = INPUT_PICK_UNUSABLE;
+        return false;
+    }
+    int written = snprintf(destination, sizeof(destination), "%s%c%s", needed->folder,
+                           nk_platform_path_separator(), pick->file->name);
+    if (written <= 0 || (size_t)written >= sizeof(destination) ||
+        !nk_platform_mkdir_p_private(needed->folder)) {
+        snprintf(error, error_size, "%s", NK_UI_STR(INPUT_FILES_NO_FOLDER));
+        return false;
+    }
+    if (!nk_platform_path_missing(destination) &&
+        (pick->file->state != PLAYER_INPUT_FILE_UNUSABLE ||
+         player_is_usable_mips_elf32(destination, module))) {
+        pick->outcome = INPUT_PICK_DONE;
+        return true;
+    }
+    if (nk_rename_utf8(path, destination) != 0) {
+        snprintf(error, error_size, "%s", NK_UI_STR(INPUT_FILES_NO_FOLDER));
+        return false;
+    }
+    (void)nk_platform_sync_dir(needed->folder);
+    pick->placed++;
+    pick->outcome = INPUT_PICK_DONE;
+    return true;
+}
+
+static void input_pick_say(char *note, size_t size, const char *sentence) {
+    if (note[0]) player_font_append(note, size, " ");
+    player_font_append(note, size, sentence);
+}
+
+/* One sentence for every document with this outcome: the first three names, then how many more. */
+static void input_pick_say_names(char *note, size_t size, const char *format, const char *more_format,
+                                 char names[][64], const InputPickOutcome *outcomes, int count,
+                                 InputPickOutcome outcome) {
+    char list[3 * 66 + 32] = "";
+    char sentence[sizeof(list) + 128];
+    int named = 0, more = 0;
+    for (int i = 0; i < count; i++) {
+        bool repeated = false;
+        if (outcomes[i] != outcome) continue;
+        for (int j = 0; j < i && !repeated; j++) {
+            repeated = outcomes[j] == outcome && player_name_equals_ignore_case(names[i], names[j]);
+        }
+        if (repeated) continue;
+        if (named == 3) {
+            more++;
+            continue;
+        }
+        if (named++) player_font_append(list, sizeof(list), ", ");
+        player_font_append(list, sizeof(list), names[i]);
+    }
+    if (!named) return;
+    if (more) snprintf(sentence, sizeof(sentence), more_format, list, more);
+    else snprintf(sentence, sizeof(sentence), format, list);
+    input_pick_say(note, size, sentence);
+}
+
+void player_input_files_run(const PlayerInputFilesJob *job, PlayerInputFilesResult *result) {
+    char names[NK_FONT_IMPORT_MAX_FILES][64];
+    InputPickOutcome outcomes[NK_FONT_IMPORT_MAX_FILES] = { INPUT_PICK_PENDING };
+    const PlayerInputFile *wanted[NK_FONT_IMPORT_MAX_FILES] = { NULL };
+    char reason[256] = "";
+    InputPickCtx ctx = { .job = job };
+    memset(result, 0, sizeof(*result));
+    if (!job->pick || !job->needed || job->pick->count <= 0) return;
+    const int count = job->pick->count;
+    if (job->pick->picked > count) {
+        snprintf(result->note, sizeof(result->note), NK_UI_STR(INPUT_FILES_TOO_MANY_FORMAT),
+                 NK_FONT_IMPORT_MAX_FILES);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        char name[256] = "";
+        if (input_pick_cancelled(&ctx)) {
+            result->stopped = true;
+            return;
+        }
+        if (job->document_name(job->ctx, job->pick->paths[i], name, sizeof(name)) && name[0]) {
+            player_shorten_file_name(name, names[i], sizeof(names[i]));
+            wanted[i] = input_pick_wanted(job->needed, name);
+        } else {
+            snprintf(names[i], sizeof(names[i]), NK_UI_STR(INPUT_FILES_UNNAMED_FORMAT), i + 1);
+        }
+        if (!wanted[i]) outcomes[i] = INPUT_PICK_NOT_ASKED;
+    }
+    for (int i = 0; i < count; i++) {
+        for (int j = 0; wanted[i] && j < count; j++) {
+            if (j != i && wanted[j] == wanted[i]) {
+                outcomes[i] = INPUT_PICK_SAME_NAME;
+                snprintf(names[i], sizeof(names[i]), "%.63s", wanted[i]->name);
+            }
+        }
+        if (outcomes[i] == INPUT_PICK_PENDING) ctx.steps++;
+    }
+    for (int i = 0; i < count && !result->stopped; i++) {
+        char error[sizeof(reason)] = "";
+        if (outcomes[i] != INPUT_PICK_PENDING) continue;
+        PlayerStageImportOptions options = {
+            .max_bytes = PLAYER_PROGRAM_FILE_MAX_BYTES,
+            .expected_bytes = -1,
+            .cancelled = input_pick_cancelled,
+            .progress = input_pick_progress,
+            .consume = input_pick_place,
+            .callback_ctx = &ctx,
+        };
+        ctx.file = wanted[i];
+        ctx.outcome = INPUT_PICK_FAILED;
+        if (!input_pick_cancelled(&ctx)) {
+            (void)job->copy(job->ctx, job->pick->paths[i], job->inbox, &options, error,
+                            sizeof(error));
+        }
+        if (ctx.outcome != INPUT_PICK_DONE && input_pick_cancelled(&ctx)) result->stopped = true;
+        outcomes[i] = ctx.outcome;
+        if (ctx.outcome == INPUT_PICK_FAILED && !reason[0]) {
+            snprintf(reason, sizeof(reason), "%s", error[0] ? error : NK_UI_STR(INPUT_FILES_UNREADABLE));
+        }
+        ctx.step++;
+    }
+    result->placed = ctx.placed;
+    if (result->stopped) return;
+    char *note = result->note;
+    const size_t size = sizeof(result->note);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_FAILED_FORMAT),
+                         NK_UI_STR(INPUT_FILES_FAILED_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_FAILED);
+    if (reason[0]) input_pick_say(note, size, reason);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_UNUSABLE_FORMAT),
+                         NK_UI_STR(INPUT_FILES_UNUSABLE_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_UNUSABLE);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_SAME_NAME_FORMAT),
+                         NK_UI_STR(INPUT_FILES_SAME_NAME_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_SAME_NAME);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_NOT_ASKED_FORMAT),
+                         NK_UI_STR(INPUT_FILES_NOT_ASKED_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_NOT_ASKED);
+}
+
+const PlayerInputReport *player_app_input_files_needed(const PlayerApp *app) {
+    const PlayerInputFilesPick *pick = &app->input_files;
+    const PlayerInputReport *needed = NULL;
+    if (pick->for_title) {
+        needed = player_app_package_build_input(app, player_app_resolve_game(app, &pick->game));
+    } else if (strcmp(app->inspecting_game.disc_id, pick->game.disc_id) == 0 &&
+               strcmp(app->inspecting_game.iso_path, pick->game.iso_path) == 0) {
+        needed = &app->wizard.preflight.input;
+    }
+    return needed && needed->input_class == PLAYER_INPUT_ENCRYPTED_RETAIL &&
+           needed->file_count > 0 && needed->folder[0] ? needed : NULL;
+}
+
+bool player_app_input_files_ask(PlayerApp *app, int index) {
+    if (!app || app->content_import_notice[0] || index >= app->game_count) return false;
+    const GameRecord *game = index >= 0 ? &app->games[index] : &app->inspecting_game;
+    if (!game->disc_id[0]) return false;
+    app->input_files.for_title = index >= 0;
+    app->input_files.game = player_game_identity(game);
+    if (!player_app_input_files_needed(app)) return false;
+    app->input_files.request_picker = true;
+    return true;
+}
+
+void player_app_input_files_done(PlayerApp *app, const PlayerInputFilesResult *result,
+                                 bool page_current) {
+    PlayerInputFilesPick *pick = &app->input_files;
+    player_dev_log_add(app, "disc", "%.16s chosen program files: %d added%s", pick->game.disc_id,
+                       result->placed, result->stopped ? ", stopped" : "");
+    if (!page_current || !player_app_input_files_needed(app)) return;
+    if (pick->for_title) {
+        (void)player_app_build_package_preflight(app, player_app_resolve_game(app, &pick->game), true);
+    } else {
+        (void)player_app_recheck_inspected_disc(app);
+    }
+    /* After the check, which clears the note of the pick before. */
+    snprintf(pick->note, sizeof(pick->note), "%s", result->note);
+    snprintf(pick->note_disc, sizeof(pick->note_disc), "%s", pick->game.disc_id);
+}
+
+const char *player_app_input_files_note(const PlayerApp *app, const char *disc_id) {
+    return app->input_files.note[0] && strcmp(app->input_files.note_disc, disc_id) == 0
+        ? app->input_files.note : NULL;
 }
 
 static void player_package_preflight_set_blocker(
@@ -20515,6 +26987,7 @@ bool player_app_build_package_preflight(PlayerApp *app, int game_index,
     }
 
     memset(preflight, 0, sizeof(*preflight));
+    app->input_files.note[0] = '\0';
     for (size_t i = 0; i < PLAYER_INPUT_FILES_MAX; i++) preflight->input_file_sizes[i] = -1;
     player_package_preflight_remember_identity(
         preflight, game, have_runtime_root ? runtime_root : "",
@@ -20621,7 +27094,7 @@ bool player_app_build_package_preflight(PlayerApp *app, int game_index,
 
     player_build_compatibility_preflight_for_game(
         app, game, &checks, inspected.success, inspected.param_sfo_parsed,
-        &inspected.executables);
+        &inspected.executables, force && !app->build_session.is_building);
     preflight->input = checks.input;
     player_input_file_sizes(&preflight->input, preflight->input_file_sizes);
     blocking = player_preflight_blocking_check(&checks);
@@ -20697,21 +27170,39 @@ static const PlayerOutdatedTitle *player_outdated_find(const PlayerApp *app,
         sizeof(app->outdated.titles[0]), player_outdated_compare);
 }
 
+/* The scan's title for one card. Cards that share a disc ID share the package, but each has
+   its own disc image, which can be missing while the other's is there (#5911). */
+static const PlayerOutdatedTitle *player_outdated_find_image(const PlayerApp *app,
+                                                             const char *disc_id,
+                                                             uint64_t image) {
+    const PlayerOutdatedTitle *found = player_outdated_find(app, disc_id);
+    if (!found) return NULL;
+    const PlayerOutdatedTitle *end = app->outdated.titles + app->outdated.count;
+    while (found > app->outdated.titles && strcmp(found[-1].disc_id, disc_id) == 0) found--;
+    for (const PlayerOutdatedTitle *t = found; t < end && strcmp(t->disc_id, disc_id) == 0; t++) {
+        if (t->image == image) return t;
+    }
+    return found;
+}
+
 static const PlayerOutdatedTitle *player_outdated_find_package(const PlayerApp *app,
                                                                const GameRecord *game) {
-    if (!game) return NULL;
-    const PlayerOutdatedTitle *title = player_outdated_find(app, game->disc_id);
+    if (!game || !player_outdated_find(app, game->disc_id)) return NULL;
+    const PlayerOutdatedTitle *title = player_outdated_find_image(
+        app, game->disc_id, player_rebuild_image_key(game->iso_path));
     return title && strcmp(title->variant, game->enhancement_package_id) == 0 ? title : NULL;
 }
 
+/* Every card of the disc ID: they share the package. */
 static void player_outdated_remove(PlayerApp *app, const char *disc_id) {
-    const PlayerOutdatedTitle *found = player_outdated_find(app, disc_id);
-    if (!found) return;
-    size_t index = (size_t)(found - app->outdated.titles);
-    size_t after = (size_t)app->outdated.count - index - 1u;
-    memmove(&app->outdated.titles[index], &app->outdated.titles[index + 1u],
-            after * sizeof(app->outdated.titles[0]));
-    app->outdated.count--;
+    const PlayerOutdatedTitle *found;
+    while ((found = player_outdated_find(app, disc_id)) != NULL) {
+        size_t index = (size_t)(found - app->outdated.titles);
+        size_t after = (size_t)app->outdated.count - index - 1u;
+        memmove(&app->outdated.titles[index], &app->outdated.titles[index + 1u],
+                after * sizeof(app->outdated.titles[0]));
+        app->outdated.count--;
+    }
 }
 
 bool player_app_build_source_root(const PlayerApp *app, char *out, size_t out_size) {
@@ -20802,6 +27293,7 @@ bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
         snprintf(packages->disc_id, sizeof(packages->disc_id), "%s", game->disc_id);
         snprintf(scan->iso_paths[scan->count], sizeof(scan->iso_paths[0]), "%s",
                  game->iso_path);
+        packages->image = player_rebuild_image_key(game->iso_path);
         /* The package PLAY starts and a rebuild builds (#4325). */
         snprintf(packages->variant, sizeof(packages->variant), "%s", game->enhancement_package_id);
         GameRecord candidate = {0};
@@ -20892,7 +27384,7 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
         /* The library may have changed while the worker read the packages. */
         if (!scan->outdated[i]) continue;
         const PlayerOutdatedTitle *title = &scan->packages[i];
-        int index = player_app_find_game_by_disc_id(app, title->disc_id);
+        int index = player_app_find_built_game(app, title->disc_id, scan->iso_paths[i]);
         if (index < 0 || strcmp(title->variant, app->games[index].enhancement_package_id) != 0) {
             continue;
         }
@@ -20907,10 +27399,17 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     bool requeued = false;
     for (int i = queue->count - 1; i >= 0; i--) {
-        const PlayerOutdatedTitle *title =
-            player_outdated_find(app, queue->entries[i].disc_id);
-        if (queue->entries[i].state != PLAYER_REBUILD_NO_DISC || !title ||
-            title->disc_missing) continue;
+        if (queue->entries[i].state != PLAYER_REBUILD_NO_DISC) continue;
+        /* No card's disc is the package's: the discs that are there do not bring it back. It
+           goes when a disc with its ID is added, or when Rebuild all is asked again. */
+        if (queue->entries[i].image == PLAYER_REBUILD_IMAGE_NO_CARD) continue;
+        /* Its own image is back, not another one with the disc ID. */
+        int game = player_rebuild_entry_game(app, &queue->entries[i]);
+        const PlayerOutdatedTitle *title = player_outdated_find_image(
+            app, queue->entries[i].disc_id,
+            game >= 0 ? player_rebuild_image_key(app->games[game].iso_path)
+                      : queue->entries[i].image);
+        if (!title || title->disc_missing) continue;
         if (queue->active) {
             queue->entries[i].state = PLAYER_REBUILD_PENDING;
             requeued = true;
@@ -20966,7 +27465,7 @@ static void player_rebuild_record_answer(PlayerApp *app, bool rebuild_all) {
     snprintf(app->settings.rebuild_prompt_version,
              sizeof(app->settings.rebuild_prompt_version), "%s",
              app->outdated.player_version);
-    if (player_app_save_settings(app, NULL) != NK_OK) {
+    if (player_app_persist_settings(app) != NK_OK) {
         player_dev_log_add(app, "rebuild", "the prompt's answer could not be saved");
     }
     player_dev_log_add(app, "rebuild", "prompt answered: %s",
@@ -20991,13 +27490,13 @@ static int player_rebuild_find_count(const PlayerRebuildQueue *queue, int count,
     return -1;
 }
 
-/* PlayerRebuildEntry.image for an image path: FNV-1a, never 0. */
+/* PlayerRebuildEntry.image for an image path: FNV-1a, never 0 or PLAYER_REBUILD_IMAGE_NO_CARD. */
 static uint64_t player_rebuild_image_key(const char *iso_path) {
     uint64_t hash = 0xcbf29ce484222325ULL;
     for (const unsigned char *c = (const unsigned char *)iso_path; c && *c; c++) {
         hash = (hash ^ *c) * 0x100000001b3ULL;
     }
-    return hash ? hash : 1u;
+    return hash && hash != PLAYER_REBUILD_IMAGE_NO_CARD ? hash : 1u;
 }
 
 /* The card a queue entry builds: the image that queued it (#4923), else the first card
@@ -21012,10 +27511,66 @@ static int player_rebuild_entry_game(const PlayerApp *app, const PlayerRebuildEn
     return -1;
 }
 
+static bool player_game_image_there(const GameRecord *game) {
+    return game->iso_path[0] && nk_platform_file_exists(game->iso_path);
+}
+
+/* The card whose disc Rebuild all builds a package from, when no page asked: `first`, the
+   first card with the disc ID, unless several images share it (#5911). Then it is the image
+   the package was built from, by the executable and modules the package records; `first` when
+   the package does not say. When that image's file is gone, another card's is used only if it
+   is the same image, and never one the package says it was not built from, whatever checksums
+   the library stored for it: a file can be replaced in place. -1 when every image is there and
+   the package says that of each: it is rebuilt from none of them. Reads the disc images, so
+   never once a frame. */
+static int player_rebuild_package_card(const PlayerApp *app, int first, const char *variant) {
+    const char *disc_id = app->games[first].disc_id;
+    char root[NK_MAX_PATH];
+    if (player_app_count_games_with_disc_id(app, disc_id) < 2) return first;
+    bool have_root = player_outdated_package_root(app, root, sizeof(root));
+    bool recorded = false;
+    int gone = -1;
+    for (int i = first; i < app->game_count; i++) {
+        bool matches = false;
+        if (strcmp(app->games[i].disc_id, disc_id) != 0) continue;
+        if (!player_game_image_there(&app->games[i])) {
+            if (gone < 0) gone = i;
+        } else if (have_root && nk_title_manifest_aot_package_source_disc(
+                       root, disc_id, variant, app->games[i].iso_path, &matches)) {
+            if (matches) return i;
+            recorded = true;
+        }
+    }
+    /* No image that is there is the package's, so it was built from one that is gone, or
+       from one that no card has. */
+    if (recorded) return gone;
+    int from = first;
+    if (player_game_image_there(&app->games[from]) || !app->games[from].content_sha1[0]) return from;
+    for (int i = first; i < app->game_count; i++) {
+        if (strcmp(app->games[i].disc_id, disc_id) == 0 &&
+            strcmp(app->games[i].content_sha1, app->games[from].content_sha1) == 0 &&
+            player_game_image_there(&app->games[i])) return i;
+    }
+    return from;
+}
+
+/* The live queue's entry for one version of a disc (any version: NULL), or -1. An entry without
+   a version is every version while it waits; once its build runs it is the version that build
+   has, so another one is not in the queue (#5910). */
+static int player_rebuild_find(const PlayerApp *app, const char *disc_id, const char *variant) {
+    const PlayerRebuildQueue *queue = &app->rebuild_queue;
+    int index = player_rebuild_find_count(queue, queue->count, disc_id, variant);
+    if (index >= 0 && variant && !queue->entries[index].pinned &&
+        queue->entries[index].state == PLAYER_REBUILD_ACTIVE &&
+        player_app_rebuild_queue_owns_build(app) &&
+        strcmp(app->build_session.enhancement_package_id, variant) != 0) return -1;
+    return index;
+}
+
 static int player_rebuild_selected(const PlayerApp *app, const char *disc_id) {
     int index = disc_id && *disc_id ? player_app_find_game_by_disc_id(app, disc_id) : -1;
-    return player_rebuild_find_count(&app->rebuild_queue, app->rebuild_queue.count, disc_id,
-                                      index < 0 ? NULL : app->games[index].enhancement_package_id);
+    return player_rebuild_find(app, disc_id,
+                               index < 0 ? NULL : app->games[index].enhancement_package_id);
 }
 
 static int player_rebuild_active_index(const PlayerRebuildQueue *queue) {
@@ -21025,10 +27580,76 @@ static int player_rebuild_active_index(const PlayerRebuildQueue *queue) {
     return -1;
 }
 
-/* The queue goes on, or a paused one still finishes the build that runs. */
+/* library.json did not load at start, and an add has now started or read it: a waiting
+   game that is not in it is one the person was told to add again, not one they removed. */
+static void player_rebuild_queue_await_games(PlayerApp *app) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    for (int i = 0; i < queue->count; i++) {
+        PlayerRebuildEntry *entry = &queue->entries[i];
+        entry->awaits_game = entry->state == PLAYER_REBUILD_PENDING &&
+                             player_rebuild_entry_game(app, entry) < 0;
+    }
+}
+
+/* An entry whose own image is in the library again is waited for no more. */
+static void player_rebuild_queue_images_are_back(PlayerApp *app) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    for (int i = 0; i < queue->count; i++) {
+        PlayerRebuildEntry *entry = &queue->entries[i];
+        if (entry->awaits_game && player_rebuild_entry_game(app, entry) >= 0)
+            entry->awaits_game = false;
+    }
+}
+
+/* This image came into the library. When no entry has it, the game came back from another file
+   than the one that was queued: the queue has nothing to build for it, and its page offers Add
+   to queue again. An entry with this image is the one that is back, and another image of the
+   same disc ID is still waited for (#5983). */
+static void player_rebuild_queue_game_is_back(PlayerApp *app, const char *disc_id,
+                                              const char *iso_path) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    const uint64_t image = player_rebuild_image_key(iso_path);
+    for (int i = 0; i < queue->count; i++) {
+        if (strcmp(queue->entries[i].disc_id, disc_id) == 0 &&
+            (!queue->entries[i].image || queue->entries[i].image == image)) return;
+    }
+    for (int i = 0; i < queue->count; i++) {
+        if (strcmp(queue->entries[i].disc_id, disc_id) == 0) queue->entries[i].awaits_game = false;
+    }
+}
+
+/* Every game that waits is one to add again (awaits_game): there is nothing to build. */
+static bool player_rebuild_queue_awaits_all(const PlayerApp *app) {
+    bool awaits = false;
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
+        if (entry->state != PLAYER_REBUILD_PENDING) continue;
+        if (!entry->awaits_game) return false;
+        awaits = true;
+    }
+    return awaits;
+}
+
+/* What the queue shows of itself comes from this one rule: the count on the library's line, a
+   game's place, the queue screen's rows (player_app_build_queue_entry_game), Queue and, with
+   the rows, Resume. A game is shown while it builds or waits and is in the library. A waiting
+   game that left the library is not: a paused queue keeps its entry, for the same file added
+   again, and a running one drops it at its next step. While the library did not load nobody
+   can say which games are gone, so each one that waits counts (#5584); the queue screen is
+   not offered then. */
+static bool player_rebuild_entry_shown(const PlayerApp *app, const PlayerRebuildEntry *entry) {
+    return (entry->state == PLAYER_REBUILD_PENDING || entry->state == PLAYER_REBUILD_ACTIVE) &&
+           (app->library_not_loaded || player_rebuild_entry_game(app, entry) >= 0);
+}
+
+/* The queue goes on, or a paused one still finishes the build that runs. One that waits
+   for a library that did not load, or only for games to be added again, goes on no more
+   than a paused one. */
 static bool player_rebuild_queue_running(const PlayerApp *app) {
     return app && app->rebuild_queue.active && !app->rebuild_queue.paused &&
-           (!app->rebuild_queue.held || player_rebuild_active_index(&app->rebuild_queue) >= 0);
+           ((!app->rebuild_queue.held && !app->library_not_loaded &&
+             !player_rebuild_queue_awaits_all(app)) ||
+            player_rebuild_active_index(&app->rebuild_queue) >= 0);
 }
 
 /* The games this run of the queue has finished with: built, failed, or skipped
@@ -21088,12 +27709,18 @@ size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t ou
     } else if (player_app_build_queue_has_waiting(app) &&
                (app->outdated.count == 0 || app->outdated.banner_dismissed)) {
         /* Paused (the person's Pause, or a build could not start): nothing
-           builds until Resume. */
+           builds until Resume. Resume does nothing for games to be added again, and
+           only they are left when the line has no game to count. */
         int total = 0;
         (void)player_app_build_queue_place(app, "", &total);
-        written = total == 1
-            ? snprintf(out, out_size, "The build queue is paused. 1 game is waiting.")
-            : snprintf(out, out_size, "The build queue is paused. %d games are waiting.", total);
+        if (total == 0) {
+            written = snprintf(out, out_size, "%s", NK_UI_STR(ADAPTER_BUILD_QUEUE_AWAITS_GAMES));
+        } else if (total == 1) {
+            written = snprintf(out, out_size, "The build queue is paused. 1 game is waiting.");
+        } else {
+            written = snprintf(out, out_size, "The build queue is paused. %d games are waiting.",
+                               total);
+        }
     } else {
         int count = app->outdated.count;
         written = count == 1
@@ -21129,7 +27756,7 @@ static bool player_rebuild_other_package_builds(const PlayerApp *app, const Game
            strcmp(app->build_session.enhancement_package_id, game->enhancement_package_id) != 0;
 }
 
-bool player_app_request_play(PlayerApp *app, int game_index) {
+static bool player_app_request_play_as(PlayerApp *app, int game_index, bool online) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
     if (player_app_game_build_running(app, game)) {
@@ -21145,15 +27772,70 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
     /* Ask only when a rebuild can follow: its disc is there and it is not
        already waiting its turn. A PLAY pressed before the first scan has ended
        starts the game without asking: an older package still runs. */
-    if (!queued && !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
+    /* Rebuild now builds the package PLAY starts, so Play online asks only when it starts
+       that one too. */
+    if (!queued && !(online && game->enhancement_package_id[0]) &&
+        !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
         nk_platform_file_exists(game->iso_path) && player_selected_package_known_outdated(app, game)) {
         player_app_discard_launch_request(app);
         app->outdated.reminder_visible = true;
+        app->outdated.reminder_online = online;
         app->outdated.reminder_game = player_game_identity(game);
         return false;
     }
-    player_app_request_launch(app, game_index);
+    player_app_request_start(app, game_index, online);
     return app->request_launch && app->request_launch_index == game_index;
+}
+
+bool player_app_request_play(PlayerApp *app, int game_index) {
+    return player_app_request_play_as(app, game_index, false);
+}
+
+void player_settings_original_game(PlayerSettings *settings, const char *disc_id) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    if (!settings) return;
+    settings->cheats = false;
+    if (!player_disc_id_key(disc_id, key)) return;
+    const int index = title_play_index(settings, key);
+    if (index >= 0 && settings->title_play[index].mode == PLAYER_PLAY_ACE) {
+        settings->title_play[index].mode = PLAYER_PLAY_ENHANCED;
+    }
+}
+
+PlayerPlayOnline player_app_play_online_offer(const PlayerApp *app, int game_index) {
+    if (!app || game_index < 0 || game_index >= app->game_count) return PLAYER_PLAY_ONLINE_NONE;
+    const GameRecord *game = &app->games[game_index];
+    const PlayerRuntimePackageCacheEntry *entry = player_runtime_cache_for_game(app, game);
+    if (!entry || !entry->status_valid) return PLAYER_PLAY_ONLINE_NONE;
+    /* A good package that can't start is missing the game's own files, whichever package it is. */
+    if (entry->status == NK_RUNTIME_PACKAGE_OK && !entry->runtime_available)
+        return PLAYER_PLAY_ONLINE_NONE;
+    /* Either package answers for both, as they translate the same disc. The original game's may
+       be from before the count: a rebuild makes the package PLAY starts, here the Ace one. */
+    if (entry->online.original_available) {
+        return entry->online.original_ad_hoc || entry->online.selected_ad_hoc
+            ? PLAYER_PLAY_ONLINE_READY : PLAYER_PLAY_ONLINE_NONE;
+    }
+    return game->enhancement_package_id[0] && entry->online.selected_ad_hoc &&
+                   title_page_can_build_here(nk_platform_host_kind())
+        ? PLAYER_PLAY_ONLINE_BUILD : PLAYER_PLAY_ONLINE_NONE;
+}
+
+bool player_app_play_online(PlayerApp *app, int game_index) {
+    const PlayerPlayOnline start = player_app_play_online_offer(app, game_index);
+    /* Go offline (#4959): the button says so, and nothing starts, also from TURN ON on the card. */
+    if (start == PLAYER_PLAY_ONLINE_NONE || nk_offline() || app->launch_pending || app->is_game_running ||
+        player_app_game_build_running(app, &app->games[game_index])) return false;
+    if (start == PLAYER_PLAY_ONLINE_BUILD) {
+        return player_app_start_original_build(app, game_index);
+    }
+    if (player_app_online_play_consented(&app->settings)) {
+        return player_app_request_play_as(app, game_index, true);
+    }
+    if (!player_app_open_online_play_card(app, app->settings.online_play_server)) return false;
+    app->online_play_card_game = player_game_identity(&app->games[game_index]);
+    app->online_play_card_starts_game = true;
+    return true;
 }
 
 bool player_app_rebuild_reminder_visible(const PlayerApp *app) {
@@ -21179,6 +27861,7 @@ void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
     player_rebuild_reminder_close_if_building(app);
     if (!app->outdated.reminder_visible) return;
     app->outdated.reminder_visible = false;
+    const bool online = app->outdated.reminder_online;
     int index = player_app_resolve_game(app, &app->outdated.reminder_game);
     if (index < 0) return;
     if (!player_played_anyway(app, app->outdated.reminder_game.disc_id)) {
@@ -21193,7 +27876,7 @@ void player_app_rebuild_reminder_play_anyway(PlayerApp *app) {
                  sizeof(app->outdated.played_anyway[0]), "%s",
                  app->outdated.reminder_game.disc_id);
     }
-    player_app_request_launch(app, index);
+    player_app_request_start(app, index, online);
 }
 
 static bool player_rebuild_enqueue(PlayerApp *app, const char *disc_id, const char *iso_path);
@@ -21209,8 +27892,7 @@ void player_app_rebuild_reminder_rebuild_now(PlayerApp *app) {
 const PlayerRebuildEntry *player_app_rebuild_entry(const PlayerApp *app,
                                                    const GameRecord *game) {
     if (!app || !game || !game->disc_id[0]) return NULL;
-    int index = player_rebuild_find_count(&app->rebuild_queue, app->rebuild_queue.count,
-                                          game->disc_id, game->enhancement_package_id);
+    int index = player_rebuild_find(app, game->disc_id, game->enhancement_package_id);
     return index >= 0 ? &app->rebuild_queue.entries[index] : NULL;
 }
 
@@ -21325,10 +28007,12 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
     if (!f) return false;
     int schema = PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION;
     for (int i = 0; i < app->rebuild_queue.count; i++) {
-        if (app->rebuild_queue.entries[i].image) {
+        const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
+        if (entry->pinned && entry->kind == PLAYER_QUEUE_BUILD) {
             schema = PLAYER_REBUILD_QUEUE_SCHEMA_VERSION;
             break;
         }
+        if (entry->image) schema = PLAYER_REBUILD_QUEUE_IMAGE_SCHEMA_VERSION;
     }
     fprintf(f, "{\n  \"format\": \"%s\",\n  \"schema_version\": %d,\n  \"titles\": [",
             PLAYER_REBUILD_QUEUE_FORMAT, schema);
@@ -21423,7 +28107,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
         PlayerQueueKind kind = PLAYER_QUEUE_REBUILD;
         const NkJsonNode *target = schema >= PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION
             ? nk_json_obj_get(item, "variant") : NULL;
-        const NkJsonNode *image_node = schema >= PLAYER_REBUILD_QUEUE_SCHEMA_VERSION
+        const NkJsonNode *image_node = schema >= PLAYER_REBUILD_QUEUE_IMAGE_SCHEMA_VERSION
             ? nk_json_obj_get(item, "image") : NULL;
         const char *variant = target ? nk_json_get_string(target) : NULL;
         const uint64_t image = image_node ? player_rebuild_read_image(image_node) : 0u;
@@ -21434,7 +28118,9 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
                 nk_json_get_string(nk_json_obj_get(item, "state")), &state) ||
             (schema >= 2 && !player_queue_kind_from_name(
                 nk_json_get_string(nk_json_obj_get(item, "kind")), &kind)) ||
-            (target && (!variant || kind != PLAYER_QUEUE_REBUILD ||
+            (target && (!variant ||
+                        (kind != PLAYER_QUEUE_REBUILD &&
+                         schema < PLAYER_REBUILD_QUEUE_SCHEMA_VERSION) ||
                         (*variant && !nk_title_manifest_enhancement_variant_valid(variant)))) ||
             (image_node && !image) ||
             player_rebuild_find_count(queue, count, disc_id, variant) >= 0) {
@@ -21447,6 +28133,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
         queue->entries[count].kind = kind;
         queue->entries[count].pinned = target != NULL;
         queue->entries[count].image = image;
+        queue->entries[count].awaits_game = false;
         snprintf(queue->entries[count].variant, sizeof(queue->entries[count].variant), "%s",
                  variant ? variant : "");
         count++;
@@ -21477,23 +28164,77 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     return true;
 }
 
+static void player_rebuild_queue_settle(PlayerApp *app);
+
 static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
     memmove(&queue->entries[index], &queue->entries[index + 1],
             (size_t)(queue->count - index - 1) * sizeof(queue->entries[0]));
     queue->count--;
 }
 
+/* The disc of `game` was added to the library. old_image is the key of the file its record
+   named before, 0 for a new record. The entries of a disc that moved follow it, when the
+   library says that it is the same image (#5910). Another image of that disc ID is never
+   taken: an entry that waits, or was skipped, for an image that left the library goes, so
+   the new card shows no place or note that is not its own. One that a damaged library lost
+   (awaits_game) is still waited for (#5983). A game the queue skipped for its
+   missing disc waits again, behind the rest, while the queue runs; a finished queue forgets
+   the skip, so the card no longer asks for the disc (#5910). */
+static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game,
+                                            uint64_t old_image) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    int added = player_app_find_added_game(app, game);
+    if (added < 0) return;
+    const uint64_t image = player_rebuild_image_key(game->iso_path);
+    bool changed = false;
+    for (int i = 0; i < queue->count;) {
+        PlayerRebuildEntry *entry = &queue->entries[i];
+        const bool same_disc_id = strcmp(entry->disc_id, game->disc_id) == 0;
+        if (same_disc_id && old_image && entry->image == old_image) {
+            entry->image = image;
+            changed = true;
+        } else if (same_disc_id && !entry->awaits_game &&
+                   (entry->state == PLAYER_REBUILD_PENDING ||
+                    entry->state == PLAYER_REBUILD_NO_DISC) &&
+                   player_rebuild_entry_game(app, entry) < 0) {
+            player_dev_log_add(app, "rebuild", "%s: its image left the library; left the queue",
+                               entry->disc_id);
+            player_rebuild_queue_drop(queue, i);
+            changed = true;
+            continue;
+        }
+        i++;
+    }
+    const bool here = nk_platform_file_exists(game->iso_path);
+    for (int i = 0, left = queue->count; left > 0; left--) {
+        PlayerRebuildEntry entry = queue->entries[i];
+        if (!here || entry.state != PLAYER_REBUILD_NO_DISC ||
+            player_rebuild_entry_game(app, &entry) != added) {
+            i++;
+            continue;
+        }
+        player_rebuild_queue_drop(queue, i);
+        changed = true;
+        if (!queue->active) continue;
+        entry.state = PLAYER_REBUILD_PENDING;
+        queue->entries[queue->count++] = entry;
+        player_dev_log_add(app, "rebuild", "%s: its disc is back; it waits again", entry.disc_id);
+    }
+    if (changed && queue->active) player_rebuild_queue_settle(app);
+}
+
 /* Adds (or re-queues) one title, last in the queue, to build from the image at iso_path
    (NULL: the first card with the disc ID). */
 static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const char *iso_path,
                                      PlayerQueueKind kind) {
+    if (!title_page_can_build_here(nk_platform_host_kind())) return false;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     if (!player_rebuild_disc_id_valid(disc_id)) return false;
     int game = iso_path ? player_app_find_game_by_image(app, disc_id, iso_path)
                         : player_app_find_game_by_disc_id(app, disc_id);
     if (game < 0) return false;
     const char *variant = app->games[game].enhancement_package_id;
-    int index = player_rebuild_find_count(queue, queue->count, disc_id, variant);
+    int index = player_rebuild_find(app, disc_id, variant);
     if (index >= 0) {
         if (queue->entries[index].state == PLAYER_REBUILD_PENDING ||
             queue->entries[index].state == PLAYER_REBUILD_ACTIVE) return false;
@@ -21502,7 +28243,15 @@ static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const 
     }
     if (queue->count >= MAX_LIBRARY_GAMES) return false;
     bool siblings = player_rebuild_find_count(queue, queue->count, disc_id, NULL) >= 0;
-    if (siblings && kind != PLAYER_QUEUE_REBUILD) return false;
+    int active = player_rebuild_active_index(queue);
+    if (active >= 0 && !queue->entries[active].pinned &&
+        strcmp(queue->entries[active].disc_id, disc_id) == 0) {
+        /* Another version of the game that builds now: that build keeps its own, since an
+           entry without a version cannot stand beside one with a version. */
+        queue->entries[active].pinned = true;
+        snprintf(queue->entries[active].variant, sizeof(queue->entries[active].variant), "%s",
+                 app->build_session.enhancement_package_id);
+    }
     snprintf(queue->entries[queue->count].disc_id,
              sizeof(queue->entries[queue->count].disc_id), "%s", disc_id);
     queue->entries[queue->count].state = PLAYER_REBUILD_PENDING;
@@ -21511,6 +28260,7 @@ static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const 
     snprintf(queue->entries[queue->count].variant, sizeof(queue->entries[queue->count].variant),
              "%s", siblings ? variant : "");
     queue->entries[queue->count].image = iso_path ? player_rebuild_image_key(iso_path) : 0u;
+    queue->entries[queue->count].awaits_game = false;
     queue->count++;
     return true;
 }
@@ -21568,9 +28318,19 @@ static bool player_rebuild_waiting(const PlayerRebuildEntry *entry) {
 bool player_app_build_queue_has_waiting(const PlayerApp *app) {
     if (!app || !app->rebuild_queue.active) return false;
     for (int i = 0; i < app->rebuild_queue.count; i++) {
-        if (player_rebuild_waiting(&app->rebuild_queue.entries[i])) return true;
+        const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
+        /* A game the line counts, or one it says the queue waits for. */
+        if (player_rebuild_entry_shown(app, entry) ||
+            (entry->state == PLAYER_REBUILD_PENDING && entry->awaits_game)) return true;
     }
     return false;
+}
+
+bool player_app_build_queue_offers_screen(const PlayerApp *app) {
+    int total = 0;
+    if (!app || app->library_not_loaded) return false;
+    (void)player_app_build_queue_place(app, "", &total);
+    return total > 0;
 }
 
 int player_app_build_queue_entry_game(const PlayerApp *app, int entry) {
@@ -21601,7 +28361,8 @@ int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int 
            nothing moves past it, so it is always first. */
         int active = player_rebuild_active_index(&app->rebuild_queue);
         int selected = player_rebuild_selected(app, disc_id);
-        if (active >= 0) {
+        if (active >= 0 &&
+            player_rebuild_entry_shown(app, &app->rebuild_queue.entries[active])) {
             total = 1;
             if (active == selected) {
                 place = 1;
@@ -21609,7 +28370,8 @@ int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int 
         }
         for (int i = 0; i < app->rebuild_queue.count; i++) {
             const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
-            if (entry->state != PLAYER_REBUILD_PENDING) continue;
+            if (entry->state != PLAYER_REBUILD_PENDING ||
+                !player_rebuild_entry_shown(app, entry)) continue;
             total++;
             if (i == selected) place = total;
         }
@@ -21652,14 +28414,13 @@ bool player_app_build_queue_edit(PlayerApp *app, int index, int direction) {
     if (!direction) return player_queue_remove_at(app, index);
     int step = direction < 0 ? -1 : 1;
     int other = index + step;
-    /* Past finished titles, and past waiting ones whose game left the library
-       (the queue screen does not show them), to the next one the screen shows;
-       never past the one building. */
+    /* Past finished titles, and past waiting ones whose game or image left the
+       library (the queue screen does not show them), to the next one the screen
+       shows (player_app_build_queue_entry_game, the rule it lists by); never
+       past the one building. */
     while (other >= 0 && other < queue->count) {
-        const PlayerRebuildEntry *entry = &queue->entries[other];
-        if (entry->state == PLAYER_REBUILD_ACTIVE) break;
-        if (entry->state == PLAYER_REBUILD_PENDING &&
-            player_app_find_game_by_disc_id(app, entry->disc_id) >= 0) {
+        if (queue->entries[other].state == PLAYER_REBUILD_ACTIVE ||
+            player_app_build_queue_entry_game(app, other) >= 0) {
             break;
         }
         other += step;
@@ -21724,11 +28485,11 @@ bool player_app_rebuild_has_others(const PlayerApp *app, const char *disc_id) {
 
 /* Commit the whole choice or none of it. Never silently lose the last few
    packages of a large library when the queue is full. */
-bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
+bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id, const char *iso_path) {
     if (!app) return false;
     PlayerRebuildQueue *next = malloc(sizeof(*next));
     if (!next) {
-        player_app_set_build_error(app, "preflight", "Not enough memory for the build queue.", "");
+        player_app_set_build_refusal(app, NULL, false, "Not enough memory for the build queue.");
         return false;
     }
     *next = app->rebuild_queue;
@@ -21740,7 +28501,8 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
     for (int i = 0; i < app->outdated.count; ++i) {
         const PlayerOutdatedTitle *title = &app->outdated.titles[i];
         if (disc_id && strcmp(title->disc_id, disc_id) != 0) continue;
-        int index = player_app_find_game_by_disc_id(app, title->disc_id);
+        int index = iso_path ? player_app_find_game_by_image(app, title->disc_id, iso_path)
+                             : player_app_find_game_by_disc_id(app, title->disc_id);
         if (index < 0 || !player_rebuild_disc_id_valid(title->disc_id) ||
             strcmp(title->variant, app->games[index].enhancement_package_id) != 0) continue;
         for (int j = 0; j <= title->other_count; ++j) {
@@ -21749,26 +28511,41 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
             if (!player_rebuild_target(app, index, variant, &target) ||
                 !player_selected_package_known_outdated(app, &target)) continue;
             int at = player_rebuild_find_count(next, next->count, title->disc_id, variant);
+            uint64_t image = iso_path ? player_rebuild_image_key(iso_path) : 0u;
             if (at >= 0) {
                 PlayerRebuildEntry *waiting = &next->entries[at];
                 if (waiting->state == PLAYER_REBUILD_ACTIVE ||
                     (waiting->state == PLAYER_REBUILD_PENDING && waiting->pinned)) continue;
+                /* A page already asked for this one, from its own image. */
+                if (!image && waiting->state == PLAYER_REBUILD_PENDING &&
+                    player_rebuild_entry_game(app, waiting) >= 0) image = waiting->image;
                 player_rebuild_queue_drop(next, at);
+            }
+            PlayerRebuildState state = PLAYER_REBUILD_PENDING;
+            if (!image && player_app_count_games_with_disc_id(app, title->disc_id) > 1) {
+                int card = player_rebuild_package_card(app, index, variant);
+                /* No disc here is the package's: it is left alone, and its cards ask for its
+                   disc as for any that is missing. */
+                if (card < 0) state = PLAYER_REBUILD_NO_DISC;
+                image = card < 0 ? PLAYER_REBUILD_IMAGE_NO_CARD
+                                 : player_rebuild_image_key(app->games[card].iso_path);
             }
             if (next->count >= MAX_LIBRARY_GAMES) {
                 free(next);
-                player_app_set_build_error(app, "preflight",
-                    "The queue is full. Rebuild fewer games at a time.", "");
+                player_app_set_build_refusal(app, NULL, false,
+                    "The queue is full. Rebuild fewer games at a time.");
                 return false;
             }
             PlayerRebuildEntry *entry = &next->entries[next->count++];
+            /* The slot may still hold the entry that just moved down: none of it is kept. */
+            memset(entry, 0, sizeof(*entry));
             entry->kind = PLAYER_QUEUE_REBUILD;
-            entry->state = PLAYER_REBUILD_PENDING;
+            entry->state = state;
             entry->pinned = true;
-            entry->image = 0u;
+            entry->image = image;
             snprintf(entry->disc_id, sizeof(entry->disc_id), "%s", title->disc_id);
             snprintf(entry->variant, sizeof(entry->variant), "%s", variant);
-            ++added;
+            if (state == PLAYER_REBUILD_PENDING) ++added;
         }
     }
     app->rebuild_queue = *next;
@@ -21780,13 +28557,49 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
     return player_rebuild_queue_start(app, added);
 }
 
+/* Rebuild all found no disc that the package of disc_id and variant was built from: the
+   package is left alone. The queue notes it as skipped for its missing disc, so each card of
+   the disc ID says "Disc missing" and asks for the disc. A request that already waits or
+   builds is a page's own, and stays. */
+static void player_rebuild_queue_note_no_disc(PlayerApp *app, const char *disc_id,
+                                              const char *variant) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    int index = player_rebuild_find(app, disc_id, variant);
+    if (index >= 0) {
+        if (queue->entries[index].state == PLAYER_REBUILD_PENDING ||
+            queue->entries[index].state == PLAYER_REBUILD_ACTIVE) return;
+        player_rebuild_queue_drop(queue, index);
+    }
+    if (queue->count >= MAX_LIBRARY_GAMES || !player_rebuild_disc_id_valid(disc_id)) return;
+    PlayerRebuildEntry *entry = &queue->entries[queue->count++];
+    memset(entry, 0, sizeof(*entry));
+    entry->kind = PLAYER_QUEUE_REBUILD;
+    entry->state = PLAYER_REBUILD_NO_DISC;
+    entry->pinned = true;
+    entry->image = PLAYER_REBUILD_IMAGE_NO_CARD;
+    snprintf(entry->disc_id, sizeof(entry->disc_id), "%s", disc_id);
+    snprintf(entry->variant, sizeof(entry->variant), "%s", variant);
+    player_dev_log_add(app, "rebuild", "%s: no disc here is the one its package was built from; "
+                       "left alone", disc_id);
+}
+
 bool player_app_rebuild_all(PlayerApp *app) {
     if (!app) return false;
     player_rebuild_queue_begin_run(app);
     int added = 0;
     for (int i = 0; i < app->outdated.count; i++) {
-        if (player_rebuild_queue_add(app, app->outdated.titles[i].disc_id, NULL,
-                                     PLAYER_QUEUE_REBUILD)) {
+        const PlayerOutdatedTitle *title = &app->outdated.titles[i];
+        const char *iso_path = NULL;
+        int first = player_app_find_game_by_disc_id(app, title->disc_id);
+        if (first >= 0 && player_app_count_games_with_disc_id(app, title->disc_id) > 1) {
+            int card = player_rebuild_package_card(app, first, title->variant);
+            if (card < 0) {
+                player_rebuild_queue_note_no_disc(app, title->disc_id, title->variant);
+                continue;
+            }
+            iso_path = app->games[card].iso_path;
+        }
+        if (player_rebuild_queue_add(app, title->disc_id, iso_path, PLAYER_QUEUE_REBUILD)) {
             added++;
         }
     }
@@ -21807,7 +28620,8 @@ bool player_app_rebuild_queue_owns_build(const PlayerApp *app) {
 }
 
 bool player_app_rebuild_check_target(const PlayerApp *app, int index, GameRecord *target) {
-    if (!target || !player_app_rebuild_queue_owns_build(app) || index < 0 ||
+    if (!target || index < 0 ||
+        (!player_app_rebuild_queue_owns_build(app) && !player_app_build_is_original(app)) ||
         index != player_app_find_built_game(app, app->build_session.disc_id,
                                             app->build_session.iso_path)) return false;
     *target = app->games[index];
@@ -21893,11 +28707,53 @@ static bool player_prerequisite_flow_active(const PlayerApp *app) {
            phase == PLAYER_PREREQ_DOWNLOAD || app->prerequisites.resume_build_pending;
 }
 
+/* A disc is being set up: the wizard, or the page of a disc that was just opened. */
+static bool player_view_sets_up_disc(PlayerView view) {
+    return view == VIEW_SETUP_WIZARD || view == VIEW_INSPECTING || view == VIEW_SUPPORTED_TITLE ||
+           view == VIEW_EXPERIMENTAL_TITLE || view == VIEW_UNSUPPORTED_TITLE;
+}
+
+/* The image of `game` is gone, and a file with its disc ID that was just added is still to be
+   checked: it may be that image, moved. The library knows once the check has ended, so the
+   entry waits instead of being skipped (#5910). */
+static bool player_rebuild_disc_may_have_moved(const PlayerApp *app, const GameRecord *game) {
+    for (int i = 0; i < app->disc_check.count; i++) {
+        const PlayerDiscCheckItem *item = &app->disc_check.queue[i];
+        if (strcmp(item->disc_id, game->disc_id) == 0 &&
+            strcmp(item->iso_path, game->iso_path) != 0) return true;
+    }
+    return false;
+}
+
+/* The game an entry builds is being played: its package is in use, so it waits until the
+   game ends, and the queue goes on with the ones behind it (#5910). */
+static bool player_rebuild_entry_played(const PlayerApp *app, const PlayerRebuildEntry *entry) {
+    return app->is_game_running && strcmp(app->launch_session.disc_id, entry->disc_id) == 0;
+}
+
+/* The entry at `index` starts before the ones that wait (a game being played, say): it moves in
+   front of them, so the one that builds stays the first of those that are not finished. */
+static PlayerRebuildEntry *player_rebuild_queue_to_front(PlayerRebuildQueue *queue, int index) {
+    PlayerRebuildEntry entry = queue->entries[index];
+    int first = 0;
+    while (first < index && queue->entries[first].state != PLAYER_REBUILD_PENDING) first++;
+    memmove(&queue->entries[first + 1], &queue->entries[first],
+            (size_t)(index - first) * sizeof(entry));
+    queue->entries[first] = entry;
+    return &queue->entries[first];
+}
+
 void player_app_rebuild_queue_step(PlayerApp *app) {
     if (!app) return;
     player_rebuild_reminder_close_if_building(app);
     if (!app->rebuild_queue.active) return;
     PlayerRebuildQueue *queue = &app->rebuild_queue;
+    /* The build tools question is still open, but another card took its place and then went
+       back to the library: ask again, since the queue waits for the answer (#5910). */
+    if (app->prerequisites.phase == PLAYER_PREREQ_CONSENT &&
+        player_view_shows_library(app->active_view)) {
+        player_app_set_view(app, VIEW_PREREQ_CONSENT);
+    }
     int active = player_rebuild_active_index(queue);
     /* The queue's finished build whose game left the library: no check can report for it,
        so the queue would wait for good (#4485). A held queue or its last entry can leave
@@ -21968,44 +28824,75 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
        would be refused and pause the queue: wait, and the next game starts by itself
        once package_builder_poll has reaped it. A finished build whose package check
        has not reported keeps its session, whoever started it: the next build would
-       drop that check (#4558). */
-    if (queue->paused || queue->held || app->build_session.is_building ||
+       drop that check (#4558). A library that did not load can't say which games
+       are gone, so none is dropped below (#5584); nor is there anything to do while
+       only games to be added again wait. */
+    player_rebuild_queue_images_are_back(app);
+    if (queue->paused || queue->held || app->library_not_loaded ||
+        player_rebuild_queue_awaits_all(app) ||
+        app->build_session.is_building ||
         app->build_session.stop_pending ||
         player_app_build_check_outstanding(app) ||
-        app->launch_pending || player_prerequisite_flow_active(app)) return;
+        app->launch_pending || app->removal.running || player_prerequisite_flow_active(app)) return;
+    if (queue->tools_after_setup && !player_view_shows_library(app->active_view)) return;
+    queue->tools_after_setup = false;
+    bool changed = false;   /* an entry left or was settled without a build in this step */
     /* First, every waiting game the queue has nothing to build for leaves the
-       run, wherever it stands: gone from the library, or built some other way
-       since (Rebuild all can take a game whose own rebuild still runs or is
-       still being checked: it is outdated until that ends). Neither the
-       header's numbers nor the cards' count such a game (#4311). */
+       run, wherever it stands: gone from the library (unless it is one to add
+       again, awaits_game), or built some other way since (Rebuild all can take
+       a game whose own rebuild still runs or is still being checked: it is
+       outdated until that ends). Neither the header's numbers nor the cards'
+       count such a game (#4311). */
     for (int i = queue->count - 1; i >= 0; i--) {
-        const PlayerRebuildEntry *entry = &queue->entries[i];
+        PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
         int index = player_rebuild_entry_game(app, entry);
+        if (entry->awaits_game) continue;
         bool rebuilt_since = !entry->pinned && entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
-            index >= 0 && !player_app_game_is_outdated(app, &app->games[index]) &&
+            /* The package on disk says so: the list of outdated games names a rebuilt game until
+               the next scan has ended (#5910). Not asked on every frame while it is played. */
+            index >= 0 && !player_rebuild_entry_played(app, entry) &&
             !player_selected_package_known_outdated(app, &app->games[index]);
+        /* The cached status is of the version PLAY selects. */
         bool built_since = index >= 0 && entry->kind == PLAYER_QUEUE_BUILD &&
+            (!entry->pinned ||
+             strcmp(entry->variant, app->games[index].enhancement_package_id) == 0) &&
             player_app_cached_game_has_runtime(app, &app->games[index]);
         if (index < 0 || rebuilt_since || built_since) {
             player_dev_log_add(app, "rebuild", "%s: needs no build; left the queue",
                                entry->disc_id);
             player_rebuild_queue_drop(queue, i);
+            changed = true;
         }
     }
+    bool waits = false;     /* a game being played, or a disc being checked, is left */
     for (int i = 0; i < queue->count; i++) {
         PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
-        int index = player_rebuild_entry_game(app, entry);
-        if (index < 0) continue;                  /* dropped above */
-        const GameRecord *game = &app->games[index];
-        if ((app->is_game_running &&
-             strcmp(app->launch_session.disc_id, game->disc_id) == 0)) {
-            /* Its package is in use; it waits until the game ends. */
-            return;
+        if (player_rebuild_entry_played(app, entry)) {
+            waits = true;
+            continue;
         }
-        if (!game->iso_path[0] || !nk_platform_file_exists(game->iso_path)) {
+        int index = player_rebuild_entry_game(app, entry);
+        if (index < 0) continue;                  /* dropped above, or to be added again */
+        const GameRecord *game = &app->games[index];
+        const bool disc_gone = !game->iso_path[0] || !nk_platform_file_exists(game->iso_path);
+        if (disc_gone && player_rebuild_disc_may_have_moved(app, game)) {
+            waits = true;
+            continue;
+        }
+        /* A card that is open keeps its place: a start that is refused would put its own card
+           there, and the open one's Restart game, Play anyway or Try again would be gone with
+           what they carry. Nothing starts behind it, and the game waits as it is. A game that
+           needs no build, or whose disc is missing, is still passed: that opens no card. The
+           queue goes on when the card is closed. */
+        if (!disc_gone && app->active_view == VIEW_ERROR) {
+            waits = true;
+            continue;
+        }
+        changed = true;     /* unless it starts below, which returns */
+        if (disc_gone) {
             entry->state = PLAYER_REBUILD_NO_DISC;
             player_dev_log_add(app, "rebuild", "%s: its disc image is missing; skipped",
                                entry->disc_id);
@@ -22020,10 +28907,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                 continue;
             }
             /* A queue the last session left starts beside the first scan; its worker says
-               whether this package is still outdated. */
-            if (!app->outdated.identity_known &&
+               whether this package is still outdated. A game with no package needs no answer. */
+            const bool rebuild = entry->kind == PLAYER_QUEUE_REBUILD;
+            if (rebuild && !app->outdated.identity_known &&
                 (app->outdated.scan_running || app->outdated.scan_requested)) return;
-            if (!player_selected_package_known_outdated(app, &target)) {
+            if (rebuild && !player_selected_package_known_outdated(app, &target)) {
                 player_dev_log_add(app, "rebuild", "%s: package no longer outdated", entry->disc_id);
                 player_rebuild_queue_drop(queue, i--);
                 continue;
@@ -22037,28 +28925,33 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                                entry->disc_id);
             continue;
         }
+        entry = player_rebuild_queue_to_front(queue, i);
         entry->state = PLAYER_REBUILD_ACTIVE;
         queue->build_generation = 0;
         (void)player_app_rebuild_queue_save(app);
         player_dev_log_add(app, "rebuild", "%s: %s started", entry->disc_id,
                            entry->kind == PLAYER_QUEUE_BUILD ? "build" : "rebuild");
-        bool in_setup = app->active_view == VIEW_SETUP_WIZARD;
-        uint64_t previous_generation = app->build_session.session_generation;
-        if (!player_app_start_package_build_view(app, index, false, NULL, entry)) {
+        const PlayerView before = app->active_view;
+        bool in_setup = player_view_sets_up_disc(before);
+        if (!player_app_start_package_build_view(app, index, false, NULL, entry, true)) {
             if (in_setup && app->active_view == VIEW_ERROR) {
                 queue->deferred_start_error = app->last_error;
-                app->active_view = VIEW_SETUP_WIZARD;
-                /* A failed spawn also marks the new session failed. Its card
-                   is already saved; don't report it again next frame. A
-                   refusal before session creation leaves the old outcome alone. */
-                const PackageBuildSession *session = &app->build_session;
-                if (session->is_failed && session->session_generation != previous_generation) {
-                    app->build_outcome_handled_generation = session->session_generation;
-                }
+                app->active_view = before;
             }
             entry->state = PLAYER_REBUILD_PENDING;
             queue->paused = true;
             (void)player_app_rebuild_queue_save(app);
+            return;
+        }
+        if (in_setup && app->active_view == VIEW_PREREQ_CONSENT) {
+            /* The build needs the tools download. Its question waits until the disc is set
+               up: this start is undone, and the next one, over the library, asks (#5910). */
+            memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+            app->active_view = before;
+            entry->state = PLAYER_REBUILD_PENDING;
+            queue->tools_after_setup = true;
+            player_dev_log_add(app, "rebuild", "%s: the build tools question waits for the disc "
+                               "setup", entry->disc_id);
             return;
         }
         if (app->build_session.is_building) {
@@ -22066,7 +28959,58 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         }
         return;
     }
+    /* Only such games are left: nothing to save on every frame until that ends. */
+    if (waits && !changed) return;
     player_rebuild_queue_settle(app);
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+bool (*g_player_state_test_keep_awake)(bool on) = nk_platform_keep_awake;
+#define player_keep_awake g_player_state_test_keep_awake
+#else
+#define player_keep_awake nk_platform_keep_awake
+#endif
+
+/* Between two queued builds: the queue goes on by itself. Not while it waits for a person: paused
+   or held, at the tools question, until the next game, which is open, is closed, for a library
+   that did not load, for a game to be added again (#5584), or until a card that is open is
+   closed (player_app_rebuild_queue_step starts no build behind one). */
+static bool player_rebuild_queue_goes_on(const PlayerApp *app) {
+    const PlayerRebuildQueue *queue = &app->rebuild_queue;
+    if (!queue->active || queue->paused || queue->held ||
+        app->prerequisites.phase == PLAYER_PREREQ_CONSENT) return false;
+    if (player_rebuild_active_index(queue) >= 0) return true;
+    if (app->library_not_loaded || app->active_view == VIEW_ERROR) return false;
+    for (int i = 0; i < queue->count; i++) {
+        if (queue->entries[i].state != PLAYER_REBUILD_PENDING || queue->entries[i].awaits_game)
+            continue;
+        return !app->is_game_running ||
+               strcmp(app->launch_session.disc_id, queue->entries[i].disc_id) != 0;
+    }
+    return false;
+}
+
+void player_app_end_build_awake(PlayerApp *app) {
+    if (!app || !app->build_awake) return;
+    app->build_awake = false;
+    if (app->build_awake_granted && !player_keep_awake(false))
+        fprintf(stderr, "[PLAYER] The request to keep this PC awake could not be taken back.\n");
+    app->build_awake_granted = false;
+}
+
+void player_app_update_build_awake(PlayerApp *app) {
+    if (!app) return;
+    bool building = app->build_session.is_building || app->build_session.stop_pending ||
+                    app->prerequisite_job_started;
+    if (!building) {
+        if (!player_rebuild_queue_goes_on(app)) player_app_end_build_awake(app);
+        return;
+    }
+    if (app->build_awake) return;
+    app->build_awake = true;
+    app->build_awake_granted = player_keep_awake(true);
+    if (!app->build_awake_granted)
+        fprintf(stderr, "[PLAYER] This PC could not be kept awake; it may sleep during the build.\n");
 }
 
 bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
@@ -22076,6 +29020,11 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
     out->fraction = -1.0f;
     if (!app || !game) return false;
     const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, game);
+    if (entry && entry->state == PLAYER_REBUILD_NO_DISC) {
+        /* Skipped for the disc of another card with this disc ID, not for this one's. */
+        int skipped = player_rebuild_entry_game(app, entry);
+        if (skipped >= 0 && strcmp(app->games[skipped].iso_path, game->iso_path) != 0) entry = NULL;
+    }
     if (entry) {
         out->kind = entry->kind;
         out->queue_place = player_rebuild_run_place(app, game->disc_id, &out->queue_total);
@@ -22112,6 +29061,8 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
             out->detail = "Waiting in the build queue. It builds when its turn comes.";
             return true;
         }
+        /* These notes go once the game was built some other way (#5910). */
+        if (player_app_cached_game_has_runtime(app, game)) return false;
         if (entry->state == PLAYER_REBUILD_NO_DISC) {
             out->word = "Disc missing";
             out->detail = "The build queue skipped it: its disc image is missing. Add the "
@@ -22186,13 +29137,13 @@ bool player_app_nickname_prompt_answer(PlayerApp *app, const char *nickname) {
 }
 
 bool player_app_update_question_visible(const PlayerApp *app) {
-    return app && !app->settings.update_question_asked &&
+    return app && !nk_offline() && !app->settings.update_question_asked &&
            !app->settings.check_updates_at_start && !app->update_question_held &&
            !app->settings_newer_schema && !app->settings_unreadable &&
            !player_app_nickname_prompt_visible(app) &&
            player_view_shows_library(app->active_view) &&
-           !app->is_game_running && !app->launch_pending && !app->build_session.is_building &&
-           !player_rebuild_queue_running(app) && !app->wizard.is_extracting;
+           !app->is_game_running && !app->launch_pending && !app->request_launch &&
+           !app->build_session.is_building && !player_rebuild_queue_running(app) && !app->wizard.is_extracting;
 }
 
 void player_app_update_question_answer(PlayerApp *app, bool yes) {

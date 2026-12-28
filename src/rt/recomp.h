@@ -459,7 +459,7 @@ void sr_ge_vram_write_commit(uint32_t physical_addr, uint32_t width);
  * first/end are canonical VRAM addresses, end exclusive. Zero disables it.
  * Rearming after an accepted present clears the previous write indication. */
 void ge_watch_cpu_scanout(uint32_t first, uint32_t end, uint32_t pitch, uint32_t visible_row);
-int ge_scanout_cpu_written(void);
+int ge_scanout_written(void);
 static inline void sr_guest_vram_read_prepare_bytes(uint32_t addr, uint32_t width);
 
 /* --- Guest-memory span validation (issue #15) --------------------------------
@@ -2680,6 +2680,9 @@ void     gui_toast(const char *head, const char *text);
  * that would change the game, must not be switched on then (#5841). The refusal is logged by that
  * name and the player is told. 0, with nothing said, otherwise (hle_network.c). */
 int      sr_net_refuses_during_session(const char *what);
+/* While the game is paused (SrPauseHost.paused_pass): ends its online play when Go offline or Online
+ * play was turned to that in the launcher. The game hears of it when it goes on. */
+void     sr_net_paused_look(void);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2696,6 +2699,11 @@ void     gui_ace_vblank(uint32_t vcount);        /* Ace Mode's smooth motion: a 
 void     sr_display_note_gpu_present(void);
 /* Returns 1 only when the selected presenter accepted the validated frame. */
 int      gui_present(uint32_t fbaddr, int fmt, uint32_t stride);
+/* Shows the current picture again, when the window does not show a system dialog as it stands. It is no
+ * frame of the title's: it takes no output slot, adds no pacing sleep, and reaches neither the
+ * frame counts, the acceptance count, a capture nor the recording. Returns 1 when the window took
+ * it, 0 when it is to be tried again. Only the SDL3/Vulkan window draws dialogs. */
+int      gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride);
 void     gui_pump(void);                         /* service the window's pending events */
 int      gui_headless_acceptance_requested(void);
 int      gui_headless_acceptance_ready(void);
@@ -2713,6 +2721,9 @@ int      gui_stop_requested(void);
 /* 1 once the person asked to quit, whether or not the stop is due yet: a run the scheduler hands
  * back after that (a LoadExec from the guest's exit callback) is not continued. */
 int      gui_quit_requested(void);
+/* How often the window's graphics device was lost in this run (#5857), and the last loss in words
+ * ("" before the first), for the crash report. */
+unsigned gui_graphics_losses(const char **last);
 /* Releases the presenter, the SR_PERF summary first; idempotent. The driver calls it once the
  * scheduler returns, and gui_init registers it with atexit for a run that ends otherwise. */
 void     gui_shutdown(void);
@@ -2753,6 +2764,17 @@ typedef struct SrAwayPeriod {
     uint64_t start_ns;
     uint64_t end_ns;
 } SrAwayPeriod;
+/* One game picture, in host time (SDL_GetTicksNS): handed over for the screen, and shown on it. */
+typedef struct SrShown {
+    uint64_t queued_ns;
+    uint64_t shown_ns;
+} SrShown;
+/* The screen the window's pictures reach (SrPauseHost.take_shown). */
+typedef struct SrScreen {
+    uint64_t period_ns;   /* the refresh period its mode names; 0: no screen to pace by */
+    uint32_t epoch;       /* changes with the screen, its mode and the swapchain */
+    uint32_t room;        /* how many pictures can wait for it; one more is dropped. 0: not known */
+} SrScreen;
 typedef struct SrPauseHost {
     void (*audio_enter)(void);
     void (*audio_leave)(void);
@@ -2764,16 +2786,20 @@ typedef struct SrPauseHost {
     SrPauseFrame (*frame)(void);
     void (*leave)(void);
     /* The app can be away with or without a menu. Drain events while away and
-     * once before releasing the menu's input claim, then recheck the state. */
+     * once before releasing the menu's input claim, then recheck the state.
+     * backgrounded() must turn 0 when the app is closed while away: no return
+     * comes then, and the hold ends only with it (#5929). */
     int (*backgrounded)(void);
     void (*drain)(void);
-    /* Moves the away periods whose background and foreground edges came in one poll, so
-     * backgrounded() never reported them, into out[0..cap) and returns how many (each reported
-     * once). A period is [start_ns, end_ns) on the host monotonic clock the scheduler reads
-     * (SDL_GetTicksNS with SDL3, CLOCK_MONOTONIC or the performance counter without), and never
-     * begins before the end of the poll before it, because the game ran until then. The
-     * scheduler excludes the union of these intervals and of every held pump (#4335) from guest
-     * time, so a period that overlaps a hold is counted once (#4515). */
+    /* Moves the finished away periods into out[0..cap) and returns how many (each reported
+     * once), whether or not backgrounded() showed them in between; the scheduler drops one
+     * reported while a pause is open, which covers it. A period is [start_ns, end_ns) on the
+     * host monotonic clock the scheduler reads (SDL_GetTicksNS with SDL3, CLOCK_MONOTONIC or the
+     * performance counter without). One that a single poll took never begins before the end of the
+     * poll before it, because the game ran until then. A trip over two polls is reported by the
+     * second and begins at the edge the first one took. The scheduler excludes the union of these
+     * intervals and of every held pump (#4335) from guest time, so a period that overlaps a hold is
+     * counted once (#4515), and nothing before its last read of the clock (sched.c). */
     unsigned (*take_away_periods)(SrAwayPeriod *out, unsigned cap);
     /* A host pump the window system holds (#4335, sched_host_pump_held): audio_hold stops the
      * output device where it is, from inside the held pump, and audio_release restarts it once
@@ -2783,8 +2809,21 @@ typedef struct SrPauseHost {
      * supplies only one gets neither called. */
     int (*audio_hold)(void);
     int (*audio_release)(void);
+    /* Called on each pass of the pause loop, before its frame or while away: what must go on
+     * although the guest stands still. It must not run guest code or wake a guest thread. */
+    void (*paused_pass)(void);
+    /* The pace of an Enhanced or Ace run on a 60 Hz screen (#5856, sched.c pace_follow_screen).
+     * take_shown fills *screen and moves the game pictures shown on it since the last call into
+     * out[0..cap), oldest first; it returns how many. audio_rate has the output play `rate` times
+     * as fast, so that the sound keeps up with guest time. */
+    unsigned (*take_shown)(SrShown *out, unsigned cap, SrScreen *screen);
+    void (*audio_rate)(double rate);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
+/* Called on every turn of an open pause, the app in the background included; NULL when nothing
+ * needs it. An online ad hoc session keeps its connections with it (hle_network.c, #5661). It runs
+ * no guest code and leaves guest memory and the clock alone. */
+extern void (*sr_sched_pause_keep_alive)(void);
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the
  * SDL3/Vulkan window can draw the overlay; only then does the driver install enter, frame
  * and leave. busy_reason applies to every presenter. */
@@ -2976,6 +3015,15 @@ void sr_profile_dump(void);
  * SR_PROFILE_DUMP_VBLANKS dumps call sr_profile_dump. */
 void sr_profile_dump_final(void);
 void sr_profile_block(uint32_t target_pc);
+/* The blocks entered most often since SR_PROFILE turned the counts on, most first (equal counts by
+ * address), for the pause menu's Profile page (#314). Writes up to `max` and returns how many;
+ * *total gets the entries of every counted block. 0, and a total of 0, with profiling off. Reads
+ * the whole table: call it on the scheduler thread while the guest is stopped. */
+typedef struct SrProfBlock {
+    uint32_t pc;
+    uint64_t count;
+} SrProfBlock;
+unsigned sr_profile_top_blocks(SrProfBlock *out, unsigned max, uint64_t *total);
 /* Test accessors: defined only in SR_PROFILER_SELFTEST builds (recomp.c), but
  * declared unconditionally so no translation unit ever sees an implicit
  * declaration under any flag combination. */

@@ -19,6 +19,9 @@ import android.os.CancellationSignal;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.OpenableColumns;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -33,17 +36,24 @@ import android.widget.TextView;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
 
+import java.io.Closeable;
 import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -103,7 +113,8 @@ public class LauncherActivity extends SDLActivity {
                 }
             }
         } catch (RuntimeException failure) {
-            Log.w(NakagawaHost.TAG, "Optional document metadata is unavailable");
+            Log.w(NakagawaHost.TAG, "Optional document metadata is unavailable: "
+                    + NakagawaHost.reason(failure));
         }
         return metadata;
     }
@@ -123,6 +134,17 @@ public class LauncherActivity extends SDLActivity {
             OpenFile(InputStream stream, long length) {
                 super(stream);
                 this.length = length;
+            }
+        }
+
+        /** A check that refused the save, by the word the player's card goes by
+         * (player_app_save_copy_failed in src/player/player_state.c). Any other failure is "read". */
+        static final class Refused extends IOException {
+            final String check;
+
+            Refused(String check, String message) {
+                super(message);
+                this.check = check;
             }
         }
 
@@ -200,14 +222,20 @@ public class LauncherActivity extends SDLActivity {
                 check();
                 Entry root = source.root();
                 if (!root.directory || root.name == null || !root.name.matches("[A-Za-z0-9_-]{1,64}")) {
-                    throw new IOException("Select one save folder");
+                    throw new Refused("folder-name", "Select one save folder");
                 }
                 seen.add(root.id);
-                Files.createDirectories(inbox.toPath());
-                work = Files.createTempDirectory(inbox.toPath(), "pick-").toFile();
+                try {
+                    Files.createDirectories(inbox.toPath());
+                    work = Files.createTempDirectory(inbox.toPath(), "pick-").toFile();
+                } catch (IOException e) {
+                    throw storage(e);
+                }
                 File save = new File(work, root.name);
                 copyDirectory(source, root, save, 1);
-                if (!new File(save, "PARAM.SFO").isFile()) throw new IOException("Missing PARAM.SFO");
+                if (!new File(save, "PARAM.SFO").isFile()) {
+                    throw new Refused("param-sfo", "Missing PARAM.SFO");
+                }
                 synchronized (this) {
                     check();
                     prepared = work;
@@ -215,23 +243,37 @@ public class LauncherActivity extends SDLActivity {
                     work = null;
                 }
             } catch (IOException | RuntimeException e) {
-                failed("unreadable");
+                if (!cancelled) {
+                    String check = e instanceof Refused ? ((Refused) e).check : "read";
+                    Log.w(NakagawaHost.TAG, "SAVE_NOT_COPIED check=" + check + " "
+                            + NakagawaHost.reason(e));
+                    failed("unreadable:" + check);
+                }
             } finally {
                 if (work != null) remove(work);
             }
         }
 
+        private static Refused storage(IOException e) {
+            Refused refused = new Refused("storage", "Cannot write the copy: " + NakagawaHost.reason(e));
+            refused.initCause(e);
+            return refused;
+        }
+
         private void copyDirectory(Source source, Entry parent, File folder, int depth) throws IOException {
             check();
-            if (depth > maxDepth || !folder.mkdir()) throw new IOException("Cannot create save folder");
+            if (depth > maxDepth) throw new Refused("too-large", "Too many folders in one another");
+            if (!folder.mkdir()) throw new Refused("storage", "Cannot create save folder");
             source.children(parent.id, entry -> {
                 check();
                 String name = entry.name;
-                if (--remainingEntries < 0 || !seen.add(entry.id) || name == null || name.isEmpty()
+                if (--remainingEntries < 0) throw new Refused("too-large", "Too many save entries");
+                if (!seen.add(entry.id)) throw new IOException("Save entry listed twice");
+                if (name == null || name.isEmpty()
                         || name.equals(".") || name.equals("..") || name.indexOf('/') >= 0
                         || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0
                         || !StandardCharsets.UTF_8.newEncoder().canEncode(name)) {
-                    throw new IOException("Invalid save entry");
+                    throw new Refused("file-name", "Invalid save entry");
                 }
                 File child = new File(folder, name);
                 if (entry.directory) copyDirectory(source, entry, child, depth + 1);
@@ -239,8 +281,18 @@ public class LauncherActivity extends SDLActivity {
             });
         }
 
+        private static OutputStream create(File file) throws IOException {
+            try {
+                return Files.newOutputStream(file.toPath(), StandardOpenOption.CREATE_NEW);
+            } catch (FileAlreadyExistsException e) {
+                throw e;   // the provider listed one name twice, not a storage failure
+            } catch (IOException e) {
+                throw storage(e);
+            }
+        }
+
         private void copyFile(Source source, Entry entry, File file) throws IOException {
-            if (entry.size > remainingBytes) throw new IOException("Save too large");
+            if (entry.size > remainingBytes) throw new Refused("too-large", "Save too large");
             MessageDigest digest;
             try {
                 digest = MessageDigest.getInstance("SHA-256");
@@ -249,26 +301,31 @@ public class LauncherActivity extends SDLActivity {
             }
             long count = 0;
             try (OpenFile in = source.open(entry.id);
-                 OutputStream out = Files.newOutputStream(file.toPath(), StandardOpenOption.CREATE_NEW)) {
+                 OutputStream out = create(file)) {
                 if (in == null) throw new IOException("Cannot open document");
                 if (in.length >= 0 && entry.size >= 0 && in.length != entry.size) {
-                    throw new IOException("Document length changed");
+                    throw new Refused("changed", "Document length changed");
                 }
                 long expected = in.length >= 0 ? in.length : entry.size;
-                if (expected > remainingBytes) throw new IOException("Save too large");
+                if (expected > remainingBytes) throw new Refused("too-large", "Save too large");
                 reading = in;
                 check();
                 for (int n; (n = in.read(buffer)) != -1;) {
                     check();
-                    if (n <= 0 || n > remainingBytes || (expected >= 0 && n > expected - count)) {
-                        throw new IOException("Unexpected save size");
+                    if (n > remainingBytes) throw new Refused("too-large", "Save too large");
+                    if (n <= 0 || (expected >= 0 && n > expected - count)) {
+                        throw new Refused("changed", "Unexpected save size");
                     }
                     count += n;
                     remainingBytes -= n;
-                    out.write(buffer, 0, n);
+                    try {
+                        out.write(buffer, 0, n);
+                    } catch (IOException e) {
+                        throw storage(e);
+                    }
                     digest.update(buffer, 0, n);
                 }
-                if (expected >= 0 && expected != count) throw new IOException("Incomplete document");
+                if (expected >= 0 && expected != count) throw new Refused("changed", "Incomplete document");
             } finally {
                 reading = null;
             }
@@ -279,7 +336,7 @@ public class LauncherActivity extends SDLActivity {
                     digest.update(buffer, 0, n);
                 }
             }
-            if (!MessageDigest.isEqual(received, digest.digest())) throw new IOException("Incomplete save copy");
+            if (!MessageDigest.isEqual(received, digest.digest())) throw new Refused("storage", "Incomplete save copy");
             // The save's date, which the game's list shows and sorts by (#5559).
             if (entry.modified > 0) file.setLastModified(entry.modified);
         }
@@ -297,7 +354,185 @@ public class LauncherActivity extends SDLActivity {
         }
     }
 
-    private static final class SaveDocuments implements SaveTree.Source {
+    /** Copies one private file into one new folder of the tree the user picked (#4495), and reads
+     * it back. A provider has no exclusive create, so another app can write there too (#4646): the
+     * folder must be new and empty, a document must have the name and the ID this run was given,
+     * and anything else in the folder ends the copy by name. Nothing outside is ever deleted,
+     * since a document cannot be proved to hold only this run's bytes. */
+    static final class SaveCopy {
+        interface Target extends SaveTree.Source {
+            /** Makes a document and returns its ID. */
+            String create(String parent, String name, boolean directory) throws IOException;
+            /** The document as the provider lists it. */
+            SaveTree.Entry look(String id) throws IOException;
+            OutputStream write(String id) throws IOException;
+        }
+
+        /** Ends the copy with a status of its own. */
+        private static final class Refused extends IOException {
+            final String status, name;
+
+            Refused(String status, String name) {
+                super(status);
+                this.status = status;
+                this.name = name;
+            }
+        }
+
+        private final byte[] buffer = new byte[65536];
+        private volatile boolean stopped;
+        private volatile Closeable using;
+        private String folder;    // the new folder's name, from just before it is made
+        private String[] result;  // status, folder, the other document's name
+
+        /** Null while the copy goes on. */
+        synchronized String[] poll() {
+            return result;
+        }
+
+        /** The first result stays. */
+        synchronized void finish(String status, String other) {
+            if (result == null) result = new String[] { status, folder, other };
+        }
+
+        /** Ends the copy for the caller at once; a worker inside a provider's call makes nothing more. */
+        synchronized String[] stop() {
+            stopped = true;
+            finish(folder == null ? "cancelled" : "stopped", null);
+            return result;
+        }
+
+        // Called off both UI threads, as SaveTree.closeInput is.
+        void closeStream() {
+            Closeable stream = using;
+            if (stream != null) {
+                try {
+                    stream.close();
+                } catch (IOException | RuntimeException ignored) {
+                    // The stopped worker ends at its next check.
+                }
+            }
+        }
+
+        private void check() throws IOException {
+            if (stopped) throw new IOException("Copy stopped");
+        }
+
+        private synchronized void making(String name) throws IOException {
+            check();
+            folder = name;
+        }
+
+        void run(Target target, File source, String base, String file) {
+            String step = "folder";
+            try (InputStream in = Files.newInputStream(source.toPath())) {
+                SaveTree.Entry root = target.root();
+                if (!root.directory) throw new IOException("Not a folder");
+                Set<String> taken = new HashSet<>();
+                target.children(root.id, entry -> {
+                    check();
+                    if (entry.name != null) taken.add(entry.name.toLowerCase(Locale.ROOT));
+                });
+                String name = base;
+                for (int n = 2; taken.contains(name.toLowerCase(Locale.ROOT)); n++) name = base + "-" + n;
+                making(name);
+                String id = target.create(root.id, name, true);
+                step = "write";  // the folder is there now, so every end from here names it
+                SaveTree.Entry made = target.look(id);
+                if (!made.directory || !name.equals(made.name)) {
+                    if (made.name != null) making(made.name);
+                    throw new Refused("name", null);
+                }
+                holdsOnly(target, made, null, -1);
+                check();
+                SaveTree.Entry copy = target.look(target.create(made.id, file, false));
+                holdsOnly(target, made, copy, -1);
+                if (copy.directory || !file.equals(copy.name)) throw new Refused("name", null);
+                if (copy.size > 0) throw new Refused("other", copy.name);
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                long length = write(target, copy.id, in, digest);
+                byte[] written = digest.digest();
+                step = "compare";
+                if (read(target, copy.id, digest) != length
+                        || !MessageDigest.isEqual(written, digest.digest())) {
+                    throw new IOException("The copy differs");
+                }
+                holdsOnly(target, made, copy, length);
+                finish("done", null);
+            } catch (Refused refused) {
+                finish(refused.status, refused.name);
+            } catch (IOException | NoSuchAlgorithmException | RuntimeException e) {
+                finish(step, null);
+            } finally {
+                using = null;
+            }
+        }
+
+        /** The folder lists `mine` once, under its name and size, and nothing else. */
+        private void holdsOnly(Target target, SaveTree.Entry folder, SaveTree.Entry mine, long size)
+                throws IOException {
+            int[] found = { 0 };
+            target.children(folder.id, entry -> {
+                check();
+                if (mine == null || !mine.id.equals(entry.id)) throw new Refused("other", entry.name);
+                if (++found[0] > 1 || entry.directory != mine.directory || entry.name == null
+                        || !entry.name.equals(mine.name)
+                        || (size >= 0 && entry.size >= 0 && entry.size != size)) {
+                    throw new IOException("The document changed");
+                }
+            });
+            if (mine != null && found[0] == 0) throw new IOException("The document is gone");
+        }
+
+        private long write(Target target, String id, InputStream in, MessageDigest digest)
+                throws IOException {
+            long count = 0;
+            try (OutputStream out = target.write(id)) {
+                using = out;
+                for (int n; (n = in.read(buffer)) != -1; count += n) {
+                    check();
+                    out.write(buffer, 0, n);
+                    digest.update(buffer, 0, n);
+                }
+                out.flush();
+                if (out instanceof FileOutputStream) sync(((FileOutputStream) out).getFD());
+            }
+            return count;
+        }
+
+        /** A failed sync fails the copy: the read back can come from memory and still match.
+         * Only a provider's pipe, which cannot be synced (EINVAL), leaves it to the read back.
+         * Not FileDescriptor.sync, whose exception does not say which of the two it was. */
+        private static void sync(FileDescriptor file) throws IOException {
+            try {
+                Os.fsync(file);
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.EINVAL) throw new IOException("Not on the storage", e);
+            }
+        }
+
+        private long read(Target target, String id, MessageDigest digest) throws IOException {
+            long count = 0;
+            try (InputStream in = target.open(id)) {
+                using = in;
+                for (int n; (n = in.read(buffer)) != -1; count += n) {
+                    check();
+                    digest.update(buffer, 0, n);
+                }
+            }
+            return count;
+        }
+
+        /** A provider's name for one line of the page: no control characters, at most 80 characters. */
+        static String shown(String name) {
+            if (name == null) return "";
+            StringBuilder line = new StringBuilder();
+            name.codePoints().limit(80).forEach(c -> line.appendCodePoint(Character.isISOControl(c) ? ' ' : c));
+            return line.toString();
+        }
+    }
+
+    private static final class SaveDocuments implements SaveCopy.Target {
         private final ContentResolver resolver;
         private final Uri tree;
         private final CancellationSignal signal;
@@ -323,7 +558,7 @@ public class LauncherActivity extends SDLActivity {
             String mime = cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE));
             int flags = cursor.getColumnIndexOrThrow(Document.COLUMN_FLAGS);
             if (cursor.isNull(flags) || (cursor.getInt(flags) & Document.FLAG_PARTIAL) != 0) {
-                throw new IOException("Document is not complete");
+                throw new SaveTree.Refused("changed", "Document is not complete");
             }
             if (id == null || id.isEmpty() || mime == null || mime.isEmpty()) {
                 throw new IOException("Missing document metadata");
@@ -351,7 +586,11 @@ public class LauncherActivity extends SDLActivity {
 
         @Override
         public SaveTree.Entry root() throws IOException {
-            String id = DocumentsContract.getTreeDocumentId(tree);
+            return look(DocumentsContract.getTreeDocumentId(tree));
+        }
+
+        @Override
+        public SaveTree.Entry look(String id) throws IOException {
             try (Cursor cursor = query(document(id))) {
                 if (cursor.getCount() != 1 || !cursor.moveToFirst()) throw new IOException("No save folder");
                 SaveTree.Entry root = entry(cursor);
@@ -381,6 +620,27 @@ public class LauncherActivity extends SDLActivity {
             try {
                 long length = file.getLength();
                 return new SaveTree.OpenFile(file.createInputStream(), length); // owns the descriptor
+            } catch (IOException | RuntimeException e) {
+                file.close();
+                throw e;
+            }
+        }
+
+        @Override
+        public String create(String parent, String name, boolean directory) throws IOException {
+            Uri made = DocumentsContract.createDocument(resolver, document(parent),
+                    directory ? Document.MIME_TYPE_DIR : "application/zip", name);
+            if (made == null) throw new IOException("No document made");
+            return DocumentsContract.getDocumentId(made);
+        }
+
+        /** Not "wt": bytes another writer put in the document stay and fail the comparison. */
+        @Override
+        public OutputStream write(String id) throws IOException {
+            AssetFileDescriptor file = resolver.openAssetFileDescriptor(document(id), "w", signal);
+            if (file == null) throw new IOException("Cannot open document");
+            try {
+                return file.createOutputStream(); // owns the descriptor
             } catch (IOException | RuntimeException e) {
                 file.close();
                 throw e;
@@ -426,7 +686,8 @@ public class LauncherActivity extends SDLActivity {
                         signal.cancel();
                     });
                 } catch (RejectedExecutionException busy) {
-                    Log.w(NakagawaHost.TAG, "Save providers are still cancelling");
+                    Log.w(NakagawaHost.TAG, "Save providers are still cancelling: "
+                            + NakagawaHost.reason(busy));
                 }
             }
         }
@@ -449,6 +710,7 @@ public class LauncherActivity extends SDLActivity {
                 request.awaitingResult = true;
                 startActivityForResult(pick, request.code);
             } catch (RuntimeException failure) {
+                Log.w(NakagawaHost.TAG, "SAVE_PICKER_FAILED " + NakagawaHost.reason(failure));
                 request.awaitingResult = false;
                 request.copy.failed("unavailable");
             }
@@ -476,8 +738,102 @@ public class LauncherActivity extends SDLActivity {
         }
     }
 
+    /** Copy to a folder. Static, so a launcher Android made again during the picker finds it. */
+    private static final class CopyRequest {
+        final int code = sSaveCode.getAndUpdate(i -> i == 0x7fff ? 0x7000 : i + 1);
+        final SaveCopy copy = new SaveCopy();
+        final CancellationSignal signal = new CancellationSignal();
+        final File source;
+        final String folder, file;
+        boolean picking = true;
+
+        CopyRequest(File source, String folder, String file) {
+            this.source = source;
+            this.folder = folder;
+            this.file = file;
+        }
+
+        String[] end() {
+            if (!picking && copy.poll() == null) {
+                try {
+                    sSaveCancels.execute(() -> {
+                        copy.closeStream();
+                        signal.cancel();
+                    });
+                } catch (RejectedExecutionException busy) {
+                    Log.w(NakagawaHost.TAG, "Save providers are still cancelling");
+                }
+            }
+            return copy.stop();
+        }
+    }
+
+    private static final Object sCopyLock = new Object();
+    private static CopyRequest sCopy;
+
+    /** Called by player_host_save_copy on SDL's thread, with UTF-8 names: 1 opens the picker,
+     * 0 asks how the copy goes, 2 ends it. Null means it goes on; otherwise the status, the
+     * folder's name and the other document's name, and the request is over. */
+    private byte[][] copySave(int action, byte[] source, byte[] folder, byte[] file) {
+        String[] result;
+        synchronized (sCopyLock) {
+            if (action == 1) {
+                if (sCopy != null) sCopy.end(); // a player that ended without its release
+                CopyRequest request = new CopyRequest(new File(new String(source, StandardCharsets.UTF_8)),
+                        new String(folder, StandardCharsets.UTF_8), new String(file, StandardCharsets.UTF_8));
+                sCopy = request;
+                runOnUiThread(() -> startCopyPicker(request));
+            }
+            CopyRequest request = sCopy;
+            if (request == null) {
+                result = new String[] { "cancelled", null, null };
+            } else {
+                result = action == 2 ? request.end() : request.copy.poll();
+                if (result == null) return null;
+                sCopy = null;
+            }
+        }
+        byte[][] answer = new byte[3][];
+        for (int i = 0; i < 3; i++) answer[i] = SaveCopy.shown(result[i]).getBytes(StandardCharsets.UTF_8);
+        return answer;
+    }
+
+    private void startCopyPicker(CopyRequest request) {
+        if (request.copy.poll() != null) return;
+        try {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            startActivityForResult(pick, request.code);
+        } catch (RuntimeException failure) {
+            request.copy.finish("unavailable", null);
+        }
+    }
+
+    /** True when the result was Copy to a folder's. */
+    private boolean copyFolderPicked(int requestCode, int resultCode, Intent data) {
+        synchronized (sCopyLock) {
+            CopyRequest request = sCopy;
+            if (request == null || !request.picking || requestCode != request.code) return false;
+            request.picking = false;
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                request.copy.finish("cancelled", null);
+                return true;
+            }
+            SaveDocuments documents = new SaveDocuments(getApplicationContext().getContentResolver(),
+                    data.getData(), request.signal);
+            try {
+                sSaveCopies.execute(() ->
+                        request.copy.run(documents, request.source, request.folder, request.file));
+            } catch (RejectedExecutionException busy) {
+                request.copy.finish("busy", null);
+            }
+            return true;
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (copyFolderPicked(requestCode, resultCode, data)) return;
         synchronized (mSaveLock) {
             SaveRequest request = mSave;
             if (request != null && request.awaitingResult && requestCode == request.code) {
@@ -485,7 +841,8 @@ public class LauncherActivity extends SDLActivity {
                 if (resultCode == RESULT_CANCELED || sCurrent != this) {
                     request.copy.failed("cancelled");
                 } else if (resultCode != RESULT_OK || data == null || data.getData() == null) {
-                    request.copy.failed("unreadable");
+                    Log.w(NakagawaHost.TAG, "SAVE_PICKER_NO_FOLDER result=" + resultCode);
+                    request.copy.failed("unreadable:read");
                 } else {
                     SaveDocuments documents = new SaveDocuments(getApplicationContext().getContentResolver(),
                             data.getData(), request.signal);
@@ -494,7 +851,8 @@ public class LauncherActivity extends SDLActivity {
                         sSaveCopies.execute(() -> request.copy.prepare(documents, inbox));
                         request.copying = true;
                     } catch (RejectedExecutionException busy) {
-                        request.copy.failed("unreadable");
+                        Log.w(NakagawaHost.TAG, "SAVE_COPY_BUSY " + NakagawaHost.reason(busy));
+                        request.copy.failed("unreadable:busy");
                     }
                 }
                 return;
@@ -536,6 +894,20 @@ public class LauncherActivity extends SDLActivity {
     }
 
     /**
+     * Whether Android's result is the person's answer, so that ASKED may keep it (#5903). An
+     * interrupted request delivers nothing. A question closed without a choice reports the
+     * permission as refused, but leaves its state as it was (developer.android.com, "Notification
+     * runtime permission"): shouldShowRequestPermissionRationale is false before and after. The
+     * first real no turns it true, and the second turns it from true to false. A permission
+     * Android blocks without a question also stays false, and so is not kept: each time a feature
+     * needs it the sentence shows once, never by itself again.
+     */
+    static boolean answered(boolean delivered, boolean granted, boolean rationaleBefore,
+                            boolean rationaleAfter) {
+        return delivered && (granted || rationaleBefore || rationaleAfter);
+    }
+
+    /**
      * Whether a build state is a build starting: not running before, running now. A build's
      * later steps (every percent) are not, so a build asks at most once.
      */
@@ -547,6 +919,9 @@ public class LauncherActivity extends SDLActivity {
     private static final Set<String> sNotNow = new HashSet<>();
     /** Permissions whose sentence this launcher has on screen. UI thread. */
     private final Set<String> mShowing = new HashSet<>();
+    /** Permissions Android is asking about for this launcher, each with the rationale answer from
+     *  before the question. UI thread. */
+    private final Map<String, Boolean> mAsking = new HashMap<>();
     /** The last build state this launcher was given. UI thread. */
     private boolean mBuildRunning;
 
@@ -564,7 +939,8 @@ public class LauncherActivity extends SDLActivity {
         SharedPreferences asked = getSharedPreferences(ASKED, MODE_PRIVATE);
         if (!showsSentence(asked.getBoolean(permission, false),
                            shouldShowRequestPermissionRationale(permission),
-                           mShowing.contains(permission), sNotNow.contains(permission))) {
+                           mShowing.contains(permission) || mAsking.containsKey(permission),
+                           sNotNow.contains(permission))) {
             return;
         }
         boolean notifications = NOTIFICATIONS.equals(permission);
@@ -572,7 +948,7 @@ public class LauncherActivity extends SDLActivity {
         new AlertDialog.Builder(this)
             .setMessage(notifications ? R.string.ask_notifications : R.string.ask_local_network)
             .setPositiveButton(R.string.ask_continue, (dialog, which) -> {
-                asked.edit().putBoolean(permission, true).apply();
+                mAsking.put(permission, shouldShowRequestPermissionRationale(permission));
                 requestPermissions(new String[] { permission },
                                    notifications ? ASK_NOTIFICATIONS : ASK_LOCAL_NETWORK);
             })
@@ -587,11 +963,20 @@ public class LauncherActivity extends SDLActivity {
         if (requestCode == ASK_NOTIFICATIONS || requestCode == ASK_LOCAL_NETWORK) {
             // The player reads the answer itself (localNetworkAllowed); a refused notification
             // leaves the build's service running without one.
-            boolean granted = grantResults.length > 0
-                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            String permission = requestCode == ASK_NOTIFICATIONS ? NOTIFICATIONS : LOCAL_NETWORK;
+            // A launcher Android made again while the question was open knows no earlier answer. An
+            // earlier no is in ASKED already.
+            boolean before = Boolean.TRUE.equals(mAsking.remove(permission));
+            boolean delivered = grantResults.length > 0;
+            boolean granted = delivered && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            boolean answered = answered(delivered, granted, before,
+                                        shouldShowRequestPermissionRationale(permission));
+            if (answered) {
+                getSharedPreferences(ASKED, MODE_PRIVATE).edit().putBoolean(permission, true).apply();
+            }
             Log.i(NakagawaHost.TAG, "PERMISSION_ANSWERED "
                 + (requestCode == ASK_NOTIFICATIONS ? "notifications" : "local network")
-                + (granted ? " allowed" : " refused"));
+                + (granted ? " allowed" : answered ? " refused" : " closed"));
             return;
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
@@ -613,7 +998,8 @@ public class LauncherActivity extends SDLActivity {
         });
     }
 
-    /** Called by player_host_ask_local_network on SDL's thread when Local play is turned on. */
+    /** Called by player_host_ask_local_network on SDL's thread when Local play, or Online play
+     *  with a server on the home network, is turned on. */
     private void askLocalNetwork() {
         runOnUiThread(() -> ask(LOCAL_NETWORK));
     }
@@ -650,6 +1036,7 @@ public class LauncherActivity extends SDLActivity {
         File packageInbox = getExternalFilesDir("package-import");
         NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX",
                 packageInbox == null ? "" : packageInbox.getAbsolutePath());
+        NakagawaHost.setenv("NK_ANDROID_VULKAN_1_1", NakagawaHost.vulkanAnswer(this));
         // SDL's onCreate reports the path of the start's data as a dropped file, and the player would
         // open it. A file comes in through the launcher's own pickers only (onActivityResult), so the
         // data is dropped first. SDL reads it nowhere else.

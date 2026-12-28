@@ -75,6 +75,10 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
         }
         scr_flow_bytes(a, sizeof(a), model->total_bytes);
         (void)snprintf(text, sizeof(text), NK_UI_STR(PREREQ_TOTAL_FORMAT), a, model->item_count);
+        if (model->go_offline) {
+            nk_ui_text_role(ui, FLOW_ID_STATUS, NK_UI_STR(SHARED_OFFLINE_REASON), NK_UI_TYPE_BODY_S,
+                            theme->warning);
+        }
         if (scr_flow_foot(ui)) {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
@@ -83,7 +87,8 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
                             theme->warning);
             if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
                 if (nk_ui_button(ui, PLAYER_UI_ID_PREREQ_ACCEPT, NK_UI_STR(PREREQ_DOWNLOAD),
-                                 NK_UI_BUTTON_PRIMARY)) {
+                                 NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL |
+                                     (model->go_offline ? NK_UI_BUTTON_DISABLED : 0u))) {
                     result = action(PLAYER_UI_ACTION_PREREQ_ACCEPT, 0u, PLAYER_UI_PRIMARY_NONE);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_PREREQ_CANCEL, NK_UI_STR(PREREQ_CANCEL), 0u)) {

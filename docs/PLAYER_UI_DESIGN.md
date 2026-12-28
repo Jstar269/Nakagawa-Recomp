@@ -91,10 +91,11 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 
 ### Type
 
-Fonts are SIL OFL 1.1 files in `assets/fonts/ui/`, registered in eight slots (`NK_UI_FONT_*`); every face falls
-back to Geist and then Noto Sans JP. Noto Sans JP, most of the set's bytes, is read only when a text first holds a
-character no face already read has (`nk_ui_ttf_add_font_deferred`, #4027); that text waits for it, so it draws with
-the face from its first frame, and a library of Latin names never reads it. Sizes are logical px; tracking is CSS
+Fonts are SIL OFL 1.1 files in `assets/fonts/ui/`, registered in nine slots (`NK_UI_FONT_*`); every face falls
+back to Geist, then Noto Sans JP, then Noto Sans KR for the Hangul the others lack. The two Noto faces, most of the
+set's bytes, are each read only when a text first holds a character no face already read has
+(`nk_ui_ttf_add_font_deferred`, #4027); that text waits for it, so it draws with the face from its first frame. A
+library of Latin names reads neither, and Japanese text never reads the Korean face. Sizes are logical px; tracking is CSS
 letter-spacing (it follows every character).
 
 | Role (`NK_UI_TYPE_*`) | Face | Size / line | Tracking | Use |
@@ -127,7 +128,10 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   run, as the error card does for its `DATA` details box.
 - **Long text that can be read elsewhere** (a value with its own editor or detail page, a game card's name, a log
   line) is shortened with `nk_ui_text_clamp`: it keeps as many whole lines as the call allows and ends the last in
-  an ellipsis. A game card's name keeps two lines.
+  an ellipsis. A word wider than the line, such as a Japanese name without spaces, is cut between letters. A game
+  card's name keeps two lines, and the game's page and dialogs show it whole.
+- **A path** wraps whole after its separators (`nk_ui_text_break_path`), or, where it has only so many lines, loses
+  its middle and keeps its end, the file's name (`nk_ui_text_clamp_path`).
 - **Text with nowhere else to be read** wraps whole, and the page or card it sits in scrolls when it is taller than
   the room between the bars (see [Layout grid](#layout-grid) for the cases at larger text sizes).
 - Wrapped text stays inside its box and keeps its wrapped height when a column is overfull (see
@@ -234,14 +238,29 @@ user left it by is scrolled into view (`nk_ui_focus_return`). What goes on below
 page's card included. A card page whose buttons would lie under the edge keeps them in a foot that does not scroll
 (`scr_flow_begin_footed`, `scr_flow_foot`), and Down takes each row of the card, cut off or not, before the foot. The
 running build's card is the one page that opens elsewhere: it follows its newest line of output.
+
+A button whose action can't be undone carries `NK_UI_BUTTON_FINAL` (#4318): it counts only a press that began once it
+had been on the screen for a second (`NK_UI_FINAL_WAIT_S`), from the pointer, a finger, the keyboard and a controller
+alike, so that nobody gives such an answer before they could read the question. An earlier press does nothing, and one
+held from before does not count when it is let go. The button looks as it always does, and Cancel or Back answers at
+once. A host that draws only when something changes says how late it is with `nk_ui_input_read`. DELETE EVERYTHING,
+REMOVE (from the library), DELETE WITHOUT A BACKUP (#5807), REMOVE FONTS, REMOVE TOOLS, CLEAR SHARED LIBRARY CACHE,
+STOP GAME, QUIT and the pause menu's quit question have it, and so has RESET AND KEEP A BACKUP, which moves all the
+user's data away. DOWNLOAD COVER
+ART and SHOW NEWS have it while they are off (`scr_wizard_online_switch`), because they let Nakagawa connect with no
+further question; turning them off needs no wait. DOWNLOAD has it on the Cheat database page, in the build tools'
+question and for a found update. Every other `DANGER` button stands in `FinalButtonSourceTests`
+(`tests/native/test_player_ui.py`) with the reason why it needs none.
+
 Page Up and Page Down (the pad's triggers) scroll a card page's card where the page has no other use for them.
 
 The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push
 (`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
 the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
 into view, one with nowhere to go too.
-The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
-again once it settles. A wheel over anything else is
+While a list, or anything else, still moves, the launcher draws at the display's own rate: after a frame it waits only
+for what is left of the display's frame (`nk_ui_frame_wait_s`; 60 Hz where the rate is not known), then for input again
+once everything has settled (`player_ui_nk_wait_ms`). A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers
 for the rest, so its length costs nothing (`test_scroll_container` in `tests/native/test_nk_ui_core.c`).
 
@@ -312,8 +331,10 @@ whole window. On the desktop the safe area is the whole window. Clay clips at mo
 long text with `nk_ui_text_clamp` instead of clipping it, but only text the player can read whole another way (a
 value with its own editor or detail page); text with no other place to be read wraps whole on a page that scrolls.
 One exception is by design: at the design text size a setting's sentence beside its button is clamped to two lines,
-so the rows keep their side-by-side layout (Settings > Enhanced uses compact value rows and one focused-option detail panel instead). Above it, a sentence that would be cut makes the rows stack, and under
-its button the sentence wraps whole.
+so the rows keep their side-by-side layout (Settings > Enhanced uses compact value rows and one focused-option detail panel instead). Settings > Online and developer is not part of that exception
+(`WizardColumn.whole`): its sentences say what connects, so beside its button each wraps whole and its row grows
+(#5833). Above the design text size, a sentence that would be cut makes the rows stack, and under its button the
+sentence wraps whole.
 
 A word wider than its whole box (a folder's name, a long identifier) would still run past it, as the layout wraps
 only between words: text that can hold one goes through `nk_ui_text_break`, which breaks such a word across lines
@@ -434,7 +455,8 @@ decode falls back to the project-drawn geometric form, which tests and SDL-free 
   key, click, wheel notch or pad press, or a pad that connects, ends touch; the system's Back leaves the active
   input as it is. A press the player answers before the launcher sees it, such as Esc leaving Settings or Start in
   the library, ends touch too (`player_ui_nk_note_host_press`, #4629); keys typed into the find box or the nickname
-  editor do not.
+  editor do not. The pause menu follows the same rule, and starts with touch when the game's last press was a finger's
+  (`nk_overlay_host_opened_by_touch`), so its bar offers RESUME or BACK to tap (#5924).
 - A pad that connects switches the set at once; when it disconnects the set falls back to another connected pad or
   to the keyboard. Pointer motion alone never switches.
 
@@ -532,9 +554,9 @@ as you type, with an on-screen keyboard for controllers, and Esc or B clears and
 would collide with the letter shortcuts, so "/" and Ctrl+F open it from a hardware keyboard and every letter shortcut stays (#1742). A library holds up to 4096 games; only the page shown reads
 its disc icons and checks its packages, so a page of a large library costs what a small library does. Empty library: one centred 640 px card with a disc icon, `TITLE` "Add your first game", a `BODY`
 line, the primary START SETUP WIZARD button (the default focus), CHOOSE A DISC IMAGE, and a caption about dropping a
-disc image onto the window. Android is not a PC and its window takes no dropped file (`player_ui_host_is_pc`): there the
-card, TEST THIS DEVICE, the setup wizard and the title page say "this device" instead of "this PC", and neither the
-card nor the wizard mentions dropping a file.
+disc image onto the window. On a device that is not a desktop computer (`nk_device_is_pc`: Android, or a Steam Deck) the
+card, TEST THIS DEVICE, the setup wizard and the title page say "this device" instead of "this PC". Android's window
+takes no dropped file (`player_ui_host_is_pc`), so there neither the card nor the wizard mentions dropping one.
 
 TEST THIS PC: the demos that come with Nakagawa (the showcase packages beside the player) never join the grid. They
 sit in their own row under it, or under the empty-library card while the user has no games, so the setup wizard is
@@ -563,8 +585,10 @@ since its file may hold other bytes now.
 Aside: the hero, then a GAME BUILD card (eyebrow, status pill, the status detail in `BODY_S` `muted`, and any input
 note in an inset `info` box). The detail follows the package state (ready, checking, building, check failed,
 missing, starting, running), never the primary action: while its game runs, a ready package says "Running now.
-Stop the game to rebuild or change settings." The input note about decrypted files shows only while the package
-still needs them. Main column: eyebrow LIBRARY › TITLE, the name in `TITLE_XL`, the disc ID in `DATA`, the status
+Stop the game to rebuild or change settings." Only the card whose disc image was started is starting or running;
+the page of another image with the same disc ID, which shares the package and the saves, says "Another version of
+this game is running. Stop it to rebuild, remove or change this one." The input note about decrypted files shows
+only while the package still needs them. Main column: eyebrow LIBRARY › TITLE, the name in `TITLE_XL`, the disc ID in `DATA`, the status
 pill and tag (YOUR DISC, BETA / UNOFFICIAL or the disc check's word, as on the card), then for a checked disc
 one `BODY_S` `muted` sentence on what the check found (for UNKNOWN DUMP: not in the disc list, which doesn't
 mean bad, only not shown to be retail, and its disc ID isn't one the list names), then a PICTURE card when the last run of this game fell back to a
@@ -590,14 +614,19 @@ refused to present does not use it up.
 
 A game whose recorded rating is WON'T BOOT that can be built on this device has one sentence in `BODY_S` `warning`
 right above the action row: "You can build this game, but it may not start up yet." A game nobody has rated, an
-untested one included, has no such line. Building stays possible (#5355).
+untested one included, has no such line, and neither has a page whose build button is disabled (#5511). Building
+stays possible (#5355).
 
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
 [Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK) and,
 last and 44 px, BUILD FOR ANDROID (EXPERIMENTAL) on a PC (the [Build for Android](#build-for-android-built) dialog),
-which shows there without scrolling (#4915), and the WHAT TO EXPECT card. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
+which shows there without scrolling (#4915), and the WHAT TO EXPECT card. A game with ad hoc play has PLAY ONLINE, 52 px
+and never the default focus, on its own line under the row, with a `BODY_S` `muted` line below it: "Plays the original
+game with people around the world.", or "Build this game once to play online." when only its Ace package is there
+([what it starts](ONLINE_FEATURES.md#online-play), #5842). It goes while a game starts or runs and while this one
+builds. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
 line right under the action row says "No test results yet. This game may not start.", except while the game runs
 (#4320). The card's eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
 and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a result without a tier). Below it come
@@ -618,7 +647,11 @@ line at the end of the card, which says why; it never blocks the game (#4965). U
 STEAM (the [Add to Steam](#add-to-steam-built) dialog), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
 button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
-REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds or a disc is being copied.
+REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds, a disc is being copied or
+another game is being removed.
+A cancelled build that has not ended yet does not take it away: REMOVE on its card, both resets on the Factory reset
+card, DELETE EVERYTHING on its second question and CLEAR SHARED LIBRARY CACHE are off until it has ended, and the card
+says what they wait for (#5921).
 Prompt bar: MOVE, SELECT, BACK.
 
 ### Stop game (built)
@@ -629,6 +662,15 @@ and one `BODY_S` `muted` line: "The game closes now, and anything since its last
 first focus and Back closes the card as it does; STOP GAME is a `DANGER` button, never the default focus. The card
 closes by itself if the game ends meanwhile. Prompt bar: MOVE, SELECT, KEEP PLAYING. The no-new-frames card's own
 STOP GAME is already that choice, so it stops the game without a second question.
+
+A game's program that has not ended a few seconds after the stop still counts as running (#5952): its page has the
+badge ENDING, the line "The game is still ending." and a disabled ENDING… in place of STOP GAME, until the program is
+gone. Meanwhile Nakagawa forces its end again by itself, once a second (`nk_platform_terminate_process` in
+`src/core/nk_platform.h` says what a stop reaches on each system). What a running game holds back stays held back,
+with the same reasons; closing Nakagawa then asks nothing.
+When the program is still there ten seconds later, the card "Couldn't stop the game" (`GAME_STOP_FAILED`) says so
+once; from then on the page has STOP GAME again, and it asks the program to end once more. When the program is gone,
+that card goes too.
 
 ### Quit Nakagawa? (built)
 
@@ -643,12 +685,13 @@ QUIT ends the launcher as its Back did before. Prompt bar: MOVE, SELECT, CANCEL.
 
 ### Add this game build? (built)
 
-On Android, Import and play and Replace and play ask first, once for each build they add, because it contains a
-program. The Stop game card's shape again: the title "Add this game build?", one `BODY_S` line in `paper` ("It contains
-a program that will run on this device. Only add files you exported from your own computer."), then CANCEL (the first
-focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and so is a press that begins and ends
-beside the card, between the two bars. The question goes when its game leaves the library or another card opens. PLAY of
-an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
+On Android the app asks before it adds a game build, once for each import, because the build is a program. Choose
+exported file asks once a file is picked, before it is read, and the import that follows asks no second time; for a
+build copied over by hand, Import and play and Replace and play ask. The Stop game card's shape again: the title "Add
+this game build?", one `BODY_S` line in `paper` ("It is a program. Only add it if you made it yourself."), then
+CANCEL (the first focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and so is a press that
+begins and ends beside the card, between the two bars. The question goes when its game leaves the library or
+another card opens. PLAY of an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
 
 ### Tell me when a newer version is out? (built)
 
@@ -659,28 +702,59 @@ Settings > Updates."), then YES (primary, the first focus) and NO. Back and clos
 over the library takes the question down unanswered, and it comes back with the library. A press made before the card
 was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
 
+### Nakagawa 0.1.2 is out (built)
+
+Before a game starts with Online play on, when a newer version is out (#5839;
+[when it is asked](ONLINE_FEATURES.md#update-check)). The same card shape: the title with the version's number,
+one `BODY_S` line in `paper` ("Everyone in an online room needs the same version. Do you want to update first?"),
+then **UPDATE**, primary and focused first, and **PLAY ANYWAY**. Back starts nothing, and the bottom bar names it
+Cancel. While the check runs, for less than two seconds, the game's page and card show it starting; Back cancels
+that too and stays on the page.
+
 ### Remove from library (built)
 
 A flow card, 640 px wide, opened over the title page. Cancel has the first focus, and Back closes it, as Cancel
 does. The eyebrow is REMOVE FROM LIBRARY with a `warning` triangle, then "Remove *title*?" in `TITLE`. A box lists
 what Nakagawa built for the game, each item with its size: the built package, the build cache (packages and
-bring-up), and the disc files Nakagawa copied. A `warning` FREES line gives the total. A `ready` line says the disc
+bring-up), and the disc files Nakagawa copied. A `warning` FREES line gives the total, an imported disc copy that
+goes with the game included (#5412). The card opens at once: a
+worker adds up the sizes, "Measuring…" stands in each one's place until then, and every button works meanwhile
+(#5531). The size of a choice below is in the line under it, never on its button. A choice too wide for the card
+wraps. An imported disc copy is named by its write record, its identity and its size, without reading it. A `ready` line says the disc
 image on the user's PC is not touched. The game's saves are the copied disc's Memory Stick folder and its
-per-user save folder. They get their own box, unticked every time the dialog opens; under it, "Your saves stay." in
+per-user save folder. They get their own box, unticked every time the dialog opens; under it, its size and "Your saves stay." in
 `muted`, or in `error` once the box is ticked, "Your saves for this game will be deleted too. A backup of them is
 kept first: Saves can restore it if you add the game again." REMOVE backs those folders up before it deletes
-anything, into the backup folder [Saves](#saves-built) lists, which a removal leaves alone; when a backup can't be
-written, nothing is removed and the error card says why. The saves go together or not at all (#4947): they move aside
-first, and when one can't, because a program has a file in it open, the others go back and nothing is removed. If a
-save can't go back, or can't be deleted once it is aside, the error card names the folder it is in, and no later
-removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
+anything, into the backup folder [Saves](#saves-built) lists, which a removal leaves alone. When that backup can't be
+made (not enough free space, saves that are too big or too many, a name that can't be backed up, a backup folder
+Nakagawa can't write to, or a backup that couldn't be checked), nothing is removed and the card asks instead (#5807):
+the title "The saves couldn't be backed up.", why in `muted`, "Delete them anyway? This can't be undone.", then BACK
+(first focus) and DELETE WITHOUT A BACKUP (`DANGER`). Back returns to the card with its boxes as they were. The
+question comes every time, and no setting answers it. A save that can't be read, or a Memory Stick in use, is no such
+case: nothing is removed and the error card says why. Before anything is deleted, every save is tried (#4947): it moves
+aside and straight back, by a rename that a full drive has room for too. When one can't move, because a program has a
+file in it open or the drive has no room even for the rename, nothing is removed and the error card names it. The saves
+themselves go last, together or not at all. One opened since the try sends them all back: they and the game stay, and
+the card says that what Nakagawa made for the game is already deleted. When Nakagawa or the PC stops while a save is on
+its way, the next start puts it back. If a
+save can't go back, or can't be deleted once it is aside, the error card names the folder it is in (the first six,
+or fewer when their paths are very long, then "and *N* more"; the developer log has them all), and no later removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
 nothing is removed (#4946). A game with nothing
 built and no saves says so. A second box, also unticked every time, reads "Also delete the decrypted files and disc
-copy (*size*)" (#2003): the decrypted files the disc check wrote (`titles/<DISC_ID>/decrypted`, the folder where a
+copy" (#2003): the decrypted files the disc check wrote (`titles/<DISC_ID>/decrypted`, the folder where a
 user may also put their own) and the disc image Nakagawa expanded or converted (`<user data>/discs/<DISC_ID>`).
-Under it, "They stay, so adding this game again is quicker." in `muted`, or in `error` once ticked, "They go too,
+Under it, its size and "They stay, so adding this game again is quicker." in `muted`, or in `error` once ticked, "They go too,
 with any decrypted files you added yourself. Your disc image stays." REMOVE (`DANGER`) removes the title, deletes
-those folders (the saves and the disc copy only when their boxes are ticked), and returns to the library. Focus lands on the tile that took the removed title's place, or on the add
+those folders (the saves and the disc copy only when their boxes are ticked), and returns to the library.
+A worker does it, and the card stays up while it runs (#5531): "Removing *title*…", then what it does now ("Files
+deleted: *count*", or "Checking the disc copy: *percent*" while an imported copy is read whole before it goes),
+"Keep Nakagawa open until this is done." and both buttons off. Presses made meanwhile do nothing, then or on the
+library that follows. No game, build, disc check or added disc starts until it is over. An imported copy
+that goes waits on "Getting ready…", before anything is deleted, while a declined copy is still being checked. What Nakagawa
+built or copied goes first, then the saves, then the emptied disc folder, and the library's own entry last (#5921). So a
+removal that fails, or that closing the player stopped at a file, leaves the game in the library, and the saves too
+when it stopped before them, and the next Remove takes up the rest. A disc copy that is no longer what Nakagawa wrote, or is in use,
+stays, and the library says so. Focus lands on the tile that took the removed title's place, or on the add
 card when it was the last, and the page turns to it. The folders are found from the disc ID under the player's own
 roots, never from a path stored in the library. The disc image on the user's PC and the shared manifests are
 never on the list. Those folders and saves are the disc ID's, so while another image with the same
@@ -695,7 +769,8 @@ SAVES on the title page opens a flow card, 640 px wide, over it (#1883). The eye
 *size*. Backups are copies kept on this PC.", or, with nothing saved yet, "No saves yet. Add a save copies one in
 from a folder you pick." One row of buttons follows, wrapping at a larger text size: BACK UP SAVES (`PRIMARY`, off
 with no saves), ADD A SAVE, OPEN SAVE FOLDER on desktop and BACK. Android keeps saves in app-private
-storage, so it omits OPEN SAVE FOLDER. Pressing Right from ADD A SAVE goes straight to BACK. A `BODY_S` line
+storage, so in place of OPEN SAVE FOLDER it has COPY TO A FOLDER (off with no saves). While that copy runs the card
+holds "Copying your saves. Keep Nakagawa open." and one STOP button, which Back presses too. A `BODY_S` line
 under them says what the last action did, in `ready` when it worked. A `LABEL_S` `muted` line counts the backups
 ("BACKUPS 1-4 OF 9, NEWEST FIRST", or NO BACKUPS YET), then a box lists four at a time, each row its date and time in
 `paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal, Before play) and its size in `DATA`
@@ -717,7 +792,10 @@ them stops, and nothing is restored (#4946). A restore checks the whole backup b
 a new folder beside the save folder, and only then renames the save folder to `<folder>-backup-<date>` and puts the
 new one in its place; any failure before that swap leaves the saves as they were, and a failed swap puts the old
 folder back. A failure shows the error card ("Your saves were not backed up", "Your saves were not restored" or "The
-save was not added") with the reason in plain words, and BACK returns to the card. While the game starts or runs, every
+save was not added") with the reason in plain words, and BACK returns to the card. A restore onto the shared Memory
+Stick that stopped after it had restored some of the saves is titled with how many instead ("Saves restored: 1 of
+2."). A restore that finished says in the card's status line which saves it left alone and which it restored but
+the page does not list, and that line is shown whole. While the game starts or runs, every
 button that changes the saves is off and a `warning` line says "Stop the game first: it uses its save folder while it
 runs." The save folder is `<saves>/<DISC_ID>`, the game's Memory Stick; backups are store-only ZIP files in
 `<user data>/titles/<DISC_ID>/save-backups`, named `<DISC_ID>-saves-<date>-<time>.zip` with a `-before-restore`,
@@ -734,7 +812,13 @@ and the legacy folder's copy goes to Kept copies; the note gives the stick save'
 says which of the two copies is the later one (#4585). An interrupted copy can be confirmed
 again. When an older Nakagawa saved into a title's legacy folder after the first move, the
 library says so once after the player starts, naming the title and the date, and the
-title's card shows "Save to bring in" until that save is brought in (#4585). BRING IN leaves the older player's folder
+title's card shows "Save to bring in" until that save is brought in (#4585), whatever the state of its
+build: the title's page shows the build's status and, in a block of its own, the save with its date (#5919).
+The folders are read on a worker once the window has shown its first frame. The worker only reads and
+takes no lock; the UI thread keeps the finding and writes the layout record. Anything that writes or moves
+saves, a game's start, Factory reset and closing stop the worker first, and it starts again later. PLAY
+before it is done looks in that title's old folder first, and a save there stops the start with a card
+(`OLDER_SAVE_FOUND`) that offers PLAY ANYWAY. BRING IN leaves the older player's folder
 in place. This action requires a ready stick. First migration and the switch to shared
 storage for ordinary launches are separate.
 
@@ -742,12 +826,23 @@ On a ready shared stick the other actions work on the title's saves there, the u
 ownership reader gives it (its own and the ones it shares with another game). Under the
 buttons, `BODY_S` `paper` lines list up to four of them, each its path on the stick, its
 size and "shared with another game" when it is, then "and *n* more", and a `muted` line
-counts the saves that belong to no game in the library. BACK UP SAVES archives only the
-title's units, named as on the stick. RESTORE writes the backup's saves that are the
-title's own, belong to no game or are not on the stick; the ones it replaces go whole to
+counts the saves that belong to no game in the library. When nothing records which saves the
+title made, as with a game built by v0.0.4, that line says that some of them may be this
+game's, and a card without saves says that it can't tell instead of naming none (#5945). An
+entry that can be no save (a link, a name such as `notes.`, names that differ only in
+capitals) is left out: the `muted` line names it, or, when it is or holds one of the title's own saves,
+a `warning` line does, and BACK UP SAVES, RESTORE and Remove with saves refuse for that title
+alone. A save that was already on the stick when BRING IN found the same one in the title's
+folder counts as the title's too, but its removal leaves it. BACK UP SAVES archives only the
+title's units, named as on the stick. RESTORE writes the backup's saves that only the
+title uses, belong to no game or are not on the stick. Each one is the title's from then
+on, by its whole name, unless its name makes it another library game's: that one stays the
+other game's, and the result names it. The ones it replaces go whole to
 `Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
-another game uses them or they are shared. ADD A SAVE puts the save in the stick's
-`PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
+another game uses them or they are shared. A homebrew program in the library whose import
+can't be read still counts as a user of its `PSP/GAME` folder, so Remove and RESTORE leave that
+folder; when nothing says which folder is its own, Remove leaves every one. ADD A SAVE puts
+the save in the stick's `PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
 start with this game's ID, so it may be another game's save. Add it to the shared Memory
 Stick anyway?" with CANCEL (first focus) and ADD ANYWAY (`PRIMARY`), another game's save
 or a shared one of that name is refused by name, and a save of the game's that it
@@ -756,7 +851,20 @@ with saves deletes only the title's own units and says how many shared and uncla
 saves stayed. Each of these writes holds the stick lock and stops at once with
 `STICK_IN_USE` while a game or another Nakagawa holds it. While the saves are being moved
 (`MOVING`), BACK UP SAVES and the desktop OPEN SAVE FOLDER use the old folder and the rest stop with
-`SAVES_NOT_MOVED`; a layout record Nakagawa cannot read stops every action by its code.
+`SAVES_NOT_MOVED`, saying whether the move runs now or stopped and needs a start of the game; a
+layout record Nakagawa cannot read stops every action by its code. The page and the cards say each
+of these as a sentence. The code is in the card's details and in the log. The page reads the saves
+again when the game that ran while it was open has ended.
+
+A save the game's last run could not use (#4584, #4850) has its own row above the list of saves, on the shared
+stick and in a game's own folder: a `BODY_S` `warning` line says why, then each save's folder name in `BODY_S`
+`paper` with a small SET THIS SAVE ASIDE at the right, up to four, then "and *n* more". The button asks "Set *name*
+aside?" with CANCEL (first focus) and SET ASIDE (`PRIMARY`), and says that nothing is deleted. The save's folder moves
+whole to `Kept copies/<DISC_ID>-aside-<date>`, or to `<DISC_ID>-aside-<date>` beside a game's own folder, and is
+listed under KEPT COPIES with the ones from the first move. It is offered only for a save the last run of this game
+named as refused, until the launcher closes; a restore, **Add a save** over it, a folder that is gone, or a run that
+no longer refuses it ends the offer, and with the last of them the library's notice goes. A save another game uses
+too is not offered. A failure shows the error card "The save was not set aside".
 
 ### Add to Steam (built)
 
@@ -798,7 +906,7 @@ in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen.
 kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`
 files; `PRIMARY` and the first focus until an APK is chosen), BUILD (`PRIMARY`, off with no APK, the first focus
 once an APK is chosen; once built, a plain BUILD AGAIN) and BACK. While another game builds, a `warning` line says so and BUILD
-is off. The dialog shows its own image's export: the export folder is per disc ID (the app keeps one package per
+is off; CHOOSE APK still works. The dialog shows its own image's export: the export folder is per disc ID (the app keeps one package per
 game), so when another image with the same disc ID has been built since the player started, this image's dialog
 shows nothing built and a `warning` line says that building it replaces the other's. The export is not remembered
 across a restart.
@@ -819,8 +927,25 @@ where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try
 Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one
 screen: ANDROID NDK NEEDED in `TITLE`, a `BODY_S` line naming the version Nakagawa looks for where Android Studio
 installs it (the one the Gradle build pins) and that Nakagawa doesn't download it, a box with the Android Studio steps that install it, then
-CHECK AGAIN (`PRIMARY`, the first focus: it builds again) and BACK, which closes the card. Prompt bar: MOVE, SELECT,
-BACK.
+CHECK AGAIN (`PRIMARY`, the first focus: it builds again) and BACK, which closes the card. While another game builds,
+CHECK AGAIN is off with the same `warning` line, and BACK has the focus. However the card was left, it opens on the
+dialog again. Prompt bar: MOVE, SELECT, BACK.
+
+### Session recording (built, Experimental)
+
+A card on the title page, above REPORT A PROBLEM, on a PC and for a game with a disc ID
+([#4969](https://github.com/Jstar269/nakagawa-recomp/issues/4969)). The eyebrow is SESSION RECORDING with an
+EXPERIMENTAL tag, then one switch, RECORD THE NEXT SESSION: ON or OFF, and a `BODY_S` line saying what it does. While
+it is on, that line says what the recorded session costs: cheats, Online play and Local play stay off, and the game can
+stutter or run at a different speed. The switch is off by default and never the default focus. It is dimmed while a
+game starts or runs, holds for one game at a time, and is not saved: the start it records turns it off, and so does
+closing Nakagawa. A start that fails leaves it on.
+
+After a recorded session one more line says how the last recording ended: complete, cut short (the game stopped early
+or the disk filled, for example) or not made. It stays after later sessions that are not recorded. The first two give
+its size, its path in `DATA` `muted`, and what the file holds and that it stays on this PC. While the session runs the
+line says to play until the problem happens and then choose Quit to library in the pause menu, because STOP GAME cuts
+the recording short.
 
 ### Cheats (built)
 
@@ -953,8 +1078,8 @@ REMOVE IMPORTED FONTS (#5592), a `DANGER` button on PSP fonts and on the setup w
 question: what goes, that it can be imported again, and CANCEL (focused) beside REMOVE FONTS. Back is CANCEL. An answer
 returns to the same page or step. The button is disabled while no font is imported.
 A warning about the settings file or the launcher window (#4796) shows on every Settings page while its cause stands
-(#4797). On Android the online options name Online play ONLINE PLAY (EXPERIMENTAL) (#5043); a server host too wide
-for the button beside that name goes into the row's sentence.
+(#4797). The online options name Online play ONLINE PLAY (EXPERIMENTAL) on every platform (#5043, #5833); a server
+host too wide for the button beside that name goes into the row's sentence.
 ACCESSIBILITY (#1739) has four settings plus Theme where available. Each has a button that steps through its values beside a
 sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Automatic follows the display scale, or
 100, 125, 150 or 200%; a larger size needs a window large enough for the 1280 x 720 layout at that size), TEXT SIZE
@@ -978,8 +1103,8 @@ Short waits requires Ace and a package with declared loading waits. On the page 
 SOFT SHADOWS stay listed when that game's own package has none, and the row's sentence says so (#4964). On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
 REMOVE TEXTURE PACK are the last rows of Picture.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
-option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library
-row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
+option (LOADING SPEED and TEXTURE PACK, #5067; SHARP GAME TEXT and SHARPER MOVIES) carries an EXPERIMENTAL tag the same
+way, and the panel repeats it. A library row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
 Other choices, including FSR 1 and Off, keep their 34 px boxes. The current choice uses the accent with
 `ink` text when on or chosen (16X, ON, FSR 1).
 A current OFF is never filled with the accent: it is marked by the raised box (`surface_high`) with a
@@ -1017,13 +1142,18 @@ tab scrolls inside the list, with a thin thumb at the list's right edge, and the
 larger text size the panel narrows so that the six tabs stay whole, and a page taller than the window scrolls as a
 whole, as every page does. On the title page, PLAY MODE cycles through LIBRARY DEFAULT, AUTHENTIC, ENHANCED
 and, for games with a usable package, ACE. It sits beside PLAY when Ace is available and in the ENHANCEMENTS
-card otherwise. It uses `PRIMARY` while Enhanced or Ace is in effect and never takes the default focus.
+card otherwise. Its button always names the mode. Where the longest label has no room beside PLAY, the button has a row of its own in
+every mode, so it stays under the pointer as its mode changes; a label wider than the row leaves out "(library
+default)", then "Play mode".
+It uses `PRIMARY` while Enhanced or Ace is in effect and never takes the default focus.
 The card also holds ENHANCED OPTIONS, which opens the same tabs for that game alone, and, while Ace is in effect,
 Ace's 60 FPS switch in the same row (it wraps to the next line when the row is too narrow, and Left and Right still
 pair it with Enhanced options). Under the buttons come what is
 on and, as its own `BODY_S` `muted` paragraph, the last session. Both sentences wrap whole, however many parts are
 on: the page body scrolls, so the card grows instead of ending either one in an ellipsis. A library card where
-Enhanced or Ace is in effect carries an `ENHANCED` or `ACE` badge at the art's top right. In game, the pause menu's
+Enhanced or Ace is in effect carries an `ENHANCED` or `ACE` badge at the art's top right. A card too narrow for all
+its badges drops that one first, because the player chose the mode and the game's page names it, and keeps
+`GRAPHICS NOTE`, which is news; then it drops the disc's own badge. In game, the pause menu's
 caption names the mode and its parts and its Settings page has a live SPEED READOUT row; the launch notice (ENHANCED
 or ACE, top right, 3 s, a cut with Reduce motion) and the readout (top left) are chips on the 16 px safe area. When
 60 FPS logic falls behind with the HUD off, its red `60 FPS logic: <n>/s - SLOWED` warning is a chip under the readout,
@@ -1076,7 +1206,7 @@ second draw of each render op and its GPU memory stay off unless asked for. Wher
 1, the normal scaling filter stays, as for the part. `fsr1-selftest` reports the pass's cost at each of these sizes
 (`docs/SETUP.md`). No preset sets frame pacing, the play mode, SMOOTH MOTION, WIDESCREEN, TEXTURE FILTERING, CLEAN
 PITCHED SOUND, FINER PATCHES, STICK DEAD ZONE, LOADING SPEED, WIDER CULLING, LATE PAD SAMPLING, SOFT SHADOWS, UNCLIPPED
-SOUND, TEXTURE SCALING, the SMART 2D FILTER, 32-BIT DEPTH, the SPEED READOUT or
+SOUND, TEXTURE SCALING, the SMART 2D FILTER, 32-BIT DEPTH, SHARP GAME TEXT, SHARPER MOVIES, the SPEED READOUT or
 the GAME BADGE: they change timing, framing, input, sound, guest-visible output or the HUD, or have no measured cost on
 low-end GPUs, so they stay the library's and each game's. FULL 32-BIT COLOUR stays out of every preset but ULTRA for
 the same reason: its cost (a second draw of each render op and the twin's GPU memory) is not measured on any GPU, so
@@ -1228,9 +1358,11 @@ one input fit their button whole: at most 20 characters (`INPUT_SETTINGS_BINDING
 (#1299).
 
 Under the cards RESET TO DEFAULTS (the device shown only) and, with a game selected, USE THIS GAME'S OWN MAPPING or
-USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There is no save step: every change is
-written to the input profile as it is made, and a write that fails says so in the status line. The page opens on the
-first binding, with the selected game's own mapping if it has one and the global one otherwise (#5587).
+USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. For a game with its own mapping, EDIT GLOBAL
+MAPPING shows the global one and EDIT THIS GAME'S MAPPING goes back; neither changes which one the game uses (#5648).
+There is no save step: every change is written to the input profile as it is made, and a write that fails says so in the
+status line. The page opens on the first binding, with the selected game's own mapping if it has one and the global one
+otherwise (#5587).
 
 Every row shows its whole name, and its whole binding when that has at most 20 characters, in every launcher window at
 every text size (`test_controller_rows_read_whole`, #5354). Each default binding and each single input is within that;
@@ -1310,8 +1442,9 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
 
 - Menu (480 px card): `GAME PAUSED` eyebrow in `muted`, the game's name in `TITLE` (two lines at most, else
   "Paused"), the disc ID in `DATA` `muted`, then a full-width column of buttons: RESUME (primary, 52 px, the
-  default focus), SETTINGS, CONTROLS, QUIT TO LIBRARY. In developer mode (the library's setting, passed to the
-  runtime as `SR_DEVELOPER_MODE`) VRAM VIEWER and PROFILE come between CONTROLS and QUIT TO LIBRARY. Prompts: MOVE,
+  default focus), SETTINGS, CONTROLS, MARK A PROBLEM HERE, QUIT TO LIBRARY. The mark entry is there only where a
+  problem report can list the mark: not in a one-game Lite build or on Android. In developer mode (the library's
+  setting, passed to the runtime as `SR_DEVELOPER_MODE`) VRAM VIEWER and PROFILE come before QUIT TO LIBRARY. Prompts: MOVE,
   SELECT, RESUME.
 - Settings (640 px, or 880 px with shorter rows when the window is under 720 px high): Settings rows as in C6, in
   this order. Fullscreen is a toggle, shown only when the game window can change mode. Game scaling is a segmented
@@ -1339,6 +1472,10 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
 - Profile (developer mode, 760 px): the same eyebrow, "Profile", the host's formatted performance counters as label
   and value rows ("No data yet." before the first), and one bar per second for cpu, ge wait, present
   and idle. BACK.
+- Mark a problem (560 px, #3404): `GAME PAUSED · MARK A PROBLEM` eyebrow, "What went wrong?", that nothing is sent,
+  then SOUND, PICTURE, CONTROLS and SOMETHING ELSE two to a row, and BACK. A choice writes one mark to the run log;
+  the page then says `● MARKED · GAME PAUSED` in `ready` and where the report is, or `▲ NOT MARKED · GAME PAUSED` in
+  `warning` when the log could not be written, with RESUME (primary) and BACK.
 - Quit to library (560 px): `▲ QUIT TO LIBRARY` in `warning`, "Quit" and the game's name, "Anything the game has not saved is
   lost.", then KEEP PLAYING (primary, the default) and QUIT TO LIBRARY (danger, never the default). While a save is
   in progress the dialog says so ("The game is saving") and offers RESUME and BACK only.
@@ -1387,7 +1524,7 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
    (`nk_ui_text_break`), as in Details.
 5. Details (`DATA`, `muted`, wrapped in a ground-filled box): paths, the boundary, the log file.
 6. Buttons: the recovery action first and primary (default "Back to library"), then a retry when the failure can
-   be retried, then COPY DETAILS.
+   be retried, then COPY DETAILS. The prompt bar says SELECT and BACK.
 7. A reportable game-stop error with a disc ID adds REPORT THIS GAME and SEE EXISTING REPORTS. When the stop maps
    to a known issue, the row also says "This is a known issue (#N)." and offers VIEW ISSUE #N ON GITHUB.
    COPY DETAILS writes text to the clipboard; review it before sharing because it can still show local paths
@@ -1398,7 +1535,8 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
 starts what the ZIP holds and what it leaves out. The ZIP uses a limited list of inputs and redacts known names
 and common path shapes, not every private detail. The card previews a limited list with a count of the remaining
 entries and reminds the user that GitHub issues are public. Creating the ZIP does not upload it. Its result line is `ready` when the report is written and `warning` when it
-could not be written or Python is missing, and the warning names what to run instead.
+could not be written or Python is missing, and the warning names what to run instead. On Android the page has neither
+the list nor the ZIP: a sentence, the log's last eight lines in a box, and COPY DETAILS (primary) and BACK.
 
 **Wording rules** written down today: say what happened in plain words, then what to do; name the recovery action
 on its button; say what is sent and what is not; describe what the build does, never what it may do later
@@ -1406,7 +1544,8 @@ on its button; say what is sent and what is not; describe what the build does, n
 or in the sound and what it costs, in the words a player would use, not how it works inside. An Enhanced part
 that changes the frame the game itself keeps
 ([guest-visible](ENHANCEMENT_CONTRACT.md#111-what-makes-an-item-guest-visible)) says so with the effect a player
-can see ("Save pictures show it too."). One thing has one name on every screen: build tools, never prerequisites;
+can see ("Save pictures show it too."). SHARP GAME TEXT is the exception: its approved text leaves that to
+[`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md) and [`SETUP.md`](SETUP.md). One thing has one name on every screen: build tools, never prerequisites;
 copying a game's files, never staging or extracting assets. A rule against blaming the user, and a check on
 wording, do not exist yet.
 
@@ -1730,7 +1869,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "NK_UI_MOTION_MUSIC_FADE_IN", "source": "src/ui/nk_ui_theme.h", "value": 1.0, "role": "reserved: preview music fade in, s"},
     {"name": "NK_UI_MOTION_MUSIC_FADE_OUT", "source": "src/ui/nk_ui_theme.h", "value": 0.45, "role": "reserved: preview music fade out, s"},
     {"name": "NK_UI_MOTION_WAVE_FRAME", "source": "src/ui/nk_ui_theme.h", "value": "1.0 / 30.0", "role": "the waves step at most at 30 Hz, s"},
-    {"name": "NK_UI_MOTION_FRAME", "source": "src/ui/nk_ui_theme.h", "value": "1.0 / 60.0", "role": "one 60 Hz frame given to a transition that starts after an idle frame, s"},
+    {"name": "NK_UI_MOTION_FRAME", "source": "src/ui/nk_ui_theme.h", "value": "1.0 / 60.0", "role": "one 60 Hz frame given to a transition that starts after an idle frame, and a motion's frame where the display's rate is not known, s"},
     {"name": "NK_UI_WAVES_RIBBON_COUNT", "source": "src/ui/nk_ui_waves.h", "value": 4, "role": "ribbons behind the launcher"},
     {"name": "NK_UI_WAVES_TINT_COUNT", "source": "src/ui/nk_ui_waves.h", "value": 12, "role": "month tints"},
     {"name": "NK_UI_WAVES_ALPHA_CAP_MAX", "source": "src/ui/nk_ui_waves.h", "value": 0.24, "role": "most alpha a ribbon may have"},
@@ -1744,7 +1883,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "NK_UI_FONT_BODY_SEMIBOLD", "slot": 4, "file": "assets/fonts/ui/geist/Geist-SemiBold.ttf"},
     {"name": "NK_UI_FONT_BODY_MEDIUM", "slot": 5, "file": "assets/fonts/ui/geist/Geist-Medium.ttf"},
     {"name": "NK_UI_FONT_MONO_MEDIUM", "slot": 6, "file": "assets/fonts/ui/geist-mono/GeistMono-Medium.ttf"},
-    {"name": "NK_UI_FONT_DISPLAY_BOLD", "slot": 7, "file": "assets/fonts/ui/chakra-petch/ChakraPetch-Bold.ttf"}
+    {"name": "NK_UI_FONT_DISPLAY_BOLD", "slot": 7, "file": "assets/fonts/ui/chakra-petch/ChakraPetch-Bold.ttf"},
+    {"name": "NK_UI_FONT_KOREAN", "slot": 8, "file": "assets/fonts/ui/noto-sans-kr/NotoSansKR-Regular.otf"}
   ],
   "type": [
     {"name": "DISPLAY_XL", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 40, "line_px": 44, "tracking_em": 0.04, "wraps": false, "role": "first-run headline, About's name"},

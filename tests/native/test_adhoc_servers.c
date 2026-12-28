@@ -202,8 +202,8 @@ static void test_fetch_refusals(void) {
             const char *line; /* the end of the one log line */
         } cases[] = {
             {PACKAGE_HTTP_REFUSED_NO_CLIENT, 0, NULL, NK_ADHOC_LIST_NO_CLIENT,
-             "Live list unavailable: Nakagawa couldn't load this device's libcurl. Install it from "
-             "your system's packages, then restart Nakagawa.",
+             "Live list unavailable: Nakagawa couldn't load libcurl 7.66 or newer. Install or update it "
+             "from your system's packages, then restart Nakagawa.",
              "nothing was sent: " PACKAGE_HTTP_REFUSED_NO_CLIENT},
             {PACKAGE_HTTP_REFUSED_LOCAL_CURL, 0, NULL, NK_ADHOC_LIST_LOCAL_CURL,
              "Live list unavailable: a libcurl file is beside the Nakagawa executable. Remove it, "
@@ -1194,8 +1194,13 @@ static void test_status_counts_marked_names(void) {
               report.nakagawa == 1u, "the mark Online play sends is the one that counts");
     CHECK(parse_text(NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\",\"usercount\":1,\"groups\":["
                                            "{\"users\":[{\"name\":\"a  \"},{\"name\":\"b  \"}]}]}]}",
+                     &report) == NK_ADHOC_STATUS_MALFORMED && report_empty(&report),
+          "more marked players than the game's population refuses the whole reply");
+    CHECK(parse_text(NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"><game name=\"A\" "
+                                         "usercount=\"1\"><group usercount=\"1\"><user>Ann  "
+                                         "<!-- split -->Bob  </user></group></game></prometheus>",
                      &report) == NK_ADHOC_STATUS_OK && report.nakagawa == 1u,
-          "never more on Nakagawa than there are players");
+          "one XML user with two marked text fragments counts once");
 }
 
 static void test_status_refusals(void) {
@@ -1233,6 +1238,9 @@ static void test_status_refusals(void) {
         {NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\",\"usercount\":1,\"game_ids\":\"B\"}]}"},
         {NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\",\"usercount\":1,\"game_ids\":[1]}]}"},
         {NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\",\"usercount\":1,\"groups\":3}]}"},
+        {NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\",\"usercount\":\"12\\u0000junk\"}]}"},
+        {NK_ADHOC_STATUS_JSON, "{\"games\":[{\"name\":\"A\",\"usercount\":0,\"groups\":[{\"users\":[{\"name\":\"Ann  \"}]}]}]}"},
+        {NK_ADHOC_STATUS_XML, "<prometheus usercount=\"2\"><game name=\"A\" usercount=\"0\"><group usercount=\"0\"><user>Ann  </user></group></game><game name=\"B\" usercount=\"2\"/></prometheus>"},
         {(NkAdhocStatusFormat)0, "{\"games\":[]}"},
     };
 #undef XML_GAME
@@ -1355,6 +1363,11 @@ static void test_status_fetch(void) {
     CHECK(FETCH(true, &source) == NK_ADHOC_STATUS_TOO_LARGE && net.offset == 0u && net.closes == 1,
           "a file announced over the cap is refused unread");
     net = net_with(k_status_xml, sizeof(k_status_xml) - 1u);
+    net.answer.has_content_length = true;
+    net.answer.declared_length = sizeof(k_status_xml) + 99u;
+    CHECK(FETCH(true, &source) == NK_ADHOC_STATUS_UNREACHABLE && report_empty(&report),
+          "a short response with a declared length is no answer");
+    net = net_with(k_status_xml, sizeof(k_status_xml) - 1u);
     net.answer.fail_read = true;
     CHECK(FETCH(true, &source) == NK_ADHOC_STATUS_UNREACHABLE && net.closes == 1,
           "a failed read is no answer");
@@ -1404,6 +1417,8 @@ static void test_status_when_asked(void) {
           "its count stays while it is asked again");
 
     nk_adhoc_counts_answer(&board, socom, NULL, t + five);
+    CHECK(!nk_adhoc_counts_now(&board, t + five),
+          "a rejected reply removes the number immediately");
     CHECK(!nk_adhoc_counts_ask(&board, t + five + ten - 1u) &&
               !nk_adhoc_counts_now(&board, t + NK_ADHOC_STATUS_KEEP_MS),
           "after a failed answer it is left alone for ten minutes, and an old count goes");

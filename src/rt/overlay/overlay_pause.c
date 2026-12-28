@@ -2,8 +2,9 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 /* The pause menu and its controls page. The menu is one card: GAME PAUSED, the
-   game's name, then RESUME (the default) over SETTINGS, CONTROLS and QUIT TO
-   LIBRARY, with VRAM VIEWER and PROFILE before QUIT in developer mode. Back resumes.
+   game's name, then RESUME (the default) over SETTINGS, CONTROLS, MARK A PROBLEM
+   HERE where a problem report can list the mark (#3404), and QUIT TO LIBRARY, with
+   VRAM VIEWER and PROFILE before QUIT in developer mode. Back resumes.
    In a window too short for that card at its full spacing (the default 960 x 544
    game window in developer mode, say) the menu is compact: tighter gaps, the
    game's name on one line, RESUME at the standard control height and the other
@@ -76,7 +77,7 @@ static float menu_full_height(NkUi *ui, const NkOverlayModel *model, float inner
     float title_lines = name != NULL && nk_ui_text_width(ui, name, &title) > inner ? 2.0f : 1.0f;
     float head = nk_ui_line_height(ui, &eyebrow) + NK_UI_SPACE_1 +
                  title_lines * nk_ui_line_height(ui, &title);
-    float entries = model->developer ? 5.0f : 3.0f; /* those under RESUME */
+    float entries = (model->developer ? 5.0f : 3.0f) + (model->can_mark ? 1.0f : 0.0f); /* under RESUME */
     if (nonempty(model->disc_id) != NULL) head += NK_UI_SPACE_1 + nk_ui_line_height(ui, &data);
     if (ace_lines > 0) {
         head += NK_UI_SPACE_1 + (float)ace_lines * nk_ui_line_height(ui, &caption);
@@ -184,6 +185,11 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
             if (nk_ui_button(ui, NK_OVERLAY_ID_CONTROLS, NK_UI_STR(OVERLAY_MENU_CONTROLS),
                              NK_UI_BUTTON_GROW | entry_size)) {
                 nk_overlay_go(state, NK_OVERLAY_SCREEN_CONTROLS, 0u);
+            }
+            if (model->can_mark && nk_ui_button(ui, NK_OVERLAY_ID_MARK, NK_UI_STR(OVERLAY_MENU_MARK),
+                                                NK_UI_BUTTON_GROW | entry_size)) {
+                state->marked = false;
+                nk_overlay_go(state, NK_OVERLAY_SCREEN_MARK, 0u);
             }
             if (model->developer && nk_ui_button(ui, NK_OVERLAY_ID_VRAM, NK_UI_STR(OVERLAY_MENU_VRAM),
                                                  NK_UI_BUTTON_GROW | entry_size)) {

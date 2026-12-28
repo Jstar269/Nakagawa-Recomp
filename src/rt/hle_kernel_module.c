@@ -1077,15 +1077,17 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
  * A module the title manifest places at run time was translated ahead of time without a
  * load address (tools/codegen.py, position-independent in its link space). When the game
  * loads it, the module gets memory from the user partition by the Low policy the
- * kernel's loader uses by default, the project's PRX loader (prx_loader.c) relocates the
- * image to that address, and the translation is bound there (sr_module_code_bind).
- * Unload unbinds it and returns the memory, so overlays that never fit together run one
- * after another.
+ * kernel's loader uses by default, or by the High policy when the load option asks for
+ * position 1; the project's PRX loader (prx_loader.c) relocates the image to that address,
+ * and the translation is bound there (sr_module_code_bind). Unload unbinds it and returns
+ * the memory, so overlays that never fit together run one after another.
  *
  * What this loader cannot reproduce faithfully is refused by name and fails closed with
  * SCE_KERNEL_ERROR_NOTIMP: a module the build did not translate, a file that is not the
- * one that was translated, a second live instance of one translation, and a placement
- * request outside the user partition's Low policy. */
+ * one that was translated, a second live instance of one translation, a partition other
+ * than the user partition, a placement position other than Low or High, and High
+ * placement of a relocatable image in a user partition based below the runtime's stacks
+ * (partition_high_modelled in hle.c). */
 
 /* SceKernelLMOption, from the public PSPSDK pspmodulemgr.h: size, mpidtext, mpiddata,
  * flags, position, access, reserved[2]. Fields past `size` are absent and default. */
@@ -2213,6 +2215,14 @@ static const char *loadexec_refused_name(const char *path) {
     return loadexec_path_on_disc(path) && strlen(path) <= 72u ? path : loadexec_path_basename(path);
 }
 
+/* The game's disc is mounted and holds no file of this name. Without a disc image, or when the
+ * open fails for another reason, nothing says the program is missing. */
+static int loadexec_missing_on_disc(const char *path) {
+    uint32_t sectors = 0u;
+    return loadexec_path_on_disc(path) && iso_sector_count(&sectors) == 0 && sectors != 0u &&
+           hle_io_probe_open(path) == 0x80010002u;
+}
+
 static uint32_t h_LoadExec(CpuState *s) {
     char guest_path[sizeof(s_loadexec_request.guest_path)];
     char program[sizeof(s_loadexec_request.guest_path)];
@@ -2226,6 +2236,21 @@ static uint32_t h_LoadExec(CpuState *s) {
      * run by name, once, with the program's name (AGENTS.md section 6). */
     const char *file = NULL;
     if (!loadexec_declared_program(guest_path, program, sizeof(program), &file)) {
+        /* A program the disc does not have is the title's own wrong path, and a title that tries
+         * several goes on to the next. PPSSPP-derived, not PSP-measured: hrydgard/ppsspp
+         * 29f0a23d470b160606fe0c25f0f663baa3b8d226, Core/HLE/sceKernelModule.cpp
+         * sceKernelLoadExec. */
+        if (loadexec_missing_on_disc(guest_path)) {
+            static atomic_flag reported = ATOMIC_FLAG_INIT;
+            if (!atomic_flag_test_and_set(&reported))
+                fprintf(stderr, "LOAD_EXEC_PROGRAM_NOT_ON_DISC: the first sceKernelLoadExec of a "
+                                "missing program, '%.72s', returns 0x%08x (PPSSPP-derived, not "
+                                "PSP-measured)\n",
+                        loadexec_refused_name(guest_path), SCE_KERNEL_ERROR_NOFILE);
+            nk_guest_log("sceKernelLoadExec(\"%s\") -> 0x%08x (not on the disc)\n", guest_path,
+                         SCE_KERNEL_ERROR_NOFILE);
+            return SCE_KERNEL_ERROR_NOFILE;
+        }
         return hle_unmodelled_stop(hle_import_name(sr_last_nid),
                                    "LOAD_EXEC_PACKAGE_PATH_REFUSED: program '%.72s' is not a required "
                                    "runtime program this package declares",

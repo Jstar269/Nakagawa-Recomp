@@ -539,6 +539,27 @@ static void test_url_gate(void) {
     CHECK(!nk_ach_url_allowed(NULL), "refuses NULL");
 }
 
+/* #4759: the one request "Check online features" sends: a look-up that names no account, no
+ * token and no game of the user's, and what counts as an answer to it. */
+static void test_check_request(void) {
+    char url[256], post[96], type[64], small[8];
+    CHECK(nk_ach_check_request(url, sizeof url, post, sizeof post, type, sizeof type),
+          "the check's request is built");
+    CHECK(strcmp(url, "https://retroachievements.org/dorequest.php") == 0, "its URL (%s)", url);
+    CHECK(strcmp(post, "r=gameid&m=00000000000000000000000000000000") == 0, "its form (%s)", post);
+    CHECK(strcmp(type, "application/x-www-form-urlencoded") == 0, "its content type (%s)", type);
+    CHECK(!nk_ach_check_request(url, sizeof url, small, sizeof small, type, sizeof type),
+          "a form that does not fit is refused");
+    static const char none[] = "{\"Success\":true,\"GameID\":0}";
+    static const char no[] = "{\"Success\":false,\"Error\":\"Maintenance\"}";
+    static const char page[] = "<!DOCTYPE html><title>Sign in to this network</title>";
+    CHECK(nk_ach_check_answer_ok(none, sizeof none - 1u, 200), "no such game is an answer");
+    CHECK(!nk_ach_check_answer_ok(none, sizeof none - 1u, 503), "an HTTP error is not");
+    CHECK(!nk_ach_check_answer_ok(no, sizeof no - 1u, 200), "a refusal is not");
+    CHECK(!nk_ach_check_answer_ok(page, sizeof page - 1u, 200), "a web page is not");
+    CHECK(!nk_ach_check_answer_ok(NULL, 0u, 200), "nothing is not");
+}
+
 static void test_psp_disc_hash(void) {
     static const uint8_t sfo[] = "synthetic PARAM.SFO bytes";
     static const uint8_t eboot[] = "synthetic EBOOT.BIN bytes";
@@ -2707,6 +2728,47 @@ static void test_unlock_is_sent_once_after_the_switch_cycles(uint8_t *ram) {
     CHECK(awards_after == 1,
           "exactly one award request for the unlock follows the sign-in (%d)", awards_after);
     CHECK(nk_ach_pending_unlock_count(ach) == 0u, "the unlock left the queue (%u queued)",
+          (unsigned)nk_ach_pending_unlock_count(ach));
+    nk_ach_destroy(ach);
+}
+
+/* Go offline (#4959) while a game runs: the player stays signed in and the game's set stays loaded.
+ * An unlock earned meanwhile is not sent, waits in the queue, and goes out exactly once when the
+ * player is online again, with no new sign-in. */
+static void test_unlock_earned_offline_is_sent_once_online(uint8_t *ram) {
+    Fake fake;
+    NkAchEvent ev[NK_ACH_EVENT_QUEUE];
+    memset(&fake, 0, sizeof fake);
+    fake.award_status = 200;
+    const NkAchMemory mem = {ram, USER_RAM, USER_RAM_SIZE};
+    NkAch *ach = nk_ach_create(&mem, fake_transport, &fake);
+    CHECK(ach != NULL, "create");
+    if (!ach) return;
+    g_clock_ms = 1000000u;
+    use_fake_clock(ach);
+    memset(ram, 0, USER_RAM_SIZE);
+    CHECK(nk_ach_begin_login(ach, "Player", "TOKEN") && nk_ach_begin_load_game(ach, HASH),
+          "signed in with the set loaded");
+    for (int i = 0; i < 4; i++) nk_ach_frame(ach);
+    (void)take(ach, ev, NK_ACH_EVENT_QUEUE);
+    nk_ach_set_online(ach, false);
+    const int before = fake.requests;
+    ram[ACH_ADDR] = 5;
+    nk_ach_frame(ach);
+    idle_for(ach, 130000u);
+    CHECK(fake.requests == before, "offline: nothing is sent (%d requests)", fake.requests - before);
+    CHECK(nk_ach_logged_in(ach) && nk_ach_pending_unlock_count(ach) == 1u,
+          "offline: still signed in, and the unlock waits (%u)",
+          (unsigned)nk_ach_pending_unlock_count(ach));
+    const int awards = count_requests(&fake, "r=awardachievement&");
+    nk_ach_set_online(ach, true);
+    nk_ach_replay_pending_unlocks(ach, 5000000u);
+    idle_for(ach, 130000u);
+    nk_ach_replay_pending_unlocks(ach, 6000000u);
+    CHECK(count_requests(&fake, "r=awardachievement&") - awards == 1 &&
+              nk_ach_pending_unlock_count(ach) == 0u,
+          "online again: one award request (%d), and the queue is empty (%u)",
+          count_requests(&fake, "r=awardachievement&") - awards,
           (unsigned)nk_ach_pending_unlock_count(ach));
     nk_ach_destroy(ach);
 }
@@ -5195,6 +5257,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     RUN(test_url_gate);
+    RUN(test_check_request);
     RUN(test_psp_disc_hash);
     RUN_RAM(test_memory_map);
     RUN_RAM(test_other_host_is_refused);
@@ -5261,6 +5324,7 @@ int main(int argc, char **argv) {
     RUN_RAM(test_server_text_is_clean_utf8);
     RUN_RAM(test_unlock_refused_while_off_is_sent_after_sign_in);
     RUN_RAM(test_unlock_is_sent_once_after_the_switch_cycles);
+    RUN_RAM(test_unlock_earned_offline_is_sent_once_online);
     RUN_RAM(test_account_name_and_separators_are_clean);
     RUN(test_display_name_is_clean_and_fits);
     RUN_RAM(test_unlock_earned_while_its_record_is_sent_goes_once);

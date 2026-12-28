@@ -22,6 +22,7 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+#include <wchar.h>
 
 static void test_directory_sync(void) {
     char dir[NK_MAX_PATH];
@@ -46,10 +47,264 @@ static void test_directory_sync(void) {
 }
 #endif
 
+/* ---- The stop: every way a forced close could miss --------------------------------------- */
+
+/* The number a stand-in wrote to `path`, or 0 after 10 s. */
+static DWORD stop_read_mark(const char *path) {
+    for (int i = 0; i < 500; i++) {
+        unsigned long value = 0;
+        FILE *f = fopen(path, "r");
+        if (f) {
+            int got = fscanf(f, "%lu", &value);
+            fclose(f);
+            if (got == 1 && value > 0) return (DWORD)value;
+        }
+        Sleep(20);
+    }
+    return 0;
+}
+
+static HANDLE stop_watch(DWORD process_id) {
+    HANDLE handle = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                FALSE, process_id);
+    assert(handle != NULL);
+    assert(WaitForSingleObject(handle, 0) == WAIT_TIMEOUT);
+    return handle;
+}
+
+/* Whether the watched process ended within `ms`. It is ended here whatever the answer, so a
+   failed case leaves nothing behind, and the handle is closed. */
+static bool stop_watched_ended(HANDLE handle, DWORD ms) {
+    bool ended = WaitForSingleObject(handle, ms) == WAIT_OBJECT_0;
+    if (!ended) TerminateProcess(handle, 1);
+    CloseHandle(handle);
+    return ended;
+}
+
+static bool stop_spawn(const char *helper, const char *mode, const char *a, const char *b,
+                       NkProcessHandle *out) {
+    const char *args[] = { helper, mode, a, b, NULL };
+    return nk_platform_spawn_process(helper, args, NULL, NULL, NULL, out);
+}
+
+typedef struct {
+    DWORD process_id;
+    HWND window;
+} StopWindowSearch;
+
+static BOOL CALLBACK stop_find_window(HWND window, LPARAM data) {
+    StopWindowSearch *search = (StopWindowSearch *)data;
+    DWORD owner = 0;
+    WCHAR name[64];
+    GetWindowThreadProcessId(window, &owner);
+    if (owner != search->process_id || !GetClassNameW(window, name, 64) ||
+        wcscmp(name, L"NkStopTestHungWindow") != 0) return TRUE;
+    search->window = window;
+    return FALSE;
+}
+
+/* Each case says its own result, so one run shows every case that fails; the test fails at
+   its end when any did. */
+static int s_stop_cases_failed;
+
+static void stop_case(const char *what, bool passed) {
+    printf("[PROCESS_TEST] STOP_CASE %s: %s\n", what, passed ? "PASS" : "FAIL");
+    fflush(stdout);
+    if (!passed) s_stop_cases_failed++;
+}
+
+static void test_stop_ways_out(const char *helper) {
+    const char *mark = SR_SELFTEST_BUILD_ROOT "\\test_stop_mark.txt";
+    NkProcessHandle game, other;
+
+    /* 1. A handle that has no job: what the game started ends with it all the same.
+       Failing before: only the game ended, and the program it started ran on. */
+    remove(mark);
+    assert(stop_spawn(helper, "--spawn-grandchild", helper, mark, &game));
+    HANDLE started = stop_watch(stop_read_mark(mark));
+    NkProcessHandle no_job = game;
+    no_job.job_handle = NULL;
+    nk_platform_terminate_process(&no_job);
+    bool game_ended = !no_job.is_active;
+    bool started_ended = stop_watched_ended(started, 2000);
+    nk_platform_close_process(&game);
+    stop_case("a handle without a job: what the game started ends too", game_ended && started_ended);
+
+    /* 2. A process outside the job: the game had started it before it was put in the job.
+       Failing before: the job and the game ended, and that process ran on. */
+    {
+        char command[1024];
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        remove(mark);
+        snprintf(command, sizeof(command), "\"%s\" --spawn-grandchild \"%s\" \"%s\"", helper,
+                 helper, mark);
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        assert(CreateProcessA(NULL, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si,
+                              &pi));
+        CloseHandle(pi.hThread);
+        started = stop_watch(stop_read_mark(mark));
+        HANDLE job = CreateJobObjectW(NULL, NULL);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+        BOOL in_job = TRUE;
+        memset(&limits, 0, sizeof(limits));
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        assert(job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
+                                              sizeof(limits)));
+        assert(AssignProcessToJobObject(job, pi.hProcess));
+        assert(IsProcessInJob(started, job, &in_job) && !in_job);
+        memset(&game, 0, sizeof(game));
+        game.native_handle = (void *)pi.hProcess;
+        game.job_handle = (void *)job;
+        game.process_id = (int)pi.dwProcessId;
+        game.is_active = true;
+        nk_platform_terminate_process(&game);
+        game_ended = !game.is_active;
+        started_ended = stop_watched_ended(started, 2000);
+        nk_platform_close_process(&game);
+        stop_case("a process the game started outside its job ends too",
+                  game_ended && started_ended);
+    }
+
+    /* 3. A handle without the right to end its process: the process is opened again by its
+       number and ended. Failing before: the stop was refused and the game ran on. */
+    {
+        HANDLE weak_handle = NULL;
+        assert(stop_spawn(helper, "--sleep-ms", "60000", NULL, &game));
+        assert(DuplicateHandle(GetCurrentProcess(), (HANDLE)game.native_handle, GetCurrentProcess(),
+                               &weak_handle, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                               0));
+        assert(!TerminateProcess(weak_handle, 1) && GetLastError() == ERROR_ACCESS_DENIED);
+        NkProcessHandle weak = game;
+        weak.native_handle = (void *)weak_handle;
+        weak.job_handle = NULL;
+        nk_platform_terminate_process(&weak);
+        game_ended = !weak.is_active;
+        CloseHandle(weak_handle);
+        nk_platform_terminate_process(&game);
+        nk_platform_close_process(&game);
+        stop_case("a handle that may not end its process: opened again by number", game_ended);
+
+        /* The number is taken only for the process the handle follows: a handle whose number
+           names another program (as a number given out again would) ends neither. */
+        assert(stop_spawn(helper, "--sleep-ms", "60000", NULL, &game));
+        assert(stop_spawn(helper, "--sleep-ms", "60000", NULL, &other));
+        assert(DuplicateHandle(GetCurrentProcess(), (HANDLE)game.native_handle, GetCurrentProcess(),
+                               &weak_handle, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                               0));
+        weak = game;
+        weak.native_handle = (void *)weak_handle;
+        weak.job_handle = NULL;
+        weak.process_id = other.process_id;
+        nk_platform_terminate_process(&weak);
+        bool neither = weak.is_active && nk_platform_is_process_running(&other) &&
+                       nk_platform_is_process_running(&game);
+        CloseHandle(weak_handle);
+        nk_platform_terminate_process(&game);
+        nk_platform_close_process(&game);
+        nk_platform_terminate_process(&other);
+        nk_platform_close_process(&other);
+        stop_case("a number that names another program is not taken", neither);
+    }
+
+    /* 4. A game whose window does not answer ends like any other: the stop asks nothing of
+       the program. It ended before this change too. */
+    {
+        StopWindowSearch search = { 0, NULL };
+        DWORD_PTR answer = 0;
+        remove(mark);
+        assert(stop_spawn(helper, "--hung-window", mark, NULL, &game));
+        search.process_id = stop_read_mark(mark);
+        assert(search.process_id == (DWORD)game.process_id);
+        EnumWindows(stop_find_window, (LPARAM)&search);
+        assert(search.window != NULL);
+        assert(SendMessageTimeoutW(search.window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                                   300, &answer) == 0);
+        nk_platform_terminate_process(&game);
+        game_ended = !game.is_active;
+        nk_platform_close_process(&game);
+        stop_case("a game whose window does not answer", game_ended);
+    }
+
+    /* 5. A game held suspended by a program it started, as the system's fault reporter holds a
+       crashed program while its dialog is up: both end. They ended before this change too.
+       The system's own dialog is not raised here. */
+    remove(mark);
+    assert(stop_spawn(helper, "--held-by-another", helper, mark, &game));
+    started = stop_watch(stop_read_mark(mark));
+    nk_platform_terminate_process(&game);
+    game_ended = !game.is_active;
+    started_ended = stop_watched_ended(started, 2000);
+    nk_platform_close_process(&game);
+    stop_case("a suspended game and the program that holds it", game_ended && started_ended);
+
+    /* 6. A game started through another program, which is gone: the stop still ends the game,
+       and so does letting go of the handle alone. They ended before this change too. */
+    for (int close_only = 0; close_only < 2; close_only++) {
+        remove(mark);
+        assert(stop_spawn(helper, "--spawn-and-exit", helper, mark, &game));
+        started = stop_watch(stop_read_mark(mark));
+        assert(nk_platform_wait_process(&game, 10000) == 0);
+        assert(WaitForSingleObject(started, 0) == WAIT_TIMEOUT);
+        if (!close_only) nk_platform_terminate_process(&game);
+        nk_platform_close_process(&game);
+        started_ended = stop_watched_ended(started, 2000);
+        stop_case(close_only ? "a game another program started ends when its handle is let go"
+                             : "a game another program started ends on a stop", started_ended);
+    }
+    /* 7. A game ends with its launcher, however the launcher goes: the job is the launcher's
+       alone and closes with it. The launcher is this program again, started with no job of
+       this test's, and killed as a crash or a task manager ends it. It ended before this
+       change too. */
+    {
+        char self[MAX_PATH], command[2048];
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        remove(mark);
+        assert(GetModuleFileNameA(NULL, self, sizeof(self)) > 0);
+        snprintf(command, sizeof(command), "\"%s\" --launcher \"%s\" \"%s\"", self, helper, mark);
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        assert(CreateProcessA(NULL, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si,
+                              &pi));
+        CloseHandle(pi.hThread);
+        started = stop_watch(stop_read_mark(mark));
+        Sleep(300);
+        bool ran_on = WaitForSingleObject(started, 0) == WAIT_TIMEOUT;
+        assert(TerminateProcess(pi.hProcess, 1));
+        assert(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+        CloseHandle(pi.hProcess);
+        started_ended = stop_watched_ended(started, 5000);
+        stop_case("a game ends when its launcher is killed", ran_on && started_ended);
+    }
+    remove(mark);
+    assert(s_stop_cases_failed == 0);
+}
+
+/* --launcher <game program> <mark file>: starts the game as the player does, records its
+   number and stays until it is killed (test_stop_ways_out, case 7). */
+static int stop_launcher_main(const char *game_program, const char *mark) {
+    const char *game_argv[] = { game_program, "--sleep-ms", "60000", NULL };
+    NkProcessHandle game;
+    if (!nk_platform_spawn_process(game_program, game_argv, NULL, NULL, NULL, &game)) return 3;
+    FILE *f = fopen(mark, "w");
+    if (!f) return 4;
+    fprintf(f, "%d\n", game.process_id);
+    if (fclose(f) != 0) return 4;
+    Sleep(60000);
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     (void)argc;
     (void)argv;
 
+#if defined(_WIN32) || defined(_WIN64)
+    if (argc == 4 && strcmp(argv[1], "--launcher") == 0) return stop_launcher_main(argv[2], argv[3]);
+#endif
     printf("[PROCESS_TEST] Starting Windows CreateProcessW argv quoting & env tests...\n");
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -605,6 +860,8 @@ int main(int argc, char *argv[]) {
         assert(RemoveDirectoryA(dir));
         printf("[PROCESS_TEST] nk_platform_rotate_log_files keeps the newest copies\n");
     }
+
+    test_stop_ways_out(helper_exe);
 
     printf("[PROCESS_TEST] Process & quoting test PASSED successfully!\n");
 #else

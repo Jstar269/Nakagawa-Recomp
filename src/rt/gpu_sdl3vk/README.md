@@ -85,10 +85,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - **Guest VRAM stays authoritative**: at every flush point (GE list END, framebuffer
   retarget, texture-from-VRAM, CLUT-from-VRAM, present, software fallback) the target
   is rendered and written back to guest VRAM + the software z-buffer in the native
-  format (16-bit round trip is lossless). Anything unsupported — textured lines, clear-mode
-  points, textured points with mip levels,
-  doubled-alpha blend factors, min/max/absdiff blend equations, two distinct FIX
-  constants, partial-byte write masks — flushes and falls back to the software
+  format (16-bit round trip is lossless). Anything unsupported — clear-mode lines and
+  points, textured ones with mip levels, lines textured from the framebuffer they
+  draw — flushes and falls back to the software
   rasterizer in correct order. Presentation/snapshot code is unchanged.
 - A target is known by its address. When the GE draws at that address with another stride or format,
   as a glow pass draws its smaller 8888 copies over the 5650 back buffer several times a frame, the
@@ -106,6 +105,38 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `target-evict-source` cells check the pixels, and that no target is made and no wait retires an object;
   `fb-retire-full` replaces framebuffers until their list is full. The slot keeps its last depth surface
   for its framebuffers, but Ace smooth motion gets no depth for the new address until a draw there.
+- A target's rows may be wider than its image, up to 1024 pixels (#3287). The image holds the first 512
+  pixels of each row, the only ones `ge.c` draws at any stride (`raster_columns`; what a PSP draws past
+  them is not measured), and the rest of the row stays in guest VRAM alone, where another buffer of the
+  same stride may stand beside it. A wider stride stays on `ge.c`, and so does a depth stride (`zbw`, or
+  the colour stride when `zbw` is 0) above 512, which no depth surface holds (`wide_stride`).
+  `wide-stride` in `gpu-coherence-selftest` compares the whole span.
+- A framebuffer in main RAM is a target too (#3286), but only inside one `ge_run_list`. The guest's loads
+  and stores of main RAM call no hook, and no guest code runs inside a run, so the run's end writes every
+  RAM target back and gives it up (`hook_ram_release`), and the next run that draws there seeds it from
+  guest memory again: one upload and one readback a run, however many primitives it draws. Inside the run
+  a draw may bind its image as a texture if every texel lies in the image, once any texel another RAM target
+  drew is written back and copied into it, and with a buffer width of 0 only if the texture is as wide as
+  the stride, because `ge.c` then reads rows of the texture's own width (a VRAM target's bind has none of
+  these rules), and any other read of its bytes by the GE (a decoded texture, vertices, indices, a palette,
+  list words) has them written back first (`hook_ram_prepare`, by the span in `g_ge_ram_lo` and
+  `g_ge_ram_hi`). A framebuffer whose 272 rows leave main RAM stays on `ge.c` (`ram_fb`), and so does a draw
+  into one that textures, at any level, from rows of it inside the scissor, where `ge.c` samples pixels the
+  same draw has stored. A blend into an 8888 RAM framebuffer that fixed function can express uses the
+  fixed-function blend, as one in VRAM does, so guest memory may then differ from `ge.c`'s by up to 2 a colour
+  channel for each blend over a pixel (the bound below), never in alpha. `ram-target` in `gpu-coherence-selftest`
+  compares guest memory at each run's end, and holds its blended 8888 cell to that bound.
+- A write mask that keeps some bits of a channel and writes others (#3294) is applied in
+  `psp.frag`, as the last step of the pixel, from the destination it reads (`BL_WMASK`); the
+  Vulkan colour write mask takes the channels that are kept or written whole, judged on the bits
+  the framebuffer format stores. Blended primitives of such a state split where they meet on the
+  snapshot path; unblended ones share a batch, because none of them changes a kept bit.
+  Under such a mask the texture function runs in `ge.c`'s integers, because a colour one step away
+  before the merge can differ in the highest bit the mask lets through. The `write-mask` cell of
+  `gpu-coherence-selftest` compares it with `ge.c` bit for bit, for flat colours and for every
+  texture function over a flat colour and a nearest-filtered texture. A linear-filtered or mipmapped
+  texel, an interpolated vertex colour and a fog factor can still be a step away, and the mask can
+  then show that as a larger difference.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
@@ -183,6 +214,13 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - Invalidation is the content hash ("hash on use", PPSSPP-style). Render-to-texture
   works because texturing from VRAM forces a flush+writeback first, then the hash
   sees the new pixels.
+- The hash samples 65 places. A guest may rewrite a main-RAM texture between them through the
+  uncached address, with no cache call (#5676), so `tex_source_rewritten` compares the whole
+  source with the kept copy (or its full hash when there is no copy) at a texture's first use in each
+  run of the GE, before which the guest may have written it. No bound on the bytes a frame compares: with
+  one, what is drawn last, the text and the menus, showed late, or on a still screen never.
+  `tex_check_due` alone decides when a comparison is due. When a PSP shows such a rewrite, given the
+  GE's own texture cache, is not measured.
 
 - The automatic and slope modes' mip level is picked in `psp.frag`. A triangle takes one level for
   each span of 4 pixels in a row, from the span's reference pixel, as `ge.c` does
@@ -192,6 +230,24 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   derivatives. Above 1x the spans are still 4 PSP pixels wide, with the 1x picture's coverage; each
   device row reads 1/w at its own height. GPU T&L declines such a draw, because its vertex shader
   sees one vertex at a time. `mip-span` in `gpu-coherence-selftest` compares the levels with `ge.c`.
+
+- A projected texture coordinate (texture map mode 1) is divided by its q at every pixel (#5673). `ge.c`
+  hands over s, t and q undivided (`GeVtx.proj`, `rq`), and `hook_tri` puts q/w where the shader expects
+  1/w. Where q is zero or below, a PSP shows the texture's last texel (public pspautotests recording, not
+  a measurement of this project): a triangle all behind the projection gets that texel here, and one that
+  q = 0 crosses goes to `ge.c` for the `texture` reason, as does a slope level of detail, which reads 1/w.
+- A side declared larger than 512 (up to 32768) decodes its first 512 texels, and the coordinates follow
+  the declared size (`ge_tex_fetch_size`, #5675): a clamped axis repeats texel 511, as a PSP does in the
+  public pspautotests recording.
+- A PSP texture gives every mip level a size of its own, and may have more levels than halving gives. Vulkan's
+  chain can't hold such a texture, or one with mip levels and a side above 512, so its levels lie side by
+  side in one image (`tex_sheet_upload`, #6074). A first row holds each level's declared size and first column.
+  `psp.frag` (`sheet_level`) picks the level as for any other texture, reads single texels and filters them
+  in whole numbers, as `ge.c` does. It takes one binding like any texture, and at most 4096 x 513 texels,
+  which every Vulkan device holds. Texture packs, scaled copies and host-built chains leave it alone, as
+  they do every texture with mip levels, and anisotropic filtering has no sampler to apply to. `mip-sheet` in
+  `gpu-coherence-selftest` compares sizes, wraps, filters, modes and formats with `ge.c`. A chain that
+  halves is sampled as before.
 
 ### Phase 3 — full GE on GPU / cleanup
 
@@ -252,7 +308,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   flush + guest-VRAM writeback. Hooks defined in `src/rt/ge_shared.h`.
 - `pipeline_cache.h` — the on-disk Vulkan pipeline cache (#2149): the file's header (GPU,
   driver, pipeline cache UUID and shader set), its checks, and the atomic write. `ge_gpu.c`
-  loads it at start and saves it at exit; `pipeline_cache_selftest.c` checks every refusal.
+  loads it at start and saves it at exit; `pipeline_cache_selftest.c` checks every refusal. The list of
+  pipeline keys `SR_GPU_PREWARM=1` keeps beside it has the same header and checks.
 - `shaders/psp.vert`, `shaders/psp.frag` — compiled by glslc (`GLSLC` in the Makefile)
   into `psp_{vert,frag}.inc` at build time.
 - `shaders/psp_tnl.vert` — the GPU transform-and-lighting vertex stage (`SR_GPU_TNL=1`, #318), a GLSL
@@ -340,8 +397,15 @@ UNDEFINED-layout image and published a PPM under a `.png` name. It is gone. In i
   VSync-on video recording repeats the previous picture at that VBLANK. Two kinds of present
   still wait: a frame an armed file or evidence capture is waiting for (the picture probe is not
   one), and every present in a deterministic-clock or turbo run (`SR_DETERMINISTIC_CLOCK=1`,
-  `SR_NOVBPACE=1`), which has no real-time clock to protect and keeps every frame. `fbcap-selftest` covers the presenter-neutral service itself
+  `SR_NOVBPACE=1`), which has no real-time clock to protect and keeps every frame. `vkQueuePresentKHR` itself has no
+  no-wait form, so smooth motion makes no in-between and no held present while `sdl3vk_present_backlog` counts two
+  or more unfinished present submissions (contract section 10.6). `fbcap-selftest` covers the presenter-neutral service itself
   without a GPU.
+- Shown pictures (#5856): in an Enhanced or Ace run with VSync on, a device with `VK_KHR_present_id` and
+  `VK_KHR_present_wait` gets both, each game frame carries an id, and one thread (`nk-shown`) waits for the ids in
+  turn and notes when each picture reached the screen. `sdl3vk_take_shown` hands those times to the scheduler, which
+  paces the run by the screen (`docs/ENHANCEMENT_CONTRACT.md` section 10.15.2). An Authentic run asks for neither.
+  `gpu-capture-selftest` runs the thread against a pretend screen.
 
 ## Widescreen Fill wings (#1881)
 
@@ -418,14 +482,20 @@ go on decides the transition:
 - A lost window surface (`VK_ERROR_SURFACE_LOST_KHR` from an acquire or a present, or SDL's
   background events: Android destroys the window's surface in the background) is replaced
   (#360): once the queue is idle the swapchain and the `VkSurfaceKHR` are destroyed, a new
-  surface is made for the same window with `SDL_Vulkan_CreateSurface`, its present support is
+  surface is made for the same window with `SDL_Vulkan_CreateSurface` (on Android from the
+  activity's `Surface`, whose `ANativeWindow` the presenter holds with a reference of its own until
+  the `VkSurfaceKHR` is destroyed, because SDL can release its window at any time, #5435), its
+  present support is
   checked, and a swapchain is built on it. The device and everything made on it stay. The
   present that met the loss returns -1 and the next one is shown. While the app is in the
   background (`SDL_EVENT_WILL_ENTER_BACKGROUND` or `SDL_EVENT_DID_ENTER_BACKGROUND` until
   `SDL_EVENT_DID_ENTER_FOREGROUND`), or on Android while SDL holds no native window, a present
   returns `SDL3VK_PRESENT_DISPLAY_BUSY`; one line marks when frames start being held back, naming
   why (the background, no window surface, or a minimized window), and one when presenting
-  resumes, and shutdown prints how many were held back. A swapchain rebuild (a suboptimal or
+  resumes, and shutdown prints how many were held back. SDL gives those events to event watches
+  only and queues none of them, so the window's watch records them and the poll acts on the record
+  (#5929); an app closed while away gets no foreground event, so the game's hold ends with the
+  quit. A swapchain rebuild (a suboptimal or
   out-of-date result, such as a rotation, or a present that was not enqueued) that finds the
   surface lost, at its capabilities query or at `vkCreateSwapchainKHR`, marks it lost the same
   way instead of turning the renderer terminal; the next present replaces it. A new surface that
@@ -440,8 +510,10 @@ go on decides the transition:
   query replaces a lost surface first; when that turns the renderer terminal the query returns
   -1, and the pause ends so the game meets the terminal renderer, as after a failed overlay
   present.
+- A lost device (`VK_ERROR_DEVICE_LOST`) makes the renderer terminal until the graphics are made
+  again ([below](#a-lost-graphics-device-5857)); the rest of this list is terminal for good.
 - The renderer turns terminal (`sdl3vk_renderer_terminal()`; every later present returns -1 at
-  once) when the device is lost, a fence wait fails (the frame's work may still run),
+  once) when a fence wait fails (the frame's work may still run),
   or any step between a successful acquire and the submit fails (the image stays acquired and its
   semaphore stays to be signalled, and neither can be handed back without a present). It also
   turns terminal when the swapchain cannot be rebuilt: the queue-idle wait fails,
@@ -506,7 +578,8 @@ go on decides the transition:
   (`sdl3vk: <reason>; the renderer is terminal`): the line of the step that failed (a fence
   wait with its `VkResult`, a swapchain rebuild step), or the present's own reason when no step
   below it printed one. The lifecycle and terminal-fault cells count these lines.
-- Only `sdl3vk_shutdown` leaves the terminal state, and a later `sdl3vk_init` starts afresh.
+- Only `sdl3vk_shutdown`, after which a later `sdl3vk_init` starts afresh, and the restart of a
+  lost device leave the terminal state.
 
 `sdl3vk_lifecycle_selftest` (inside `gpu-capture-selftest`) checks two kinds of fault with the
 validation layer on, and expects no leaked object and no validation error from either:
@@ -516,6 +589,12 @@ validation layer on, and expects no leaked object and no validation error from e
   two faults above the renderer goes on from (a capture buffer that cannot be made, a suboptimal
   present whose rebuild finds a minimized window).
 
+`sdl3vk_app_edges_selftest` (inside `gpu-capture-selftest`, no Vulkan needed) sends the background
+and foreground events through SDL's own entry points, which reach the watch alone: a trip over two
+polls and inside one, two trips in one poll, a missing return, closing while away, leaving with the
+pause menu or a keyboard dialog open, events told twice, sent by another thread, and more than the
+record holds.
+
 `sdl3vk_surface_selftest` (also inside `gpu-capture-selftest`) checks the window-surface cases
 with the validation layer on: a surface lost at the acquire and at the present, twice each in
 one session; SDL's background and foreground events, and a loss while the platform has no window
@@ -524,7 +603,8 @@ loss at the rebuild's capabilities query and at its `vkCreateSwapchainKHR`, afte
 present and after a present that was not enqueued (a game frame and the pause overlay); a new
 surface lost at once as the window goes; a surface lost again as the window goes, and lost and
 shown in turn; a loss followed by a background and return in one event poll; the pause overlay
-alone losing its surface, showing a frame and losing it again; and the terminal cases (a new
+alone losing its surface, showing a frame and losing it again; the window changing before, while
+and after a surface is made from it, with every reference to it counted; and the terminal cases (a new
 surface that cannot be made, after a lost acquire, a lost present, in the pause overlay or in
 the pause overlay's extent query after a background and return, cannot be presented to (also
 in that query), or is lost at once with the window still there or minimized; a surface
@@ -534,6 +614,46 @@ the selftest build (`SR_VIDEOREC_SELFTEST`), so that case runs on every host. Th
 `surface-lost` leg of `gpu-capture-selftest` checks that a present that met the loss is not
 shown, the renderer is not terminal and the next present is shown. These run on desktop
 drivers; they do not show what an Android device does.
+
+## A lost graphics device (#5857)
+
+A driver that restarts (an update, a crash, a graphics card taken away) loses the device and all
+that was made on it. The game goes on:
+
+- **One answer.** Every call that can return `VK_ERROR_DEVICE_LOST` reports it to
+  `sdl3vk_device_lost_at` with the step that saw it: the presents, the pause overlay's and their
+  waits in `sdl3vk.c`; every `VKC` call, submit, wait, readback and memory allocation in `ge_gpu.c`;
+  and the waits of the in-game UI, smooth motion, FSR 1 and Anime4K, which get theirs through
+  `sdl3vk_get_vk`'s `get_instance_proc_addr`. The first report prints one line with the step and
+  the last work given to the graphics card (`sdl3vk_note_gpu_work`), so a draw of ours that loses
+  the device is not hidden by the restart.
+- **Until the restart** nothing is recorded, submitted, waited for or read back. Vulkan counts
+  everything on a lost device as finished ("Lost Device" in the specification), so objects are
+  destroyed without a wait. A CPU read of pixels only the lost device had gets what guest VRAM
+  holds, said once for each loss; the game's next frames draw the rest anew.
+- **The restart** (`sdl3vk_device_restart`, called by `gui_renderer_lost_check` at the end of a
+  present, before the next one, in the pause menu and before a dialog opens) releases the users'
+  objects and the presenter's, then makes a new instance and surface, picks the graphics card again,
+  and makes the device, the swapchain and the users' objects. The GE's pictures come from guest
+  VRAM; textures and pipelines are made again when a draw needs them. The pipeline cache file is
+  read again if the card and driver still match its header, and is not written from the lost device.
+- **Tries.** One at once, then at most one a second, ten in all; the count starts over only after 30
+  seconds without a loss, so a driver that loses the device again at once ends the tries. In the
+  first five a card of a lower kind than the run had is not taken: the driver may still be on its
+  way back. While the app is in the background no try is spent. After the last try the run ends at
+  the `graphics-device-lost` stop.
+- **Meanwhile** the guest's time and the sound stand still (`sched_host_pump_held`), and presses
+  made then reach neither the game nor a dialog. A window closed then ends the run.
+- **Who comes back.** The GE and the in-game UI must, or the try failed. Smooth motion and the
+  upscalers say so and stay off when the new device cannot run them; a texture dump ends with its
+  exit line and can be started again; the recorder goes on in the size it had, without the pictures
+  the lost device still held.
+
+The restart cells of `gpu-capture-selftest` (`sdl3vk_restart_selftest`) and the `device-lost` cell
+of `gpu-coherence-selftest` make the loss up at each place, under the validation layer. A made-up
+loss leaves a working device with work on it, so `sdl3vk_device_lost_at` waits for that work, once,
+and only then: from there on both look the same. A real driver restart has to be tried by hand: on
+Windows, `Win+Ctrl+Shift+B` restarts the graphics driver.
 
 ## Render scale and render targets read as textures (#2052)
 
@@ -565,8 +685,7 @@ into one target and read it back as a texture keep the scale in these cases:
     `ge.c` does. With different minification and magnification filters the shader fetches every
     sample itself (for nearest the device texel at the guest texel's centre, as below; for linear
     the four taps), since a Vulkan sampler may judge the footprint another way. A linear tap pair that straddles a repeated texture's seam is
-    fetched and blended in the shader, wrapped in device texels. Rows of the texture below the
-    target's 272 rows read the image's last row.
+    fetched and blended in the shader, wrapped in device texels.
   - A texture that starts inside the target, at a pixel-aligned offset, is read through that
     offset (`texsize.zw`): `rtt-scale-offset` runs the bloom-like pass with its buffer as a
     sub-rectangle of a 512-wide target.
@@ -592,8 +711,9 @@ rows (`target_containing` in `ge_gpu.c`). The direct
 bind then needs all of these: the texture format equals the target's pixel format (or the read
 is the palette read below), the texture is
 not swizzled and mipmapping is not active (a mipmap filter with a maximum level above 0), its
-buffer width equals the target's stride (or is 0), the texture address is pixel-aligned inside the
-target and in the 0x04000000 or 0x04400000 view of VRAM, and the target's image holds the guest's
+buffer width equals the target's stride (or is 0), that stride is a whole number of a texture row's
+16-byte lines, the texture lies inside the image's 512 columns where the rows are wider, the texture
+address is pixel-aligned inside the target and in the 0x04000000 or 0x04400000 view of VRAM, and the target's image holds the guest's
 latest CPU writes. Any other read of a render
 target reads the target back to guest VRAM and decodes it there at 1x, the way the GE drew it, so
 the effect shows 1x detail at any render scale. Those reads include:
@@ -604,6 +724,7 @@ the effect shows 1x detail at any render scale. Those reads include:
 - a swizzled read;
 - a read with mipmapping active;
 - a read with another buffer width;
+- a draw that samples rows below the target's 272, unless pictures of the same format hold them (below);
 - a read through the 0x04200000 or 0x04600000 view of VRAM (below);
 - a read of a target whose CPU writes could not be copied into its image.
 
@@ -614,6 +735,29 @@ share a byte with the pixels it draws, or with those of earlier primitives drawn
 in whole 16-byte by 8-row blocks. Texels beside the pixels, or anywhere else in VRAM, stay on the GPU,
 and so does a target read in its own format, which binds a copy of its image. `rtt-own-format` in
 `gpu-coherence-selftest` compares these with `ge.c`; no PSP measurement is involved.
+
+A texture may declare more rows than the target's image holds: a 512 x 512 texture at a 272-row frame
+buffer has another frame buffer, a depth buffer or other data in rows 272 to 511, and `ge.c` reads
+those bytes (#3311). Many titles declare 512 rows and read only the 272 they drew, so `ge_gpu.c`
+judges each primitive by the texel rows its pixel centres sample (`tex_reads_below`). One that stays on
+the target's rows keeps the direct bind. One that reaches below them gets the texture put together on the
+GPU (`span_texture`), when every row it samples is in the image of a target of the texture's format and
+stride: those rows are copied from the targets' images into an image of 512 rows, at the render scale, and
+nothing is read back. An image remembers which write of which target each row shows, so an unchanged
+picture is copied once. `span_image` in the `SR_GPU_STATS` line counts such binds and the copies. Where a
+row is in no such picture, or another target's pixels or depth lie over it, the whole texture is decoded
+from guest VRAM at 1x, after the pixels and depth the GPU holds in the sampled rows are written back
+(`tex_bind_span`; `rtt_span` counts these). Above 1x every row of the texture counts as sampled, as samples
+lie between the pixel centres. Depth that was ever drawn in a row keeps it out of such a copy: no image takes depth, and
+which of the two is newer is known for a whole image only. A texture that stays on the target's rows
+asks `target_image_settle` first: depth newer than the image on those rows makes it a decode. Another picture's
+newer pixels there are written back, which brings them into the image, for the texels each primitive reads
+(`rtt_sync_shared_rows`, #5361; `tile-texture-read-box`). The primitive goes to `ge.c` instead, for
+the `texture` reason, when the texture overlaps the draw's own colour target or a depth buffer it
+writes, or runs past the end of VRAM. `rtt-below-rows` in `gpu-coherence-selftest` compares all of
+these with `ge.c`, and `rtt-rows-random` random sequences of draws, CPU writes and reads over pictures and depth buffers that
+share bytes; no PSP measurement is involved. The latter names the sequences that still differ, all with depth and
+colour drawn over the same bytes.
 
 The PSP maps its 2 MiB of VRAM four times. Measured with CPU loads and stores
 (`docs/HARDWARE_ORACLE.md`, `PSP-VRAM-MIRROR-001`): the 0x04000000 and 0x04400000 views read each
@@ -762,7 +906,7 @@ readback (120 x 24 = 2,880 µs) never is.
 
 Reading the counts and stepping the rule change nothing the renderer draws: `fallback-notice` in
 `gpu-coherence-selftest` draws 361 frames that fall back through `ge.c` and `hook_tri`, with the rule
-run after each frame and without it, and requires one `logic_op` report on the last frame with the
+run after each frame and without it, and requires one `color_test` report on the last frame with the
 frames' exact counts, and the same picture both ways, equal to `ge.c`'s alone.
 
 ### The values and their basis (2026-11-12)
@@ -839,6 +983,36 @@ totals by reason and cause.
   pipeline the cache does not hold, so in play one creation longer than a display period (16.7 ms) prints
   its own line when it happens, with the pipeline's key (#4076). After 32 such lines the rest are only
   counted in the exit line.
+- `SR_GPU_KILL_VARIANTS=1` — discard-free pipelines (#2578), off by default; unset it to go back. A
+  shader that may discard keeps many GPUs from finishing the depth test before it runs, so a batch
+  whose PSP state can drop no pixel is drawn with a module that has no discard. `frag_may_kill` decides
+  from the state alone: the depth range is the whole 0-65535 or the draw is in through mode; the alpha
+  test is off or passes every alpha (ALWAYS, GEQUAL 0, LEQUAL the mask, EQUAL under an empty mask);
+  there is no color test and no logic operation; and the stencil test is off, ALWAYS, or stores on a
+  fail. The module is the embedded `psp_frag.inc` with each `OpKill` replaced by `OpUnreachable` at
+  start, so it needs no shader file of its own. The interlock variant (`psp_frag_rmw.inc`) has none:
+  the batches it draws keep their discards. The picture is the same bytes either way
+  (`gpu-coherence-selftest`, `kill-variants` and the whole suite with the switch on). One start line
+  and one exit line give the counts.
+- `SR_GPU_STARTUP_CHECK=1` — the start-up check (#2578), off by default; unset it or set `0` to skip
+  it. Before the first frame the GPU draws six 16x4 pictures into an image of the check's own (a
+  texture, the dither onto a 5650 target, the alpha test, the depth test, a fixed-function blend, and a
+  stencil test with a blend on this run's destination-read path) and each is compared with what `ge.c`
+  gives: equal, or within 2 per channel for the fixed-function blend. When one differs the renderer
+  prints one line, does not start, and the run goes on with the software renderer and the notice it
+  shows for any renderer that did not start. A good device logs one line with the time. `fail` pretends
+  a wrong picture; another value is refused and nothing is checked. The check touches no guest memory,
+  cache or counter; one that cannot run says so and decides nothing.
+- `SR_GPU_PREWARM=1` — pipelines made ahead (#2578), off by default; `SR_GPU_NO_PREWARM=1` keeps it off
+  whatever this says. The keys of the pipelines a title used are kept in
+  `gegpu-<vendor>-<device>-<disc ID>.vkpk` beside the pipeline cache, behind the same header and checks
+  (GPU, driver, shader set, size, checksum) and a schema of its own, and every field of every key is
+  checked before use. At the next start one low-priority worker thread makes them while the game loads. A
+  draw takes a finished pipeline, and makes its own when the worker has not finished it: it never waits.
+  The renderer's shutdown and a run that ends by `exit()` join the worker before anything it uses goes
+  (`docs/ARCHITECTURE.md`, "Runtime host-thread audit"). A refused list is one line and a new list at exit. It needs the pipeline cache. A new `PipeKey` field
+  needs its range in `prewarm_rec_valid`, which a static assertion asks for. One start line and one
+  exit line give the counts.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
   if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer

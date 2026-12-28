@@ -11,6 +11,7 @@ import os
 import platform
 import hashlib
 import hmac
+import io
 import itertools
 import json
 import math
@@ -19,6 +20,7 @@ import queue
 import re
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -26,7 +28,8 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import Callable, Iterator, Sequence
+from unittest import mock
+from typing import Callable, ClassVar, Iterator, Sequence
 from urllib.parse import parse_qs, quote, urlsplit
 import zipfile
 import zlib
@@ -193,10 +196,52 @@ def select_shard(tests: unittest.TestSuite, spec: str) -> unittest.TestSuite:
     return unittest.TestSuite(selected)
 
 
+class ShardTestResult(unittest.TextTestResult):
+    """Each test's result in one piece once the test is over, on a line of its own with the shard and
+    the test's name, and the failures at the end in one piece too. unittest writes the name first and
+    "ok" or "FAIL" after the test, so with several shards in one log another shard's result could
+    stand behind a test's name."""
+
+    shard = ""
+    kept: io.StringIO | None = None
+
+    def getDescription(self, test: unittest.TestCase) -> str:
+        return super().getDescription(test) if self.kept is None else " ".join(str(test.id()).split())
+
+    def startTest(self, test: unittest.TestCase) -> None:
+        if self.showAll:
+            self.shared, self.kept = self.stream, io.StringIO()
+            self.stream = type(self.stream)(self.kept)
+        super().startTest(test)
+
+    def stopTest(self, test: unittest.TestCase) -> None:
+        super().stopTest(test)
+        if self.kept is None:
+            return
+        first, *parts = self.kept.getvalue().splitlines() or [""]
+        self.stream, self.kept = self.shared, None
+        if first.endswith("... "):   # only its subtests have a result, each on a line of its own
+            first += "FAIL" if any(part.endswith(("FAIL", "ERROR")) for part in parts) else "ok"
+        self.stream.write("".join(f"[{self.shard}] {line.strip()}\n" for line in [first, *parts] if line.strip()))
+        self.stream.flush()
+
+    def printErrors(self) -> None:
+        shared, kept = self.stream, io.StringIO()
+        self.stream = type(shared)(kept)
+        super().printErrors()
+        self.stream = shared
+        self.stream.write(kept.getvalue())
+        self.stream.flush()
+
+
 def load_tests(loader: unittest.TestLoader, standard_tests: unittest.TestSuite,
                pattern: str | None) -> unittest.TestSuite:
     spec = os.environ.get(PLAYER_UI_SHARD_ENV, "").strip()
-    return select_shard(standard_tests, spec) if spec else standard_tests
+    if not spec:
+        return standard_tests
+    ShardTestResult.shard = spec
+    unittest.TextTestRunner.resultclass = ShardTestResult
+    return select_shard(standard_tests, spec)
 
 
 # The player accepts a package only for the CpuState ABI it was compiled with, so a
@@ -364,11 +409,13 @@ def write_large_library(scratch: Path, data: Path, count: int,
                         first_title_name: str | None = None,
                         first_disc_id: str | None = None,
                         missing_sources: tuple[int, ...] = (),
-                        first_fields: dict[str, object] | None = None) -> None:
+                        first_fields: dict[str, object] | None = None,
+                        verified_sha1s: tuple[str, ...] = ()) -> None:
     """A saved library of `count` experimental titles, each on its own synthetic
     disc with its own one-pixel ICON0.PNG, in the player's data folder `data`.
     The first title can have a specific name and disc ID for compatibility checks, and other
-    saved fields (`first_fields`), such as the status a launch leaves."""
+    saved fields (`first_fields`), such as the status a launch leaves. `verified_sha1s` are the
+    SHA-1s the first titles were verified with against the disc list."""
     discs = scratch / "large-library"
     discs.mkdir()
     games = []
@@ -387,10 +434,12 @@ def write_large_library(scratch: Path, data: Path, count: int,
             "iso_path": str(iso), "title_id": f"experimental-{disc_id.lower()}",
             "is_experimental": True, "selected_executable": "EBOOT.BIN",
             **((first_fields or {}) if index == 0 else {}),
+            **({"content_sha1": verified_sha1s[index], "content_crc32": f"{index:08x}",
+                "disc_verification": "VERIFIED_RETAIL"} if index < len(verified_sha1s) else {}),
         })
     if first_fields:
         games[0].update(first_fields)
-    data.mkdir(parents=True)
+    data.mkdir(parents=True, exist_ok=True)
     (data / "library.json").write_text(
         json.dumps({"schema_version": 1, "games": games}), encoding="utf-8")
 
@@ -494,6 +543,7 @@ def synthetic_ready_package(
     title_id: str = "display-smoke-v1",
     built_by: str | None = None,
     ace: bool = False,
+    ad_hoc_play: int | None = None,
 ) -> None:
     """Write a source-owned package accepted by the real native validator.
 
@@ -616,7 +666,7 @@ def synthetic_ready_package(
         "cache": cache,
         "input_hashes": inputs,
         "tools": {},
-        "coverage": {},
+        "coverage": {} if ad_hoc_play is None else {"ad_hoc_play_import_count": ad_hoc_play},
         "unsupported": {"imports": [], "instructions": [], "regions": []},
         "analysis_diagnostics": [],
         "artifacts": {},
@@ -821,12 +871,18 @@ def compute_effective_timeout(
     """Compute adaptive subprocess timeout based on scripted UI test events.
 
     Scripted wait events parse as:
-      - WAIT_MS=<duration_ms>: waits for explicit millisecond duration.
+      - WAIT_MS=<duration_ms>: waits at least that long, and until a build check, a player
+        count or a folder's size that is on its way has come. Use it before a key or a look at
+        the page that needs their result.
+      - WAIT_ONLY_MS=<duration_ms>: waits that long and no longer. Use it for a step that must
+        come while such work runs, or before something that time ends (a hold, an animation).
       - WAIT_VIEW=<view_mask>,<timeout_ms>: waits up to timeout_ms for view match.
       - WAIT_PACKAGE_STATUS=<status>,<timeout_ms>: waits for package validation.
       - WAIT_UPDATE=<phase>,<timeout_ms>: waits until the update phase is <phase>, by its
         "update=" name (available, downloaded, installed, failed, idle, ...); the run fails,
         naming the phase it last saw, when timeout_ms passes first.
+      - WAIT_ONLINE_CHECK=<timeout_ms>: after CHECK NOW, waits until every line of Check
+        online features has its answer and that is drawn.
       - WAIT_NEWS=<ready or failed>,<timeout_ms>: waits for the news worker's result.
       - WAIT_REPORT=<phase>,<timeout_ms>: waits for the Problem report phase number.
       - WAIT_MUSIC=<state>,<timeout_ms>: waits until the launcher music is in <state>, by
@@ -848,12 +904,12 @@ def compute_effective_timeout(
         return explicit_timeout
     effective = DEFAULT_BASE_TIMEOUT_SECONDS
     for ev in event_script:
-        if ev.startswith("WAIT_MS="):
+        if ev.startswith(("WAIT_MS=", "WAIT_ONLY_MS=")):
             try:
                 effective += int(ev.split("=", 1)[1]) / 1000.0
             except ValueError:
                 pass
-        elif ev.startswith("WAIT_OUTDATED_SCAN="):
+        elif ev.startswith(("WAIT_OUTDATED_SCAN=", "WAIT_ONLINE_CHECK=")):
             try:
                 effective += int(ev.split("=", 1)[1]) / 1000.0
             except ValueError:
@@ -876,6 +932,31 @@ def compute_effective_timeout(
 SCRIPT_STEP_RE = re.compile(r"^\[PLAYER_UI_TEST\] frame=\S+ .*\bscript_step=(\d+)")
 
 
+def run_story(args: Sequence[str], stdout: str, stderr: str) -> str:
+    """A run in a few lines, for a failure's message: when each step of the script came, each change
+    of page and focus with its frame and time, how the waits ended, and the last errors."""
+    script = next((arg.split("=", 1)[1].split(";") for arg in args if arg.startswith("--ui-test-events=")), [])
+    told: list[str] = []
+    seen, taken, last = ("", "", ""), 0, ""
+    for line in stdout.splitlines():
+        if not line.startswith("[PLAYER_UI_TEST] frame="):
+            if re.search(r"\] (wait_\w+|assert_\w+|screenshot).*result=(?!PASS)|\] screenshot=(?!PASS)", line):
+                told.append("  " + line)
+            continue
+        fields = dict(re.findall(r"([a-z_]+)=(\S+)", line))
+        step = int(fields.get("script_step", "0"))
+        shown = (fields.get("view", "?"), fields.get("next_route", "?"), fields.get("next_focus", "?"))
+        last = f"  frame {fields.get('frame')} at {fields.get('ticks_ms')} ms"
+        if step != taken or shown != seen:
+            names = ", ".join(script[taken:step]) or "no step"
+            told.append(f"{last}: {names}; view {shown[0]}, page {shown[1]}, focus {shown[2]}")
+            seen, taken = shown, step
+    left = "all steps taken" if taken >= len(script) else f"next step {script[taken]}"
+    told.append(f"{last or '  no frame was drawn'}, the last one: {taken} of {len(script)} steps, {left}")
+    errors = [f"  stderr: {line}" for line in stderr.splitlines()[-5:]]
+    return "\n".join(["", "What the run did:", *told[-60:], *errors])
+
+
 class PlayerScriptStalled(subprocess.TimeoutExpired):
     """The player took no new step of its script for `timeout` seconds: a hang, which a
     slow runner is not."""
@@ -889,7 +970,7 @@ class PlayerScriptStalled(subprocess.TimeoutExpired):
         where = ("before its first frame" if self.step is None
                  else f"after script step {self.step}")
         return (f"the player made no progress for {self.timeout:.1f} s {where}: "
-                f"{self.cmd!r}")
+                f"{self.cmd!r}" + run_story(self.cmd, str(self.output or ""), str(self.stderr or "")))
 
 
 class PlayerOutputHeldOpen(PlayerScriptStalled):
@@ -1021,6 +1102,46 @@ def run_scripted_player(
     raise PlayerScriptStalled(command, stall_timeout, stdout, stderr, step)
 
 
+class ShardTestResultTests(unittest.TestCase):
+    def test_each_result_is_one_line_written_in_one_piece(self) -> None:
+        """Four shards wrote into one log, and another test's FAIL stood behind the name of a
+        test that had passed. So each write is whole lines, and each result has its test's name."""
+        class Sample(unittest.TestCase):
+            def test_a(self) -> None:
+                """A first line that unittest would print under the name."""
+
+            def test_b(self) -> None:
+                self.fail("no")
+
+            def test_c(self) -> None:
+                for part in range(2):
+                    with self.subTest(part=part):
+                        self.assertEqual(part, 0)
+
+            def test_d(self) -> None:
+                with self.subTest(part=0):
+                    self.skipTest("later")
+
+            def test_e(self) -> None:
+                self.skipTest("not here")
+
+        class Log(io.StringIO):
+            def write(self, text: str) -> int:
+                writes.append(text)
+                return len(text)
+
+        writes: list[str] = []
+        result = type("Result", (ShardTestResult,), {"shard": "1/4"})
+        unittest.TextTestRunner(Log(), verbosity=2, resultclass=result).run(
+            unittest.defaultTestLoader.loadTestsFromTestCase(Sample))
+        name = f"[1/4] {Sample.__module__}.{Sample.__qualname__}.test_"
+        self.assertEqual(writes[:5], [
+            f"{name}a ... ok\n", f"{name}b ... FAIL\n", f"{name}c ... FAIL\n{name}c (part=1) ... FAIL\n",
+            f"{name}d ... ok\n{name}d (part=0) ... skipped 'later'\n", f"{name}e ... skipped 'not here'\n"])
+        details = [text for text in writes if "AssertionError" in text]
+        self.assertEqual([text.count("FAIL: test_") for text in details], [2], "the failures are one piece")
+
+
 class PlayerRunGuardTests(unittest.TestCase):
     """run_scripted_player on a stand-in player (this Python, printing frame records), with
     no SDL: what it lets finish and what it stops, whatever the runner's pace (#3735)."""
@@ -1067,9 +1188,30 @@ class PlayerRunGuardTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 20.0)
         self.assertEqual(raised.exception.step, 1)
         self.assertIn("after script step 1", str(raised.exception))
+        self.assertIn("frame 1 at 1 ms", str(raised.exception), "the message says what the run did")
         output = raised.exception.output
         assert isinstance(output, str)
         self.assertIn("script_step=1", output, "the output so far is kept")
+
+    def test_a_failure_tells_what_the_run_did(self) -> None:
+        """A failed assertion names two values and nothing of the run before it. The story names each
+        step, its frame and its time, where the focus went, a wait that ran out, and the step the
+        run never came to."""
+        def frame(number: int, step: int, focus: int) -> str:
+            return (f"[PLAYER_UI_TEST] frame={number} ticks_ms={number * 50} view=library next_route=1 "
+                    f"next_focus={focus} script_step={step}\n")
+        story = run_story(["player", "--ui-test-events=KEY_DOWN;WAIT_MS=100;KEY_RETURN;WAIT_VIEW=error,50"],
+                          frame(0, 0, 7) + frame(1, 1, 7) + frame(2, 2, 8) + frame(3, 2, 8) + frame(4, 3, 8),
+                          "[PLAYER_UI_TEST] wait_view result=FAIL actual=library\n")
+        self.assertEqual(story.splitlines(), [
+            "", "What the run did:",
+            "  frame 0 at 0 ms: no step; view library, page 1, focus 7",
+            "  frame 1 at 50 ms: KEY_DOWN; view library, page 1, focus 7",
+            "  frame 2 at 100 ms: WAIT_MS=100; view library, page 1, focus 8",
+            "  frame 4 at 200 ms: KEY_RETURN; view library, page 1, focus 8",
+            "  frame 4 at 200 ms, the last one: 3 of 4 steps, next step WAIT_VIEW=error,50",
+            "  stderr: [PLAYER_UI_TEST] wait_view result=FAIL actual=library"])
+        self.assertIn("no frame was drawn", run_story(["player"], "", ""))
 
     def test_a_silent_player_is_stopped(self) -> None:
         """No frame at all: the limit runs from the start, on the real clock."""
@@ -1291,6 +1433,74 @@ class PlayerUiIdSourceTests(unittest.TestCase):
                                     f"{base}_SPAN {spans[base]:#x} cannot hold 1 + {count}")
 
 
+class FinalButtonSourceTests(unittest.TestCase):
+    """Every DANGER button of the launcher and the pause menu waits a moment before it takes a
+    press (NK_UI_BUTTON_FINAL), or stands here with the reason why it needs none."""
+
+    ASKS = "it opens a question"
+    AGAIN = "what it stops can be started again"
+    WITHOUT = {
+        ("scr_build.c", "PLAYER_UI_ID_JOB_CANCEL"): AGAIN,
+        ("scr_build.c", "flags"): ASKS,                      # the running build's Cancel build
+        ("scr_remove.c", "style"): "Replace keeps the save it replaces",
+        ("scr_remove.c", "stop_flags"): AGAIN,               # Stop build, for Android
+        ("scr_settings.c", "PLAYER_UI_ID_SETTINGS_FACTORY_RESET"): ASKS,
+        ("scr_settings.c", "PLAYER_UI_ID_SETTINGS_FACTORY_DELETE"): ASKS,
+        ("scr_settings.c", "PLAYER_UI_ID_SETTINGS_REMOVE_FONTS"): ASKS,
+        ("scr_title.c", "PLAYER_UI_ID_TITLE_REMOVE"): ASKS,
+        ("scr_wizard.c", "PLAYER_UI_ID_WIZARD_CANCEL"): AGAIN,
+        ("scr_wizard.c", "PLAYER_UI_ID_WIZARD_REMOVE_FONTS"): ASKS,
+    }
+
+    @staticmethod
+    def danger_buttons(source: str) -> list[tuple[str, bool]]:
+        """Each use of NK_UI_BUTTON_DANGER: the button's id, or the variable that holds the
+        flags, and whether NK_UI_BUTTON_FINAL is in the same flags. A width is no button."""
+        code = re.sub(r"/\*.*?\*/", lambda note: " " * len(note[0]), source, flags=re.S)
+        found = []
+        for use in re.finditer(r"\bNK_UI_BUTTON_DANGER\b", code):
+            depth, start = 0, use.start()
+            while depth >= 0 and code[start - 1] != ";":
+                start -= 1
+                depth += (code[start] in ")}") - (code[start] in "({")
+                if depth < 0 and not re.search(r"\w\s*$", code[:start]) and code[start] == "(":
+                    depth = 0                                # a bracket inside the flags
+            opened = code[start:use.start()]
+            called = re.search(r"(\w+)\s*$", code[:start])
+            if opened.startswith("(") and called and called[1] == "nk_ui_button_width":
+                continue
+            name = (re.search(r"\b(?:PLAYER_UI|NK_OVERLAY)_ID_\w+", opened) or
+                    re.search(r"\b(\w+)\s*=", opened))
+            assert name is not None, code[max(0, start - 80):use.end()]
+            flags = re.split(r"[,;{}]", code[use.end():])[0]
+            before = re.split(r"[,;{}=]", opened)[-1]
+            found.append((name[0].rstrip(" ="), "NK_UI_BUTTON_FINAL" in before + flags))
+        return found
+
+    def test_every_danger_button_waits_or_says_why_not(self) -> None:
+        waits, without = set(), set()
+        for folder in ("src/player/ui", "src/rt/overlay"):
+            for path in sorted((ROOT / folder).glob("*.c")):
+                for name, final in self.danger_buttons(path.read_text(encoding="utf-8")):
+                    (waits if final else without).add((path.name, name))
+        self.assertEqual(without, set(self.WITHOUT),
+                         "a DANGER button takes NK_UI_BUTTON_FINAL, or a reason in WITHOUT")
+        self.assertGreaterEqual(len(waits), 8, waits)
+
+    def test_the_reader_sees_each_way_a_button_is_written(self) -> None:
+        read = self.danger_buttons
+        self.assertEqual(read("if (nk_ui_button(ui, PLAYER_UI_ID_A, NK_UI_STR(A), NK_UI_BUTTON_DANGER)) {"),
+                         [("PLAYER_UI_ID_A", False)])
+        self.assertEqual(read("x = {{PLAYER_UI_ID_A, 0u}, {PLAYER_UI_ID_B, S(B),\n"
+                              " NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL, OP}};"),
+                         [("PLAYER_UI_ID_B", True)])
+        self.assertEqual(read("nk_ui_button(ui, PLAYER_UI_ID_C, l, NK_UI_BUTTON_DANGER |\n"
+                              " (on ? 0u : NK_UI_BUTTON_DISABLED));"), [("PLAYER_UI_ID_C", False)])
+        self.assertEqual(read("uint32_t flags = built ? A : NK_UI_BUTTON_DANGER; f(NK_UI_BUTTON_FINAL);"),
+                         [("flags", False)])
+        self.assertEqual(read("w = nk_ui_button_width(ui, l, NK_UI_BUTTON_DANGER); /* NK_UI_BUTTON_DANGER */"), [])
+
+
 class ErrorCodeSourceTests(unittest.TestCase):
     """#2007: every code the player raises as a card has a badge, so none falls through to a
     bare "Problem". The codes are read from the source, so a new one fails here until
@@ -1357,6 +1567,23 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         if re.search(pattern, body) is None:
             self.fail(message)
 
+    def test_the_launcher_keeps_the_pc_awake_only_for_a_build(self) -> None:
+        """#5855: the rule is tested in test_player_state.c (test_build_keeps_the_pc_awake)."""
+        main = _c_code("src/player/main.c")
+        self.assert_has(_c_function_body(main, "player_frame_requests"),
+                        r"player_app_rebuild_queue_step\(app\);\s*"
+                        r"player_app_update_build_awake\(app\);",
+                        "the launcher's loop no longer follows the build after the queue's step")
+        self.assert_has(_c_function_body(main, "player_shutdown"),
+                        r"player_app_end_build_awake\(app\);",
+                        "closing the player no longer lets the PC sleep again")
+        self.assert_has(_c_function_body(main, "player_prepare_build_package"),
+                        r"player_app_update_build_awake\(app\);",
+                        "an unattended set-up's build no longer keeps the PC awake")
+        self.assert_has(_c_function_body(main, "player_prepare_build"),
+                        r"player_app_end_build_awake\(app\);",
+                        "an unattended set-up no longer lets the PC sleep again")
+
     def test_the_launcher_loop_waits_and_draws_by_its_pace(self) -> None:
         main = _c_code("src/player/main.c")
         loop = _c_function_body(main, "main")
@@ -1405,6 +1632,71 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
                          "the play-paused state is set outside the pause menu")
         self.assertEqual(gui.count("sdl3vk_set_play_paused("), 2,
                          "gui.c sets the play-paused state outside enter and leave")
+
+
+class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
+    """main.c holds a package check's result while a game is removed (review of #5531)."""
+
+    def test_a_check_that_ends_during_a_removal_is_taken_after_it(self) -> None:
+        """The result can write the library, whose older copy the removal's end puts back. The
+        frame's recovery of a lost completion takes the held result. Failing-before: the result
+        was applied while the removal ran."""
+        source = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        finish = source.split("static void player_package_status_finish(", 1)[1].split("\n}", 1)[0]
+        held = ("if (player_app_removal_running(app)) {\n"
+                "        SDL_SetAtomicInt(&job->handoff_failed, 1);\n        return;")
+        self.assertIn(held, finish)
+        self.assertLess(finish.index(held), finish.index("SDL_WaitThread("))
+        recover = source.split("static void player_package_status_recover_lost_handoff(", 1)[1]
+        self.assertIn("handoff_failed)) return;", recover.split("\n}", 1)[0])
+
+    def test_a_factory_reset_does_not_wait_for_a_removal_or_a_declined_copy(self) -> None:
+        """Both can take minutes, so a pressed Reset gives the card at once (#5921 and #5531
+        joined). Failing-before: neither branch alone knew the other's jobs."""
+        source = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        busy = source.split("static bool player_factory_reset_busy(", 1)[1].split("\n}", 1)[0]
+        for job in ("run->removal_job", "s_import_discard"):
+            self.assertIn(job, busy)
+
+
+class ResetAndFontPickWiringSourceTests(unittest.TestCase):
+    """main.c takes both factory resets by one step, and a font choice as it takes a disc's. No
+    desktop run can hold a copy open under a font picker, so these pins read src/player/main.c;
+    the rules are tested in test_player_state.c (player_app_factory_reset_step,
+    player_app_pick_hold)."""
+
+    def test_both_resets_wait_for_the_same_work(self) -> None:
+        """#4318 with #5921: Delete everything is taken by the step that Reset is taken by, so
+        it waits for the same jobs and starts no new one meanwhile. Failing-before: the two
+        requests were read apart, and a job could start under the reset that deletes."""
+        source = _c_code("src/player/main.c")
+        self.assertNotIn("app->request_factory_reset)", source,
+                         "a reader of one request alone misses the other")
+        render = source.split("static void player_frame_render(", 1)[1].split("\n}", 1)[0]
+        asked = render.index("if (player_app_factory_reset_asked(app)) {")
+        step = render.index("player_app_factory_reset_step(", asked)
+        self.assertLess(render.index("const bool deletes = app->request_factory_delete;", asked), step)
+        self.assertLess(step, render.index("player_app_factory_delete(app, stamp", asked))
+        self.assertGreaterEqual(source.count("player_app_factory_reset_asked(app)"), 4)
+
+    def test_a_font_choice_waits_as_a_disc_does(self) -> None:
+        """#5398 with #5909: the font picker's answer stays in its slot under the launcher's own
+        card or question, and a choice that has to wait for a copy is settled when it comes
+        (player_app_pick_hold), not by the page shown when the copy ends. Only a choice is
+        held: a closed or failed picker is none. Failing-before: the answer was taken and
+        judged by the page at once, so one under a card, or one that had waited, was dropped."""
+        source = _c_code("src/player/main.c")
+        take = source.split("static void player_take_font_pick(", 1)[1].split("\n}", 1)[0]
+        waits = take.index("if (player_pick_waits(ui, app, PLAYER_PICK_FONTS)) return;")
+        copy = take.index("if (s_content_import) {")
+        taken = take.index("player_pick_reply_take(&s_font_reply")
+        self.assertLess(waits, copy)
+        self.assertLess(copy, taken)
+        held = take[copy:taken]
+        self.assertIn("s_font_reply.state == PLAYER_PICK_REPLY_PICKED", held)
+        self.assertIn("player_app_pick_hold(app, PLAYER_PICK_FONTS, serial, nav_serial)", held)
+        self.assertIn("player_app_pick_accept(app, PLAYER_PICK_FONTS, serial, nav_serial)",
+                      take[taken:])
 
 
 class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
@@ -2457,6 +2749,12 @@ class NativePlayerUiTests(unittest.TestCase):
     # (package_builder_cli_candidate_paths). A test that needs the CLI (the problem
     # report, a package rebuild) names the checkout as the install root with this.
     CLI_INSTALL_ROOT = {"NK_INSTALL_ROOT": str(ROOT)}
+    last_story = ""
+
+    def _formatMessage(self, msg: object, standardMsg: str) -> str:
+        """Each failed assertion ends with what the test's last run did, so that a failure seen once
+        on a busy computer can be explained from its message."""
+        return super()._formatMessage(msg, standardMsg) + self.last_story
 
     def run_player(
         self,
@@ -2481,6 +2779,8 @@ class NativePlayerUiTests(unittest.TestCase):
         experimental_build_ready: bool = False,
         post_build_ready: bool = False,
         ace_ready: bool | None = None,
+        ad_hoc_play: int | None = None,
+        original_package: bool = True,
         downloaded_tool_payload: bool = False,
         shared_cache: dict[str, bytes] | None = None,
         shared_cache_hard_links: dict[str, str] | None = None,
@@ -2498,6 +2798,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_first_disc_id: str | None = None,
         library_missing_sources: tuple[int, ...] = (),
         library_first_fields: dict[str, object] | None = None,
+        library_verified_sha1s: tuple[str, ...] = (),
         dedicated_data_root: bool = False,
         settings: dict[str, object] | None = None,
         package_built_by: str | None = None,
@@ -2509,10 +2810,15 @@ class NativePlayerUiTests(unittest.TestCase):
         cover_cache: dict[str, bytes] | None = None,
         save_backups: dict[str, tuple[str, ...]] | None = None,
         save_fixture: dict[str, bytes] | None = None,
+        save_pipe: str | None = None,
+        save_times: dict[str, int] | None = None,
         hold_stick_lock: bool = False,
+        hold_save_file: str | None = None,
         expect_failure: bool = False,
         runtime_root_arg: str | None = None,
         library_unwritable: bool = False,
+        library_damaged: bool = False,
+        settings_unwritable: bool = False,
         config_files: dict[str, str] | None = None,
         cheat_db_seed: bytes | None = None,
         shared_library_cache: bool = False,
@@ -2521,6 +2827,7 @@ class NativePlayerUiTests(unittest.TestCase):
         move_portable_marker: bool = False,
         data_root_in_scratch: str | None = None,
         saved_unlocks: bytes | None = None,
+        go_offline: bool = False,
     ) -> dict[str, object]:
         with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
             scratch = Path(tmp)
@@ -2529,11 +2836,12 @@ class NativePlayerUiTests(unittest.TestCase):
             # ("release") or not ("bare"); or all of them in <scratch>/Nakagawa itself, with
             # no bin folder ("flat"). Its data is then the data folder beside the player.
             # "copy" is the release layout without portable.txt, a copy whose data root
-            # data_root_in_scratch may name.
+            # data_root_in_scratch may name, and "setup" that copy with the Windows installer's
+            # uninstaller beside its bin folder.
             player_exe = PLAYER_EXE
             portable_bin = scratch / "Nakagawa" / "bin"
             if portable_layout is not None:
-                if portable_layout not in ("release", "bare", "flat", "copy"):
+                if portable_layout not in ("release", "bare", "flat", "copy", "setup"):
                     raise ValueError(f"unknown portable layout {portable_layout!r}")
                 if portable_layout == "flat":
                     portable_bin = portable_bin.parent
@@ -2542,9 +2850,11 @@ class NativePlayerUiTests(unittest.TestCase):
                 shutil.copy2(PLAYER_EXE, player_exe)
                 for runtime_dll in PLAYER_EXE.parent.glob("*.dll"):
                     shutil.copy2(runtime_dll, portable_bin / runtime_dll.name)
-                if portable_layout != "copy":
+                if portable_layout == "setup":
+                    (scratch / "Nakagawa" / "unins000.exe").write_bytes(b"")
+                if portable_layout not in ("copy", "setup"):
                     (portable_bin / "portable.txt").write_bytes(b"")
-                if portable_layout in ("release", "copy"):
+                if portable_layout in ("release", "copy", "setup"):
                     (scratch / "Nakagawa" / "START HERE.txt").write_text("synthetic\n", encoding="utf-8")
             elif move_portable_marker:
                 raise ValueError("Moving the portable marker needs a portable copy")
@@ -2577,6 +2887,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 # file's name is taken by a folder that is not empty (nk_library_save).
                 (data_folder / "library.json.tmp").mkdir(parents=True)
                 (data_folder / "library.json.tmp" / "keep").write_text("x", encoding="utf-8")
+            if library_damaged:
+                # A library.json with no schema_version, which nk_library_load refuses.
+                data_folder.mkdir(parents=True, exist_ok=True)
+                (data_folder / "library.json").write_text('{"games": []}', encoding="utf-8")
             if disc_list is not None:
                 (data_folder / "verification").mkdir(parents=True, exist_ok=True)
                 (data_folder / "verification" / "redump.dat").write_text(disc_list,
@@ -2732,10 +3046,13 @@ class NativePlayerUiTests(unittest.TestCase):
                     synthetic_ready_package(
                         runtime_root, source_executable,
                         data_root_present=data_root_present,
-                        built_by=package_built_by,
+                        built_by=package_built_by, ad_hoc_play=ad_hoc_play,
                     )
                 if ace_ready:
-                    synthetic_ready_package(runtime_root, source_executable, ace=True)
+                    synthetic_ready_package(runtime_root, source_executable, ace=True,
+                                            ad_hoc_play=ad_hoc_play)
+                    if not original_package:
+                        shutil.rmtree(runtime_root / "packages" / "TEST00006")
             catalog_overlay: Path | None = None
             if catalog_reload_count:
                 catalog_overlay = scratch / "catalog-overlay.json"
@@ -2808,6 +3125,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     library_first_disc_id,
                     library_missing_sources,
                     library_first_fields,
+                    library_verified_sha1s,
                 )
             unlock_queue_file = data_folder / "achievements" / "unlock-queue.bin"
             if saved_unlocks is not None:
@@ -2815,11 +3133,25 @@ class NativePlayerUiTests(unittest.TestCase):
                 unlock_queue_file.write_bytes(saved_unlocks)
             if settings is not None:
                 # A settings.json saved before this run, where the player reads it.
-                config = (localappdata / "Nakagawa" / "config" if os.name == "nt"
+                config = (scratch / "dedicated-data-root" / "config" if dedicated_data_root
+                          else localappdata / "Nakagawa" / "config" if os.name == "nt"
                           else userprofile / "data" / "Nakagawa" / "config")
                 config.mkdir(parents=True, exist_ok=True)
                 (config / "settings.json").write_text(
                     json.dumps({"schema_version": 2, **settings}), encoding="utf-8")
+            if settings_unwritable:
+                # settings.json is never written: as with library_unwritable, its temporary
+                # file's name is taken by a folder that is not empty.
+                blocker = (localappdata if os.name == "nt" else userprofile / "data")
+                blocker = blocker / "Nakagawa" / "config" / "settings.json.tmp"
+                blocker.mkdir(parents=True)
+                (blocker / "keep").write_text("x", encoding="utf-8")
+            # Go offline's own file beside settings.json (#4959): on while it is there.
+            offline_file = (localappdata if os.name == "nt" else userprofile / "data") / "Nakagawa" / \
+                "config" / "go-offline"
+            if go_offline:
+                offline_file.parent.mkdir(parents=True, exist_ok=True)
+                offline_file.write_bytes(b"")
             if config_files:
                 # Other files in the player's settings folder (the report tool lists every
                 # *.json there), written beside settings.json.
@@ -2922,6 +3254,10 @@ class NativePlayerUiTests(unittest.TestCase):
                     path = saves / name
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(data)
+                    if save_times and name in save_times:
+                        os.utime(path, (save_times[name], save_times[name]))
+                if save_pipe is not None:
+                    os.mkfifo(saves / save_pipe)
 
             # Arguments a shortcut, "Open with" or a dragged file put on the command line.
             args.extend(extra_args)
@@ -2948,13 +3284,17 @@ class NativePlayerUiTests(unittest.TestCase):
             if mover is not None:
                 mover.start()
             try:
-                with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext():
+                # hold_save_file: a save file another program has open, so that on Windows its
+                # folder cannot be moved.
+                with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext(), \
+                        (saves / hold_save_file).open("rb") if hold_save_file else nullcontext():
                     completed = run_scripted_player(args, cwd=ROOT, env=env,
                                                     stall_timeout=effective_timeout)
             finally:
                 marker_stop.set()
                 if mover is not None:
                     mover.join(5.0)
+            self.last_story = run_story(args, completed.stdout, completed.stderr)
             wall_seconds = time.perf_counter() - started
             if os.environ.get(PLAYER_UI_ECHO_ENV) == "1":
                 sys.stderr.write(completed.stdout)
@@ -3028,9 +3368,12 @@ class NativePlayerUiTests(unittest.TestCase):
                 "legacy_root_exists": legacy_root.is_dir(),
                 "settings": persisted_settings,
                 "settings_json": persisted_settings_json,
+                "go_offline": offline_file.is_file(),
                 "library": persisted_library,
                 "default_profile_files": default_profile_files(),
                 "data_folder_files": files_under(data_folder),
+                "cover_files": {path.name: path.read_bytes()
+                                for path in (data_folder / "cache" / "cover-art").glob("*")},
                 "unlock_queue": (unlock_queue_file.read_bytes() if unlock_queue_file.is_file()
                                  else None),
                 "cheat_db_bytes": cheat_db.read_bytes() if cheat_db.is_file() else None,
@@ -3393,7 +3736,8 @@ class NativePlayerUiTests(unittest.TestCase):
         to_page = ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS + (
             "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000")
         cleared = self.next_ui_run(
-            "settings", to_page + ("KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=200") + reopen)
+            "settings", to_page + ("KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+                                   "WAIT_MS=200") + reopen)
         notices = self.cache_page_notices(cleared)
         self.assertEqual(
             notices[-2:],
@@ -3404,7 +3748,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "settings",
             to_page + ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                        "WAIT_VIEW=confirm_remove_tools,5000", "WAIT_LAID_OUT=5000",
-                       "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_MS=200")
+                       "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
+                       "WAIT_MS=200")
             + reopen,
             downloaded_tool_payload=True,
         )
@@ -3435,7 +3780,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     "settings",
                     ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS
                     + ("KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
-                       "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=200"),
+                       "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+                       "WAIT_MS=200"),
                     settings=settings,
                 )
                 self.assertIn(f"[PLAYER_UI_TEST] next_ui_settings_notice {warning}",
@@ -3590,7 +3936,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(("0", "1"), [(game, shown) for _, game, shown in frames],
                       "after resting on the first card, its picture is behind the library")
 
-        browse = self.run_player("ready", ("WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=1500"),
+        browse = self.run_player("ready", ("WAIT_ONLY_MS=300", "KEY_RIGHT", "WAIT_MS=1500"),
                                  art_iso="available", settings=motion,
                                  env_extra=keep)
         self.assertNotIn("0", [game for _, game, _ in self.backdrops(browse)],
@@ -4304,6 +4650,37 @@ class NativePlayerUiTests(unittest.TestCase):
                       str(run["stderr"]))
         self.assertIsNone(run["library"], "the dragged image is not imported")
 
+    def test_start_says_when_the_library_could_not_be_read(self) -> None:
+        """#5584: a library.json that does not load showed an empty library without a word.
+        The library's notice line says so from the first frame, and the file stays as it is."""
+        run = self.run_player("empty", library_damaged=True)
+        self.assert_next_ui_active(run["stdout"])
+        self.assertEqual(
+            self.library_notices(run["stdout"]),
+            ["Your library could not be read, so your games are not shown. Start Nakagawa again. "
+             "If this message comes back, the library file may be damaged: add your games again."],
+            run["stdout"])
+        self.assertEqual(run["library"], {"games": []})
+
+    def test_library_that_could_not_be_read_offers_no_queue_screen(self) -> None:
+        """#5584: the queue screen lists only games in the library, so while library.json is not
+        read it would say that nothing waits. The library's line then has no Queue button."""
+        queue = json.dumps({
+            "format": "nakagawa-rebuild-queue", "schema_version": 3,
+            "titles": [{"disc_id": disc_id, "kind": "build", "state": "pending"}
+                       for disc_id in ("SCAL00000", "SCAL00001")]})
+        # More steps than the page has controls. 0x4A01 is PLAYER_UI_ID_LIBRARY_QUEUE.
+        events = ("WAIT_LAID_OUT=5000",) + ("KEY_TAB", "WAIT_MS=40") * 30
+        run = self.next_ui_run("library", events, library_damaged=True,
+                               config_files={"rebuild-queue.json": queue})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["rebuild_queue"], frames[-1]["rebuild_queue_active"],
+                          frames[-1]["rebuild_banner"]), ("2", "1", "1"), run["stdout"])
+        trail = self.focus_trail(run)
+        self.assertLess(len(set(trail)), len(trail), "Tab went around the whole page")
+        self.assertNotIn(str(0x4A01), trail)
+
     def test_interactive_start_ignores_an_unknown_option(self) -> None:
         """An old or wrong option in a shortcut, in a start that opens the launcher: named in
         the library's notice line by its name only (never its value) and in the log, then
@@ -4498,7 +4875,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(frames[-1]["wizard_step"], frames[0]["wizard_step"])
             with self.subTest(view=view, answer="Remove fonts"):
                 gone = self.next_ui_run(
-                    view, (*ask, "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=200"),
+                    view, (*ask, "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=200"),
                     imported_font=True)
                 self.assertNotIn(font, gone["data_folder_files"], gone["stdout"])
                 self.assertIn(confirm, self.focus_trail(gone))
@@ -4531,7 +4908,7 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(view=view):
                 run = self.next_ui_run(
                     view, ("WAIT_LAID_OUT=5000", f"MOUSE_ON={button}", "WAIT_MS=50", "MOUSE_DOWN",
-                           "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=50",
+                           "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200", "KEY_RIGHT", self.FINAL_WAIT,
                            "KEY_RETURN", "WAIT_MS=200"),
                     invalid_font_cache=True)
                 self.assertIn(str(0x4519), self.focus_trail(run), "the question was asked")
@@ -4636,6 +5013,345 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("DISC_PICKER_FAILED: the file picker could not open: No portal is available",
                       str(run["stderr"]))
 
+    def test_back_on_an_error_card_returns_where_its_button_does(self) -> None:
+        """#5556: Esc and the controller's B leave an error card for the screen it came from, as
+        its own button does, and don't run the button's action.
+        Failing before: both opened the library from a card raised in Settings or on PSP fonts."""
+        for press in ("KEY_ESCAPE", "PAD_EAST", "KEY_RETURN"):
+            with self.subTest(card="PSP fonts", press=press):
+                run = self.next_ui_run("psp-fonts", ("WAIT_MS=100", press, "WAIT_MS=100"),
+                                       error_code="FOLDER_OPEN_FAILED")
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["error", "psp_fonts"], run["stdout"])
+            with self.subTest(card="Settings", press=press):
+                run = self.next_ui_run(
+                    "factory-reset", ("WAIT_MS=100", press, "WAIT_MS=100"),
+                    dedicated_data_root=True)
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["error", "settings"], run["stdout"])
+        for press in ("KEY_ESCAPE", "PAD_EAST"):
+            with self.subTest(card="picks again", press=press):
+                run = self.next_ui_run("error", ("WAIT_MS=100", press, "WAIT_MS=100"))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual((frames[-1]["view"], frames[-1]["picker"]), ("library", "0"),
+                                 "the way back does not open the file picker")
+            with self.subTest(card="a game's page", press=press):
+                steps = self.game_exit_steps(3, leave=press)
+                card = next(i for i, step in enumerate(steps) if step[3] == "error")
+                left = next(step for step in steps[card:] if step[3] != "error")
+                self.assertEqual((left[0], left[3]), (steps[card][0], "library"),
+                                 f"the card went back to the game's page: {steps}")
+    # A picked document whose provider is slow (#5923): its copy runs until CONTENT_RELEASE.
+    DOCUMENT = "content://com.example/document/"
+    CARD = ("WAIT_VIEW=supported|experimental|error,15000", "WAIT_LAID_OUT=5000")
+    # From the library: the first game's page with Choose exported file in focus, and the PSP fonts
+    # page with its Choose font files.
+    TO_EXPORTED_FILE = ("KEY_RETURN", "WAIT_MS=500", "KEY_LEFT", "WAIT_MS=200")
+    # Add in the question a picked exported file asks first.
+    ADD_PICKED_FILE = ("WAIT_MS=300", "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN",
+                       "WAIT_MS=300")
+    TO_FONT_FILES = ("KEY_S", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000", *("KEY_DOWN",) * 6,
+                     *("KEY_RIGHT",) * 2, "KEY_RETURN", "WAIT_VIEW=psp_fonts,5000", "WAIT_MS=100",
+                     "KEY_RIGHT", "WAIT_MS=100")
+
+    def slow_document_run(self, *events: str, view: str = "library", titles: int = 1,
+                          own_root: bool = True, slow: str = "",
+                          **env: str) -> tuple[dict[str, object], list[str]]:
+        """The run, and the text of each page it drew. Documents first.iso (TEST00002), second.iso
+        (TEST00003) and broken.iso are on offer, with an Android game's page and package inbox. The
+        document named by slow stays so until CONTENT_RELEASE=<it>. own_root False: the data is in
+        the run's default folder, the only one a factory reset moves."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import create_test_iso
+
+        with tempfile.TemporaryDirectory(prefix=".slow-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            (scratch / "inbox").mkdir()
+            (scratch / "hold").write_bytes(b"")
+            for name, disc_id in (("first", "TEST00002"), ("second", "TEST00003")):
+                create_test_iso(scratch / f"{name}.iso", disc_id=disc_id, title=f"The {name} game",
+                                volume_id="TEST00001")
+            (scratch / "broken.iso").write_bytes(b"synthetic, not a disc image")
+            (scratch / "broken.nkandroid").write_bytes(b"synthetic, not an exported file")
+            (scratch / "ltn0.pgf").write_bytes(b"synthetic, not a font")
+            if slow:
+                (scratch / f"{slow}.hold").write_bytes(b"")
+            run = self.run_player(
+                view, ("WAIT_MS=1000", *events), wait_background=True, library_titles=titles,
+                timeout=120.0, dedicated_data_root=own_root,
+                env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_PAGE_TEXT": "1",
+                           "NK_UI_TEST_CONTENT_DIR": str(scratch),
+                           "NK_UI_TEST_CONTENT_HOLD": str(scratch / "hold"),
+                           "NK_UI_TEST_PACKAGE_INBOX": str(scratch / "inbox"), **env})
+        left = [name for files in ("dedicated_files", "default_profile_files")
+                for name in run[files]  # type: ignore[attr-defined]
+                if name.endswith((".iso", ".tmp"))]
+        self.assertEqual(left, [], "no copy stays that no game uses")
+        return run, [" ".join(text.split()) for text in re.findall(
+            r"^\[PLAYER_UI_TEST\] page_text (.*)$", str(run["stdout"]), re.MULTILINE)]
+
+    def last_frame(self, run: dict[str, object]) -> dict[str, str]:
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return frames[-1]
+
+    def test_the_last_picked_disc_wins_over_the_one_being_copied(self) -> None:
+        """#5923: a disc is picked by mistake and the right one while the first is still copied. The
+        first copy is cancelled and the second disc's card opens, whether the answer comes during
+        the copy or after it, when the copy ended under the open picker. A picker closed with
+        nothing chosen leaves the first disc its card.
+        Failing before: the first disc's card opened and the second pick was forgotten."""
+        first = ("KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+                 "KEY_O", "WAIT_MS=100")
+        second = f"PICK_FILE={self.DOCUMENT}second.iso"
+        for name, answer, expected in (
+                ("during the copy", (second, "WAIT_MS=300", "CONTENT_RELEASE"), "TEST00003"),
+                ("after it", ("CONTENT_RELEASE", "WAIT_MS=1000", second), "TEST00003"),
+                ("nothing chosen", ("CONTENT_RELEASE", "WAIT_MS=1000", "PICK_CANCEL"), "TEST00002")):
+            with self.subTest(answer=name):
+                run, texts = self.slow_document_run(*first, *answer, *self.CARD)
+                self.assertIn(expected, texts[-1], run["stderr"])
+                other = "TEST00002" if expected == "TEST00003" else "TEST00003"
+                self.assertFalse(any(other in text for text in texts), "only one card opens")
+
+    def test_a_second_tap_while_the_disc_picker_is_open_changes_nothing(self) -> None:
+        """#5923: Android opens one file picker at a time. A double tap on Add a disc opens one, no
+        card says it did not open, and the disc then chosen is used.
+        Failing before: the card came at once and the chosen disc was ignored.
+
+        The same with Choose exported file on a game's page, whose picker's refusal has a card of
+        its own."""
+        run, texts = self.slow_document_run(
+            "CONTENT_RELEASE", "KEY_O", "KEY_O", "WAIT_MS=200", "ASSERT_VIEW=library",
+            f"PICK_FILE={self.DOCUMENT}first.iso", *self.CARD)
+        self.assertNotIn("DISC_PICKER_FAILED", str(run["stderr"]))
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(self.last_frame(run)["view"], "supported", run["stderr"])
+        self.assertIn("TEST00002", texts[-1])
+
+        exported, _ = self.slow_document_run(
+            *self.TO_EXPORTED_FILE, "KEY_RETURN", "KEY_RETURN", "WAIT_MS=300", "ASSERT_VIEW=library",
+            f"PICK_FILE={self.DOCUMENT}broken.nkandroid", *self.ADD_PICKED_FILE, "ASSERT_VIEW=library",
+            "CONTENT_RELEASE", *self.CARD)
+        self.assertNotIn("The file picker could not open", str(exported["stderr"]))
+        self.assertNotIn("PICK_DROPPED", str(exported["stderr"]))
+        self.assertEqual(self.last_frame(exported)["error"], "ANDROID_FILE_FAILED",
+                         "the chosen file is used")
+
+    def test_a_copy_goes_on_while_another_page_is_open(self) -> None:
+        """#5923: Settings is opened while a picked disc is copied. The copy goes on, nothing opens
+        over Settings, and back in the library its card comes: the disc's, or why it can't be used.
+        Failing before: opening Settings ended the copy without a word."""
+        for document, view in (("first.iso", "supported"), ("missing.iso", "error")):
+            with self.subTest(document=document):
+                run, texts = self.slow_document_run(
+                    "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}{document}", "WAIT_MS=300",
+                    "KEY_S", "WAIT_VIEW=settings,5000", "CONTENT_RELEASE", "WAIT_MS=1000",
+                    "ASSERT_VIEW=settings", "KEY_ESCAPE", *self.CARD)
+                self.assertEqual(self.last_frame(run)["view"], view, run["stderr"])
+                self.assertFalse(any("Copying the picked file" in text for text in texts[-1:]))
+
+    def test_fonts_picked_during_a_disc_copy_come_after_it(self) -> None:
+        """#5923: the disc's copy goes on while the PSP fonts page is open, so fonts picked there
+        wait for it. The page says so, and they are imported before the disc's card is seen.
+        Failing before: opening Settings ended the disc's copy."""
+        font = ROOT / "build" / "synthetic-picked-font" / "ltn0.pgf"
+        run, texts = self.slow_document_run(
+            "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            *self.TO_FONT_FILES, "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={font}",
+            "WAIT_MS=300", "CONTENT_RELEASE", "WAIT_MS=1000", "ASSERT_VIEW=psp_fonts", "KEY_ESCAPE",
+            "WAIT_VIEW=settings,5000", "KEY_ESCAPE", *self.CARD)
+        waits = "Your fonts are added when the disc you picked has been copied."
+        self.assertTrue(any(waits in text for text in texts), texts[-1])
+        stdout = str(run["stdout"])
+        self.assertLess(0, stdout.find("pick_taken what=fonts"), stdout)
+        self.assertLess(stdout.find("pick_taken what=fonts"), stdout.find("pick_taken what=disc"))
+        self.assertIn("TEST00002", texts[-1])
+
+    def test_a_font_picker_without_files_promises_no_waiting_fonts(self) -> None:
+        """A cancelled or failed font picker during a disc copy promises no font import."""
+        waiting = "Your fonts are added when the disc you picked has been copied."
+        for reply in ("PICK_CANCEL", "PICK_FAIL=No portal is available"):
+            with self.subTest(reply=reply.split("=")[0]):
+                run, texts = self.slow_document_run(
+                    "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+                    *self.TO_FONT_FILES, "KEY_RETURN", "WAIT_MS=100", reply, "WAIT_MS=300",
+                    "CONTENT_RELEASE", "WAIT_MS=1000")
+                self.assertFalse(any(waiting in text for text in texts), texts)
+                self.assertNotIn("pick_taken what=fonts", str(run["stdout"]))
+                self.assertEqual("FONT_PICKER_FAILED" in str(run["stderr"]), reply.startswith("PICK_FAIL"))
+
+    def test_fonts_that_waited_for_a_disc_survive_every_page(self) -> None:
+        """#5923: slow fonts are picked during a disc's copy and the player goes back to the library.
+        The disc's card opens and is closed while the fonts are copied: they are still taken, and
+        the fonts page says what became of them. A disc picked meanwhile comes after them, and the
+        library says that it is coming.
+        Failing before: the font import belonged to the card it started under and ended with it."""
+        run, texts = self.slow_document_run(
+            "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            *self.TO_FONT_FILES, "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}ltn0.pgf",
+            "WAIT_MS=300", "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_ESCAPE",
+            "WAIT_VIEW=library,5000", "CONTENT_RELEASE", *self.CARD, "WAIT_MS=300", "KEY_ESCAPE",
+            "WAIT_VIEW=library,5000", "WAIT_MS=300", "KEY_O", "WAIT_MS=100",
+            f"PICK_FILE={self.DOCUMENT}second.iso", "WAIT_MS=500", "ASSERT_VIEW=library",
+            "CONTENT_RELEASE=ltn0.pgf", *self.CARD, "KEY_ESCAPE", "WAIT_VIEW=library,5000",
+            *self.TO_FONT_FILES, "WAIT_LAID_OUT=5000", slow="ltn0.pgf")
+        stdout = str(run["stdout"])
+        self.assertEqual(re.findall(r"pick_taken what=(\w+)", stdout), ["disc", "fonts", "disc"])
+        self.assertNotIn("a late font picker reply was not used", str(run["stderr"]))
+        self.assertIn("FONT_NOT_IMPORTED: ltn0.pgf", str(run["stderr"]))
+        self.assertIn("No font was imported from 1 font file.", texts[-1])
+        between = texts[max(i for i, text in enumerate(texts) if "TEST00002" in text) + 1:
+                        min(i for i, text in enumerate(texts) if "TEST00003" in text)]
+        self.assertTrue(any("Copying the picked file..." in text for text in between), between)
+
+    def test_cancel_copying_drops_the_disc_that_waits_and_leaves_the_fonts(self) -> None:
+        """#4917 with #5923: a disc picked while slow fonts are copied waits for them, and the library
+        shows its line. Cancel copying drops that disc: its line goes, no card opens later, and the
+        fonts are still taken."""
+        run, texts = self.slow_document_run(
+            "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            *self.TO_FONT_FILES, "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}ltn0.pgf",
+            "WAIT_MS=300", "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_ESCAPE",
+            "WAIT_VIEW=library,5000", "CONTENT_RELEASE", *self.CARD, "WAIT_MS=300", "KEY_ESCAPE",
+            "WAIT_VIEW=library,5000", "WAIT_MS=300", "KEY_O", "WAIT_MS=100",
+            f"PICK_FILE={self.DOCUMENT}second.iso", "WAIT_MS=500", "WAIT_LAID_OUT=5000",
+            f"MOUSE_ON={self.IMPORT_CANCEL}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+            "WAIT_MS=300", "CONTENT_RELEASE=ltn0.pgf", "WAIT_MS=1500", "ASSERT_VIEW=library",
+            slow="ltn0.pgf")
+        self.assertEqual(re.findall(r"pick_taken what=(\w+)", str(run["stdout"])), ["disc", "fonts"])
+        self.assertNotIn("a late font picker reply was not used", str(run["stderr"]))
+        self.assertFalse(any("TEST00003" in text for text in texts), "the dropped disc's card")
+        self.assertTrue(any("CANCEL COPYING" in text.upper() for text in texts), texts[-3:])
+        self.assertNotIn("Copying the picked file", texts[-1])
+
+    def test_a_copy_ended_by_leaving_the_setup_step_says_so(self) -> None:
+        """#5923: Back in the setup ends the copy that its disc step started. Next shows the step
+        again: the copy's line is gone and it says that the import was canceled.
+        Failing before: "Copying the picked file..." stayed on the step."""
+        run, texts = self.slow_document_run(
+            "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+            "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            "KEY_ESCAPE", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+            view="empty", titles=0)
+        self.assertEqual(self.last_frame(run)["wizard_step"], "select_game", run["stdout"])
+        self.assertTrue(any("Copying the picked file" in text for text in texts))
+        self.assertNotIn("Copying the picked file", texts[-1])
+        self.assertIn("Import canceled.", texts[-1])
+
+    def test_an_exported_file_that_fails_says_so_on_another_page(self) -> None:
+        """#5923: the exported file picked on a game's page can't be added. The card comes on
+        whatever page the player is by then, but a question about another game is answered first.
+        Failing before: nothing was said once the game's page was left."""
+        pick = (*self.TO_EXPORTED_FILE, "KEY_RETURN", "WAIT_MS=200",
+                f"PICK_FILE={self.DOCUMENT}broken.nkandroid", *self.ADD_PICKED_FILE, "KEY_ESCAPE",
+                "WAIT_MS=200")
+        settings, _ = self.slow_document_run(
+            *pick, "KEY_S", "WAIT_VIEW=settings,5000", "CONTENT_RELEASE", *self.CARD)
+        asked, _ = self.slow_document_run(
+            *pick, "KEY_RIGHT", "WAIT_MS=200", "ASK_ADD_BUILD=import", "WAIT_MS=200",
+            "CONTENT_RELEASE", "WAIT_MS=1000", "ASSERT_VIEW=library", "KEY_ESCAPE", *self.CARD,
+            titles=2)
+        for run in (settings, asked):
+            self.assertEqual((self.last_frame(run)["view"], self.last_frame(run)["error"]),
+                             ("error", "ANDROID_FILE_FAILED"), run["stderr"])
+
+    def test_an_exported_file_that_fails_ends_no_other_import(self) -> None:
+        """#5923: the card about the exported file waits while it would end fonts being copied on the
+        fonts page, or hide the card of a disc that was copied. Then it comes.
+        Failing before: it opened at once. The fonts were cancelled, and Esc on it dropped the
+        copied disc."""
+        pick = (*self.TO_EXPORTED_FILE, "KEY_RETURN", "WAIT_MS=200",
+                f"PICK_FILE={self.DOCUMENT}broken.nkandroid", *self.ADD_PICKED_FILE, "KEY_ESCAPE",
+                "WAIT_MS=200")
+        fonts, _ = self.slow_document_run(
+            *pick, *self.TO_FONT_FILES, "KEY_RETURN", "WAIT_MS=100",
+            f"PICK_FILE={self.DOCUMENT}ltn0.pgf", "WAIT_MS=300", "CONTENT_RELEASE", "WAIT_MS=1000",
+            "ASSERT_VIEW=psp_fonts", "CONTENT_RELEASE=ltn0.pgf", *self.CARD, slow="ltn0.pgf")
+        self.assertIn("pick_taken what=fonts", str(fonts["stdout"]))
+
+        disc, texts = self.slow_document_run(
+            *pick, "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            "CONTENT_RELEASE", "WAIT_VIEW=supported,15000", "CONTENT_RELEASE=broken.nkandroid",
+            "WAIT_MS=1000", "ASSERT_VIEW=supported", "KEY_ESCAPE", "WAIT_VIEW=error,5000",
+            "WAIT_LAID_OUT=5000", slow="broken.nkandroid")
+        self.assertTrue(any("TEST00002" in text for text in texts))
+        for run in (fonts, disc):
+            self.assertEqual((self.last_frame(run)["view"], self.last_frame(run)["error"]),
+                             ("error", "ANDROID_FILE_FAILED"), run["stderr"])
+
+    def test_a_factory_reset_keeps_no_copied_disc_that_waits(self) -> None:
+        """#5923: a disc's copy ended while Settings was open, so its card still waits. A factory
+        reset forgets the copy before it moves the data aside.
+        Failing with that step taken out: the backup folder kept a disc that no game uses."""
+        run, _ = self.slow_document_run(
+            "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            "KEY_S", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000", "CONTENT_RELEASE",
+            "WAIT_MS=1000", *self.TO_SETTINGS_BUTTONS, "KEY_DOWN", *("KEY_RIGHT",) * 3, "KEY_RETURN",
+            "WAIT_VIEW=confirm_factory_reset,5000", "WAIT_MS=100", "KEY_RIGHT", self.FINAL_WAIT,
+            "KEY_RETURN", "WAIT_MS=300", own_root=False)
+        self.assertIn("[PLAYER] Factory reset: moved", str(run["stdout"]), run["stderr"])
+    CHOOSE_FONT_FILES = ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100")
+
+    def test_a_font_picker_that_cannot_open_shows_a_card(self) -> None:
+        """#5398: a font picker that cannot open shows a card, as the disc picker's does, with
+        SDL's reason in the log and the details. Its Back returns to the PSP fonts page, and the
+        next choice is taken. Failing before: the reason went to the console only and the page
+        stayed as it was, so Choose font files seemed to do nothing."""
+        documents = "content://com.example/document/primary%3AFonts%2Fltn0.pgf"
+        run = self.run_player(
+            "psp-fonts", (*self.CHOOSE_FONT_FILES, "PICK_FAIL=No portal is available",
+                          "WAIT_VIEW=error,5000", "WAIT_MS=100", "KEY_RETURN",
+                          "WAIT_VIEW=psp_fonts,5000", *self.CHOOSE_FONT_FILES,
+                          f"PICK_FILES={documents}", "WAIT_MS=1000"))
+        stdout, stderr = str(run["stdout"]), str(run["stderr"])
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["psp_fonts", "error", "psp_fonts"], stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("FONT_PICKER_FAILED", [frame["error"] for frame in frames], stdout)
+        self.assertIn("FONT_PICKER_FAILED: the file picker could not open: No portal is available",
+                      stderr)
+        self.assertIn("FONT_NOT_IMPORTED: ltn0.pgf", stderr, "the second choice was taken")
+        self.assertNotIn("PICK_DROPPED", stderr)
+
+    def test_a_late_font_picker_reply_is_dropped_after_the_player_moved_on(self) -> None:
+        """#5398: a font picker's reply that comes once its page was left opens no card and
+        imports nothing; the log names it. Failing before: the reply carried no request, so a
+        choice made for a page that was gone was still imported."""
+        for reply in ("PICK_FAIL=No portal is available",
+                      "PICK_FILES=content://com.example/document/primary%3AFonts%2Fltn0.pgf"):
+            with self.subTest(reply=reply.split("=")[0]):
+                run = self.run_player(
+                    "psp-fonts", (*self.CHOOSE_FONT_FILES, "KEY_ESCAPE",
+                                  "WAIT_VIEW=settings,5000", reply, "WAIT_MS=500"))
+                stdout, stderr = str(run["stdout"]), str(run["stderr"])
+                self.assertIn("[PLAYER_UI_TEST] pick_file answered", stdout)
+                self.assertEqual(self.screens(run)[-1][0], "settings", stdout)
+                self.assertIn("PICK_DROPPED: a late font picker reply was not used", stderr)
+                self.assertNotIn("FONT_PICKER_FAILED", stderr)
+                self.assertNotIn("FONT_NOT_IMPORTED", stderr)
+
+    def test_android_font_note_picker_answers_on_the_page_it_opens(self) -> None:
+        """#5398: a game page's Choose font files (a device that is not a PC) opens the PSP fonts
+        page and its picker in one step, so the request belongs to that page: a failure shows
+        there, and Back returns to it."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            session = Path(tmp) / "session.txt"
+            session.write_bytes(b"")
+            run = self.run_player(
+                "ready", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "WAIT_LAID_OUT=5000",
+                          "KEY_DOWN", "WAIT_MS=200", "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN",
+                          "WAIT_VIEW=psp_fonts,5000",
+                          "WAIT_MS=200", "PICK_FAIL=No portal is available",
+                          "WAIT_VIEW=error,5000", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"),
+                wait_background=True, timeout=120.0, post_build_ready=True,
+                env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_GAME_EVENTS": str(session)})
+        self.assertIn("FONT_PICKER_FAILED: the file picker could not open", str(run["stderr"]))
+        self.assertEqual([view for view, _ in self.screens(run)][-3:],
+                         ["psp_fonts", "error", "psp_fonts"], run["stdout"])
+
     def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
         """#4031: Android's picker answers Choose font files with several content://
         documents, and the launcher imported only the first. The regression build answers
@@ -4687,7 +5403,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("ach_credential delete", escape["stdout"])
 
         reset = self.run_player("factory-reset",
-                                ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN",
+                                ("WAIT_MS=100", "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN",
                                  "WAIT_MS=300"))
         stdout = str(reset["stdout"])
         self.assertIn(str(0x452A), self.focus_trail(reset), "Right reaches Reset")
@@ -4702,12 +5418,168 @@ class NativePlayerUiTests(unittest.TestCase):
                          "the token is deleted once, from the run's own store, where the PC "
                          "has a credential store")
 
+    # An answer that can't be undone counts a press once its question has shown for a second.
+    FINAL_WAIT = "WAIT_MS=1300"
+    # For a press that has to be early: the button's second lasts a minute, so a busy machine that
+    # draws the page slowly is no late press.
+    STILL_EARLY = {"NK_UI_TEST_FINAL_WAIT_MS": "60000"}
+
+    def test_settings_factory_reset_deletes_only_after_a_second_question(self) -> None:
+        """#4318: Reset and delete everything opens a second question with Back focused.
+
+        Enter there goes back to the choice and Esc too, with nothing touched. Only Delete
+        everything deletes this run's scratch folders; no "-deleting-" folder is left.
+
+        Failing before: the check had one way to reset, which kept every folder."""
+        ask = ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50", "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN",
+               "WAIT_MS=200")
+        for leave in ("KEY_RETURN", "KEY_ESCAPE"):
+            with self.subTest(leave=leave):
+                back = self.run_player("factory-reset", (*ask, leave, "WAIT_MS=100"))
+                self.assertIn(str(0x45E8), self.focus_trail(back), "Right reaches the choice")
+                self.assertEqual(self.focus_trail(back)[-1], str(0x4517), "the safe answer")
+                self.assertEqual(self.screens(back)[-1][0], "confirm_factory_reset")
+                self.assertNotIn("Factory reset: ", str(back["stdout"]))
+
+        gone = self.run_player("factory-reset",
+                               (*ask, "KEY_DOWN", "WAIT_MS=50", "KEY_RIGHT", self.FINAL_WAIT,
+                                "KEY_RETURN", "WAIT_MS=300"))
+        stdout = str(gone["stdout"])
+        self.assertIn(str(0x45EA), self.focus_trail(gone), "Delete everything is reached")
+        moved = re.findall(r"\[PLAYER\] Factory reset: moved (.+) to (.+)$", stdout, re.M)
+        deleted = re.findall(r"\[PLAYER\] Factory reset: deleted (.+)$", stdout, re.M)
+        self.assertTrue(deleted, stdout)
+        self.assertEqual([before for before, _after in moved], deleted)
+        for _before, after in moved:
+            self.assertRegex(after, r"-deleting-\d{8}-\d{6}(-\d+)?$")
+        self.assertNotIn("Factory reset: could not", str(gone["stderr"]))
+        self.assertIn("[PLAYER_UI_TEST] factory_reset restart=skipped", stdout)
+
+    def test_factory_reset_delete_takes_no_press_from_before_its_first_second(self) -> None:
+        """#4318: "Delete everything" can lie where "Reset and delete everything" was, as at
+        1280x720 with Large text, and nothing brings the saves back. So it takes no press that
+        begins in the question's first second: the second click of a double click, a double tap,
+        a quick Enter or a quick button on a controller. A press after that deletes.
+
+        Failing before: each of the early ones deleted the saves."""
+        opener, delete = f"MOUSE_ON={0x45E8}", str(0x45EA)
+        view = {"width": 1280, "height": 720,
+                "settings": {"schema_version": 2, "text_size": 125, "interface_size": 0}}
+        def press(kind: str) -> tuple[str, ...]:
+            return (f"{kind}_DOWN", "WAIT_MS=30", f"{kind}_UP")
+        reach = ("KEY_DOWN", "WAIT_MS=50", "KEY_RIGHT", "WAIT_MS=50")
+        cases = {
+            "a double click": (*press("MOUSE"), "WAIT_MS=150", *press("MOUSE")),
+            "a double tap": (*press("TOUCH"), "WAIT_MS=150", *press("TOUCH")),
+            "a press held until late": (*press("MOUSE"), "WAIT_MS=150", "MOUSE_DOWN",
+                                        "WAIT_MS=3300", "MOUSE_UP"),
+            "a quick Enter": (*press("MOUSE"), "WAIT_MS=100", *reach, "KEY_RETURN"),
+            "a quick controller": (*press("MOUSE"), "WAIT_MS=100", *reach, "PAD_SOUTH"),
+        }
+        for name, presses in cases.items():
+            wait = {"NK_UI_TEST_FINAL_WAIT_MS": "3000"} if "held" in name else self.STILL_EARLY
+            with self.subTest(name):
+                run = self.run_player("factory-reset", ("WAIT_MS=1500", opener, "WAIT_MS=30",
+                                                        *presses, "WAIT_MS=400"),
+                                      env_extra=wait, **view)
+                self.assertIn(delete, self.focus_trail(run), "the press is on Delete everything")
+                self.assertEqual(self.screens(run)[-1][0], "confirm_factory_reset")
+                self.assertNotIn("Factory reset: ", str(run["stdout"]))
+        for name, late in {"a click": press("MOUSE"), "a tap": press("TOUCH"),
+                           "Enter": (*reach, "KEY_RETURN"),
+                           "a controller": (*reach, "PAD_SOUTH")}.items():
+            with self.subTest(late=name):
+                run = self.run_player("factory-reset", ("WAIT_MS=1500", opener, "WAIT_MS=30",
+                                                        *press("MOUSE"), self.FINAL_WAIT, *late,
+                                                        "WAIT_MS=400"), **view)
+                self.assertIn("[PLAYER] Factory reset: deleted ", str(run["stdout"]))
+
+    def test_factory_reset_backup_waits_a_moment_too(self) -> None:
+        """#4318: "Reset and keep a backup" takes no press that begins in its question's first
+        second, from the mouse, a finger, the keyboard or a controller. A later one resets."""
+        reset = str(0x452A)
+        def press(kind: str, control: int) -> tuple[str, ...]:
+            return (f"MOUSE_ON={control}", "WAIT_MS=30", f"{kind}_DOWN", "WAIT_MS=30", f"{kind}_UP")
+        right = ("WAIT_MS=50", "KEY_RIGHT", "WAIT_MS=50")
+        answers = {"mouse": press("MOUSE", 0x452A), "touch": press("TOUCH", 0x452A),
+                   "keyboard": (*right, "KEY_RETURN"), "controller": (*right, "PAD_SOUTH")}
+        for when, wait in (("early", "WAIT_MS=150"), ("late", self.FINAL_WAIT)):
+            for name, answer in answers.items():
+                with self.subTest(name, when=when):
+                    run = self.run_player(
+                        "settings", ("WAIT_LAID_OUT=5000", *press("MOUSE", 0x4529), wait, *answer,
+                                     "WAIT_MS=400"), width=1920, height=1080,
+                        env_extra=self.STILL_EARLY if when == "early" else {})
+                    self.assertIn(reset, self.focus_trail(run), "the press is on the button")
+                    moved = "[PLAYER] Factory reset: moved " in str(run["stdout"])
+                    self.assertEqual(moved, when == "late")
+                    if when == "early":
+                        self.assertEqual(self.screens(run)[-1][0], "confirm_factory_reset")
+
+    def test_factory_reset_waits_for_the_players_own_workers(self) -> None:
+        """#5921: a pressed Reset waits for the launcher's own short jobs, with no card.
+
+        A package check that takes 3 s runs, so that it still does once Reset takes a press
+        (#4318): Reset waits for it and then goes ahead by itself.
+        The Settings page's folder-size measurement would run for 20 s: Reset ends it and does
+        not move the folders before it has ended (Windows can't move a folder being listed).
+
+        Failing before: the check gave the FACTORY_RESET_BUSY card, and the measurement still
+        ran when the folders moved."""
+        checked = self.run_player(
+            "factory-reset", ("WAIT_MS=100", "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN",
+                              "WAIT_MS=4000"),
+            runtime_ready=True,
+            env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "3000"},
+        )
+        frames = checked["frames"]
+        assert isinstance(frames, list)
+        self.assertGreaterEqual(int(frames[-1]["package_status_thread_attempts"]), 1)
+        self.assertEqual([view for view, _ in self.screens(checked)], ["confirm_factory_reset"],
+                         "no card on the way")
+        self.assertGreater(int(frames[-1]["ticks_ms"]) - int(frames[0]["ticks_ms"]), 2500,
+                           "the reset waited for the check")
+        self.assertIn("[PLAYER] Factory reset: moved ", str(checked["stdout"]))
+
+        measured = self.run_player(
+            "build-cache",
+            ("WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+             "KEY_DOWN", "WAIT_MS=50", "KEY_RETURN",
+             "WAIT_VIEW=confirm_factory_reset,5000", "WAIT_LAID_OUT=5000", "KEY_RIGHT",
+             self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=5000"),
+            env_extra={"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": "20000"},
+        )
+        stdout = str(measured["stdout"])
+        self.assertEqual([view for view, _ in self.screens(measured)],
+                         ["build_cache", "settings", "confirm_factory_reset"], "no card on the way")
+        ended = stdout.find("[PLAYER_UI_TEST] storage_measure ended cancelled=1")
+        moved = stdout.find("[PLAYER] Factory reset: moved ")
+        self.assertGreaterEqual(ended, 0, stdout)
+        self.assertGreater(moved, ended, "the measurement ended before the folders moved")
+
+    def test_clear_shared_library_cache_ends_the_measurement_first(self) -> None:
+        """#5921: the page measures the folder that Clear shared library cache deletes.
+
+        Failing before: the measurement still ran when the folder was deleted, which Windows
+        refuses for a folder being listed."""
+        run = self.run_player(
+            "build-cache", ("WAIT_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB",
+                            self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=300"),
+            env_extra={"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": "20000"},
+        )
+        stdout = str(run["stdout"])
+        ended = stdout.find("[PLAYER_UI_TEST] storage_measure ended cancelled=1")
+        cleared = stdout.find("Shared library cache cleared.")
+        self.assertGreaterEqual(ended, 0, stdout)
+        self.assertGreater(cleared, ended, stdout)
+
     def test_factory_reset_view_refuses_an_explicit_data_root(self) -> None:
         refused = self.run_player("factory-reset", dedicated_data_root=True)
         frames = refused["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["view"], "error")
         self.assertEqual(frames[0]["error"], "FACTORY_RESET_UNVERIFIED_ROOT")
+        self.assertEqual(frames[0]["error_retry"], "Open_data_folder")
         self.assertNotIn("Factory reset: moved", refused["stdout"])
 
     def test_next_ui_mouse_and_keyboard_reach_the_add_card(self) -> None:
@@ -4848,7 +5720,8 @@ class NativePlayerUiTests(unittest.TestCase):
             show_news = self.news_click(self.SETTINGS_NEWS)
             about = self.news_click(0x0F02)
             ready = ("WAIT_NEWS=ready,5000", "WAIT_LAID_OUT=5000")
-            enabled = self.next_ui_run("online-settings", show_news + ("WAIT_MS=150",),
+            turn_on = ("WAIT_LAID_OUT=5000", self.FINAL_WAIT) + show_news
+            enabled = self.next_ui_run("online-settings", turn_on + ("WAIT_MS=150",),
                                        env_extra=env, **self.TALL)
             saved = enabled["settings"]
             assert isinstance(saved, dict)
@@ -4858,7 +5731,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
             run = self.next_ui_run(
                 "online-settings",
-                show_news + ("KEY_ESCAPE", "WAIT_VIEW=settings,5000") + about + ready
+                turn_on + ("KEY_ESCAPE", "WAIT_VIEW=settings,5000") + about + ready
                 + self.news_click(0x3005) + self.news_click(0x3004) + ready
                 + self.news_click(0x0F03) + ("WAIT_VIEW=settings,5000",)
                 + ("WAIT_LAID_OUT=5000",) + self.TO_SETTINGS_BUTTONS
@@ -4894,7 +5767,7 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "library", self.news_click(0x0F02) + self.news_click(0x0F03)
             + ("WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000") + self.TO_SETTINGS_BUTTONS
-            + ("KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=online_settings,5000")
+            + ("KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=online_settings,5000", self.FINAL_WAIT)
             + self.news_click(self.SETTINGS_NEWS) + ("WAIT_MS=150",),
             **self.TALL,
         )
@@ -4958,6 +5831,45 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["news_count"], "0")
+
+    def save_copy_run(self, hold_ms: int, *events: str) -> tuple[str, list[dict[str, str]], dict[str, object]]:
+        """Saves > Copy to a folder, as on Android, on a drive that holds the first block."""
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", *events),
+            dedicated_data_root=True,
+            save_fixture={f"{unit}/PARAM.SFO": b"x" * 64, f"{unit}/DATA.BIN": b"working save"},
+            env_extra={"NK_UI_TEST_ANDROID_HOST": "1", "NK_UI_TEST_PAGE_TEXT": "1",
+                       "NK_UI_TEST_SAVES_HOLD_MS": str(hold_ms)})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return str(run["stdout"]), frames, run
+
+    def test_the_window_answers_while_a_copy_of_the_saves_is_made(self) -> None:
+        """The Retroid run: a 500 MiB save held the window for about 8 seconds before the folder
+        picker opened, without a word. Failing before: the page showed nothing meanwhile."""
+        stdout, frames, _ = self.save_copy_run(900, "WAIT_MS=600", "WAIT_MS=900")
+        during, _, after = stdout.partition("[PLAYER_UI_TEST] save_copy prepared worker=0 result=0 held=1 zip=1")
+        self.assertTrue(after, stdout)
+        self.assertIn("Copying your saves", during)
+        self.assertGreaterEqual(
+            sum(int(f["next_focus"]) == 0x4426 for f in frames), 3, "frames are drawn, with Stop in focus")
+        # There is no picker on a desktop: the host answers that, as Android does when none opens.
+        self.assertIn("SAVE_COPY: The folder picker didn't open", after)
+
+    def test_stop_ends_a_copy_while_the_saves_are_read(self) -> None:
+        for name, events in (("Stop", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500")),
+                             ("Back", ("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=500")),
+                             ("the window closes", ("WAIT_MS=300",))):
+            with self.subTest(name):
+                started = time.monotonic()
+                stdout, frames, _ = self.save_copy_run(60000, *events)
+                self.assertLess(time.monotonic() - started, 40.0)
+                held = int(name != "the window closes")
+                self.assertIn(f"[PLAYER_UI_TEST] save_copy prepared worker=5 result=5 held={held} zip=0", stdout)
+                self.assertNotIn("SAVE_COPY:", stdout, "no folder was asked for")
+                self.assertEqual(int(frames[-1]["next_route"]), 8, "the Saves page stays")
 
     def test_next_ui_saves_back_answers_the_question_first(self) -> None:
         """Audit 2026-11-17: B or Esc while the Saves card asks Restore answers it with Cancel
@@ -5036,6 +5948,72 @@ class NativePlayerUiTests(unittest.TestCase):
                 path = shown[len(before):-len(after)].replace("\\", "/")
                 self.assertTrue(path.endswith("/dedicated-data-root/saves/" + "".join(record.split())), path)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "this host has no named pipes")
+    def test_next_ui_saves_that_cannot_be_read_are_not_missing(self) -> None:
+        """#5948: a save folder that can't be read whole is not shown as "no saves": the card says
+        so and opens on Back up saves, which names the save it can't read. The named pipe stands
+        for any entry the folder's listing cannot size."""
+        prefix = "[PLAYER_UI_TEST] page_text "
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        run = self.next_ui_run(
+            "library",
+            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+             "KEY_RETURN", "WAIT_MS=300"),
+            dedicated_data_root=True, save_fixture={f"{unit}/EMPTY.BIN": b""},
+            save_pipe=f"{unit}/PIPE.BIN", env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        shown = [" ".join(line[len(prefix):].split()) for line in str(run["stdout"]).splitlines()
+                 if line.startswith(prefix)]
+        self.assertTrue(any("Couldn't read all of this game's saves." in page for page in shown), shown)
+        self.assertFalse(any("No current saves found here." in page for page in shown), shown)
+        self.assertIn("The saves could not be backed up.", shown[-1])
+        self.assertIn("TEST00005_SLOT", shown[-1])
+
+    def test_next_ui_saves_say_when_the_stick_has_no_record(self) -> None:
+        """#5943: with a shared stick but no nakagawa-saves.json, the Saves page names the folder
+        the file goes in and does not say that there are no saves. Enter on the control it
+        opens on (Back) changes nothing."""
+        fixture = {
+            "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"on the stick",
+            "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"older",
+        }
+        run = self.next_ui_run(
+            "library",
+            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN",
+             "WAIT_MS=200"),
+            dedicated_data_root=True, save_fixture=dict(fixture),
+            env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        self.assertIn("BACK UP SAVES", stdout)
+        self.assertNotIn("No current saves found here.", stdout)
+        prefix = "[PLAYER_UI_TEST] saves_problem text="
+        drawn = {"".join(line[len(prefix):].split()) for line in stdout.splitlines()
+                 if line.startswith(prefix)}
+        self.assertEqual(len(drawn), 1, stdout)
+        shown = drawn.pop().replace("\\", "/")
+        self.assertTrue(shown.startswith("Thefilenakagawa-saves.jsonismissingfromyoursaves."), shown)
+        self.assertTrue(shown.endswith("/dedicated-data-root/saves"), shown)
+        self.assertEqual(run["save_fixture"], fixture)
+
+    def test_next_ui_saves_reads_again_when_the_game_ends(self) -> None:
+        """#5918: Saves opened while a game runs is read again when that game ends, and a record
+        it cannot read is a sentence on the page, its code only in the log. The damaged record
+        makes each reading leave one line. Failing before: one line, and the code on the page."""
+        run = self.next_ui_run(
+            "library",
+            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN",
+             "WAIT_MS=900", "GAME_EXIT=0", "WAIT_MS=300"),
+            dedicated_data_root=True, save_fixture={"nakagawa-saves.json": b"not a record"},
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+        self.assertIn("game_exit code=0 result=PASS", run["stdout"])
+        stdout, stderr = str(run["stdout"]), str(run["stderr"])
+        self.assertEqual(stderr.count("The Saves page could not list the saves: SAVES_LAYOUT_DAMAGED: "),
+                         2, stderr)
+        prefix = "[PLAYER_UI_TEST] saves_problem text="
+        drawn = {" ".join(line[len(prefix):].split()) for line in stdout.splitlines()
+                 if line.startswith(prefix)}
+        self.assertEqual(drawn, {"The record of the shared Memory Stick (nakagawa-saves.json) is damaged."})
+
     @staticmethod
     def save_sfo(mode: int = 0) -> bytes:
         """A save's PARAM.SFO holding only SAVEDATA_PARAMS, whose first byte is the encryption mode."""
@@ -5096,6 +6074,30 @@ class NativePlayerUiTests(unittest.TestCase):
                         self.assertIn((8, 0x4426), [(int(f["next_route"]), int(f["next_focus"]))
                                                    for f in frames], "Cancel must have first focus")
 
+    def test_next_ui_add_save_answer_waits_under_a_card(self) -> None:
+        """#5909: a card opens over the Saves page while Add a save's folder window is open. The chosen
+        folder is used once the card is closed. Failing before: the answer was thrown away and the
+        page waited for ever."""
+        name = "TEST00005_SLOT"
+        with tempfile.TemporaryDirectory(prefix="picked-save-") as folder:
+            picked = Path(folder) / name
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo())
+            # ASK_ADD_BUILD=card-over opens a synthetic error card over whatever shows.
+            for close in ("KEY_ESCAPE", "KEY_RETURN", "KEY_AC_BACK"):
+                with self.subTest(close=close):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                         "KEY_RETURN", "WAIT_MS=100", "ASK_ADD_BUILD=card-over", "WAIT_MS=200",
+                         f"PICK_FILE={picked}", "WAIT_MS=200", close, "WAIT_MS=300"),
+                        dedicated_data_root=True, save_fixture={},
+                    )
+                    self.assertIn(("error", "8"), self.screens(run))
+                    self.assertEqual(self.screens(run)[-1], ("library", "8"))
+                    self.assertEqual(run["save_fixture"], {
+                        ".nakagawa-stick.lock": b"", f"TEST00005/PSP/SAVEDATA/{name}/PARAM.SFO": self.save_sfo()})
+
     def test_next_ui_save_pick_completion_respects_same_frame_input(self) -> None:
         """Back wins even if the first complete copy arrives on that input frame."""
         with tempfile.TemporaryDirectory(prefix="save-input-") as folder:
@@ -5122,6 +6124,79 @@ class NativePlayerUiTests(unittest.TestCase):
                         self.assertEqual(run["save_fixture"], {})
                         self.assertEqual(self.screens(run)[-1], ("library", "2"))
 
+    # From the library: a game's page, Saves, then Add a save, which has the focus with no saves.
+    ADD_SAVE = ("KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000")
+
+    def test_of_two_open_save_pickers_only_the_newer_answer_is_used(self) -> None:
+        """#4824: Add a save is asked on one game's Saves page, the page is left with the picker
+        still open, and another game's Add a save opens a second one. Each game gets only its own
+        answer: the first is reported and adds nothing, in every order.
+        Failing before: both answers went into one slot, and the first one's folder was added to
+        the second game."""
+        with tempfile.TemporaryDirectory(prefix="two-save-picks-") as folder:
+            older, newer = Path(folder) / "OLDERSAVE", Path(folder) / "NEWERSAVE"
+            for picked in (older, newer):
+                picked.mkdir()
+                (picked / "PARAM.SFO").write_bytes(self.save_sfo())
+            for order, answers in self.PICK_ORDERS.items():
+                with self.subTest(order=order):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_LAID_OUT=60000", *self.ADD_SAVE, "KEY_ESCAPE", "WAIT_LAID_OUT=60000",
+                         "KEY_ESCAPE", "WAIT_LAID_OUT=60000", "KEY_RIGHT", "WAIT_LAID_OUT=60000",
+                         *self.ADD_SAVE, answers.format(older, newer), "WAIT_LAID_OUT=60000"),
+                        dedicated_data_root=True, save_fixture={})
+                    self.assertIn("pick_held request=1 answered", str(run["stdout"]))
+                    self.assertEqual(run["save_fixture"], {
+                        ".nakagawa-stick.lock": b"",
+                        "TEST00006/PSP/SAVEDATA/NEWERSAVE/PARAM.SFO": self.save_sfo()})
+                    self.assertEqual(self.picks_dropped(run, "save"), 1, run["stderr"])
+
+    def test_a_late_save_picker_answer_adds_nothing_to_another_games_page(self) -> None:
+        """#4651: Add a save is asked for one game and answered when another game's Saves page is
+        showing, with no request of its own. Nothing is added to either."""
+        with tempfile.TemporaryDirectory(prefix="late-save-pick-") as folder:
+            picked = Path(folder) / "LATESAVE"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(b"late")
+            run = self.next_ui_run(
+                "library",
+                ("WAIT_LAID_OUT=60000", *self.ADD_SAVE, "KEY_ESCAPE", "WAIT_LAID_OUT=60000",
+                 "KEY_ESCAPE", "WAIT_LAID_OUT=60000", "KEY_RIGHT", "WAIT_LAID_OUT=60000",
+                 "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                 f"PICK_HELD=0:{picked}", "WAIT_LAID_OUT=60000"),
+                dedicated_data_root=True, save_fixture={})
+        self.assertIn("pick_held request=0 answered", str(run["stdout"]))
+        self.assertIn("PICK_DROPPED: a late save picker reply was not used", str(run["stderr"]))
+        self.assertEqual(run["save_fixture"], {})
+        self.assertEqual(self.screens(run)[-1], ("library", "8"), "the Saves page stays open")
+
+    def test_a_save_picked_under_the_developer_log_leaves_the_page_usable(self) -> None:
+        """#4651: the picker answers while F12's developer log covers the Saves page. The answer
+        is not used, and Add a save works when the log is closed again.
+        Failing before: the page still waited for that answer and took no press but Back."""
+        with tempfile.TemporaryDirectory(prefix="covered-save-pick-") as folder:
+            picked = Path(folder) / "TEST00005_SLOT"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo())
+            for answer in ("", str(picked)):
+                with self.subTest(answer="picked" if answer else "cancelled"):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_LAID_OUT=60000", *self.ADD_SAVE, "KEY_F12",
+                         "WAIT_VIEW=developer_log,60000", f"PICK_HELD=0:{answer}",
+                         "WAIT_LAID_OUT=60000", "ASSERT_VIEW=developer_log", "KEY_F12",
+                         "WAIT_VIEW=library,60000", "WAIT_LAID_OUT=60000",
+                         "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                         f"PICK_HELD=1:{picked}", "WAIT_LAID_OUT=60000"),
+                        dedicated_data_root=True, save_fixture={}, settings={"developer_mode": True})
+                    self.assertIn("PICK_DROPPED: a late save picker reply was not used",
+                                  str(run["stderr"]))
+                    self.assertEqual(run["save_fixture"], {
+                        ".nakagawa-stick.lock": b"",
+                        "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": self.save_sfo()})
+
     @staticmethod
     def ready_stick_bring_in_fixture() -> dict[str, bytes]:
         unit = "PSP/SAVEDATA/TEST00005_SLOT"
@@ -5136,6 +6211,77 @@ class NativePlayerUiTests(unittest.TestCase):
             f"Memory Stick/{unit}/PARAM.SFO": b"shared metadata",
             f"Kept copies/TEST00005/{unit}/DATA.BIN": b"earlier kept",
         }
+
+    def ready_stick_restore_fixture(self, units: dict[str, bytes],
+                                    stick: dict[str, bytes]) -> dict[str, bytes]:
+        """The ready shared stick of moved_stick_fixture holding `stick` (paths below
+        PSP/SAVEDATA), and one backup of TEST00005 that holds `units`, written as the player
+        writes it: stored entries only."""
+        import io
+
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w", zipfile.ZIP_STORED) as backup:
+            for name, data in units.items():
+                backup.writestr(zipfile.ZipInfo(f"PSP/SAVEDATA/{name}", (2026, 11, 4, 14, 5, 2)), data)
+        fixture = self.moved_stick_fixture()
+        # Beside the saves folder, in the data root: player_app_save_backup_folder.
+        fixture["../titles/TEST00005/save-backups/TEST00005-saves-20261104-140501.zip"] = \
+            packed.getvalue()
+        fixture.update({f"Memory Stick/PSP/SAVEDATA/{name}": data for name, data in stick.items()})
+        return fixture
+
+    # The game's page, its Saves card, the first backup's Restore, and Confirm.
+    RESTORE_THE_BACKUP = (
+        "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+        f"KEY_DOWN_TO={0x4430},12", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+        "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "WAIT_MS=300")
+
+    def test_next_ui_restore_shows_its_whole_warning(self) -> None:
+        """Review of the joined tree, finding 5: a restore that leaves six saves alone and puts
+        back six that the page will not list says both lists whole. Failing before: the status
+        held 711 bytes, so the second list lost its end."""
+        left = [f"TEST00006{'L' * 34}{i:02d}" for i in range(6)]
+        put_back = [f"TEST00006{'P' * 34}{i:02d}" for i in range(6)]
+        fixture = self.ready_stick_restore_fixture(
+            {f"{name}/DATA.BIN": b"from the backup" for name in left + put_back},
+            {f"{name}/DATA.BIN": b"on the stick" for name in left})
+        run = self.next_ui_run("library", self.RESTORE_THE_BACKUP, dedicated_data_root=True,
+                               save_fixture=fixture, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        prefix = "[PLAYER_UI_TEST] page_text "
+        shown = [" ".join(line[len(prefix):].split()) for line in str(run["stdout"]).splitlines()
+                 if line.startswith(prefix)]
+        saves = run["save_fixture"]
+        assert isinstance(saves, dict)
+        for name in put_back:
+            self.assertEqual(saves[f"Memory Stick/PSP/SAVEDATA/{name}/DATA.BIN"], b"from the backup")
+        for name in left:
+            self.assertEqual(saves[f"Memory Stick/PSP/SAVEDATA/{name}/DATA.BIN"], b"on the stick")
+        self.assertIn("Not restored, because another game uses them or they are shared: " +
+                      ", ".join(f"PSP/SAVEDATA/{name}" for name in left) + ".", shown[-1])
+        self.assertIn("Restored, but this page does not list them, because another game in your "
+                      "library uses their names: " + ", ".join(put_back) + ".", shown[-1])
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to move a folder with an open file")
+    def test_next_ui_restore_that_stopped_part_way_says_how_many_it_restored(self) -> None:
+        """Review of the joined tree, finding 5: a restore that put back one save of two and then
+        stopped is not titled "Your saves were not restored". Another program has the second
+        save's file open, so its folder cannot go to Kept copies."""
+        fixture = self.ready_stick_restore_fixture(
+            {"TEST00005_NEW/DATA.BIN": b"new from the backup",
+             "TEST00005_SLOT/DATA.BIN": b"slot from the backup"},
+            {"TEST00005_SLOT/DATA.BIN": b"slot on the stick"})
+        run = self.next_ui_run(
+            "library", self.RESTORE_THE_BACKUP, dedicated_data_root=True, save_fixture=fixture,
+            hold_save_file="Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN")
+        saves = run["save_fixture"]
+        assert isinstance(saves, dict)
+        self.assertEqual(saves["Memory Stick/PSP/SAVEDATA/TEST00005_NEW/DATA.BIN"], b"new from the backup")
+        self.assertEqual(saves["Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN"], b"slot on the stick")
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["view"], "error", run["stdout"])
+        self.assertEqual(frames[-1]["error"], "SAVES_RESTORE_FAILED")
+        self.assertEqual(frames[-1]["error_title"], "Saves_restored:_1_of_2.")
 
     def test_next_ui_bring_in_cancel_preserves_ready_stick(self) -> None:
         """The real Saves route offers Bring In and defaults its question to Cancel."""
@@ -5157,6 +6303,70 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn((saves, cancel), states, run["stdout"])
                 self.assertEqual(states[-1], (saves, bring_in), run["stdout"])
                 self.assertEqual(run["save_fixture"], fixture)
+
+    @staticmethod
+    def moved_stick_fixture() -> dict[str, bytes]:
+        """A ready shared stick with no saves, as the first move leaves it for TEST00005's empty
+        old folder: the journal tells whose saves are on it, so Add a save can ask about a name."""
+        plan = (b'{"schema_version":2,"complete_legacy_scope":true,"includes_stock_discovery":false,'
+                b'"sources":[["TEST00005",0]],"units":[]}\n')
+        digest = hashlib.sha256(plan).hexdigest()
+        done = f'{{"schema_version":1,"plan_sha256":"{digest}","next_unit":0}}\n'.encode()
+        journal = ".nakagawa-migration/psp-savedata"
+        record = ".nakagawa-migration/TEST00005.json"
+        return {
+            "nakagawa-saves.json": json.dumps({
+                "schema_version": 1, "layout": "shared-memory-stick", "stick": "Memory Stick",
+                "state": "ready", "written_by": "test",
+                "sources": [{"slot": "TEST00005", "status": "moved", "record": record}],
+            }).encode("utf-8"),
+            record: f'{{"schema_version":1,"slot":"TEST00005","plan_sha256":"{digest}"}}\n'.encode(),
+            f"{journal}/plan.json": plan,
+            f"{journal}/progress.json": done,
+            f"{journal}/promotion.json": done,
+            "Memory Stick/PSP/SYSTEM/README.TXT": b"synthetic",
+        }
+
+    def test_f12_over_a_saves_question_neither_answers_nor_loses_it(self) -> None:
+        """#4651: F12's developer log over Bring In, Replace and Other Name takes the keys while it
+        is open: Right and Enter close the log, where on the question they would confirm it. The
+        question is still there after it with Cancel focused, and no save changed."""
+        with tempfile.TemporaryDirectory(prefix="f12-question-") as folder:
+            for name in ("TEST00005_SLOT", "OTHERNAME"):
+                (Path(folder) / name).mkdir()
+                (Path(folder) / name / "PARAM.SFO").write_bytes(self.save_sfo())
+            pick = f"PICK_FILE={folder}{os.sep}"
+            questions = {
+                "Bring In": (self.ready_stick_bring_in_fixture(), ("KEY_RETURN",)),
+                "Replace": ({"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"kept"},
+                            ("KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN",
+                             "WAIT_LAID_OUT=60000", f"{pick}TEST00005_SLOT")),
+                "Other Name": (self.moved_stick_fixture(),
+                               ("KEY_RETURN", "WAIT_LAID_OUT=60000", f"{pick}OTHERNAME")),
+            }
+            for name, (fixture, ask) in questions.items():
+                with self.subTest(question=name):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN",
+                         "WAIT_LAID_OUT=60000", *ask, "WAIT_LAID_OUT=60000", "WAIT_LAID_OUT=60000",
+                         "KEY_F12", "WAIT_VIEW=developer_log,60000", "WAIT_LAID_OUT=60000",
+                         "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_VIEW=library,60000",
+                         "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000"),
+                        dedicated_data_root=True, save_fixture=fixture,
+                        settings={"developer_mode": True})
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    cancel = str(0x4426)
+                    log = [i for i, frame in enumerate(frames) if frame["view"] == "developer_log"]
+                    self.assertEqual(frames[log[0] - 1]["next_focus"], cancel, "the question asked")
+                    after = [frame["next_focus"] for frame in frames[log[-1] + 1:]]
+                    self.assertIn(cancel, after, "the question is still there")
+                    self.assertNotEqual(after[-1], cancel, "Enter on Cancel closed it")
+                    saves = run["save_fixture"]
+                    assert isinstance(saves, dict)
+                    saves.pop(".nakagawa-stick.lock", None)
+                    self.assertEqual(saves, fixture)
 
     def test_next_ui_bring_in_confirm_keeps_legacy_whole_and_refuses_busy_stick(self) -> None:
         """Confirm is the write boundary and the real interprocess lock applies there."""
@@ -5193,6 +6403,184 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(observed[f"{retained}/PARAM.SFO"], b"old metadata")
                 self.assertEqual(set(observed) - set(fixture),
                                  {intent, receipts[0], f"{retained}/DATA.BIN", f"{retained}/PARAM.SFO"})
+
+    OLDER_SAVE_SENTENCE = catalog_text("ADAPTER_LIBRARY_OLDER_SAVE_DETAIL").replace(
+        "%s", "December 15, 2025")
+
+    @staticmethod
+    def older_save_fixture(*discs: str) -> dict[str, dict]:
+        """A ready shared stick whose first move ended on 2025-12-06, and in each game's old
+        folder a save an older Nakagawa wrote there on 2025-12-15 (#5919)."""
+        moved, saved = 1765000000, 1765800000
+        slots = sorted(discs)
+        plan = ('{"schema_version":2,"complete_legacy_scope":true,"includes_stock_discovery":false,'
+                '"sources":[' + ",".join(f'["{slot}",0]' for slot in slots) + '],"units":[]}\n')
+        journal = ".nakagawa-migration/psp-savedata"
+        files = {"nakagawa-saves.json": json.dumps({
+            "schema_version": 1, "layout": "shared-memory-stick", "stick": "Memory Stick",
+            "state": "ready", "written_by": "0.1.0-dev",
+            "sources": [{"slot": slot, "status": "moved", "record": f"{journal}/plan.json"}
+                        for slot in slots],
+        }).encode("utf-8"), f"{journal}/plan.json": plan.encode("utf-8"),
+            "Memory Stick/PSP/SAVEDATA/OTHER00001/DATA.BIN": b"on the stick"}
+        times = {f"{journal}/plan.json": moved}
+        for slot in slots:
+            name = f"{slot}/PSP/SAVEDATA/{slot}_SLOT/DATA.BIN"
+            files[name] = b"older player's progress"
+            times[name] = saved
+        return {"save_fixture": files, "save_times": times}
+
+    @staticmethod
+    def page_texts(run: dict[str, object], route: str) -> list[str]:
+        """What each frame of a route drew (NK_UI_TEST_PAGE_TEXT), without its line breaks."""
+        texts, page = [], ""
+        for line in str(run["stdout"]).splitlines():
+            if line.startswith("[PLAYER_UI_TEST] page_text "):
+                page = " ".join(line[len("[PLAYER_UI_TEST] page_text "):].split())
+            elif line.startswith("[PLAYER_UI_TEST] frame=") and f" next_route={route} " in line:
+                texts.append(page)
+        return texts
+
+    def test_next_ui_older_save_shows_beside_the_state_of_the_games_build(self) -> None:
+        """#5919: a save an older Nakagawa wrote after the move is on the library card, and on the
+        game's page beside what the page says of the build, each heading with its own sentence.
+        Failing-before: with an older build the save was named nowhere, and with a build that
+        cannot be used its heading stood above the sentence about the build."""
+        hint = catalog_text("ADAPTER_LIBRARY_OLDER_SAVE")
+        builds = (
+            ("older build", {"post_build_ready": True, "package_built_by": "v0.0.1",
+                             "env": self.CLI_INSTALL_ROOT, "outdated": True},
+             "Older build", self.OUTDATED_LABEL.replace("_", " ")),
+            ("unusable build", {"incompatible_package": True, "env": {}, "outdated": False},
+             "Needs setup", None),
+        )
+        for name, options, word, sentence in builds:
+            with self.subTest(build=name):
+                options = dict(options)
+                env = {"NK_UI_TEST_PAGE_TEXT": "1", **options.pop("env")}
+                outdated = options.pop("outdated")
+                first = ((f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "KEY_ESCAPE")
+                         if outdated else ())
+                run = self.next_ui_run(
+                    "ready", (*first, "WAIT_MS=600", "KEY_RETURN", "WAIT_MS=600"),
+                    wait_background=True, dedicated_data_root=True, env_extra=env,
+                    **self.older_save_fixture("TEST00005", "TEST00006", "TEST00007", "TEST00008",
+                                              "TEST00009"), **options)
+                library = self.page_texts(run, "1")[-1]
+                page = self.page_texts(run, "2")[-1]
+                self.assertIn(hint.upper(), library.upper())
+                self.assertIn(f"{hint} {self.OLDER_SAVE_SENTENCE}".upper(), page.upper())
+                self.assertIn(word.upper(), page.upper())
+                if sentence:
+                    self.assertIn(sentence, page)
+
+    # The check for older saves stays at its first folder until the player stops it.
+    HOLD_OLDER_SAVES = {"NK_UI_TEST_HOLD_OLDER_SAVES": "1", "NK_UI_TEST_PAGE_TEXT": "1"}
+
+    def test_next_ui_window_shows_before_the_old_save_folders_are_read(self) -> None:
+        """#5919: the first folder is read after the window's first frame, the hint comes when the
+        check is done, and closing during it does not wait for the rest. Failing-before: the
+        folders were read before there was a window."""
+        fixture = self.older_save_fixture("TEST00005", "TEST00006")
+        hint = catalog_text("ADAPTER_LIBRARY_OLDER_SAVE").upper()
+        read = self.next_ui_run("library", ("WAIT_MS=500",), wait_background=True,
+                                dedicated_data_root=True,
+                                env_extra={"NK_UI_TEST_PAGE_TEXT": "1"}, **fixture)
+        stdout = str(read["stdout"])
+        started = re.findall(r"older_saves reading frames=(\d+)", stdout)
+        self.assertEqual(len(started), 1, stdout)
+        self.assertGreaterEqual(int(started[0]), 1)
+        self.assertLess(stdout.index("page_text "), stdout.index("older_saves reading"))
+        self.assertIn("older_saves found=2", stdout)
+        self.assertEqual(self.page_texts(read, "1")[-1].upper().count(hint), 2)
+        self.assertIn(b"changed-after-move", read["save_fixture"]["nakagawa-saves.json"])
+
+        held = self.next_ui_run("library", ("WAIT_MS=500",), dedicated_data_root=True,
+                                env_extra=self.HOLD_OLDER_SAVES, **fixture)
+        stdout = str(held["stdout"])
+        self.assertIn("older_saves reading", stdout)
+        self.assertIn("older_saves stopped", stdout)
+        self.assertNotIn("older_saves found", stdout)
+        self.assertNotIn(hint, " ".join(self.page_texts(held, "1")).upper())
+        self.assertEqual(held["save_fixture"], fixture["save_fixture"], "a stopped check wrote")
+
+    def test_next_ui_play_before_the_older_save_check_ends_asks_first(self) -> None:
+        """#5919: PLAY while the folders are still read looks in this game's folder first. A newer
+        save there stops the start with a card, and Play anyway starts the game."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=600", "KEY_RETURN", "WAIT_MS=400", "KEY_RETURN", "WAIT_MS=1000",
+                      "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1500"),
+            post_build_ready=True, dedicated_data_root=True, env_extra=self.HOLD_OLDER_SAVES,
+            **self.older_save_fixture("TEST00005", "TEST00006"))
+        stdout = str(run["stdout"])
+        self.assertIn("older_saves stopped", stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        errors = [frame["error"] for frame in frames]
+        self.assertIn("OLDER_SAVE_FOUND", errors, stdout)
+        card = errors.index("OLDER_SAVE_FOUND")
+        self.assertIn("1", [frame["launch_pending"] for frame in frames[:card]])
+        self.assertIn("December 15, 2025", stdout)
+        self.assertIn("1", [frame["launch_pending"] for frame in frames[card + 1:]],
+                      "Play anyway starts the game")
+        # The synthetic package has no real program: the start ends on the launch's own card.
+        self.assertNotIn(errors[-1], ("NONE", "OLDER_SAVE_FOUND"))
+
+    def test_next_ui_bring_in_stops_the_older_save_check_and_drops_the_hint(self) -> None:
+        """#5919: Bring in during the check stops it and is never refused as busy; the brought-in
+        save's hint is gone at once, and the check starts again."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN",
+                        "WAIT_MS=500"),
+            dedicated_data_root=True, env_extra=self.HOLD_OLDER_SAVES,
+            **self.older_save_fixture("TEST00005"))
+        self.assertIn("SAVES_BRING_IN BRING_IN_OK", str(run["stderr"]))
+        stdout = str(run["stdout"])
+        self.assertGreaterEqual(stdout.count("older_saves reading"), 2, stdout)
+        self.assertGreaterEqual(stdout.count("older_saves stopped"), 2, stdout)
+        self.assertEqual(run["save_fixture"]["Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN"],
+                         b"older player's progress")
+
+    def test_next_ui_sets_a_refused_save_aside(self) -> None:
+        """#4850: the Saves page offers Set this save aside for the save the last run could not
+        use. It asks first with Cancel focused, and confirmed it moves the whole folder, bytes
+        unchanged, to a kept folder beside the game's own; without a refused save the same keys
+        change nothing."""
+        unit = "PSP/SAVEDATA/TEST00005_SLOT"
+        files = {"PARAM.SFO": b"broken metadata", "DATA.BIN": b"data", ".nakagawa-prev-DATA.BIN": b"old"}
+        fixture = {f"TEST00005/{unit}/{name}": data for name, data in files.items()}
+        saves, aside, cancel, confirm = 8, 0x4438, 0x4426, 0x4425
+        for refused, answer in ((True, "confirm"), (True, "cancel"), (False, "confirm")):
+            with self.subTest(refused=refused, answer=answer):
+                keys = (("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN") if answer == "confirm"
+                        else ("KEY_ESCAPE",))
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                     "KEY_DOWN", "WAIT_MS=100",
+                     *(("KEY_RETURN", "WAIT_MS=200", *keys) if refused else ()), "WAIT_MS=200"),
+                    dedicated_data_root=True, save_fixture=fixture,
+                    env_extra={"NK_UI_TEST_REFUSED_SAVE": "TEST00005_SLOT"} if refused else None)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                shown = [(int(frame["next_route"]), int(frame["next_focus"])) for frame in frames]
+                self.assertEqual((saves, aside) in shown, refused, run["stdout"])
+                self.assertEqual((saves, cancel) in shown, refused, run["stdout"])
+                observed = run["save_fixture"]
+                assert isinstance(observed, dict)
+                observed.pop(".nakagawa-stick.lock", None)
+                if not refused or answer == "cancel":
+                    self.assertEqual(observed, fixture)
+                    continue
+                self.assertIn((saves, confirm), shown, run["stdout"])
+                roots = {name.split("/", 1)[0] for name in observed}
+                self.assertEqual(len(roots), 1, observed)
+                root = roots.pop()
+                self.assertRegex(root, r"^TEST00005-aside-\d{8}-\d{6}$")
+                self.assertEqual(observed, {f"{root}/{unit}/{name}": data
+                                            for name, data in files.items()})
+                self.assertNotEqual(shown[-1], (saves, aside), "the button goes with the save")
 
     def test_next_ui_settings_tab_opens_by_mouse_keyboard_and_controller(self) -> None:
         """#1281: Settings has a visible SETTINGS tab, and the menu prompt opens it."""
@@ -5285,6 +6673,45 @@ class NativePlayerUiTests(unittest.TestCase):
         back = [state for state in states[down:] if state[2] == first]
         self.assertTrue(back, f"Up never came back to the first control: {states}")
         self.assertEqual(back[-1], (0, True, first))
+
+    def assert_up_from_the_foot_reaches(self, first: str, disc: str, view_options: dict[str, object],
+                                        achievements: bool = False) -> None:
+        """#4969: at 960 x 540 and large text, down a game's page that shows the result of a
+        cut-short recording, then up: the first control comes back before the tab strip does."""
+        env = {"NK_UI_TEST_RECORDING": disc}
+        settings: dict[str, object] = {"fps_cap": -1}
+        if achievements:
+            env["NK_UI_TEST_ACHIEVEMENTS"] = f"list:{disc}"
+            settings["achievements_enabled"] = True
+        for text_size in (150, 125):
+            with self.subTest(text_size=text_size):
+                run = self.next_ui_run(
+                    "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") +
+                    ("KEY_DOWN", "WAIT_MS=100") * 9 + ("KEY_UP", "WAIT_MS=100") * 10,
+                    width=960, height=540, wait_background=True, env_extra=env,
+                    settings={**settings, "text_size": text_size}, **view_options)
+                states = self.title_scroll_states(run)
+                foot = max(range(len(states)), key=lambda i: states[i][0])
+                trail = [focus for _, _, focus in states[foot:]]
+                self.assertIn(self.TITLE_RECORD, trail, f"Up passed the recording switch by: {states}")
+                strip = next((i for i, focus in enumerate(trail)
+                              if int(focus) in self.TAB_STRIP), len(trail))
+                self.assertIn((0, True, first), states[foot:foot + strip],
+                              f"Up took the tab strip first: {states}")
+
+    def test_next_ui_up_from_the_foot_of_a_large_text_page_reaches_play(self) -> None:
+        self.assert_up_from_the_foot_reaches(self.TITLE_PRIMARY, "TEST00006",
+                                             {"post_build_ready": True})
+
+    def test_next_ui_up_from_the_foot_of_a_page_with_achievements_reaches_play(self) -> None:
+        self.assert_up_from_the_foot_reaches(self.TITLE_PRIMARY, "TEST00006",
+                                             {"post_build_ready": True}, achievements=True)
+
+    def test_next_ui_up_from_the_foot_of_a_build_package_page_reaches_saves(self) -> None:
+        """BUILD PACKAGE is off here, so the page's first control is Saves; with it on,
+        test_title_up_from_the_foot_reaches_the_main_button (test_player_screens.c)."""
+        self.assert_up_from_the_foot_reaches(str(0x2003), "TEST00009",
+                                             {"experimental_build_ready": True})
 
     def test_next_ui_right_stick_scrolls_a_games_page_to_its_title(self) -> None:
         """#5337: the right stick alone scrolls a game's page to its top over several frames and
@@ -5494,6 +6921,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "online_play": str(0x456C), "online_play_toggle": str(0x456D),
         "online_play_preset": str(0x456E), "online_play_server": str(0x456F),
         "online_play_port": str(0x4567), "local_play_toggle": str(0x4710),
+        "cross_play": str(0x45C4),
         "discord": str(0x4556),
         "cover_art": str(0x4563), "refresh_cover_art": str(0x4564),
         "build_cache": str(0x451A), "share_libraries": str(0x451B),
@@ -5666,6 +7094,9 @@ class NativePlayerUiTests(unittest.TestCase):
                          ["library", "settings", "online_settings"])
         self.assertIn("PICK_DROPPED", str(run["stderr"]))
 
+    # settings.json's number for what the Online play card says (PLAYER_ONLINE_PLAY_CARD).
+    CARD_VERSION = 4
+
     # What the owner's report (#4758) is about: nothing that goes online, deletes or records is on
     # unless the player turned it on.
     NOTHING_ON = ("developer_mode", "online_play", "online_play_consented", "cover_art", "cheats",
@@ -5682,14 +7113,17 @@ class NativePlayerUiTests(unittest.TestCase):
         """#4758: with no settings file, Online play, Download cover art, Show news, Cheats,
         Achievements and the developer log are off, and so is consent for Online play. A settings file
         that says Online play is on without the consent TURN ON writes (the server it names) is
-        read as off, and a different server in the consent is read as off too."""
+        read as off, and so is a different server in the consent, or one given to a card from
+        before the mark on the name (#5842). One given to v0.1.0's card keeps Online play on, and
+        its page opens the new card once (#4952)."""
         fresh = self.next_ui_run("library", ("WAIT_MS=100",))
         self.assert_nothing_on(fresh, "on a fresh data folder")
         for name, settings in (
-            ("no consent", {"online_play": True, "online_play_server": "socom.cc"}),
+            ("no consent", {"online_play": True, "online_play_server": "socom.cc",
+                            "online_play_consent_card": self.CARD_VERSION}),
             ("another server's consent", {"online_play": True, "online_play_server": "socom.cc",
                                           "online_play_consent": "elsewhere.example",
-                                          "online_play_consent_card": 2}),
+                                          "online_play_consent_card": self.CARD_VERSION}),
             ("an answer to an older card", {"online_play": True, "online_play_server": "socom.cc",
                                             "online_play_consent": "socom.cc"}),
         ):
@@ -5702,8 +7136,11 @@ class NativePlayerUiTests(unittest.TestCase):
         # #5842: the card says more now, so the page opens it again after an answer to an older one.
         # A question that earlier sessions saved unasked (online_play_ask_again) opens it too.
         off = {"online_play": False, "online_play_consent": ""}
-        for card, extra, view in ((None, {}, "online_play_card"), (2, {}, "online_play_settings"),
-                                  (2, {**off, "online_play_ask_again": True}, "online_play_card"),
+        for card, extra, view in ((None, {}, "online_play_card"), (2, {}, "online_play_card"),
+                                  (2, {"online_play_asked_card": 4}, "online_play_settings"),
+                                  (3, {}, "online_play_card"),
+                                  (4, {}, "online_play_settings"),
+                                  (3, {**off, "online_play_ask_again": True}, "online_play_card"),
                                   (2, {**off, "online_play_ask_again": False}, "online_play_settings")):
             with self.subTest(card=card, extra=extra):
                 older = {"nickname": "Player", "nickname_asked": True, "online_play": True,
@@ -5711,6 +7148,33 @@ class NativePlayerUiTests(unittest.TestCase):
                          **({} if card is None else {"online_play_consent_card": card}), **extra}
                 run = self.next_ui_run("online-play-settings", ("WAIT_MS=100",), settings=older)
                 self.assertEqual(self.screens(run)[-1][0], view, run["stdout"])
+                on = str(int(card is not None and "online_play" not in extra))
+                self.assertEqual({frame["online_play_consented"] for frame in run["frames"]}, {on})
+
+    def test_next_ui_local_play_of_v0_1_0_stays_on_and_its_new_card_opens_once(self) -> None:
+        """#4952: Local play turned on with v0.1.0, whose card did not name the build ID, stays on.
+        Opening Online and developer from Settings shows the new card once."""
+        online = self.SETTINGS_FOCUS["online"]
+        settings = {"nickname": "Player", "nickname_asked": True, "online_play": False,
+                    "online_play_server": "socom.cc", "online_play_consent": "",
+                    "online_play_consent_card": 2, "online_play_ask_again": False, "local_play": True,
+                    "local_play_address": "192.168.1.20", "local_play_consent": "192.168.1.20"}
+        for view in ("online_play_card", "online_settings"):
+            run = self.next_ui_run(
+                "settings",
+                # The row of buttons is at the page's foot: focus brings it into view.
+                ("WAIT_LAID_OUT=5000",) + self.TO_SETTINGS_BUTTONS +
+                ("WAIT_MS=400", f"MOUSE_ON={online}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
+                 "MOUSE_UP", "WAIT_MS=600"),
+                settings=settings,
+            )
+            self.assertEqual(self.screens(run)[-1][0], view, run["stdout"])
+            saved = run["settings"]
+            assert isinstance(saved, dict)
+            self.assertIs(saved.get("local_play"), True)
+            self.assertEqual(saved.get("local_play_consent"), "192.168.1.20")
+            self.assertEqual(saved.get("local_play_consent_card"), 0)
+            settings = saved
 
     def test_next_ui_back_held_a_normal_click_goes_back_once(self) -> None:
         """#4758: BACK on Settings > Online and developer options sits where ONLINE AND DEVELOPER
@@ -5864,8 +7328,9 @@ class NativePlayerUiTests(unittest.TestCase):
                              self.achievements_said(run),
                              "the release on AGREE AND TURN ON is not taken as a click (#4832)")
 
-    # A window tall enough that the Online play card's buttons are on screen.
-    TALL = {"width": 1920, "height": 1080}
+    # A window tall enough that the whole of Online and developer options is on screen, on Windows too, where
+    # the page has the Discord and Achievements rows more.
+    TALL = {"width": 1920, "height": 1400}
 
     def test_next_ui_each_switch_these_tests_aim_at_works(self) -> None:
         """#4758: the tests that release a held click on a consent control would pass just as
@@ -5885,7 +7350,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "online-play-settings",
             ("WAIT_LAID_OUT=5000",) + click(focus["online_play_toggle"]) + (
                 "WAIT_VIEW=online_play_card,5000", "WAIT_LAID_OUT=5000") +
-            click(self.ONLINE_PLAY_TURN_ON) + ("WAIT_MS=300",), **self.TALL)
+            (self.FINAL_WAIT,) + click(self.ONLINE_PLAY_TURN_ON) + ("WAIT_MS=300",), **self.TALL)
         last = turned_on["frames"][-1]  # type: ignore[index]
         self.assertEqual((last["online_play"], last["online_play_consented"]), ("1", "1"))
         # At the size the held-release tests use (#4832). Cheats can sit under the fold below
@@ -5896,9 +7361,72 @@ class NativePlayerUiTests(unittest.TestCase):
                                       ("cheats", self.SETTINGS_CHEATS, to_foot)):
             with self.subTest(name):
                 run = self.next_ui_run("online-settings",
-                                       ("WAIT_LAID_OUT=5000",) + scroll + click(control),
-                                       **self.TALL)
+                                       ("WAIT_LAID_OUT=5000",) + scroll + (self.FINAL_WAIT,) +
+                                       click(control), **self.TALL)
                 self.assertEqual(run["frames"][-1][name], "1")  # type: ignore[index]
+
+    def test_a_switch_that_goes_online_waits_a_moment(self) -> None:
+        """Download cover art and Show news let Nakagawa connect with no further question, so a
+        press that turns one on counts only after the page's first second, from the mouse, a
+        finger, the keyboard or a controller. Turning one off needs no wait."""
+        def press(kind: str) -> tuple[str, ...]:
+            return ("WAIT_MS=30", f"{kind}_DOWN", "WAIT_MS=30", f"{kind}_UP")
+        rows = {"cover_art": (int(self.SETTINGS_FOCUS["cover_art"]), "download_cover_art", 4),
+                "news": (int(self.SETTINGS_NEWS), "online_news", 5)}
+        for name, (control, stored, downs) in rows.items():
+            aim, reach = (f"MOUSE_ON={control}",), self.DISCORD_ROW_DOWNS + ("KEY_DOWN",) * downs
+            answers = {"mouse": (aim, press("MOUSE")), "touch": (aim, press("TOUCH")),
+                       "keyboard": (reach, ("KEY_RETURN",)),
+                       "controller": (reach, ("PAD_SOUTH",))}
+            for device, (there, answer) in answers.items():
+                for on, wait, expected in ((False, "WAIT_MS=50", "0"), (False, self.FINAL_WAIT, "1"),
+                                           (True, "WAIT_MS=50", "0")):
+                    with self.subTest(name, device=device, on=on, wait=wait):
+                        run = self.next_ui_run(
+                            "online-settings", ("WAIT_LAID_OUT=5000", *there, wait, *answer,
+                                                "WAIT_MS=200"),
+                            settings={"schema_version": 2, stored: on, "news_area_version": 1},
+                            env_extra={} if wait == self.FINAL_WAIT else self.STILL_EARLY,
+                            **self.TALL)
+                        if device in ("keyboard", "controller"):
+                            self.assertEqual(self.focus_trail(run)[-1], str(control))
+                        self.assertEqual(run["frames"][-1][name], expected)  # type: ignore[index]
+
+    def test_a_download_button_waits_a_moment(self) -> None:
+        """Download on the Cheat database page and Download of a found update have the focus when
+        they appear, so a press counts only after their first second, from the mouse, a finger,
+        the keyboard or a controller. The build tools' question is in test_player_screens.c: it
+        asks on Windows only."""
+        def answers(control: int) -> dict[str, tuple[str, ...]]:
+            point = (f"MOUSE_ON={control}", "WAIT_MS=30")
+            return {"mouse": (*point, "MOUSE_DOWN", "WAIT_MS=30", "MOUSE_UP"),
+                    "touch": (*point, "TOUCH_DOWN", "WAIT_MS=30", "TOUCH_UP"),
+                    "keyboard": ("KEY_RETURN",), "controller": ("PAD_SOUTH",)}
+        for late in (False, True):
+            wait = (self.FINAL_WAIT,) if late else ()
+            still = {} if late else self.STILL_EARLY
+            for device, answer in answers(0x45B7).items():
+                with self.subTest("cheat database", device=device, late=late), \
+                        tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+                    run = self.next_ui_run(
+                        "online-settings",
+                        (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
+                         *wait, *answer, "WAIT_MS=600"),
+                        env_extra={**self.cheat_db_env(Path(tmp), b"synthetic\n"), **still},
+                        **self.TALL)
+                    self.assertIn(str(0x45B7), self.focus_trail(run))
+                    self.assertEqual(self.screens(run)[-1][0],
+                                     "cheat_db_confirm" if late else "cheat_db")
+            for device, answer in answers(0x4523).items():
+                with self.subTest("a found update", device=device, late=late):
+                    run, steps, requests = self.update_run(
+                        "updates", ("WAIT_MS=200", "KEY_RETURN",
+                                    f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}",
+                                    "WAIT_LAID_OUT=5000", *wait, *answer, "WAIT_MS=600"), {},
+                        env_extra=still)
+                    self.assertIn(str(0x4523), self.focus_trail(run))
+                    self.assertEqual(steps[0]["update"], "available")
+                    self.assertEqual(len(requests) > 1, late, requests)
 
     def test_mouse_on_refuses_a_control_outside_the_window(self) -> None:
         """#4832: MOUSE_ON refuses a laid-out control below the window, or behind the page's
@@ -5906,21 +7434,22 @@ class NativePlayerUiTests(unittest.TestCase):
         settings = {"text_size": 150, "reduce_motion": True}
         compact = {"width": 800, "height": 480}
         laid_out = ("WAIT_LAID_OUT=5000",)
-        cheat_db = 0x45B6  # The last row in Settings > Online and developer.
-        aim = (f"MOUSE_ON={cheat_db}", "WAIT_MS=60")
+        last_row = 0x45C2  # Check online features, in Settings > Online and developer.
+        aim = (f"MOUSE_ON={last_row}", "WAIT_MS=60")
         run = self.next_ui_run("online-settings", laid_out + aim,
                                settings=settings, expect_failure=True, timeout=60, **compact)
         self.assertIn("view=online_settings", str(run["stdout"]), run["stderr"])
-        self.assertIn(f"MOUSE_ON control={cheat_db} outside window", str(run["stderr"]))
+        self.assertIn(f"MOUSE_ON control={last_row} outside window", str(run["stderr"]))
         self.assertIn("Invalid synthetic event script", str(run["stderr"]), run["stdout"])
 
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = (10 if os.name == "nt" else 9) + len(self.DISCORD_ROW_FOCUS)
         # Inside the window, but behind the page's foot: a click there would land on the foot, as
         # it did in the Windows runs of the Cancel test below.
-        hidden = self.next_ui_run("online-settings", laid_out + (f"MOUSE_ON={self.SETTINGS_CHEATS}",),
+        behind = 0x4563  # Download cover art
+        hidden = self.next_ui_run("online-settings", laid_out + (f"MOUSE_ON={behind}",),
                                   settings={"reduce_motion": True}, expect_failure=True, timeout=60,
                                   width=1280, height=720)
-        self.assertIn(f"MOUSE_ON control={self.SETTINGS_CHEATS} scrolled out of sight",
+        self.assertIn(f"MOUSE_ON control={behind} scrolled out of sight",
                       str(hidden["stderr"]))
 
         scroll = ("KEY_DOWN", "WAIT_MS=40") * rows_below + laid_out
@@ -5973,15 +7502,15 @@ class NativePlayerUiTests(unittest.TestCase):
             }
             run = self.next_ui_run(
                 "online-settings",
-                # Cheat database is the page's last row, under the fold at 1280x720 with the
+                # Cheat database is one of the page's last rows, under the fold at 1280x720 with the
                 # Local play and Show news rows: the wheel brings it into view first.
                 ("WAIT_LAID_OUT=5000", "MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8", "WAIT_MS=200",
                  "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x45B6}", "WAIT_MS=60", "MOUSE_DOWN",
                  "WAIT_MS=60", "MOUSE_UP", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
-                 f"MOUSE_ON={0x45B7}", "WAIT_MS=60", "MOUSE_DOWN", "KEY_RETURN",
+                 f"MOUSE_ON={0x45B7}", self.FINAL_WAIT, "MOUSE_DOWN", "KEY_RETURN",
                  "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
                  f"MOUSE_ON={0x45B9}", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=600"),
-                env_extra=env,
+                env_extra=env, **self.TALL,
             )
             self.assertIn("cheat_db_confirm", [view for view, _ in self.screens(run)])
             self.assertEqual(self.screens(run)[-1][0], "cheat_db_confirm",
@@ -6003,7 +7532,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return run["shared_library_cache_exists"] is True
         control = self.next_ui_run(
             "build-cache",
-            ("WAIT_LAID_OUT=5000", f"MOUSE_ON={clear}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
+            ("WAIT_LAID_OUT=5000", f"MOUSE_ON={clear}", self.FINAL_WAIT, "MOUSE_DOWN", "WAIT_MS=60",
              "MOUSE_UP", "WAIT_MS=400"),
             downloaded_tool_payload=True, shared_library_cache=True,
         )
@@ -6115,10 +7644,10 @@ class NativePlayerUiTests(unittest.TestCase):
              "KEY_RETURN", "WAIT_MS=100",                 # the switch: the card for socom.cc
              "KEY_RETURN", "WAIT_MS=100",                 # NOT NOW: nothing changes
              "KEY_RETURN", "WAIT_MS=100",                 # the switch again
-             "KEY_LEFT", "KEY_RETURN", "WAIT_MS=100",     # TURN ON
+             "KEY_LEFT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=100",     # TURN ON
              "KEY_DOWN", "KEY_RETURN", "WAIT_MS=300",     # Server: the picker
              "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",     # its second row: that server's card
-             "KEY_LEFT", "KEY_RETURN", "WAIT_MS=100",     # TURN ON for it
+             "KEY_LEFT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=100",     # TURN ON for it
              "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",   # Port offset's editor
              "TEXT=99999", "KEY_RETURN", "WAIT_MS=100",   # five digits, above 65535: refused
              "KEY_ESCAPE", "WAIT_MS=100",
@@ -6166,7 +7695,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "online-play-servers", ("WAIT_MS=300",),
             settings={"nickname": "Player", "nickname_asked": True, "online_play": True,
                       "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
-                      "online_play_consent_card": 2})
+                      "online_play_consent_card": self.CARD_VERSION})
         self.assertIn("adhoc_list_request=https://metadata.ppsspp.org/adhoc-servers.json",
                       str(consented["stdout"]))
         # A settings file that says on without the card's answer is off: the picker asks for
@@ -6196,18 +7725,19 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(stale_frames[0]["online_play"], "0")
 
         # Focus moves Developer -> (Discord status, on Windows) -> Nickname -> Online play ->
-        # Local play -> Download cover art -> News -> Cheats.
+        # Play with PSP and PPSSPP players -> Local play -> Download cover art -> News -> Cheats.
         order = self.next_ui_run(
             "online-settings",
             ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
             ("KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50",
-             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=100"),
+             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50",
+             "KEY_DOWN", "WAIT_MS=100"),
             settings={"nickname": "Player", "nickname_asked": True},
         )
         self.assertEqual(
             self.focus_trail(order),
             [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
-             focus["online_play"], focus["local_play_toggle"], focus["cover_art"],
+             focus["online_play"], focus["cross_play"], focus["local_play_toggle"], focus["cover_art"],
              self.SETTINGS_NEWS, self.SETTINGS_CHEATS],
         )
 
@@ -6240,7 +7770,7 @@ class NativePlayerUiTests(unittest.TestCase):
         reason = "Live list unavailable: this version has no secure web connection."
         settings = {"nickname": "Player", "nickname_asked": True}
         consented = {**settings, "online_play": True, "online_play_server": "socom.cc",
-                     "online_play_consent": "socom.cc", "online_play_consent_card": 2}
+                     "online_play_consent": "socom.cc", "online_play_consent_card": self.CARD_VERSION}
         prefix = "[PLAYER_UI_TEST] page_text "
 
         def drawn(run: dict[str, object]) -> str:
@@ -6299,7 +7829,7 @@ class NativePlayerUiTests(unittest.TestCase):
         older card, nothing is asked. The status files are made up; nothing goes online."""
         on = {"nickname": "Player", "nickname_asked": True, "online_play": True,
               "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
-              "online_play_consent_card": 2}
+              "online_play_consent_card": self.CARD_VERSION}
         game = '<game name="{}" usercount="{}"><group name="R" usercount="1"><user>SECRETNICK</user></group></game>'
         others = game.format("ULUS10100", 4)
         prefix = "[PLAYER_UI_TEST] page_text "
@@ -6370,7 +7900,7 @@ class NativePlayerUiTests(unittest.TestCase):
         on: dict[str, object] = {
             "nickname": "Player", "nickname_asked": True, "online_play": True,
             "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
-            "online_play_consent_card": 2}
+            "online_play_consent_card": self.CARD_VERSION, "online_play_update_check": True}
         status = '<prometheus usercount="1"><game name="ULUS10100" usercount="4"/></prometheus>'
         with tempfile.TemporaryDirectory(prefix=".adhoc-status-", dir=ROOT) as tmp:
             (Path(tmp) / "www.socom.cc").write_text(status, encoding="utf-8")
@@ -6388,7 +7918,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
             # Read to its end, this file takes 6 steps of 1 s; PLAY comes in the first.
             run = self.next_ui_run(
-                "ready", (*self.PLAY_READY_TITLE, "KEY_RETURN", "WAIT_MS=7000"),
+                "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_PACKAGE_STATUS=OK,30000",
+                          "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=7000"),
                 post_build_ready=True, wait_background=True, settings=on,
                 env_extra={**env, "NK_UI_TEST_ADHOC_STATUS_READ_MS": "1000",
                            "NK_UI_TEST_SLOW_START_MS": "6500"})
@@ -6400,6 +7931,35 @@ class NativePlayerUiTests(unittest.TestCase):
             assert isinstance(frames, list)
             self.assertIn("1", {frame["launch_pending"] for frame in frames}, run["stdout"])
 
+    def test_next_ui_local_play_says_this_device_lost_its_hosting_address(self) -> None:
+        """#5662: a launcher started with Local play set to host at an address this device does
+        not have says so on Local play's row and on a game's page. Joining at that address, or
+        hosting without its consent, says neither, and so does a machine with no address to host
+        at, such as one with Wi-Fi off: there the address did not change."""
+        # A link-local address, so Local play takes it, from the 256 that no device may pick
+        # (RFC 3927, section 2.1), so this machine does not have it.
+        address = "169.254.0.77"
+        row = catalog_text("SETTINGS_LOCAL_PLAY_ADDRESS_GONE")
+        page = catalog_text("TITLE_LOCAL_PLAY_ADDRESS_GONE")
+        prefix = "[PLAYER_UI_TEST] page_text "
+        for name, stored, consent, gone in (("hosting", f"{address}/24", f"{address}/24", True),
+                                            ("joining", address, address, False),
+                                            ("no consent", f"{address}/24", "", False)):
+            settings = {"nickname": "Player", "nickname_asked": True, "local_play": True,
+                        "local_play_address": stored, "local_play_consent": consent}
+            for view, events, sentence in (("online-settings", ("WAIT_MS=300",), row),
+                                           ("library", self.OPEN_TITLE, page)):
+                with self.subTest(name, view=view):
+                    run = self.next_ui_run(view, events, settings=settings, width=960, height=540,
+                                           env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                    pages = [line[len(prefix):] for line in str(run["stdout"]).splitlines()
+                             if line.startswith(prefix)]
+                    self.assertTrue(pages, run["stdout"])
+                    drawn = " ".join(pages[-1].split())
+                    found = re.search(r"^\[PLAYER_UI_TEST\] hosting_addresses=(\d+)", str(run["stdout"]), re.M)
+                    assert found is not None
+                    self.assertEqual(sentence in drawn, gone and int(found[1]) > 0, drawn)
+
     def test_next_ui_online_play_list_entry_needs_its_card(self) -> None:
         """#1139, maintainer decision of 2026-11-20: PPSSPP's downloaded server list may name
         any host, and no entry connects by itself. Here the list (the UI-test transport serving
@@ -6408,7 +7968,7 @@ class NativePlayerUiTests(unittest.TestCase):
         only TURN ON on that card makes it the server."""
         on = {"nickname": "Player", "nickname_asked": True, "online_play": True,
               "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
-              "online_play_consent_card": 2}
+              "online_play_consent_card": self.CARD_VERSION}
         listed = {"servers": [{"name": "Any relay", "host": "relay-any.example.org",
                                "location": "Testland", "data_mode": "AemuPostoffice"}]}
         # Five shipped rows, the own server's, its Port offset (#5052), then the list's only row.
@@ -6421,7 +7981,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "online-play-servers", to_row + ("KEY_RETURN", "WAIT_MS=200"),
                 settings=on, env_extra=env)
             turn_on = self.next_ui_run(
-                "online-play-servers", to_row + ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=200"),
+                "online-play-servers", to_row + ("KEY_LEFT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=200"),
                 settings=on, env_extra=env)
         for run in (not_now, turn_on):
             self.assertIn("online_play_card", [view for view, _ in self.screens(run)],
@@ -6857,6 +8417,35 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(settings, dict)
                 self.assertEqual(settings.get("save_backup_keep"), expected)
 
+    def test_next_ui_settings_say_when_they_could_not_be_saved(self) -> None:
+        """#5585: a change that could not be saved looked saved. Settings says so once the
+        change fails, and after Done the library does too."""
+        warning = ("Your settings could not be saved, so your changes will be lost when Nakagawa "
+                   "closes. Free some disk space and check that your user data folder can be "
+                   "written to. Then choose Done in Settings to save them.")
+        run = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100") + self.TO_SETTINGS_BUTTONS
+            + ("KEY_LEFT", "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_MS=100"),
+            settings_unwritable=True,
+        )
+        self.assertIn(f"[PLAYER_UI_TEST] next_ui_settings_notice {warning}", str(run["stdout"]))
+        self.assertEqual(self.library_notices(run["stdout"]), [warning], run["stdout"])
+
+    def test_next_ui_settings_done_saves_what_could_not_be_saved(self) -> None:
+        """#5585: the notice says to choose Done once the settings can be saved. Done saves them,
+        and the library it goes to has no notice left."""
+        run = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "SETTINGS_WRITABLE")
+            + self.TO_SETTINGS_BUTTONS
+            + ("KEY_LEFT", "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_MS=100"),
+            settings_unwritable=True,
+        )
+        self.assertIn("[PLAYER_UI_TEST] next_ui_settings_notice Your settings could not be saved",
+                      str(run["stdout"]))
+        self.assertEqual(self.library_notices(run["stdout"]), [], run["stdout"])
+
     def test_next_ui_settings_changes_are_saved_and_done_returns(self) -> None:
         """#1302: Settings in the next UI runs the same handlers and saves each change."""
         focus = self.SETTINGS_FOCUS
@@ -6915,6 +8504,9 @@ class NativePlayerUiTests(unittest.TestCase):
     ACHIEVEMENTS_PASSWORD = str(0x45B1)
     ACHIEVEMENTS_SIGN_IN = str(0x45B2)
     ACHIEVEMENTS_SIGN_IN_CANCEL = str(0x45B3)
+    ACHIEVEMENTS_ACCOUNT = str(0x455D)
+    ACHIEVEMENTS_STAY = str(0x45C5)
+    ACHIEVEMENTS_SIGN_OUT = str(0x45C6)
 
     def achievements_said(self, run: dict[str, object]) -> list[str]:
         """The RetroAchievements status lines a run showed. Nothing turns it on in the run, nor
@@ -6942,7 +8534,7 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         to_switch = (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                      ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                     ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                     ("KEY_DOWN",) * (8 + len(self.DISCORD_ROW_FOCUS)) +
                      ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         not_now = self.next_ui_run("settings", to_switch + ("KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(not_now)
@@ -6955,9 +8547,9 @@ class NativePlayerUiTests(unittest.TestCase):
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
         self.assertEqual(
-            trail[at - 7 - len(self.DISCORD_ROW_FOCUS):at + 2],
+            trail[at - 8 - len(self.DISCORD_ROW_FOCUS):at + 2],
             [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
-             focus["online_play"], focus["local_play_toggle"], self.SETTINGS_COVER_ART,
+             focus["online_play"], focus["cross_play"], focus["local_play_toggle"], self.SETTINGS_COVER_ART,
              self.SETTINGS_NEWS, self.SETTINGS_CHEATS, self.SETTINGS_ACHIEVEMENTS,
              self.ACHIEVEMENTS_NOT_NOW],
             "the keyboard reaches the Achievements switch, and the card opens on NOT NOW")
@@ -7066,6 +8658,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(said, ["Sign in to connect."],
                          "nothing is sent, and no sign-in is even attempted")
         trail = self.focus_trail(run)
+        self.assertIn(self.ACHIEVEMENTS_USERNAME, trail)
         at = trail.index(self.ACHIEVEMENTS_USERNAME)
         self.assertEqual(trail[at + 2:at + 5],
                          [self.ACHIEVEMENTS_USERNAME, self.ACHIEVEMENTS_PASSWORD,
@@ -7098,13 +8691,25 @@ class NativePlayerUiTests(unittest.TestCase):
         """Settings, then Online and developer, then a press on the Achievements switch."""
         return (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                 ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                ("KEY_DOWN",) * (8 + len(self.DISCORD_ROW_FOCUS)) +
                 ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
 
+    def achievements_sign_in_steps(self) -> tuple[str, ...]:
+        """The Achievements switch, AGREE, then the sign-in form filled in and sent."""
+        return self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
+                             "WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000",
+                             "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+                             "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+                             "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200",
+                             "KEY_RETURN", "WAIT_MS=2000")
+
     def achievements_sign_in_from_files(self, answer: bytes | None,
-                                        final_url: str | None = None) -> dict[str, object]:
+                                        final_url: str | None = None,
+                                        then: tuple[str, ...] = (),
+                                        unlock_queue: bytes | None = None) -> dict[str, object]:
         """One run (#4760): the Achievements switch, AGREE, then the sign-in form filled in and
-        sent. The sign-in's answer is the file login2.json holding answer (no file when None);
+        sent, and the steps in then, if any, with unlock_queue as the unlocks saved before it.
+        The sign-in's answer is the file login2.json holding answer (no file when None);
         final_url, when given, is where the transport says the answer came from. The run sends
         one request, prints neither the password nor the token, and finds no token stored."""
         steps = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
@@ -7112,7 +8717,7 @@ class NativePlayerUiTests(unittest.TestCase):
                              "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
                              "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
                              "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200",
-                             "KEY_RETURN", "WAIT_MS=2000")
+                             "KEY_RETURN", "WAIT_MS=2000") + then
         with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
             folder = Path(tmp)
             if answer is not None:
@@ -7120,9 +8725,11 @@ class NativePlayerUiTests(unittest.TestCase):
             env = {"NK_UI_TEST_ACH_DIR": str(folder)}
             if final_url is not None:
                 env["NK_UI_TEST_ACH_FINAL_URL"] = final_url
-            run = self.next_ui_run("settings", steps, env_extra=env)
+            run = self.next_ui_run("settings", steps, env_extra=env, saved_unlocks=unlock_queue)
         stdout = str(run["stdout"])
         requests = re.findall(r"\[PLAYER_UI_TEST\] ach_request (.*)", stdout)
+        if unlock_queue is not None:
+            requests = [line for line in requests if self.ACH_SIGN_IN_REQUEST.fullmatch(line)]
         self.assertEqual(len(requests), 1, f"one sign-in sends one request: {requests}")
         self.assertRegex(requests[0], r"\A" + self.ACH_SIGN_IN_REQUEST.pattern + r"\Z",
                          "the sign-in's POST to the API host, only that host allowed, with the "
@@ -7199,6 +8806,44 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("[PLAYER_UI_TEST] ach_", str(refused_run["stdout"]),
                          "and nothing is sent or stored")
 
+    @staticmethod
+    def saved_unlock_queue(account: str, achievements: tuple[int, ...]) -> bytes:
+        """unlock-queue.bin (nk_achievements.c ach_queue_encode) with these unlocks of account."""
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\n" + account.encode()).hexdigest()
+        return (b"NKRAQ001" + struct.pack("<II", 2, len(achievements)) + owner.encode() +
+                b"".join(b"0123456789abcdef" * 2 + struct.pack("<IQ", number, 1_780_000_000)
+                         for number in achievements))
+
+    def test_next_ui_achievements_sign_out_asks_while_unlocks_wait(self) -> None:
+        """#5595: with unlocks not sent yet, Sign out asks first. Its focus starts on STAY SIGNED
+        IN; that and Esc keep the account and the unlocks, and only the question's SIGN OUT
+        discards them. With nothing waiting, one press signs out.
+
+        Failing before: one press signed out and discarded them."""
+        to_account = (*(("KEY_DOWN", "WAIT_MS=40") * (8 + len(self.DISCORD_ROW_FOCUS))),
+                      "WAIT_MS=100")
+        press = ("KEY_RETURN", "WAIT_MS=200")
+        signed_in = ["Sign in to connect.", "Signing in.", "Signed in."]
+        run = self.achievements_sign_in_from_files(
+            self.ACH_LOGIN_OK, unlock_queue=self.saved_unlock_queue("player_one", (11, 12)),
+            then=(*to_account, *press, *press, *press, "KEY_ESCAPE", "WAIT_MS=200",
+                  *press, "KEY_RIGHT", "WAIT_MS=100", *press))
+        trail = self.focus_trail(run)
+        at = trail.index(self.ACHIEVEMENTS_STAY) - 1
+        self.assertEqual(
+            trail[at:],
+            [self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY,
+             self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY,
+             self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY, self.ACHIEVEMENTS_SIGN_OUT,
+             self.ACHIEVEMENTS_ACCOUNT],
+            "STAY SIGNED IN, then Esc, go back to the account's row; the third time SIGN OUT")
+        self.assertEqual(self.achievements_statuses(run),
+                         [*signed_in, "Signed out. 2 unsent unlocks were discarded."])
+
+        plain = self.achievements_sign_in_from_files(self.ACH_LOGIN_OK, then=(*to_account, *press))
+        self.assertNotIn(self.ACHIEVEMENTS_STAY, self.focus_trail(plain))
+        self.assertEqual(self.achievements_statuses(plain), [*signed_in, "Signed out."])
+
     def test_next_ui_achievements_cancel_ends_only_the_forms_own_sign_in(self) -> None:
         """#5920: leaving the sign-in form while the automatic sign-in with the stored token is
         on its way leaves that one alone; leaving it after its own SIGN IN ends that one, and
@@ -7219,7 +8864,7 @@ class NativePlayerUiTests(unittest.TestCase):
             stored = self.next_ui_run(
                 "settings",
                 (*agree, "WAIT_VIEW=online_settings,5000", "WAIT_LAID_OUT=5000",
-                 *(("KEY_DOWN", "WAIT_MS=40") * (8 + len(self.DISCORD_ROW_FOCUS))), "KEY_RETURN",
+                 f"KEY_DOWN_TO={self.SETTINGS_ACHIEVEMENTS_ACCOUNT},14", "KEY_RETURN",
                  "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
                 env_extra={**env, "NK_UI_TEST_ACH_STORED_TOKEN": self.ACH_TOKEN}, **self.TALL)
             own = self.next_ui_run("settings", (*agree, *fill, *leave), env_extra=env, **self.TALL)
@@ -7255,8 +8900,10 @@ class NativePlayerUiTests(unittest.TestCase):
                       "WAIT_MS=100", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     # Tab follows declaration order at every text size. Before an Ace package is found,
-    # SAVES, CHEATS and BACK precede Play mode. With Ace, those three and Build for Android
-    # (#4915) come between Play mode and Enhanced options on a ready title.
+    # SAVES, CHEATS and BACK precede Play mode: four Tabs from PLAY. With Ace, those three and
+    # Build for Android (#4915) come between Play mode and Enhanced options on a ready title.
+    # The FONTS card, which a game in Authentic shows while PSP fonts are missing, adds two stops
+    # after BACK: Get fonts and Hide.
     TITLE_TO_PLAY_MODE = ("KEY_TAB", "WAIT_MS=80") * 4
     ACE_TO_OPTIONS = ("KEY_TAB", "WAIT_MS=80") * 5
     # The packaged TEST00006's page with Ace chosen on it, so its 60 FPS game-logic package is
@@ -7306,6 +8953,43 @@ class NativePlayerUiTests(unittest.TestCase):
                                   settings={"achievements_enabled": True, "cheats": True})
         said = self.achievements_lines(online, "settings")
         self.assertTrue(said and said[-1] == self.ACHIEVEMENTS_CHEATS_REASON, said)
+
+    def test_next_ui_achievements_reason_of_one_start_goes_with_it(self) -> None:
+        """#5729: signed in, a game that earns nothing with cheats on or with its 60 FPS game logic
+        is started and never comes up. Its reason is said meanwhile, and the account's line is back
+        after it. Failing before: the reason stayed on the row in Settings with no game running.
+        The reason of a game loaded elsewhere takes the same way (test_player_state.c)."""
+        steps = ("WAIT_MS=300", "KEY_F1", "WAIT_VIEW=settings,5000",
+                 *self.achievements_switch_steps(), "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
+                 "WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                 "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN",
+                 "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN",
+                 "WAIT_MS=200", "KEY_RETURN", "WAIT_VIEW=online_settings,10000",
+                 "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
+                 "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",  # TEST00006's page
+                 "KEY_RETURN", "WAIT_VIEW=error,10000", "WAIT_MS=200",
+                 "KEY_ESCAPE", "WAIT_VIEW=library,5000", "KEY_F1", "WAIT_VIEW=settings,5000",
+                 *self.TO_ONLINE_PAGE, "WAIT_VIEW=online_settings,5000", "WAIT_MS=200")
+        cases: dict[str, dict[str, object]] = {
+            self.ACHIEVEMENTS_CHEATS_REASON: {"settings": {"cheats": True}},
+            self.ACHIEVEMENTS_TIMING_REASON: {
+                "ace_ready": True, "settings": {"title_play": {"TEST00006": {"mode": "ace"}}},
+                "enhancement_packages": {"TEST00006": "display-smoke-v1"}},
+        }
+        for reason, options in cases.items():
+            with self.subTest(reason=reason), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                run = self.next_ui_run("ready", steps, post_build_ready=True, wait_background=True,
+                                       env_extra={"NK_UI_TEST_ACH_DIR": tmp}, **options)
+                self.assertEqual(self.achievements_statuses(run),
+                                 ["Sign in to connect.", "Signing in.", "Signed in.", reason, "Signed in."])
+                row = self.achievements_lines(run, "settings")
+                # Settings says that cheats are on for as long as they are.
+                cheats = reason == self.ACHIEVEMENTS_CHEATS_REASON
+                self.assertEqual(row[-1], reason if cheats else "Signed in.", row)
+                if not cheats:
+                    self.assertNotIn(reason, row)
 
     def test_next_ui_achievements_say_they_do_not_work_in_hot_shots_tennis_yet(self) -> None:
         """#5659: its title file loads the game at address 0, where a RetroAchievements condition
@@ -7431,6 +9115,39 @@ class NativePlayerUiTests(unittest.TestCase):
                 str(run["stdout"]), re.M):
             rows[name] = (int(label_cut), int(sentence_cut))
         return rows
+
+    # Windows of the Online and developer page at 100 % text; at the first three Discord status's
+    # sentence was whole beside the bare name "Online play" (#5833).
+    ONLINE_PAGE_WINDOWS = ((1280, 720), (1280, 800), (1920, 1080), (1366, 705), (960, 540))
+
+    def test_next_ui_online_page_cuts_no_sentence_beside_the_experimental_name(self) -> None:
+        """#5833: with every row a Windows build offers and each switch Off, the longer name
+        "Online play (Experimental)" cuts no row's sentence at 100% text, in the shipped font.
+        Failing before: Discord status lost the end of "Nakagawa itself connects to nothing."."""
+        for width, height in self.ONLINE_PAGE_WINDOWS:
+            with self.subTest(window=f"{width}x{height}"):
+                run = self.next_ui_run("settings", self.TO_ONLINE_PAGE + ("WAIT_MS=200",),
+                                       width=width, height=height,
+                                       env_extra={"NK_UI_TEST_ONLINE_ROWS_ALL": "1"})
+                rows = self.wizard_rows(run)
+                for name in ("Discord status", "Online play (Experimental)", "Achievements"):
+                    self.assertIn(name, rows)
+                self.assertEqual([name for name, cut in rows.items() if cut != (0, 0)], [],
+                                 "no row on the page is cut short")
+
+    def test_next_ui_online_page_offers_cover_art_only_with_a_transport(self) -> None:
+        """#5663: the page shows Download cover art as the app's own answer says: with a
+        transport; without one, only while it is stored On."""
+        for no_transport, stored, shown in ((False, False, True), (True, False, False),
+                                            (True, True, True)):
+            with self.subTest(no_transport=no_transport, stored=stored):
+                run = self.next_ui_run(
+                    "settings", self.TO_ONLINE_PAGE + ("WAIT_MS=200",),
+                    settings={"download_cover_art": stored},
+                    env_extra={"NK_UI_TEST_COVER_ART_NO_TRANSPORT": "1"} if no_transport else None)
+                rows = self.wizard_rows(run)
+                self.assertIn("Show news", rows)
+                self.assertEqual("Download cover art" in rows, shown, rows)
 
     def test_next_ui_achievements_rows_and_list_show_whole(self) -> None:
         """#1316: at 960x540 with 150% text and at 1280x720 with 100%, the Achievements switch
@@ -8132,7 +9849,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # Settings > Enhanced as the page shows it: each tab's name on the strip and the parts on
     # it from the top (PlayerEnhancedPart numbers), with each part's settings key.
     ENHANCED_GROUPS = (
-        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1)),
+        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1, 24, 25)),
         ("Motion", (5,)),
         ("Sound", (6, 18)),
         ("Controls", (10,)),
@@ -8143,7 +9860,10 @@ class NativePlayerUiTests(unittest.TestCase):
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
-                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape", "ffspeed")
+                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape", "ffspeed",
+                          "glyphs", "movie")
+    # Shown only while Widescreen is on (test_next_ui_enhanced_wide_picture_shape_row_only_when_wide_on).
+    ENHANCED_HIDDEN_PARTS = (22,)
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
     def test_next_ui_enhanced_preset_edit_uses_the_displayed_value(self) -> None:
@@ -8209,7 +9929,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(
             layouts[-1]["groups"].split(";"),
             [
-                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text",
+                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text,glyphs,movie",
                 "Motion:smooth",
                 "Sound:sas,peak",
                 "Controls:stick",
@@ -8226,8 +9946,9 @@ class NativePlayerUiTests(unittest.TestCase):
         flattened = [part for _, parts in self.ENHANCED_GROUPS for part in parts]
         self.assertEqual(len(flattened), len(set(flattened)), "a part is assigned once")
         # Picture shape is on the page only while Widescreen is on (the test below).
-        self.assertEqual(set(flattened) | {self.ENHANCED_PART_KEYS.index("wideshape")},
-                         set(range(len(self.ENHANCED_PART_KEYS))), "the table covers every part")
+        self.assertEqual(set(flattened),
+                         set(range(len(self.ENHANCED_PART_KEYS))) - set(self.ENHANCED_HIDDEN_PARTS),
+                         "the table covers every part")
         pages = self.enhanced_pages(run)
         self.assertTrue(pages, run["stdout"])
         self.assertEqual([key for key in pages[-1] if key in self.ENHANCED_PART_KEYS],
@@ -8319,7 +10040,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "enhanced": {
                 "default": "enhanced", "af": "16", "wide": "off", "wideshape": "adaptive", "upscale": "off",
                 "texpack": "off", "twin": "off", "ssaa": "off", "mips": "off",
-                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
+                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off", "glyphs": "off",
+                "movie": "off",
                 "smooth": "off",
                 "sas": "off", "peak": "off", "stick": "off", "tess": "off",
                 "cull": "off", "load": "off", "pad": "off", "shadow": "off", "ffspeed": "3",
@@ -8841,7 +10563,7 @@ class NativePlayerUiTests(unittest.TestCase):
         removal = self.next_ui_run(
             "settings",
             ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS + to_removal +
-            ("WAIT_MS=1", "KEY_RIGHT", "KEY_RETURN"),
+            ("WAIT_MS=1", "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=200"),
             downloaded_tool_payload=True,
         )
         # #4456 review: the removal returns to build tools and cache, whose notice says so
@@ -8892,9 +10614,10 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_build_cache_sizes_follow_their_folders_and_actions(self) -> None:
         """#4313: settings measures nested files at the same roots the actions use."""
         run = self.next_ui_run(
-            "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=400",
-                            "KEY_TAB", "KEY_RETURN", "WAIT_VIEW=confirm_remove_tools,5000",
-                            "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
+            "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+                            "WAIT_MS=400", "KEY_TAB", "KEY_RETURN",
+                            "WAIT_VIEW=confirm_remove_tools,5000", "KEY_RIGHT", self.FINAL_WAIT,
+                            "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
                             "WAIT_MS=400"),
             shared_cache={"one/a": bytes(1024), "two/b": bytes(1025)},
             downloaded_tool_payload=True, cover_cache={"cover.png": bytes(4096)})
@@ -8940,6 +10663,66 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("=unknown", stdout)
         self.assertIn("next_ui_build_cache shared=0 KB|tools=1 KB|covers=0 KB", stdout)
 
+    @staticmethod
+    def verified_cover_disc(scratch: Path) -> tuple[bytes, str, bytes, Path, str]:
+        """A synthetic disc image with an ICON0.PNG, its SHA-1, a 2x2 cover PNG, the folder that
+        stands for the cover server and holds that cover, and a disc list that names the disc."""
+        iso_path = scratch / "verified-art.iso"
+        create_test_iso_with_executables(
+            iso_path, build_plain_mips_elf(), disc_id="TEST00043",
+            title="Synthetic Cover Disc",
+        )
+        icon = png_pixel(50, 190, 120)
+        sector_size = 2048
+        iso_bytes = bytearray(iso_path.read_bytes())
+
+        def _both32(val: int) -> bytes:
+            return struct.pack("<I", val) + struct.pack(">I", val)
+
+        def _iso_rec(name: bytes, lba: int, size: int, is_dir: bool) -> bytes:
+            rec = bytearray(33 + len(name) + ((33 + len(name)) & 1))
+            rec[0] = len(rec)
+            rec[2:10] = _both32(lba)
+            rec[10:18] = _both32(size)
+            rec[25] = 2 if is_dir else 0
+            rec[28] = 1
+            rec[31] = 1
+            rec[32] = len(name)
+            rec[33 : 33 + len(name)] = name
+            return bytes(rec)
+
+        # Append ICON0.PNG to PSP_GAME directory (LBA 34) using free sector 40.
+        game_off = 34 * sector_size
+        used = 0
+        while used < sector_size and iso_bytes[game_off + used] != 0:
+            used += iso_bytes[game_off + used]
+        icon_rec = _iso_rec(b"ICON0.PNG;1", 40, len(icon), False)
+        iso_bytes[game_off + used : game_off + used + len(icon_rec)] = icon_rec
+        iso_bytes[40 * sector_size : 40 * sector_size + len(icon)] = icon
+        iso = bytes(iso_bytes)
+
+        sha1 = hashlib.sha1(iso).hexdigest()
+        crc = f"{zlib.crc32(iso):08x}"
+        cover_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+            + png_chunk(b"IDAT", zlib.compress((b"\x00" + bytes((12, 34, 56, 255)) * 2) * 2))
+            + png_chunk(b"IEND", b"")
+        )
+        cover_dir = scratch / "libretro-server"
+        cover_dir.mkdir()
+        (cover_dir / "Synthetic _ Cover_ _ Title_ (USA).png").write_bytes(cover_png)
+
+        disc_list = (
+            "<?xml version=\"1.0\"?>\n<datafile>\n"
+            "<header><name>Synthetic</name><version>1</version></header>\n"
+            "<game name=\"Synthetic &amp; Cover: / Title? (USA)\">\n"
+            "<serial>TEST-00043</serial>\n"
+            f"<rom name=\"verified.iso\" size=\"{len(iso)}\" crc=\"{crc}\" sha1=\"{sha1}\"/>\n"
+            "</game>\n</datafile>\n"
+        )
+        return iso, sha1, cover_png, cover_dir, disc_list
+
     def test_next_ui_cover_art_opt_in_and_refresh(self) -> None:
         """#2632: cover art download is off by default, opt-in via Settings > Online and
         developer (naming thumbnails.libretro.com), matched by exact Redump name with
@@ -8947,60 +10730,7 @@ class NativePlayerUiTests(unittest.TestCase):
         under Build tools and cache."""
         with tempfile.TemporaryDirectory(prefix=".cover-art-", dir=ROOT) as tmp:
             scratch = Path(tmp)
-            iso_path = scratch / "verified-art.iso"
-            create_test_iso_with_executables(
-                iso_path, build_plain_mips_elf(), disc_id="TEST00043",
-                title="Synthetic Cover Disc",
-            )
-            icon = png_pixel(50, 190, 120)
-            sector_size = 2048
-            iso_bytes = bytearray(iso_path.read_bytes())
-
-            def _both32(val: int) -> bytes:
-                return struct.pack("<I", val) + struct.pack(">I", val)
-
-            def _iso_rec(name: bytes, lba: int, size: int, is_dir: bool) -> bytes:
-                rec = bytearray(33 + len(name) + ((33 + len(name)) & 1))
-                rec[0] = len(rec)
-                rec[2:10] = _both32(lba)
-                rec[10:18] = _both32(size)
-                rec[25] = 2 if is_dir else 0
-                rec[28] = 1
-                rec[31] = 1
-                rec[32] = len(name)
-                rec[33 : 33 + len(name)] = name
-                return bytes(rec)
-
-            # Append ICON0.PNG to PSP_GAME directory (LBA 34) using free sector 40.
-            game_off = 34 * sector_size
-            used = 0
-            while used < sector_size and iso_bytes[game_off + used] != 0:
-                used += iso_bytes[game_off + used]
-            icon_rec = _iso_rec(b"ICON0.PNG;1", 40, len(icon), False)
-            iso_bytes[game_off + used : game_off + used + len(icon_rec)] = icon_rec
-            iso_bytes[40 * sector_size : 40 * sector_size + len(icon)] = icon
-            iso = bytes(iso_bytes)
-
-            sha1 = hashlib.sha1(iso).hexdigest()
-            crc = f"{zlib.crc32(iso):08x}"
-            cover_png = (
-                b"\x89PNG\r\n\x1a\n"
-                + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
-                + png_chunk(b"IDAT", zlib.compress((b"\x00" + bytes((12, 34, 56, 255)) * 2) * 2))
-                + png_chunk(b"IEND", b"")
-            )
-            cover_dir = scratch / "libretro-server"
-            cover_dir.mkdir()
-            (cover_dir / "Synthetic _ Cover_ _ Title_ (USA).png").write_bytes(cover_png)
-
-            disc_list = (
-                "<?xml version=\"1.0\"?>\n<datafile>\n"
-                "<header><name>Synthetic</name><version>1</version></header>\n"
-                "<game name=\"Synthetic &amp; Cover: / Title? (USA)\">\n"
-                "<serial>TEST-00043</serial>\n"
-                f"<rom name=\"verified.iso\" size=\"{len(iso)}\" crc=\"{crc}\" sha1=\"{sha1}\"/>\n"
-                "</game>\n</datafile>\n"
-            )
+            iso, sha1, cover_png, cover_dir, disc_list = self.verified_cover_disc(scratch)
 
             # 1. Off by default: toggling nothing keeps download_cover_art == False and fetches nothing.
             add_events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
@@ -9021,12 +10751,12 @@ class NativePlayerUiTests(unittest.TestCase):
 
             # 2. Opt-in switch on Online and developer persists download_cover_art == True
             #    (Developer -> Discord status on Windows -> Nickname -> Online play ->
-            #    Local play -> Download cover art).
+            #    Play with PSP and PPSSPP players -> Local play -> Download cover art).
             opt_in = self.next_ui_run(
                 "online-settings",
                 ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
-                ("KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=200",
-                 "KEY_ESCAPE", "WAIT_MS=100"),
+                ("KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", self.FINAL_WAIT, "KEY_RETURN",
+                 "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
             )
             self.assertIn(self.SETTINGS_FOCUS["cover_art"], self.focus_trail(opt_in))
             saved = opt_in["settings"]
@@ -9058,7 +10788,7 @@ class NativePlayerUiTests(unittest.TestCase):
             )
 
             # 4. Cached cover art loads from disk without a second download, and Build tools
-            #    and cache shows non-zero size + Refresh cover art clears it.
+            #    and cache shows its size; Refresh cover art puts a newer one in its place.
             offline_hit = self.next_ui_run(
                 "library", add_events, drop_bytes=("source-owned.iso", iso),
                 disc_list=disc_list, settings={"download_cover_art": True},
@@ -9068,6 +10798,23 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertNotIn("cover_art_request=", str(offline_hit["stdout"]))
             self.assertIn("[PLAYER_UI_TEST] next_ui_cover_art index=2 width=2 height=2",
                           str(offline_hit["stdout"]))
+
+            # #5663: On in a build with no transport, or on Linux with no libcurl to use, nothing is
+            # requested: a disc with no cached cover settles on its icon, one with a cached cover
+            # still shows it.
+            for missing, cached in itertools.product(("TRANSPORT", "CLIENT"), (False, True)):
+                with self.subTest(missing=missing, cached=cached):
+                    no_transport = self.next_ui_run(
+                        "library", add_events, drop_bytes=("source-owned.iso", iso),
+                        disc_list=disc_list, settings={"download_cover_art": True},
+                        cover_cache={f"{sha1}.png": cover_png} if cached else None,
+                        env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir),
+                                   f"NK_UI_TEST_COVER_ART_NO_{missing}": "1"},
+                    )
+                    out = str(no_transport["stdout"])
+                    self.assertNotIn("cover_art_request=", out)
+                    self.assertIn("[PLAYER_UI_TEST] next_ui_disc_icon index=2 width=1 height=1", out)
+                    self.assertEqual("next_ui_cover_art index=2" in out, cached, out)
 
             # Performance mode (#5339) downloads nothing and still shows a cover already here.
             for cache in ({}, {f"{sha1}.png": cover_png}):
@@ -9082,23 +10829,32 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertNotIn("cover_art_request=", held_stdout)
                     self.assertEqual("next_ui_cover_art index=2" in held_stdout, bool(cache))
 
-            clear_run = self.next_ui_run(
-                "build-cache",
-                ("WAIT_MS=100", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
-                 "WAIT_MS=200"),
-                settings={"download_cover_art": True},
-                cover_cache={f"{sha1}.png": cover_png},
-            )
-            clear_stdout = str(clear_run["stdout"])
-            self.assertIn(
-                "[PLAYER_UI_TEST] next_ui_cover_cache size=0 KB|notice=Cover art cache cleared. Covers for every verified disc download again now.",
-                clear_stdout,
-            )
-            self.assertFalse(any(p.startswith("cache/cover-art/")
-                                 for p in clear_run["data_folder_files"]))
-
-            # Stay on Build tools and cache while the verified cover downloads again.
+            # Refresh on Build tools and cache: the old cover is shown until the new one is there,
+            # and the library then shows the new one.
+            old_png = png_pixel(1, 2, 3)
             refill = self.next_ui_run(
+                "library", (*add_events, "KEY_S",
+                            "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+                            *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
+                            "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
+                            "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                            "WAIT_MS=1000", "KEY_ESCAPE", "WAIT_VIEW=settings,5000",
+                            "WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "WAIT_MS=800"),
+                drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
+                settings={"download_cover_art": True},
+                cover_cache={f"{sha1}.png": old_png, f"{sha1}.png.sha256":
+                             hashlib.sha256(old_png).hexdigest().encode("ascii")},
+                env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)})
+            self.assertIn("cover_art_request=", str(refill["stdout"]))
+            self.assertIn("|notice=1 cover updated.|", str(refill["stdout"]))
+            self.assertNotIn("next_ui_cover_cache size=0 KB", str(refill["stdout"]))
+            shown = re.findall(r"next_ui_cover_art index=2 width=(\d)", str(refill["stdout"]))
+            self.assertEqual((shown[0], shown[-1]), ("1", "2"), shown)
+
+            # A server that takes the request and never answers (#5665): Refresh ends the first
+            # request at once, and closing the player ends the one that followed it. Before, both
+            # ran on until the transport gave up, 45 seconds here.
+            stalled = str(self.next_ui_run(
                 "library", (*add_events, "KEY_S",
                             "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
                             *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
@@ -9106,12 +10862,11 @@ class NativePlayerUiTests(unittest.TestCase):
                             "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                             "WAIT_MS=1000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
-                settings={"download_cover_art": True}, cover_cache={f"{sha1}.png": cover_png},
-                env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)})
-            sizes = re.findall(r"next_ui_cover_cache size=([^|]+)", str(refill["stdout"]))
-            self.assertIn("0 KB", sizes, self.screens(refill))
-            self.assertIn("1 KB", sizes[sizes.index("0 KB") + 1:])
-            self.assertEqual(self.screens(refill)[-1][0], "build_cache")
+                settings={"download_cover_art": True},
+                env_extra={"NK_UI_TEST_COVER_ART_STALL": "1"})["stdout"])
+            self.assertEqual(stalled.count("[PLAYER_UI_TEST] cover_art_request="), 2, stalled)
+            self.assertEqual(stalled.count("[PLAYER_UI_TEST] cover_art_stall=canceled"), 2, stalled)
+            self.assertNotIn("cover_art_stall=timed_out", stalled)
 
             # 5. Unmatched / unverified disc keeps ICON0 even with Download cover art on.
             other_iso = iso[:-1] + bytes([iso[-1] ^ 1])
@@ -9125,6 +10880,578 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertNotIn("next_ui_cover_art ", unmatched_out)
             self.assertIn("next_ui_disc_icon index=2 width=1 height=1", unmatched_out)
 
+    def test_next_ui_demo_page_shows_no_removed_games_cover(self) -> None:
+        """#5911: a removed game's place in the list goes to the first demo, whose page asks for
+        no disc art of its own. Failing before: it showed the removed game's box art."""
+        with tempfile.TemporaryDirectory(prefix=".cover-demo-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            iso_path = scratch / "cover.iso"
+            create_test_iso_with_executables(
+                iso_path, build_plain_mips_elf(), disc_id="TEST00043", title="Synthetic Cover Disc")
+            iso = iso_path.read_bytes()
+            sha1 = hashlib.sha1(iso).hexdigest()
+            disc_list = (
+                "<?xml version=\"1.0\"?>\n<datafile>\n"
+                "<header><name>Synthetic</name><version>1</version></header>\n"
+                "<game name=\"Synthetic Cover (USA)\">\n<serial>TEST-00043</serial>\n"
+                f"<rom name=\"cover.iso\" size=\"{len(iso)}\" crc=\"{zlib.crc32(iso):08x}\" "
+                f"sha1=\"{sha1}\"/>\n</game>\n</datafile>\n"
+            )
+            # Demos are found beside the executable, so this run has its own copy of it.
+            exe = scratch / PLAYER_EXE.name
+            shutil.copy2(PLAYER_EXE, exe)
+            for dll in PLAYER_EXE.parent.glob("*.dll"):
+                shutil.copy2(dll, scratch / dll.name)
+            demos = scratch / "demos"
+            (demos / "images").mkdir(parents=True)
+            source = b"synthetic demo executable"
+            for disc_id, title_id in (("TEST00007", "showcase-scene-v1"),
+                                      ("TEST00008", "showcase-breakout-v1")):
+                synthetic_art_iso(demos / "images" / f"{disc_id}.iso", source_executable=source)
+                synthetic_ready_package(demos, source, disc_id=disc_id, title_id=title_id)
+            with mock.patch.object(sys.modules[__name__], "PLAYER_EXE", exe):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
+                     "KEY_RETURN", "WAIT_MS=1500", "KEY_RETURN", "WAIT_MS=800",
+                     *("KEY_DOWN", "WAIT_MS=80") * 4, "KEY_RIGHT", "WAIT_MS=80", "KEY_RETURN", "WAIT_MS=200",
+                     "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400",
+                     "KEY_DOWN", "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"),
+                    drop_bytes=("cover.iso", iso), disc_list=disc_list,
+                    settings={"download_cover_art": True}, cover_cache={f"{sha1}.png": png_pixel(9, 9, 9)},
+                )
+            pages = re.findall(r"next_ui_title_page disc=(\S+) cover=(\d) index=(\d+)",
+                               str(run["stdout"]))
+            shown = [page for page in pages if page[0] == "TEST00043" and page[1] == "1"]
+            self.assertTrue(shown, run["stdout"])
+            demo = [page for page in pages if page[2] == shown[-1][2] and page[0] != "TEST00043"]
+            self.assertTrue(demo, f"no demo opened in the removed game's place: {pages}")
+            self.assertEqual({page[1] for page in demo}, {"0"}, pages)
+
+    def test_next_ui_cover_art_refresh_keeps_what_it_cannot_replace(self) -> None:
+        """Refresh cover art with no connection, with one failing of three, with damaged answers
+        and with a picture of the person's own: no cover is lost, and the page says how it went.
+        Failing before: the press deleted every picture first, and the page never said that
+        nothing came back."""
+        sha1s = tuple(character * 40 for character in "abc")
+        names = tuple(f"{sha1}.png" for sha1 in sha1s)
+        old = {name: png_pixel(index, 1, 1) for index, name in enumerate(names)}
+        new = {name: png_pixel(index, 2, 2) for index, name in enumerate(names)}
+        records = {f"{name}.sha256": hashlib.sha256(data).hexdigest().encode("ascii")
+                   for name, data in old.items()}
+        disc_list = ("<?xml version=\"1.0\"?>\n<datafile>\n"
+                     "<header><name>Synthetic</name><version>1</version></header>\n" + "".join(
+                         f"<game name=\"Cover {index}\"><rom name=\"{index}.iso\" size=\"2048\" "
+                         f"crc=\"{index:08x}\" sha1=\"{sha1}\"/></game>\n"
+                         for index, sha1 in enumerate(sha1s)) + "</datafile>\n")
+        own = png_pixel(200, 100, 50)
+        refresh = ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                   "WAIT_MS=1200")
+
+        def run(server: Path | None, covers: dict[str, bytes]) -> tuple[dict[str, bytes], str]:
+            env = {"NK_UI_TEST_COVER_ART_DIR": str(server)} if server else {}
+            result = self.next_ui_run(
+                "build-cache", refresh, library_titles=3, library_verified_sha1s=sha1s,
+                disc_list=disc_list, settings={"download_cover_art": True}, env_extra=env,
+                cover_cache={**records, **covers})
+            stdout = str(result["stdout"])
+            self.assertEqual(stdout.count("cover_art_request="), 3, stdout)
+            files = result["cover_files"]
+            assert isinstance(files, dict)
+            return {name: files.get(name, b"") for name in names}, stdout
+
+        def server(folder: str, answers: dict[int, bytes | None]) -> Path:
+            """None: the connection fails for that one; a disc left out is a 404."""
+            path = Path(tmp) / folder
+            path.mkdir()
+            for index, answer in answers.items():
+                name = f"Cover {index}.png"
+                (path / (name if answer is not None else f"{name}.down")).write_bytes(answer or b"")
+            return path
+
+        first, second, third = (new[name] for name in names)
+        with tempfile.TemporaryDirectory(prefix=".cover-refresh-", dir=ROOT) as tmp:
+            damaged = first[:45] + bytes([first[45] ^ 1]) + first[46:]
+            cases: tuple[tuple[str, Path | None, dict[str, bytes], dict[str, bytes], str], ...] = (
+                ("no connection", None, old, old,
+                 "Couldn't download covers. Nothing was removed. Check your internet "
+                 "connection, then try again."),
+                ("one of three fails", server("one", {0: first, 1: None, 2: third}), old,
+                 {**new, names[1]: old[names[1]]},
+                 "2 covers updated. 1 couldn't be downloaded. Try again later."),
+                ("the source has none any more", server("gone", {0: first}), old,
+                 {**old, names[0]: first}, "1 cover updated."),
+                ("damaged answers", server("damaged", {
+                    0: b"<html>Too many requests</html>", 1: second[:40], 2: damaged}), old, old,
+                 "Couldn't download covers. Nothing was removed. Try again later."),
+                ("the person's own picture", server("own", {0: first, 1: second, 2: third}),
+                 {**old, names[2]: own}, {**new, names[2]: own}, "2 covers updated."),
+            )
+            for name, folder, before, after, notice in cases:
+                with self.subTest(name):
+                    kept, stdout = run(folder, before)
+                    self.assertEqual(kept, after)
+                    self.assertIn(f"|notice={notice}|", stdout)
+
+    def test_next_ui_cover_art_refresh_asks_for_nothing_in_performance_mode(self) -> None:
+        """Performance mode (#5339) downloads no covers, so Refresh cover art asks for none, keeps
+        the cover that is there and says what to turn off. Failing before, with Refresh and
+        Performance mode only joined: the press asked for nothing and said "No new covers
+        found."."""
+        sha1 = "a" * 40
+        old = png_pixel(0, 1, 1)
+        disc_list = ("<?xml version=\"1.0\"?>\n<datafile>\n"
+                     "<header><name>Synthetic</name><version>1</version></header>\n"
+                     "<game name=\"Cover 0\"><rom name=\"0.iso\" size=\"2048\" "
+                     f"crc=\"00000000\" sha1=\"{sha1}\"/></game>\n</datafile>\n")
+        with tempfile.TemporaryDirectory(prefix=".cover-held-", dir=ROOT) as tmp:
+            (Path(tmp) / "Cover 0.png").write_bytes(png_pixel(0, 2, 2))
+            result = self.next_ui_run(
+                "build-cache",
+                ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                 "WAIT_MS=1200"),
+                library_titles=3, library_verified_sha1s=(sha1,), disc_list=disc_list,
+                settings={"download_cover_art": True, "performance_mode": True},
+                env_extra={"NK_UI_TEST_COVER_ART_DIR": tmp},
+                cover_cache={f"{sha1}.png": old, f"{sha1}.png.sha256":
+                             hashlib.sha256(old).hexdigest().encode("ascii")})
+        stdout = str(result["stdout"])
+        self.assertNotIn("cover_art_request=", stdout)
+        self.assertIn("|notice=Performance mode keeps this off. Your choice comes back when you turn it off.|", stdout)
+        files = result["cover_files"]
+        assert isinstance(files, dict)
+        self.assertEqual(files.get(f"{sha1}.png"), old)
+
+    def test_next_ui_cover_art_switch_asks_whether_covers_can_download(self) -> None:
+        """#5663: Linux always has a transport, so only libcurl says whether covers can download.
+        Without one the page doesn't offer Download cover art; stored On, the row stays so it can
+        be turned off. Failing before: the row was offered and nothing ever downloaded."""
+        for missing in (None, "TRANSPORT", "CLIENT"):
+            env = {f"NK_UI_TEST_COVER_ART_NO_{missing}": "1"} if missing else {}
+            for stored in (False, True):
+                with self.subTest(missing=missing, stored=stored):
+                    page = self.next_ui_run(
+                        "online-settings", ("WAIT_MS=200",),
+                        settings={"download_cover_art": stored}, env_extra=env)
+                    names = self.wizard_rows(page)
+                    self.assertIn("Local play", names)
+                    self.assertEqual("Download cover art" in names, stored or not missing, names)
+
+    def test_next_ui_cover_art_failed_download_keeps_what_the_page_shows(self) -> None:
+        """#4757: a cover download that fails (no connection, an answer cut short, a web page in
+        the picture's place, an answer over the limit, bytes from another host) says nothing on
+        the page: the game keeps its disc's own picture, no error card opens, the cover is asked
+        for once, and the cover another game already has stays, on the disk and on its page."""
+        with tempfile.TemporaryDirectory(prefix=".cover-art-", dir=ROOT) as tmp:
+            iso, sha1, cover_png, cover_dir, disc_list = self.verified_cover_disc(Path(tmp))
+            kept_sha1 = "ab" * 20
+            for failure in ("", "unreachable", "cut", "wrong-content", "too-large", "other-host"):
+                with self.subTest(failure=failure or "none"):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
+                         "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1500", "KEY_RETURN", "WAIT_MS=500"),
+                        library_titles=1,
+                        library_first_fields={"content_sha1": kept_sha1,
+                                              "content_crc32": "00000000",
+                                              "disc_verification": "VERIFIED_RETAIL"},
+                        drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
+                        settings={"download_cover_art": True},
+                        cover_cache={f"{kept_sha1}.png": cover_png},
+                        env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir),
+                                   "NK_UI_TEST_HTTP_FAILURE": failure},
+                    )
+                    stdout = str(run["stdout"])
+                    self.assertEqual(stdout.count("[PLAYER_UI_TEST] cover_art_request="), 1,
+                                     stdout)
+                    files = run["data_folder_files"]
+                    self.assertIn(f"cache/cover-art/{kept_sha1}.png", files)
+                    self.assertEqual(f"cache/cover-art/{sha1}.png" in files, not failure, files)
+                    self.assertFalse([name for name in files if name.endswith(".tmp")], files)
+                    covers = re.findall(r"next_ui_cover_art index=(\d+)", stdout)
+                    icons = re.findall(r"next_ui_disc_icon index=(\d+)", stdout)
+                    self.assertIn("0", covers, "the cover already there is still drawn")
+                    self.assertEqual("1" in covers, not failure)
+                    self.assertIn("1", icons, "the game keeps its disc's own picture")
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["next_route"], "2", "the game's page is open")
+                    self.assertEqual({frame["error"] for frame in frames}, {"NONE"})
+
+    def test_next_ui_cover_art_download_ends_and_comes_back_with_go_offline_and_performance_mode(self) -> None:
+        """#4959 #5339: a cover download under way ends when Go offline or Performance mode comes on,
+        and its cover is asked for again once neither is on. The server never answers here, so
+        a download that isn't ended is still the first one, and none is counted as no cover."""
+        with tempfile.TemporaryDirectory(prefix=".cover-art-", dir=ROOT) as tmp:
+            iso, _, _, cover_dir, disc_list = self.verified_cover_disc(Path(tmp))
+            offline, online = (("OTHER_LAUNCHER_OFFLINE=1", "WAIT_MS=600"),
+                               ("OTHER_LAUNCHER_OFFLINE=0", "WAIT_MS=900"))
+            switch = ("KEY_RETURN", "WAIT_MS=600")  # Performance mode's, focused as its page opens
+            run = self.next_ui_run(
+                "library",
+                ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100", "KEY_RETURN",
+                 "WAIT_MS=900", *offline, *online,
+                 "KEY_S", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+                 f"KEY_DOWN_TO={self.SETTINGS_FOCUS['performance']},12", "KEY_RETURN", "WAIT_LAID_OUT=5000",
+                 *switch, *switch, "WAIT_MS=300",
+                 # Both on: Performance mode still holds it when Go offline ends.
+                 *switch, *offline, *online),
+                drop_bytes=("source-owned.iso", iso), disc_list=disc_list, timeout=90,
+                settings={"download_cover_art": True},
+                env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir), "NK_UI_TEST_HTTP_FAILURE": "stall"})
+        self.assertIn(self.SETTINGS_FOCUS["performance_toggle"], self.focus_trail(run))
+        self.assertEqual(str(run["stdout"]).count("[PLAYER_UI_TEST] cover_art_request="), 3,
+                         "at first, after Go offline, and after Performance mode")
+
+    # Check online features (#4759): the wheel brings the last row into view, and a click opens
+    # its page, where CHECK NOW has the focus.
+    ONLINE_CHECK_OPEN = ("WAIT_LAID_OUT=5000", "MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8",
+                         "WAIT_MS=100", "MOUSE_WHEEL=-8", "WAIT_MS=300", "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x45C2}", "WAIT_MS=60",
+                         "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_VIEW=online_check,5000",
+                         "WAIT_LAID_OUT=5000")
+    # CHECK NOW, until the page has every answer (the player's own limit is 20 seconds); the rest
+    # is for a request that should not come.
+    ONLINE_CHECK_NOW = ("WAIT_MS=1300", "KEY_RETURN", "WAIT_ONLINE_CHECK=60000", "WAIT_MS=300")
+    ONLINE_CHECK_NAMES = ("Online play (Experimental)", "Cover art", "Cheat database",
+                          "Achievements", "News", "Update check")
+    ONLINE_CHECK_ALL_ON = {"download_cover_art": True, "cheats": True,
+                           "cheat_db_downloaded": True, "online_news": True,
+                           "news_area_version": 1, "check_updates_at_start": True}
+    # A cheat database as DOWNLOAD left it: the line needs the file and the saved mark.
+    ONLINE_CHECK_DATABASE = b"_S TEST-00002\n_C0 Kept\n"
+
+    def online_check_lines(self, run: dict[str, object]) -> dict[str, list[str]]:
+        """What each line of the page said, in order."""
+        said: dict[str, list[str]] = {name: [] for name in self.ONLINE_CHECK_NAMES}
+        for name, text in re.findall(r"next_ui_online_check ([^:]+): ([^\r\n]*)",
+                                     str(run["stdout"])):
+            said[name].append(text)
+        return said
+
+    @staticmethod
+    def online_requests(run: dict[str, object]) -> list[str]:
+        """Every request or connection the run made, as the test transports name them."""
+        return re.findall(r"(?:cover_art_request|adhoc_list_request|update_request)=\S+|"
+                          r"(?:cheat_db_get|news_get) url=\S+|ach_request .*|relay_check .*",
+                          str(run["stdout"]))
+
+    @contextmanager
+    def online_check_answers(self) -> Iterator[dict[str, str]]:
+        """Files that answer the GET of every feature the check asks, and their environment."""
+        digest = "1" * 40
+        contents = b"_S TEST-00001\n_G Synthetic\n_C0 Off\n_L 0x20001000 0x00000001\n" * 40
+        url = f"https://raw.githubusercontent.com/test/fixture/{digest}/cheat.db"
+        listing = {"format": "nakagawa-cheat-db-sources", "schema_version": 1, "sources": [{
+            "id": "fixture", "name": "Fixture database", "maintainer": "Fixture maintainer",
+            "licence": "No licence stated", "homepage": "https://example.invalid/fixture",
+            "commit": digest, "url": url, "size": len(contents),
+            "sha256": hashlib.sha256(contents).hexdigest()}]}
+        feed = {"format": "nakagawa-news", "schema_version": 1, "items": []}
+        with tempfile.TemporaryDirectory(prefix=".online-check-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            for name in ("covers", "update"):
+                (folder / name).mkdir()
+            (folder / "covers" / "Patapon (USA).png").write_bytes(png_pixel(1, 2, 3))
+            (folder / "update" / "releases.json").write_text("[]", encoding="utf-8")
+            (folder / "sources.json").write_text(json.dumps(listing), encoding="utf-8")
+            (folder / "cheat.db").write_bytes(contents)
+            (folder / "news.json").write_text(json.dumps(feed), encoding="utf-8")
+            yield {"NK_UI_TEST_COVER_ART_DIR": str(folder / "covers"),
+                   "NK_UI_TEST_UPDATE_DIR": str(folder / "update"),
+                   "NK_UI_TEST_CHEAT_DB_LIST": str(folder / "sources.json"),
+                   "NK_UI_TEST_CHEAT_DB_FILE": str(folder / "cheat.db"),
+                   "NK_UI_TEST_CHEAT_DB_URL": url,
+                   "NK_UI_TEST_NEWS_FILE": str(folder / "news.json")}
+
+    def online_check_run(self, settings: dict[str, object], env: dict[str, str],
+                         steps: tuple[str, ...] = ONLINE_CHECK_NOW,
+                         ) -> dict[str, object]:
+        seed = self.ONLINE_CHECK_DATABASE if settings.get("cheat_db_downloaded") else None
+        return self.next_ui_run("online-settings", self.ONLINE_CHECK_OPEN + steps,
+                                settings=settings, env_extra=env, wait_background=True,
+                                cheat_db_seed=seed, width=1280, height=1400)
+
+    def test_next_ui_online_check_with_everything_off_sends_nothing(self) -> None:
+        """#4759: with no feature on, CHECK NOW lists each as off and makes no request."""
+        run = self.online_check_run({}, {})
+        self.assertEqual(self.screens(run)[-1][0], "online_check")
+        self.assertEqual(self.online_requests(run), [])
+        lines = self.online_check_lines(run)
+        self.assertEqual({name: said[-1] for name, said in lines.items()}, {
+            "Online play (Experimental)": "Off|", "Cover art": "Off|",
+            "Cheat database": "Off (Cheats is off)|",
+            "Achievements": "Off|", "News": "Off|", "Update check": "Off (Check at start is off)|"})
+
+    def test_next_ui_online_check_contacts_only_the_feature_that_is_on(self) -> None:
+        """#4759: one feature on, one host asked, only after CHECK NOW; the others stay off, the
+        settings and the data folder stay as they were."""
+        with self.online_check_answers() as env:
+            for key, name, asked in (
+                ("download_cover_art", "Cover art",
+                 ["cover_art_request=https://thumbnails.libretro.com/Sony%20-%20PlayStation%20"
+                  "Portable/Named_Boxarts/Patapon%20%28USA%29.png"]),
+                ("cheats", "Cheat database",
+                 ["cheat_db_get url=https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/"
+                  "main/assets/cheat_db_sources.json",
+                  "cheat_db_get url=" + env["NK_UI_TEST_CHEAT_DB_URL"]]),
+                ("online_news", "News",
+                 ["news_get url=https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/"
+                  "assets/news.json"]),
+            ):
+                with self.subTest(feature=name):
+                    settings = {key: True, "news_area_version": 1}
+                    kept = None
+                    if key == "cheats":
+                        settings["cheat_db_downloaded"] = True
+                        kept = self.ONLINE_CHECK_DATABASE
+                    opened = self.online_check_run(settings, env, ("WAIT_MS=300",))
+                    self.assertEqual(self.online_requests(opened), [], "the page asks nothing")
+                    self.assertEqual(self.online_check_lines(opened)[name], ["Not checked yet|"])
+                    run = self.online_check_run(settings, env)
+                    self.assertEqual(self.online_requests(run), asked)
+                    lines = self.online_check_lines(run)
+                    self.assertEqual(lines[name][-1], "Working|", lines)
+                    self.assertTrue(all(said[-1].startswith("Off") for other, said in lines.items()
+                                        if other != name), lines)
+                    self.assertEqual(run["settings"], opened["settings"], "no setting changed")
+                    self.assertEqual(run["data_folder_files"], opened["data_folder_files"],
+                                     "nothing was installed or cached")
+                    self.assertEqual(run["cheat_db_bytes"], kept)
+
+    def test_next_ui_online_check_asks_github_for_no_database_before_its_download(self) -> None:
+        """#4759: Cheats names no server, so with Cheats on and no database, or with the user's own
+        file, CHECK NOW sends nothing and the line says why. After DOWNLOAD and its confirmation
+        the same page asks. Failing-before: Cheats alone sent two requests to GitHub."""
+        source_list = ("cheat_db_get url=https://raw.githubusercontent.com/Jstar269/"
+                       "nakagawa-recomp/main/assets/cheat_db_sources.json")
+        with self.online_check_answers() as env:
+            for seed in (None, self.ONLINE_CHECK_DATABASE):
+                with self.subTest(own_file=seed is not None):
+                    run = self.next_ui_run(
+                        "online-settings",
+                        self.ONLINE_CHECK_OPEN + self.ONLINE_CHECK_NOW,
+                        settings={"cheats": True}, env_extra=env, cheat_db_seed=seed,
+                        wait_background=True)
+                    self.assertEqual(self.online_requests(run), [])
+                    self.assertEqual(self.online_check_lines(run)["Cheat database"],
+                                     ["Off (download the database first)|"])
+                    self.assertEqual(run["cheat_db_bytes"], seed)
+            run = self.next_ui_run(
+                "online-settings",
+                ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (9 if os.name == "nt" else 8)
+                + self.DISCORD_ROW_DOWNS
+                + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
+                   "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
+                   "KEY_UP", "KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
+                   "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000")
+                + self.ONLINE_CHECK_OPEN + self.ONLINE_CHECK_NOW,
+                settings={"cheats": True}, env_extra=env, wait_background=True)
+            database = "cheat_db_get url=" + env["NK_UI_TEST_CHEAT_DB_URL"]
+            self.assertEqual(self.online_requests(run), [source_list, database] * 2)
+            self.assertEqual(self.online_check_lines(run)["Cheat database"][-1], "Working|")
+            saved = run["settings"]
+            assert isinstance(saved, dict)
+            self.assertIs(saved.get("cheat_db_downloaded"), True)
+
+    def test_next_ui_online_check_update_line_reads_the_release_list(self) -> None:
+        """#4759: the update check's line is there when Check at start is on; the check asks for
+        the release list and leaves Settings > Updates as it was (no newer version offered)."""
+        with self.online_check_answers() as env:
+            run = self.online_check_run({"check_updates_at_start": True}, env)
+        # One request at start, which the switch asks for itself, and the check's.
+        self.assertEqual(self.online_requests(run),
+                         ["update_request=https://api.github.com/repos/Jstar269/nakagawa-recomp/"
+                          "releases/latest"] * 2)
+        self.assertEqual(self.online_check_lines(run)["Update check"][-1], "Working|")
+
+    def test_next_ui_online_check_names_each_failure(self) -> None:
+        """#4759: each way a request fails has its own line and code, installs nothing and leaves
+        the cheat database that was there."""
+        offline = "Couldn't connect. Check your internet connection, then try again."
+        answer = "The server sent something unexpected. Try again later."
+        expected = {
+            "unreachable": {"Cover art": f"{offline}|NOT_REACHED",
+                            "Cheat database": f"{offline}|NOT_REACHED",
+                            "News": f"{offline}|NOT_REACHED",
+                            "Update check": f"{offline}|NOT_REACHED"},
+            "cut": {"Cheat database": f"{answer}|CHEAT_DB_TRUNCATED",
+                    "News": f"{answer}|NEWS_TRUNCATED"},
+            "wrong-content": {"Cover art": f"{answer}|NOT_A_PICTURE",
+                              "Cheat database": f"{answer}|CHEAT_DB_LIST_INVALID",
+                              "News": f"{answer}|NEWS_INVALID",
+                              "Update check": f"{answer}|UPDATE_ANSWER_UNREADABLE"},
+            "too-large": {"Cover art": f"{answer}|TOO_LARGE",
+                          "Cheat database": f"{answer}|CHEAT_DB_TOO_LARGE",
+                          "News": f"{answer}|NEWS_TOO_LARGE",
+                          "Update check": f"{answer}|UPDATE_ANSWER_TOO_LARGE"},
+            "other-host": {"Cover art": f"{answer}|OTHER_HOST",
+                           "Cheat database": f"{answer}|CHEAT_DB_REDIRECT_REFUSED",
+                           "News": f"{answer}|NEWS_REDIRECT_REFUSED",
+                           "Update check": f"{answer}|UPDATE_REDIRECT_REJECTED"},
+            "http-503": {name: f"{answer}|HTTP_503"
+                         for name in ("Cover art", "Cheat database", "News", "Update check")},
+            # GitHub answers 404 while the repository has no full release: the check works.
+            "http-404": {"Cover art": f"{answer}|HTTP_404",
+                         "Cheat database": f"{answer}|HTTP_404",
+                         "News": f"{answer}|HTTP_404", "Update check": "Working|"},
+        }
+        kept = self.ONLINE_CHECK_DATABASE
+        with self.online_check_answers() as env:
+            for failure, lines in expected.items():
+                with self.subTest(failure=failure):
+                    run = self.next_ui_run(
+                        "online-settings",
+                        self.ONLINE_CHECK_OPEN + self.ONLINE_CHECK_NOW,
+                        settings=self.ONLINE_CHECK_ALL_ON, cheat_db_seed=kept,
+                        env_extra={**env, "NK_UI_TEST_HTTP_FAILURE": failure},
+                        wait_background=True)
+                    said = self.online_check_lines(run)
+                    self.assertEqual({name: said[name][-1] for name in lines}, lines)
+                    self.assertEqual(run["cheat_db_bytes"], kept)
+                    self.assertFalse([name for name in run["data_folder_files"]
+                                      if name.startswith("cache/cover-art/")])
+
+    def test_next_ui_online_check_stops_at_its_limit_and_on_cancel(self) -> None:
+        """#4759: a server that never answers ends at the time limit with its own line, CANCEL
+        ends the check at once, and closing the player does not wait for the request."""
+        with self.online_check_answers() as env:
+            env["NK_UI_TEST_HTTP_FAILURE"] = "stall-long"
+            settings = {"download_cover_art": True, "cheats": True, "cheat_db_downloaded": True}
+            late = self.online_check_run(
+                settings, {**env, "NK_UI_TEST_ONLINE_CHECK_LIMIT_MS": "400"})
+            for name in ("Cover art", "Cheat database"):
+                self.assertEqual(self.online_check_lines(late)[name],
+                                 ["Not checked yet|", "Checking…|",
+                                  "The server took too long to answer. Try again later.|"])
+            cancelled = self.online_check_run(
+                settings, env, ("KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300"))
+            self.assertEqual(self.online_check_lines(cancelled)["Cover art"][-1], "Canceled|")
+            closed = self.online_check_run(settings, env, ("KEY_RETURN", "WAIT_MS=300"))
+            self.assertEqual(self.online_check_lines(closed)["Cover art"][-1], "Checking…|")
+            for run in (late, cancelled, closed):
+                self.assertNotIn("stall_over", str(run["stdout"]),
+                                 "no run waited for the request that takes two minutes")
+
+    def test_next_ui_online_check_says_go_offline(self) -> None:
+        """#4759, #4959: while Go offline is on the page says so, each feature that is on reads
+        Offline, and a click on CHECK NOW asks nobody; BACK has the focus. Turned on in another
+        launcher while a check runs, the check ends and the lines say Offline; turned off again
+        they wait for CHECK NOW, which works."""
+        on = {"Cover art", "Cheat database", "News", "Update check"}
+        with self.online_check_answers() as env:
+            env["NK_UI_TEST_PAGE_TEXT"] = "1"
+            press = (f"MOUSE_ON={0x45C3}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+                     "WAIT_MS=500")
+            run = self.next_ui_run(
+                "online-settings", self.ONLINE_CHECK_OPEN + press, settings=self.ONLINE_CHECK_ALL_ON,
+                cheat_db_seed=self.ONLINE_CHECK_DATABASE, go_offline=True, env_extra=env)
+            self.assertEqual(self.online_requests(run), [], run["stdout"])
+            self.assertIn("Go offline is on in Settings.", str(run["stdout"]))
+            lines = self.online_check_lines(run)
+            self.assertEqual({name for name, said in lines.items() if said == ["Offline|"]}, on, lines)
+            self.assertEqual(self.focus_trail(run)[-1], self.SETTINGS_FOCUS["back"])
+            run = self.next_ui_run(
+                "online-settings",
+                self.ONLINE_CHECK_OPEN + (self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=300", "OTHER_LAUNCHER_OFFLINE=1",
+                                          "WAIT_MS=700", "OTHER_LAUNCHER_OFFLINE=0", "WAIT_MS=700"),
+                settings={"download_cover_art": True},
+                env_extra={**env, "NK_UI_TEST_HTTP_FAILURE": "stall"})
+            self.assertEqual(self.online_check_lines(run)["Cover art"],
+                             ["Not checked yet|", "Checking…|", "Offline|", "Not checked yet|"])
+            # The check that ended says nothing later, past its own time limit, and is over: online
+            # again the next CHECK NOW starts.
+            run = self.next_ui_run(
+                "online-settings",
+                self.ONLINE_CHECK_OPEN + (self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=300", "OTHER_LAUNCHER_OFFLINE=1",
+                                          "WAIT_MS=1500", "OTHER_LAUNCHER_OFFLINE=0", "WAIT_MS=700", *press[:-1],
+                                          "WAIT_MS=300"),
+                settings={"download_cover_art": True},
+                env_extra={**env, "NK_UI_TEST_HTTP_FAILURE": "stall",
+                           "NK_UI_TEST_ONLINE_CHECK_LIMIT_MS": "1000"})
+            self.assertEqual(self.online_check_lines(run)["Cover art"],
+                             ["Not checked yet|", "Checking…|", "Offline|", "Not checked yet|", "Checking…|"])
+
+    def test_next_ui_online_check_ends_when_the_page_is_left(self) -> None:
+        """#4759: leaving the page cancels the check. Opened again, the page starts afresh: past the
+        old check's time limit its line still says that nothing was checked. Failing-before,
+        without that half of player_online_check_tick: the old check still ran, and its end was
+        shown on the page opened anew."""
+        with self.online_check_answers() as env:
+            run = self.online_check_run(
+                {"download_cover_art": True},
+                {**env, "NK_UI_TEST_HTTP_FAILURE": "stall",
+                 "NK_UI_TEST_ONLINE_CHECK_LIMIT_MS": "2500"},
+                ("KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000",
+                 "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_VIEW=online_check,5000",
+                 "WAIT_MS=3500"))
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["online_settings", "online_check", "online_settings", "online_check"])
+        self.assertEqual(self.online_check_lines(run)["Cover art"],
+                         ["Not checked yet|", "Checking…|", "Not checked yet|"])
+
+    def test_next_ui_online_check_connects_to_the_chosen_server_and_sends_nothing(self) -> None:
+        """#4759: Online play's line connects to the server its card named, here one on this PC,
+        and closes: the server reads no login and no other byte. A server that does not answer
+        has its own sentence. A server the card did not name is not contacted."""
+        listeners = [socket.create_server(("127.0.0.1", 0)) for _ in range(2)]
+        try:
+            ports = [listener.getsockname()[1] for listener in listeners]
+            server = f"127.0.0.1:{ports[0]},{ports[1]}"
+            settings = {"online_play": True, "online_play_server": server,
+                        "online_play_consent": server, "online_play_consent_card": 2}
+            asked = f"relay_check host=127.0.0.1 port={ports[0]} allowed=1"
+            run = self.online_check_run(settings, {})
+            self.assertEqual(self.online_requests(run), [asked])
+            self.assertEqual(self.online_check_lines(run)["Online play (Experimental)"][-1],
+                             "Connected to the server|")
+            for listener in listeners:
+                listener.settimeout(10)
+                peer, _ = listener.accept()
+                with peer:
+                    peer.settimeout(10)
+                    self.assertEqual(peer.recv(1), b"", "the player sent something")
+                listener.settimeout(0.2)
+                with self.assertRaises(TimeoutError):
+                    listener.accept()
+        finally:
+            for listener in listeners:
+                listener.close()
+        gone = self.online_check_run(settings, {})
+        self.assertEqual(self.online_check_lines(gone)["Online play (Experimental)"][-1],
+                         "Couldn't reach the server. Try again later, or choose another server.|"
+                         "RELAY_LOBBY_REFUSED")
+        unnamed = self.online_check_run({**settings, "online_play_consent": "socom.cc"}, {})
+        self.assertEqual(self.online_requests(unnamed), [])
+        self.assertEqual(self.online_check_lines(unnamed)["Online play (Experimental)"][-1], "Off|")
+
+    def test_next_ui_online_check_achievements_needs_a_sign_in(self) -> None:
+        """#4759: Achievements on without a stored sign-in says so and sends nothing. Signed in,
+        the check sends one look-up that carries no name and no token."""
+        with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            env = {"NK_UI_TEST_ACH_DIR": str(folder)}
+            signed_out = self.online_check_run({"achievements_enabled": True}, env)
+            self.assertEqual(self.online_requests(signed_out), [])
+            self.assertEqual(self.online_check_lines(signed_out)["Achievements"][-1],
+                             "Not signed in|")
+            (folder / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+            for answer, line in ((b'{"Success":true,"GameID":0}', "Connected to the server|"),
+                                 (b"<!DOCTYPE html>", "The server sent something unexpected. "
+                                                      "Try again later.|UNREADABLE")):
+                (folder / "gameid.json").write_bytes(answer)
+                run = self.next_ui_run(
+                    "settings", self.achievements_sign_in_steps() + self.ONLINE_CHECK_OPEN +
+                    self.ONLINE_CHECK_NOW, env_extra=env, **self.TALL)
+                requests = self.online_requests(run)
+                self.assertEqual(len(requests), 2, requests)
+                self.assertRegex(requests[1], r"\Aach_request method=POST "
+                                 r"url=https://retroachievements\.org/dorequest\.php "
+                                 r"allow=retroachievements\.org "
+                                 r"content_type=application/x-www-form-urlencoded "
+                                 r"user_agent=NakagawaRecomp/\S+ \([^()]+\) rcheevos/\S+ "
+                                 r"fields=r,m\Z")
+                self.assertEqual(self.online_check_lines(run)["Achievements"][-1], line)
+
     def test_next_ui_cheats_switch_is_off_until_turned_on(self) -> None:
         """The Cheats switch (#2639) on Settings > Online and developer options: a run that
         does not touch it leaves "cheats" false, and turning it on saves true."""
@@ -9133,11 +11460,11 @@ class NativePlayerUiTests(unittest.TestCase):
         )
         if isinstance(untouched["settings"], dict):
             self.assertIsNot(untouched["settings"].get("cheats"), True)
-        # Developer -> Discord status (Windows) -> Nickname -> Online play -> Local play
-        # -> Download cover art -> News -> Cheats.
+        # Developer -> Discord status (Windows) -> Nickname -> Online play -> Play with PSP and
+        # PPSSPP players -> Local play -> Download cover art -> News -> Cheats.
         turned_on = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + ("KEY_DOWN",) * 6
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + ("KEY_DOWN",) * 7
             + ("KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
         )
         saved = turned_on["settings"]
@@ -9152,14 +11479,14 @@ class NativePlayerUiTests(unittest.TestCase):
         click on its place missed. At 100% and 150% text, BACK is clickable when the page first
         opens, after focus has gone to the last row, and after the wheel has scrolled the rows;
         and the focus on the last row is in the picture, not behind BACK."""
-        cheat_db = str(0x45B6)
+        last_row = str(0x45C2)
         # BACK's place in the card's foot: its left edge is the card's text column and the card
         # ends at the window's foot bar, so (322, 600) is on it at 100% and at 150% text.
         click_back = ("MOUSE_MOVE=322,600", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
                       "WAIT_MS=500")
         # The rows under Developer mode; the switch for Achievements is disabled off Windows, and
         # a Windows build has the Discord status row (#4896).
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = (10 if os.name == "nt" else 9) + len(self.DISCORD_ROW_FOCUS)
         to_last_row = ("KEY_DOWN", "WAIT_MS=40") * rows_below
         for text_size in (100, 150):
             settings = {"text_size": text_size} if text_size != 100 else None
@@ -9177,7 +11504,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual([view for view, _ in self.screens(run)],
                                      ["online_settings", "settings"], "one click on BACK goes back")
                     if before == to_last_row + ("WAIT_LAID_OUT=5000",):
-                        self.assertIn(cheat_db, self.focus_trail(run))
+                        self.assertIn(last_row, self.focus_trail(run))
             with self.subTest(text_size=text_size, how="keyboard order"):
                 # Down reaches every row in turn, then BACK; Up from BACK is the last row
                 # again, though the box has that row below BACK's place on the screen.
@@ -9188,7 +11515,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     width=1280, height=720, settings=settings)
                 trail = self.focus_trail(run)
                 self.assertEqual(len(trail), rows_below + 3, trail)
-                self.assertEqual(trail[-3:], [cheat_db, self.SETTINGS_FOCUS["back"], cheat_db],
+                self.assertEqual(trail[-3:], [last_row, self.SETTINGS_FOCUS["back"], last_row],
                                  trail)
 
     def test_next_ui_cheat_database_two_step_consent(self) -> None:
@@ -9221,10 +11548,11 @@ class NativePlayerUiTests(unittest.TestCase):
             # database.
             open_page = (
                 ("WAIT_LAID_OUT=5000",)
-                + ("KEY_DOWN",) * ((8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS))
+                + ("KEY_DOWN",) * ((9 if os.name == "nt" else 8) + len(self.DISCORD_ROW_FOCUS))
                 + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
             )
-            first_click = ("KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000")
+            first_click = (self.FINAL_WAIT, "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000",
+                           "WAIT_LAID_OUT=5000")
             return_to_page = ("WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
 
             def request_urls(run: dict[str, object]) -> list[str]:
@@ -9291,6 +11619,36 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(request_urls(from_disk), [])
             self.assertEqual(from_disk["cheat_db_bytes"], contents)
 
+            # #5924: Android's picker gives a document's address, which no file call opens. Its
+            # bytes are imported and the private copy goes; one over the cheat reader's limit is
+            # refused as too big before it is copied. Failing before: "Couldn't read or save the
+            # file", whatever the document was.
+            with (folder / "huge.db").open("wb") as huge:
+                huge.truncate(64 * 1024 * 1024 + 1)
+            for name, installed, words in (
+                ("database.db", contents, "Cheats added for 1 game."),
+                ("huge.db", sentinel, "That file is too big for a cheat database."),
+                ("missing.db", sentinel, "Couldn't read or save the file."),
+            ):
+                with self.subTest(document=name):
+                    run = self.next_ui_run(
+                        "online-settings", open_page + (
+                            "PAD_DPAD_RIGHT", "PAD_SOUTH",
+                            f"PICK_FILE=content://com.example.documents/document/{name}",
+                            "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
+                            "PAD_DPAD_UP", "PAD_SOUTH",
+                        ) + return_to_page,
+                        env_extra={**env, "NK_UI_TEST_CONTENT_DIR": str(folder)},
+                        cheat_db_seed=sentinel,
+                    )
+                    self.assertEqual(request_urls(run), [])
+                    self.assertEqual(run["cheat_db_bytes"], installed)
+                    self.assertIn(words, str(run["stdout"]))
+                    files = run["data_folder_files"]
+                    assert isinstance(files, list)
+                    copies = [str(entry) for entry in files if "cheat-file/" in str(entry)]
+                    self.assertTrue(all(entry.endswith("/.import.lock") for entry in copies), copies)
+
     def test_next_ui_cheat_database_says_what_happened(self) -> None:
         """#4755: the page says whether a database is installed before anything is pressed, a
         download whose cheats start enabled is installed with every one of them off and says how
@@ -9317,12 +11675,12 @@ class NativePlayerUiTests(unittest.TestCase):
             return re.findall(r"next_ui_cheat_db (ok=.*)", str(run["stdout"]))
 
         open_page = (
-            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (8 if os.name == "nt" else 7)
+            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (9 if os.name == "nt" else 8)
             + self.DISCORD_ROW_DOWNS
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )
         confirm_download = (
-            "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
+            self.FINAL_WAIT, "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
             "KEY_UP", "KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
         )
         with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
@@ -9410,7 +11768,7 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.next_ui_run(
                 "online-settings",
                 (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000",
-                 *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
+                 self.FINAL_WAIT, *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
                  *self.news_click(0x45B9), "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200",
                  *self.news_click(0x45B8), f"PICK_FILE={folder / 'database.db'}",
                  "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000", "KEY_ESCAPE",
@@ -9427,7 +11785,7 @@ class NativePlayerUiTests(unittest.TestCase):
         as ever. Failing before: the answer or the file was dropped, and the page that came back
         had a Download and a Use my own file that did nothing."""
         log = {"developer_mode": True}
-        start = (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
+        start = (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", self.FINAL_WAIT, *self.news_click(0x45B7),
                  "WAIT_VIEW=cheat_db_busy,5000", "KEY_F12", "WAIT_VIEW=developer_log,5000",
                  "WAIT_MS=300", "KEY_F12")
         with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
@@ -9472,7 +11830,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return [said for said, _ in itertools.groupby(shown)]
 
         page = self.news_click(0x45B6)
-        start = (*page, "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
+        start = (*page, "WAIT_VIEW=cheat_db,5000", self.FINAL_WAIT, *self.news_click(0x45B7),
                  "WAIT_VIEW=cheat_db_confirm,5000", *self.news_click(0x45B9),
                  "WAIT_VIEW=cheat_db_busy,5000", "WAIT_LAID_OUT=5000", "KEY_ESCAPE",
                  "WAIT_VIEW=online_settings,5000")
@@ -9505,7 +11863,7 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.next_ui_run(
                 "library",
                 (*self.OPEN_TITLE, *self.cheat_db_from_settings(), "WAIT_VIEW=cheat_db,5000",
-                 *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
+                 self.FINAL_WAIT, *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
                  *self.news_click(0x45B9), "WAIT_VIEW=cheat_db,5000",
                  "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", "KEY_ESCAPE",
                  "WAIT_VIEW=settings,5000", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "WAIT_MS=300"),
@@ -9524,6 +11882,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "select": str(0x4600), "start": str(0x4601), "rtrigger": str(0x4607),
         "stick_up": str(0x460F), "stick": str(0x4626), "calibrate": str(0x4625),
         "back": str(0x4628), "scope": str(0x4629), "calibration_cancel": str(0x462B),
+        "other_mapping": str(0x64000035),
     }
     # From the first binding, two steps right reach the stick choice, and three down
     # from it Calibrate stick.
@@ -9616,6 +11975,21 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[0]["input_scope"], "global")
         self.assertEqual(frames[-1]["input_scope"], "TEST00005")
         self.assertEqual(frames[-1]["input_titles"], "1")
+        # The button before it edits the global mapping, and then the game's own again; the
+        # game keeps its own (#5648).
+        other = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_LEFT", "KEY_RETURN",
+                                                     "WAIT_MS=100", "KEY_LEFT", "KEY_RETURN",
+                                                     "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100"),
+        )
+        frames = other["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(self.focus_trail(other)[-2:], [focus["scope"], focus["other_mapping"]])
+        shown = [(frame["input_scope"], frame["input_titles"]) for frame in frames]
+        self.assertEqual([state for i, state in enumerate(shown) if i == 0 or state != shown[i - 1]],
+                         [("global", "0"), ("TEST00005", "1"), ("global", "1"), ("TEST00005", "1")])
+
         # The same choice again goes back to the global mapping.
         unscoped = self.next_ui_run(
             "controller",
@@ -9730,11 +12104,11 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.focus_trail(held)[-1], self.SETTINGS_FOCUS["controller"],
                          "it returns to Settings on Controls, as Back does")
         short = self.next_ui_run(
-            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_MS=300", "PAD_EAST_UP",
+            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_ONLY_MS=300", "PAD_EAST_UP",
                            "WAIT_MS=1200"))
         self.assertEqual([view for view, _ in self.screens(short)], ["controller"])
         away = self.next_ui_run(
-            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_MS=300", "FOCUS_LOST",
+            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_ONLY_MS=300", "FOCUS_LOST",
                            "WAIT_MS=1400", "FOCUS_GAINED", "WAIT_MS=100"))
         self.assertEqual([view for view, _ in self.screens(away)], ["controller"],
                          "the hold ends when the window loses the focus")
@@ -10209,7 +12583,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.screens(still)[-1][1], self.LOVE_ALL_ROUTE,
                          "Love All opens at once without the ripple")
 
-        moving = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_MS=400",),
+        moving = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_ONLY_MS=400",),
                                  motion=True)
         found = self.secret_lines(moving, "found")
         self.assertEqual([line["motion"] for line in found], ["1"], moving["stdout"])
@@ -10223,7 +12597,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # settings, motion). The toast is taken mid-ripple; Love All with Reduce motion on, which
     # opens it at once and holds it at its top, after the greeting has gone.
     SECRET_SCREENSHOTS: tuple[tuple[str, str, tuple[str, ...], dict[str, object], bool], ...] = (
-        ("secret-toast", "library", ("WAIT_MS=700",), {}, True),
+        ("secret-toast", "library", ("WAIT_ONLY_MS=700",), {}, True),
         ("secret-love-all", "library", ("WAIT_MS=3800",), {}, False),
         ("secret-theme", "accessibility-settings",
          ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "WAIT_MS=200"),
@@ -10353,7 +12727,8 @@ class NativePlayerUiTests(unittest.TestCase):
     # CHECK FOR UPDATES, wait for the newer release, then Enter on its focused action
     # (Download, or the release page when Download is not offered).
     UPDATE_TO_DOWNLOAD = ("WAIT_MS=200", "KEY_RETURN",
-                          f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "KEY_RETURN")
+                          f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", FINAL_WAIT,
+                          "KEY_RETURN")
 
     def update_run(self, view: str, events: tuple[str, ...], fixture: dict[str, bool] | None,
                    **kwargs: object) -> tuple[dict[str, object], list[dict[str, str]], list[str]]:
@@ -10616,6 +12991,25 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "problem_report")
 
+    def test_android_settings_open_what_works_there(self) -> None:
+        """#5924: with the host set to Android, Settings' Third-party notices opens the notices, as
+        About does, and Problem report copies the log's newest lines without starting a report.
+        Failing before: the first opened an error card that says to reinstall Nakagawa where the
+        command-line tool is missing, the second started Python."""
+        env = {"NK_UI_TEST_ANDROID_HOST": "1"}
+        report = self.next_ui_run(
+            "problem-report", ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=200"), env_extra=env)
+        stdout = str(report["stdout"])
+        self.assertEqual([view for view, _ in self.screens(report)][-1], "problem_report")
+        self.assertRegex(stdout, r"copied_details clipboard=1 report=Nakagawa Recomp problem report \| "
+                                 r".*Latest log lines:")
+        steps, _ = self.problem_report_steps(stdout)
+        self.assertEqual({step["problem_report"] for step in steps} - {"0"}, set())
+        notices = self.next_ui_run(
+            "settings", ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
+            ("KEY_RETURN", "WAIT_VIEW=prereq_about,5000", "WAIT_LAID_OUT=5000"), env_extra=env)
+        self.assertEqual([view for view, _ in self.screens(notices)][-1], "prereq_about")
+
     def test_problem_report_previews_under_a_non_ascii_data_folder(self) -> None:
         """Audit 2026-11-17: the report tool's answer file sits in the data folder, which on
         Windows is under the user's profile. A profile with a non-ASCII name must still preview.
@@ -10662,10 +13056,11 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn("about.txt", names)
 
     JAPANESE_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
+    KOREAN_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-kr" / "NotoSansKR-Regular.otf"
 
     def library_fonts(self, title_name: str, eager: bool) -> list[dict[str, str]]:
-        """The frames of a one-title library, the Japanese face read on first need, or with
-        NK_UI_TEST_EAGER_FONTS at start-up as before #4027."""
+        """The frames of a one-title library, the Japanese and Korean faces read on first need,
+        or with NK_UI_TEST_EAGER_FONTS at start-up as before #4027."""
         run = self.next_ui_run(
             "library", ("WAIT_LAID_OUT=5000", "WAIT_MS=1500"),
             env_extra={"NK_UI_TEST_EAGER_FONTS": "1"} if eager else None,
@@ -10677,22 +13072,36 @@ class NativePlayerUiTests(unittest.TestCase):
         return frames
 
     def test_a_latin_library_never_reads_the_japanese_font(self) -> None:
-        """#4027: the Japanese face (most of the font set's bytes) is read only when a text
-        needs it. A library of Latin names draws the same picture without ever reading it.
+        """#4027: the Japanese face and the Korean one after it (most of the font set's bytes)
+        are read only when a text needs them. A library of Latin names draws the same picture
+        without ever reading either.
         Failing-before: the launcher read every face at start-up and reported no font_bytes."""
         lazy = self.library_fonts("Synthetic title", eager=False)
         eager = self.library_fonts("Synthetic title", eager=True)
-        japanese = self.JAPANESE_FONT.stat().st_size
+        fallbacks = self.JAPANESE_FONT.stat().st_size + self.KOREAN_FONT.stat().st_size
         self.assertEqual({frame["font_bytes"] for frame in eager}, {eager[0]["font_bytes"]})
         self.assertEqual({int(frame["font_bytes"]) for frame in lazy},
-                         {int(eager[0]["font_bytes"]) - japanese})
+                         {int(eager[0]["font_bytes"]) - fallbacks})
         self.assertEqual(lazy[-1]["pixels"], eager[-1]["pixels"])
 
     def test_a_japanese_title_draws_with_its_font_from_its_first_frame(self) -> None:
         """#4027: a Japanese title name reads the Japanese face while its first frame is laid
         out, so no frame shows it with missing glyphs, and the library looks as it did with
-        every face read at start-up."""
+        every face read at start-up. The Japanese face draws all of it, so the Korean face after
+        it is never read."""
         name = "テスト ゲーム"  # katakana: "test game"
+        lazy = self.library_fonts(name, eager=False)
+        eager = self.library_fonts(name, eager=True)
+        self.assertEqual({int(frame["font_bytes"]) for frame in lazy},
+                         {int(eager[0]["font_bytes"]) - self.KOREAN_FONT.stat().st_size})
+        self.assertEqual(lazy[-1]["pixels"], eager[-1]["pixels"])
+
+    def test_a_korean_title_draws_with_its_font_from_its_first_frame(self) -> None:
+        """A Korean title name reads both fallback faces while its first frame is laid out: the
+        Japanese one has no Hangul, the Korean one after it has. No frame shows the name with
+        missing glyphs, and the library looks as it does with every face read at start-up.
+        Failing-before: no UI font had Hangul, so the name drew as missing glyphs."""
+        name = "테스트 게임"  # Hangul: "test game"
         lazy = self.library_fonts(name, eager=False)
         eager = self.library_fonts(name, eager=True)
         self.assertEqual({frame["font_bytes"] for frame in lazy}, {eager[0]["font_bytes"]})
@@ -10755,6 +13164,22 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "updates")
 
+    def test_cancel_ends_an_update_download_that_waits_inside_a_read(self) -> None:
+        """#5211: the connection stalls inside one read of the release file, and Cancel ends that
+        read. Failing before: Cancel was looked at only between two reads, so the page waited out
+        the transport's own limit (60 s here, longer than this script waits) and then said that
+        GitHub could not be reached."""
+        run, steps, requests = self.update_run(
+            "updates",
+            self.UPDATE_TO_DOWNLOAD + (
+                f"WAIT_UPDATE=downloading,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=500", "KEY_RETURN",
+                "WAIT_UPDATE=failed,20000"),
+            {}, env_extra={"NK_UI_TEST_UPDATE_STALL": "1"})
+        self.assertIn("[PLAYER_UI_TEST] update_stalled", str(run["stdout"]))
+        self.assertEqual([step["update"] for step in steps], ["available", "failed"], steps)
+        self.assertEqual(steps[-1]["error"], "UPDATE_DOWNLOAD_CANCELLED")
+        self.assertTrue(requests[-1].endswith("/" + UPDATE_PLATFORM_FILE), requests)
+
     # After a refused download: a frame with its focus, then the control beside the focused one.
     UPDATE_NO_PAGE = ("WAIT_MS=200", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=200")
 
@@ -10808,7 +13233,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # A refused download, then Check again, which has the focus.
     UPDATE_REFUSED_THEN_CHECKED = UPDATE_TO_DOWNLOAD + (
         f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_RETURN",
-        f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200")
+        f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", FINAL_WAIT)
 
     def test_a_refused_release_found_again_offers_no_release_page(self) -> None:
         """Check again finds the same release after each of the four refusals: Download has the
@@ -10884,6 +13309,38 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(phases, ["available", "downloaded", "installed"], run["stdout"])
                     self.assertEqual(requests.count(UPDATE_RELEASES_URL), 2, "it asked again")
                     self.assertEqual(len(requests), 6, "the release's four files, each once")
+
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64",
+                         "a check that waits for its answer needs a named pipe, and the update's file is Linux's")
+    def test_update_download_is_kept_when_go_offline_ends_the_next_check(self) -> None:
+        """#4959 #5920: the page was left and opened again, and Go offline comes on while its check
+        waits for GitHub. The finished download is still there, with Install focused."""
+        with tempfile.TemporaryDirectory(prefix=".update-next-", dir=ROOT) as tmp:
+            answer = Path(tmp) / "releases.json"
+            os.mkfifo(answer)
+            waited: list[bool] = []
+
+            def server() -> None:
+                # Opens when the check does; the check's answer, nothing, comes after the switch.
+                with answer.open("wb"):
+                    waited.append(True)
+                    time.sleep(2.5)
+
+            thread = threading.Thread(target=server, daemon=True)
+            thread.start()
+            run, steps, requests = self.update_run(
+                "updates", (*self.UPDATE_DOWNLOADED_THEN_LEFT, "WAIT_MS=300", "OTHER_LAUNCHER_OFFLINE=1",
+                            f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200",
+                            "KEY_RETURN", f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}"),
+                {}, env_extra={"NK_UI_TEST_UPDATE_NEXT_DIR": tmp,
+                               "NK_UI_TEST_UPDATE_NEXT_AFTER_DOWNLOAD": "1"})
+            thread.join(timeout=10)
+        self.assertEqual(waited, [True], "the second check waited")
+        self.assertIs(run["go_offline"], True)
+        phases = [phase for phase, _ in itertools.groupby(
+            step["update"] for step in steps if step["update"] != "checking")]
+        self.assertEqual(phases, ["available", "downloaded", "installed"], run["stdout"])
+        self.assertEqual(requests.count(UPDATE_RELEASES_URL), 2, "it asked again")
 
     def test_update_download_that_is_out_of_date_or_changed_is_forgotten(self) -> None:
         """#5920: a newer release replaces the finished download, and one that changed or was
@@ -11015,6 +13472,52 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn("Invalid synthetic event script", run["stderr"], run["stdout"])
                 self.assertNotIn("wait_update target=", run["stdout"])
 
+    COUNTED = {"nickname": "Player", "nickname_asked": True, "online_play": True,
+               "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+               "online_play_consent_card": 2}
+
+    def late_run(self, late: str, step: str, delay_ms: int, limit_ms: int = 0) -> dict[str, object]:
+        """A run of one step while `late`, a piece of the launcher's own work, comes late."""
+        with tempfile.TemporaryDirectory(prefix=".adhoc-status-", dir=ROOT) as tmp:
+            (Path(tmp) / "www.socom.cc").write_text(
+                '<prometheus usercount="1"><game name="ULUS10100" usercount="4"/></prometheus>',
+                encoding="utf-8")
+            env = {"build_check": {"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": str(delay_ms)},
+                   "size": {"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": str(delay_ms)},
+                   # The status file is read in six pieces.
+                   "player_count": {"NK_UI_TEST_ADHOC_STATUS_DIR": tmp, "NK_UI_TEST_PAGE_TEXT": "1",
+                                    "NK_UI_TEST_ADHOC_STATUS_READ_MS": str(delay_ms // 6)}}[late]
+            if limit_ms:
+                env["NK_UI_TEST_WAIT_LATE_LIMIT_MS"] = str(limit_ms)
+            view = {"build_check": "ready", "size": "build-cache", "player_count": "library"}[late]
+            return self.next_ui_run(
+                view, (step,), env_extra=env, post_build_ready=late == "build_check",
+                settings=self.COUNTED if late == "player_count" else None,
+                expect_failure=limit_ms > 0)
+
+    def test_wait_ms_also_waits_for_the_launchers_late_work(self) -> None:
+        """A busy computer can run a build check, a folder's measuring or a player count long after
+        the time a script allows for it. WAIT_MS is the shortest wait: it ends once the work is over
+        and a frame shows its result. WAIT_ONLY_MS ends at its time, while the work still runs."""
+        shown = {"build_check": "selected_runtime=1", "size": "next_ui_build_cache shared=0 KB",
+                 "player_count": "playing online now"}
+        for late, text in shown.items():
+            with self.subTest(late=late):
+                stdout = str(self.late_run(late, "WAIT_MS=100", 1500)["stdout"])
+                self.assertIn(text, stdout[:stdout.index("wait_ms result=PASS")], "a frame shows it before the wait ends")
+                stdout = str(self.late_run(late, "WAIT_ONLY_MS=100", 4000)["stdout"])
+                self.assertNotIn(text, stdout[:stdout.index("wait_ms result=PASS")])
+
+    def test_wait_ms_names_the_work_that_never_came(self) -> None:
+        """At its limit a WAIT_MS fails the run and names what was still on its way."""
+        for late in ("build_check", "size", "player_count"):
+            with self.subTest(late=late):
+                run = self.late_run(late, "WAIT_MS=100", 5000, limit_ms=1000)
+                named = re.search(r"wait_ms result=FAIL late=(\S+), frame=", str(run["stderr"]))
+                assert named is not None, run["stderr"]
+                self.assertIn(late, named[1].split(","))
+                self.assertNotIn("wait_ms result=PASS", str(run["stdout"]))
+
     def test_wait_package_failure_fails_on_timeout_and_refuses_bad_steps(self) -> None:
         """WAIT_PACKAGE_FAILURE is a ceiling like every other wait: a count that never comes
         fails the run by name instead of blocking it until the outer timeout, and a step
@@ -11073,6 +13576,84 @@ class NativePlayerUiTests(unittest.TestCase):
             env_extra={"NK_UI_TEST_CHECK_AT_START": "1"})
         self.assertEqual(requests, [UPDATE_RELEASES_URL])
         self.assertEqual(steps, [], "a failed check at start stays in the developer log")
+
+    GO_OFFLINE = 0x45E4  # PLAYER_UI_ID_SETTINGS_GO_OFFLINE
+    ONLINE_REQUEST = re.compile(r"\[PLAYER_UI_TEST\] ((?:update|adhoc_status|adhoc_list|cover_art)_request|"
+                                r"news_get|cheat_db_get|ach_request|ach_credential)\b")
+
+    def test_go_offline_stops_every_feature_and_brings_each_back(self) -> None:
+        """#4959: with every online feature on, a start with Go offline on asks for nothing: not at
+        start, in the library, on a game's page, in About's news or on Updates, whose button does
+        nothing; the pages say why. Turned off, the features the player had chosen work again
+        without another choice, and turned on it leaves every choice in the file as it was.
+        Failing before: there was no such switch, and the same walk asked four times."""
+        chosen: dict[str, object] = {
+            "nickname": "Player", "nickname_asked": True, "online_play": True,
+            "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+            "online_play_consent_card": 2, "online_news": True, "news_area_version": 1,
+            "download_cover_art": True, "achievements_enabled": True, "check_updates_at_start": True,
+            "local_play": False, "discord_presence": False}
+        about = self.news_click(0x0F02) + ("WAIT_MS=500", "WAIT_LAID_OUT=5000")
+        walk = ("WAIT_MS=700", "KEY_RETURN", "WAIT_MS=500", "KEY_ESCAPE", "WAIT_MS=200") + about
+
+        def asked(run: dict[str, object]) -> list[str]:
+            return self.ONLINE_REQUEST.findall(str(run["stdout"]))
+
+        def switch(*then: str) -> tuple[str, ...]:
+            return ("WAIT_LAID_OUT=5000", self.FINAL_WAIT, f"MOUSE_ON={self.GO_OFFLINE}", "WAIT_MS=60", "MOUSE_DOWN",
+                    "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=400", *then)
+
+        def page(run: dict[str, object]) -> str:
+            return "\n".join(re.findall(r"\[PLAYER_UI_TEST\] page_text (.*)", str(run["stdout"])))
+
+        with tempfile.TemporaryDirectory(prefix=".go-offline-", dir=ROOT) as tmp:
+            env = {"NK_UI_TEST_PAGE_TEXT": "1", "NK_UI_TEST_ADHOC_STATUS_DIR": tmp,
+                   "NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_UPDATE_DIR": tmp,
+                   "NK_UI_TEST_CHECK_AT_START": "1"}
+            library = {"library_titles": 1, "env_extra": env, **self.TALL}
+            online = self.next_ui_run("library", walk, settings=chosen, **library)
+            self.assertLessEqual({"update_request", "adhoc_status_request", "news_get"}, set(asked(online)))
+
+            offline = {"settings": chosen, "go_offline": True}
+            run = self.next_ui_run("library", walk, **offline, **library)
+            self.assertEqual(asked(run), [], run["stdout"])
+            self.assertIn("Go offline is on in Settings.", page(run))
+            # The button that would connect, by mouse and with Enter where focus starts.
+            run = self.next_ui_run("updates", self.news_click(0x4521) + ("KEY_RETURN", "WAIT_MS=400"),
+                                   **offline, env_extra=env, **self.TALL)
+            self.assertEqual(asked(run), [], run["stdout"])
+            self.assertIn("Go offline is on in Settings.", page(run))
+
+            # Turned off, here or in another launcher (#4959), About's news and RetroAchievements'
+            # stored sign-in go on by themselves.
+            for there in (False, True):
+                off = ("WAIT_LAID_OUT=5000", "OTHER_LAUNCHER_OFFLINE=0", "WAIT_MS=500") if there else switch()
+                run = self.next_ui_run(
+                    "online-settings", (*off, "KEY_ESCAPE", "WAIT_VIEW=settings,5000", *about),
+                    **offline, env_extra=env, **self.TALL)
+                before, _, after = str(run["stdout"]).rpartition("DOWNLOAD COVER ART: OFFLINE")
+                self.assertEqual(self.ONLINE_REQUEST.findall(before), [])
+                self.assertLessEqual({"news_get", "ach_credential"}, set(self.ONLINE_REQUEST.findall(after)))
+                self.assertIs(run["go_offline"], False)
+                saved = run["settings"]
+                if isinstance(saved, dict):
+                    self.assertEqual({key: saved[key] for key in chosen}, chosen)
+
+            # Turned on, nothing in the settings changes, and the rows say so. In another launcher
+            # it holds here too, and a setting saved here afterwards does not turn it off.
+            for there in (False, True):
+                on = (("WAIT_LAID_OUT=5000", "OTHER_LAUNCHER_OFFLINE=1", "WAIT_MS=500", "KEY_RETURN",
+                       "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=400") if there else switch())
+                run = self.next_ui_run("online-settings", on, settings=chosen, env_extra=env, **self.TALL)
+                self.assertIs(run["go_offline"], True)
+                saved = run["settings"]
+                self.assertEqual(saved is not None, there, "only the other setting changed here is saved")
+                if isinstance(saved, dict):
+                    self.assertNotIn("go_offline", saved)
+                    self.assertEqual({key: saved[key] for key in chosen}, chosen)
+                for row in ("ONLINE PLAY (EXPERIMENTAL): OFFLINE", "DOWNLOAD COVER ART: OFFLINE", "SHOW NEWS: OFFLINE",
+                            "ACHIEVEMENTS: OFFLINE", "LOCAL PLAY: OFF"):
+                    self.assertIn(row, page(run).upper())
 
     UPDATE_QUESTION_VIEW = ("library", "16")  # PLAYER_UI_ROUTE_UPDATE_QUESTION
     UPDATE_QUESTION_YES = str(0x4418)  # PLAYER_UI_ID_UPDATE_QUESTION_YES
@@ -11673,7 +14254,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "KEY_RETURN",
                 "WAIT_MS=200",
                 "KEY_RETURN",
-                "WAIT_MS=100",
+                "WAIT_ONLY_MS=100",
                 "INVALIDATE_PACKAGE_CACHE",
                 "WAIT_MS=1700",
             ),
@@ -11707,7 +14288,7 @@ class NativePlayerUiTests(unittest.TestCase):
         check's thread, so the window stayed up until the check ended (up to
         about 25 s with three titles); now the check stops at its next read."""
         run = self.run_player(
-            "ready", ("WAIT_MS=300",),
+            "ready", ("WAIT_ONLY_MS=300",),
             env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "5000"},
         )
         frames = run["frames"]
@@ -11762,7 +14343,7 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.run_player(
                 "ready", ("WAIT_MS=500",), wait_background=True,
                 env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "2500"},
-                timeout=30.0,
+                timeout=45.0,   # more than the 30 s a WAIT_MS gives late work, which it names
             )
         except subprocess.TimeoutExpired:
             self.fail("the launcher never went idle: each 2.5 s package check queued the next")
@@ -12130,6 +14711,26 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["drop_pending"], "1")
         self.assertEqual(frames[-1]["drop_notice"], "summary")
         self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")  # the first image was looked at
+
+    def test_a_drag_without_a_file_keeps_the_discs_that_wait(self) -> None:
+        """#5909: three discs are dropped, the first one's card is open, and something is dragged over
+        the window and out again: SDL sends a begin and a complete with no file. The other two still
+        wait and open in turn. A disc dropped then waits behind them, not over the open card.
+        Failing before: the begin emptied the list."""
+        three = ("DROP_BEGIN", "DROP_FILE=Z:/dropped/first.iso", "DROP_FILE=Z:/dropped/second.iso",
+                 "DROP_FILE=Z:/dropped/third.iso", "DROP_COMPLETE", "WAIT_MS=100")
+        run = self.next_ui_run("library", (*three, "DROP_BEGIN", "WAIT_MS=50", "DROP_COMPLETE", "WAIT_MS=100"))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["drop_pending"], frames[-1]["error"]), ("2", "SOURCE_NOT_FOUND"))
+        run = self.next_ui_run("library", (*three, "DROP_FILE=Z:/dropped/fourth.iso", "WAIT_MS=100",
+                                           "KEY_ESCAPE", "WAIT_MS=200"))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        waiting = [frame["drop_pending"] for frame in frames]
+        changes = [n for i, n in enumerate(waiting) if i == 0 or waiting[i - 1] != n]
+        self.assertEqual(changes[-3:], ["2", "3", "2"], "it waits, then the second disc opens")
+        self.assertEqual(frames[-1]["view"], "error", "the second disc was looked at after the first")
 
     def test_bracketed_drop_waits_for_complete_before_opening_a_disc(self) -> None:
         # When SDL delivers a bracketed drop across multiple frames, the frame loop must not open
@@ -12520,7 +15121,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn((key, "Beta / unofficial"), badges, stdout)
         self.assertNotIn((key, "Your disc"), badges)
 
-    QUIT_FROM_LIBRARY = ("KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")
+    QUIT_FROM_LIBRARY = ("KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", FINAL_WAIT, "KEY_RETURN")
 
     def test_quit_from_library_runs_through_sdl_event_loop(self) -> None:
         run, trail, quit = self.leave_run(*self.QUIT_FROM_LIBRARY)
@@ -12989,11 +15590,14 @@ class NativePlayerUiTests(unittest.TestCase):
     PACKAGE_READY = "1"
     PACKAGE_STARTING = "5"
     PACKAGE_RUNNING = "6"
+    PACKAGE_STOPPING = "7"
 
     # Open the ready title: its PLAY has focus (launcher review B6), so the next
     # Enter presses it.
     PLAY_READY_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     TITLE_PRIMARY = str(0x2002)
+    TITLE_RECORD = str(0x2026)
+    TAB_STRIP = range(0xF00, 0xF10)
 
     def test_play_keeps_drawing_through_a_slow_start(self) -> None:
         """#1298: PLAY answers at once and the launcher keeps drawing while the game starts.
@@ -13053,7 +15657,7 @@ class NativePlayerUiTests(unittest.TestCase):
         OPEN SAVE FOLDER and stayed there when PLAY came on; Enter (or a pad's A) then
         opened the save folder instead of starting the game."""
         run = self.run_player(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=4000"),
+            "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_MS=4000"),
             post_build_ready=True, wait_background=True,
             env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"},
         )
@@ -13090,6 +15694,30 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(after["next_route"], "2")
         self.assertEqual(after["next_primary_label"], "PLAY")
         self.assertEqual(after["next_primary"], "1")  # PLAYER_UI_PRIMARY_PLAY
+
+    def test_title_page_queues_a_version_while_another_one_builds(self) -> None:
+        """#5910: PLAY selects Ace, which has no package, and the game's Authentic version builds.
+        The page still offers Add to queue. Failing before: only once that build had ended."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            session = Path(tmp) / "session.txt"
+            session.write_bytes(b"")
+            run = self.run_player(
+                "ready", ("WAIT_MS=1100", "KEY_RETURN", "WAIT_MS=500",
+                          "START_OTHER_PACKAGE_BUILD", "WAIT_MS=500"),
+                post_build_ready=True, ace_ready=False, wait_background=True,
+                settings={"title_play": {"TEST00006": {"mode": "ace"}}},
+                enhancement_packages={"TEST00006": "display-smoke-v1"},
+                env_extra={"NK_UI_TEST_GAME_EVENTS": str(session)})
+        self.assert_next_ui_active(str(run["stdout"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        last = frames[-1]
+        self.assertEqual((last["next_route"], last["package_building"], last["next_primary"]),
+                         ("2", "1", "2"), run["stdout"])  # PLAYER_UI_PRIMARY_BUILD
+        draws = re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))
+        self.assertTrue(draws, run["stdout"])
+        self.assertIn("ANOTHER VERSION OF THIS GAME IS REBUILDING", draws[-1].upper())
+        self.assertIn("ADD TO QUEUE", draws[-1].upper())
 
     ROUTE_REBUILD = "7"
     OUTDATED_LABEL = "Built_by_an_older_Nakagawa._Rebuild_for_the_latest_fixes."
@@ -13203,6 +15831,77 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(count, "0")
         self.assertNotIn(cancelled, text, "an emptied queue promises no retry")
 
+    QUEUE_BACK = str(0x4A02)
+    QUEUE_PAGE_BACK = str(0x4A04)
+    QUEUE_PAGE_NEXT = str(0x4A05)
+
+    def paused_queue_run(self, titles: int, *presses: int | str,
+                         gone: tuple[int, ...] = ()) -> tuple[list[dict[str, str]], list[str]]:
+        """Opens the queue page over a paused queue of `titles` games and plays the presses: a
+        control's id is a click on it, a string a key or pad token. Returns the page's frames and
+        the last frame of the run, and the text of each page drawn. A game in `gone` was queued
+        from an image that has since left the library, so the page doesn't show it."""
+        events: list[str] = ["WAIT_LAID_OUT=5000"]
+        for press in (0x4A01, *presses):
+            events += ([f"MOUSE_ON={press}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP"]
+                       if isinstance(press, int) else [press])
+            events += ["WAIT_MS=200", "WAIT_LAID_OUT=5000"]
+        queue = {"format": "nakagawa-rebuild-queue", "schema_version": 4, "titles": [
+            {"disc_id": f"SCAL{index:05d}", "kind": "build", "state": "pending",
+             **({"image": "0000000000000001"} if index in gone else {})}
+            for index in range(titles)]}
+        run = self.next_ui_run("library", tuple(events), library_titles=titles,
+                               config_files={"rebuild-queue.json": json.dumps(queue),
+                                             "rebuild-queue-paused": ""})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        page = [frame for frame in frames if frame["next_route"] == "10"]
+        self.assertTrue(page, "the library's Queue opens the page")
+        return [*page, frames[-1]], [text for _, _, text in self.queue_texts(run)]
+
+    @staticmethod
+    def queue_order(text: str) -> list[int]:
+        return [int(index) for index in re.findall(r"Synthetic title (\d+)", text)]
+
+    def test_queue_up_and_down_pass_a_game_the_page_does_not_show(self) -> None:
+        """#5910: Up and Down change places with the next game on the page, past one whose image
+        left the library. Failing before: the first press changed places with the hidden game,
+        and the page stayed as it was."""
+        for name, press, order in (("down", 0x4A20, [2, 0]), ("up", 0x4A11, [2, 0])):
+            with self.subTest(name):
+                _, texts = self.paused_queue_run(3, press, gone=(1,))
+                self.assertEqual(self.queue_order(texts[0]), [0, 2])
+                self.assertEqual(self.queue_order(texts[-1]), order)
+
+    def test_queue_paging_ends_on_the_button_that_still_works(self) -> None:
+        """#5910: on the last page Later games is off, so the focus goes to Earlier games, and
+        back on the first page to Later games. One press too many turns a page and moves no
+        game. Failing before: the focus went to a game's button, and the next press moved it."""
+        for confirm in ("KEY_RETURN", "PAD_SOUTH"):
+            with self.subTest(confirm):
+                frames, texts = self.paused_queue_run(5, int(self.QUEUE_PAGE_NEXT))
+                self.assertEqual(self.queue_order(texts[-1]), [4])
+                self.assertEqual(frames[-1]["next_focus"], self.QUEUE_PAGE_BACK)
+                frames, texts = self.paused_queue_run(5, int(self.QUEUE_PAGE_NEXT), confirm)
+                self.assertEqual(self.queue_order(texts[-1]), [0, 1, 2, 3])
+                self.assertEqual(frames[-1]["next_focus"], self.QUEUE_PAGE_NEXT)
+
+    def test_queue_page_opens_on_back_and_ends_a_removal_there(self) -> None:
+        """#5910: the queue page opens on Back, which changes nothing, and so does the last game
+        that waits after a removal: one press too many leaves the page and the game stays.
+        With more games waiting the focus still goes to the next game's Remove.
+        Failing before: the focus was on the only game's Remove."""
+        for titles, presses in ((1, ()), (3, ()), (2, (0x4A30,)), (2, (0x4A31,))):
+            for confirm in ("KEY_RETURN", "PAD_SOUTH"):
+                with self.subTest(titles=titles, presses=presses, confirm=confirm):
+                    frames, _ = self.paused_queue_run(titles, *presses, confirm)
+                    self.assertEqual(frames[-2]["next_focus"], self.QUEUE_BACK)
+                    self.assertEqual(frames[-1]["next_route"], "1", "Back left the page")
+                    self.assertEqual(frames[-1]["rebuild_queue"], str(titles - len(presses)))
+        frames, texts = self.paused_queue_run(3, 0x4A30)
+        self.assertEqual(self.queue_order(texts[-1]), [1, 2])
+        self.assertEqual(frames[-1]["next_focus"], str(0x4A30))
+
     def test_package_built_by_this_nakagawa_is_not_outdated(self) -> None:
         """The player's own build identity matches what package_cache.py records.
 
@@ -13250,6 +15949,30 @@ class NativePlayerUiTests(unittest.TestCase):
         titled = [frame for frame in frames if frame["next_package"] != "-1"]
         self.assertTrue(titled, run["stdout"])
         return titled[-1]
+
+    def test_only_the_played_card_of_a_shared_disc_id_runs(self) -> None:
+        """#5911: a game and its fan translation share a disc ID. The one that is played says
+        Starting or Running; the other's page says why its buttons are off. Failing before: both
+        cards said it."""
+        for running, word in (("starting:SCAL00001", "Starting"), ("SCAL00001", "Running")):
+            with self.subTest(running=running):
+                run = self.next_ui_run(
+                    "library", ("WAIT_MS=300", self.SECOND_TILE, "MOUSE_DOWN", "MOUSE_UP",
+                                "WAIT_MS=400", "CLOSE", "CLOSE"),
+                    library_titles=2, library_first_disc_id="SCAL00001", wait_background=True,
+                    env_extra={"NK_UI_TEST_GAME_RUNNING": running,
+                               "NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
+                out = str(run["stdout"])
+                words = {index: re.findall(rf"next_ui_library_status index={index} status=(.+)", out)
+                         for index in (0, 1)}
+                self.assertIn(word, words[0], out)
+                self.assertTrue(words[1], out)
+                self.assertFalse({"Starting", "Running"} & set(words[1]), words)
+                pages = re.findall(r"next_ui_title_page disc=SCAL00001 cover=0 index=(\d) detail=(.*)", out)
+                self.assertTrue(pages, out)
+                self.assertEqual(pages[-1], (
+                    "1", "Another version of this game is running. Stop it to rebuild, remove or "
+                         "change this one."))
 
     # The "library" view's tiles at 1280x720: TEST00005, then TEST00006.
     FIRST_TILE = "MOUSE_MOVE=175,260"
@@ -13322,11 +16045,9 @@ class NativePlayerUiTests(unittest.TestCase):
 
     # Remove from library is the title page's lowest control, beside Report a
     # problem: Down presses reach that row whichever action-row buttons are
-    # enabled. Down lands on whichever of the two lies nearest the button above
-    # (the ENHANCEMENTS card's Play mode label is wide enough to lead to either),
-    # so Left settles on Report a problem and Right ends on Remove.
-    DOWN_TO_REMOVE = (("KEY_DOWN", "WAIT_MS=80") * 6 +
-                      ("KEY_LEFT", "WAIT_MS=80", "KEY_RIGHT", "WAIT_MS=80"))
+    # enabled. Down from the SESSION RECORDING card's switch, at the column's left
+    # edge, lands on Report a problem, and Right ends on Remove.
+    DOWN_TO_REMOVE = ("KEY_DOWN", "WAIT_MS=80") * 6 + ("KEY_RIGHT", "WAIT_MS=80")
 
     def remove_run(self, events: tuple[str, ...],
                    runtime_root_arg: str | None = None) -> list[dict[str, str]]:
@@ -13353,7 +16074,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["games"], frames[0]["games"], "Cancel removes nothing")
 
         frames = self.remove_run((*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                                  "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"))
+                                  "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=400"))
         confirm = [frame for frame in frames if frame["next_focus"] == self.REMOVE_CONFIRM]
         self.assertTrue(confirm, "the dialog's Remove button takes focus")
         last = frames[-1]
@@ -13364,6 +16085,97 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(last["next_focus"], self.library_item(0))
         self.assertEqual(last["selected_disc"], "TEST00006")
 
+    def test_remove_opens_while_its_sizes_are_measured(self) -> None:
+        """#5531: the dialog opens before the sizes are known, says that they are measured, and
+        its buttons work meanwhile. Failing-before: the sizes were added up before the dialog
+        opened, on the thread that draws."""
+        saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"x" * 2048}
+        for hold, sized in (("60000", False), ("300", True)):
+            with self.subTest(hold=hold):
+                started = time.monotonic()
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=900",
+                                "KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200",
+                                "KEY_ESCAPE", "WAIT_MS=200"),
+                    wait_background=True, dedicated_data_root=True, save_fixture=saves,
+                    env_extra={"NK_UI_TEST_REMOVE_MEASURE_HOLD_MS": hold,
+                               "NK_UI_TEST_PAGE_TEXT": "1"})
+                pages = [line for line in str(run["stdout"]).splitlines()
+                         if "page_text" in line and "ALSO DELETE THIS GAME" in line]
+                self.assertIn("Measuring\u2026 \u00b7 Your saves stay.", pages[0])
+                self.assertIn("\u2713", pages[-1], "the saves box was ticked meanwhile")
+                self.assertEqual("2.0 KB" in pages[-1], sized, pages[-1])
+                self.assertEqual("Measuring" in pages[-1], not sized, pages[-1])
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["next_route"], "2", "Back closed the dialog")
+                self.assertLess(time.monotonic() - started, 50.0, "closing ends the measuring")
+
+    def test_remove_keeps_drawing_and_drops_presses_made_meanwhile(self) -> None:
+        """#5531: while a game is removed the card says so and frames go on, and presses made
+        then do nothing on the library that follows. Failing-before: the removal ran on the
+        thread that draws, and the presses waiting in the queue acted on the library: Esc asked
+        to leave, Return opened the next game, S opened Settings, O the file picker."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RETURN", "KEY_ESCAPE", "KEY_S", "KEY_O", "PAD_SOUTH", "PAD_EAST",
+                        self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN", "WAIT_MS=1800"),
+            wait_background=True,
+            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "1200", "NK_UI_TEST_PAGE_TEXT": "1"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        lines = str(run["stdout"]).splitlines()
+        running = [line for line in lines if "page_text" in line and "Keep Nakagawa open" in line]
+        self.assertGreater(len(running), 8, "the card goes on drawing while the worker is held")
+        self.assertIn("Removing", running[0])
+        last = frames[-1]
+        self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1, "the title left once")
+        self.assertEqual((last["next_route"], last["next_at_root"], last["next_focus"]),
+                         ("1", "1", self.library_item(0)))
+        self.assertEqual(self.opened_titles(frames), ["TEST00005"], "no other game's page opened")
+        self.assertNotIn("settings", [frame["view"] for frame in frames])
+        after = [frame["next_route"] for frame in frames if frame["games"] == last["games"]]
+        self.assertEqual(set(after), {"1"}, "nothing opened over the library")
+
+    def test_a_removal_stops_the_older_save_check_until_it_is_done(self) -> None:
+        """#5919 with #5531: the check for older saves reads the old folders, so a removal stops
+        it first, it does not start again while the removal runs, and it does afterwards.
+        Failing-before: neither branch alone knew the other's worker, and on Windows a folder
+        that is being read can't be moved or deleted."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=1800"),
+            dedicated_data_root=True,
+            env_extra={**self.HOLD_OLDER_SAVES, "NK_UI_TEST_REMOVE_HOLD_MS": "900"},
+            **self.older_save_fixture("TEST00005", "TEST00006"))
+        marks = []
+        for line in str(run["stdout"]).splitlines():
+            for text, mark in (("older_saves reading", "read"), ("older_saves stopped", "stop"),
+                               ("Keep Nakagawa open", "remove")):
+                if text in line and marks[-1:] != [mark]:
+                    marks.append(mark)
+        self.assertEqual(marks, ["read", "stop", "remove", "read", "stop"], run["stdout"])
+
+    def test_closing_during_a_removal_stops_it_and_keeps_the_game(self) -> None:
+        """#5531: closing the player while a game is removed waits only for a safe point: the
+        saves that were to go are untouched here, and the removal is not finished behind it."""
+        saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"kept"}
+        started = time.monotonic()
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=120", "KEY_DOWN",
+                        "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RIGHT", self.FINAL_WAIT,
+                        "KEY_RETURN", "WAIT_MS=300"),
+            wait_background=True, dedicated_data_root=True, save_fixture=saves,
+            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "60000", "NK_UI_TEST_PAGE_TEXT": "1"})
+        self.assertIn("Keep Nakagawa open", str(run["stdout"]), "the removal was running")
+        self.assertLess(time.monotonic() - started, 50.0, "closing does not wait for its end")
+        self.assertNotIn("Closing without waiting for the removal", str(run["stderr"]),
+                         "the removal was told to stop, not left behind at the bound")
+        self.assertEqual({name: data for name, data in run["save_fixture"].items()
+                          if name in saves}, saves)
+
     def test_remove_confirmed_on_a_frame_that_cannot_be_drawn_still_removes(self) -> None:
         """Audit F-47574cfb: the frame that confirms Remove from library closes the
         dialog before it ends. When that frame cannot be drawn (the test build stands in
@@ -13373,7 +16185,7 @@ class NativePlayerUiTests(unittest.TestCase):
         open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
         run = self.run_player(
             "library", (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"),
+                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=400"),
             wait_background=True,
             env_extra={"NK_UI_TEST_FAIL_REMOVE_CONFIRM_FRAME": "1"})
         self.assert_next_ui_active(str(run["stdout"]))
@@ -13391,7 +16203,7 @@ class NativePlayerUiTests(unittest.TestCase):
         open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
         run = self.run_player(
             "library", (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                        "KEY_RIGHT", "WAIT_MS=100", "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400"),
+                        "KEY_RIGHT", self.FINAL_WAIT, "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400"),
             wait_background=True,
             env_extra={"NK_UI_TEST_FAIL_REMOVE_CONFIRM_FRAME": "1"})
         stdout = str(run["stdout"])
@@ -13448,7 +16260,7 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "library", (*self.OPEN_FIRST, "MODAL_EXPOSE_AFTER_RIGHT", "WAIT_MS=200",
                         *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"),
+                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=400"),
             wait_background=True, env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": "reorder"})
         frames = run["frames"]
         assert isinstance(frames, list)
@@ -13480,7 +16292,7 @@ class NativePlayerUiTests(unittest.TestCase):
         then held it."""
         open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
         events = (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                  "KEY_RIGHT", "WAIT_MS=100", "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400")
+                  "KEY_RIGHT", self.FINAL_WAIT, "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400")
         runs = {}
         for change in ("unchanged", "insert", "reorder", "remove"):
             runs[change] = self.next_ui_run(
@@ -13505,6 +16317,77 @@ class NativePlayerUiTests(unittest.TestCase):
                       "a held action whose game is gone says it was dropped")
         self.assert_held_drop_logged(runs["remove"], "TEST00005")
 
+    REMOVE_SAVES = str(0x4403)
+    NO_BACKUP_BACK = str(0x4405)
+    NO_BACKUP_DELETE = str(0x4406)
+
+    def test_remove_with_saves_that_cannot_be_backed_up_asks(self) -> None:
+        """#5807: with a file where the game's backup folder goes, Remove with the saves asks
+        whether to delete them anyway, with Back focused, for saves on the shared Memory Stick and
+        in the game's own folder, with the keyboard alone and a controller alone. The Back button
+        and the Back press return to the dialog with its box still ticked and change nothing;
+        Delete without a backup removes the game and its saves. Failing-before: the error card,
+        and no way to delete the saves."""
+        stick = {**self.ready_stick_bring_in_fixture(),
+                 "Memory Stick/PSP/SAVEDATA/TEST00006_SLOT/PARAM.SFO": b"the other game's",
+                 # The first move's record: it moved nothing, so a save's name says whose it is.
+                 ".nakagawa-migration/psp-savedata/plan.json": (
+                     b'{"schema_version":2,"complete_legacy_scope":true,'
+                     b'"includes_stock_discovery":true,"sources":[],"units":[]}\n')}
+        own = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"first",
+               "TEST00006/PSP/SAVEDATA/TEST00006_SLOT/PARAM.SFO": b"second"}
+        blocked = {"../titles/TEST00005/save-backups": b"not a folder"}
+        devices = {"keyboard": ("KEY_RETURN", "KEY_ESCAPE", "KEY_"),
+                   "controller": ("PAD_SOUTH", "PAD_EAST", "PAD_DPAD_")}
+        for place, saves, gone in (
+                ("stick", stick, "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/"),
+                ("own folder", own, "TEST00005/")):
+            for device, (activate, back, arrow) in devices.items():
+                def step(*keys: str) -> tuple[str, ...]:
+                    return tuple(event for key in keys for event in (key, "WAIT_MS=120"))
+
+                def final(key: str) -> tuple[str, ...]:
+                    # Remove, and Delete without a backup, count a press once their first
+                    # second is over (#4318).
+                    return (self.FINAL_WAIT, key, "WAIT_MS=120")
+
+                up, down, left, right = (f"{arrow}{way}" for way in ("UP", "DOWN", "LEFT", "RIGHT"))
+                ask = ("WAIT_MS=200", *step(activate, *(down,) * 6, left, right, activate,
+                                            up, activate, down, left, right), *final(activate))
+                again = (*step(right), *final(activate))
+                for ending, events in (("back", (*ask, *step(activate), *again, *step(back))),
+                                       ("delete", (*ask, *step(right), *final(activate),
+                                                   "WAIT_MS=300"))):
+                    with self.subTest(place=place, device=device, ending=ending):
+                        run = self.next_ui_run("library", events, wait_background=True,
+                                               dedicated_data_root=True,
+                                               save_fixture={**saves, **blocked})
+                        frames = run["frames"]
+                        assert isinstance(frames, list)
+                        trail = [focus for focus, _ in itertools.groupby(
+                            frame["next_focus"] for frame in frames
+                            if frame["next_route"] == self.ROUTE_REMOVE)]
+                        asked = trail.index(self.NO_BACKUP_BACK)
+                        self.assertIn(self.REMOVE_SAVES, trail[:asked], trail)
+                        self.assertNotIn("error", [frame["view"] for frame in frames])
+                        kept = {name: data for name, data in run["save_fixture"].items()
+                                if name in saves}
+                        last = frames[-1]
+                        if ending == "back":
+                            self.assertEqual(trail.count(self.NO_BACKUP_BACK), 2, trail)
+                            self.assertNotIn(self.NO_BACKUP_DELETE, trail)
+                            self.assertEqual((last["next_route"], last["next_focus"]),
+                                             (self.ROUTE_REMOVE, self.REMOVE_CANCEL), trail)
+                            self.assertEqual(last["games"], frames[0]["games"])
+                            self.assertEqual(kept, saves)
+                        else:
+                            self.assertEqual(trail[asked:],
+                                             [self.NO_BACKUP_BACK, self.NO_BACKUP_DELETE], trail)
+                            self.assertEqual(last["next_route"], "1", trail)
+                            self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1)
+                            self.assertEqual(kept, {name: data for name, data in saves.items()
+                                                    if not name.startswith(gone)})
+
     def test_a_held_remove_with_saves_takes_only_that_games_saves(self) -> None:
         """#4555: with the saves box ticked, the held removal deletes the saves of the game the
         dialog named, never those of the game now at its position, and none when that game is
@@ -13519,7 +16402,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 run = self.next_ui_run(
                     "library",
                     (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                     *(tick_saves if ticked else ()), "KEY_RIGHT", "WAIT_MS=100",
+                     *(tick_saves if ticked else ()), "KEY_RIGHT", self.FINAL_WAIT,
                      "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400"),
                     wait_background=True, dedicated_data_root=True, save_fixture=saves,
                     env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": change})
@@ -13535,7 +16418,7 @@ class NativePlayerUiTests(unittest.TestCase):
         its own game when the library changes before the ordinary frame applies it, and opens
         nothing (and says so) when that game is gone. Failing-before: it reported the game
         then at the position the page was drawn for."""
-        events = (*self.OPEN_FIRST, *("KEY_DOWN", "WAIT_MS=80") * 6, "KEY_LEFT", "WAIT_MS=80",
+        events = (*self.OPEN_FIRST, *("KEY_DOWN", "WAIT_MS=80") * 6,
                   "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400")
         for change in ("unchanged", "insert", "reorder", "remove"):
             with self.subTest(change=change):
@@ -13571,11 +16454,42 @@ class NativePlayerUiTests(unittest.TestCase):
                          ("error", "REMOVE_PLAN_FAILED"), "the press opens a named error card")
         self.assertEqual(frames[-1]["games"], frames[0]["games"], "nothing is removed")
 
+    def test_remove_card_total_counts_an_imported_disc_copy(self) -> None:
+        """#5412: the Remove card of a game whose disc is an imported copy names the copy, and
+        its total is the copy's size, as nothing was built. Failing before: the launcher gave
+        the card no size for the copy, so the card named it and showed no total."""
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            base = Path(tmp)
+            data = base / "Nakagawa" / "data"
+            copy = data / "imports" / "Import.iso"
+            write_large_library(base, data, 1, first_fields={"iso_path": str(copy)})
+            copy.parent.mkdir()
+            shutil.copyfile(base / "large-library" / "SCAL00000.iso", copy)
+            # The import's own record (stage_import_save_digest) makes the copy the player's.
+            content, info = copy.read_bytes(), copy.stat()
+            # Windows: the player reads the 32-bit volume serial, Python 3.12+ the 64-bit one.
+            volume = info.st_dev & 0xFFFFFFFF if os.name == "nt" else info.st_dev
+            (copy.parent / ".Import.iso.sha256").write_bytes(
+                f"NKIMPORT1 {len(content)} {volume} {info.st_ino} "
+                f"{hashlib.sha256(content).hexdigest()}\n{copy.name}\n".encode())
+            run = self.next_ui_run(
+                "library", (*self.OPEN_FIRST, "MOUSE_WHEEL=-8", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                            f"MOUSE_ON={self.TITLE_REMOVE}", "MOUSE_DOWN", "MOUSE_UP",
+                            "WAIT_MS=200"),
+                wait_background=True,
+                env_extra={"LOCALAPPDATA": str(base), "XDG_DATA_HOME": str(base),
+                           "NK_UI_TEST_PAGE_TEXT": "1"})
+        cards = [line for line in str(run["stdout"]).splitlines()
+                 if line.startswith("[PLAYER_UI_TEST] page_text ")
+                 and "Imported disc copy to delete: Import.iso" in line]
+        self.assertTrue(cards, run["stdout"])
+        self.assertIn(f"FREES {len(content) / 1024:.1f} KB ", cards[-1])
+
     def test_removing_the_last_tile_focuses_the_add_card(self) -> None:
         """#1304: with no tile after the removed one, focus goes to the add card."""
         frames = self.remove_run(("WAIT_MS=300", self.SECOND_TILE, "MOUSE_DOWN", "MOUSE_UP",
                                   "WAIT_MS=300", *self.DOWN_TO_REMOVE, "KEY_RETURN",
-                                  "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN",
+                                  "WAIT_MS=200", "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN",
                                   "WAIT_MS=400"))
         last = frames[-1]
         self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1, "the title left")
@@ -13691,7 +16605,8 @@ class NativePlayerUiTests(unittest.TestCase):
             width=960, height=540,
             settings={"text_size": 150, "nickname": "Player", "nickname_asked": True,
                       "online_play": True, "online_play_server": "socom.cc",
-                      "online_play_consent": "socom.cc", "online_play_consent_card": 2})
+                      "online_play_consent": "socom.cc",
+                      "online_play_consent_card": self.CARD_VERSION})
         scrolls = self.card_scrolls(run)
         first, last = scrolls[0][0], scrolls[-1][0]
         self.assertNotEqual(first, last, f"the editor opened: {scrolls}")
@@ -13729,6 +16644,42 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertGreater(scrolls[-1][2], 0, f"and is taller than the window: {scrolls}")
         self.assertGreater(scrolls[-2][1], 0, f"the card before was left scrolled: {scrolls}")
 
+    ANDROID_CHECK_AGAIN = str(0x4486)
+
+    def test_every_way_out_of_the_ndk_screen_leaves_it(self) -> None:
+        """#5910: once the Android NDK screen was left with Back, Esc or B, Build for Android
+        opens on Build again. Failing before: after Esc and B it opened on the NDK screen."""
+        for leave in (("KEY_ESCAPE",), ("PAD_EAST",), ("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")):
+            with self.subTest(leave=leave[0]):
+                run = self.next_ui_run(
+                    "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android-ndk",
+                                "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=300", *leave,
+                                "WAIT_MS=300", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=300",
+                                "WAIT_LAID_OUT=5000"),
+                    wait_background=True, library_titles=2, timeout=120.0)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                stops = [key for key, _ in itertools.groupby(
+                    (frame["next_route"], frame["next_focus"]) for frame in frames)]
+                shown = stops.index((self.ROUTE_ANDROID, self.ANDROID_CHECK_AGAIN))
+                self.assertIn(("2", self.TITLE_ANDROID), stops[shown:], "the dialog closed")
+                self.assertEqual(stops[-1], (self.ROUTE_ANDROID, self.ANDROID_BUILD))
+
+    def test_choose_apk_works_while_another_build_runs(self) -> None:
+        """#5910: while the queue builds a game, Build for Android still takes an APK; only the
+        build waits. Failing before: Choose APK looked usable and did nothing."""
+        apk = str(ROOT / "build" / "synthetic-nakagawa.apk")
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_ANDROID,
+                        "KEY_RETURN", "WAIT_MS=200",
+                        "START_OTHER_PACKAGE_BUILD", "WAIT_MS=100", f"PICK_FILE={apk}",
+                        "KEY_RETURN", "WAIT_MS=300"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        self.assertIn("pick_file answered", str(run["stdout"]), "Choose APK asked for the picker")
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["next_route"], self.ROUTE_ANDROID)
+
     def test_a_view_that_opens_first_drops_the_android_dialog_request(self) -> None:
         """#5427: a view that opens between Back to build and the next frame takes the place of
         the Build for Android dialog. Here S opens Settings, and leaving it shows the library
@@ -13764,11 +16715,47 @@ class NativePlayerUiTests(unittest.TestCase):
 
     TITLE_ANDROID_FILE = str(0x2025)
 
+    def test_an_android_host_offers_no_build_on_any_page(self) -> None:
+        """#4922: the launcher's own models, built with the host set to Android, offer no build,
+        and this PC's do. Each page asks title_page_can_build_here itself, so a page that turned
+        the answer around fails here."""
+        def drawn(run: dict[str, object]) -> str:
+            pages = re.findall(r"\[PLAYER_UI_TEST\] page_text (.*)", str(run["stdout"]))
+            self.assertTrue(pages, run["stdout"])
+            return " ".join(pages[-1].split())
+
+        def title(run: dict[str, object]) -> tuple[str, str]:
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            return frames[-1]["next_primary"], frames[-1]["next_primary_label"]
+
+        for android in (False, True):
+            env = {"NK_UI_TEST_PAGE_TEXT": "1", **({"NK_UI_TEST_ANDROID_HOST": "1"} if android else {})}
+            wait = ("WAIT_MS=300", "WAIT_LAID_OUT=5000")
+            with self.subTest(android=android, page="wizard"):
+                self.assertEqual("gets it ready to build and play" in drawn(
+                    self.next_ui_run("wizard", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="settings"):
+                self.assertEqual("BUILD TOOLS AND CACHE" in drawn(
+                    self.next_ui_run("settings", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="game found"):
+                self.assertEqual("then build it there to play" in drawn(
+                    self.next_ui_run("supported", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="library"):
+                run = self.next_ui_run("library", wait, library_titles=1, wait_background=True,
+                                       env_extra=env)
+                self.assertEqual(title(run), ("0", "disabled:") if android else ("2", "BUILD_GAME"))
+            with self.subTest(android=android, page="title"):
+                run = self.next_ui_run("library", (*wait, "KEY_RETURN", *wait), library_titles=1,
+                                       wait_background=True, env_extra=env)
+                self.assertEqual("BUILD GAME" in drawn(run), not android)
+                self.assertEqual("CHOOSE EXPORTED FILE" in drawn(run), android)
+
     def test_android_title_page_offers_choose_exported_file(self) -> None:
         """#4212: on an Android host a game with no package offers Choose exported file; the button
-        takes the focus and opens the picker, and the file picked goes to the job, which here (a PC
-        has no package inbox) refuses with ANDROID_FILE_FAILED and "Nothing was added.", on the
-        usual error screen. All of it is the same with Developer mode off and on; only on draws the
+        takes the focus and opens the picker, and after Add in the question the file picked goes to
+        the job, which here (a PC has no package inbox) refuses with ANDROID_FILE_FAILED and "Nothing
+        was added.", on the usual error screen. All of it is the same with Developer mode off and on; only on draws the
         import folder's path (#5509).
         Failing before: the page had no such button and nothing asked for the picker; then the path
         was drawn with Developer mode off too."""
@@ -13781,8 +16768,9 @@ class NativePlayerUiTests(unittest.TestCase):
                     run = self.run_player(
                         "library",
                         ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "KEY_LEFT", "WAIT_MS=200",
-                         "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=600",
-                         "KEY_ESCAPE", "WAIT_MS=200"),
+                         "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=300",
+                         "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN",
+                         "WAIT_MS=600", "KEY_ESCAPE", "WAIT_MS=200"),
                         wait_background=True, library_titles=1, timeout=120.0,
                         settings={"developer_mode": developer_mode},
                         env_extra={"NK_UI_TEST_ANDROID_TITLE": "1",
@@ -13806,6 +16794,40 @@ class NativePlayerUiTests(unittest.TestCase):
                               "the button asked for the picker")
                 self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]),
                               "the refused file names its code")
+
+    def test_android_page_says_what_the_real_import_folder_holds(self) -> None:
+        """#4932: from the folder on disk to the words on the page, through the inspection the app
+        uses: an empty import folder asks for the exported file, and folders copied without their
+        identity record, without their completion record or one level too deep can't be used."""
+        ask = "choose its .nkandroid file here."
+        unusable = "The copied folders can't be used. Choose the game's .nkandroid file instead."
+        manifest = "packages/SCAL00000/completion-manifest.json"
+        identity = "title-input-identities/SCAL00000/title-input-identity.json"
+        for label, files, words in (("empty", (), ask),
+                                    ("no identity record", (manifest,), unusable),
+                                    ("no completion record", (identity,), unusable),
+                                    ("one level too deep", (f"copy/{manifest}", f"copy/{identity}"),
+                                     unusable)):
+            with self.subTest(folder=label):
+                with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                    session = Path(tmp) / "session.txt"
+                    session.write_bytes(b"")
+                    inbox = Path(tmp) / "inbox"
+                    inbox.mkdir()
+                    for name in files:
+                        (inbox / name).parent.mkdir(parents=True, exist_ok=True)
+                        (inbox / name).write_text("{}", encoding="utf-8")
+                    run = self.run_player(
+                        "library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+                        wait_background=True, library_titles=1, timeout=120.0,
+                        env_extra={"NK_UI_TEST_ANDROID_TITLE": "1",
+                                   "NK_UI_TEST_ANDROID_INBOX": str(inbox),
+                                   "NK_UI_TEST_GAME_EVENTS": str(session)})
+                draws = [" ".join(line.split())
+                         for line in re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))]
+                self.assertTrue(draws, "the game's page was drawn")
+                self.assertIn(words, draws[-1])
+                self.assertNotIn(unusable if words == ask else ask, draws[-1])
 
     def test_android_page_of_an_installed_game_offers_choose_exported_file(self) -> None:
         """#5524: a game with a build keeps Choose exported file, beside PLAY and never the first
@@ -13839,7 +16861,8 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.run_player(
                 "ready",
                 ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "KEY_RIGHT", "WAIT_MS=200",
-                 "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=600"),
+                 "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=300",
+                 "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=600"),
                 post_build_ready=True, wait_background=True, timeout=120.0,
                 env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_GAME_EVENTS": str(session)})
         frames = run["frames"]
@@ -13849,6 +16872,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(self.TITLE_ANDROID_FILE, focus, "the button is next to PLAY")
         self.assertIn("pick_file answered", str(run["stdout"]), "the button asked for the picker")
         self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]), "the picked file went to the job")
+
+    def test_a_handheld_is_a_device_and_its_buttons_lead(self) -> None:
+        """#5109: on a Steam Deck (SteamDeck=1, which Steam sets) a game's page says "this device",
+        and with no input yet its prompts name the controller's buttons; a key goes back to the
+        keyboard's. Another PC reads as before.
+        Failing before: both said "this PC" and began with the keyboard's prompts."""
+        for deck, word in (("1", "device"), ("0", "PC")):
+            with self.subTest(steam_deck=deck):
+                with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                    session = Path(tmp) / "session.txt"
+                    session.write_bytes(b"")
+                    run = self.run_player(
+                        "ready", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "WAIT_LAID_OUT=5000"),
+                        post_build_ready=True, wait_background=True, timeout=120.0,
+                        env_extra={"SteamDeck": deck, "NK_UI_TEST_GAME_EVENTS": str(session),
+                                   "NK_UI_TEST_PAGE_TEXT": "1"})
+                output = str(run["stdout"])
+                draws = [" ".join(line.split())
+                         for line in re.findall(r"title_draw running=\d (.*)", output)]
+                self.assertIn(f"Built for this {word} and ready to play.", draws[-1])
+                self.assertIn("KEYBOARD AND MOUSE", draws[-1], "the key pressed decides the prompts")
+                first = re.findall(r"page_text (.*)", output)[0]
+                self.assertEqual("XBOX-STYLE CONTROLLER" in first, deck == "1", first)
 
     def test_android_title_page_follows_a_developer_mode_change(self) -> None:
         """#5509: Developer mode turned on in Settings shows the import folder's path when the
@@ -13921,6 +16967,326 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("pick_taken what=disc", str(run["stdout"]), "the reply was not taken")
         self.assertEqual((frames[-1]["next_route"], frames[-1]["view"]), ("2", "library"),
                          "the game's page stays as it was")
+        # Back on the library, the launcher says that the disc was not added (#5909).
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_O", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+                        f"PICK_FILE={iso}", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=300"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        notices = [line for line in str(run["stdout"]).splitlines() if "] library_notice frame=" in line]
+        self.assertTrue(notices and "The disc you chose wasn't added" in notices[-1], notices)
+
+    def test_a_disc_pick_comes_after_the_launchers_question(self) -> None:
+        """#5909: the launcher asks something while the file window is open, then the player chooses a
+        disc. The question stays until it is answered, and the disc is looked at after it.
+        Failing before: the question counted as a page the player went to, and the disc was dropped."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_O", "WAIT_MS=200", "ASK_ADD_BUILD=import", "WAIT_MS=300",
+                        f"PICK_FILE={iso}", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=400"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(self.screens(run)[-3:],
+                         [self.ADD_BUILD_VIEW, self.LIBRARY_VIEW, ("error", "1")])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+
+    def test_a_disc_pick_survives_the_rebuild_question(self) -> None:
+        """#5909: the same with the question about games an older Nakagawa built, which opens by itself
+        soon after an update's first start."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run = self.next_ui_run(
+            "ready", ("KEY_O", f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                      f"PICK_FILE={iso}", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=400"),
+            post_build_ready=True, package_built_by="v0.0.1", wait_background=True, timeout=120.0,
+            env_extra=self.CLI_INSTALL_ROOT)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("1", self.ROUTE_REBUILD), [(f["picker"], f["next_route"]) for f in frames],
+                      "the question opened while the file window was open")
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+
+    def test_a_disc_waits_for_the_question_about_newer_versions(self) -> None:
+        """#5909: the question about newer versions opens by itself over the library, here as a game
+        ends. A disc chosen in a file window that was open before it is looked at after its answer.
+        Back is an answer: it is saved before the disc's card opens, so the question does not come
+        back.
+        Failing before: the question counted as a page the player went to, and the disc was dropped."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run, focus, _, saved = self.update_question_run(
+            "KEY_O", "WAIT_MS=1200", "GAME_EXIT=0", "WAIT_MS=300", f"PICK_FILE={iso}", "WAIT_MS=300",
+            "ASSERT_VIEW=library", "KEY_ESCAPE", "WAIT_MS=400",
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00005"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("1", self.UPDATE_QUESTION_VIEW[1]),
+                      [(f["picker"], f["next_route"]) for f in frames],
+                      "the question opened while the file window was open")
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual((focus, saved[0]), ([self.UPDATE_QUESTION_YES], True))
+        self.assertEqual(self.screens(run)[-3:],
+                         [self.UPDATE_QUESTION_VIEW, self.LIBRARY_VIEW, ("error", "1")])
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+
+    def test_a_dropped_disc_waits_for_an_open_question(self) -> None:
+        """#5909: the first of two dropped discs is closed, and "Add this game build?" is asked over the
+        library. The second disc's card opens after the answer. Opened at once, it would end the
+        question with Cancel."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "DROP_BEGIN", "DROP_FILE=Z:/dropped/first.iso",
+                        "DROP_FILE=Z:/dropped/second.iso", "DROP_COMPLETE", "WAIT_MS=100",
+                        "ASSERT_VIEW=error", "ASK_ADD_BUILD=import", "KEY_ESCAPE", "WAIT_MS=300",
+                        "ASSERT_VIEW=library", "KEY_ESCAPE", "WAIT_MS=300"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("1", self.ADD_BUILD_VIEW[1]),
+                      [(f["drop_pending"], f["next_route"]) for f in frames],
+                      "the second disc waits behind the question")
+        self.assertEqual((frames[-1]["view"], frames[-1]["drop_pending"]), ("error", "0"))
+
+    def test_a_disc_pick_survives_the_end_of_a_builds_check(self) -> None:
+        """#5909: Add disc is pressed while a finished build is still being checked, and the check ends
+        before the player chooses. The library is then another view and the same page."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "KEY_O", "WAIT_MS=100",
+                      "WAIT_VIEW=ready_library,15000", f"PICK_FILE={iso}", "WAIT_MS=400"),
+            wait_background=True, build_ready_test=True, timeout=120.0,
+            env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "3000"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("library", "1"), [(f["view"], f["picker"]) for f in frames],
+                      "the file window opened before the check ended")
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+
+    # Both answers of two open picker requests, in each order (PICK_HELD): 0 is the older one.
+    PICK_ORDERS = {"older first": "PICK_HELD=0:{0}|1:{1}", "newer first": "PICK_HELD=1:{1}|0:{0}",
+                   "at once": "PICK_HELD_AT_ONCE=0:{0}|1:{1}"}
+
+    @staticmethod
+    def picks_dropped(run: dict[str, object], kind: str) -> int:
+        """How many answers of this kind of picker the player reported as not used."""
+        return str(run["stderr"]).count(
+            f"PICK_DROPPED: a late {kind} picker reply was not used (a newer request replaced it)")
+
+    def test_of_two_open_disc_pickers_only_the_newer_answer_is_used(self) -> None:
+        """#4824: O asks for a second disc picker while the first is still open. The answer to the
+        second is used and the answer to the first is reported, whichever comes first."""
+        with tempfile.TemporaryDirectory(prefix=".two-pickers-", dir=ROOT) as tmp:
+            older = Path(tmp) / "older.iso"
+            older.write_bytes(b"synthetic invalid PSP disc image\n")
+            newer = Path(tmp) / "newer.iso"
+            create_test_iso_with_executables(newer, build_plain_mips_elf(), disc_id="TEST00043",
+                                             title="Synthetic Newer Disc")
+            for name, answers in self.PICK_ORDERS.items():
+                with self.subTest(order=name):
+                    run = self.next_ui_run(
+                        "library", ("WAIT_LAID_OUT=60000",
+                                    "PICK_HOLD", "KEY_O", "WAIT_LAID_OUT=60000",
+                                    "PICK_HOLD", "KEY_O", "WAIT_LAID_OUT=60000",
+                                    answers.format(older, newer),
+                                    "WAIT_VIEW=experimental|unsupported|supported|error,60000"))
+                    stdout = str(run["stdout"])
+                    self.assertIn("pick_held request=1 answered", stdout)
+                    self.assertEqual(self.picks_dropped(run, "disc"), 1, run["stderr"])
+                    self.assertEqual(stdout.count("pick_taken what=disc main_thread=1"), 1, stdout)
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["error"], "NONE", "the older file was not opened")
+
+    def test_a_new_disc_request_reports_the_answer_it_displaces(self) -> None:
+        """#4824: the first picker answers just as O asks for another one, before the player took
+        the answer. The new request replaces it, and player_begin_disc_pick reports it.
+        Failing when that report is taken out: nothing names the lost answer."""
+        run = self.next_ui_run(
+            "library", ("WAIT_LAID_OUT=60000", "PICK_HOLD", "KEY_O", "WAIT_LAID_OUT=60000",
+                        "PICK_HOLD", "PICK_HELD_WITH_INPUT=0:displaced.iso", "KEY_O",
+                        "WAIT_LAID_OUT=60000", "PICK_HELD=1:", "WAIT_LAID_OUT=60000"))
+        self.assertIn("pick_held request=1 open", str(run["stdout"]))
+        self.assertEqual(self.picks_dropped(run, "disc"), 1, run["stderr"])
+        self.assertNotIn("pick_taken what=disc", str(run["stdout"]))
+        self.assertEqual(self.screens(run)[-1][0], "library")
+
+    # From a library of one game: its page, Build for Android, then Choose APK, which the
+    # dialog focuses.
+    CHOOSE_APK = ("WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                  f"KEY_DOWN_TO={TITLE_ANDROID},12", "WAIT_LAID_OUT=60000",
+                  "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                  "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000")
+
+    def test_of_two_open_apk_pickers_only_the_newer_answer_is_used(self) -> None:
+        """#4824: Choose APK is asked again, in a dialog opened again, while the first picker is
+        still open. Only the newer answer counts: Build takes the focus exactly when that one
+        names an APK, and the older one is reported, in every order."""
+        for order, answers in self.PICK_ORDERS.items():
+            for older, newer in (("older.apk", ""), ("", "newer.apk")):
+                with self.subTest(order=order, newer=newer or "cancelled"):
+                    run = self.next_ui_run(
+                        "library", (*self.CHOOSE_APK, "KEY_ESCAPE", "WAIT_LAID_OUT=60000",
+                                    "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                                    "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                                    answers.format(older, newer), "WAIT_LAID_OUT=60000"),
+                        library_titles=1, timeout=120.0)
+                    self.assertIn("pick_held request=1 answered", str(run["stdout"]))
+                    self.assertEqual(self.picks_dropped(run, "APK file"), 1, run["stderr"])
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
+                                     (self.ROUTE_ANDROID,
+                                      self.ANDROID_BUILD if newer else self.ANDROID_CHOOSE))
+
+    def test_a_new_apk_request_reports_the_answer_it_displaces(self) -> None:
+        """#4824: as the disc picker's, for player_begin_apk_pick: Choose APK is pressed again
+        and the first picker answers before the new request is made."""
+        run = self.next_ui_run(
+            "library", (*self.CHOOSE_APK, "PICK_HOLD", "KEY_RETURN", "PICK_HELD=0:displaced.apk",
+                        "WAIT_LAID_OUT=60000", "PICK_HELD=1:", "WAIT_LAID_OUT=60000"),
+            library_titles=1, timeout=120.0)
+        self.assertIn("pick_held request=1 answered", str(run["stdout"]))
+        self.assertEqual(self.picks_dropped(run, "APK file"), 1, run["stderr"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["next_focus"], self.ANDROID_CHOOSE)
+
+    # A game's page, then an error card over it whose Choose another disc opens the picker (#4917).
+    PICK_FROM_GAME_PAGE = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "DROP_FILE=gone.iso",
+                           "WAIT_VIEW=error,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=200")
+    IMPORT_CANCEL = str(0x4804)
+
+    def content_env(self, scratch: Path, **extra: str) -> dict[str, str]:
+        """Android's document provider for a regression run: the files in `scratch`, by name."""
+        return {"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_CONTENT_DIR": str(scratch),
+                "NK_UI_TEST_PAGE_TEXT": "1", **extra}
+
+    @staticmethod
+    def content_page_texts(run: dict[str, object]) -> list[str]:
+        return [" ".join(text.split()) for text in re.findall(
+            r"^\[PLAYER_UI_TEST\] page_text (.*)$", str(run["stdout"]), re.MULTILINE)]
+
+    def test_a_copy_started_from_a_games_page_shows_there_and_can_be_canceled(self) -> None:
+        """#4917: the picker opened over a game's page copies the picked document; that page says
+        so while it runs, with Cancel copying, which ends it and stays on the page.
+        Failing before: the page showed nothing until the copy ended."""
+        with tempfile.TemporaryDirectory(prefix=".picked-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            (scratch / "hold").write_bytes(b"")
+            (scratch / "new.iso").write_bytes(b"synthetic")
+            run = self.run_player(
+                "library", (*self.PICK_FROM_GAME_PAGE,
+                            "PICK_FILE=content://com.example/document/new.iso", "WAIT_MS=300",
+                            "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+                            "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+                wait_background=True, library_titles=1, timeout=120.0,
+                env_extra=self.content_env(scratch, NK_UI_TEST_CONTENT_HOLD=str(scratch / "hold")))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        texts = self.content_page_texts(run)
+        self.assertTrue(any("Copying the picked file..." in text and "CANCEL COPYING" in text.upper()
+                            for text in texts), texts[-3:])
+        self.assertIn(("2", self.IMPORT_CANCEL),
+                      [(frame["next_route"], frame["next_focus"]) for frame in frames])
+        self.assertEqual((frames[-1]["view"], frames[-1]["next_route"]), ("library", "2"))
+        self.assertNotIn("Copying the picked file", texts[-1], "Cancel copying ends the copy")
+
+    def test_add_to_library_opens_the_new_games_page(self) -> None:
+        """#4917: a disc picked over another game's page is added from its card; the new game's page
+        opens, and Back goes to the library. Back on the card returns to the page it came from.
+        Failing before: Add to library went back to the other game's page."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import create_test_iso
+
+        with tempfile.TemporaryDirectory(prefix=".picked-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            create_test_iso(scratch / "new.iso", disc_id="TEST00002", title="New Game",
+                            volume_id="TEST00001")
+            picked = (*self.PICK_FROM_GAME_PAGE, "PICK_FILE=content://com.example/document/new.iso",
+                      "WAIT_VIEW=supported,15000", "WAIT_LAID_OUT=5000")
+            for answer, expected in ((("KEY_RETURN",), ("2", "TEST00002")),
+                                     (("KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+                                       "KEY_ESCAPE"), ("1", "TEST00002")),
+                                     (("KEY_ESCAPE",), ("2", "SCAL00000"))):
+                with self.subTest(answer=answer):
+                    run = self.run_player(
+                        "library", (*picked, *answer, "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+                        wait_background=True, library_titles=1, timeout=120.0,
+                        env_extra=self.content_env(scratch))
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual((frames[-1]["next_route"], frames[-1]["selected_disc"]),
+                                     expected, run["stderr"])
+
+    def test_choose_files_adds_the_games_own_files_and_checks_the_disc_again(self) -> None:
+        """#4871: on Android the card of a disc that needs decrypted files has Choose files. The
+        files picked are copied in, the disc is checked again by itself and can be added; a file
+        nobody asked for is left out and named, and no log line shows a document's address. An
+        answer that comes after the card was left is dropped.
+        Failing before: the card had Open folder, which leads nowhere on Android."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import (build_plain_mips_elf, build_psp_container,
+                                     create_test_iso_with_executables)
+
+        with tempfile.TemporaryDirectory(prefix=".picked-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            create_test_iso_with_executables(scratch / "game.iso", build_psp_container(),
+                                             disc_id="ULUS99998", title="Needs Files")
+            (scratch / "eboot.ELF").write_bytes(build_plain_mips_elf())
+            (scratch / "notes.txt").write_bytes(b"synthetic")
+            # Choose files is pressed twice: as with the other pickers (#5923) one opens, and it answers.
+            ask = ("WAIT_MS=1000", "KEY_O", "PICK_FILE=content://com.example/document/game.iso",
+                   "WAIT_VIEW=experimental,15000", "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100",
+                   "KEY_RETURN", "KEY_RETURN", "WAIT_MS=200")
+            answer = ("PICK_FILES=content://com.example/document/eboot.ELF|"
+                      "content://com.example/document/notes.txt")
+            added, late = (self.run_player(
+                "library", (*ask, *steps, "WAIT_MS=1000", "WAIT_LAID_OUT=5000"),
+                wait_background=True, library_titles=1, timeout=120.0,
+                env_extra=self.content_env(scratch)) for steps in ((answer,), ("KEY_ESCAPE", answer)))
+        texts = self.content_page_texts(added)
+        guide = [text for text in texts if "NEEDS YOUR FILES" in text.upper()]
+        self.assertTrue(guide, texts[-1])
+        self.assertIn("CHOOSE FILES", guide[0].upper())
+        self.assertNotIn("OPEN FOLDER", guide[0].upper())
+        self.assertNotIn("decrypted" + os.sep, guide[0])
+        self.assertIn("ADD TO LIBRARY", texts[-1].upper())
+        self.assertIn("Not on the list, so left out: notes.txt.", texts[-1])
+        frames = added["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["view"], frames[-1]["input_class"]),
+                         ("experimental", "decrypted-retail"))
+        self.assertIn("[PLAYER] Chosen program files: 1 of 2 added.", str(added["stdout"]))
+        self.assertNotIn("content://", str(added["stdout"]) + str(added["stderr"]))
+        self.assertNotIn("PICK_DROPPED", str(added["stderr"]), "the second press drops no answer")
+        self.assertNotIn("The file picker could not open", str(added["stderr"]))
+        self.assertIn("PICK_DROPPED: a late program file picker reply was not used",
+                      str(late["stderr"]))
+        self.assertNotIn("Chosen program files", str(late["stdout"]))
+
+    def test_leaving_the_card_ends_the_copy_of_the_games_own_files(self) -> None:
+        """#4871 with #5923: a disc's copy goes on while other pages are open, but the copy of a
+        game's own files belongs to its card. Back on the card ends it: nothing is placed, and no
+        card opens for the files as if they were a disc."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import (build_plain_mips_elf, build_psp_container,
+                                     create_test_iso_with_executables)
+
+        with tempfile.TemporaryDirectory(prefix=".picked-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            create_test_iso_with_executables(scratch / "game.iso", build_psp_container(),
+                                             disc_id="ULUS99998", title="Needs Files")
+            (scratch / "eboot.ELF").write_bytes(build_plain_mips_elf())
+            (scratch / "eboot.ELF.hold").write_bytes(b"")
+            run = self.run_player(
+                "library", ("WAIT_MS=1000", "KEY_O", "PICK_FILE=content://com.example/document/game.iso",
+                            "WAIT_VIEW=experimental,15000", "WAIT_LAID_OUT=5000", "KEY_RIGHT",
+                            "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200",
+                            "PICK_FILES=content://com.example/document/eboot.ELF", "WAIT_MS=500",
+                            "KEY_ESCAPE", "WAIT_VIEW=library,5000", "WAIT_MS=1000", "ASSERT_VIEW=library"),
+                wait_background=True, library_titles=1, timeout=120.0, env_extra=self.content_env(scratch))
+        self.assertTrue(any("CANCEL COPYING" in text.upper() for text in self.content_page_texts(run)))
+        self.assertIn("[PLAYER] Chosen program files: 0 of 1 added, stopped.", str(run["stdout"]))
 
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)
@@ -14150,9 +17516,9 @@ class NativePlayerUiTests(unittest.TestCase):
         the focused Play mode button whole above the prompt bar, and Up still reaches the
         card's buttons. Stepping on through Ace removes the offer, and back at the library's
         Authentic the Fonts card is back with Play mode still whole: below PLAY's row since
-        PLAY first (#4890), so Down reaches it."""
+        PLAY first (#4890), so Down reaches it. At 150 % text Play mode has the row under PLAY
+        (#5917): Down reaches it from PLAY, and Up passes PLAY on the way to the card."""
         play = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800", "GAME_EXIT=0", "WAIT_MS=400")
-        to_authentic = ("KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=600")
         offer = {str(0x2011), str(0x2012)}  # PLAYER_UI_ID_TITLE_TURN_ON_ACE / _ACE_NOT_NOW
         with tempfile.TemporaryDirectory(prefix=".ace-offer-mode-", dir=ROOT) as tmp:
             for width, height, size, through_ace in ((1280, 720, 100, False),
@@ -14160,6 +17526,9 @@ class NativePlayerUiTests(unittest.TestCase):
                                                      (960, 540, 150, True)):
                 label = f"{width}x{height} {size}% through_ace={through_ace}"
                 with self.subTest(label):
+                    under = size == 150
+                    to_authentic = ("KEY_DOWN" if under else "KEY_RIGHT", "WAIT_MS=200",
+                                    "KEY_RETURN", "WAIT_MS=600")
                     steps = to_authentic + (("KEY_RETURN", "WAIT_MS=300") * 3 if through_ace
                                             else ())
                     common = dict(width=width, height=height, post_build_ready=True,
@@ -14179,7 +17548,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assert_focus_ring_clear_of_prompt_bar(shot, label)
                     # Down may first take the action row's wrapped line at 150 % text.
                     move = (("KEY_DOWN", "WAIT_MS=300") * 3 if through_ace
-                            else ("KEY_UP", "WAIT_MS=300"))
+                            else ("KEY_UP", "WAIT_MS=300") * (2 if under else 1))
                     moved = self.next_ui_run("ready", play + steps + move,
                                              **common)  # type: ignore[arg-type]
                     trail = self.focus_trail(moved)
@@ -14247,14 +17616,14 @@ class NativePlayerUiTests(unittest.TestCase):
             shots = {arrives: Path(tmp) / f"arrives-{arrives}.bmp" for arrives in (False, True)}
             runs = {}
             for arrives, shot in shots.items():
-                # Until the check has ended and a frame after it is drawn, however long the
-                # check takes, then time for the page's scroll to settle before the capture.
-                events = opened + (("ENHANCEMENT_ARRIVES=TEST00043",) if arrives else ()) + (
-                    "WAIT_DISC_CHECK=30000", "WAIT_MS=1500")
+                # The check is held until this game's declaration, or another game's, arrives:
+                # a check that ended during the walk would move its stops. Then until it has
+                # ended and a frame after it is drawn, and time for the page's scroll to settle.
+                events = opened + ("ENHANCEMENT_ARRIVES=TEST000" + ("43" if arrives else "05"),
+                                   "WAIT_DISC_CHECK=30000", "WAIT_MS=1500")
                 runs[arrives] = self.next_ui_run(
                     "library", events, drop_bytes=("synthetic.iso", iso), disc_list=disc_list,
-                    env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival" if arrives
-                               else "1500"},
+                    env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival"},
                     settings=settings, screenshot_path=shot, width=960, height=540)
             strokes = {arrives: self.focus_ring_strokes(shot) for arrives, shot in shots.items()}
         for arrives, run in runs.items():
@@ -14323,16 +17692,16 @@ class NativePlayerUiTests(unittest.TestCase):
                      f"crc=\"{zlib.crc32(iso):08x}\" "
                      f"sha1=\"{hashlib.sha1(iso).hexdigest()}\"/></game>\n</datafile>\n")
         pause = "WAIT_MS=300"
-        # Add the disc, open its page (the library's third tile): BUILD GAME has focus.
+        # Add the disc, which opens its page: BUILD GAME has focus.
         opened = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
                   "KEY_RETURN", "WAIT_MS=400", "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT",
                   "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
         # Down past the action row's wrapped line, which 100 % text at 1280 has none of, and
         # Build for Android to the Fonts card's GET FONTS FROM MY PSP, below the action row since
-        # PLAY first (#4890), up to the action row and down again.
+        # PLAY first (#4890), up to the page's main button, BUILD GAME (#4969), and down again.
         def before(size: int) -> tuple[str, ...]:
-            return ("PAD_DPAD_DOWN", pause) * (2 if size == 100 else 3) + (
-                "PAD_DPAD_UP", pause, "PAD_DPAD_DOWN", pause)
+            down = ("PAD_DPAD_DOWN", pause) * (2 if size == 100 else 3)
+            return down + ("PAD_DPAD_UP", pause) + down
 
         # The declaration arrives; the held disc check reads it and the offer replaces the
         # Fonts card while focus sits on GET FONTS. Then down the whole page and back up.
@@ -14418,9 +17787,9 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(self.title_play(run)["TEST00006"],
                              {"mode": "library", "ace_offer": "shown"}, label)
 
-        # 960x540 at 150 %: six Tabs reach REPORT A PROBLEM, at the foot of the page's card
-        # column, and the game ends. The offer appears above the view; the wheel over that
-        # column scrolls back up to it.
+        # 960x540 at 150 %: six Tabs reach REPORT A PROBLEM (the recording switch is off while
+        # a game runs), at the foot of the page's card column, and the game ends. The offer
+        # appears above the view; the wheel over that column scrolls back up to it.
         deep = opened + ("KEY_TAB", "WAIT_MS=150") * 6 + ended
         settings = {"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED}
         unseen = self.next_ui_run("ready", deep, width=960, height=540, settings=settings,
@@ -14429,7 +17798,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("next_ui_ace_offer", str(unseen["stdout"]), "scrolled past is not seen")
         self.assertEqual(self.title_play(unseen)["TEST00006"],
                          {"mode": "library", "ace_offer": "pending"})
-        up = ("MOUSE_MOVE=660,330", "WAIT_MS=100", "MOUSE_WHEEL=8", "WAIT_MS=700")
+        up = ("MOUSE_MOVE=660,330", "WAIT_MS=100", "MOUSE_WHEEL=8", "WAIT_MS=100",
+              "MOUSE_WHEEL=8", "WAIT_MS=700")
         walked = self.next_ui_run("ready", deep + up, width=960, height=540, settings=settings,
                                   **common)  # type: ignore[arg-type]
         counted_after(walked, len(deep) + 3, "scrolled up to the offer")
@@ -14495,12 +17865,12 @@ class NativePlayerUiTests(unittest.TestCase):
                       enhancement_packages=package)
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
         # 960x540 at 150 %: the game ends with REPORT A PROBLEM focused, the offer above the
-        # view (test_next_ui_ace_offer_counts_only_once_seen); then up to the primary action,
-        # right to Play mode, which steps Library default to Authentic, Enhanced and Ace.
+        # view (test_next_ui_ace_offer_counts_only_once_seen); then up past Build
+        # for Android to Play mode, on a row of its own, which steps Library default to Authentic,
+        # Enhanced and Ace.
         deep = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = ("KEY_UP", "WAIT_MS=150") * 3 + ("KEY_RIGHT", "WAIT_MS=150") + (
-            "KEY_RETURN", "WAIT_MS=300") * 3
+        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
             settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED},
@@ -14558,8 +17928,7 @@ class NativePlayerUiTests(unittest.TestCase):
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
         deep = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = ("KEY_UP", "WAIT_MS=150") * 3 + ("KEY_RIGHT", "WAIT_MS=150") + (
-            "KEY_RETURN", "WAIT_MS=300") * 3
+        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
             settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED,
@@ -14715,8 +18084,10 @@ class NativePlayerUiTests(unittest.TestCase):
                   "WAIT_LAID_OUT=5000", "KEY_DOWN",
                   "WAIT_LAID_OUT=5000", "KEY_RETURN", "KEY_RIGHT", "WAIT_LAID_OUT=5000",
                   "KEY_RETURN", "WAIT_VIEW=ace_settings,10000", "WAIT_MS=150")
+        # The page's build check moves its controls; WAIT_MS waits for it too.
         run = self.next_ui_run(
-            "ready", events, width=1280, height=720, post_build_ready=True,
+            "ready", (*events[:2], "WAIT_MS=100", *events[2:]), width=1280, height=720,
+            post_build_ready=True,
             wait_background=True, settings=settings,
             enhancement_packages={"TEST00006": "display-smoke-v1"})
         trail = self.focus_trail(run)
@@ -14731,6 +18102,159 @@ class NativePlayerUiTests(unittest.TestCase):
                  if page.get("title") == "TEST00006"]
         self.assertTrue(modes and all(str(mode).startswith("Library") for mode in modes),
                         f"Enter on Enhanced options opens them in the new mode: {modes}")
+
+    TITLE_PLAY_ONLINE = str(0x2031)
+    # Down from PLAY: past Build for Android, where that starts a second line of PLAY's row.
+    TO_PLAY_ONLINE = (f"KEY_DOWN_TO={TITLE_PLAY_ONLINE},4",)
+    ORIGINAL_GAME = "variant=none mode=Enhanced cheats=0"
+
+    def play_online_run(self, events: tuple[str, ...], *, ad_hoc_play: int | None = 3,
+                        settings: dict[str, object] | None = None,
+                        **kwargs: object) -> tuple[dict[str, object], list[str]]:
+        """A game on Ace with 60 FPS game logic and cheats on, both its packages built: the run
+        and what each launch was prepared to start."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "WAIT_LAID_OUT=5000", *events),
+            post_build_ready=True, wait_background=True, ace_ready=True, ad_hoc_play=ad_hoc_play,
+            enhancement_packages={"TEST00006": "display-smoke-v1"},
+            settings={"cheats": True, "title_play": {"TEST00006": {"mode": "ace"}},
+                      **(settings or {})}, **kwargs)
+        started = re.findall(r"^\[PLAYER_UI_TEST\] launch_work disc=TEST00006 (.*?)\r?$",
+                             str(run["stdout"]), re.M)
+        saved = run["settings"]
+        if isinstance(saved, dict):  # None while nothing was saved
+            self.assertIs(saved["cheats"], True, "the Cheats setting stays as it was")
+            self.assertEqual(saved["title_play"]["TEST00006"]["mode"], "ace",
+                             "the game's Play mode stays as it was")
+        return run, started
+
+    def test_next_ui_play_online_first_use_with_the_keyboard(self) -> None:
+        """#5842: the first Play online opens the consent card, and TURN ON starts the original
+        game with no further press. NOT NOW comes back to the game's page and starts nothing.
+        Failing before: the page had no such button, and TURN ON ended in Settings."""
+        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", *self.TO_PLAY_ONLINE, "WAIT_LAID_OUT=5000",
+                 "KEY_RETURN", "WAIT_VIEW=online_play_card,10000", "WAIT_LAID_OUT=5000")
+        run, started = self.play_online_run(
+            (*reach, "KEY_LEFT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=1500"))
+        self.assertIn(self.TITLE_PLAY_ONLINE, self.focus_trail(run))
+        self.assertEqual(started, [self.ORIGINAL_GAME], run["stdout"])
+        settings = run["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual((settings["online_play"], settings["online_play_consent"]),
+                         (True, "socom.cc"))
+
+        run, started = self.play_online_run((*reach, "KEY_RETURN", "WAIT_MS=800"))
+        self.assertEqual(started, [], "NOT NOW starts nothing")
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
+                         ("2", self.TITLE_PLAY_ONLINE), "back on the button of the game's page")
+        self.assertEqual({frame["online_play"] for frame in frames}, {"0"})
+
+    def test_next_ui_play_online_comes_back_from_the_server_picker(self) -> None:
+        """#5842: CHANGE SERVER on the card Play online opened goes to the picker, and Escape or its
+        BACK button comes back to the card with the game still waiting: TURN ON starts it. With
+        either way out going to Settings instead, no card is there and nothing starts."""
+        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", *self.TO_PLAY_ONLINE, "WAIT_LAID_OUT=5000",
+                 "KEY_RETURN", "WAIT_VIEW=online_play_card,10000", "WAIT_LAID_OUT=5000",
+                 "KEY_RIGHT", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                 "WAIT_VIEW=online_play_servers,5000", "WAIT_LAID_OUT=5000")
+        back = f"MOUSE_ON={int(self.SETTINGS_FOCUS['back'])}"
+        for way, steps in (("Escape", ("KEY_ESCAPE",)),
+                           ("BACK", (back, "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP"))):
+            with self.subTest(way=way):
+                run, started = self.play_online_run(
+                    (*reach, *steps, "WAIT_VIEW=online_play_card,5000", "WAIT_LAID_OUT=5000",
+                     "KEY_LEFT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=1500"))
+                self.assertNotIn("online_play_settings", [view for view, _ in self.screens(run)])
+                self.assertEqual(started, [self.ORIGINAL_GAME], run["stdout"])
+
+    def test_next_ui_play_online_says_that_local_play_turns_off(self) -> None:
+        """#5842: with Local play on, the card Play online opens says that TURN ON ends it, and
+        TURN ON does. NOT NOW leaves Local play on."""
+        address = "192.168.1.20/24"
+        local = {"local_play": True, "local_play_address": address, "local_play_consent": address}
+        prefix = "[PLAYER_UI_TEST] page_text "
+        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", *self.TO_PLAY_ONLINE, "WAIT_LAID_OUT=5000",
+                 "KEY_RETURN", "WAIT_VIEW=online_play_card,10000", "WAIT_LAID_OUT=5000")
+        for turn_on in (True, False):
+            with self.subTest(turn_on=turn_on):
+                run, started = self.play_online_run(
+                    (*reach, *(("KEY_LEFT", self.FINAL_WAIT) if turn_on else ()), "KEY_RETURN",
+                     "WAIT_MS=1500"), settings=local, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                drawn = " ".join(line[len(prefix):] for line in str(run["stdout"]).splitlines()
+                                 if line.startswith(prefix))
+                self.assertIn("Local play is on now. It turns off when you choose TURN ON.", drawn)
+                self.assertEqual(started, [self.ORIGINAL_GAME] if turn_on else [], run["stdout"])
+                saved = run["settings"]
+                if turn_on:
+                    assert isinstance(saved, dict)
+                    self.assertEqual((saved["online_play"], saved["local_play"]), (True, False))
+                elif isinstance(saved, dict):  # None while nothing was saved
+                    self.assertEqual((saved["online_play"], saved["local_play"]), (False, True))
+
+    def test_next_ui_play_online_later_use_with_a_controller(self) -> None:
+        """#5842: with the server agreed to before, a controller alone starts the original game
+        in one press, in a 640 x 480 window at 150% text too, where the row above wraps and
+        takes one more Down; PLAY beside it starts Ace."""
+        consented = {"online_play": True, "online_play_server": "socom.cc",
+                     "online_play_consent": "socom.cc", "online_play_consent_card": 2,
+                     "text_size": 150}
+        opened = ("PAD_SOUTH", "WAIT_LAID_OUT=5000")
+        for width, height in ((1280, 720), (640, 480)):
+            with self.subTest(width=width):
+                run, started = self.play_online_run(
+                    (*opened, *("PAD_DPAD_DOWN", "WAIT_LAID_OUT=5000") * 2, "PAD_SOUTH",
+                     "WAIT_MS=1500"), settings=consented, width=width, height=height)
+                trail = self.focus_trail(run)
+                self.assertIn(self.TITLE_PLAY_ONLINE, trail, trail)
+                self.assertNotIn("online_play_card", [view for view, _ in self.screens(run)])
+                self.assertEqual(started, [self.ORIGINAL_GAME], run["stdout"])
+        _run, started = self.play_online_run((*opened, "PAD_SOUTH", "WAIT_MS=1500"),
+                                             settings=consented)
+        self.assertEqual(started, ["variant=fixture-60hz mode=Ace cheats=1"],
+                         "PLAY starts what the game's page is set to")
+
+    def test_next_ui_play_online_build_ends_on_its_own_package(self) -> None:
+        """#5842: a build of the original game, while PLAY starts Ace, is settled by the package
+        it made. A good one ends on the game's page like any build; a missing one shows its card,
+        though the Ace package is fine. Failing before: only the package PLAY starts was checked,
+        and the page stayed on the build."""
+        for original, view, error in ((True, "ready_library", "NONE"),
+                                      (False, "error", "PACKAGE_REVALIDATION_FAILED")):
+            with self.subTest(original=original):
+                run, _started = self.play_online_run(
+                    ("FINISH_ORIGINAL_BUILD", f"WAIT_VIEW={view},10000", "WAIT_MS=300"),
+                    original_package=original)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("building_package", [name for name, _ in self.screens(run)])
+                self.assertEqual((frames[-1]["view"], frames[-1]["error"]), (view, error),
+                                 run["stdout"])
+
+    def test_next_ui_play_online_says_go_offline(self) -> None:
+        """#4959: while Go offline is on a game's page says so under Play online, and a click on the
+        button starts nothing and opens no card. Online the page does not say it."""
+        click = ("KEY_RETURN", "WAIT_LAID_OUT=5000", f"MOUSE_ON={self.TITLE_PLAY_ONLINE}", "WAIT_MS=60",
+                 "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=400")
+        for offline, events in ((True, click), (False, click[:2])):
+            with self.subTest(offline=offline):
+                run, started = self.play_online_run(events, go_offline=offline,
+                                                    env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                self.assertEqual(started, [])
+                self.assertEqual("Go offline is on in Settings." in str(run["stdout"]), offline)
+                self.assertEqual(self.screens(run)[-1][1], self.TITLE_VIEW[1], "the game's page is still open")
+
+    def test_next_ui_play_online_needs_ad_hoc_play(self) -> None:
+        """#5842: a game whose packages count no ad hoc import, or have no count, shows no Play
+        online."""
+        for count in (0, None):
+            with self.subTest(count=count):
+                run, started = self.play_online_run(
+                    ("KEY_RETURN", "WAIT_LAID_OUT=5000", *("KEY_DOWN", "WAIT_LAID_OUT=5000") * 3),
+                    ad_hoc_play=count)
+                self.assertNotIn(self.TITLE_PLAY_ONLINE, self.focus_trail(run))
+                self.assertEqual(started, [])
 
     def test_next_ui_right_from_enhanced_options_reaches_the_60_fps_switch(self) -> None:
         """#4530 review: the game page's 60 FPS switch is not as wide as the button it
@@ -15418,6 +18942,8 @@ class NativePlayerUiTests(unittest.TestCase):
         cases = {
             "TEST00006": ("STOP_GAME", self.PACKAGE_RUNNING),
             "starting:TEST00006": ("STOP_GAME", self.PACKAGE_STARTING),
+            # #5952: stopped, but its program has not ended yet.
+            "stopping:TEST00006": ("disabled:ENDING…", self.PACKAGE_STOPPING),
         }
         for running, (label, state) in cases.items():
             with self.subTest(running=running):
@@ -15427,6 +18953,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(last["next_primary_label"], label)
                 self.assertEqual(last["next_package"], state)
                 self.assertNotIn("boundary", last["next_expect"])
+        # Its library badge too, and it is not said to be starting although no window came.
+        run = self.run_player(
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "CLOSE"),
+            post_build_ready=True, wait_background=True,
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "stopping:TEST00006"})
+        self.assertIn("status=Ending", re.findall(r"next_ui_library_status index=\d+ (status=[^\r\n]+)",
+                                                  str(run["stdout"])))
         # Another game running leaves this title's package card alone.
         other = self.title_frame_with_a_game_running("TEST00001")
         self.assertEqual(other["next_package"], self.PACKAGE_READY)
@@ -15485,7 +19018,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """#5343: Android's full-screen setting hides the system bars, so it has Cancel and Quit
         only: one Right from Cancel is Quit."""
         _, trail, quit = self.leave_run(
-            "KEY_F11", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
+            "KEY_F11", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", self.FINAL_WAIT,
             "KEY_RETURN", env_extra={"NK_UI_TEST_ANDROID_LEAVE": "1"})
         self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
 
@@ -15507,7 +19040,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 run, _, quit = self.leave_run(back, "WAIT_MS=100", select)
                 self.assertEqual((self.screens(run)[-1], quit), (self.LIBRARY_VIEW, False))
             with self.subTest(back=back, choice="quit from a window"):
-                _, trail, quit = self.leave_run(back, "WAIT_MS=100", right, "WAIT_MS=100",
+                _, trail, quit = self.leave_run(back, "WAIT_MS=100", right, self.FINAL_WAIT,
                                                    select)
                 self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
             with self.subTest(back=back, choice="leave full screen"):
@@ -15522,7 +19055,7 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(back=back, choice="quit from full screen"):
                 _, trail, quit = self.leave_run(
                     "KEY_F11", "WAIT_MS=100", back, "WAIT_MS=100", right, "WAIT_MS=100", right,
-                    "WAIT_MS=100", select)
+                    self.FINAL_WAIT, select)
                 self.assertEqual((trail, quit),
                                  ([self.LEAVE_CANCEL, self.LEAVE_FULL_SCREEN, self.LEAVE_QUIT],
                                   True))
@@ -15535,13 +19068,17 @@ class NativePlayerUiTests(unittest.TestCase):
             return " ".join(texts[-1].split())
 
         run, trail, quit = self.leave_run(
-            "PAD_EAST", "WAIT_MS=100", "PAD_DPAD_RIGHT", "WAIT_MS=100", "PAD_SOUTH",
+            "PAD_EAST", "WAIT_MS=100", "PAD_DPAD_RIGHT", self.FINAL_WAIT, "PAD_SOUTH",
             env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00005",
                        "NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
         self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
         self.assertIn("Nakagawa Test Program is still running. Quitting closes it, and anything "
                       "since the game's last save is lost.", drawn(run))
         run, _, _ = self.leave_run("PAD_EAST", "WAIT_MS=100")
+        self.assertNotIn("is still running", drawn(run))
+        # #5952: a game already stopped was answered for, although its program still ends.
+        run, _, _ = self.leave_run("PAD_EAST", "WAIT_MS=100",
+                                   env_extra={"NK_UI_TEST_GAME_RUNNING": "stopping:TEST00005"})
         self.assertNotIn("is still running", drawn(run))
 
     def test_back_in_the_find_box_closes_only_its_keyboard(self) -> None:
@@ -15622,6 +19159,216 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(press=label):
                 screens, _ = self.add_build_run(*events)
                 self.assertEqual(screens[-1], self.ADD_BUILD_VIEW, "the question stays")
+
+    ONLINE_UPDATE_VIEW = ("library", "18")  # PLAYER_UI_ROUTE_ONLINE_UPDATE
+    ONLINE_UPDATE_UPDATE, ONLINE_UPDATE_PLAY = str(0x441A), str(0x441B)
+    ONLINE_ON: dict[str, object] = {
+        "nickname": "Player", "nickname_asked": True, "online_play": True,
+        "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+        "online_play_consent_card": CARD_VERSION, "online_play_update_check": True}
+    # The synthetic package has no real program, so a game that starts ends on one of these.
+    STARTED = ("RUNTIME_NOT_FOUND", "PROCESS_SPAWN_FAILED", "RUNTIME_PREMATURE_EXIT",
+               "RUNTIME_ERROR_EXIT")
+
+    def online_start_run(
+            self, *events: str, version: str | None = UPDATE_NEWER_VERSION, broken: bool = False,
+            changed: dict[str, object] | None = None, delay_ms: int = 0,
+            env_extra: dict[str, str] | None = None, **kwargs: object,
+    ) -> tuple[dict[str, object], list[dict[str, str]], list[str], list[tuple[str, str]]]:
+        """Opens a ready game's page with Online play on, presses Play and gives events: the run,
+        its frames, its update requests and the screens it showed. The answers are synthetic
+        (version None: no answer at all)."""
+        env = {**(env_extra or {})}
+        if delay_ms:
+            env["NK_UI_TEST_UPDATE_CHECK_DELAY_MS"] = str(delay_ms)
+        with tempfile.TemporaryDirectory(prefix=".online-start-", dir=ROOT) as tmp:
+            if version is not None:
+                write_update_fixture(Path(tmp), version=version)
+            if broken:
+                (Path(tmp) / "releases.json").write_text("not JSON", encoding="utf-8")
+            env["NK_UI_TEST_UPDATE_DIR"] = tmp
+            run = self.next_ui_run(
+                "ready", (*self.PLAY_READY_TITLE, "KEY_RETURN", *events), post_build_ready=True,
+                wait_background=True, settings={**self.ONLINE_ON, **(changed or {})},
+                env_extra=env, **kwargs)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        # The fixture's first library is the one right after a disc was added; its pages count
+        # as the library's here.
+        screens = [("library" if view == "ready_library" else view, route)
+                   for view, route in self.screens(run)]
+        return run, frames, update_report(str(run["stdout"]))[1], screens
+
+    def assert_started(self, frames: list[dict[str, str]], started: bool, why: str) -> None:
+        self.assertEqual(any(frame["launch_pending"] == "1" for frame in frames), started, why)
+        self.assertEqual(frames[-1]["error"] in self.STARTED, started, why)
+
+    def test_an_online_game_offers_a_newer_version_before_it_starts(self) -> None:
+        """#5839: by keyboard alone, controller alone and mouse, at 150 % text size too. Play
+        anyway starts the game and doesn't offer that version again; Update opens Settings >
+        Updates, or the release page for a copy that can't update itself; Back starts nothing.
+        One request, for the release list alone."""
+        shown = ("WAIT_UPDATE=available,10000", "WAIT_LAID_OUT=5000")
+        update_target, play_target = (f"MOUSE_ON={self.ONLINE_UPDATE_UPDATE}",
+                                      f"MOUSE_ON={self.ONLINE_UPDATE_PLAY}")
+        click = ("WAIT_MS=50", "MOUSE_DOWN", "MOUSE_UP")
+        for text_size in (100, 150):
+            for label, events, last in (
+                    ("keyboard Update", ("KEY_RETURN",), "updates"),
+                    ("controller Update", ("PAD_SOUTH",), "updates"),
+                    ("mouse Update", (update_target, *click), "updates"),
+                    ("keyboard Play anyway", ("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN"), "error"),
+                    ("controller Play anyway", ("PAD_DPAD_RIGHT", "WAIT_MS=100", "PAD_SOUTH"), "error"),
+                    ("mouse Play anyway", (play_target, *click), "error"),
+                    ("Esc", ("KEY_ESCAPE",), "library"), ("B", ("PAD_EAST",), "library")):
+                with self.subTest(answer=label, text_size=text_size):
+                    _, frames, requests, screens = self.online_start_run(
+                        *shown, *events, "WAIT_MS=1500", changed={"text_size": text_size})
+                    asked = [f for f in frames if f["next_route"] == self.ONLINE_UPDATE_VIEW[1]]
+                    self.assertTrue(asked, screens)
+                    self.assertEqual(asked[0]["next_focus"], self.ONLINE_UPDATE_UPDATE)
+                    self.assertFalse(any(f["launch_pending"] == "1"
+                                         for f in frames[:frames.index(asked[-1])]),
+                                     "nothing starts behind the question")
+                    self.assertEqual(requests, [UPDATE_RELEASES_URL])
+                    self.assertEqual(screens[-1][0], last, screens)
+                    self.assert_started(frames, last == "error", str(screens))
+        with self.subTest("Update in a copy the Windows installer put in place"):
+            run, frames, _, screens = self.online_start_run(
+                *shown, "KEY_RETURN", "WAIT_MS=500", portable_layout="setup")
+            self.assertEqual(re.findall(r"open_url=(\S+)", str(run["stdout"])),
+                             [f"https://github.com/Jstar269/nakagawa-recomp/releases/tag/"
+                              f"v{UPDATE_NEWER_VERSION}"])
+            self.assertEqual(screens[-1], self.TITLE_VIEW)
+            self.assert_started(frames, False, str(screens))
+        with self.subTest("Play anyway, then Play again"):
+            _, frames, requests, screens = self.online_start_run(
+                *shown, "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=error,10000",
+                "KEY_ESCAPE", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=1500")
+            self.assertEqual(screens.count(self.ONLINE_UPDATE_VIEW), 1, screens)
+            self.assertEqual([view for view, _ in screens].count("error"), 2, screens)
+            self.assertEqual(requests, [UPDATE_RELEASES_URL])
+
+    def test_an_online_game_starts_when_there_is_no_newer_version_to_offer(self) -> None:
+        """#5839: the same version, an older one, a broken answer, no connection and no answer in
+        time start the game as always, the last within two seconds. Online play off asks
+        nothing, and neither does a build with no HTTPS transport."""
+        match = re.search(r'define NK_PLAYER_VERSION "([^"]+)"',
+                          (ROOT / "src/player/ui/player_ui_nk.h").read_text(encoding="utf-8"))
+        assert match is not None
+        one = [UPDATE_RELEASES_URL]
+        off = {"online_play": False, "online_play_consent": ""}
+        no_transport = {"NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT": "1"}
+        cases: dict[str, tuple[dict[str, object], list[str]]] = {
+            "same": ({"version": match.group(1)}, one), "older": ({"version": "0.0.1"}, one),
+            "broken": ({"broken": True}, one), "no connection": ({"version": None}, one),
+            "Online play off": ({"changed": off}, []),
+            "no transport": ({"env_extra": no_transport}, []),
+            "late": ({"delay_ms": 5000}, []),   # the request line is printed after the delay
+        }
+        for label, (options, expected) in cases.items():
+            with self.subTest(label):
+                _, frames, requests, screens = self.online_start_run(
+                    "WAIT_MS=3500", **options)  # type: ignore[arg-type]
+                self.assertNotIn(self.ONLINE_UPDATE_VIEW, screens)
+                self.assertNotIn("online_play_card", [view for view, _ in screens])
+                self.assert_started(frames, True, str(screens))
+                self.assertEqual(requests, expected)
+                if label == "late":
+                    held = [f for f in frames if f["next_primary_label"].startswith("disabled:STARTING")]
+                    began = next(f for f in frames if f["launch_pending"] == "1")
+                    waited = int(began["ticks_ms"]) - int(held[0]["ticks_ms"])
+                    # A slow runner's frames are late too, so only a hold with no limit fails here;
+                    # test_player_state.c checks the limit itself.
+                    self.assertTrue(1000 <= waited < 4000, waited)
+
+    def test_back_cancels_an_online_game_that_waits_for_the_version_check(self) -> None:
+        """#5839: while the check runs the game's page keeps drawing, and Esc and B cancel the
+        launch at once and stay on the page. The answer that comes later starts nothing."""
+        for back in ("KEY_ESCAPE", "PAD_EAST"):
+            with self.subTest(back=back):
+                _, frames, _, screens = self.online_start_run(
+                    "WAIT_MS=400", back, "WAIT_MS=1500", delay_ms=1000)
+                held = [f for f in frames if f["next_primary_label"].startswith("disabled:STARTING")]
+                self.assertGreater(len(held), 1, "the page shows the game starting")
+                self.assert_started(frames, False, str(screens))
+                self.assertEqual(screens[-1], self.TITLE_VIEW)
+                self.assertNotIn(self.ONLINE_UPDATE_VIEW, screens)
+                self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
+
+    def test_an_older_yes_to_online_play_sees_the_card_once_more(self) -> None:
+        """#5839: a yes to the newest card from before it named the version check opens the card
+        at the next start of a game, and GitHub is asked only after TURN ON. NOT NOW starts the
+        game with Online play and its consent unchanged; Back starts nothing and changes nothing. A yes to an older card
+        (v0.1.0's) opens no card there: test_next_ui_play_online_later_use_with_a_controller."""
+        before: dict[str, object] = {"online_play_update_check": False}
+        for label, events, asked, online, checked in (
+                ("no answer", (), [], True, False),
+                ("TURN ON", ("KEY_LEFT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=1500"), [UPDATE_RELEASES_URL],
+                 True, True),
+                ("NOT NOW", ("KEY_RETURN", "WAIT_MS=1500"), [], True, False),
+                ("Back", ("KEY_ESCAPE", "WAIT_MS=1500"), [], True, False)):
+            with self.subTest(label):
+                run, frames, requests, screens = self.online_start_run(
+                    "WAIT_MS=600", *events, changed=before)
+                self.assertIn("online_play_card", [view for view, _ in screens])
+                self.assertEqual(requests, asked)
+                self.assertEqual(self.ONLINE_UPDATE_VIEW in screens, label == "TURN ON", screens)
+                self.assert_started(frames, label == "NOT NOW", str(screens))
+                # A file the run did not write again is as it was.
+                settings = run["settings"] or {**self.ONLINE_ON, **before}
+                assert isinstance(settings, dict)
+                self.assertEqual((settings.get("online_play"),
+                                  settings.get("online_play_update_check", False)), (online, checked))
+                if label == "NOT NOW":
+                    self.assertEqual(settings.get("online_play_consent"), "socom.cc")
+                    self.assertIs(settings.get("online_play_update_question_asked"), True)
+                    _, again, requests_again, views_again = self.online_start_run(
+                        "WAIT_MS=1500", changed=settings)
+                    self.assertNotIn("online_play_card", [view for view, _ in views_again])
+                    self.assertEqual(requests_again, [])
+                    self.assert_started(again, True, str(views_again))
+
+    def test_a_picked_exported_file_asks_before_it_is_used(self) -> None:
+        """Choose exported file asks "Add this game build?" once a file is picked, on Cancel. While
+        the question is up, and after Cancel, nothing took the file: the page is back and the job,
+        which a PC refuses with ANDROID_FILE_FAILED, never ran. Add hands the file to it. By keyboard,
+        controller and touch.
+        Failing before: the job got the file as soon as it was picked."""
+        picked = str(ROOT / "build" / "synthetic-exported.nkandroid")
+        cancel, add = self.ADD_BUILD_CANCEL, self.ADD_BUILD_ADD
+        answers: dict[str, tuple[tuple[str, ...], str]] = {
+            "no answer yet": ((), "asks"),
+            "keyboard Cancel": (("KEY_RETURN",), "no"), "Esc": (("KEY_ESCAPE",), "no"),
+            "Android Back": (("KEY_AC_BACK",), "no"),
+            "controller Cancel": (("PAD_SOUTH",), "no"), "B": (("PAD_EAST",), "no"),
+            "touch Cancel": ((f"MOUSE_ON={cancel}", "TOUCH_DOWN", "TOUCH_UP"), "no"),
+            "keyboard Add": (("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN"), "yes"),
+            "controller Add": (("PAD_DPAD_RIGHT", "WAIT_MS=100", "PAD_SOUTH"), "yes"),
+            "touch Add": ((f"MOUSE_ON={add}", "TOUCH_DOWN", "TOUCH_UP"), "yes"),
+        }
+        for label, (events, result) in answers.items():
+            with self.subTest(answer=label), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                session = Path(tmp) / "session.txt"
+                session.write_bytes(b"")
+                run = self.run_player(
+                    "library",
+                    ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "KEY_LEFT", "WAIT_MS=200",
+                     "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=300",
+                     "WAIT_LAID_OUT=5000", *events, "WAIT_MS=600"),
+                    wait_background=True, library_titles=1, timeout=120.0,
+                    env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_GAME_EVENTS": str(session)})
+                frames, screens = run["frames"], self.screens(run)
+                assert isinstance(frames, list)
+                self.assertIn("pick_file answered", str(run["stdout"]))
+                focus = [f["next_focus"] for f in frames if f["next_route"] == self.ADD_BUILD_VIEW[1]]
+                self.assertEqual(focus[:1], [cancel], f"the question opens on Cancel: {screens}")
+                if result == "yes":
+                    self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]))
+                    self.assertEqual(screens[-1][0], "error")
+                else:
+                    self.assertNotIn("ANDROID_FILE_FAILED", str(run["stderr"]))
+                    self.assertEqual(screens[-1], self.ADD_BUILD_VIEW if result == "asks" else self.TITLE_VIEW)
 
     STOP_ROUTE = "6"  # PLAYER_UI_ROUTE_STOP
     STOP_KEEP = str(0x4411)  # PLAYER_UI_ID_STOP_KEEP
@@ -15741,7 +19488,8 @@ class NativePlayerUiTests(unittest.TestCase):
             ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",  # open the running game's title page
              "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300",  # ask, then Esc
              "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",  # ask, then KEEP PLAYING
-             "KEY_RETURN", "WAIT_MS=300", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=300",  # STOP GAME
+             "KEY_RETURN", "WAIT_MS=300", "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN",  # STOP GAME
+             "WAIT_MS=300",
              "CLOSE", "CLOSE"),
             post_build_ready=True, wait_background=True,
             env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006",
@@ -15774,17 +19522,33 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(steps[stopped[0] - 1][0], self.STOP_ROUTE)
         self.assertEqual(steps[stopped[0]][0], "2")
 
-    def game_exit_steps(self, exit_code: int,
-                        before_exit: tuple[str, ...] = ()) -> list[tuple[str, str, str, str, str]]:
+    def test_the_stop_question_closes_once_the_game_is_stopped(self) -> None:
+        """#5952: a stop from elsewhere (the start limit) leaves nothing to ask, although the
+        game's program still ends and counts as running."""
+        run = self.run_player(
+            "ready",
+            ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",
+             "GAME_STOPPING", "WAIT_MS=300", "CLOSE"),
+            post_build_ready=True, wait_background=True,
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        routes = [frame["next_route"] for frame in frames]
+        self.assertIn(self.STOP_ROUTE, routes)
+        self.assertEqual((routes[-1], frames[-1]["game_running"], frames[-1]["next_package"]),
+                         (self.TITLE_VIEW[1], "1", self.PACKAGE_STOPPING))
+
+    def game_exit_steps(self, exit_code: int, before_exit: tuple[str, ...] = (),
+                        leave: str = "KEY_ESCAPE") -> list[tuple[str, str, str, str, str]]:
         """Each change of (route, focus, running, view, error) while a game run from its
-        title page ends with `exit_code`, then Esc twice. `before_exit` runs on the page
+        title page ends with `exit_code`, then `leave` twice. `before_exit` runs on the page
         first."""
         run = self.run_player(
             "ready",
             ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=700",  # open the running game's title page
              *before_exit,
              f"GAME_EXIT={exit_code}", "WAIT_MS=300",  # the game ends on its own
-             "KEY_ESCAPE", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300", "CLOSE"),
+             leave, "WAIT_MS=300", leave, "WAIT_MS=300", "CLOSE"),
             post_build_ready=True, wait_background=True,
             env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"},
         )
@@ -15849,6 +19613,14 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[0]["error_title"], "Build_not_started")
         self.assertEqual(frames[0]["error_badge"], "Build_not_started")
         self.assertEqual(frames[0]["error_retry"], "Try_again")
+        # Try again with the reason still there keeps a card on the screen (#5912). Failing
+        # before: the library opened over it.
+        again = self.run_player("library", ("WAIT_MS=50", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=300"),
+                                error_code="PACKAGE_BUILD_REFUSED")
+        again_frames = again["frames"]
+        assert isinstance(again_frames, list)
+        self.assertIn(str(0x4202), self.focus_trail(again), "Right reaches Try again")
+        self.assertEqual(again_frames[-1]["view"], "error", again["stdout"])
         # Every code the player raises has its own badge (#2007)...
         named = self.run_player("library", ("WAIT_MS=50",), error_code="PYTHON_NOT_FOUND")
         named_frames = named["frames"]
@@ -15910,6 +19682,40 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(dialogs[0]["message"],
                          "A game is still running.\nQuitting closes it, and anything "
                          "since the game's last save is lost.")
+
+    def test_close_notice_fits_small_windows_and_ends_with_the_game(self) -> None:
+        """#4901: at 640x480 and 960x540 with 150 % text the "A game is still running" notice is
+        drawn whole (only lines drawn inside the window are reported), and it goes away when the
+        game ends by itself: the next close then quits without a question."""
+        for width, height in ((640, 480), (960, 540)):
+            with self.subTest(window=f"{width}x{height}"):
+                run = self.next_ui_run(
+                    "library",
+                    # GAME_EXIT needs a game that ran for a second (player_ui_test.c).
+                    ("WAIT_MS=1100", "CLOSE", "WAIT_LAID_OUT=60000", "GAME_EXIT=0",
+                     "WAIT_LAID_OUT=60000", "CLOSE"),
+                    width=width, height=height, settings={"text_size": 150},
+                    env_extra={"NK_UI_TEST_GAME_RUNNING": "1", "NK_UI_TEST_MESSAGEBOX_FAIL": "1"},
+                )
+                stdout = str(run["stdout"])
+                self.assertIn("game_exit code=0 result=PASS", stdout)
+                # A frame's notice lines are printed before its own record.
+                shown: list[tuple[str, str]] = []
+                lines: list[str] = []
+                for line in stdout.splitlines():
+                    if line.startswith("[PLAYER_UI_TEST] quit_notice text="):
+                        lines.append(line.split("text=", 1)[1].strip())
+                    elif line.startswith("[PLAYER_UI_TEST] frame="):
+                        state = (parse_frames(line)[0]["game_running"], " ".join(lines))
+                        if not shown or shown[-1] != state:
+                            shown.append(state)
+                        lines = []
+                self.assertEqual(shown, [
+                    ("1", ""),
+                    ("1", "A game is still running. Close again to quit and lose anything it "
+                          "hasn't saved."),
+                    ("0", "")], stdout)
+                self.assertEqual(len(self.quit_dialogs(stdout)), 1, "only the first close asked")
 
     def test_close_without_a_game_needs_no_confirmation(self) -> None:
         run = self.run_player("library", ("CLOSE",), env_extra={"NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
@@ -16085,6 +19891,66 @@ class FirstRunRouteTests(unittest.TestCase):
                 messages[operation] = box[1]
         self.assertEqual(len(set(messages.values())), 3, messages)
 
+    def test_startup_failure_after_sdl_started_reaches_sdls_own_box(self) -> None:
+        """#4901: without SR_WINDOW_HIDDEN the box is SDL's. Here SDL has started and chosen its
+        dummy video driver, which has no message box, so SDL itself answers that it can't show
+        one, and the player reports that. Failing when the call to SDL is left out."""
+        for operation, failure in (
+            ("SDL_CreateWindow", {"NK_UI_TEST_WINDOW_FAIL": "1"}),
+            ("SDL_CreateRenderer", {"SDL_RENDER_DRIVER": "missing-render-driver"}),
+        ):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                scratch = Path(tmp)
+                result = self.run_route(
+                    scratch, [f"--user-data-root={scratch / 'data'}"],
+                    env_extra={"SDL_VIDEO_DRIVER": "dummy", "SR_WINDOW_HIDDEN": "0", **failure})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertRegex(result.stderr, rf"(?m)^{operation} failed: \S.*$")
+                self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+                self.assertRegex(
+                    result.stderr, r"(?m)^\[PLAYER\] The message box \"Nakagawa Recomp can't start\" "
+                                   r"could not be shown: No message system available\r?$")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "SDL opens its Linux box with zenity")
+    def test_startup_failure_opens_a_box_through_sdls_backend(self) -> None:
+        """#4901: SDL can't start on a Wayland display that isn't there, and its Wayland backend
+        still opens the box, with the zenity program. A stand-in zenity records what it was
+        asked to show, so nothing opens and no display is needed."""
+        if "wayland" not in self.sdl_video_drivers():
+            self.skipTest("this SDL3 has no Wayland backend, so it can open no box without a display")
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            shown = scratch / "shown.txt"
+            zenity = scratch / "bin" / "zenity"
+            zenity.parent.mkdir()
+            zenity.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 4.0.1; exit 0; fi\n"
+                              f"printf '%s\\n' \"$@\" >> '{shown}'\n", encoding="utf-8")
+            zenity.chmod(0o755)
+            result = self.run_route(
+                scratch, [f"--user-data-root={scratch / 'data'}"],
+                env_extra={"SDL_VIDEO_DRIVER": "wayland", "SR_WINDOW_HIDDEN": "0",
+                           "WAYLAND_DISPLAY": str(scratch / "no-display"),
+                           "XDG_RUNTIME_DIR": str(scratch),
+                           "PATH": f"{zenity.parent}{os.pathsep}{os.environ['PATH']}"})
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("SDL_Init failed:", result.stderr)
+            self.assertNotIn("could not be shown", result.stderr)
+            self.assertTrue(shown.is_file(), f"SDL opened no box: {result.stderr}")
+            asked = shown.read_text(encoding="utf-8")
+            self.assertIn("Nakagawa Recomp can't start", asked)
+            self.assertIn("If it keeps happening, report it", asked)
+
+    @staticmethod
+    def sdl_video_drivers() -> list[str]:
+        """The video drivers in the SDL3 the player loads."""
+        import ctypes
+        listed = subprocess.run(["ldd", str(PLAYER_EXE)], capture_output=True, text=True, check=True)
+        found = re.search(r"libSDL3\.so\S* => (\S+)", listed.stdout)
+        assert found is not None, listed.stdout
+        sdl = ctypes.CDLL(found[1])
+        sdl.SDL_GetVideoDriver.restype = ctypes.c_char_p
+        return [sdl.SDL_GetVideoDriver(i).decode() for i in range(sdl.SDL_GetNumVideoDrivers())]
+
     def test_window_startup_failure_stays_quiet_for_captures_and_scripts(self) -> None:
         for option in ("--screenshot", "--ui-test-events=CLOSE"):
             with self.subTest(option=option), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
@@ -16130,6 +19996,29 @@ class FirstRunRouteTests(unittest.TestCase):
             self.assertNotIn("SDL_Init failed", result.stderr)
             self.assertNotIn("SDL_CreateRenderer failed", result.stderr)
             self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+            self.assertEqual(library_disc_ids(scratch), [], "the refused disc was not added")
+
+    def test_headless_unsupported_disc_exits_without_the_launcher(self) -> None:
+        """#4901: a disc that is neither supported nor Experimental (here one with no PARAM.SFO)
+        ends a --launch-now --headless-launch run with exit code 3 and a line that says so.
+        Failing before: no line, and the run went on to open the launcher."""
+        from test_iso_parity import create_test_iso
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            iso = scratch / "no-metadata.iso"
+            create_test_iso(iso, disc_id="ULUS99998")
+            data = iso.read_bytes()
+            self.assertIn(b"PARAM.SFO", data)
+            iso.write_bytes(data.replace(b"PARAM.SFO", b"OTHER.SFO"))
+            result = self.run_route(
+                scratch, [f"--iso={iso}", "--launch-now", "--headless-launch"],
+                env_extra={"SDL_VIDEO_DRIVER": "dummy",
+                           "SDL_RENDER_DRIVER": "missing-render-driver",
+                           "SR_WINDOW_HIDDEN": "1"})
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertIn("[PLAYER] --launch-now could not start UNKNOWN: ", result.stderr)
+            self.assertNotIn("SDL_CreateRenderer failed", result.stderr)
             self.assertEqual(library_disc_ids(scratch), [], "the refused disc was not added")
 
     def test_a_missing_startup_iso_says_so(self) -> None:
@@ -16900,6 +20789,29 @@ int main(int argc, char **argv) {
             self.assertIn(boxed_file.name, dialog[0])
             self.assertEqual((last.read_bytes(), prev.read_bytes()), before)
 
+    def test_command_line_launch_says_it_has_no_achievements(self) -> None:
+        """#5660: a Steam shortcut's --launch-title start loads no achievement set, so with
+        RetroAchievements on the player's log says so and what to do; with it off it says nothing,
+        and neither on a system where Play has no achievements (only Windows can keep the sign-in).
+        Failing before: neither the game nor the log said so."""
+        with tempfile.TemporaryDirectory(prefix=".cli-achievements-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            user_root, layout = self.command_line_fixture(scratch)
+            (user_root / "config").mkdir()
+            for enabled in (True, False):
+                with self.subTest(enabled=enabled):
+                    (user_root / "config" / "settings.json").write_text(json.dumps(
+                        {"schema_version": 2, "achievements_enabled": enabled}), encoding="utf-8")
+                    args, env = self.command_line_args(scratch, user_root, layout, "RUN", 0, 0,
+                                                       ["--launch-title=TEST00006"], False)
+                    run = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True,
+                                         timeout=120, check=False)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertEqual(run.stderr.count(
+                        "[PLAYER] RetroAchievements is off for this game: a game started from Steam "
+                        "or the command line has no achievements yet. To earn them, start it with "
+                        "Play in Nakagawa."), int(enabled and sys.platform == "win32"), run.stderr)
+
     def test_command_line_headless_timeout_names_where_its_output_went(self) -> None:
         """#4201: a --headless-launch run without a frame checkpoint that has not ended inside
         the player's fixed 120 s bound is stopped and exits 7, and the player names where the
@@ -17311,6 +21223,28 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     OVERLAY_SOURCES = ("src/rt/overlay",)
     # The update check's and installer's errors (#2953) reach the launcher's error page.
     UPDATE_CHECK_SOURCE = "src/player/update_check.c"
+    # The words the runtime draws itself (#2953), over the game and on the pause menu. The first
+    # three files write little but such words, so the whole file is swept.
+    RUNTIME_SWEPT = ("src/rt/gpu_sdl3vk/ace_ui.c", "src/rt/dialog_ui.c", "src/rt/osk_overlay_paint.c")
+    # The others are runtime code that also draws: only what they hand to the window is checked.
+    # Each file names the text buffers it draws from. Not checked yet: the texture dump's reasons,
+    # which src/rt/gpu_sdl3vk/ge_gpu.c and sr_texdump_folder_problem write in English and the Dump
+    # textures row draws inside a catalog sentence.
+    RUNTIME_BUFFERS: ClassVar[dict[str, str]] = {
+        "src/rt/gui.c": r"s_host_toast_detail|s_pause_texdump_note|err|s_pause_profile_content|label|value",
+        "src/rt/ace.c": r"v\.text(?:\s*\+\s*len)?|af|xs|tess",
+        "src/rt/perf.c": r"row->\w+",
+        "src/rt/cheats.c": r"words",
+        "src/rt/savedata.c": r"text",
+        "src/rt/hle_data.c": r"text",
+        "src/rt/hle_io.c": r"text",
+        "src/rt/hle_utility.c": r"text",
+        "src/rt/gpu_sdl3vk/sdl3vk.c": r"line|notice",
+    }
+    RUNTIME_SINKS = frozenset({"SDL_RenderDebugText", "gui_toast", "live_row", "words_add"})
+    RUNTIME_TARGET = re.compile(
+        r"(?:(?:\.|->)(?:note|label|host_toast_head|host_toast|notice|notice_head)|\*\s*(?:head|text|hint|limit)"
+        r"|\bk_\w*notice\w*(?:\s*\[\])?)\s*=(?!=)|\bace_tier_name\s*\(|\bdefine\s+\w+_TOAST_HEAD\b")
     # These files provide data or backend diagnostics rather than composing screen text.
     # Still check their text-sink calls. New files get the full check by default.
     SINK_ONLY = frozenset({
@@ -17523,6 +21457,11 @@ class PlayerUiStringSourceTests(unittest.TestCase):
             # The system's tar by its fixed paths on Linux and its options (#5102) are data as well.
             return token in {'"https://"', '"-xf"', '"-C"', '"/usr/bin/tar"', '"/bin/tar"',
                              '"--no-same-owner"', '"--no-same-permissions"'} and call == ""
+        if path in cls.RUNTIME_SWEPT:
+            # Reasons for the log and the names of Vulkan functions, never drawn.
+            return (call in {"set_error", "SDL_SetError", "paint_fail_closed", "sr_dialog_ui_abandon", "gdpa"}
+                    or token == '"vkGetDeviceProcAddr"'
+                    or re.search(r"\bconst char \*next\s*=\s*$", before) is not None)
         if path == "src/rt/overlay/overlay_dev.c":
             # The GE's texture format mnemonics and a hexadecimal guest address, shown verbatim.
             return ((token in cls.OVERLAY_GE_FORMATS and re.fullmatch(r'\s*(?:"\w+",\s*)*', before) is not None)
@@ -17568,7 +21507,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                     and not (token == '"C"' and re.search(r"\bextern\s*$", before))
                     and call not in cls.NON_COPY_CALLS
                     and call != "fprintf(stream)"
-                    and not (call == "player_app_set_error"
+                    and not (call in ("player_app_set_error", "player_app_set_saves_error")
                              and re.fullmatch(r'"(?:SAVES_\w+|REMOVE_PLAN)_FAILED"', token))
                     and not (not in_sink and line in test_lines)
                     and not cls.keep_data_literal(path, token, before, after, in_compatibility_lookup,
@@ -17606,6 +21545,87 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         path = ROOT / self.UPDATE_CHECK_SOURCE
         problems = self.problems(self.UPDATE_CHECK_SOURCE, path.read_text(encoding="utf-8"))
         self.assertEqual(problems, [], "\n".join(problems))
+
+    @classmethod
+    def runtime_problems(cls, path: str, source: str) -> list[str]:
+        """Literal words that runtime code hands to the window: an argument of a drawing call, a
+        value of a drawn field, or the format of a buffer it draws. A function's first statement
+        counts with its name, which is how ace_tier_name's words are found."""
+        buffers = re.compile(rf"\bsnprintf\(\s*(?:{cls.RUNTIME_BUFFERS[path]})\s*,")
+        calls: list[str] = []
+        previous = ""
+        statement = 0
+        problems = []
+        for m in cls.C_TOKEN.finditer(source):
+            if m.lastgroup == "comment":
+                continue
+            token = m.group()
+            if token == "(":
+                calls.append(previous)
+            elif token == ")" and calls:
+                calls.pop()
+            elif token in {";", "}"}:
+                statement = m.end()
+                calls.clear()
+            elif m.lastgroup == "string":
+                text = source[statement:m.start()]
+                drawn = (any(call in cls.RUNTIME_SINKS for call in calls)
+                         or cls.RUNTIME_TARGET.search(text) or buffers.search(text))
+                # An address and a count, shown as they are.
+                if drawn and cls.has_words(token) and token != '"%-11s 0x%08X x%llu %s"':
+                    problems.append(f"{path}:{source.count(chr(10), 0, m.start()) + 1}: "
+                                    f"use NK_UI_STR for {token}")
+            previous = token
+        return problems
+
+    def test_runtime_words_come_from_the_catalog(self) -> None:
+        """#2953: what the runtime draws itself, over the game and on the pause menu, comes from the
+        catalog too."""
+        problems = []
+        for path in self.RUNTIME_SWEPT:
+            problems.extend(self.problems(path, (ROOT / path).read_text(encoding="utf-8")))
+        for path in self.RUNTIME_BUFFERS:
+            source = (ROOT / path).read_text(encoding="utf-8")
+            # gui.c's selftest hands its own words to the toast it tests.
+            source = source.split("#elif defined(SR_GUI_PRESENT_SELFTEST)")[0]
+            if "NK_UI_STR(RUNTIME_" not in source:
+                problems.append(f"{path}: draws no catalog text any more; is it still a drawing file?")
+            problems.extend(self.runtime_problems(path, source))
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_guard_finds_runtime_words_and_keeps_its_diagnostics(self) -> None:
+        source = (
+            's_pause_vram.note = "This window cannot be read now.";\n'
+            'f.host_toast_head = loaded ? NK_UI_STR(RUNTIME_TOAST_LOADED) : "Set completed";\n'
+            'gui_toast(NK_UI_STR(RUNTIME_TOAST_DISC_READ), "Details are in the log.");\n'
+            'snprintf(s_pause_texdump_note, sizeof s_pause_texdump_note, "Not started: %s.", err);\n'
+            '*head = "Drawn in software";\n'
+            'static const char *const k_pause_notice_hint = "Esc resumes the game.";\n'
+            'snprintf(err, sizeof err, "this run has no user data folder or disc ID");\n'
+            'fprintf(stderr, "SR_PAUSE: quit to library\\n");\n'
+            'if (strcmp(value, "off") == 0) return;\n'
+            'snprintf(s_host_toast_detail, sizeof s_host_toast_detail, "%u %s", points, word);\n'
+            'snprintf(s_pause_profile_content, sizeof(s_pause_profile_content), "%llu changed", n);\n'
+            'snprintf(label, sizeof(s_pause_profile_hot[i][0]), "Hot block %u", i + 1u);\n'
+        )
+        problems = self.runtime_problems("src/rt/gui.c", source)
+        self.assertEqual([p.split(":")[1] for p in problems], ["1", "2", "3", "4", "5", "6", "7", "11", "12"])
+        source = (
+            'const char *ace_tier_name(void) { return ace ? "Ace" : NK_UI_STR(RUNTIME_TIER_ENHANCED); }\n'
+            'used = words_add(out, cap, used, "ultrawide");\n'
+            'snprintf(v.text + len, sizeof(v.text) - len, "  SMOOTH OFF");\n'
+            'why_set(why, why_cap, "unknown key");\n'
+        )
+        problems = self.runtime_problems("src/rt/ace.c", source)
+        self.assertEqual([p.split(":")[1] for p in problems], ["1", "2", "3"])
+        source = (
+            'case OSK_CELL_SPACE: label = "SPACE"; break;\n'
+            'SDL_SetError("test seam: surface creation refused");\n'
+            'const char *next = "the live keyboard is unavailable";\n'
+            'fprintf(stderr, "osk: %s", next);\n'
+        )
+        problems = self.problems("src/rt/osk_overlay_paint.c", source)
+        self.assertEqual([p.split(":")[1] for p in problems], ["1"])
 
     def test_guard_finds_update_check_copy_and_keeps_its_data(self) -> None:
         source = (

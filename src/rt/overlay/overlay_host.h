@@ -35,6 +35,9 @@ void nk_overlay_host_destroy(NkOverlayHost *host);
    was played with (sdl3vk_pad_in_use), 0 for none: the prompts follow it from the first
    frame (#4981). Only the pads the game's input opened count as connected. */
 void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint32_t pad_in_use);
+/* Called after nk_overlay_host_open when the game's last input was a finger
+   (sdl3vk_last_input_touch): the prompts are buttons to tap from the first frame. */
+void nk_overlay_host_opened_by_touch(NkOverlayHost *host);
 void nk_overlay_host_close(NkOverlayHost *host);
 bool nk_overlay_host_is_open(const NkOverlayHost *host);
 
@@ -47,8 +50,13 @@ bool nk_overlay_host_is_open(const NkOverlayHost *host);
 bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event);
 /* True when time alone needs a new frame: a held direction repeating, the frame
    after a page change, which navigates by the page's own layout, or a transition
-   still easing. */
+   still easing. The presenter asks on every pass, once it has read the window's events, so
+   this also tells the pages how late it is: they are drawn only when something changed. */
 bool nk_overlay_host_due(const NkOverlayHost *host, double now_s);
+/* When time alone next needs a new frame, on the clock of now_s: now_s itself for a frame that
+   is due, or a held direction's next repeat. False when nothing changes without an event, so
+   the presenter waits for one (#5042). */
+bool nk_overlay_host_next_wake(const NkOverlayHost *host, double now_s, double *at_s);
 
 /* The launcher exports Reduce motion and High contrast as "on", "off" or
    "system" for Automatic. An unset or unknown choice also follows the system

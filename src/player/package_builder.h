@@ -229,6 +229,8 @@ typedef enum {
    the reason the build stopped: that stays the build's own. Above it nothing is said,
    whatever the log says. */
 #define PACKAGE_BUILD_DISK_FULL_LIMIT_BYTES (64u * 1024u * 1024u)
+/* How long a cancelled build may take to end before the player is told that it hasn't. */
+#define PACKAGE_BUILD_STOP_OVERDUE_MS 10000u
 
 typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
@@ -306,6 +308,10 @@ typedef struct {
        and until then no build starts in this session and the build tools stay in
        use (#4456). is_building is false meanwhile. */
     bool stop_pending;
+    /* When package_builder_poll first saw that wait, and whether it has lasted
+       PACKAGE_BUILD_STOP_OVERDUE_MS: the build may not end by itself any more. */
+    uint64_t stop_pending_since_ms;
+    bool stop_overdue;
     int exit_code;
     /* The drive the build writes to (the user data root, else the logs folder), and
        what was measured on it when the build failed: disk_nearly_full when fewer than
@@ -398,13 +404,36 @@ bool package_builder_find_python(char *out_path, size_t out_size);
  * it. False on hosts with no build-tools download (Linux and Android use the system's or
  * the app's own tools by design) and for a source checkout. */
 bool package_builder_release_install(const char *install_root);
+/* Why a search returned no Python (#5898). */
+typedef enum {
+    PACKAGE_PYTHON_OK = 0,
+    PACKAGE_PYTHON_MISSING,       /* no candidate's file is there */
+    PACKAGE_PYTHON_WRONG_VERSION, /* one is, but it is not a CPython the build can use, or did
+                                     not run */
+    PACKAGE_PYTHON_BLOCKED        /* the system refused to start one (nk_platform_spawn_block):
+                                     another download would be refused too */
+} PackagePythonStatus;
+
+typedef struct {
+    PackagePythonStatus status;
+    int spawn_error;           /* BLOCKED: the OS error, for nk_launch_describe_spawn_block */
+    char path[NK_MAX_PATH];    /* the first candidate refused with that status; else "" */
+} PackagePythonCheck;
+
 /* The Python a package build or report runs, each candidate version-probed: the release's
  * own prereqs/python beside install_root (not on Android), then the pinned download under
  * data_root, then, unless install_root is a release install, package_builder_find_python's
  * developer search. A release install never starts an interpreter from PYTHON, the system
- * MSYS2 folder or PATH, not even for the probe; false means its own Python is missing. */
+ * MSYS2 folder or PATH, not even for the probe; false means its own Python is missing or did
+ * not pass the probe. */
 bool package_builder_find_python_in_root(const char *install_root, const char *data_root,
                                         char *out_path, size_t out_size);
+/* The same search with its reason, in check and returned. The first candidate that works wins;
+ * BLOCKED is reported only when none works and the system refused at least one. */
+PackagePythonStatus package_builder_check_python_in_root(const char *install_root,
+                                                         const char *data_root, char *out_path,
+                                                         size_t out_size,
+                                                         PackagePythonCheck *check);
 
 /* Maximum ordered tools/nk_cli.py candidates from
  * package_builder_cli_candidate_paths(). */
@@ -497,6 +526,7 @@ typedef struct {
     char gcc_path[NK_MAX_PATH];
     char make_path[NK_MAX_PATH];
     char error[512];
+    PackagePythonCheck python_check; /* BLOCKED when that alone made the bundle INVALID */
 } PackageBundledTools;
 
 /* Pure path rule: <install_root>/../prereqs, made absolute when possible. */
@@ -530,13 +560,15 @@ typedef struct {
                  size_t *bytes_read);
     void (*close)(void *context);
     int http_status;          /* 0 when no HTTP response arrived */
-    /* Set, with false returned, when the transport refused the request before sending it, and
-     * why: nothing was sent, so sending it again is refused the same way. NULL otherwise. */
+    /* Set, with false returned, when the transport refused the request before sending it, or a
+     * cancel ended it before its answer (PackageHttpCancel), and why: sending it again is refused
+     * the same way. NULL otherwise. */
     const char *refused;
     /* Set, with false returned, when the host's HTTPS client tried the request and got no
      * answer, in the client's own words (a TLS failure, a timeout): text for a log, never for
      * the page. NULL otherwise, and wherever the client says nothing. */
     const char *failure;
+    char failure_text[32];    /* what failure points at when the reason holds a number */
 } PackageHttpResponse;
 
 typedef bool (*PackageHttpOpen)(void *context, const char *url,
@@ -549,14 +581,20 @@ typedef bool (*PackageDownloadContinue)(void *context, uint64_t received,
  * player's shutdown waited for a RetroAchievements request still on its way, up to WinHTTP's
  * timeouts). package_http_cancel ends the request using it now: a WinHTTP call in progress on it
  * fails (its handle is closed), and no later call on it, a read of its response included, starts. A
- * request started after it is refused before anything is opened or sent
- * (PackageHttpResponse.refused). The libcurl transport checks a flag between library calls.
- * A synchronous DNS lookup can delay that check until it returns. Destroy it only
- * once no request uses it. NULL from create when there is no memory. */
+ * request started after it is refused before anything is opened or sent, and one it ends before
+ * the answer is reported the same way (PackageHttpResponse.refused). The libcurl transport checks
+ * a flag between library calls. A DNS lookup in progress can delay that check until it ends.
+ * Destroy it only once no request uses it. NULL from create when there is no memory. */
 typedef struct PackageHttpCancel PackageHttpCancel;
 PackageHttpCancel *package_http_cancel_create(void);
 void package_http_cancel(PackageHttpCancel *cancel);
 void package_http_cancel_destroy(PackageHttpCancel *cancel);
+
+/* Go offline (#4959), called once nk_offline() has stopped new requests: ends each native
+ * request on its way now, as package_http_cancel ends one, but leaves its cancel usable, so later
+ * requests work once the player is online again. Off Windows there is nothing to do here: the
+ * libcurl client reads nk_offline() wherever it reads its cancel. */
+void package_http_end_all(void);
 
 /* How the native transport uses one request's handle with a cancel (review of #2890): only the
  * call in progress may have its handle closed by package_http_cancel, and once a cancel came no
@@ -587,6 +625,23 @@ typedef struct PackageHttpCallSlot {
 bool package_http_call_begin(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
 bool package_http_call_end(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
 void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
+/* package_http_call_end for a call that returned `worked`, which also keeps why it failed: error
+ * is GetLastError's number, read before anything else can change it, or 0 when the call worked.
+ * False when the call failed or a cancel came. Windows only: no other host defines it. */
+bool package_http_call_finish(PackageHttpCancel *cancel, PackageHttpCallSlot *slot, bool worked,
+                              uint32_t *error);
+
+/* The reason a request that failed with WinHTTP's `error` (GetLastError) gives the developer log
+ * as PackageHttpResponse.failure: fixed words for a timeout, a host name not found, no
+ * connection, a closed connection and a certificate that is not accepted, else the number,
+ * written into text. It never holds an address. */
+const char *package_http_winhttp_failure(uint32_t error, char *text, size_t text_size);
+
+/* Says in a zeroed response why a WinHTTP request gave no usable answer, as one of three:
+ * refused for a cancel, else http_status when an answer arrived that cannot be used (a redirect
+ * that is not followed), else (http_status 0) failure, the words for WinHTTP's error. */
+void package_http_winhttp_open_failure(PackageHttpResponse *response, bool cancelled,
+                                       int http_status, uint32_t error);
 
 /* What the native transport's context may say; a NULL context keeps its defaults. */
 typedef struct {
@@ -605,6 +660,10 @@ typedef struct {
  * context is NULL or a PackageHttpOptions. A status other than 200 fails, and the response
  * then carries it in http_status. */
 PackageHttpOpen package_builder_native_transport(void);
+/* Whether that transport can send a request on this device: there is one and, on Linux, the
+ * system's libcurl loads (package_http_curl_system). The first call loads it, so ask when the
+ * answer is needed, never at start. Connects to nothing. */
+bool package_builder_can_download(void);
 
 /* One HTTPS request through the same native implementation used by the download
  * transport. The caller supplies an exact allowed-host set; redirects are refused, and
@@ -639,9 +698,9 @@ typedef struct {
     bool (*read)(void *context, unsigned char *buffer, size_t capacity,
                  size_t *bytes_read);
     void (*close)(void *context);
-    /* With false returned, and either may stay NULL: why nothing was sent
-       (PackageHttpResponse.refused), or the client's own words for a request that got no
-       answer (PackageHttpResponse.failure). Both must outlive the call. */
+    /* With false returned, and either may stay NULL: why nothing was sent, or that a cancel
+       ended the request (PackageHttpResponse.refused), or the client's own words for a request
+       that got no answer (PackageHttpResponse.failure). Both must outlive the call. */
     const char *refused;
     const char *failure;
 } PackageHttpHop;
@@ -654,8 +713,11 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
                                    PackageHttpHop *hop);
 
 /* PackageHttpResponse.refused when a host's HTTPS client is not there to send anything
-   (Linux: the system's libcurl is missing, or lacks a function the transport needs). */
+   (Linux: the system's libcurl is missing, or lacks a function the transport needs, as one
+   before 7.66.0 lacks curl_multi_poll). */
 #define PACKAGE_HTTP_REFUSED_NO_CLIENT "refused: this device has no HTTPS client to use"
+/* PackageHttpResponse.refused, and PackageHttpHop's, while Go offline is on (nk_offline). */
+#define PACKAGE_HTTP_REFUSED_OFFLINE "refused: Go offline is on"
 #define PACKAGE_HTTP_REFUSED_LOCAL_CURL "refused: libcurl beside the Nakagawa executable"
 
 /* The redirect rule the WinHTTP transport keeps, for any host's one-request client: url
@@ -669,7 +731,10 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
    one of NK_ACH_USER_AGENT_MAX bytes or more is refused (response->refused) before anything
    is sent. options->cancel is not used: ending a request is the client's own. Every answer
    that is not handed back is closed. When it fails, response->http_status is the status that
-   failed it (0 when no answer arrived), and refused and failure are the client's. */
+   failed it (0 when no answer arrived), and refused and failure are the client's. An address
+   from a Location that the client refuses is the redirect's failure: http_status is the
+   redirect's and refused is NULL, as the request before it was sent. A cancel is the exception:
+   it is refused between two hops too. */
 bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response);
@@ -716,6 +781,22 @@ typedef struct {
 bool package_http_curl_bind(PackageCurlApi *api,
                             void *(*lookup)(void *context, const char *symbol), void *context);
 
+/* How the Linux loader reaches a library: the system's functions in the player, a test's own in
+   a test. resolve is nk_platform_real_path's; open, lookup and close are dlopen's, dlsym's and
+   dlclose's. */
+typedef struct {
+    bool (*resolve)(const char *path, char *resolved, size_t capacity);
+    void *(*open)(const char *path);
+    void *(*lookup)(void *library, const char *symbol);
+    int (*close)(void *library);
+} PackageCurlOpener;
+
+/* The choice package_http_curl_system makes, on Linux only: "libcurl.so.4" in each system library
+   folder, then "libcurl-gnutls.so.4" in each. The first that opens, has every function and starts
+   (curl_global_init) stays open and fills api; one that opens and fails is closed and the next
+   is tried. False, with api cleared, when none is left. */
+bool package_http_curl_load(PackageCurlApi *api, const PackageCurlOpener *opener);
+
 /* The system's libcurl ("libcurl.so.4", else "libcurl-gnutls.so.4"), loaded and bound on the
    first call from any thread and kept for the life of the process. NULL when it is missing,
    incomplete, refused because a copy is beside the executable, or on a host other than Linux.
@@ -759,6 +840,7 @@ typedef struct {
     volatile int64_t received_bytes;
     volatile int done;
     volatile int cancel_requested;
+    PackageHttpCancel *http_cancel; /* ends the worker's request; close destroys it */
     bool succeeded;
     char error_code[48];
     char error_message[512];
@@ -782,7 +864,8 @@ bool package_builder_replace_tree(const char *staged_dir, const char *final_dir)
  * still running (a finished one is joined first), or when the thread cannot start.
  * poll reports progress and, once `finished`, the outcome with its error code and
  * message; it returns false only for a NULL session or an unsupported platform.
- * cancel asks the worker to stop; close waits for it and releases its handle. */
+ * cancel asks the worker to stop and ends its request, also one that waits on the network
+ * (#5665); close waits for it and releases its handle. */
 bool package_builder_bootstrap_python_start(
     PackageBootstrapSession *session, const PackagePrerequisite *python_item,
     const char *data_root);
@@ -805,6 +888,13 @@ NkResult package_builder_start_prerequisite_fetch(
  * while the session is not building. */
 void package_builder_request_prerequisite_cancel(
     PackageBuildSession *session, const char *cancel_file_path);
+/* For the player's close: asks a running prerequisite fetch to stop, gives it
+ * PACKAGE_PREREQUISITE_STOP_GRACE_MS to end by itself, then ends its process as
+ * package_builder_cancel does (#5665). An ended fetch does no harm: a file counts as
+ * downloaded only once its size and SHA-256 were checked, and the next fetch drops what this
+ * one left half done. Blocks for the grace and the terminate wait at most. */
+#define PACKAGE_PREREQUISITE_STOP_GRACE_MS 2000
+void package_builder_stop_prerequisite_fetch(PackageBuildSession *session);
 /* Deletes the per-user download folder, <data_root>/prerequisites. Returns false, with
  * error_code and error_message set, when data_root is missing, the path is too long, or
  * some files could not be removed. On success error_message is empty unless only
@@ -902,6 +992,11 @@ NkResult package_builder_start(
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms);
 /* Check for a result before acting on input, without advancing the elapsed clock. */
 void package_builder_refresh(PackageBuildSession *session);
+
+/* Whether a build of this session is still alive: it runs, or it was cancelled and its
+   process has not ended yet. The one question for a new build and for whatever deletes or
+   moves the folders a build writes to (#5921). */
+bool package_builder_is_alive(const PackageBuildSession *session);
 
 /* Terminate child process cleanly and transition to CANCELLED. */
 void package_builder_cancel(PackageBuildSession *session);

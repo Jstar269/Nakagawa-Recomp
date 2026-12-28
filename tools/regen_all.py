@@ -18,8 +18,8 @@ generator in a fixed order and reports which files changed:
 ``--resolve-merge`` is for a stopped ``git merge``, ``git merge --squash`` or
 ``git cherry-pick`` (``docs/CI.md``, "Merging regenerated files"). It refuses,
 touching nothing, while any conflicted path is not a generated output. Otherwise
-it takes our side of each conflicted output (a hand-written file that holds a
-generated block merges its own text three ways first), regenerates every output
+it takes our side of each conflicted output (merging existing ledger claims
+and hand-written text around generated blocks three ways), regenerates every output
 from the merged tree, stages the results and checks them again; it exits 1 if
 anything is still stale. A merge with a ``MERGE_HEAD`` leaves the provenance
 controls for their own refresh commit, because their base exists only once the
@@ -563,8 +563,20 @@ def _merge_spliced(base: bytes, ours: bytes, theirs: bytes, begin: bytes, end: b
 
 def resolve_merge(base: str | None) -> int:
     """Finish a stopped merge whose only conflicts are generated outputs; refuse anything else."""
+    sys.path.insert(0, str(TOOLS))
+    import contrib_refresh
+    import provenance_attest_verify as verifier
+
     try:
         unmerged = _unmerged()
+        merging = _git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0
+        ledger = contrib_refresh.LEDGER
+        if merging and ledger not in unmerged and (ROOT / ledger).is_file():
+            # Git can merge different lines of one claim without a text conflict.
+            common, incoming = contrib_refresh._resolve_base(ROOT, "MERGE_HEAD")
+            contrib_refresh._merge_claims(*(
+                contrib_refresh._claims(_blob(f"{rev}:{ledger}")) for rev in (common, "HEAD", incoming)
+            ))
         resolvable = _resolvable_paths()
         resolved: dict[str, bytes] = {}
         refused: list[str] = []
@@ -573,6 +585,13 @@ def resolve_merge(base: str | None) -> int:
                 refused.append(f"{path}: not a generated file; resolve it by hand and git add it")
             elif 2 not in stages or 3 not in stages:
                 refused.append(f"{path}: deleted on one side; decide by hand whether the output still exists")
+            elif path == ledger and 1 in stages:
+                # Stage 2 is HEAD. Taking it wholesale would lose incoming claims, and after
+                # the merge commit a refresh would mistake those losses for branch edits.
+                ancestor, ours, theirs = (contrib_refresh._claims(_blob(stages[i])) for i in (1, 2, 3))
+                changes = contrib_refresh._merge_claims(ancestor, ours, theirs)
+                ours["entries"] = [changes.get(row["path"], row) for row in ours["entries"]]
+                resolved[path] = contrib_refresh.ledger_tool.claims_ledger_bytes(ours)
             elif path in SPLICED:
                 begin, end = (marker.encode("utf-8") for marker in SPLICED[path])
                 merged = (
@@ -586,7 +605,10 @@ def resolve_merge(base: str | None) -> int:
                     resolved[path] = merged
             else:
                 resolved[path] = _blob(stages[2])
-    except (StepError, OSError, UnicodeError, ValueError) as error:
+    except contrib_refresh.RefreshRefused as error:
+        print(f"CONFLICT {error.code} ({error.path}): {error.detail}")
+        return 1
+    except (StepError, OSError, UnicodeError, ValueError, verifier.VerifyError) as error:
         print(f"FAIL  reading the conflicted index: {error}")
         return 1
     if refused:
@@ -597,7 +619,10 @@ def resolve_merge(base: str | None) -> int:
 
     for path, data in resolved.items():
         (ROOT / path).write_bytes(data)
-        print(f"TOOK  {path}: {'merged its hand-written text' if path in SPLICED else 'our side'}, to regenerate")
+        what = "merged its hand-written text" if path in SPLICED else "our side"
+        if path == ledger and 1 in unmerged[path]:
+            what = "merged existing claims"
+        print(f"TOOK  {path}: {what}, to regenerate")
     if resolved:
         staged = _git("add", "--", *resolved)
         if staged.returncode:
@@ -608,7 +633,6 @@ def resolve_merge(base: str | None) -> int:
 
     # During `git merge` the base contrib_refresh needs (merge-base of the merge commit and origin/main)
     # does not exist yet; a squash merge or a cherry-pick commits onto HEAD, whose base already does.
-    merging = _git("rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0
     controls = any(path in PROVENANCE.outputs for path in resolved) and not merging
     if run(False, base, provenance=not merging, require_provenance=controls) or run(
         True, base, provenance=not merging, require_provenance=controls
@@ -635,7 +659,7 @@ def main(argv: list[str] | None = None) -> int:
         help="finish a stopped merge whose only conflicts are generated files: take one side, regenerate, check",
     )
     parser.add_argument(
-        "--base", default=None, help="provenance base commit (default: merge-base(HEAD, origin/main))"
+        "--base", default=None, help="provenance base tip (default: origin/main)"
     )
     args = parser.parse_args(argv)
     if args.list:

@@ -447,6 +447,63 @@ Neither path should be described as an external PSP oracle.
 | `vfpu_interp.c` | Single-instruction VFPU interpreter using the pinned lookup tables in `assets/vfpu/` |
 | `vfpu_fuzz.c` | Differential harness for translated VFPU behavior versus runtime/reference behavior |
 
+### Host-neutral parts and their seams
+
+Four parts of the player and the runtime do work that is not specific to the PSP: reading disc
+images, mapping host input, fitting and saving pictures, and delivering sound. This is the map of
+where each one can be used alone and what still ties it down
+([#4968](https://github.com/Jstar269/nakagawa-recomp/issues/4968)). It describes the code as it is;
+it does not promise a stable API to other projects.
+
+**Usable alone** means that the unit and every project header it includes reach no guest state
+(`recomp.h`, `hle_internal.h`), no player state (`player_state.h`) and no SDL3 or Vulkan header.
+`TestHostNeutralSeamMap` in `tools/test_lint_docs.py` checks that for each file in this table. On
+Linux it also links each unit with only the files its row names (libchdr itself is left out).
+
+| Part | Unit | Interface | Also needs at link time |
+| --- | --- | --- | --- |
+| Disc image | `src/core/nk_iso.c` | `nk_iso.h`: `nk_iso_reader_open`, `_lookup`, `_read`, `_list`, `_close` | `nk_shared_helpers.c`, the platform layer; `nk_title_catalog.c` too, unless built with `NK_ISO_NO_PLAYER_EXTRAS` |
+| Disc image | `src/core/nk_disc_expand.c` | `nk_disc_expand.h`: `nk_disc_expand_file`, `nk_disc_file_identity` | `nk_iso.c` built without `NK_ISO_NO_PLAYER_EXTRAS`, `nk_title_catalog.c`, `nk_psp_inflate.c`, `nk_psp_sha1.c`, `nk_shared_helpers.c`, the platform layer |
+| Disc image | `src/core/nk_disc_chd.c` | `nk_disc_chd.h`: registers the CHD backend | `nk_disc_expand.c` and every file its row names, and the vendored libchdr |
+| Disc image | `src/core/nk_disc_verify.c` | `nk_disc_verify.h`: `nk_disc_hash_file` and the disc list | `nk_psp_inflate.c`, `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
+| Input | `src/core/nk_input_profile.c` | `nk_input_profile.h`: the profile file and the `nk_input_profile_eval_*` functions | `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
+| Input | `src/player/input_settings.c` | `input_settings.h`: capture, conflicts, calibration | `nk_input_profile.c`, `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
+| Presentation | `src/rt/fbcap.c` | `fbcap.h`: `sr_png_encode_rgba`, `sr_png_encode_bound`, `sr_file_publish_new` | `nk_shared_helpers.c`, the platform layer |
+| Audio | `src/rt/audio_resample.c` | `audio_resample.h`: `sr_audio_resampler_init`, `_push`, `_pull`, `_reset`, `_destroy` | Nothing |
+
+The platform layer is `nk_platform.h` with `nk_platform_win32.c`, `nk_platform_posix.c` or
+`nk_platform_n3ds.c`. `nk_title_catalog.c` is generated, in `src/core/generated/`. `nk_psp_sha1.c`,
+which the `nk_disc_expand.c` and `nk_disc_chd.c` rows need, is labelled GPL-3.0-only; the other
+project files in the table carry an "or later" label.
+
+What stays with its present owner, and what is still tied:
+
+- **Disc image.** The ISO9660 parser is already shared: `src/rt/iso_public.c` compiles `nk_iso.c`
+  into the runtime and adds the guest's `disc0:` paths, which stay there. `src/player/iso_reader.c`
+  adds the launcher's result types and includes `player_state.h`, so another tool should call
+  `nk_iso.h` instead. `src/rt/archive_vfs.c` reads a title's archives, not disc images.
+- **Input.** The device snapshot has no type of its own. It is two arrays, `host_buttons` and
+  `host_axes`, that the runtime (`sdl3vk.c`) and the launcher (`main.c`) each fill from SDL3 and
+  hand to the profile code. The conflict and calibration code is in the player's folder but needs
+  none of its screens. `src/rt/hle_input.c` keeps the PSP pad: sampling, latches and `sceCtrl`.
+- **Presentation.** The PNG encoder keeps no state. The rest of `fbcap.c` is the capture service,
+  which holds one capture for the whole process. The rectangle math (`sdl3vk_present_plan`,
+  `sdl3vk_present_plan_inset`, `sdl3vk_present_needs_clear`) needs no device, but it lives in
+  `src/rt/gpu_sdl3vk/sdl3vk.c`, returns a type of that backend, and its header includes `recomp.h`.
+  Windows, swapchains and the present calls stay with the host.
+- **Audio.** The resampler always converts to 44100 Hz stereo. `src/rt/audio_sdl3.c` joins the queues,
+  the limiter, the pause fades and the SDL3 device for the PSP's nine mixer inputs, and reports to
+  `perf.h`; there is no separate PCM ring. `src/rt/hle_audio.c` keeps the PSP's channels, voices and
+  mixing.
+
+`PORTABLE_CORE_SRCS` in `mk/runtime_sources.mk` is a different list: the runtime files that compile
+without SDL3, PSP emulation included. A file's place there says nothing about this map.
+
+**Before a part moves.** Name the second program that will use it. Move the smallest unit that program
+needs, keep the behavior, and run both programs against the same interface in a test. The rectangle
+math is the smallest move left. A unit that writes a file keeps its finish-then-rename step, so a
+failed write never replaces a good file.
+
 ## `src/ref/` — Reference Interpreter
 
 The separate C++ interpreter provides an independent execution implementation for verification
@@ -473,7 +530,11 @@ contains:
 - `fcr31`, `fpcond` — FPU control/condition state;
 - `v[128]` / `vi[128]` — physical VFPU register file;
 - `vfpuCtrl[16]` — VFPU control/prefix/condition state;
-- `cop0[32]` — modeled COP0 register bank; COP0 status is `cop0[SR_CP0_STATUS]`;
+- `cop0[32]` — modeled COP0 register bank; COP0 status is `cop0[SR_CP0_STATUS]`. Count goes up once per
+  CPU clock cycle (`PSP-CPU-EDGES-001`), so `mfc0` computes it from guest time and the CPU clock that is
+  set, and `cop0[SR_CP0_COUNT]` holds only the offset an `mtc0` leaves. No Compare match is modeled.
+  `mfic` and `mtic`, kernel code's access to the interrupt-enable word, stay a named stop
+  ([#5476](https://github.com/Jstar269/nakagawa-recomp/issues/5476));
 - `next_pc`, `in_delay_slot` — branch/delay-slot bookkeeping;
 - `flow_kind`, `flow_target` — runtime transfer metadata;
 - `llbit` — the MIPS32 LLbit used by `ll`/`sc` (see "LL/SC link state" below).
@@ -654,6 +715,20 @@ The live Makefile currently uses:
   `fno-strict-aliasing`, include paths, feature defines, and warnings.
 - **`ge.c`:** a dedicated `-O2 -fno-math-errno` compile rule for software-rasterizer speed.
 - **Portable-core objects:** a separate host-neutral `PORTABLE_CORE_CFLAGS` set, currently `-O0`.
+- **One rounding per operation (#5863):** every set above, and `LITE_CFLAGS` of the 3DS build, ends
+  with `FP_CONTRACT_FLAG` (`-ffp-contract=off`), and `nk_add_title_runtime` in `CMakeLists.txt`
+  gives it to every object of a bundled Android title. Where the target has a joined multiply-add
+  (arm64), GCC joins across statements from `-O2` on and Clang joins within one expression at every
+  level, and the joined operation rounds once where x86-64 rounds twice. The x86-64 baseline has no
+  such instruction, so its code rounds twice with and without the flag. GCC's x86-64 objects are the
+  same either way; Clang's can differ in the order and the vectorising of the operations, because
+  without the flag Clang marks `a * b + c` as joinable and splits it again late. A caller's own
+  `CFLAGS`, `GE_CFLAGS` or `RECOMP_FLAGS` cannot turn it off. On the LLVM route functions with FPU
+  or VFPU instructions stay in C and take the flag there. In the IR a `contract` or `fast` mark
+  decides, not the last compile's flags: the lowering writes none, and the flag keeps them out of
+  the shim's bitcode. Code that needs one rounding calls `fma()`, as the enhancement packages'
+  scaling does (`tools/codegen.py`). `tools/test_build_system_parity.py` and
+  `tools/test_codegen_llvm.py` check each way.
 - **The player:** `RUNTIME_OPT` (direct-Make default `-O0`) for every source but
   `src/core/nk_disc_expand.c`, which is compiled on its own at `PLAYER_DISC_EXPAND_OPT` (`-O2`):
   adding a compressed disc image or a PSN package hashes every byte of it there, five to six
@@ -836,7 +911,9 @@ call inline, a `jr $ra` on another `$sp` ends the inner call first (#3730). A li
 TAIL step, or from a run a checked generated site began, is a checked call too, so such a return
 can unwind through it. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
 of `$sp`, in generated code and in the interpreter alike. A link write replaces any loaded word
-in its destination register before the delay slot can read it.
+in its destination register before the delay slot can read it. Where only some ways to such a move
+loaded the word, generated code keeps a mark of the loaded registers while the body runs, as the
+interpreter does, and the move is a load only when the way taken loaded it (#5961).
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still
@@ -847,7 +924,14 @@ restore (#1935). A body whose `$sp` load left its frame, a context switch or a l
 moved the guest out of frames entered before it: its record releases them (`SR_TAIL_RELEASES`),
 bounded by the `$sp` it loaded. A load below where `$sp` was leaves every frame. A load at or
 above the body's entry `$sp` leaves only the frames whose restore is at or below that `$sp`, so an
-alloca free in a piece keeps the restore of the body that handed it the frame. A write of `$sp`
+alloca free in a piece keeps the restore of the body that handed it the frame. A body that left for
+a lower address, another stack, and then loads or moves `$sp` back between where it left and its
+entry `$sp` is in its own live frame again, and owes its restore as if it had never left (#5961).
+Generated code (`_SP_RETURNS`) and the interpreter (`sp_returns_to_frame`) decide this alike. A
+copy of `$sp` taken on that other stack (`move s2, sp`, `addiu s2, sp, imm`) counts as a loaded
+word, so a move of it into `$sp` after the return leaves the frame again. A body that comes back
+from a higher address still releases: from there neither can tell another stack from a longjmp,
+which ends the frame. A write of `$sp`
 from two other registers gets the same verdict as a load. A write that moves `$sp` by a
 register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or above the
 body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its
@@ -1174,7 +1258,10 @@ new module starts at its `module_start` with its own `$gp` and the copied `argle
 new root stack.
 
 This is a synthetic program-replacement contract. Unsupported target classes and arguments fail
-closed with a named refusal, which gives a disc program's whole path. The build declares no copy of
+closed with a named refusal, which gives a disc program's whole path. A `disc0:`/`umd0:` program that the
+mounted disc does not have is not a refusal: the call returns `0x8002012f`
+(`SCE_KERNEL_ERROR_NOFILE`; PPSSPP-derived, not PSP-measured), the log names the path, and the
+game goes on. The build declares no copy of
 the main executable, so a LoadExec of one, a return to the main program included, is still refused
 ([#3519](https://github.com/Jstar269/nakagawa-recomp/issues/3519)); no network route participates in
 loading or validation.
@@ -1281,8 +1368,11 @@ Clock ownership:
   on-screen keyboard is open, once the presenter can no longer present, without a window
   presenter (headless, offscreen or GDI runs) and under automation; `SR_PAUSE: refused` names
   the reason once per reason. While paused the window shows the frame the guest last had
-  displayed under the overlay scrim, redrawn at the display rate and waiting on events while
-  minimized; these presents are never guest presents, captures or headless-acceptance frames.
+  displayed under the overlay scrim. A still menu presents nothing and waits on events: a picture
+  is drawn when something on it changed, when the window may have lost the last one (exposed,
+  resized, back from the background, a new swapchain) and once a second as a refresh
+  (`PAUSE_REFRESH_NS`). These presents are never guest presents, captures or
+  headless-acceptance frames.
   The overlay owns all input: the guest reads a released pad and a centred stick, and a button
   or stick still held as the overlay closes stays hidden from the guest until it is let go, so
   the press that resumed never reaches the game as a fresh press (`NkInputGate`,
@@ -1370,7 +1460,10 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | On-screen keyboard text entry (`src/rt/osk_text_entry.c`) | A native worker thread, Windows input-box route only | It publishes an answer and writes no guest memory. The guest takes the answer only from its own `sceUtilityOsk*` update calls, so a paused guest takes nothing. The pause is also refused while the in-window keyboard is open. |
 | Diagnostic stream drain (`src/rt/debug.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, Windows only, started when stdout or stderr is redirected | Every 50 ms it writes the C runtime's buffered stdout and stderr text to the log. It reads no guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
 | Android output pump (`src/core/nk_platform_posix.c`, [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) | A native thread, Android only, started by `nk_platform_host_startup` | An app process's stdout and stderr go nowhere on Android, so it copies their text, line by line, to the system log and to the run log. It reads no guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
+| Game starter (`src/core/nk_platform_posix.c` `posix_game_starter`, [#5756](https://github.com/Jstar269/nakagawa-recomp/pull/5756)) | A native thread in the player's process, not the runtime's, Linux only, started with the first game | It starts each game's process and waits for the next one. A game ends with its launcher through the kernel's parent-death signal, which follows the thread that started the process, so that thread lives as long as the launcher. It touches no guest memory. |
+| Shown-picture watch (`src/rt/gpu_sdl3vk/sdl3vk.c`, `nk-shown`, [#5856](https://github.com/Jstar269/nakagawa-recomp/issues/5856)) | One native thread, started with the graphics device of an Enhanced or Ace run with VSync on, where the driver has `VK_KHR_present_wait` | It waits for each presented picture to reach the screen and writes the host time to a list under its own lock. The runtime thread takes the list at a paced VBLANK and adjusts how much host time a VBLANK period takes, never what guest time counts. It touches no guest memory, leaves the swapchain before the presenter destroys it, and ends with the graphics device: when the presenter closes, and when the graphics restart, after which a new thread starts with the new device. |
 | Texture-scaling workers (`src/rt/gpu_sdl3vk/tex_scale.c`, [#1273](https://github.com/Jstar269/nakagawa-recomp/issues/1273)) | Two native threads, started at the first scaling job of an Enhanced or Ace run with `texscale` on | They scale a host copy of texels the renderer already decoded and write only a host buffer. The runtime thread takes a finished copy at a later texture lookup, so nothing reaches guest memory except through the GE rendering row below, and a paused guest observes nothing. |
+| Pipelines made ahead (`src/rt/gpu_sdl3vk/ge_gpu.c`, `nk-prewarm`, [#2578](https://github.com/Jstar269/nakagawa-recomp/issues/2578)) | One low-priority native thread, started by `gegpu_init` in a run with `SR_GPU_PREWARM=1` (off by default) whose saved key list names a pipeline to make; it ends with the list | It only calls `vkCreateGraphicsPipelines`. It reads the device, the pipeline cache, the shader modules, the layouts and the render passes `gegpu_init` made, none of which changes while it runs, and writes each pipeline into its own entry of the list. One atomic state per entry says who has it: a draw takes a finished pipeline or makes its own, and never waits for the thread, though the driver may let the two calls take turns. It touches no guest memory, and a pipeline made ahead draws what one made at the draw does, so a paused guest observes nothing while the thread goes on. `gegpu_shutdown` joins it before it destroys anything the thread reads, after a lost device too, and an exit handler joins it when the run ends by `exit()` (`pipeline-prewarm-exit` of `gpu-coherence-selftest`). Each waits for the one pipeline in the making at most. |
 | Side-by-side file opens (`src/core/nk_platform_win32.c` `nk_platform_run_slots`, [#4813](https://github.com/Jstar269/nakagawa-recomp/issues/4813), [#4820](https://github.com/Jstar269/nakagawa-recomp/issues/4820)) | Up to 15 native helper threads, Windows only, while `sr_host_data_prepare` opens 32 or more archives or loose files at game start; joined before it returns. The launcher uses the same call for its source files, in its own process | In the runtime each opens a staged archive and reads its member table into host memory, or opens and closes a loose file, writing only its own result slot. The runtime thread joins them, then mounts the archives in sorted order or publishes the loose index, before the scheduler or any guest thread exists (`src/rt/driver.c`), so there is no guest to observe them. |
 | RetroAchievements frame service (`src/core/nk_platform_win32.c`, [#1316](https://github.com/Jstar269/nakagawa-recomp/issues/1316)) | A native thread in the player's process, not the runtime's, Windows only, started when a game is launched with achievements on | At each delivered VBLANK the runtime signals it and waits on the runtime thread (`sched_set_vblank_host`) until it answers, so the guest is stopped while it reads the shared guest memory once for that frame through rcheevos. It writes no guest memory. When the player stops serving, the runtime's next VBLANK sees the stop and turns its hook off. |
 | Preemption timer (`src/rt/sched.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, paced runs started by the driver | It sleeps until the earliest timed wait of a thread stronger than the running one runs out, then ends the running slice so the next yield point enters the scheduler. It reads no guest memory and writes only the slice counter and `sr_preempt_due`, which the runtime thread resets at every switch, so a paused guest observes nothing. A yield point counts the slice with a plain load and store, not a locked read-modify-write, and also ends it while `sr_preempt_due` is raised, so a count that overwrites the timer's store still ends the slice ([#3983](https://github.com/Jstar269/nakagawa-recomp/issues/3983)). The timer's thread and the runtime thread that starts it ask the host for high priority. On Windows that needs no privilege; on Linux it means nice -10, which an ordinary session refuses (and which threads the runtime thread creates later inherit when it is granted). A refusal leaves normal priority and is logged once, with its cause. |
@@ -1378,13 +1471,13 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | SDL audio output (`src/rt/audio_sdl3.c`) | SDL's audio device thread consumes the bound channel streams | The guest reads only the queue depth, on its own calls. A pause stashes each queue and puts back exactly that depth on resume. If the stash fails, the device is paused, so nothing is consumed (`audio-selftest`). The device, and with it SDL's device thread, is opened on the runtime thread by the driver once, before the scheduler runs the guest's first instruction ([#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)): the open takes 45 to 92 ms, and no guest call waits on it. In a paced run it follows the scheduler thread's priority raise, so the device thread inherits it where the host passes priority on (Linux); the turbo and deterministic clocks raise nothing. The paced clock starts no later than that raise, so the open's time passes on it before the guest's first instruction: guest time, the VBLANK count and the VBLANK episodes owed start 45 to 92 ms in (3 to 5 VBLANKs), where they started near zero and the same time passed at the first audio call. Under the turbo and deterministic clocks no host time reaches the guest. `SR_AUDIO_DISABLED=1`, `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`), or `SR_HEADLESS=1` without `SR_AUDIO_BACKEND` opens no device. A run without the scheduler opens the device at its first audio call. |
 | Audio dump (`SR_AUDIODUMP`, postmix callback) | SDL's audio device thread | It writes the mixed output to a host WAV file and reads no guest memory. |
 | Audio pull reports (each channel stream's get-callback) | SDL's audio device thread | It reads its stream's queue depth and records the size of the device's pulls and whether the channel has been played dry. It reads no guest memory; its results are host atomics, which the guest's audio calls read as they read the queue depth, and a paused guest makes none. |
-| Window-hold watch (`src/rt/gpu_sdl3vk/sdl3vk.c` `pump_hold_watch`, [#4335](https://github.com/Jstar269/nakagawa-recomp/issues/4335)) | SDL calls it on whichever thread pushes an event; it acts only on the thread that pumps the window's events, the runtime thread, recorded before the watch is added | Inside a pump, where no guest thread runs, it takes this window's live-resize expose as a report that the window system holds the pump (moving or resizing the window): it marks the pump held and stops the audio device. It reads no guest memory. The scheduler takes the hold out of the guest timeline when the pump returns, on the same thread, so the guest resumes where it stood. An event another thread pushes changes nothing (the held-pump watch check of `gpu-capture-selftest`). |
+| Window-hold watch (`src/rt/gpu_sdl3vk/sdl3vk.c` `pump_hold_watch`, [#4335](https://github.com/Jstar269/nakagawa-recomp/issues/4335)) | SDL calls it on whichever thread pushes an event; it acts only on the thread that pumps the window's events, the runtime thread, recorded before the watch is added | Inside a pump, where no guest thread runs, it takes this window's live-resize expose as a report that the window system holds the pump (moving or resizing the window): it marks the pump held and stops the audio device. It reads no guest memory. The scheduler takes the hold out of the guest timeline when the pump returns, on the same thread, so the guest resumes where it stood. The app's background and foreground events, which SDL gives to event watches only, it takes on any thread: it writes their kind and time to a locked record and does nothing else, and the runtime thread's next poll acts on it ([#5929](https://github.com/Jstar269/nakagawa-recomp/issues/5929)). Any other event another thread pushes changes nothing (the held-pump watch and app-edges checks of `gpu-capture-selftest`). |
 | Asynchronous file I/O (`sceIoReadAsync` and related calls) | The runtime thread | A request completes in `io_async_dispatch_tick`, which runs at guest syscall entry and counts syscalls, not host time. A paused guest makes no syscalls. |
 | Media decode (ATRAC3+, H.264, MP3) | The runtime thread, inside the guest's decode call | Nothing runs between calls. |
 | GE rendering and readback (`src/rt/gpu_sdl3vk/ge_gpu.c`) | The host GPU | Results reach guest memory only through the read barrier the runtime thread takes before a guest read or a present. Its timing changes when bytes are copied, never what the guest reads. |
 
 Two source guards in `tools/test_sched_invariants.py` keep this table complete. One fails when a
-native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, texture-scaling, Windows platform and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker) or in the Windows platform's (the frame service and the file opens). The other fails when a host callback
+native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, game-starter, texture-scaling, pipeline-prewarm, shown-picture watch, Windows platform and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker) or in the Windows platform's (the frame service and the file opens). The other fails when a host callback
 entry appears that is not listed above: SDL audio, timer, event-watch and dialog callbacks, OS
 thread pools, waits, timers, completion routines, and Media Foundation work queues. Before new
 host work is added, its row must say how a paused guest is kept from observing it.

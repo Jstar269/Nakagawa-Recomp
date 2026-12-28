@@ -20,7 +20,33 @@
    own buttons (Check again, Open folder). The guide shows only when built-in decryption
    (#295) stopped; its words never ask for a key and never say how to decrypt. */
 
-#define INPUT_GUIDE_LEAD NK_UI_STR(FLOW_INPUT_GUIDE_LEAD)
+/* A picked file being copied (#4917): its progress and Cancel, the same on every page the picker
+   opens from; true when Cancel was chosen. Never the default focus, so a second Enter from the
+   picker does not stop the copy. */
+bool scr_import_line(NkUi *ui, const char *line, float width) {
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->paper);
+    const char *label = NK_UI_STR(WIZARD_CANCEL_COPY);
+    const uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT;
+    bool chosen;
+    if (line == NULL || line[0] == '\0') return false;
+    row.align_y = NK_UI_ALIGN_CENTER;
+    if (!nk_ui_begin_container(ui, FLOW_ID_IMPORT, &row, NULL)) return false;
+    nk_ui_text(ui, FLOW_ID_IMPORT_TEXT,
+               nk_ui_text_clamp(ui, line, &text,
+                                width - nk_ui_button_width(ui, label, flags) - NK_UI_SPACE_3, 2),
+               &text);
+    chosen = nk_ui_button(ui, PLAYER_UI_ID_IMPORT_CANCEL, label, flags);
+    nk_ui_end_container(ui);
+    return chosen;
+}
+
+/* What a pick of the game's own files left out (#4871). A file name in it may have no space. */
+void scr_input_note(NkUi *ui, const char *note, float width) {
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->warning);
+    if (note == NULL || note[0] == '\0') return;
+    nk_ui_text(ui, FLOW_ID_INPUT_NOTE, nk_ui_text_break(ui, note, &text, width), &text);
+}
 
 bool scr_input_guide_present(const PlayerUiInputGuide *guide) {
     return guide != NULL && guide->file_count > 0u;
@@ -50,7 +76,8 @@ void scr_input_guide_box(NkUi *ui, NkUiId base, const PlayerUiInputGuide *guide,
     if (!nk_ui_begin_container(ui, base, &box, &style)) return;
     if (!compact) nk_ui_eyebrow(ui, base + 1u, NK_UI_STR(FLOW_INPUT_FILES_HEADING));
     nk_ui_text(ui, base + 2u,
-               nk_ui_text_clamp(ui, INPUT_GUIDE_LEAD, &lead, inner, compact ? 2 : 3), &lead);
+               nk_ui_text_clamp(ui, guide->choose_files ? NK_UI_STR(FLOW_INPUT_GUIDE_LEAD_CHOOSE)
+                                                    : NK_UI_STR(FLOW_INPUT_GUIDE_LEAD), &lead, inner, compact ? 2 : 3), &lead);
     shown = guide->file_count < PLAYER_UI_INPUT_FILES ? guide->file_count : PLAYER_UI_INPUT_FILES;
     if (max_rows > 0u && shown > max_rows) shown = max_rows;
     for (size_t i = 0u; i < guide->file_count && i < PLAYER_UI_INPUT_FILES; ++i) {
@@ -107,14 +134,16 @@ void scr_input_guide_box(NkUi *ui, NkUiId base, const PlayerUiInputGuide *guide,
         NkUiTextStyle caption = nk_ui_type(NK_UI_TYPE_CAPTION, theme->error);
         nk_ui_text(ui, base + 4u,
                    nk_ui_text_clamp(ui,
-                                    NK_UI_STR(FLOW_INPUT_REPLACE_EXPLANATION),
+                                    guide->choose_files
+                                        ? NK_UI_STR(FLOW_INPUT_REPLACE_CHOOSE)
+                                        : NK_UI_STR(FLOW_INPUT_REPLACE_EXPLANATION),
                                     &caption, inner, 2),
                    &caption);
     }
     if (guide->folder != NULL && guide->folder[0] != '\0') {
         data.wrap = true;
         nk_ui_text(ui, base + 5u,
-                   nk_ui_text_clamp(ui, guide->folder, &data, inner, compact ? 1 : 2), &data);
+                   nk_ui_text_clamp_path(ui, guide->folder, &data, inner, compact ? 1 : 2), &data);
     }
     nk_ui_end_container(ui);
 }
@@ -255,6 +284,13 @@ void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t r
     nk_ui_text_role(ui, FLOW_ID_EYEBROW, nk_ui_caps(ui, line), NK_UI_TYPE_EYEBROW, rgba);
 }
 
+/* A card's title that holds a game's name. A name can have no spaces (most Japanese ones), so
+   one wider than the card is broken across lines and shown whole. */
+void scr_flow_title(NkUi *ui, const char *text, float inner) {
+    const NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, nk_ui_theme(ui)->paper);
+    nk_ui_text(ui, FLOW_ID_TITLE, nk_ui_text_break(ui, text, &title, inner), &title);
+}
+
 NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill) {
     NkUiStyle style;
     memset(&style, 0, sizeof(style));
@@ -263,6 +299,41 @@ NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill) {
     style.border_width = NK_UI_BORDER_HAIRLINE;
     style.corner_radius = 10.0f;
     return style;
+}
+
+/* A choice that fits is the ordinary control. One wider than the card, as at a larger text
+   size, breaks across lines and grows down, clear of the card's scroll bar, and keeps its
+   action and focus ID. */
+bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width) {
+    NkUiLayout layout;
+    NkUiStyle style;
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiTextStyle text = nk_ui_type(nk_ui_button_role(0u), nk_ui_button_text_rgba(ui, 0u));
+    bool focused;
+    float min_height;
+    if (nk_ui_button_width(ui, label, 0u) <= width) {
+        return nk_ui_button(ui, id, label, 0u);
+    }
+    nk_ui_button_configuration(ui, 0u, &layout, &style);
+    min_height = layout.height.value;
+    layout.width = sizing_fixed(width);
+    layout.height = sizing_fit();
+    layout.height.min = min_height;
+    layout.padding_top = layout.padding_bottom = NK_UI_SPACE_2;
+    layout.align_x = NK_UI_ALIGN_START;
+    nk_ui_register_button(ui, id, 0u);
+    focused = nk_ui_button_focused(ui, id);
+    if (nk_ui_pressed(ui, id)) style.fill_rgba = theme->pressed;
+    else if (focused || nk_ui_hovered(ui, id)) style.fill_rgba = theme->surface_high;
+    style.transition = NK_UI_TRANSITION_COLOR;
+    style.transition_s = (float)NK_UI_MOTION_FAST;
+    if (!nk_ui_begin_container(ui, id, &layout, &style)) return false;
+    if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
+    text.wrap = true;
+    nk_ui_text(ui, id, nk_ui_text_break(ui, nk_ui_caps(ui, label), &text,
+                                       width - layout.padding_left - layout.padding_right), &text);
+    nk_ui_end_container(ui);
+    return nk_ui_take_activation(ui, id);
 }
 
 void scr_flow_bytes(char *out, size_t cap, unsigned long long bytes) {

@@ -1027,6 +1027,66 @@ static bool followed_response(PackageHttpFollowed *followed, PackageHttpResponse
     return true;
 }
 
+static const char k_request_cancelled[] = "refused: the request was canceled";
+static bool http_cancel_requested(PackageHttpCancel *cancel);
+
+/* WinHTTP's error numbers, from Microsoft's "Error Messages (Winhttp.h)" reference: written here
+   so that a host without WinHTTP can test the words, and checked against winhttp.h where the
+   transport is built. */
+enum {
+    NK_WINHTTP_TIMEOUT = 12002,
+    NK_WINHTTP_NAME_NOT_RESOLVED = 12007,
+    NK_WINHTTP_CANNOT_CONNECT = 12029,
+    NK_WINHTTP_CONNECTION_ERROR = 12030,
+    NK_WINHTTP_SECURE_CERT_DATE_INVALID = 12037,
+    NK_WINHTTP_SECURE_CERT_CN_INVALID = 12038,
+    NK_WINHTTP_SECURE_INVALID_CA = 12045,
+    NK_WINHTTP_SECURE_CERT_REV_FAILED = 12057,
+    NK_WINHTTP_SECURE_INVALID_CERT = 12169,
+    NK_WINHTTP_SECURE_CERT_REVOKED = 12170,
+    NK_WINHTTP_SECURE_FAILURE = 12175,
+    NK_WINHTTP_SECURE_CERT_WRONG_USAGE = 12179
+};
+
+const char *package_http_winhttp_failure(uint32_t error, char *text, size_t text_size) {
+    switch (error) {
+        case NK_WINHTTP_TIMEOUT:
+            return "the request timed out";
+        case NK_WINHTTP_NAME_NOT_RESOLVED:
+            return "the host name was not found";
+        case NK_WINHTTP_CANNOT_CONNECT:
+            return "the connection was refused or the host could not be reached";
+        case NK_WINHTTP_CONNECTION_ERROR:
+            return "the connection was closed";
+        case NK_WINHTTP_SECURE_CERT_DATE_INVALID:
+        case NK_WINHTTP_SECURE_CERT_CN_INVALID:
+        case NK_WINHTTP_SECURE_INVALID_CA:
+        case NK_WINHTTP_SECURE_CERT_REV_FAILED:
+        case NK_WINHTTP_SECURE_INVALID_CERT:
+        case NK_WINHTTP_SECURE_CERT_REVOKED:
+        case NK_WINHTTP_SECURE_FAILURE:
+        case NK_WINHTTP_SECURE_CERT_WRONG_USAGE:
+            return "the host's certificate was not accepted";
+        default:
+            break;
+    }
+    if (!text || text_size == 0u) return "WinHTTP failed";
+    snprintf(text, text_size, "WinHTTP error %lu", (unsigned long)error);
+    return text;
+}
+
+void package_http_winhttp_open_failure(PackageHttpResponse *response, bool cancelled,
+                                       int http_status, uint32_t error) {
+    if (cancelled) {
+        response->refused = k_request_cancelled;
+    } else if (http_status != 0) {
+        response->http_status = http_status;
+    } else {
+        response->failure = package_http_winhttp_failure(error, response->failure_text,
+                                                         sizeof(response->failure_text));
+    }
+}
+
 /* The rule of package_http_open_following (follow, and 200 required), of
    package_http_open_following_any (follow) and of package_http_open_once. */
 static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
@@ -1046,6 +1106,10 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
         response->refused = "refused: the user agent is longer than the transport carries";
         return false;
     }
+    if (nk_offline()) {
+        response->refused = PACKAGE_HTTP_REFUSED_OFFLINE;
+        return false;
+    }
     if (!get_once || !allowed_url(url, allowed_hosts)) return false;
     followed = (PackageHttpFollowed *)calloc(1u, sizeof(*followed));
     if (!followed) return false;
@@ -1058,10 +1122,23 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
         PackageHttpHop *hop = &followed->hop;
         int status;
         memset(hop, 0, sizeof(*hop));
+        /* A redirect or retry is another connection. Recheck the shared off marker and this
+           request's cancellation before the transport can contact its next host. */
+        if (nk_offline() || http_cancel_requested(options ? options->cancel : NULL)) {
+            response->refused = nk_offline() ? PACKAGE_HTTP_REFUSED_OFFLINE : k_request_cancelled;
+            free(followed);
+            return false;
+        }
         if (!get_once(get_context, followed->final_url, user_agent, hop)) {
             refused = hop->refused;
             failure = hop->failure;
-            failed_status = 0;
+            if (redirects > 0 && refused && refused != k_request_cancelled) {
+                /* The client did not take the address the redirect named, but the request that
+                   got the redirect was sent: the redirect's status is what failed. */
+                refused = NULL;
+            } else {
+                failed_status = hop->status;
+            }
             memset(hop, 0, sizeof(*hop));   /* no answer: nothing to close */
             break;
         }
@@ -1118,8 +1195,6 @@ bool package_http_open_once(PackageHttpGetOnce get_once, void *get_context,
                           false);
 }
 
-static const char k_request_cancelled[] = "refused: the request was canceled";
-
 #if defined(_WIN32) || defined(_WIN64)
 /* One lock guards whether a cancel came and which slot is in a call: package_http_cancel closes
  * only the handle of a call in progress, and every other close is the request's own
@@ -1157,9 +1232,12 @@ void package_http_cancel_destroy(PackageHttpCancel *cancel) {
 
 bool package_http_call_begin(PackageHttpCancel *cancel, PackageHttpCallSlot *slot) {
     if (!slot || !slot->handle) return false;
-    if (!cancel) return !slot->closed_by_cancel;
+    if (!cancel) return !slot->closed_by_cancel && !nk_offline();
     AcquireSRWLockExclusive(&cancel->lock);
-    const bool open = !cancel->cancelled && !slot->closed_by_cancel && !cancel->in_call;
+    /* Read inside the lock: package_http_end_all finds this call in in_call, or this finds
+       nk_offline() already true. */
+    const bool open = !cancel->cancelled && !slot->closed_by_cancel && !cancel->in_call &&
+                      !nk_offline();
     if (open) cancel->in_call = slot;
     ReleaseSRWLockExclusive(&cancel->lock);
     return open;
@@ -1173,6 +1251,13 @@ bool package_http_call_end(PackageHttpCancel *cancel, PackageHttpCallSlot *slot)
     const bool open = !cancel->cancelled && !slot->closed_by_cancel;
     ReleaseSRWLockExclusive(&cancel->lock);
     return open;
+}
+
+bool package_http_call_finish(PackageHttpCancel *cancel, PackageHttpCallSlot *slot, bool worked,
+                              uint32_t *error) {
+    *error = worked ? 0u : (uint32_t)GetLastError(); /* before anything else can change it */
+    const bool open = package_http_call_end(cancel, slot);
+    return worked && open;
 }
 
 void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *slot) {
@@ -1190,6 +1275,7 @@ void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *s
 }
 
 static bool http_cancel_requested(PackageHttpCancel *cancel) {
+    if (nk_offline()) return true;
     if (!cancel) return false;
     AcquireSRWLockShared(&cancel->lock);
     const bool cancelled = cancel->cancelled;
@@ -1207,19 +1293,65 @@ typedef struct WinHttpDownload {
     PackageHttpCallSlot request; /* WinHTTP's request handle, used only between a begin and an end */
     char final_url[2048];
     PackageHttpCancel *cancel; /* the options', or NULL */
+    uint32_t error; /* GetLastError's number for the last call on the request; 0 when it worked */
+    PackageHttpCancel own_cancel;
+    struct WinHttpDownload *next_open; /* in s_winhttp_open */
 } WinHttpDownload;
+
+#define WINHTTP_ERROR_IS(name) (NK_WINHTTP_##name == ERROR_WINHTTP_##name)
+typedef char winhttp_error_numbers_match[
+    WINHTTP_ERROR_IS(TIMEOUT) && WINHTTP_ERROR_IS(NAME_NOT_RESOLVED) &&
+    WINHTTP_ERROR_IS(CANNOT_CONNECT) && WINHTTP_ERROR_IS(CONNECTION_ERROR) &&
+    WINHTTP_ERROR_IS(SECURE_CERT_DATE_INVALID) && WINHTTP_ERROR_IS(SECURE_CERT_CN_INVALID) &&
+    WINHTTP_ERROR_IS(SECURE_INVALID_CA) && WINHTTP_ERROR_IS(SECURE_CERT_REV_FAILED) &&
+    WINHTTP_ERROR_IS(SECURE_INVALID_CERT) && WINHTTP_ERROR_IS(SECURE_CERT_REVOKED) &&
+    WINHTTP_ERROR_IS(SECURE_FAILURE) && WINHTTP_ERROR_IS(SECURE_CERT_WRONG_USAGE) ? 1 : -1];
+#undef WINHTTP_ERROR_IS
+
+/* Every request that is open, for package_http_end_all. This lock is taken before a cancel's. */
+static SRWLOCK s_winhttp_open_lock = SRWLOCK_INIT;
+static WinHttpDownload *s_winhttp_open;
+
+static void winhttp_list_add(WinHttpDownload *state) {
+    AcquireSRWLockExclusive(&s_winhttp_open_lock);
+    state->next_open = s_winhttp_open;
+    s_winhttp_open = state;
+    ReleaseSRWLockExclusive(&s_winhttp_open_lock);
+}
+
+static void winhttp_list_remove(WinHttpDownload *state) {
+    AcquireSRWLockExclusive(&s_winhttp_open_lock);
+    for (WinHttpDownload **link = &s_winhttp_open; *link; link = &(*link)->next_open) {
+        if (*link != state) continue;
+        *link = state->next_open;
+        break;
+    }
+    ReleaseSRWLockExclusive(&s_winhttp_open_lock);
+}
+
+void package_http_end_all(void) {
+    AcquireSRWLockExclusive(&s_winhttp_open_lock);
+    for (WinHttpDownload *state = s_winhttp_open; state; state = state->next_open) {
+        PackageHttpCancel *cancel = state->cancel;
+        AcquireSRWLockExclusive(&cancel->lock);
+        if (cancel->in_call == &state->request) {
+            /* As package_http_cancel does, for this request alone. */
+            state->request.close(state->request.handle);
+            state->request.closed_by_cancel = true;
+            cancel->in_call = NULL;
+        }
+        ReleaseSRWLockExclusive(&cancel->lock);
+    }
+    ReleaseSRWLockExclusive(&s_winhttp_open_lock);
+}
 
 /* One WinHTTP call on the request, between package_http_call_begin and _end: false when it was
    not made, failed, or a cancel came. `call` is evaluated only after the begin succeeded. */
-#define WINHTTP_REQUEST_CALL(state, call)                                     \
-    (package_http_call_begin((state)->cancel, &(state)->request) &&           \
-     winhttp_request_call_end((state), (call) != FALSE))
+#define WINHTTP_REQUEST_CALL(state, call)                                             \
+    (package_http_call_begin((state)->cancel, &(state)->request) &&                   \
+     package_http_call_finish((state)->cancel, &(state)->request, (call) != FALSE,    \
+                              &(state)->error))
 #define WINHTTP_REQUEST(state) ((HINTERNET)(state)->request.handle)
-
-static bool winhttp_request_call_end(WinHttpDownload *state, bool result) {
-    const bool open = package_http_call_end(state->cancel, &state->request);
-    return result && open;
-}
 
 static void winhttp_close_request(WinHttpDownload *state) {
     package_http_call_release(state->cancel, &state->request);
@@ -1282,6 +1414,7 @@ static bool winhttp_read(void *context, unsigned char *buffer, size_t capacity,
 static void winhttp_close(void *context) {
     WinHttpDownload *state = (WinHttpDownload *)context;
     if (!state) return;
+    winhttp_list_remove(state);
     winhttp_close_request(state);
     if (state->connection) WinHttpCloseHandle(state->connection);
     if (state->session) WinHttpCloseHandle(state->session);
@@ -1306,8 +1439,18 @@ static const char *winhttp_user_agent(const PackageHttpOptions *options,
     return NULL;
 }
 
+/* The proxy the person set in Windows Settings, a configuration script included, else none
+   (#5666). DEFAULT_PROXY read only the machine-wide one (netsh winhttp), and Microsoft deprecates
+   it from Windows 8.1 on, where this one starts; the names stay NO_PROXY for both. What follows
+   from it:
+    - Fetching and running a script can take time. Requests run on worker threads, the timeouts set
+      on the session still hold for the request itself, and a cancel closes the request's handle.
+    - A proxy that asks for a sign-in answers 407. No name or password is set or asked for, so it is
+      a refused request whose http_status is 407, never the host's answer.
+    - The proxy only carries the TLS connection. The certificate is checked against the host's name,
+      and the redirect rule and allowed hosts below do not depend on a proxy. */
 static HINTERNET winhttp_open_session(const WinHttpUserAgent user_agent) {
-    return WinHttpOpen(user_agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    return WinHttpOpen(user_agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                        WINHTTP_NO_PROXY_BYPASS, 0);
 }
 
@@ -1335,6 +1478,17 @@ const char *package_builder_native_session_user_agent(const PackageHttpOptions *
     return NULL;
 }
 
+/* Closes a request that gave no usable answer and says why in the response
+   (package_http_winhttp_open_failure). False, for the caller to return. */
+static bool winhttp_open_failed(WinHttpDownload *state, PackageHttpResponse *response,
+                                int http_status, DWORD error) {
+    PackageHttpCancel *cancel = state->cancel;
+    winhttp_close(state);
+    package_http_winhttp_open_failure(response, http_cancel_requested(cancel), http_status,
+                                      (uint32_t)error);
+    return false;
+}
+
 static bool winhttp_open_request(void *context, const char *url, const char *allowed_hosts,
                                  PackageHttpResponse *response, const char *method,
                                  const char *content_type, const void *body, size_t body_size,
@@ -1352,6 +1506,10 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
     /* First, so a refused user agent is named whatever else the request holds. */
     response->refused = winhttp_user_agent(options, user_agent);
     if (response->refused) return false;
+    if (nk_offline()) {
+        response->refused = PACKAGE_HTTP_REFUSED_OFFLINE;
+        return false;
+    }
     PackageHttpCancel *cancel = options ? options->cancel : NULL;
     if (http_cancel_requested(cancel)) {
         response->refused = k_request_cancelled;
@@ -1389,38 +1547,40 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
         return false;
     }
     snprintf(state->final_url, sizeof(state->final_url), "%s", url);
-    state->cancel = cancel;
+    InitializeSRWLock(&state->own_cancel.lock);
+    state->cancel = cancel ? cancel : &state->own_cancel;
     state->request.close = winhttp_close_handle;
+    winhttp_list_add(state);
     state->session = winhttp_open_session(user_agent);
-    if (!state->session) {
-        winhttp_close(state);
-        return false;
-    }
+    if (!state->session) return winhttp_open_failed(state, response, 0, GetLastError());
     WinHttpSetTimeouts(state->session, 15000, 15000, 30000, 30000);
+    int redirect_status = 0; /* the last redirect's; 0 before one */
     for (int redirects = 0; redirects <= (follow_redirects ? 5 : 0); redirects++) {
         wchar_t host[256];
         wchar_t path[2048];
         wchar_t location[2048];
         DWORD status = 0;
         DWORD status_size = sizeof(status);
+        if (nk_offline() || http_cancel_requested(cancel)) {
+            const bool offline = nk_offline();
+            (void)winhttp_open_failed(state, response, redirect_status, 0u);
+            if (offline) response->refused = PACKAGE_HTTP_REFUSED_OFFLINE;
+            return false;
+        }
         if (!winhttp_url_parts(state->final_url, host, sizeof(host) / sizeof(host[0]),
                                path, sizeof(path) / sizeof(path[0]))) {
-            winhttp_close(state);
-            return false;
+            return winhttp_open_failed(state, response, redirect_status,
+                                       ERROR_WINHTTP_INVALID_URL);
         }
         state->connection = WinHttpConnect(state->session, host,
                                             INTERNET_DEFAULT_HTTPS_PORT, 0);
-        if (!state->connection) {
-            winhttp_close(state);
-            return false;
-        }
+        if (!state->connection) return winhttp_open_failed(state, response, 0, GetLastError());
         state->request.handle = WinHttpOpenRequest(state->connection, wide_method, path,
                                                    NULL, WINHTTP_NO_REFERER,
                                                    WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                    WINHTTP_FLAG_SECURE);
         if (!state->request.handle) {
-            winhttp_close(state);
-            return false;
+            return winhttp_open_failed(state, response, 0, GetLastError());
         }
         DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         /* Each call starts only while no cancel came, and ends the request when one came
@@ -1439,28 +1599,24 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
                                              WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
                                              WINHTTP_NO_HEADER_INDEX))) {
-            winhttp_close(state);
-            if (http_cancel_requested(cancel)) response->refused = k_request_cancelled;
-            return false;
+            return winhttp_open_failed(state, response, 0, state->error);
         }
         if (follow_redirects &&
             (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)) {
             DWORD location_size = sizeof(location);
+            redirect_status = (int)status;
             if (!WINHTTP_REQUEST_CALL(state, WinHttpQueryHeaders(
                                                  WINHTTP_REQUEST(state), WINHTTP_QUERY_LOCATION,
                                                  WINHTTP_HEADER_NAME_BY_INDEX, location,
                                                  &location_size, WINHTTP_NO_HEADER_INDEX)) ||
                 !location[0]) {
-                winhttp_close(state);
-                if (http_cancel_requested(cancel)) response->refused = k_request_cancelled;
-                return false;
+                return winhttp_open_failed(state, response, redirect_status, 0u);
             }
             int converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, location,
                                                  -1, state->final_url,
                                                  sizeof(state->final_url), NULL, NULL);
             if (converted <= 0) {
-                winhttp_close(state);
-                return false;
+                return winhttp_open_failed(state, response, redirect_status, 0u);
             }
             if (!allowed_url(state->final_url, allowed_hosts)) {
                 /* Not a download: the response carries the rejected redirect target so the caller's
@@ -1504,8 +1660,7 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
         response->close = winhttp_close;
         return true;
     }
-    winhttp_close(state);
-    return false;
+    return winhttp_open_failed(state, response, redirect_status, 0u); /* one redirect too many */
 }
 
 static bool winhttp_open(void *context, const char *url, const char *allowed_hosts,
@@ -1536,7 +1691,10 @@ void package_http_cancel_destroy(PackageHttpCancel *cancel) {
 }
 
 static bool http_cancel_requested(PackageHttpCancel *cancel) {
-    return cancel && __atomic_load_n(&cancel->cancelled, __ATOMIC_SEQ_CST) != 0;
+    return nk_offline() || (cancel && __atomic_load_n(&cancel->cancelled, __ATOMIC_SEQ_CST) != 0);
+}
+
+void package_http_end_all(void) {
 }
 
 /* The slot's handle is only ever its own to close here; a cancel stops further calls. */
@@ -1585,6 +1743,7 @@ enum {
     NK_CURLOPT_WRITEFUNCTION = 20011,
     NK_CURLOPT_HEADERFUNCTION = 20079,
     NK_CURLINFO_RESPONSE_CODE = 0x200002,
+    NK_CURLINFO_HTTP_CONNECTCODE = 0x200016,
     NK_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T = 0x60000F,
     NK_CURLPROTO_HTTPS = 2,
     NK_CURLPAUSE_CONT = 0,
@@ -1690,8 +1849,35 @@ static bool curl_system_path_allowed(const char *resolved) {
     return false;
 }
 
+static void *curl_system_open(const char *path) {
+    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+}
+
 static void *curl_system_symbol(void *library, const char *symbol) {
     return dlsym(library, symbol);
+}
+
+bool package_http_curl_load(PackageCurlApi *api, const PackageCurlOpener *opener) {
+    memset(api, 0, sizeof(*api));
+    /* Resolve distro soname links first. Open only the approved absolute filename,
+       outside the loader's RUNPATH and LD_LIBRARY_PATH search for libcurl itself. */
+    for (size_t i = 0; i < sizeof(k_curl_names) / sizeof(k_curl_names[0]); i++) {
+        for (size_t j = 0; j < sizeof(k_system_dirs) / sizeof(k_system_dirs[0]); j++) {
+            char path[64];
+            char resolved[PATH_MAX];
+            void *library;
+            snprintf(path, sizeof(path), "%s/%s", k_system_dirs[j], k_curl_names[i]);
+            if (!opener->resolve(path, resolved, sizeof(resolved)) ||
+                !curl_system_path_allowed(resolved)) continue;
+            library = opener->open(resolved);
+            if (!library) continue;
+            if (package_http_curl_bind(api, opener->lookup, library) &&
+                api->global_init((long)NK_CURL_GLOBAL_DEFAULT) == 0) return true;
+            memset(api, 0, sizeof(*api));
+            (void)opener->close(library);
+        }
+    }
+    return false;
 }
 
 typedef enum {
@@ -1700,6 +1886,8 @@ typedef enum {
 } CurlSystemState;
 
 static CurlSystemState curl_system_load(PackageCurlApi *api) {
+    static const PackageCurlOpener opener = {nk_platform_real_path, curl_system_open,
+                                             curl_system_symbol, dlclose};
     char executable[PATH_MAX];
     char *basename;
 
@@ -1716,26 +1904,7 @@ static CurlSystemState curl_system_load(PackageCurlApi *api) {
         if (lstat(executable, &entry) == 0) return CURL_SYSTEM_SIDECAR;
         if (errno != ENOENT) return CURL_SYSTEM_MISSING;
     }
-
-    /* Resolve distro soname links first. Open only the approved absolute filename,
-       outside the loader's RUNPATH and LD_LIBRARY_PATH search for libcurl itself. */
-    for (size_t i = 0; i < sizeof(k_curl_names) / sizeof(k_curl_names[0]); i++) {
-        for (size_t j = 0; j < sizeof(k_system_dirs) / sizeof(k_system_dirs[0]); j++) {
-            char path[64];
-            char resolved[PATH_MAX];
-            void *library;
-            snprintf(path, sizeof(path), "%s/%s", k_system_dirs[j], k_curl_names[i]);
-            if (!nk_platform_real_path(path, resolved, sizeof(resolved)) ||
-                !curl_system_path_allowed(resolved)) continue;
-            library = dlopen(resolved, RTLD_NOW | RTLD_LOCAL);
-            if (!library) continue;
-            if (package_http_curl_bind(api, curl_system_symbol, library) &&
-                api->global_init((long)NK_CURL_GLOBAL_DEFAULT) == 0) return CURL_SYSTEM_BOUND;
-            memset(api, 0, sizeof(*api));
-            dlclose(library);
-        }
-    }
-    return CURL_SYSTEM_MISSING;
+    return package_http_curl_load(api, &opener) ? CURL_SYSTEM_BOUND : CURL_SYSTEM_MISSING;
 }
 
 static const PackageCurlApi *curl_system_api(bool *sidecar) {
@@ -1952,6 +2121,16 @@ static bool curl_read(void *context, unsigned char *buffer, size_t capacity,
                       size_t *bytes_read);
 static void curl_close(void *context);
 
+/* A request that ended without an answer: refused when a cancel came, as WinHTTP's transport
+   reports it (#5168), else failed in the given words. */
+static bool curl_request_unanswered(PackageCurlRequest *request, PackageHttpHop *hop,
+                                    const char *failure) {
+    if (http_cancel_requested(request->cancel)) hop->refused = k_request_cancelled;
+    else hop->failure = failure;
+    curl_request_free(request);
+    return false;
+}
+
 static bool curl_request_open(const PackageCurlClient *client, const char *url,
                               const char *user_agent, PackageHttpHop *hop) {
     const PackageCurlApi *api = client ? client->api : NULL;
@@ -1960,6 +2139,10 @@ static bool curl_request_open(const PackageCurlClient *client, const char *url,
     long long announced = -1;
     if (!hop) return false;
     memset(hop, 0, sizeof(*hop));
+    if (nk_offline()) {
+        hop->refused = PACKAGE_HTTP_REFUSED_OFFLINE;
+        return false;
+    }
     if (client && http_cancel_requested(client->cancel)) {
         hop->refused = k_request_cancelled;
         return false;
@@ -2003,9 +2186,7 @@ static bool curl_request_open(const PackageCurlClient *client, const char *url,
             if (interim >= 200) break;
         }
         if (http_cancel_requested(request->cancel)) {
-            hop->failure = "the request was cancelled";
-            curl_request_free(request);
-            return false;
+            return curl_request_unanswered(request, hop, NULL);
         }
         curl_request_wait(request);
         if (request->done) break;
@@ -2013,15 +2194,15 @@ static bool curl_request_open(const PackageCurlClient *client, const char *url,
     if (request->done && request->result != 0) {
         /* No answer: no connection, a timeout, or a certificate libcurl did not accept. */
         const char *words = request->result > 0 ? api->easy_strerror(request->result) : NULL;
-        hop->failure = words && words[0] ? words : "libcurl ended the request without an answer";
-        curl_request_free(request);
-        return false;
+        long tunnel = 0;
+        if (api->easy_getinfo(request->easy, NK_CURLINFO_HTTP_CONNECTCODE, &tunnel) == 0 && tunnel == 407)
+            hop->status = 407;
+        return curl_request_unanswered(request, hop, words && words[0] ? words
+                                       : "libcurl ended the request without an answer");
     }
     if (api->easy_getinfo(request->easy, NK_CURLINFO_RESPONSE_CODE, &status) != 0 ||
         status < 200 || status > 599) {
-        hop->failure = "libcurl gave no HTTP status";
-        curl_request_free(request);
-        return false;
+        return curl_request_unanswered(request, hop, "libcurl gave no HTTP status");
     }
     if (api->easy_getinfo(request->easy, NK_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &announced) != 0) {
         announced = -1;
@@ -2171,6 +2352,14 @@ static const PackageNativeRequest k_native_request = NULL;
 
 PackageHttpOpen package_builder_native_transport(void) {
     return k_native_open;
+}
+
+bool package_builder_can_download(void) {
+#if PACKAGE_HTTP_SYSTEM_CURL
+    return package_http_curl_system() != NULL;
+#else
+    return k_native_open != NULL;
+#endif
 }
 
 bool package_builder_native_transport_request(
@@ -2399,7 +2588,7 @@ bool package_builder_download_verified(
         goto done;
     }
     partial_file = NULL;
-    if (nk_rename_utf8(partial_path, destination) != 0) {
+    if (nk_replace_wait_utf8(partial_path, destination) != 0) {
         prereq_storage_failure(nk_platform_last_os_error(), k_save_tools_action,
                                "DESTINATION_WRITE_FAILED", error_code, error_code_size,
                                error_message, error_message_size);
@@ -2569,8 +2758,9 @@ static DWORD WINAPI bootstrap_python_thread(void *context) {
     }
     char verify_code[48];
     char verify_message[512];
+    PackageHttpOptions http = {NULL, session->http_cancel};
     if (!package_builder_download_verified(&session->item, session->archive_path,
-            NULL, NULL, bootstrap_report_progress, session,
+            NULL, &http, bootstrap_report_progress, session,
             verify_code, sizeof(verify_code), verify_message, sizeof(verify_message))) {
         snprintf(code, sizeof(code), "%s", verify_code[0] ? verify_code : "OFFLINE_OR_NETWORK_ERROR");
         snprintf(message, sizeof(message), "%s", verify_message[0] ? verify_message :
@@ -2980,8 +3170,14 @@ bool package_builder_bootstrap_python_start(
     n = snprintf(session->python_path, sizeof(session->python_path),
                  "%s\\python\\python.exe", session->prerequisites_root);
     if (n < 0 || (size_t)n >= sizeof(session->python_path)) return false;
+    session->http_cancel = package_http_cancel_create();
+    if (!session->http_cancel) return false;
     HANDLE thread = CreateThread(NULL, 0, bootstrap_python_thread, session, 0, NULL);
-    if (!thread) return false;
+    if (!thread) {
+        package_http_cancel_destroy(session->http_cancel);
+        session->http_cancel = NULL;
+        return false;
+    }
     session->thread_handle = thread;
     return true;
 #else
@@ -3024,7 +3220,10 @@ bool package_builder_bootstrap_python_poll(PackageBootstrapSession *session,
 
 void package_builder_bootstrap_python_cancel(PackageBootstrapSession *session) {
 #if defined(_WIN32) || defined(_WIN64)
-    if (session) InterlockedExchange((volatile LONG *)&session->cancel_requested, 1);
+    if (!session) return;
+    /* The flag first: the worker asks it why its request ended. */
+    InterlockedExchange((volatile LONG *)&session->cancel_requested, 1);
+    package_http_cancel(session->http_cancel);
 #else
     (void)session;
 #endif
@@ -3036,6 +3235,8 @@ void package_builder_bootstrap_python_close(PackageBootstrapSession *session) {
     WaitForSingleObject((HANDLE)session->thread_handle, INFINITE);
     CloseHandle((HANDLE)session->thread_handle);
     session->thread_handle = NULL;
+    package_http_cancel_destroy(session->http_cancel);
+    session->http_cancel = NULL;
 #else
     (void)session;
 #endif
@@ -3047,7 +3248,8 @@ NkResult package_builder_start_prerequisite_fetch(
     if (!session || !python_path || !cli_path || !data_root || !data_root[0]) return NK_ERROR_GENERIC;
     /* The session owns its child and progress files, as in package_builder_start: a
      * start on a running session would orphan that child. */
-    if (session->is_building || session->stop_pending) return NK_ERROR_ALREADY_EXISTS;
+    if (package_builder_is_alive(session)) return NK_ERROR_ALREADY_EXISTS;
+    if (nk_offline()) return NK_ERROR_GENERIC;   /* the child downloads */
     (void)bootstrapped_python;
     session->current_stage = PACKAGE_BUILD_STAGE_IDLE;
     session->current_stage_name[0] = '\0';
@@ -3112,6 +3314,7 @@ NkResult package_builder_start_prerequisite_fetch(
     char data_env[NK_MAX_PATH + 40];
     char progress_env[NK_MAX_PATH + 40];
     char cancel_env[NK_MAX_PATH + 40];
+    char offline_env[NK_OFFLINE_FILE_MAX + 32u];
     snprintf(base_env, sizeof(base_env), "NK_PREREQ_PROGRESS_BASE=%llu",
              (unsigned long long)progress_base);
     snprintf(total_env, sizeof(total_env), "NK_PREREQ_TOTAL_BYTES=%llu",
@@ -3121,8 +3324,9 @@ NkResult package_builder_start_prerequisite_fetch(
     snprintf(data_env, sizeof(data_env), "NK_PREREQ_DATA_ROOT=%s", data_root);
     snprintf(progress_env, sizeof(progress_env), "NK_PREREQ_PROGRESS_FILE=%s", session->progress_file_path);
     snprintf(cancel_env, sizeof(cancel_env), "NK_PREREQ_CANCEL_FILE=%s", session->cancel_file_path);
+    snprintf(offline_env, sizeof(offline_env), "SR_OFFLINE_FILE=%s", nk_offline_file());
     const char *envp[] = {
-        base_env, total_env, source_env, manifest_env, data_env, progress_env, cancel_env, NULL
+        base_env, total_env, source_env, manifest_env, data_env, progress_env, cancel_env, offline_env, NULL
     };
     const char *code =
         "import os,runpy,sys; "
@@ -3709,6 +3913,7 @@ typedef struct {
     char *out_path;
     size_t out_size;
     bool only_315;
+    PackagePythonCheck *check; /* what the Python search found out; NULL for any other tool */
 } PathScanOutput;
 
 static bool accept_existing_candidate(const char *candidate, void *context) {
@@ -3725,7 +3930,7 @@ static bool accept_existing_candidate(const char *candidate, void *context) {
  * build child would see, with no hidden fallback location. */
 static bool scan_path_for_names(const char *const *names, size_t name_count,
                                 char *out_path, size_t out_size) {
-    PathScanOutput out = { out_path, out_size, false };
+    PathScanOutput out = { out_path, out_size, false, NULL };
     return walk_path_candidates(names, name_count, accept_existing_candidate, &out);
 }
 
@@ -3736,15 +3941,25 @@ static bool scan_path_for_names(const char *const *names, size_t name_count,
 #define PYTHON_VERSION_PROBE_TIMEOUT_MS 10000
 #endif
 
+/* Keeps what the search says when no candidate works: a block over a wrong version over nothing
+ * there, and the first of each, as candidates come in the order the build would use them. */
+static void note_python_refusal(PackagePythonCheck *check, PackagePythonStatus status,
+                                int spawn_error, const char *path) {
+    if (status <= check->status) return;
+    check->status = status;
+    check->spawn_error = spawn_error;
+    safe_str_copy(check->path, sizeof(check->path), path);
+}
+
 /* A PATH entry is only a usable Python if it can execute the same version
  * probe used by the package builder. Launch it directly (never through a
  * shell), and bound the wait so Store aliases or broken wrappers cannot hang
  * package discovery. The bound is generous because a real interpreter's first
  * start on a cold machine can spend seconds in antivirus scanning, and a false
  * rejection sends the user to an unneeded download; the Store alias fails at
- * once, so the bound only matters for a hung wrapper. */
+ * once, so the bound only matters for a hung wrapper. A refusal is noted in check. */
 static bool python_candidate_runs_required_version(const char *executable_path,
-                                                   bool only_315) {
+                                                   bool only_315, PackagePythonCheck *check) {
     static const char *probe_315 =
         "import sys, sysconfig; sys.exit(sys.implementation.name != 'cpython' or "
         "sysconfig.get_platform().startswith('mingw') or "
@@ -3754,7 +3969,7 @@ static bool python_candidate_runs_required_version(const char *executable_path,
         "sysconfig.get_platform().startswith('mingw') or "
         "not ((3, 14) <= sys.version_info[:2] <= (3, 15)))";
     const char *probe = only_315 ? probe_315 : probe_314_or_315;
-    NkProcessHandle process;
+    NkProcessHandle process = {0};
     char log_path[NK_MAX_PATH];
     /* -I: -c alone looks for modules in the current folder first, so a sysconfig.py there would run.
      * Not on Android, where the app's own Python finds its library through PYTHONHOME, which -I
@@ -3762,10 +3977,13 @@ static bool python_candidate_runs_required_version(const char *executable_path,
     const char *isolated[] = { executable_path, "-I", "-c", probe, NULL };
     const char *plain[] = { executable_path, "-c", probe, NULL };
     const char *const *argv = nk_platform_host_kind() == NK_HOST_ANDROID ? plain : isolated;
-    if (!executable_path || !executable_path[0] ||
-        !package_builder_developer_log_path(log_path, sizeof(log_path)) ||
+    if (!executable_path || !executable_path[0]) return false;
+    if (!package_builder_developer_log_path(log_path, sizeof(log_path)) ||
         !nk_platform_spawn_tool(executable_path, argv, NULL, NULL,
                                 log_path, &process)) {
+        const bool blocked = nk_platform_spawn_block(process.spawn_error) != NK_SPAWN_BLOCK_NONE;
+        note_python_refusal(check, blocked ? PACKAGE_PYTHON_BLOCKED : PACKAGE_PYTHON_WRONG_VERSION,
+                            process.spawn_error, executable_path);
         return false;
     }
 
@@ -3775,11 +3993,14 @@ static bool python_candidate_runs_required_version(const char *executable_path,
         nk_platform_terminate_process(&process);
     }
     nk_platform_close_process(&process);
+    if (exit_code != 0) {
+        note_python_refusal(check, PACKAGE_PYTHON_WRONG_VERSION, 0, executable_path);
+    }
     return exit_code == 0;
 }
 
 static bool accept_python_candidate(const char *candidate, bool only_315,
-                                    char *out_path, size_t out_size) {
+                                    char *out_path, size_t out_size, PackagePythonCheck *check) {
     char resolved[NK_MAX_PATH * 2];
     if (!candidate || !candidate[0] || !out_path || out_size == 0 ||
         !nk_platform_file_exists(candidate)) {
@@ -3790,7 +4011,7 @@ static bool accept_python_candidate(const char *candidate, bool only_315,
         if (candidate_len >= sizeof(resolved)) return false;
         memcpy(resolved, candidate, candidate_len + 1);
     }
-    if (!python_candidate_runs_required_version(resolved, only_315)) return false;
+    if (!python_candidate_runs_required_version(resolved, only_315, check)) return false;
     size_t resolved_len = strlen(resolved);
     if (resolved_len >= out_size) return false;
     memcpy(out_path, resolved, resolved_len + 1);
@@ -3799,12 +4020,14 @@ static bool accept_python_candidate(const char *candidate, bool only_315,
 
 static bool accept_python_path_candidate(const char *candidate, void *context) {
     PathScanOutput *out = (PathScanOutput *)context;
-    return accept_python_candidate(candidate, out->only_315, out->out_path, out->out_size);
+    return accept_python_candidate(candidate, out->only_315, out->out_path, out->out_size,
+                                   out->check);
 }
 
 /* Unlike the file-existence scan above, Python discovery keeps walking PATH after an
  * unusable entry (including the Windows Store alias). */
-static bool scan_path_for_python(bool only_315, char *out_path, size_t out_size) {
+static bool scan_path_for_python(bool only_315, char *out_path, size_t out_size,
+                                 PackagePythonCheck *check) {
 #if defined(_WIN32) || defined(_WIN64)
     static const char *const kNames315[] = { "python3.exe", "python.exe" };
     static const char *const kNamesAny[] = { "python3.exe", "python.exe" };
@@ -3815,7 +4038,7 @@ static bool scan_path_for_python(bool only_315, char *out_path, size_t out_size)
     static const char *const kNames315[] = { "python3.15", "python3", "python" };
     static const char *const kNamesAny[] = { "python3.14", "python3", "python" };
 #endif
-    PathScanOutput out = { out_path, out_size, only_315 };
+    PathScanOutput out = { out_path, out_size, only_315, check };
     return walk_path_candidates(only_315 ? kNames315 : kNamesAny,
                                 only_315 ? sizeof(kNames315) / sizeof(kNames315[0])
                                          : sizeof(kNamesAny) / sizeof(kNamesAny[0]),
@@ -3825,18 +4048,20 @@ static bool scan_path_for_python(bool only_315, char *out_path, size_t out_size)
 /* The PYTHON value. On a host whose paths use '/' (POSIX), a bare name (no '/')
  * is looked up on PATH, as a shell would run it; a value with a '/' is a path.
  * Windows reads the value as a path, as before. Both are version-probed. */
-static bool accept_python_env_value(const char *value, char *out_path, size_t out_size) {
+static bool accept_python_env_value(const char *value, char *out_path, size_t out_size,
+                                    PackagePythonCheck *check) {
     if (nk_platform_path_separator() == '/' && !strchr(value, '/')) {
         const char *const names[] = { value };
-        PathScanOutput out = { out_path, out_size, false };
+        PathScanOutput out = { out_path, out_size, false, check };
         return walk_path_candidates(names, 1, accept_python_path_candidate, &out);
     }
-    return accept_python_candidate(value, false, out_path, out_size);
+    return accept_python_candidate(value, false, out_path, out_size, check);
 }
 
 /* One search over PYTHON, the MSYS2 locations, PATH and the POSIX fallbacks,
  * accepting only CPython 3.15 when only_315 is set. */
-static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
+static bool find_python_pass(bool only_315, char *out_path, size_t out_size,
+                             PackagePythonCheck *check) {
     bool ignore_external_python = false;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     /* Let player regression tests model a clean account on a tool-equipped host. */
@@ -3847,7 +4072,8 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
     /* 1. Check PYTHON environment variable. An explicit choice wins over the
      * 3.15-first search, so it accepts 3.14 as well. */
     char *env_py = ignore_external_python ? NULL : builder_env("PYTHON");
-    const bool env_py_accepted = env_py && accept_python_env_value(env_py, out_path, out_size);
+    const bool env_py_accepted =
+        env_py && accept_python_env_value(env_py, out_path, out_size, check);
     free(env_py);
     if (env_py_accepted) return true;
 
@@ -3861,12 +4087,14 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
     };
     for (size_t i = 0; !ignore_external_python &&
                         i < sizeof(kWinCandidates) / sizeof(kWinCandidates[0]); i++) {
-        if (accept_python_candidate(kWinCandidates[i], only_315, out_path, out_size)) return true;
+        if (accept_python_candidate(kWinCandidates[i], only_315, out_path, out_size, check)) {
+            return true;
+        }
     }
 #endif
 
     /* 3. Scan PATH (POSIX: the pass's versioned name, then python3 / python) */
-    if (scan_path_for_python(only_315, out_path, out_size)) return true;
+    if (scan_path_for_python(only_315, out_path, out_size, check)) return true;
 
 #if !defined(_WIN32) && !defined(_WIN64)
     /* The same names as the PATH scan, in the usual system folders. */
@@ -3888,7 +4116,7 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
     const size_t posix_count = only_315 ? sizeof(kPosix315) / sizeof(kPosix315[0])
                                         : sizeof(kPosixAny) / sizeof(kPosixAny[0]);
     for (size_t i = 0; !ignore_external_python && i < posix_count; i++) {
-        if (accept_python_candidate(kPosixCandidates[i], only_315, out_path, out_size)) {
+        if (accept_python_candidate(kPosixCandidates[i], only_315, out_path, out_size, check)) {
             return true;
         }
     }
@@ -3904,27 +4132,40 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
  * searched: nothing they name could start. */
 #define PACKAGE_BUILDER_BUNDLED_PYTHON "libnk_python.so"
 
-static bool find_bundled_python(const char *tool_dir, char *out_path, size_t out_size) {
+static bool find_bundled_python(const char *tool_dir, char *out_path, size_t out_size,
+                                PackagePythonCheck *check) {
     char candidate[NK_MAX_PATH + sizeof(PACKAGE_BUILDER_BUNDLED_PYTHON) + 1];
     int n = snprintf(candidate, sizeof(candidate), "%s/%s", tool_dir,
                      PACKAGE_BUILDER_BUNDLED_PYTHON);
     return n > 0 && (size_t)n < sizeof(candidate) &&
-           accept_python_candidate(candidate, true, out_path, out_size);
+           accept_python_candidate(candidate, true, out_path, out_size, check);
 }
 
-bool package_builder_find_python(char *out_path, size_t out_size) {
-    if (!out_path || out_size == 0) return false;
-    out_path[0] = '\0';
+/* package_builder_find_python's search, adding what refused its candidates to check. */
+static bool find_host_python(char *out_path, size_t out_size, PackagePythonCheck *check) {
     char tool_dir[NK_MAX_PATH];
     if (nk_platform_get_tool_dir(tool_dir, sizeof(tool_dir))) {
-        return find_bundled_python(tool_dir, out_path, out_size);
+        return find_bundled_python(tool_dir, out_path, out_size, check);
     }
 
     /* CPython 3.15 is the documented default, so search every location for it
      * first. A 3.14 interpreter is accepted only when no runnable 3.15 exists;
      * otherwise an MSYS2 3.14 earlier on PATH would win over the 3.15 install. */
-    if (find_python_pass(true, out_path, out_size)) return true;
-    return find_python_pass(false, out_path, out_size);
+    if (find_python_pass(true, out_path, out_size, check)) return true;
+    return find_python_pass(false, out_path, out_size, check);
+}
+
+static void python_check_begin(PackagePythonCheck *check) {
+    memset(check, 0, sizeof(*check));
+    check->status = PACKAGE_PYTHON_MISSING;
+}
+
+bool package_builder_find_python(char *out_path, size_t out_size) {
+    PackagePythonCheck check;
+    if (!out_path || out_size == 0) return false;
+    out_path[0] = '\0';
+    python_check_begin(&check);
+    return find_host_python(out_path, out_size, &check);
 }
 
 /* Append "<root>/<rel>" unless root is empty, the slots are full or the path does not fit. */
@@ -4145,10 +4386,8 @@ bool package_builder_release_install(const char *install_root) {
     return count == 1 && nk_platform_file_exists(cli);
 }
 
-bool package_builder_find_python_in_root(const char *install_root, const char *data_root,
-                                        char *out_path, size_t out_size) {
-    if (out_path && out_size) out_path[0] = '\0';
-    if (!out_path || out_size == 0) return false;
+static bool find_python_in_root(const char *install_root, const char *data_root,
+                                char *out_path, size_t out_size, PackagePythonCheck *check) {
     char candidate[NK_MAX_PATH];
     char tool_dir[NK_MAX_PATH];
     /* 1. The release's own pinned CPython in prereqs/ beside bin/ (#1285). A host with a
@@ -4160,7 +4399,7 @@ bool package_builder_find_python_in_root(const char *install_root, const char *d
         char python[NK_MAX_PATH];
         if (bundled_tool_path(candidate, "python/python" PACKAGE_BUNDLE_EXE, python,
                               sizeof(python)) &&
-            accept_python_candidate(python, true, out_path, out_size)) {
+            accept_python_candidate(python, true, out_path, out_size, check)) {
             return true;
         }
     }
@@ -4170,14 +4409,34 @@ bool package_builder_find_python_in_root(const char *install_root, const char *d
                          data_root, nk_platform_path_separator(),
                          nk_platform_path_separator(), nk_platform_path_separator());
         if (n > 0 && (size_t)n < sizeof(candidate) &&
-            accept_python_candidate(candidate, true, out_path, out_size)) {
+            accept_python_candidate(candidate, true, out_path, out_size, check)) {
             return true;
         }
     }
     /* 3. A release install stops here (#3749): PYTHON, the system MSYS2 folder and PATH
      * are not its own, and even the version probe would start what they name. */
     if (package_builder_release_install(install_root)) return false;
-    return package_builder_find_python(out_path, out_size);
+    return find_host_python(out_path, out_size, check);
+}
+
+PackagePythonStatus package_builder_check_python_in_root(const char *install_root,
+                                                         const char *data_root, char *out_path,
+                                                         size_t out_size,
+                                                         PackagePythonCheck *check) {
+    python_check_begin(check);
+    if (!out_path || out_size == 0) return check->status;
+    out_path[0] = '\0';
+    if (find_python_in_root(install_root, data_root, out_path, out_size, check)) {
+        memset(check, 0, sizeof(*check));   /* the first that works wins over any refusal */
+    }
+    return check->status;
+}
+
+bool package_builder_find_python_in_root(const char *install_root, const char *data_root,
+                                        char *out_path, size_t out_size) {
+    PackagePythonCheck check;
+    return package_builder_check_python_in_root(install_root, data_root, out_path, out_size,
+                                                &check) == PACKAGE_PYTHON_OK;
 }
 
 PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_root,
@@ -4238,7 +4497,7 @@ PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_ro
     } else if (!bundled_tool_path(out->root, "python/python" PACKAGE_BUNDLE_EXE,
                                   python_candidate, sizeof(python_candidate)) ||
                !accept_python_candidate(python_candidate, true, out->python_path,
-                                        sizeof(out->python_path))) {
+                                        sizeof(out->python_path), &out->python_check)) {
         /* The pinned runtime is CPython 3.15; the same bounded probe as for an
            installed download decides whether it runs on this machine. */
         out->status = bundle_invalid(out->error, sizeof(out->error),
@@ -4572,7 +4831,7 @@ NkResult package_builder_start(
     /* A running session owns its process handle and progress files. Refuse
        before reset_run_state or path setup can replace that live state; a
        cancelled build that has not ended still owns its handle. */
-    if (session->is_building || session->stop_pending) return NK_ERROR_ALREADY_EXISTS;
+    if (package_builder_is_alive(session)) return NK_ERROR_ALREADY_EXISTS;
     if (!python_path || !cli_path || !session->disc_id[0]) return NK_ERROR_GENERIC;
 
     /* Reset before anything can fail, so a reused session never reports the
@@ -4652,7 +4911,7 @@ NkResult package_builder_start(
     char vulkan_environment[NK_MAX_PATH + 64];
     /* PATH, two Vulkan entries, and with a renamed build (#3395) its two
        settings (the Makefile reads NK_APP_NAME and NK_APP_ID: the games it builds are this
-       application's windows), then the terminator. */
+       application's windows; removed for an Android build), then the terminator. */
     const char *envp[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
     int envc = 0;
     char toolchain_bin[NK_MAX_PATH];
@@ -4728,8 +4987,15 @@ NkResult package_builder_start(
     }
 
 #ifdef NK_APP_IDENTITY_RENAMED
-    envp[envc++] = "NK_APP_NAME=" NK_APP_NAME;
-    envp[envc++] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;
+    /* The Android app's identity is its Gradle project's, and the Makefile refuses the two
+       for Android (APP_IDENTITY_UNSUPPORTED_TARGET), so that build gets neither (#5956). */
+    if (android) {
+        envp[envc++] = "NK_APP_NAME"; /* no '=': removed, as above */
+        envp[envc++] = "NK_APP_ID";
+    } else {
+        envp[envc++] = "NK_APP_NAME=" NK_APP_NAME;
+        envp[envc++] = "NK_APP_ID=" NK_APP_USER_MODEL_ID;
+    }
 #endif
 
     /* Background starts the whole build tree low: Python, Make and every compiler
@@ -4865,11 +5131,18 @@ static void read_new_progress_lines(PackageBuildSession *session) {
 }
 
 /* A cancelled build that had not ended: reap it once it has, without waiting. */
-static void package_builder_reap_stopped(PackageBuildSession *session) {
-    if (nk_platform_is_process_running(&session->process)) return;
+static void package_builder_reap_stopped(PackageBuildSession *session, uint64_t now_ms) {
+    if (nk_platform_is_process_running(&session->process)) {
+        if (session->stop_pending_since_ms == 0u)
+            session->stop_pending_since_ms = now_ms ? now_ms : 1u;
+        session->stop_overdue = now_ms >= session->stop_pending_since_ms &&
+            now_ms - session->stop_pending_since_ms >= PACKAGE_BUILD_STOP_OVERDUE_MS;
+        return;
+    }
     (void)nk_platform_wait_process(&session->process, 0);
     nk_platform_close_process(&session->process);
     session->stop_pending = false;
+    session->stop_overdue = false;
     package_builder_add_output_line(session, "[build] CANCEL: the stopped build process has ended");
 }
 
@@ -4950,7 +5223,7 @@ static void poll_build_exit(PackageBuildSession *session) {
 void package_builder_poll(PackageBuildSession *session, uint64_t current_time_ms) {
     if (!session) return;
     if (session->stop_pending) {
-        package_builder_reap_stopped(session);
+        package_builder_reap_stopped(session, current_time_ms);
         return;
     }
     if (!session->is_building) return;
@@ -4974,6 +5247,10 @@ void package_builder_refresh(PackageBuildSession *session) {
     poll_build_exit(session);
 }
 
+bool package_builder_is_alive(const PackageBuildSession *session) {
+    return session && (session->is_building || session->stop_pending);
+}
+
 void package_builder_cancel(PackageBuildSession *session) {
     if (!session || !session->is_building) return;
     /* Input precedes the frame poll. A child that already exited owns its
@@ -4994,6 +5271,8 @@ void package_builder_cancel(PackageBuildSession *session) {
             /* Keep the handle: package_builder_poll reaps it once it ends, and the
                build tools stay in use until then (#4456). */
             session->stop_pending = true;
+            session->stop_pending_since_ms = 0u;
+            session->stop_overdue = false;
         } else {
             nk_platform_close_process(&session->process);
         }
@@ -5015,6 +5294,15 @@ void package_builder_cancel(PackageBuildSession *session) {
            too, as when it ends on its own. */
         if (session->is_failed) package_builder_measure_disk_at_failure(session);
     }
+}
+
+void package_builder_stop_prerequisite_fetch(PackageBuildSession *session) {
+    if (!session || !session->is_building) return;
+    package_builder_request_prerequisite_cancel(session, session->cancel_file_path);
+    /* Returns as soon as the child ends; the refresh then takes its result. */
+    (void)nk_platform_wait_process(&session->process, PACKAGE_PREREQUISITE_STOP_GRACE_MS);
+    package_builder_refresh(session);
+    package_builder_cancel(session);
 }
 
 void package_builder_host_state(const PackageBuildSession *session, PackageBuildHostState *out) {

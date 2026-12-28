@@ -17,6 +17,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -79,8 +80,12 @@ final class TitleLibrary {
     private TitleLibrary() {
     }
 
-    /** The library named by {@code library}, or null when it may not be loaded. */
-    static Choice resolve(String library, String nativeLibraryDir, String filesDir) {
+    /**
+     * The library named by {@code library}, or null when it may not be loaded. {@code failure}
+     * takes the exception when it could not be looked at.
+     */
+    static Choice resolve(String library, String nativeLibraryDir, String filesDir,
+                          Consumer<Exception> failure) {
         if (library == null || library.isEmpty() || library.indexOf('\0') >= 0) return null;
         try {
             File libDir = real(new File(nativeLibraryDir));
@@ -97,6 +102,7 @@ final class TitleLibrary {
             if (libDir.equals(file.getParentFile())) return bundled(file, libDir);
             return inFolder(file.getPath(), ANY_NAME, filesDir, true) ? new Choice(file.getPath(), "") : null;
         } catch (IOException | SecurityException | InvalidPathException e) {
+            failure.accept(e);
             return null;
         }
     }
@@ -105,22 +111,25 @@ final class TitleLibrary {
      * The variables the launcher sets for a title: every name launch_start_child and
      * nk_launch_format_input_profile_env in src/core/nk_launch.c put in a launch's environment
      * (tools/test_android_build.py keeps the two lists the same), with the status files
-     * nk_platform_spawn_process_at_priority in src/core/nk_platform_posix.c adds.
+     * nk_platform_spawn_process_at_priority in src/core/nk_platform_posix.c adds. The names that
+     * record a session are left out: only a PC's launcher offers that.
      */
     private static final Set<String> LAUNCH_VARIABLES = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList(
                     "NK_INPUT_PROFILE", "PSP_ISO", "PSP_VFPU_TABLES", "SDL_VIDEODRIVER",
                     "SDL_VIDEO_DRIVER", "SR_ACE", "SR_ACE_LOAD_AUTO", "SR_ACE_REPORT",
-                    "SR_ADHOC_ENABLED", "SR_ADHOC_NAME_MARK", "SR_ADHOC_OFF_FILE",
+                    "SR_ADHOC_BUILD", "SR_ADHOC_CROSS_PLAY", "SR_ADHOC_ENABLED", "SR_ADHOC_NAME_MARK",
+                    "SR_ADHOC_OFF_FILE", "SR_ADHOC_ROOM_TAG",
                     "SR_ADHOC_PORT_OFFSET", "SR_ADHOC_SERVER", "SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CHEATS",
                     "SR_CHEATS_CHOICES", "SR_CHEATS_FILE", "SR_CODE_CAPTURE", "SR_DATAROOT",
                     "SR_DEBUG", "SR_DEVELOPER_MODE", "SR_DISC_ID", "SR_EXPERIMENTAL_60HZ",
                     "SR_FAST_FORWARD_SPEED", "SR_FONTDIR", "SR_FPS_CAP", "SR_FSDIR", "SR_FULLSCREEN", "SR_GAME_TITLE",
                     "SR_GLYPHS", "SR_GPU_GE", "SR_GUEST_MEMORY_CHANNEL",
                     "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "SR_HIGH_CONTRAST_FOCUS",
-                    "SR_HOST_TIME_ZONE", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_LOCAL_PLAY_HOST",
-                    "SR_LOOSE_CONTENT_ROOTS", "SR_MASTER_VOLUME", "SR_MEMSTICK", "SR_MODULE_DIR",
-                    "SR_MOVIE_UPSCALE", "SR_NICKNAME", "SR_PRESENT_SCALING", "SR_PRESENT_UPSCALE",
+                    "SR_HOST_TIME_ZONE", "SR_LAUNCHER_DISPLAY_BOUNDS",
+                    "SR_LOCAL_PLAY_HOST", "SR_LOOSE_CONTENT_ROOTS", "SR_MASTER_VOLUME",
+                    "SR_MEMSTICK", "SR_MODULE_DIR",
+                    "SR_MOVIE_UPSCALE", "SR_NICKNAME", "SR_OFFLINE_FILE", "SR_PRESENT_SCALING", "SR_PRESENT_UPSCALE",
                     "SR_REDUCE_MOTION", "SR_RENDER_SCALE_NOT_KEPT", "SR_RESOLUTION_SCALE",
                     "SR_SAVES_CLAIMS", "SR_SMART_2D",
                     "SR_TEX_DUMP", "SR_TEX_REPLACE", "SR_TEX_SCALE", "SR_UI_ROOT",
@@ -245,9 +254,9 @@ final class TitleLibrary {
      * Records {@code status} in {@code path} as nk_android_title.c does: written to a temporary
      * name, then renamed, so the launcher never reads a partial number. The temporary file is
      * always a new one: a link or file left at its name is removed, never written through.
-     * Returns whether it is recorded.
+     * Returns whether it is recorded; {@code failure} takes the exception that stopped it.
      */
-    static boolean writeStatus(String path, int status) {
+    static boolean writeStatus(String path, int status, Consumer<Exception> failure) {
         try {
             Path temp = Paths.get(path + ".tmp");
             if (Files.isSymbolicLink(temp) || Files.isRegularFile(temp, LinkOption.NOFOLLOW_LINKS)) {
@@ -260,8 +269,27 @@ final class TitleLibrary {
             // Nothing is renamed into place after a failed write: the launcher never reads it.
             return temp.toFile().renameTo(new File(path));
         } catch (IOException | SecurityException | InvalidPathException e) {
+            failure.accept(e);
             return false;
         }
+    }
+
+    /**
+     * Records this process's {@code pid} in {@code pidFile} (NK_ANDROID_PID_FILE) and returns
+     * whether the title may start. It may not when the launcher was asked to stop it before this
+     * process existed: the ".stop" file android_refuse_start (src/core/nk_platform_posix.c) left
+     * beside it says so and is removed here. The pid comes first and the look second, the
+     * launcher's order reversed, so a stop is never missed by both (#5952). A pid that cannot be
+     * recorded refuses the start too: the launcher could not end that title. {@code failure} takes
+     * the exception that kept it from being recorded.
+     */
+    static boolean recordStart(String pidFile, int pid, Consumer<Exception> failure) {
+        if (!writeStatus(pidFile, pid, failure)) return false;
+        File stop = new File(pidFile.substring(0, pidFile.length() - "pid".length()) + "stop");
+        if (!stop.exists()) return true;
+        stop.delete();
+        new File(pidFile).delete();
+        return false;
     }
 
     /** A library directly in the native library folder, named lib[name].so. */

@@ -673,7 +673,21 @@ bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id)
         state->dirty = true;
         return true;
     }
-    if (!input_settings_set_scope(state, disc_id)) return false;
+    if (!input_settings_set_scope(state, disc_id)) {
+        clear_note(state);
+        if (input_settings_title_mappings_full(state) &&
+            nk_input_profile_disc_id_safe(disc_id) &&
+            !input_settings_has_title_mapping(state, disc_id)) {
+            snprintf(state->note, sizeof(state->note),
+                     "Only %d games can have their own mapping. "
+                     "Set one back to global.", NK_INPUT_MAX_PER_TITLE);
+        } else {
+            snprintf(state->note, sizeof(state->note),
+                     "This game can't have its own mapping. It uses the global one.");
+        }
+        state->note_error = true;
+        return false;
+    }
     /* A disc that had no entry has one now, seeded from the global mapping. */
     state->dirty = true;
     return true;
@@ -684,6 +698,25 @@ bool input_settings_file_newer_than_mapping(const InputSettingsState *state) {
         state->file.global.touch_pad_off) return false;
     return nk_user_data_file_version(state->profile_path, NK_INPUT_PROFILE_MAX_FILE_BYTES) >
            NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION;
+}
+
+bool input_settings_show_other_mapping(InputSettingsState *state, const char *disc_id) {
+    if (input_settings_is_title_scope(state)) return input_settings_set_scope(state, NULL);
+    if (!input_settings_has_title_mapping(state, disc_id)) return false;
+    return input_settings_set_scope(state, disc_id);
+}
+
+bool input_settings_title_mappings_full(const InputSettingsState *state) {
+    return state && state->file.title_count >= NK_INPUT_MAX_PER_TITLE;
+}
+
+bool input_settings_drop_title_mapping(InputSettingsState *state, const char *disc_id) {
+    if (!state || !disc_id || !disc_id[0]) return false;
+    /* The next change would store the mapping being edited again. */
+    if (nk_ascii_casecmp(state->editing_disc_id, disc_id) == 0) return false;
+    if (!nk_input_profile_file_remove_title(&state->file, disc_id)) return false;
+    state->dirty = true;
+    return true;
 }
 
 NkResult input_settings_write_disc_profile(
@@ -999,6 +1032,10 @@ bool input_settings_feed_capture_source(InputSettingsState *state, NkBindingSour
     return input_settings_assign_binding(state, c, source);
 }
 
+static bool source_is_guide(const NkBindingSource *source) {
+    return source->type == NK_BINDING_HOST_BUTTON && source->index == NK_HOST_BUTTON_GUIDE;
+}
+
 bool input_settings_assign_binding(InputSettingsState *state, int control_idx, NkBindingSource source) {
     char words[96];
     char left_with[96];
@@ -1019,7 +1056,7 @@ bool input_settings_assign_binding(InputSettingsState *state, int control_idx, N
         }
         /* The window takes Guide as the pause button and never hands it to the game
            (sdl3vk.c), so a PSP button bound to it would never fire. */
-        if (source.type == NK_BINDING_HOST_BUTTON && source.index == NK_HOST_BUTTON_GUIDE) {
+        if (source_is_guide(&source)) {
             snprintf(state->note, sizeof(state->note),
                      "That button opens the pause menu. Choose another one.");
             state->note_error = true;
@@ -1028,6 +1065,9 @@ bool input_settings_assign_binding(InputSettingsState *state, int control_idx, N
     }
     if (source.type != NK_BINDING_NONE && sources_equal(&bind->primary, &source)) return true;
     NkBindingSource previous = bind->primary;
+    /* A mapping saved before Guide was refused can hold it: it is dropped here, never
+       given to another button in a swap (#5417). */
+    if (source_is_guide(&previous)) previous = (NkBindingSource){ NK_BINDING_NONE, 0, 0 };
     if (source.type != NK_BINDING_NONE) {
         format_single_source(&source, state->pad_names, words, sizeof(words));
         for (int i = 0; i < INPUT_CONTROL_DIGITAL_COUNT; i++) {

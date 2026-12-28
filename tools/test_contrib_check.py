@@ -111,6 +111,7 @@ class TestRouting(unittest.TestCase):
         deleted = ["docs/no_such_page" + ".md", "tools/no_such_tool.py", "tools/test_no_such_tool.py"]
         gate = contrib_check.Gate("x", contrib_check.NOT_RUN)
         with mock.patch.object(contrib_check, "changed_paths", return_value=deleted), \
+                mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
                 mock.patch.object(contrib_check, "ruff_gate", return_value=gate) as ruff, \
                 mock.patch.object(contrib_check, "unit_gate", return_value=gate) as unit, \
                 mock.patch.object(contrib_check, "markdown_gate", return_value=gate) as markdown, \
@@ -136,6 +137,155 @@ class TestRouting(unittest.TestCase):
                 self.assertTrue((ROOT / path).is_file())
                 self.assertTrue((ROOT / (module.replace(".", "/") + ".py")).is_file())
                 self.assertIn(module, contrib_check.python_test_modules([path]))
+
+    def test_a_tool_with_no_test_of_its_own_selects_the_tests_that_use_it(self) -> None:
+        """Failing-before (#5963): these three have no test of the same name, so a change to one ran no
+        Python test and ended OK."""
+        for path, user in (("tools/codegen.py", "tools.test_codegen_continuations"),
+                           ("tools/analyze.py", "tools.test_analyze_tailcall"),
+                           ("tools/nk_cli.py", "tools.test_nk_core")):
+            with self.subTest(path=path):
+                self.assertIn(user, contrib_check.python_test_modules([path]))
+                readers = contrib_check._tool_readers([path])[path]
+                self.assertLessEqual(set(readers.run), set(contrib_check.python_test_modules([path])))
+                self.assertTrue(readers.left, "the short list is all of them: this row tests nothing")
+                notes = contrib_check.untested_changes([path], contrib_check.python_test_modules([path]))
+                self.assertEqual(len(notes), 1, notes)
+                self.assertTrue(notes[0].startswith(f"{path}: "), notes)
+                for module in readers.left:
+                    self.assertIn(module, notes[0])
+                data = contrib_check.ci_test_shards.load_weight_data()
+                seconds = sum(contrib_check._module_weight(module, data) for module in readers.run)
+                self.assertLessEqual(seconds, contrib_check.TOOL_READER_SECONDS)
+
+    def _tool_root(self, scratch: str) -> Path:
+        """A checkout whose tools are used by import, by path, by name after -m, through another
+        tool, only as sample text, and not at all."""
+        root = Path(scratch)
+        (root / "tools" / "pkg").mkdir(parents=True)
+        for name, text in {
+            "maker.py": "", "deep.py": "", "lonely.py": "", "pkg/__init__.py": "", "pkg/part.py": "",
+            "wrap.py": "import deep\n", "owned.py": "", "test_owned.py": "import owned\n",
+            "test_by_import.py": "import maker\n",
+            "test_by_path.py": "TOOL = ROOT / 'tools' / 'maker.py'\n",
+            "test_by_module.py": "ARGS = [PYTHON, '-m', 'maker']\n",
+            "test_by_folder.py": "TOOL = ROOT / 'tools' / 'pkg' / 'part.py'\n",
+            "test_through.py": "import wrap\n",
+            "test_prose.py": "NOTE = 'the maker of lonely things'\n",
+        }.items():
+            (root / "tools" / name).write_text(text, encoding="utf-8")
+        return root
+
+    def test_the_users_of_a_tool_are_found_by_import_and_by_run(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._tool_root(scratch)
+            expected = {
+                "tools/maker.py": ("tools.test_by_import", "tools.test_by_module", "tools.test_by_path"),
+                "tools/pkg/part.py": ("tools.test_by_folder",),
+                "tools/deep.py": ("tools.test_through",),
+                "tools/lonely.py": (),
+            }
+            found = contrib_check._tool_readers([*expected, "tools/owned.py", "tools/test_owned.py"], root)
+            self.assertEqual({path: readers.run for path, readers in found.items()}, expected)
+            self.assertFalse(any(readers.left for readers in found.values()))
+            # A tool the change deleted still selects the tests that use it.
+            (root / "tools" / "maker.py").unlink()
+            (root / "tools" / "deep.py").unlink()
+            for path in ("tools/maker.py", "tools/deep.py"):
+                with self.subTest(deleted=path):
+                    self.assertEqual(contrib_check._tool_readers([path], root)[path].run, expected[path])
+            with mock.patch.object(contrib_check, "TOOL_READER_SECONDS", 1), \
+                    mock.patch.object(contrib_check, "_module_weight", return_value=0.5):
+                readers = contrib_check._tool_readers(["tools/maker.py"], root)["tools/maker.py"]
+            self.assertEqual(len(readers.run), 2)
+            self.assertEqual(sorted(readers.run + readers.left), sorted(expected["tools/maker.py"]))
+
+    def _run_on(self, paths: list[str], root: Path) -> tuple[list[contrib_check.Gate], str]:
+        """``main`` over *paths* in *root*, with every gate but the Python step's selection stood in for."""
+        gate = contrib_check.Gate("x", contrib_check.NOT_RUN)
+        gates: list[contrib_check.Gate] = []
+
+        def unit(modules: list[str], classes: object = None) -> contrib_check.Gate:
+            return contrib_check.Gate("python-unittest", contrib_check.PASS) if modules \
+                else contrib_check.Gate("python-unittest", contrib_check.NOT_RUN, "no matching test module")
+
+        real_run = contrib_check.run
+
+        def run(base: str) -> list[contrib_check.Gate]:
+            gates.extend(real_run(base))
+            return gates
+
+        output = io.StringIO()
+        with mock.patch.object(contrib_check, "ROOT", root), \
+                mock.patch.object(contrib_check, "run", side_effect=run), \
+                mock.patch.object(contrib_check, "changed_paths", return_value=paths), \
+                mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
+                mock.patch.object(contrib_check, "unit_gate", side_effect=unit), \
+                mock.patch.object(contrib_check, "ruff_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "c_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "markdown_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "docs_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "purity_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "publication_gate", return_value=(gate, gate)), \
+                redirect_stdout(output):
+            self.assertEqual(contrib_check.main([]), 0)
+        return gates, output.getvalue()
+
+    def test_a_change_no_test_covers_is_not_run_by_name(self) -> None:
+        """Failing-before (#5963): the end said OK and named nothing."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._tool_root(scratch)
+            gates, text = self._run_on(["tools/lonely.py"], root)
+            line = next(gate for gate in gates if gate.name == "python-unittest")
+            self.assertEqual(line.status, contrib_check.NOT_RUN)
+            self.assertIn("tools/lonely.py", line.detail)
+            self.assertIn("NOT CHECKED here, although the change touches it: python-unittest", text)
+            # Beside a tool whose tests did run, the untested file still has a line of its own.
+            gates, text = self._run_on(["tools/lonely.py", "tools/maker.py", "tools/data.json",
+                                        "tools/test_gone.py"], root)
+            by_name = {gate.name: gate for gate in gates}
+            self.assertEqual(by_name["python-unittest"].status, contrib_check.PASS)
+            left = by_name[contrib_check.UNTESTED_GATE]
+            self.assertEqual(left.status, contrib_check.NOT_RUN)
+            self.assertIn("tools/lonely.py", left.detail)
+            self.assertIn("tools/data.json", left.detail)
+            self.assertNotIn("tools/maker.py", left.detail)
+            self.assertNotIn("tools/test_gone.py", left.detail)
+            self.assertIn(f"touches it: {contrib_check.UNTESTED_GATE}", text)
+            # A tool all of whose tests ran leaves nothing to say.
+            gates, text = self._run_on(["tools/maker.py"], root)
+            self.assertNotIn(contrib_check.UNTESTED_GATE, text)
+            self.assertNotIn("NOT CHECKED", text)
+
+    def test_a_build_file_or_script_no_test_covers_is_not_run_by_name(self) -> None:
+        """Failing-before (#5963): only Python tooling files were named, so a change to a Make fragment
+        or a PowerShell tool chose no test and ended OK with no word about it."""
+        unseen = ["Makefile", "mk/smoke_gates.mk", "tools/manager.ps1", "CMakeLists.txt",
+                  ".devcontainer/Dockerfile", "android/app/build.gradle.kts", ".github/workflows/ci.yml",
+                  "android/app/gone.c", "third_party/shade.comp", "mk/test_gone.py"]
+        reported = ["docs/a.md", "PUBLIC_EXPORT.json", "assets/public_provenance_ledger.json",
+                    "assets/public_source_profile.json", "src/rt/unit.c", "src/rt/unit.h"]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._tool_root(scratch)
+            (root / "src" / "rt").mkdir(parents=True)
+            for name in ("unit.c", "unit.h"):
+                (root / "src" / "rt" / name).write_text("", encoding="utf-8")
+            for path in unseen:
+                with self.subTest(path=path):
+                    gates, text = self._run_on([path], root)
+                    line = next(gate for gate in gates if gate.name == "python-unittest")
+                    self.assertEqual(line.status, contrib_check.NOT_RUN)
+                    self.assertEqual(line.detail, f"{path}: no test module was chosen for it")
+                    self.assertIn("NOT CHECKED here, although the change touches it: python-unittest", text)
+            # Beside a file whose tests did run, and beside those another gate reports.
+            gates, text = self._run_on([*unseen, *reported, "tools/maker.py"], root)
+            by_name = {gate.name: gate for gate in gates}
+            self.assertEqual(by_name["python-unittest"].status, contrib_check.PASS)
+            self.assertEqual([note.partition(": ")[0] for note in
+                              by_name[contrib_check.UNTESTED_GATE].detail.split("; ")], sorted(unseen))
+            self.assertIn(f"touches it: {contrib_check.UNTESTED_GATE}", text)
+            _gates, text = self._run_on(reported, root)
+            self.assertNotIn("NOT CHECKED", text)
 
     def test_an_unknown_base_is_the_named_stop_not_a_traceback(self) -> None:
         """Failing-before: `git merge-base` exiting non-zero raised CalledProcessError."""
@@ -544,6 +694,38 @@ class TestImportedHelperSelection(unittest.TestCase):
                     self.assertEqual(selected("src/rt/driver.c"), ["tools.test_through_pkg"])
                     self.assertEqual(selected("tools/gate_stub.c"), ["tools.test_through_pkg"])
 
+    def test_a_deleted_source_selects_the_tests_that_read_it(self) -> None:
+        """Failing-before (#5963): the search knew only the files on disk, so a deleted one had no reader."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._root(scratch)
+            for name, text in {
+                "test_names.py": "SOURCE = 'src/rt/driver.c'\n",
+                "test_joins.py": "SOURCE = ROOT / 'src' / 'rt' / 'driver.c'\n",
+                "test_includes.py": "HARNESS = '#include \"driver.c\"'\n",
+            }.items():
+                (root / "tools" / name).write_text(text, encoding="utf-8")
+            readers = {"tools.test_direct", "tools.test_through_pkg", "tools.test_names", "tools.test_joins",
+                       "tools.test_includes"}
+            # Deleted before the first search, which would else answer from its cache.
+            (root / "src" / "rt" / "driver.c").unlink()
+            self.assertEqual(contrib_check._source_tests_for_paths(["src/rt/driver.c"], root), readers)
+            self.assertEqual(contrib_check._source_tests_for_paths(["src/rt/never_named.c"], root), set())
+
+    def test_a_moved_source_selects_the_tests_that_read_its_old_name(self) -> None:
+        """Failing-before (#5963): a rename is listed under its new name only."""
+        gate = contrib_check.Gate("x", contrib_check.NOT_RUN)
+        old, new = "src/rt/driver.c", "src/rt/driver_moved.c"
+        with mock.patch.object(contrib_check, "changed_paths", return_value=[new]), \
+                mock.patch.object(contrib_check, "source_set_changes", return_value=[old, new]), \
+                mock.patch.object(contrib_check, "ruff_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "unit_gate", return_value=gate) as unit, \
+                mock.patch.object(contrib_check, "c_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "purity_gate", return_value=gate), \
+                mock.patch.object(contrib_check, "publication_gate", return_value=(gate, gate)), \
+                mock.patch("sys.stdout"):
+            contrib_check.run("origin/main")
+        self.assertIn("tools.test_native_gate_stub_link", unit.call_args.args[0])
+
     def test_the_4071_change_selects_the_gate_driver_tests(self) -> None:
         for path in ("tools/gate_stub.c", "src/rt/driver.c", "src/rt/recomp.c"):
             with self.subTest(path=path):
@@ -644,6 +826,136 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 # Direct edits to an excluded test module itself must still run that module.
                 self.assertIn(module, contrib_check.python_test_modules([rel]))
 
+    def test_a_class_of_an_excluded_module_that_names_the_file_runs(self) -> None:
+        """tools.test_production_smoke was left out whole for its time, so nobody saw its check of
+        gegpu_present fail for a changed ge_gpu.c: one class, a tenth of a second."""
+        for path, entry in (
+                ("src/rt/gpu_sdl3vk/ge_gpu.c", "tools.test_production_smoke.TestPresenterContract"),
+                ("src/player/ui/scr_about.c", "tools.test_production_smoke.TestProductStatusCopy"),
+                ("src/ui/nk_ui_input.c", "tools.test_lint_docs.TestAccessibilityInputGuide"),
+                ("src/core/nk_psp_aes.c", "tools.test_provenance_ledger.EditorConfigImportByteTests")):
+            with self.subTest(path=path):
+                self.assertIn(entry, contrib_check.python_test_modules([path]))
+        # The module itself, edited in the same change, runs whole and not one class again.
+        both = contrib_check.python_test_modules(["src/rt/gui.c", "tools/test_production_smoke.py"])
+        self.assertIn("tools.test_production_smoke", both)
+        self.assertNotIn("tools.test_production_smoke.TestPresenterContract", both)
+
+    def test_every_class_of_an_excluded_module_that_names_a_source_runs_or_is_a_sample(self) -> None:
+        entries: set[str] = set()
+        for module in contrib_check.SOURCE_TEST_EXCLUSIONS:
+            path = ROOT / f"tools/{module.removeprefix('tools.')}.py"
+            text = path.read_text(encoding="utf-8")
+            scopes = contrib_check._module_source_scopes(ROOT, path, text)
+            naming = {scope for scope, found in scopes.items() if scope and found}
+            samples = set(contrib_check.SAMPLE_PATH_CLASSES.get(module, ()))
+            with self.subTest(module=module):
+                self.assertEqual(sorted(samples - naming), [], "listed as a sample but names no source file")
+            for scope in naming - samples:
+                entries.add(f"{module}.{scope}")
+                with self.subTest(module=module, scope=scope):
+                    for source in sorted(scopes[scope]):
+                        self.assertIn(f"{module}.{scope}", contrib_check.python_test_modules([source]))
+        self.assertEqual(sorted(set(contrib_check.SAMPLE_PATH_CLASSES) - set(contrib_check.SOURCE_TEST_EXCLUSIONS)), [])
+        # unittest must find tests under each name: a mixin would run none.
+        for entry in sorted(entries):
+            with self.subTest(entry=entry):
+                module, _, name = entry.rpartition(".")
+                tree = ast.parse((ROOT / f"tools/{module.removeprefix('tools.')}.py").read_text(encoding="utf-8"))
+                node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
+                self.assertTrue(any(contrib_check._TESTCASE_BASES.search(ast.unparse(b)) for b in node.bases), entry)
+
+    def test_a_new_class_that_names_a_source_runs_without_an_entry(self) -> None:
+        excluded = "tools.test_dco_policy"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "rt").mkdir(parents=True)
+            (root / "tools").mkdir()
+            (root / "src" / "rt" / "gui.c").write_text("", encoding="utf-8")
+            (root / "tools" / "test_dco_policy.py").write_text(dedent("""\
+                import unittest
+
+                class TestGovernanceSurfaces(unittest.TestCase):
+                    SAMPLE = "src/rt/gui.c"
+
+                class NewReader(unittest.TestCase):
+                    def test_it(self):
+                        open("src/rt/gui.c").close()
+                """), encoding="utf-8")
+            self.assertEqual(contrib_check._excluded_module_classes(["src/rt/gui.c"], root), {f"{excluded}.NewReader"})
+            self.assertEqual(contrib_check._excluded_module_classes(["src/rt/other.c", "docs/x.md"], root), set())
+
+    def test_a_header_selects_the_quick_tests_that_compile_a_source_including_it(self) -> None:
+        def module(source: str, body: str = "subprocess.run(['gcc', SOURCE])") -> str:
+            return dedent(f"""\
+                from pathlib import Path
+                import subprocess
+                import unittest
+                SOURCE = Path(__file__).resolve().parents[1] / "src" / "rt" / "{source}"
+
+                class T(unittest.TestCase):
+                    def test_it(self):
+                        {body}
+                """)
+
+        weights = {"test_quick": 0.5, "test_slow": contrib_check.INCLUDE_READER_SECONDS + 1.0, "test_other": 0.5,
+                   "test_reads": 0.5}
+        data = dataclasses.replace(contrib_check.ci_test_shards.load_weight_data(), weights=weights, split=())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in (
+                    ("src/rt/a.c", '#include "a.h"\n'), ("src/rt/a.h", '#  include "sub/deep.h"\n#include "loop.h"\n'),
+                    ("src/rt/loop.h", '#include "a.h"\n'), ("src/core/sub/deep.h", ""), ("src/rt/b.c", '#include <a.h>\n'),
+                    ("tools/test_quick.py", module("a.c")), ("tools/test_slow.py", module("a.c")),
+                    ("tools/test_other.py", module("b.c")), ("tools/test_unmeasured.py", module("a.c")),
+                    ("tools/test_reads.py", module("a.c", "SOURCE.read_text()").replace("import subprocess\n", ""))):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            with mock.patch.object(contrib_check.ci_test_shards, "load_weight_data", return_value=data):
+                # Included by a.c, by a header it includes (found in another folder), and in a circle.
+                for path in ("src/rt/a.h", "src/core/sub/deep.h", "src/rt/loop.h"):
+                    with self.subTest(path=path):
+                        self.assertEqual(contrib_check._include_reader_tests([path], root), {"tools.test_quick"})
+                # The source itself is found by its name (_source_tests_for_paths), not here.
+                self.assertEqual(contrib_check._include_reader_tests(["src/rt/a.c", "docs/x.md"], root), set())
+        self.assertIn("tools.test_pgf_writer", contrib_check.python_test_modules(["src/rt/recomp.h"]))
+
+    def test_the_tree_readers_run_locally_are_quick(self) -> None:
+        """TREE_READER_TESTS run for every file of a tree, so each is measured, and in seconds."""
+        data = contrib_check.ci_test_shards.load_weight_data()
+        for module in {entry for entries in contrib_check.TREE_READER_TESTS.values() for entry in entries
+                       if entry.count(".") == 1}:
+            with self.subTest(module=module):
+                self.assertIn(module.removeprefix("tools."), data.weights)
+                self.assertLessEqual(contrib_check._module_weight(module, data), 15)
+
+    def test_a_module_left_out_for_its_time_is_named(self) -> None:
+        """A change it reads, itself or through a helper, leaves it to hosted CI in the output, but does not
+        add it to the quick checks (test_a_module_left_out_for_its_time_takes_no_other_modules_place)."""
+        self.assertLessEqual(set(contrib_check.HOSTED_FOR_TIME), set(contrib_check.SOURCE_TEST_EXCLUSIONS))
+        for path in ("src/rt/gpu_sdl3vk/ge_gpu.c", "src/rt/hle_power.c"):
+            with self.subTest(path=path):
+                chosen = contrib_check.python_test_modules([path])
+                self.assertIn("tools.test_production_smoke", contrib_check.modules_left_to_hosted([path], chosen))
+                self.assertNotIn("tools.test_production_smoke", contrib_check.hosted_tree_readers([path], chosen))
+        self.assertNotIn("tools.test_production_smoke", contrib_check.modules_left_to_hosted(
+            ["src/rt/gpu_sdl3vk/ge_gpu.c"], ["tools.test_production_smoke"]))
+
+    def test_an_excluded_module_naming_a_file_outside_a_class_is_named(self) -> None:
+        body = "class T(unittest.TestCase):\n    def test_it(self):\n        self.assertTrue(USED)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "rt").mkdir(parents=True)
+            (root / "tools").mkdir()
+            for name in ("a.c", "b.c"):
+                (root / "src" / "rt" / name).write_text("", encoding="utf-8")
+            for name in ("test_lint_docs", "test_other"):  # the first is in SOURCE_TEST_EXCLUSIONS
+                (root / "tools" / f"{name}.py").write_text(
+                    f'import unittest\nUSED = "src/rt/a.c"\n\n\n{body}', encoding="utf-8")
+            self.assertEqual(contrib_check.modules_left_to_hosted(["src/rt/a.c"], [], root), ["tools.test_lint_docs"])
+            self.assertEqual(contrib_check.modules_left_to_hosted(["src/rt/b.c"], [], root), [])
+            self.assertEqual(contrib_check.modules_left_to_hosted(["src/rt/a.c"], ["tools.test_lint_docs"], root), [])
+
     def test_selection_stays_focused_on_affected_modules(self) -> None:
         all_test_modules = list((ROOT / "tools").glob("test_*.py"))
         selected = contrib_check.python_test_modules(["tests/native/dispatch_isolation_selftest.c"])
@@ -651,7 +963,7 @@ class TestSourceFileTestSelection(unittest.TestCase):
         self.assertLess(len(selected), len(all_test_modules) // 10)
         # A file no module names and no TREE_READER_TESTS key matches selects nothing.
         self.assertEqual(
-            contrib_check.python_test_modules(["tests/native/nonexistent_unreferenced_file.txt"]),
+            contrib_check.python_test_modules(["tests/fuzzers/nonexistent_unreferenced_file.txt"]),
             [],
         )
         # A runtime change stays focused (review of #3706: a one-line src/rt/ace.c change had grown
@@ -722,12 +1034,17 @@ class TestSourceFileTestSelection(unittest.TestCase):
         out = io.StringIO()
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(contrib_check, "changed_paths", return_value=["src/rt/zz_new.c"]))
+            # What reads a changed file and is not run whole has a line of its own.
+            stack.enter_context(mock.patch.object(
+                contrib_check, "modules_left_to_hosted", return_value=["tools.test_production_smoke"]))
             for name in ("ruff_gate", "unit_gate", "c_gate", "markdown_gate", "docs_gate", "purity_gate"):
                 stack.enter_context(mock.patch.object(contrib_check, name, return_value=gate))
             stack.enter_context(mock.patch.object(contrib_check, "publication_gate", return_value=[gate]))
             stack.enter_context(redirect_stdout(out))
             contrib_check.run("HEAD")
         self.assertIn("  tree readers left to hosted CI: " + ", ".join(hosted) + "\n", out.getvalue())
+        self.assertIn("  modules that read a changed file, not run whole here: tools.test_production_smoke\n",
+                      out.getvalue())
 
     def test_every_tree_reader_is_declared_or_hosted_only(self) -> None:
         """A module that globs a src/ or tests/native/ folder is selected by a TREE_READER_TESTS key
@@ -771,6 +1088,10 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 for directory in folders:
                     yield from directory.glob("*.inl")
 
+            COMPREHENDED = [path for directory in (RT, ROOT / "src" / "ui") for path in directory.rglob("*.S")]
+            TRACKED = ["git", "ls-files", "-z", "--", "src/gen", "tests", "tools", "src/missing"]
+            WHOLE = ["git", "ls-files"]
+
             class T(unittest.TestCase):
                 def setUp(self):
                     self.audio = ROOT / "src" / "audio"
@@ -792,6 +1113,10 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 ("src/audio", "*.c", True),       # self.audio (the ast.Attribute owner)
                 ("src/rt", "*.h", True),          # a loop over a written list of folders (review of #3706)
                 ("src/core", "*.h", True),        # ... each folder the loop name takes; not a parameter's
+                ("src/rt", "*.S", True),          # the same loop in a comprehension
+                ("src/ui", "*.S", True),
+                ("src/gen", "*", True),           # a folder a written git ls-files names
+                ("tests/native", "*", True),      # ... or that lies in one it names
             })})
 
     def test_a_tree_built_on_a_temporary_folder_is_not_the_checkout(self) -> None:
@@ -1914,6 +2239,7 @@ class TestFixedGatesRunInABoundedPool(unittest.TestCase):
                 mock.patch.object(contrib_check, "changed_paths", return_value=["tools/demo.py"]), \
                 mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
                 mock.patch.object(contrib_check, "python_test_selection", return_value=selection), \
+                mock.patch.object(contrib_check, "untested_changes", return_value=[]), \
                 mock.patch.object(contrib_check, "ruff_gate", side_effect=fake("ruff", seconds=0.6)), \
                 mock.patch.object(contrib_check, "unit_gate", side_effect=unit), \
                 mock.patch.object(contrib_check, "c_gate", side_effect=fake("strict-c-compile", seconds=0.5)), \
@@ -2112,6 +2438,22 @@ class TestGateStatusVocabulary(unittest.TestCase):
         self.assertEqual(gate.status, contrib_check.FAIL)
         self.assertIn("boom", gate.detail)
 
+    def test_a_byte_that_is_not_text_does_not_end_the_check(self) -> None:
+        """Failing-before (#5963): the output was decoded strictly, so one such byte raised
+        UnicodeDecodeError out of the gate and every other result was lost."""
+        script = "import sys; sys.stdout.buffer.write(b'odd \\x81\\xff byte\\n'); sys.exit(int(sys.argv[1]))"
+        failed = contrib_check._run("odd", [sys.executable, "-c", script, "3"], timeout=60)
+        self.assertEqual(failed.status, contrib_check.FAIL)
+        self.assertIn("odd \ufffd\ufffd byte", failed.detail)
+        passed = contrib_check._run("odd", [sys.executable, "-c", script, "0"], timeout=60)
+        self.assertEqual(passed.status, contrib_check.PASS)
+        # The summary prints on a console whose encoding has no such character, too.
+        console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        with mock.patch.object(contrib_check, "run", return_value=[failed]), redirect_stdout(console):
+            self.assertEqual(contrib_check.main([]), 1)
+        console.flush()
+        self.assertIn(b"contrib-check: FAIL (odd)", console.buffer.getvalue())  # type: ignore[attr-defined]
+
     def test_a_timeout_is_a_failure_not_a_skip(self) -> None:
         with mock.patch.object(
             contrib_check.subprocess, "run",
@@ -2123,7 +2465,7 @@ class TestGateStatusVocabulary(unittest.TestCase):
 
 
 class TestUnittestFailureReporting(unittest.TestCase):
-    def invoke(self, modules: dict[str, str]) -> tuple[int, str]:
+    def invoke(self, modules: dict[str, str], changed: tuple[str, ...] = ()) -> tuple[int, str]:
         # A process the gate failed to stop must fail an assertion, not the directory's removal.
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             root = Path(directory)
@@ -2134,6 +2476,7 @@ class TestUnittestFailureReporting(unittest.TestCase):
                 relative = f"tools/{name}.py"
                 (root / relative).write_text(dedent(source), encoding="utf-8")
                 paths.append(relative)
+            paths.extend(changed)
             unrelated = contrib_check.Gate("other-gate", contrib_check.NOT_RUN)
             output = io.StringIO()
             with (
@@ -2146,6 +2489,53 @@ class TestUnittestFailureReporting(unittest.TestCase):
             ):
                 status = contrib_check.main(["--base", "HEAD"])
             return status, output.getvalue()
+
+    def test_a_module_that_does_not_parse_is_one_named_failure(self) -> None:
+        """Failing-before (#5963): the search for the readers of a changed source parses each test
+        module that mentions its name, and one syntax error there ended the check with a traceback."""
+        good = """
+            import unittest
+
+            class Good(unittest.TestCase):
+                SOURCE = "tests/native/shared_unit.c"
+
+                def test_it(self):
+                    pass
+        """
+        status, output = self.invoke(
+            {"test_broken": "SOURCE = 'tests/native/shared_unit.c'\ndef oops(:\n", "test_good": good},
+            ("tests/native/shared_unit.c",))
+        self.assertEqual(status, 1)
+        failures = [line for line in output.splitlines() if line.startswith("  FAIL ")]
+        self.assertEqual(len(failures), 1, output)
+        self.assertIn("[tools.test_broken]", failures[0])
+        self.assertIn("SyntaxError", output)
+        self.assertRegex(output, r"unittest: tools\.test_good PASS")
+        self.assertIn("contrib-check: FAIL (python-unittest)", output)
+
+    def test_a_broken_module_that_did_not_change_is_run_and_named(self) -> None:
+        broken = "SOURCE = 'src/rt/driver.c'  # tools/table.json\ndef oops(:\n"
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "tools").mkdir()
+            (root / "tools" / "test_broken.py").write_text(broken, encoding="utf-8")
+            (root / "tools" / "test_bytes.py").write_bytes(b"SOURCE = 'src/rt/driver.c'  # \xff\n")
+            found = contrib_check._source_test_classes(["src/rt/driver.c"], root)
+            self.assertEqual(found, {"tools.test_broken": None, "tools.test_bytes": None})
+            self.assertEqual(contrib_check._tools_data_tests_for_paths(["tools/table.json"], root),
+                             {"tools.test_broken"})
+
+    def test_a_broken_module_that_reads_a_document_runs_whole(self) -> None:
+        """Failing-before (#5963): only a module with a document review is parsed for a document, and a
+        syntax error in it ended the check."""
+        reviewed = next(name for name, review in contrib_check.NARROWABLE_MODULES.items()
+                        if review.document_drop and not review.sole_document)
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "tools").mkdir()
+            (root / (reviewed.replace(".", "/") + ".py")).write_text(
+                "PAGE = 'docs/SETUP.md'\ndef oops(:\n", encoding="utf-8")
+            self.assertEqual(contrib_check._document_test_classes(["docs/SETUP.md"], root), {reviewed: None})
 
     def test_names_real_failures_outside_the_summary_tail(self) -> None:
         with mock.patch.dict(os.environ, {"PYTHON_COLORS": "1"}):
@@ -3925,6 +4315,18 @@ class TestStrictCompileUnavailableInputs(unittest.TestCase):
                     "No such file or directory\ncompilation terminated.",
                 )
                 self.assertEqual(gate.status, contrib_check.FAIL)
+
+    def test_a_header_beside_a_compiled_source_is_named(self) -> None:
+        """A pass over the changed sources does not cover a changed header none of them includes."""
+        source, header = "src/core/nk_achievements.c", "src/core/nk_achievements.h"
+        self.assertTrue((ROOT / source).is_file() and (ROOT / header).is_file())
+        with mock.patch.object(contrib_check, "find_tool", return_value="gcc"), \
+                mock.patch.object(contrib_check, "strict_compile_command", return_value=(["gcc"], "")), \
+                mock.patch.object(contrib_check, "_run", return_value=contrib_check.Gate("cc", contrib_check.PASS)):
+            both, alone = contrib_check.c_gate([source, header]), contrib_check.c_gate([source])
+        self.assertEqual((both.status, alone.status), (contrib_check.PASS, contrib_check.PASS))
+        self.assertIn(header, both.detail)
+        self.assertEqual(alone.detail, "1 file(s)")
 
     def test_a_real_error_beside_a_missing_sdk_header_still_fails(self) -> None:
         for header in ("pspkernel.h", "vulkan/vulkan.h", "3ds.h"):

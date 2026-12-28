@@ -71,16 +71,21 @@ static void nk_tb_set_env(const char *key, const char *value) {
 
 /* With NK_TEST_WRAP_KILL the link wraps kill (-Wl,--wrap=kill: PACKAGE_BUILDER_WRAP_KILL in
  * the Makefile, and CMake where the linker has --wrap), so a test can have the host refuse
- * the terminate's SIGTERM to one process group with EPERM, as a sandbox or a host policy
- * does (#4613). Every other signal, the child's own included, goes to the real kill. */
+ * with EPERM every signal a stop sends to one child or its process group, as a sandbox or a
+ * host policy does (#4613); s_kill_refused counts the refused SIGTERMs to the group. A look
+ * (signal 0) and every other process's signals go to the real kill. */
 #if defined(NK_TEST_WRAP_KILL) && !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
 int __real_kill(pid_t pid, int sig);
 int __wrap_kill(pid_t pid, int sig);
 static pid_t s_kill_refuse_term_group = 0;
 static int s_kill_refused = 0;
+/* The host refuses what asks a program to end and lets the forced close through. */
+static bool s_kill_let_sigkill_through = false;
 int __wrap_kill(pid_t pid, int sig) {
-    if (s_kill_refuse_term_group > 0 && pid == -s_kill_refuse_term_group && sig == SIGTERM) {
-        s_kill_refused++;
+    if (s_kill_refuse_term_group > 0 && sig != 0 &&
+        !(sig == SIGKILL && s_kill_let_sigkill_through) &&
+        (pid == -s_kill_refuse_term_group || pid == s_kill_refuse_term_group)) {
+        if (pid < 0 && sig == SIGTERM) s_kill_refused++;
         errno = EPERM;
         return -1;
     }
@@ -4248,11 +4253,10 @@ static int run_child_hold_build_lock(const char *lock_path, const char *ready,
 }
 
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
-/* Child of test_cancel_keeps_a_build_that_has_not_ended: leaves the process group the spawn
- * gave it for the parent's, so the terminate's group signals find nobody and it outlives
- * the terminate wait, as a build stuck in the kernel or out of its group does. */
-static int run_child_leave_group(const char *ready, const char *release) {
-    if (setpgid(0, getpgid(getppid())) != 0) return 4;
+/* Child of test_cancel_keeps_a_build_that_has_not_ended: waits for its release. The test names
+ * it to the platform's seam (nk_platform_test_set_unstoppable), so no stop reaches it and it
+ * outlives the terminate wait, as a build stuck in the kernel does. */
+static int run_child_outlive_stop(const char *ready, const char *release) {
     return child_wait_for_release(ready, release);
 }
 
@@ -4275,7 +4279,7 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
     assert(n > 0 && (size_t)n < sizeof(release));
     (void)remove(ready);
     (void)remove(release);
-    const char *child_argv[] = { s_self_executable, "--child-leave-group", ready, release, NULL };
+    const char *child_argv[] = { s_self_executable, "--child-outlive-stop", ready, release, NULL };
 
     PackageBuildSession session;
     package_builder_init_session(&session, "TEST80012", "Unending Cancel Fixture");
@@ -4286,6 +4290,7 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
     assert(pid > 0);
     assert(wait_for_path(ready, 10000));
 
+    nk_platform_test_set_unstoppable(pid);
     package_builder_cancel(&session);
     assert(session.is_cancelled);
     assert(!session.is_building);
@@ -4304,6 +4309,12 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
     package_builder_poll(&session, before);
     assert(route_now_ms() - before < 1000u);
     assert(session.stop_pending && session.process.is_active);
+    /* #5921: it is alive for whoever asks, and a wait that lasts is told apart. */
+    assert(package_builder_is_alive(&session) && !session.stop_overdue);
+    package_builder_poll(&session, before + PACKAGE_BUILD_STOP_OVERDUE_MS - 1u);
+    assert(!session.stop_overdue);
+    package_builder_poll(&session, before + PACKAGE_BUILD_STOP_OVERDUE_MS);
+    assert(session.stop_overdue && session.stop_pending);
 
     assert(touch_path(release));
     uint64_t deadline = route_now_ms() + 30000u;
@@ -4311,7 +4322,9 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
         route_pause_ms(20);
         package_builder_poll(&session, route_now_ms());
     }
-    assert(!session.stop_pending);
+    nk_platform_test_set_unstoppable(0);
+    assert(!session.stop_pending && !session.stop_overdue);
+    assert(!package_builder_is_alive(&session));
     assert(session.process.native_handle == NULL && !session.process.is_active);
     assert(session.is_cancelled && !session.is_failed && !session.is_building);
     assert(session.current_stage == PACKAGE_BUILD_STAGE_CANCELLED);
@@ -4324,12 +4337,6 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
 #endif
 
 #if defined(NK_TB_HAS_KILL_WRAP)
-/* Child of test_cancel_keeps_a_build_whose_stop_was_refused: stays in the process group the
- * spawn gave it and waits for the release. */
-static int run_child_wait_for_release(const char *ready, const char *release) {
-    return child_wait_for_release(ready, release);
-}
-
 /* #4613: when the host refused the terminate's SIGTERM with any error but ESRCH, the POSIX
  * terminate cleared is_active without seeing the build end, so the cancel closed the handle
  * and stop_pending stayed false: a new start (and Remove build tools, which reads the same
@@ -4416,6 +4423,57 @@ static void test_cancel_keeps_a_build_whose_stop_was_refused(void) {
     (void)remove(ready);
     (void)remove(release);
     (void)remove(log_path);
+}
+
+/* A host that refuses the request to end and not the forced close: the stop went no further
+ * than the refused SIGTERM, so the build ran on though SIGKILL would have ended it. Failing
+ * before: stop_pending is true after the cancel and the child lives. The forced close comes no
+ * earlier for it than for any other build: after the two seconds the request has. */
+static void test_cancel_ends_a_build_whose_request_was_refused(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancelled build whose request to end was refused "
+           "is ended by the forced close\n");
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n;
+    assert(s_self_executable && s_self_executable[0] && root && root[0]);
+    n = snprintf(ready, sizeof(ready), "%s%crefused-request.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%crefused-request.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    (void)remove(ready);
+    (void)remove(release);
+    const char *child_argv[] = { s_self_executable, "--child-wait-for-release", ready, release,
+                                 NULL };
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80014", "Refused Request Fixture");
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    const int pid = session.process.process_id;
+    assert(pid > 0);
+    assert(wait_for_path(ready, 10000));
+
+    s_kill_refuse_term_group = (pid_t)pid;
+    s_kill_let_sigkill_through = true;
+    s_kill_refused = 0;
+    const uint64_t before = route_now_ms();
+    package_builder_cancel(&session);
+    const uint64_t took = route_now_ms() - before;
+    s_kill_refuse_term_group = 0;
+    s_kill_let_sigkill_through = false;
+
+    assert(s_kill_refused == 1);
+    assert(session.is_cancelled && !session.is_building);
+    assert(!session.stop_pending);
+    assert(session.process.native_handle == NULL && !session.process.is_active);
+    assert(took >= 1900u);
+    errno = 0;
+    assert(kill((pid_t)pid, 0) != 0 && errno == ESRCH);
+    (void)remove(ready);
+    (void)remove(release);
 }
 #endif
 
@@ -4745,6 +4803,10 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
            lock. The card does not ask the player to work out which it was. */
         assert(strstr(message, "Check that you can open its folder.") != NULL);
         assert(strstr(message, "delete this lock file and try again") != NULL);
+        /* The words around the path: the temporary folder's own name can hold either word. */
+        char *path_in_message = strstr(message, entry);
+        assert(path_in_message != NULL);
+        memset(path_in_message, '*', strlen(entry));
         assert(strstr(message, "link") == NULL && strstr(message, "permission") == NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock that is a link refuses the removal SKIP "
@@ -5234,6 +5296,77 @@ static void test_allowed_hosts_overflow_is_named(void) {
     assert(strcmp(error, "PREREQUISITE_MANIFEST_INVALID: the allow-listed hosts are too long.") == 0);
 }
 
+/* #5540: the words a failed WinHTTP request leaves for the developer log, by its error number, so
+ * that a certificate that is not accepted reads differently from a missing network. The numbers
+ * are Microsoft's; the Windows build checks them against winhttp.h, and every host the words. */
+static void test_winhttp_failure_words(void) {
+    static const struct {
+        uint32_t error;
+        const char *words;
+    } k_cases[] = {
+        {12002u, "the request timed out"},
+        {12007u, "the host name was not found"},
+        {12029u, "the connection was refused or the host could not be reached"},
+        {12030u, "the connection was closed"},
+        {12037u, "the host's certificate was not accepted"}, /* out of date */
+        {12038u, "the host's certificate was not accepted"}, /* another host's */
+        {12045u, "the host's certificate was not accepted"}, /* an unknown issuer */
+        {12057u, "the host's certificate was not accepted"}, /* revocation not checked */
+        {12169u, "the host's certificate was not accepted"},
+        {12170u, "the host's certificate was not accepted"}, /* revoked */
+        {12175u, "the host's certificate was not accepted"},
+        {12179u, "the host's certificate was not accepted"}, /* not for a server */
+        {12152u, "WinHTTP error 12152"},
+        {12157u, "WinHTTP error 12157"},
+        {0u, "WinHTTP error 0"},
+        {UINT32_MAX, "WinHTTP error 4294967295"},
+    };
+    PackageHttpResponse response;
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed WinHTTP request names its reason\n");
+    for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+        memset(&response, 0, sizeof(response));
+        const char *words = package_http_winhttp_failure(k_cases[i].error, response.failure_text,
+                                                         sizeof(response.failure_text));
+        printf("   %lu: %s\n", (unsigned long)k_cases[i].error, words);
+        assert(strcmp(words, k_cases[i].words) == 0);
+    }
+    assert(strcmp(package_http_winhttp_failure(12152u, NULL, 0u), "WinHTTP failed") == 0);
+}
+
+/* #5540: what such a request leaves in its response: a cancel, else the status of an answer that
+ * can't be used, else the error's words, and only one of the three. */
+static void test_winhttp_open_failure_says_one_reason(void) {
+    static const struct {
+        bool cancelled;
+        int http_status;
+        uint32_t error;
+        const char *refused;
+        int status;
+        const char *failure;
+    } k_cases[] = {
+        {true, 0, 12017u, "refused: the request was canceled", 0, NULL},
+        {true, 302, 0u, "refused: the request was canceled", 0, NULL},
+        {false, 302, 0u, NULL, 302, NULL},
+        {false, 302, 12005u, NULL, 302, NULL}, /* the address a redirect names is not usable */
+        {false, 0, 12175u, NULL, 0, "the host's certificate was not accepted"},
+        {false, 0, 12152u, NULL, 0, "WinHTTP error 12152"},
+    };
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed WinHTTP request says one reason\n");
+    for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+        PackageHttpResponse response;
+        memset(&response, 0, sizeof(response));
+        package_http_winhttp_open_failure(&response, k_cases[i].cancelled, k_cases[i].http_status,
+                                          k_cases[i].error);
+        printf("   %s, status %d, %s\n", response.refused ? response.refused : "(not refused)",
+               response.http_status, response.failure ? response.failure : "(no failure)");
+        assert(!response.refused == !k_cases[i].refused);
+        assert(!response.refused || strcmp(response.refused, k_cases[i].refused) == 0);
+        assert(response.http_status == k_cases[i].status);
+        assert(!response.failure == !k_cases[i].failure);
+        assert(!response.failure || strcmp(response.failure, k_cases[i].failure) == 0);
+    }
+}
+
 #if defined(_WIN32) || defined(_WIN64)
 /* Review 2026-11-20: the WinHTTP user agent was a 64-unit buffer while nk_ach_user_agent
  * writes up to NK_ACH_USER_AGENT_MAX - 1 bytes, so a long RetroAchievements user agent failed
@@ -5286,6 +5419,21 @@ static void test_native_transport_user_agent_limit(void) {
     assert(!response.refused); /* refused for its host, which names no user agent */
 }
 
+/* #5540: the native transport names its failure. The address passes the host's check but is not
+ * UTF-8, so WinHTTP's session opens and the request ends before it connects: nothing is sent. */
+static void test_native_transport_names_its_failure(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed native request names its reason\n");
+    PackageHttpResponse response;
+    assert(!package_builder_native_transport_request(NULL, "https://example.invalid/\xff",
+                                                     "example.invalid", "GET", NULL, NULL, 0u,
+                                                     &response));
+    printf("   an address that can't be used: %s\n",
+           response.failure ? response.failure : "(none)");
+    assert(response.failure && strcmp(response.failure, "WinHTTP error 12005") == 0);
+    assert(!response.refused && response.http_status == 0);
+    assert(!response.context && !response.read && !response.close);
+}
+
 /* Audit F-32444050: the player's shutdown waited for a RetroAchievements request on its way,
  * up to WinHTTP's timeouts. A cancel ends the request using it (its handle is closed, which
  * ends the blocked call) and refuses every later one before anything is opened. Nothing can be
@@ -5331,6 +5479,36 @@ static void fake_handle_close(void *handle) {
     FakeHandleLog *log = (FakeHandleLog *)handle;
     log->closes++;
     strncat(log->order, "x", sizeof log->order - strlen(log->order) - 1u);
+}
+
+/* #5540: a call that failed keeps Windows' own number, and one that worked keeps none, with and
+ * without a cancel object. */
+static void test_native_transport_call_keeps_its_error(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed call on a request keeps its error\n");
+    for (int with_cancel = 0; with_cancel < 2; with_cancel++) {
+        PackageHttpCancel *cancel = with_cancel ? package_http_cancel_create() : NULL;
+        assert(!with_cancel || cancel != NULL);
+        memset(&s_fake_handle_log, 0, sizeof s_fake_handle_log);
+        PackageHttpCallSlot slot = {&s_fake_handle_log, fake_handle_close, false};
+        uint32_t error = 1u;
+        assert(package_http_call_begin(cancel, &slot));
+        SetLastError(12029u);
+        assert(!package_http_call_finish(cancel, &slot, false, &error));
+        assert(error == 12029u);
+        assert(package_http_call_begin(cancel, &slot)); /* the call before has ended */
+        SetLastError(12029u);
+        assert(package_http_call_finish(cancel, &slot, true, &error));
+        assert(error == 0u);
+        if (cancel) {
+            /* It worked, but a cancel came during it: no call follows. */
+            assert(package_http_call_begin(cancel, &slot));
+            package_http_cancel(cancel);
+            assert(!package_http_call_finish(cancel, &slot, true, &error));
+        }
+        package_http_call_release(cancel, &slot);
+        assert(s_fake_handle_log.closes == 1);
+        package_http_cancel_destroy(cancel);
+    }
 }
 
 /* One call on the slot, as the transport makes it: the cancel may come during it. */
@@ -5430,6 +5608,53 @@ static void test_host_state_follows_the_build(void) {
     printf("[PACKAGE_BUILDER_TEST] the host is told when a build starts, moves and ends PASS\n");
 }
 
+/* #5665: closing the player waited for the build tools' fetcher without a limit, so one stuck on its
+ * connection kept the window open. This child never looks at the cancel file; the stop leaves the
+ * signal, ends the child after its grace and returns. 10 seconds is the grace, the terminate wait
+ * and room for a busy PC; the child itself would wait CHILD_RELEASE_WAIT_MS. */
+static void test_prerequisite_stop_ends_a_fetch_that_ignores_the_cancel(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: closing ends a build tools fetch that is stuck\n");
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n = snprintf(ready, sizeof(ready), "%s%cstuck-fetch.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%cstuck-fetch.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    (void)remove(ready);
+    (void)remove(release);
+    const char *child_argv[] = { s_self_executable, "--child-wait-for-release", ready, release,
+                                 NULL };
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80014", "Stuck Fetch Fixture");
+    n = snprintf(session.cancel_file_path, sizeof(session.cancel_file_path),
+                 "%s%cstuck-fetch.signal", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(session.cancel_file_path));
+    (void)remove(session.cancel_file_path);
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    assert(wait_for_path(ready, 10000));
+
+    uint64_t before = route_now_ms();
+    package_builder_stop_prerequisite_fetch(&session);
+    assert(route_now_ms() - before < 10000u);
+    assert(nk_platform_file_exists(session.cancel_file_path));
+    assert(!session.is_building && session.is_cancelled && !session.stop_pending);
+    assert(!session.process.is_active);
+
+    /* One that ends by itself within the grace is reaped with its own result, not ended. */
+    (void)remove(ready);
+    package_builder_init_session(&session, "TEST80015", "Ending Fetch Fixture");
+    assert(touch_path(release));
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    package_builder_stop_prerequisite_fetch(&session);
+    assert(!session.is_building && !session.is_cancelled && session.exit_code == 0);
+}
+
 static void test_prerequisite_fetch_refuses_a_running_session(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: build tools fetch refuses a running session\n");
     PackageBuildSession session;
@@ -5454,15 +5679,13 @@ int main(int argc, char *argv[]) {
         return run_child_hold_build_lock(argv[2], argv[3], argv[4]);
     }
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
-    if (argc == 4 && strcmp(argv[1], "--child-leave-group") == 0) {
-        return run_child_leave_group(argv[2], argv[3]);
+    if (argc == 4 && strcmp(argv[1], "--child-outlive-stop") == 0) {
+        return run_child_outlive_stop(argv[2], argv[3]);
     }
 #endif
-#if defined(NK_TB_HAS_KILL_WRAP)
     if (argc == 4 && strcmp(argv[1], "--child-wait-for-release") == 0) {
-        return run_child_wait_for_release(argv[2], argv[3]);
+        return child_wait_for_release(argv[2], argv[3]);
     }
-#endif
     static const char *const failed_build_modes[] = {
         "--interrupted-build", "--reported-failure", "--disk-full-build",
         "--errno-28-build", "--disk-full-oserror-build", "--disk-full-make-build",
@@ -5538,15 +5761,16 @@ int main(int argc, char *argv[]) {
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     test_cancel_keeps_a_build_that_has_not_ended();
 #else
-    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build that has not ended: the child leaves "
-         "its POSIX process group to outlive the terminate wait, which Windows has no "
-         "equivalent of");
+    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build that has not ended: the case asks "
+         "kill() whether the child lives and is reaped, which only the POSIX desktop has");
 #endif
 #if defined(NK_TB_HAS_KILL_WRAP)
     test_cancel_keeps_a_build_whose_stop_was_refused();
+    test_cancel_ends_a_build_whose_request_was_refused();
 #else
-    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build whose stop was refused: the case "
-         "wraps kill at link time (-Wl,--wrap=kill), which this build or host does not do");
+    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build whose stop was refused, and one whose "
+         "request to end was refused: the cases "
+         "wrap kill at link time (-Wl,--wrap=kill), which this build or host does not do");
 #endif
     test_failed_build_reason();
     test_reused_session_forgets_the_last_failure();
@@ -5558,6 +5782,7 @@ int main(int argc, char *argv[]) {
     test_late_pass_keeps_the_failure_message();
     test_allowed_hosts_overflow_is_named();
     test_prerequisite_fetch_refuses_a_running_session();
+    test_prerequisite_stop_ends_a_fetch_that_ignores_the_cancel();
     test_download_storage_failure_names_its_cause();
     test_build_tools_folder_failure_names_its_cause();
 #if defined(_WIN32) || defined(_WIN64)
@@ -5607,9 +5832,13 @@ int main(int argc, char *argv[]) {
     test_prereq_lookup_refused_is_not_missing();
     test_gcc_folder_reads_the_pinned_version();
     test_host_state_follows_the_build();
+    test_winhttp_failure_words();
+    test_winhttp_open_failure_says_one_reason();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();
     test_native_transport_user_agent_limit();
+    test_native_transport_names_its_failure();
+    test_native_transport_call_keeps_its_error();
     test_native_transport_cancel();
     test_native_transport_cancel_ordering();
 #else

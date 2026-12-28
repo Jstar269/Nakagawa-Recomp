@@ -256,6 +256,15 @@ add_executable(test_launch_resolution
     tests/native/native_test_isolation.c
 )
 target_link_libraries(test_launch_resolution PRIVATE nakagawa_core)
+# The stop seam (nk_platform.h: a child the host does not end) is in the platform file, so this
+# test builds its own copy of that file with it, as the Makefile's native-core-tests does; the
+# static nakagawa_core's seam-free copy is then never pulled in.
+target_compile_definitions(test_launch_resolution PRIVATE NK_PLATFORM_STOP_TEST_SEAM)
+if(WIN32)
+    target_sources(test_launch_resolution PRIVATE src/core/nk_platform_win32.c)
+else()
+    target_sources(test_launch_resolution PRIVATE src/core/nk_platform_posix.c)
+endif()
 add_test(NAME launch_resolution_test COMMAND test_launch_resolution)
 # On Android the two subtests that spawn the runtime need the app's TitleActivity; the test
 # runs the rest and exits 77.
@@ -353,6 +362,7 @@ add_executable(test_player_state
     tests/native/test_player_state.c
     tests/native/native_test_isolation.c
     src/player/player_state.c
+    src/player/cheat_db.c
     src/player/discord_presence.c
     src/player/cover_art.c
     src/player/input_settings.c
@@ -652,7 +662,9 @@ target_compile_definitions(test_nk_ui_sdlr PRIVATE
     SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
 )
 if(TARGET SDL3::SDL3 AND TARGET SDL3_ttf::SDL3_ttf)
-    target_compile_definitions(test_nk_ui_sdlr PRIVATE NK_UI_WITH_SDL NK_UI_WITH_SDL_TTF)
+    # As in mk/native_ui_tests.mk: the test hands nk_ui_ttf.c SDL3_ttf calls that it can make fail.
+    target_compile_definitions(test_nk_ui_sdlr PRIVATE NK_UI_WITH_SDL NK_UI_WITH_SDL_TTF
+        SDL_LoadFunction=nk_test_load_function)
     target_link_libraries(test_nk_ui_sdlr PRIVATE SDL3::SDL3 SDL3_ttf::SDL3_ttf)
 endif()
 if(NOT WIN32)
@@ -721,12 +733,18 @@ target_link_libraries(test_package_builder PRIVATE nakagawa_core)
 # keeps find_python_pass off the host's own interpreters (#3924).
 target_compile_definitions(test_package_builder PRIVATE
     NK_PLAYER_UI_REGRESSION_TEST
+    NK_PLATFORM_STOP_TEST_SEAM
     PYTHON_VERSION_PROBE_TIMEOUT_MS=3000
     SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
 )
+# NK_PLATFORM_STOP_TEST_SEAM is the stop seam in the platform file (nk_platform.h: a child the
+# host does not end), so this test builds its own copy of that file too, as the Makefile's
+# recipe does; the static nakagawa_core's seam-free copy is then never pulled in.
 if(WIN32)
+    target_sources(test_package_builder PRIVATE src/core/nk_platform_win32.c)
     target_link_libraries(test_package_builder PRIVATE winhttp bcrypt)
 else()
+    target_sources(test_package_builder PRIVATE src/core/nk_platform_posix.c)
     # package_builder.c looks for the system's libcurl at run time (dlopen).
     target_link_libraries(test_package_builder PRIVATE ${CMAKE_DL_LIBS})
 endif()
@@ -1155,6 +1173,7 @@ if(BUILD_PLAYER)
         src/player/cover_art.c
         src/player/adhoc_servers.c
         src/core/nk_adhoc_lan_host.c
+        src/core/nk_adhoc_relay_client.c
         src/player/cheat_db.c
         src/player/news.c
         ${NK_UI_CORE_SOURCES}
@@ -1697,6 +1716,10 @@ function(nk_add_title_runtime target package_dir title_id)
         endif()
     endif()
 
+    # The Makefile's FP_CONTRACT_FLAG, for every object of the title (#5863): arm64 has a joined
+    # multiply-add, and it rounds once where x86-64 rounds twice.
+    set(fp_contract -ffp-contract=off)
+
     # The runtime proper: the Makefile's CFLAGS, with RT_NK_UI_FLAGS and HLE_INCLUDES, which add
     # only include paths and the NK_UI_WITH_* switches the UI files read. The top-level -Werror
     # is the host tests' policy; the Makefile builds the runtime without it.
@@ -1708,7 +1731,7 @@ function(nk_add_title_runtime target package_dir title_id)
         "${root}/third_party/clay" "${root}/src/rt/atrac3p" "${root}/src/rt/atrac3p/libavcodec"
         "${root}/src/rt/atrac3p/libavutil" "${package_dir}")
     target_compile_options(${target}_rt PRIVATE ${runtime_opt} -fno-strict-aliasing -Wno-error
-        ${elf_visibility})
+        ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_rt PRIVATE ${rt_defs} NK_UI_WITH_SDL NK_UI_WITH_SDL3
         NK_UI_WITH_SDL_TTF NK_UI_WITH_VULKAN)
     target_link_libraries(${target}_rt PRIVATE SDL3::SDL3)
@@ -1720,7 +1743,8 @@ function(nk_add_title_runtime target package_dir title_id)
     # RT_GE_O: GE_CFLAGS.
     add_library(${target}_ge OBJECT "${root}/${NK_RUNTIME_GE_SOURCE}")
     target_include_directories(${target}_ge PRIVATE "${root}/src/rt")
-    target_compile_options(${target}_ge PRIVATE -O2 -fno-math-errno -Wno-error ${elf_visibility})
+    target_compile_options(${target}_ge PRIVATE -O2 -fno-math-errno -Wno-error ${fp_contract}
+        ${elf_visibility})
     target_compile_definitions(${target}_ge PRIVATE SR_SDL3VK SR_FLIGHT_RECORDER_LINKED)
 
     # The ATRAC3+ import and its bridge: CFLAGS plus the import's include paths.
@@ -1729,7 +1753,7 @@ function(nk_add_title_runtime target package_dir title_id)
         "${root}/src/rt/atrac3p" "${root}/src/rt/atrac3p/libavcodec"
         "${root}/src/rt/atrac3p/libavutil")
     target_compile_options(${target}_atrac PRIVATE ${runtime_opt} -fno-strict-aliasing -Wno-error
-        ${elf_visibility})
+        ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_atrac PRIVATE ${rt_defs})
     target_link_libraries(${target}_atrac PRIVATE SDL3::SDL3)
 
@@ -1746,20 +1770,21 @@ function(nk_add_title_runtime target package_dir title_id)
     target_include_directories(${target}_h264 PRIVATE "${root}/src/rt/h264_ffmpeg_sub"
         "${root}/src/rt")
     target_compile_options(${target}_h264 PRIVATE ${runtime_opt} -fno-strict-aliasing -w -std=c11
-        ${h264_symbols} ${elf_visibility})
+        ${h264_symbols} ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_h264 PRIVATE ${h264_defs})
     add_library(${target}_h264_api OBJECT ${h264api})
     target_include_directories(${target}_h264_api PRIVATE "${root}/src/rt/h264_ffmpeg_sub"
         "${root}/src/rt")
     target_compile_options(${target}_h264_api PRIVATE ${runtime_opt} -fno-strict-aliasing -Wall
-        -Wextra -Wno-error -std=c11 ${h264_symbols} ${elf_visibility})
+        -Wextra -Wno-error -std=c11 ${h264_symbols} ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_h264_api PRIVATE ${h264_defs})
 
     # Generated C: PACKAGE_RECOMP_OPT with RECOMP_FLAGS, and the package directory on the include
     # path. A unit codegen gave a lower level takes it last, so it wins, as RECOMP_UNIT_OPT does.
     add_library(${target}_gen OBJECT ${generated})
     target_include_directories(${target}_gen PRIVATE "${package_dir}" "${root}/src/rt")
-    target_compile_options(${target}_gen PRIVATE ${recomp_opt} ${recomp_flags} ${elf_visibility})
+    target_compile_options(${target}_gen PRIVATE ${recomp_opt} ${recomp_flags} ${fp_contract}
+        ${elf_visibility})
     target_compile_definitions(${target}_gen PRIVATE SR_SDL3VK SR_FLIGHT_RECORDER_LINKED)
     foreach(pair IN LISTS unit_fallbacks)
         string(REGEX MATCH "^(.*)=(-O[0-3sgz]?)$" _ "${pair}")
@@ -1770,6 +1795,8 @@ function(nk_add_title_runtime target package_dir title_id)
         $<TARGET_OBJECTS:${target}_rt> $<TARGET_OBJECTS:${target}_ge>
         $<TARGET_OBJECTS:${target}_atrac> $<TARGET_OBJECTS:${target}_h264>
         $<TARGET_OBJECTS:${target}_h264_api> $<TARGET_OBJECTS:${target}_gen>)
+    # The caller's own sources (android/app adds nk_android_title.c) take the same rule.
+    target_compile_options(${target} PRIVATE ${fp_contract})
     target_link_libraries(${target} PRIVATE SDL3::SDL3 vulkan m)
     if(elf_visibility)
         # The caller's own sources (android/app adds nk_android_title.c) take the same visibility.

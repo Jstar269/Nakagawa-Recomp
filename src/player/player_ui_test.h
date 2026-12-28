@@ -29,6 +29,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 #define PLAYER_UI_TEST_BUILD 1
@@ -64,10 +65,14 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_STATUS = -20261009,
     PLAYER_UI_TEST_ACTION_WAIT_REPORT = -20261010,
     PLAYER_UI_TEST_ACTION_GAME_EXIT = -20261011,
+    PLAYER_UI_TEST_ACTION_GAME_STOPPING = -20261252,
     PLAYER_UI_TEST_ACTION_WAIT_UPDATE = -20261012,
     PLAYER_UI_TEST_ACTION_WAIT_LAID_OUT = -20261110,
     PLAYER_UI_TEST_ACTION_WAIT_MUSIC = -20261112,
     PLAYER_UI_TEST_ACTION_PICK_FILE = -20261117,
+    PLAYER_UI_TEST_ACTION_PICK_HOLD = -20261233,
+    PLAYER_UI_TEST_ACTION_PICK_HELD = -20261234,
+    PLAYER_UI_TEST_ACTION_CONTENT_RELEASE = -20261118,
     PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120,
     PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
@@ -75,6 +80,7 @@ enum {
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
     PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
     PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217,
+    PLAYER_UI_TEST_ACTION_FINISH_ORIGINAL_BUILD = -20261236,
     PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218,
     PLAYER_UI_TEST_ACTION_CARD_BUILD = -20261226,
     PLAYER_UI_TEST_ACTION_ASK_ADD_BUILD = -20261227,
@@ -82,9 +88,12 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_NEWS = -20261219,
     PLAYER_UI_TEST_ACTION_KEY_DOWN_TO = -20261231,
     PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261220,
+    PLAYER_UI_TEST_ACTION_SETTINGS_WRITABLE = -20261230,
+    PLAYER_UI_TEST_ACTION_OTHER_LAUNCHER_OFFLINE = -20261237,
     PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261221,
     PLAYER_UI_TEST_ACTION_PRESENT_FAILS = -20261222,
     PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK = -20261223,
+    PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK = -20261238,
     PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK = -20261224,
     PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK = -20261225,
     PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD = -20261228,
@@ -140,7 +149,10 @@ typedef struct PlayerUiTest {
     size_t event_cursor;
     unsigned script_step;    /* the script's steps taken so far, in every frame record */
     int frame;
-    bool waiting_for_time;
+    bool waiting_for_time;       /* WAIT_MS */
+    bool waiting_for_time_only;  /* WAIT_ONLY_MS */
+    int wait_late_frame;         /* the last frame in which a WAIT_MS had late work, or -1 */
+    bool build_check_runs, player_count_runs;   /* player_ui_test_note_work */
     /* WAIT_OUTDATED_SCAN: until the outdated-games scan has been applied, with the time and
        frame it began, for its report */
     bool waiting_for_outdated_scan;
@@ -159,12 +171,15 @@ typedef struct PlayerUiTest {
     /* WAIT_DISC_CHECK: until no disc check runs or waits and a frame after the last one
        ended is laid out; wait_layout_frame is the frame count when one last ran */
     bool waiting_for_disc_check;
+    /* WAIT_ONLINE_CHECK: until CHECK NOW was taken, no line is still checking, and a frame
+       after that is laid out; wait_layout_frame as for WAIT_DISC_CHECK */
+    bool waiting_for_online_check;
     bool waiting_for_music;      /* WAIT_MUSIC: until the launcher music is in a state */
     int wait_music_state;        /* the PlayerUiMusicState that ends the wait */
     int wait_layout_frame;       /* the frame count when WAIT_LAID_OUT began */
     unsigned down_presses;       /* KEY_DOWN_TO: Down presses so far */
     uint64_t wait_deadline;
-    uint32_t wait_view_mask;
+    uint64_t wait_view_mask;
     bool fake_game_running;
     bool modal_expose_before_render;
     bool window_minimized;   /* WINDOW_MINIMIZED until WINDOW_RESTORED */
@@ -222,6 +237,8 @@ bool player_ui_test_fail_report_thread_create(void);
 /* One frame's scripted step: the waits, the assertions and the next event. */
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending);
+/* Every frame, before the script's step: the work that a WAIT_MS also waits for. */
+void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs, bool player_count_runs);
 void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event);
 void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app);
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
@@ -235,6 +252,8 @@ bool player_ui_test_drop_worker_event(void);
 
 /* The package-status worker. */
 void player_ui_test_delay_package_status_worker(bool (*closing)(void *user));
+/* Holds the folder-size worker as a large folder would, until it is cancelled. */
+void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel);
 void player_ui_test_package_gate_wait(const GameRecord *game);
 void player_ui_test_package_gate_release(void);
 void player_ui_test_package_gate_destroy(void);
@@ -253,10 +272,21 @@ void player_ui_test_report_post_build_validation(int status, const char *reason,
 void player_ui_test_report_post_build_transition(PlayerApp *app, const char *disc_id,
                                                  int current_index);
 void player_ui_test_hold_disc_check(void);
+/* The removal worker waits NK_UI_TEST_REMOVE_HOLD_MS before it starts, or until stop is set. */
+void player_ui_test_hold_removal(SDL_AtomicInt *stop);
 /* The host file picker, answered by the script's PICK_FILE=<path> the way SDL answers it: the
    callback runs on a thread of its own, as SDL's dialog thread calls it on Windows. False, and
-   the picker stays open, until the script has picked a file. */
+   the picker stays open, until the script has picked a file. After PICK_HOLD it is true at once:
+   the harness keeps the request open, up to two of them, for a later PICK_HELD to answer. */
 bool player_ui_test_answer_picker(SDL_DialogFileCallback callback, void *userdata);
+/* A picker that opened, kept until a later player_ui_test_answer_open_picker finds the script's
+   answer. As on Android, a second one is refused at once while it is open. */
+void player_ui_test_open_picker(SDL_DialogFileCallback callback, void *userdata, bool disc);
+void player_ui_test_answer_open_picker(void);
+/* A PC has no Android package inbox: the folder that stands for it in this run, or NULL. */
+static inline const char *player_ui_test_package_inbox(void) {
+    return getenv("NK_UI_TEST_PACKAGE_INBOX");
+}
 /* A picked file reached the player's own handling; says whether that ran on the main thread. */
 void player_ui_test_report_pick_taken(const char *what);
 void player_ui_test_delay_screenshot(void);
@@ -265,6 +295,8 @@ const char *player_ui_test_slow_start_text(void);
 void player_ui_test_slow_start(const PlayerUiTestLaunch *launch);
 /* The launch worker starts: whether the launcher held no music stream then. */
 void player_ui_test_report_launch_worker(bool launcher_audio_closed);
+/* What the launch was prepared to start: its package, play mode and cheats. */
+void player_ui_test_report_launch_work(const PlayerLaunchWork *work);
 /* The frame loop dropped a UI action the expose redraw held, because its game or page was
    gone (#4555): the disc ID it named, empty when none, and the developer log's newest line,
    the one the drop wrote (#4782). */
@@ -278,11 +310,17 @@ void player_ui_test_report_open_url(const char *url);
 void player_ui_test_report_copied_details(bool copied, const char *report);
 PackageHttpOpen player_ui_test_update_transport(void);
 PackageHttpOpen player_ui_test_cover_art_transport(void);
+bool player_ui_test_cover_art_no_transport(void);
+bool player_ui_test_cover_art_no_client(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
 PackageHttpOpen player_ui_test_adhoc_status_transport(void);
 bool player_ui_test_adhoc_list_no_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
 PackageHttpOpen player_ui_test_news_transport(void);
+/* "Check online features" (#4759): whether its connection to a relay may be opened, and the time
+   one feature gets (NK_UI_TEST_ONLINE_CHECK_LIMIT_MS shortens it). */
+bool player_ui_test_relay_check_allowed(const char *host, unsigned lobby_port);
+uint32_t player_ui_test_online_check_limit_ms(uint32_t limit_ms);
 /* RetroAchievements (#4760): every request answered from NK_UI_TEST_ACH_DIR's files, never
    sent; whether that folder is named, so the run lets the client start against them; and the
    token kept in the run's memory, never in the PC's credential store. */
@@ -344,6 +382,10 @@ static inline void player_ui_test_report_update_phase(const PlayerUiTest *t,
 }
 static inline const char *player_ui_test_report_data_root(void) { return NULL; }
 static inline bool player_ui_test_fail_report_thread_create(void) { return false; }
+static inline void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs,
+                                            bool player_count_runs) {
+    (void)t; (void)build_check_runs; (void)player_count_runs;
+}
 static inline void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app,
                                               SDL_Window *window, bool *running,
                                               bool background_pending) {
@@ -369,6 +411,7 @@ static inline bool player_ui_test_drop_worker_event(void) { return false; }
 static inline void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
     (void)closing;
 }
+static inline void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel) { (void)cancel; }
 static inline void player_ui_test_catalog_begin(PlayerUiTestCatalog *c) { (void)c; }
 static inline void player_ui_test_package_gate_wait(const GameRecord *game) { (void)game; }
 static inline void player_ui_test_package_gate_release(void) {}
@@ -407,11 +450,18 @@ static inline void player_ui_test_report_post_build_transition(PlayerApp *app,
     (void)app; (void)disc_id; (void)current_index;
 }
 static inline void player_ui_test_hold_disc_check(void) {}
+static inline void player_ui_test_hold_removal(SDL_AtomicInt *stop) { (void)stop; }
 static inline bool player_ui_test_answer_picker(SDL_DialogFileCallback callback,
                                                 void *userdata) {
     (void)callback; (void)userdata;
     return false;
 }
+static inline void player_ui_test_open_picker(SDL_DialogFileCallback callback, void *userdata,
+                                              bool disc) {
+    (void)callback; (void)userdata; (void)disc;
+}
+static inline void player_ui_test_answer_open_picker(void) {}
+static inline const char *player_ui_test_package_inbox(void) { return NULL; }
 static inline void player_ui_test_report_pick_taken(const char *what) { (void)what; }
 static inline void player_ui_test_delay_screenshot(void) {}
 static inline const char *player_ui_test_slow_start_text(void) { return NULL; }
@@ -420,6 +470,9 @@ static inline void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
 }
 static inline void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
     (void)launcher_audio_closed;
+}
+static inline void player_ui_test_report_launch_work(const PlayerLaunchWork *work) {
+    (void)work;
 }
 static inline void player_ui_test_report_held_action_dropped(const PlayerApp *app,
                                                              const char *disc_id) {
@@ -437,11 +490,19 @@ static inline void player_ui_test_report_copied_details(bool copied, const char 
 }
 static inline PackageHttpOpen player_ui_test_update_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return NULL; }
+static inline bool player_ui_test_cover_art_no_transport(void) { return false; }
+static inline bool player_ui_test_cover_art_no_client(void) { return false; }
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_adhoc_status_transport(void) { return NULL; }
 static inline bool player_ui_test_adhoc_list_no_transport(void) { return false; }
 static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_news_transport(void) { return NULL; }
+static inline bool player_ui_test_relay_check_allowed(const char *host, unsigned lobby_port) {
+    (void)host;
+    (void)lobby_port;
+    return true;
+}
+static inline uint32_t player_ui_test_online_check_limit_ms(uint32_t limit_ms) { return limit_ms; }
 static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {
     return NULL;
 }

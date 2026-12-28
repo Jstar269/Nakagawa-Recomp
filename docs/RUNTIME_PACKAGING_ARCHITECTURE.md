@@ -65,7 +65,8 @@ The native player (`nakagawa_player`) acts as an authentic front-end and library
 Communication and handoff occur via:
 
 * Clean environment variables: `PSP_ISO`, `SR_FPS_CAP`, `SR_GPU_GE=1`, `SR_DEBUG`.
-* Process lifecycle tracking: native wait, status queries, and platform-specific termination (forced on Windows; SIGTERM with bounded grace and SIGKILL escalation on POSIX).
+* Process lifecycle tracking: native wait, status queries, and platform-specific termination (forced on Windows; SIGTERM with bounded grace and SIGKILL escalation on POSIX). A stop reaches the program and what it started, and is forced again once a second while the program is still seen running; `nk_platform_terminate_process` in `src/core/nk_platform.h` lists what it reaches on each system, and what is left: only a program the system itself cannot end, such as one with a thread stuck inside a driver.
+* A game ends with its launcher, however the launcher goes (closed, crashed or killed), so it never plays on unseen: on Windows through the launcher's kill-on-close job, on Linux through the parent-death signal, set from a thread that lasts as long as the launcher (`nk_platform_posix.c`, "A game ends with its launcher"). A game started from a shortcut or from Steam is started by the player too, which waits for it. An Android title is another app process and lives by Android's rules; macOS has no such tie.
 
 * **Advantages:**
   * **Total Fault Isolation:** A crash or abort in guest execution never brings down the launcher UI. The launcher detects child process exit, captures the exit code, and reports diagnostic facts cleanly to the user.
@@ -201,7 +202,8 @@ Current Make recipes cannot transport whitespace or shell-sensitive characters
 in bound paths. Inputs at such paths are copied byte-for-byte into
 `<output-dir>/staged-inputs/` (hashes are unchanged); staged guest PRX modules are
 included. When the output directory contains spaces, packaging builds in a Make-safe
-workspace (`NK_BUILD_ROOT` or Windows 8.3 short paths) and atomically promotes into the
+workspace (`NK_BUILD_ROOT`, Windows 8.3 short paths, or a new `nakagawa-work-<random>` folder
+([where it goes](SETUP.md#3-build))) and atomically promotes into the
 destination; otherwise an unsupported path is rejected as `PACKAGE_UNSUPPORTED_PATH`.
 Paths derived from that workspace are checked as written and never resolved again, because
 resolving a short form expands it back to the spaced name (#2281).
@@ -209,8 +211,8 @@ On Windows a folder with a non-ASCII letter counts as unsupported for Make too. 
 it during the build (`tools/nk_core/plain_names.py`), and no junction's name gets into a cache key (#5618).
 
 An enhancement data root is read in place, not copied. The rule for it is the one for
-every path Make cannot take: it is used in its short (8.3) form, or refused by name when
-no short form exists, before Make runs. `NK_BUILD_ROOT` moves the build, not an input
+every path Make cannot take: it is used in its short (8.3) form, through a link in the build's
+own folder when no short form exists, or refused by name before Make runs. `NK_BUILD_ROOT` moves the build, not an input
 directory, so it does not apply to the data root.
 
 `package.json` is canonical JSON with this versioned shape:
@@ -306,7 +308,9 @@ byte-level detection would require hashing package contents on every lookup.
 same `input_hashes`, Python/planner/analyzer/codegen/Make versions, the compiler
 identity, runtime ABI, the same runtime source commit record as `runtime_source` (optional), and deterministic coverage counts (`analyzed_functions`,
 `aot_entries`, callable/resume entries, fallbacks, and unsupported imports,
-instructions, and regions). `coverage.static` is the total of the code generator's
+instructions, and regions). `coverage.ad_hoc_play_import_count` counts the distinct imports that open an ad hoc
+socket or a peer search (`AD_HOC_PLAY_IMPORTS` in `tools/title_codegen_plan.py`), also when a module of the game
+exports them; the player offers **Play online** by it, and a report without it offers nothing. `coverage.static` is the total of the code generator's
 `<game>_recomp_coverage.json`: owned, unowned, translated and interpreter-only words and
 functions from the canonical CFG ([`DEBUGGING.md`](DEBUGGING.md#execution-share-and-static-coverage));
 it is `null` only for a generation stage that predates the report. `unsupported.imports`, `unsupported.instructions`,
@@ -358,7 +362,11 @@ unresolved import as a warning. The prerequisite installer pins SDL3_ttf and its
 closure (`assets/prereq_manifest.json`), so this happens only on a host without
 them; that player's launcher cannot start, and it says why and exits with code 4. Licence texts for
 every staged DLL are copied beside them as `THIRD_PARTY_NOTICES/` by `tools/package_notices.py`, driven by
-`assets/third_party_components.json`. Because the closure sits beside the
+`assets/third_party_components.json`. A build on your own computer copies the
+libraries of its own MSYS2, so it also takes the licence text that came with
+them when that differs from the recorded one, or when a library has no record
+yet, and prints a note. The release staging has fixed library versions and
+refuses both. Because the closure sits beside the
 executable, launching from Explorer or a plain `cmd.exe` without MSYS2 on `PATH`
 uses the launcher's TTF fonts; there is no bitmap-font fallback, and the workspace doctor
 reports `RUNTIME_SDL3_TTF`/`RUNTIME_SDL3_TTF_CLOSURE`.
@@ -601,8 +609,12 @@ What the player does (it suggests a rebuild and never forces one):
   so, and Add to queue or Rebuild all add games without resuming it. The queue
   also pauses by itself, with Resume, when a build could not start for a reason
   outside its game. If you are adding another game when a queued build cannot start, setup stays on screen.
-  If that build would have opened an error card, the card appears when you return to the Library. The build
+  If that build would have opened an error card, the card appears when you return to the Library. The
+  question about the build tools download waits for the Library in the same way. The build
   card says how many games follow.
+* A game that is being played keeps its place while the queue builds the ones behind it, and is
+  built once it ends. A build you start by hand is refused, with a card that says so, while the
+  package check of the last build has not reported.
 * The queue survives a restart in `rebuild-queue.json` beside `settings.json`:
   `{"format": "nakagawa-rebuild-queue", "schema_version": 3, "titles":
   [{"disc_id": "...", "kind": "build" | "rebuild", "state": "pending" |
@@ -612,8 +624,12 @@ What the player does (it suggests a rebuild and never forces one):
   build follows PLAY when its turn comes. Schemas 1 (all rebuilds) and 2
   keep that behavior and are rewritten as schema 3. A queue that names a
   specific image uses schema 4. Its `image` key links the entry to the selected
-  library image after restart. If that image leaves the library, the entry
-  is skipped. A file
+  library image after restart, and follows a disc that was moved and added
+  again, when the library says that it is the same image. If that image leaves the
+  library, the entry goes, and another image with its disc ID is not built for it. A
+  queue that holds a first build of one version of a game beside another version of it
+  uses schema 5, where a `build` can name a `variant` too. A build that runs is the
+  version it started with, so another version can be added behind it. A file
   with another format or an unknown member is left in place and not resumed;
   a file with a newer `schema_version` is not resumed and is never replaced or
   removed. The file goes when nothing is pending.
@@ -639,6 +655,10 @@ build of that package moves it back before anything else
 (`_restore_interrupted_swap`). Every package of a disc (the authentic one, an
 enhanced one, a code-hook one) shares that cache folder, so a backup is named
 for its own package folder and is only ever moved back into it.
+A stopped build also leaves the folders it worked in, a few hundred MB each. The
+next build of the same disc removes them once it holds the disc's build lock
+(`_remove_stopped_build_folders`), and removing the game removes the copies in
+`packages/` with it.
 Saves live outside the package and are not touched, and the cache keeps its
 reuse: when only the runtime changed, the generated C is kept and only the
 native objects are rebuilt.
@@ -739,8 +759,9 @@ The folders are the per-user ones of [`SETUP.md`](SETUP.md) (on Windows
 | `<config>/settings.json` (`src/player/player_state.c`) | `schema_version` 1 (before v0.0.1), 2 (v0.0.1 and later) | 1 to 2: an `fps_cap` of 30 or 60 becomes PSP timing; `settings.json.v1.bak` on the first save. `online_news` loads as false unless `news_area_version` is a positive unsigned 32-bit integer. Saves write the marker as 1 | Refused by the reader for a readable version at or below 1,000,000; defaults, and every Settings page says changes are not saved. Above 1,000,000 the reader still sets the newer-format notice, but the writer's probe does not see that version, so the shared guard does not refuse a save |
 | `<config>/input_profile.json` (`src/core/nk_input_profile.c`) | `schema_version` 1, 2 (per-title map, #520), 3 (keyboard keys, #1299; v0.0.1 and later), 4 (analog stick keys), 5 (mouse aiming, #1791), 6 (mouse buttons as keys, #1791), 7 (the Android touch pad, #4239) | 1 to 2: no per-title map; 2 to 3: default keys; 3 to 4: default stick keys (I, K, J, L), with a direction left unbound when its default key is already a button's key; 4 to 5: aiming off; 5 to 6 and 6 to 7: nothing changes (7: the touch pad stays on). A save writes 6, which v0.0.3 and v0.0.4 games read, or 7 when a mapping turns the touch pad off (#5727). `.v1.bak` to `.v5.bak` on the first save, `.v6.bak` when a save moves 6 to 7 | Refused by the reader for a readable version at or below 1,000,000; the Controls page names it and its changes do not replace it in that case. Above 1,000,000 the reader still calls it newer, but the writer's probe does not, so the save path can replace it |
 | `<saves>/<DISC_ID>/` and `<saves>/Memory Stick/`, with the layout record `<saves>/nakagawa-saves.json` (#2744) | The stick contents are the PSP's own Memory Stick layout (`PSP/SAVEDATA/...`), defined by the PSP rather than by Nakagawa. The per-game folders are the package launch root of v0.0.1 to v0.0.4; a package launch now uses the shared `Memory Stick`, and the layout record says what state it is in: `schema_version` 1, the only version so far (`src/core/nk_memstick_layout.h`) | No record: the first package launch copies the per-game folders to the shared stick and leaves them as they were, so an older player still reads them | The record is refused by name, `SAVES_LAYOUT_NEWER`: no game starts and nothing in `<saves>` changes |
+| `<data>/discs/homebrew-folders/<hash>` (`src/core/nk_pbp_homebrew.c`): one for each `PSP/GAME` folder a homebrew program was put in, with where the program was picked from and the digest of each file Nakagawa put there. **Remove from library** keeps it, so a later version still finds it | First line `nakagawa-homebrew-folder 1`, the only version so far | No record: the records up to v0.0.4 kept beside each image (`<data>/discs/<key>/<key>.seeded/`) are read, and the next start writes this one | Cannot be read: the program is not started (`HOMEBREW_FOLDER_TAKEN` on the shared Memory Stick) and nothing in its folder changes |
 | `<data>/packages/<DISC_ID>/package.json`, `build-report.json`, `completion-manifest.json` | `nakagawa-aot-package` schema 3 (the player still reads v2), cache key and completion schema 2, and the ABI epochs of section 6 (the cache and completion schemas are unchanged since v0.0.1) | Built output, not user data: a package from another epoch is INCOMPATIBLE and its card offers REBUILD GAME | INCOMPATIBLE with the card line "built by a newer Nakagawa (package format N; this player reads 3)". The player never changes it; only a rebuild the user asks for replaces it |
-| `<data>/title-input-identities/<DISC_ID>/title-input-identity.json` | `schema_version` 2 | Rebuilt by the next package build | Read as absent; the package card asks for a rebuild |
+| `<data>/title-input-identities/<DISC_ID>/title-input-identity.json`. **Remove from library** deletes it after the disc's last package (#5902) | `schema_version` 2 | Rebuilt by the next package build | Read as absent; the package card asks for a rebuild |
 | `<data>/imported-packages/<DISC_ID>.json` (Android: the package Import last installed, #4942). Import writes it when it installs a package; **Remove from library** deletes it with the package | `schema_version` 1, the only version so far | (none exist) | Read as absent: the title page shows the inbox notices it showed before the record |
 | `<data>/fonts/v2/manifest.json` | `schema_version` 2, also named by the folder | n/a (v0.0.1 wrote `v2`) | A later layout gets a folder of its own and leaves `v2` as it is |
 | `<data>/experimental/<DISC_ID>/profile.json` | `schema_version` 1 | n/a | Not accepted: the package check fails closed |
@@ -858,7 +879,7 @@ below against the option table and the variables in `docs/SETUP.md`.
 | --- | --- | --- |
 | Build and toolchain inputs | `BUILD_DIR`, `BUILD_ROOT`, `CC`, `GAME_NAME`, `MSYS_PATH`, `NK_BUILD_ROOT`, `NK_INSTALL_ROOT`, `NK_PACKAGE_JOBS`, `NK_POWERSHELL`, `PYTHON`, `SDL3_DIR`, `SDL3_DLL`, `SDL3_PATH`, `SDL3_TTF_DLL`, `TITLE_MANIFEST`, `VULKAN_SDK` | These inputs select compilers, interpreters, dependency paths, or build inputs and outputs. The Vulkan tool uses `VULKAN_SDK` after an explicit SDK path (`tools/vulkan_sdk.py`). SDL discovery consults `SDL3_DIR`, then `SDL3_PATH`, when no explicit path was given (`tools/nk_doctor_checks.py`). The staged SDL library overrides are `SDL3_DLL` and `SDL3_TTF_DLL`. |
 | Documented runtime overrides | `SR_ACE`, `SR_CHEATS`, `SR_CHEATS_FILE`, `SR_FAST_FORWARD_SPEED`, `SR_FPS_CAP`, `SR_GPU_PIPELINE_CACHE`, `SR_MEMSTICK`, `SR_MOVIE_UPSCALE`, `SR_PRESENT_SCALING`, `SR_PRESENT_UPSCALE`, `SR_RECORD`, `SR_REPLAY`, `SR_SYSTEM_REGISTRY`, `SR_TEX_SCALE_BUDGET_MB`, `SR_USER_DATA_ROOT`, `SR_VIDEO`, `SR_VIDEOREC_DIR`, `SR_WATCHDOG_EXIT` | These listed runtime controls are user-facing and follow the notice policy below. The registry carries each name's kind and default. An invalid `SR_USER_DATA_ROOT` is refused by name. Point `SR_MEMSTICK` at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. `SR_SYSTEM_REGISTRY` overrides the registry overlay path (`src/rt/hle_data.c:107-144`): an empty value falls back to the default, and a configured file that cannot be read leaves the change in memory only (`src/rt/hle.c:2190-2200`). |
-| Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_ID`, `SR_GAME_TITLE`, `SR_LOCAL_PLAY_HOST`, `SR_MODULE_DIR`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, online ad hoc and Local play, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
+| Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_BUILD`, `SR_ADHOC_CROSS_PLAY`, `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_ROOM_TAG`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_ID`, `SR_GAME_TITLE`, `SR_LOCAL_PLAY_HOST`, `SR_MODULE_DIR`, `SR_OFFLINE_FILE`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, Go offline, online ad hoc and Local play, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
 | Inherited fallback, not a launcher export | `SR_INPUT_PROFILE` | The runtime reads it only when `NK_INPUT_PROFILE` is unset or empty (`src/core/nk_input_profile.c:2491-2493`; `src/rt/env_registry.h:173`). It is the older name and a fallback, not an alias the launcher writes; an inherited value can reach a launch whose `NK_INPUT_PROFILE` is unset. |
 | Retired runtime overrides | `SR_GLYPHS`, `SR_SMART_2D`, `SR_TEX_SCALE` | Nonempty inherited values are masked on player starts. A directly started runtime refuses nonempty values by name. These controls now use keys in `SR_ACE` (`src/rt/ace.c`). |
 | Diagnostic and developer-only | `SR_DEBUG`, `SR_GE_TIMING`, `SR_HEADLESS_ACCEPT_PRESENTED_FRAMES`, `SR_WINDOW_HIDDEN` | Diagnostic logging, the GE timing model and the frame-acceptance checkpoint are developer controls. `SR_WINDOW_HIDDEN` keeps a test or scripted run off the desktop: hidden presenter windows, and the player's message boxes written to stderr instead. `docs/DEBUGGING.md` describes other registry families, including log, flight recorder and snapshot controls. |

@@ -19,7 +19,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from typing import ClassVar, TypedDict, cast
+from typing import Callable, ClassVar, TypedDict, cast
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1358,6 +1358,7 @@ int main(int argc, char **argv) {
         self.assertEqual(candidates[0]["kind"], "unsupported")
         self.assertIn("code-overlay header is malformed", candidates[0]["reason"])
         self.assertIn("names an entry point", candidates[0]["reason"])
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     @staticmethod
     def _build_prx_without_module_info() -> bytes:
@@ -1399,6 +1400,7 @@ int main(int argc, char **argv) {
             "placement": "runtime", "guest_path": "disc0:/PSP_GAME/USRDIR/901_menu.bin",
         }])
         self.assertEqual((staged / "901_menu.bin").read_bytes(), prx)
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def test_prx_packed_in_a_disc_file_is_declared_by_its_sector_extent(self) -> None:
         # A game can pack its modules in one archive and load each by the sectors it
@@ -1452,6 +1454,7 @@ int main(int argc, char **argv) {
             iso_file, {"modules": declared}, work / "package", None,
         )
         self.assertEqual((copied / f"{extents[1]}.prx").read_bytes(), prx)
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def _archive_of_prx_headers(
         self, sectors: int, header_sectors: tuple[int, ...] | range, *,
@@ -1624,6 +1627,7 @@ int main(int argc, char **argv) {
         candidates = nk_cli._discover_iso_module_candidates(bad_iso, "EBOOT.BIN")
         self.assertEqual(candidates[0]["kind"], "unsupported")
         self.assertIn("code-overlay header is malformed", candidates[0]["reason"])
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def test_non_congruent_valid_module_is_accepted(self) -> None:
         # p_offset (84) and p_vaddr (0) differ modulo p_align 0x10. The loader copies segment
@@ -3933,6 +3937,7 @@ int main(int argc, char **argv) {
         decrypted_modules: dict[str, bytes] | None = None,
         extra_args: dict[str, object] | None = None,
         planner_environments: list[dict[str, str]] | None = None,
+        before_build: Callable[[Path], None] | None = None,
     ) -> tuple[int, Path, list[str], str]:
         """Press BUILD PACKAGE for an uncatalogued disc whose USRDIR ships modules.
 
@@ -3940,8 +3945,9 @@ int main(int argc, char **argv) {
         (write_experimental_profile: no guest modules declared). The fake planner
         stops the build at its first codegen step, after the module intake, and
         records its command (and, given planner_environments, its environment).
-        extra_args are further build-package arguments. Returns (exit code, user
-        root, command, stderr).
+        extra_args are further build-package arguments, and before_build gets the
+        user root when all but the build is done. Returns (exit code, user root,
+        command, stderr).
         """
         iso_file = self.temp_dir / f"{disc_id}-experimental-modules.iso"
         user_root = self.temp_dir / f"{disc_id}-user-data"
@@ -3986,12 +3992,141 @@ int main(int argc, char **argv) {
             "psp_header": None,
             **(extra_args or {}),
         })()
+        if before_build is not None:
+            before_build(user_root)
         stderr = io.StringIO()
         with patch.object(nk_cli.subprocess, "run", side_effect=stop_at_codegen), \
              patch.object(nk_cli, "_stage_runtime_assets"), \
              contextlib.redirect_stderr(stderr):
             result = nk_cli.cmd_build_package(args)
         return result, user_root, captured, stderr.getvalue()
+
+    def test_a_build_removes_what_stopped_builds_of_its_disc_left(self) -> None:
+        """#5703: a build that a cancel or a power cut ends leaves its work folders, a few
+        hundred MB each; the next build of the same disc removes every kind of them."""
+        disc_id = "TEST00096"
+        entry = "0123456789abcdef"
+        stopped = [
+            f"cache/packages/{disc_id}/aot-stages/.build-{entry}-abcd1234",
+            f"cache/packages/{disc_id}/aot-stages/.ace-abcd1234",
+            f"cache/packages/{disc_id}/aot-stages/.{entry}.staging-abcd1234",
+            f"cache/packages/{disc_id}/aot-stages/.{entry}.new-abcd1234",
+            # Build for 3DS generates its code here (_n3ds_generated_code).
+            f"cache/packages/{disc_id}/aot-stages/.n3ds-codegen-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.build-package-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.ace-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.package.staging-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.package.backup-1700000000",
+            f"experimental/{disc_id}/module-stage-abcd1234",
+            f"packages/.{disc_id}.staging-abcd1234",
+            f"exports/android/{disc_id}/packages/.{disc_id}.staging-abcd1234",
+        ]
+        kept = [
+            f"cache/packages/{disc_id}/aot-stages/{entry}",
+            f"cache/packages/{disc_id}/entries/{entry}/package",
+            f"packages/{disc_id}",
+            "packages/.TEST00097.staging-abcd1234",
+            "cache/packages/TEST00097/aot-stages/.build-x-abcd1234",
+            "experimental/TEST00097/module-stage-abcd1234",
+            f"titles/{disc_id}/.build-own-folder",
+            f"cache/n3ds/{disc_id}",
+            f"exports/n3ds/.{disc_id}.previous-1",
+            f"cache/packages/{disc_id}/aot-stages/.n3ds-codegen",
+        ]
+        locks: list[Path] = []
+
+        def leave_folders(user_root: Path) -> None:
+            for name in stopped + kept:
+                (user_root / name / "objects").mkdir(parents=True)
+                (user_root / name / "objects" / "chunk.o").write_bytes(b"synthetic")
+            # The run that made this stage was killed: its lock file is there, unlocked.
+            locks.append(user_root / f"experimental/{disc_id}/module-stage-abcd1234.lock")
+            locks[0].touch()
+
+        result, user_root, _command, stderr = self._experimental_module_build(
+            disc_id, {}, before_build=leave_folders)
+        self.assertEqual(result, 1)
+        self.assertIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
+        for name in stopped:
+            with self.subTest(stopped=name):
+                self.assertFalse((user_root / name).exists())
+        for name in kept:
+            with self.subTest(kept=name):
+                self.assertTrue((user_root / name / "objects" / "chunk.o").is_file())
+        self.assertFalse(locks[0].exists())
+
+    def test_a_build_leaves_folders_that_only_look_like_its_work_folders(self) -> None:
+        """A build removes the work folders stopped builds left by their names. Each of those
+        ends in the eight characters tempfile.mkdtemp gives (or, for a package backup, in a
+        time in digits); a folder that only starts like one is somebody's own and stays.
+
+        Failing before: every folder below was removed with what was in it."""
+        disc_id = "TEST00197"
+        entry = "0123456789abcdef"
+        theirs = [
+            f"packages/.{disc_id}.staging-notes",
+            f"packages/.{disc_id}.staging-abcd123",
+            f"packages/.{disc_id}.staging-abcd12345",
+            f"packages/.{disc_id}.staging-ABCD-234",
+            f"exports/android/{disc_id}/packages/.{disc_id}.staging-notes",
+            f"experimental/{disc_id}/module-stage-notes",
+            f"experimental/{disc_id}/module-stage-abcd12345",
+            f"cache/packages/{disc_id}/aot-stages/.build-notes",
+            f"cache/packages/{disc_id}/aot-stages/.ace-mine",
+            f"cache/packages/{disc_id}/aot-stages/.n3ds-codegen-old",
+            f"cache/packages/{disc_id}/aot-stages/.{entry}.staging-notes",
+            f"cache/packages/{disc_id}/aot-stages/.{entry}.new-notes",
+            f"cache/packages/{disc_id}/entries/{entry}/.package.staging-notes",
+            f"cache/packages/{disc_id}/entries/{entry}/.package.backup-old",
+        ]
+        stopped = [
+            f"packages/.{disc_id}.staging-abcd1234",
+            f"experimental/{disc_id}/module-stage-_bcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.build-package-abcd1234",
+        ]
+
+        def leave_folders(user_root: Path) -> None:
+            for name in theirs + stopped:
+                (user_root / name).mkdir(parents=True)
+                (user_root / name / "notes.txt").write_bytes(b"synthetic")
+
+        result, user_root, _command, stderr = self._experimental_module_build(
+            disc_id, {}, before_build=leave_folders)
+        self.assertEqual(result, 1)
+        self.assertIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
+        for name in theirs:
+            with self.subTest(theirs=name):
+                self.assertTrue((user_root / name / "notes.txt").is_file())
+        for name in stopped:
+            with self.subTest(stopped=name):
+                self.assertFalse((user_root / name).exists())
+
+    def test_a_build_keeps_the_module_stage_a_bringup_is_using(self) -> None:
+        """#5703: bring-up stages the disc's modules outside the build lock, so a build
+        started meanwhile (its own, or the player's) leaves that folder alone."""
+        disc_id = "TEST00098"
+        stages: list[Path] = []
+
+        def bringup_stage(user_root: Path) -> None:
+            stages.append(nk_cli._stage_iso_modules(
+                self.temp_dir / f"{disc_id}-experimental-modules.iso", user_root, disc_id, []))
+
+        self._experimental_module_build(disc_id, {}, before_build=bringup_stage)
+        self.assertTrue(stages[0].is_dir())
+        nk_cli._remove_module_stage(stages[0])
+        self.assertEqual(list(stages[0].parent.glob("module-stage-*")), [])
+
+    @unittest.skipUnless(os.name == "nt", "WINDOWS_ONLY: only Windows has the 260-character path limit")
+    def test_a_stopped_build_with_paths_past_the_windows_limit_is_removed(self) -> None:
+        """#5703: a very long data folder is one reason for the work folder; the files in it
+        were written through a shorter name and are past the limit through the real one."""
+        folder = self.temp_dir / ".build-package-abcd1234"
+        deep = "\\\\?\\" + str(folder.resolve()) + ("\\" + "d" * 100) * 3
+        os.makedirs(deep)
+        with open(deep + "\\chunk.o", "wb") as handle:
+            handle.write(b"synthetic")
+        nk_cli._remove_folder_tree(folder)
+        self.assertFalse(folder.exists())
 
     def test_build_package_hands_the_build_speed_to_the_planner(self) -> None:
         # Settings > Build speed reaches the planner, which sizes the Make jobs from
@@ -6077,6 +6212,60 @@ class PackageBuildFailureMessageTests(unittest.TestCase):
             "TEST00113", planner, with_log=False, linux_host=True)
         self.assertEqual(rc, 2)
         self.assertEqual((events[-1]["stage"], events[-1]["status"]), ("compile", "FAIL"))
+
+    def test_a_planner_without_room_for_the_build_keeps_its_code(self) -> None:
+        """#5707: the player shows "Not enough disk space" only for the event's typed code."""
+        said = ("PACKAGE_DISK_FULL: Building this game needs about 1.5 GB of free space on D:, "
+                "and 100 MB is free.")
+        quoted = "a.c:1:2: error: #error PACKAGE_DISK_FULL: quoted\nmake: Error 2\n"
+        for number, (codegen_stage, stderr, code) in enumerate((
+                (False, f"note\n{said}\n", "PACKAGE_DISK_FULL"), (True, f"{said}\n", "PACKAGE_DISK_FULL"),
+                (False, quoted, None), (False, f"{said}\n{quoted}", None))):
+            with self.subTest(codegen_stage=codegen_stage, stderr=stderr):
+                disc_id = f"TEST0012{number}"
+                commands: list[list[str]] = []
+                extra = {"aot_stage_dir": self.temp_dir / f"{disc_id}-stage"} if codegen_stage else {}
+                rc, events, _log = self._build_with_a_planner(
+                    disc_id, self._recording_planner(commands, stderr=stderr), with_log=False,
+                    extra_args=extra)
+                self.assertEqual(rc, 2)
+                self.assertEqual(events[-1].get("code"), code)
+                if code:
+                    self.assertEqual(events[-1]["message"], said)
+                # Where the planner may put its folder, and where it notes it.
+                command = commands[0]
+                self.assertEqual(Path(command[command.index("--data-root") + 1]).name, f"user-{disc_id}")
+
+    @unittest.skipIf(os.name == "nt", "SKIP: Windows ends a stopped build without a signal")
+    def test_a_stopped_build_removes_the_planners_work_folder(self) -> None:
+        """#5707: Cancel sends SIGTERM, which ends the planner before it can clean up."""
+        import signal
+
+        from nk_core import plain_names
+
+        code = ("import os, sys, pathlib; sys.path.insert(0, sys.argv[1]); from nk_core import plain_names as p; "
+                "print(p.WORK_FOLDERS.new(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])), flush=True); "
+                "os._exit(9)")
+        folders: list[Path] = []
+
+        def planner(command, **kwargs):
+            if _is_compiler_target_query(command):
+                return _REAL_SUBPROCESS_RUN(command, **kwargs)
+            made = _REAL_SUBPROCESS_RUN(
+                [sys.executable, "-c", code, str(Path(plain_names.__file__).parents[1]), str(self.temp_dir),
+                 command[command.index("--data-root") + 1]],
+                capture_output=True, text=True, check=False)
+            folders.append(Path(made.stdout.strip()))
+            self.assertTrue(folders[0].is_dir(), made.stderr)
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the signal did not stop the build")
+
+        before = signal.getsignal(signal.SIGTERM)
+        with self.assertRaises(SystemExit) as stopped:
+            self._build_with_a_planner("TEST00130", planner, with_log=False)
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertFalse(folders[0].exists())
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
 
     @contextlib.contextmanager
     def _a_linux_pc_with_only_the_installs_sdl3(self, library: bytes):

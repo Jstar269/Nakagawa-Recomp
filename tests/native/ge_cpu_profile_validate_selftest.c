@@ -332,9 +332,9 @@ static void build_lists(void) {
     prim(4, 5, tris);
     W(0x17, 0);
     W(0x12, VT_TRANSFORM);
-    prim(7, 3, tris);                                    /* reserved type: no primitives */
+    prim(7, 3, tris);                                    /* goes on with the indexed strip */
     prim(3, 0, tris);
-    prim(4, 2, strip);                                   /* strip too short for a triangle */
+    prim(4, 2, strip + 2u * VSTRIDE);                    /* strip too short for a triangle */
     W(0x01, patch);
     W(0x36, (2u << 8) | 2u);                             /* PATCHDIVISION 2x2 */
     W(0x37, 0);                                          /* PATCHPRIMITIVE triangles */
@@ -344,6 +344,11 @@ static void build_lists(void) {
     W(0x37, 2);                                          /* PATCHPRIMITIVE points */
     W(0x06, 0x0404);                                     /* SPLINE 4x4 */
     W(0x12, VT_THROUGH);
+    prim(7, 1, t_points);                                /* after a vertex behind the eye: no primitives */
+    W(0x12, VT_TRANSFORM);
+    prim(2, 1, strip);
+    W(0x12, VT_THROUGH);
+    prim(7, 1, t_points);                                /* goes on with the transform-mode line strip */
     prim(0, 3, t_points);
     prim(1, 5, t_lines);
     prim(2, 4, t_line_strip);
@@ -351,7 +356,7 @@ static void build_lists(void) {
     prim(4, 6, t_strip);
     prim(5, 5, t_fan);
     prim(6, 5, t_sprites);
-    prim(7, 2, t_points);
+    prim(7, 2, t_points);                                /* goes on with the odd sprite corner */
     W(0x12, VT_THROUGH | VT_INDEX16);
     W(0x02, INDICES + 16u);
     prim(4, 4, t_strip);
@@ -647,6 +652,249 @@ static void test_ge_mip_use_trace_routes(void) {
     }
     expect(g_ge_mip_lines_printed == 1ul, "mip_use_trace_once",
            "the GE mip: line was not printed exactly once");
+}
+
+/* ---- Projected texture coordinates (#5673) ----
+ *
+ * Texture map mode 1 gives s, t and q from a matrix. Each case draws a quad of two triangles whose
+ * q changes along x, over a 256 x 8 texture whose texel holds its own u and v, and checks every
+ * pixel against s / q and t / q worked out at that pixel's centre; where q is zero or below, the
+ * PSP takes the last texel (the public pspautotests recording gpu/texmtx/negq). The same formula
+ * is checked across a line and at points. Every vertex lands on the 1/16 pixel grid. */
+#define PRJ_LIST  0x08116000u
+#define PRJ_VERTS 0x08118000u
+#define PRJ_TEX   0x08320000u
+#define PRJ_FB    0x04150000u
+#define PRJ_TW    256u
+#define PRJ_TH    8u
+#define PRJ_ROWS  16u
+#define PRJ_NONE  0xFF00FF00u   /* the target before the draw: no texel has a green of 255 */
+
+typedef struct {
+    const char *name;
+    float s1, s0, q1, q0;     /* s = s1 * x + s0, q = q1 * x + q0, t = 1/2 + y/2 */
+    float w1;                 /* clip w = 1 + w1 * (x + 1) */
+    float near_x;             /* pixels whose x lies below this are cut by the near plane */
+    uint32_t type;            /* 4 a strip of two triangles, 1 a line, 0 points */
+    uint32_t wrap;            /* TEXWRAP: 0x101 clamps both axes */
+} ProjCase;
+
+static void proj_draw(const ProjCase *c) {
+    static const float identity43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    const float tgen[12] = { c->s1, 0, c->q1,  0, 0.5f, 0,  0, 0, 0,  c->s0, 0.5f, c->q0 };
+    /* w = 1 + w1 + w1 x; z puts the near plane (z + w = 0) at near_x. */
+    const float cz = c->near_x > -1.0f ? -(1.0f + c->w1 + c->w1 * c->near_x) : 0.0f;
+    const float proj[16] = { 1, 0, 0, c->w1,  0, 1, 0, 0,  0, 0, 0, 0,  0, 0, cz, 1.0f + c->w1 };
+    const unsigned count = c->type == 0u ? 9u : c->type == 1u ? 2u : 4u;
+    for (unsigned i = 0; i < count; i++) {
+        float v[3] = { (i & 1u) ? 1.0f : -1.0f, (i & 2u) ? 1.0f : -1.0f, 0.0f };
+        if (c->type == 0u) v[0] = -0.875f + 0.21f * (float)i;
+        if (c->type != 4u) v[1] = 0.0625f;
+        memcpy(SR_HOST(PRJ_VERTS + i * 12u), v, sizeof v);
+    }
+    for (uint32_t i = 0; i < 256u * PRJ_ROWS; i++) MEM_W32(PRJ_FB + i * 4u, PRJ_NONE);
+    s_pc = PRJ_LIST;
+    W(0x10, 0x080000); W(0x13, 0);
+    W(0x9C, PRJ_FB & 0xFFFFFFu); W(0x9D, ((PRJ_FB >> 8) & 0xFF0000u) | 256u);
+    W(0xD2, 3); W(0xD3, 0);
+    W(0xD4, 0); W(0xD5, ((PRJ_ROWS - 1u) << 10) | 255u);
+    W(0xD6, 0); W(0xD7, 0xFFFF);
+    W(0x1C, 1); W(0x1D, 0); W(0x17, 0); W(0x1F, 0);
+    for (uint32_t r = 0x20; r <= 0x28; r++) W(r, 0);
+    W(0xE7, 1); W(0xE8, 0); W(0xE9, 0); W(0x50, 1);
+    W(0x42, f24(128.0f)); W(0x43, f24(8.0f)); W(0x44, f24(100.0f));   /* x -1..1 over columns 0..255 */
+    W(0x45, f24(128.0f)); W(0x46, f24(8.0f)); W(0x47, f24(30000.0f));
+    W(0x4C, 0); W(0x4D, 0);
+    matrix(0x3A, 0x3B, identity43, 12);
+    matrix(0x3C, 0x3D, identity43, 12);
+    matrix(0x3E, 0x3F, proj, 16);
+    matrix(0x40, 0x41, tgen, 12);
+    W(0xA0, PRJ_TEX & 0xFFFFFFu); W(0xA8, ((PRJ_TEX >> 8) & 0xFF0000u) | PRJ_TW);
+    W(0xB8, (3u << 8) | 8u);
+    W(0xC0, 1); W(0xC2, 0); W(0xC3, 3); W(0xC6, 0); W(0xC7, c->wrap); W(0xC8, 0);
+    W(0xC9, 3u | 0x100u); W(0xCB, 0);
+    W(0x54, 0xFFFFFF); W(0x55, 0xFFFFFF); W(0x58, 0xFF);
+    W(0x1E, 1);
+    W(0x12, 3u << 7);                                /* float position, transform mode */
+    prim(c->type, count, PRJ_VERTS);
+    W(0x0C, 0);
+    expect(ge_run_list(PRJ_LIST, 0) == 0, c->name, "list did not reach END");
+}
+
+static double proj_texel(double num, double q, uint32_t size, uint32_t clamped) {
+    double f = num / q * (double)size;
+    if (!clamped) f -= floor(f / (double)size) * (double)size;
+    return f < 0.0 ? 0.0 : f > (double)size - 0.5 ? (double)size - 0.5 : f;
+}
+
+/* Whether `got` is the texel that holds coordinate `f`, or the next one within rounding of it. */
+static int proj_texel_is(uint32_t got, double f) {
+    return got == (uint32_t)floor(f - 0.005 < 0.0 ? 0.0 : f - 0.005) || got == (uint32_t)floor(f + 0.005);
+}
+
+static void test_ge_projected_texture(void) {
+    static const ProjCase cases[] = {
+        { "projected_texture[in-front]", 0.5f, 0.5f, 1.0f, 1.5f, 0.0f, -2.0f, 4u, 0x101u },
+        { "projected_texture[repeat]", 3.0f, 0.5f, 1.0f, 1.5f, 0.0f, -2.0f, 4u, 0u },
+        { "projected_texture[crossing]", 0.125f, 0.125f, 1.0f, 0.25f, 0.0f, -2.0f, 4u, 0x101u },
+        { "projected_texture[crossing, repeat]", 0.125f, 0.125f, -1.0f, 0.25f, 0.0f, -2.0f, 4u, 0u },
+        { "projected_texture[behind]", 0.5f, 0.5f, 1.0f, -2.0f, 0.0f, -2.0f, 4u, 0x101u },
+        { "projected_texture[perspective]", 0.5f, 0.5f, 1.0f, 1.5f, 0.5f, -2.0f, 4u, 0x101u },
+        { "projected_texture[perspective, crossing]", 0.125f, 0.125f, 1.0f, 0.25f, 0.5f, -2.0f, 4u, 0x101u },
+        { "projected_texture[near plane]", 0.5f, 0.5f, 1.0f, 1.5f, 0.5f, -1.0f / 3.0f, 4u, 0x101u },
+        { "projected_texture[parallel]", 0.5f, 0.5f, 0.0f, 2.0f, 0.5f, -2.0f, 4u, 0x101u },
+        { "projected_texture[line]", 0.5f, 0.5f, 1.0f, 1.5f, 0.0f, -2.0f, 1u, 0x101u },
+        { "projected_texture[line, crossing]", 0.125f, 0.125f, 1.0f, 0.25f, 0.5f, -2.0f, 1u, 0x101u },
+        { "projected_texture[points]", 0.125f, 0.125f, 1.0f, 0.25f, 0.0f, -2.0f, 0u, 0x101u },
+    };
+    for (uint32_t v = 0; v < PRJ_TH; v++)
+        for (uint32_t u = 0; u < PRJ_TW; u++)
+            MEM_W32(PRJ_TEX + (v * PRJ_TW + u) * 4u, 0xFF000000u | u | (v << 8));
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const ProjCase *c = &cases[k];
+        proj_draw(c);
+        unsigned drawn = 0, wrong = 0, behind = 0;
+        char what[200] = "";
+        for (uint32_t y = 0; y < PRJ_ROWS; y++)
+            for (uint32_t px = 0; px < 256u; px++) {
+                const uint32_t got = MEM_R32(PRJ_FB + (y * 256u + px) * 4u);
+                /* The pixel's centre in clip space over w, and the x and y it came from; a point
+                 * samples its own vertex. */
+                double n = ((double)px + 0.5 - 128.0) / 128.0, m = ((double)y + 0.5 - 8.0) / 8.0;
+                if (c->type != 4u) m = 0.0625;
+                double x = n * (1.0 + c->w1) / (1.0 - n * c->w1);
+                if (c->type == 0u) x = -0.875 + 0.21 * floor((x + 0.875) / 0.21 + 0.5);
+                const double w = 1.0 + c->w1 + c->w1 * x, yy = c->type == 4u ? m * w : m;
+                if (got == PRJ_NONE) {
+                    if (c->type == 4u && x > (c->near_x > -1.0f ? c->near_x : -1.0f) + 0.02 && x < 0.98 &&
+                        fabs(yy) < 0.98 && !wrong++)
+                        snprintf(what, sizeof what, "pixel (%u,%u) was not drawn", (unsigned)px, (unsigned)y);
+                    continue;
+                }
+                drawn++;
+                const double q = c->q1 * x + c->q0;
+                if (fabs(q) < 0.004) continue;       /* q = 0 passes through this pixel */
+                double u = 255.5, v = 7.5;           /* behind the projection: the last texel */
+                if (q > 0.0) {
+                    u = proj_texel(c->s1 * x + c->s0, q, PRJ_TW, c->wrap & 1u);
+                    v = proj_texel(0.5 * yy + 0.5, q, PRJ_TH, (c->wrap >> 8) & 1u);
+                } else {
+                    behind++;
+                }
+                if ((!proj_texel_is(got & 0xFFu, u) || !proj_texel_is((got >> 8) & 0xFFu, v)) && !wrong++)
+                    snprintf(what, sizeof what, "pixel (%u,%u) shows texel (%u,%u), s/q and t/q there give (%.2f,%.2f)",
+                             (unsigned)px, (unsigned)y, (unsigned)(got & 0xFFu), (unsigned)((got >> 8) & 0xFFu), u, v);
+            }
+        char all[256];
+        snprintf(all, sizeof all, "%u of %u pixels wrong, the first: %s", wrong, drawn, what);
+        expect(wrong == 0u, c->name, all);
+        expect(drawn >= (c->type == 0u ? 9u : c->type == 1u ? 120u : 900u), c->name, "too little drawn to compare");
+        if (c->q0 < c->q1 || c->q1 < 0.0f) expect(behind > 0u, c->name, "no pixel behind the projection");
+    }
+    /* A matrix whose q row gives 0 for every vertex keeps q = 1, as before #5673 (unmeasured). */
+    const ProjCase flat = { "projected_texture[no q row]", 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, -2.0f, 4u, 0x101u };
+    proj_draw(&flat);
+    const uint32_t mid = MEM_R32(PRJ_FB + (8u * 256u + 128u) * 4u);
+    expect((mid & 0xFFu) == 128u, flat.name, "a matrix that leaves q at 0 does not sample s itself");
+    printf("PROJECTED_TEXTURE cases=%u\n", (unsigned)(sizeof cases / sizeof cases[0]) + 1u);
+}
+
+/* ---- Textures declared larger than 512 (#5675) ----
+ *
+ * The coordinates follow the size TEXSIZE declares, but the GE reads 512 texels a side: a clamped
+ * axis repeats texel 511 past it (the public pspautotests recording gpu/textures/size) and a
+ * repeating one takes the index modulo 512. The texture's rows and columns past 511 hold a colour
+ * no pixel may show. */
+#define TSZ_LIST  0x08116000u
+#define TSZ_VERTS 0x08118000u
+#define TSZ_TEX   0x08800000u
+#define TSZ_FB    0x04150000u
+#define TSZ_STRAY 0xFFFF00FFu
+
+static void test_ge_texture_declared_size(void) {
+    static const struct {
+        const char *name;
+        uint32_t wlog2, hlog2, wrap;
+        int along_v, xform;       /* the coordinate that runs over the declared size; transform mode */
+        uint32_t filter;
+    } cases[] = {
+        { "declared_size[1024x1 clamp]", 10u, 0u, 0x101u, 0, 0, 0u },
+        { "declared_size[1024x1 clamp, linear]", 10u, 0u, 0x101u, 0, 0, 0x101u },
+        { "declared_size[1024x1 repeat]", 10u, 0u, 0u, 0, 0, 0u },
+        { "declared_size[1x1024 clamp]", 0u, 10u, 0x101u, 1, 0, 0u },
+        { "declared_size[1x1024 repeat]", 0u, 10u, 0u, 1, 0, 0u },
+        { "declared_size[32768x1 clamp]", 15u, 0u, 0x101u, 0, 0, 0u },
+        { "declared_size[1024x1 clamp, transform]", 10u, 0u, 0x101u, 0, 1, 0u },
+        { "declared_size[512x1 clamp]", 9u, 0u, 0x101u, 0, 0, 0u },
+    };
+    static const float identity43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float identity44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const uint32_t w = 1u << cases[k].wlog2, h = 1u << cases[k].hlog2;
+        const uint32_t bufw = w < 4u ? 4u : w > 1024u ? 1024u : w;
+        const uint32_t rows = h > 1024u ? 1024u : h, size = cases[k].along_v ? h : w;
+        for (uint32_t y = 0; y < rows; y++)
+            for (uint32_t x = 0; x < bufw; x++) {
+                const uint32_t i = cases[k].along_v ? y : x;
+                MEM_W32(TSZ_TEX + (y * bufw + x) * 4u, i > 511u ? TSZ_STRAY : 0xFF000000u | (i & 0xFFu) | ((i >> 8) << 8));
+            }
+        for (uint32_t i = 0; i < 256u * 2u; i++) MEM_W32(TSZ_FB + i * 4u, 0u);
+        const float s1 = cases[k].xform ? 1.0f : (float)size;
+        const float x0 = cases[k].xform ? -1.0f : 0.0f, x1 = cases[k].xform ? 1.0f : 256.0f;
+        const float y0 = cases[k].xform ? -1.0f : 0.0f, y1 = cases[k].xform ? 1.0f : 2.0f;
+        for (unsigned i = 0; i < 4u; i++) {
+            const float a = (i & 1u) ? s1 : 0.0f;
+            const float v[5] = { cases[k].along_v ? 0.0f : a, cases[k].along_v ? a : 0.0f,
+                                 (i & 1u) ? x1 : x0, (i & 2u) ? y1 : y0, 0.0f };
+            memcpy(SR_HOST(TSZ_VERTS + i * 20u), v, sizeof v);
+        }
+        s_pc = TSZ_LIST;
+        W(0x10, 0x080000); W(0x13, 0);
+        W(0x9C, TSZ_FB & 0xFFFFFFu); W(0x9D, ((TSZ_FB >> 8) & 0xFF0000u) | 256u);
+        W(0xD2, 3); W(0xD3, 0);
+        W(0xD4, 0); W(0xD5, (1u << 10) | 255u);
+        W(0xD6, 0); W(0xD7, 0xFFFF);
+        W(0x1C, 1); W(0x1D, 0); W(0x17, 0); W(0x1F, 0);
+        for (uint32_t r = 0x20; r <= 0x28; r++) W(r, 0);
+        W(0xE7, 1); W(0xE8, 0); W(0xE9, 0); W(0x50, 1);
+        W(0x42, f24(128.0f)); W(0x43, f24(1.0f)); W(0x44, f24(100.0f));
+        W(0x45, f24(128.0f)); W(0x46, f24(1.0f)); W(0x47, f24(30000.0f));
+        W(0x4C, 0); W(0x4D, 0);
+        matrix(0x3A, 0x3B, identity43, 12);
+        matrix(0x3C, 0x3D, identity43, 12);
+        matrix(0x3E, 0x3F, identity44, 16);
+        W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0); W(0x4B, 0);
+        W(0xA0, TSZ_TEX & 0xFFFFFFu); W(0xA8, ((TSZ_TEX >> 8) & 0xFF0000u) | bufw);
+        W(0xB8, (cases[k].hlog2 << 8) | cases[k].wlog2);
+        W(0xC0, 0); W(0xC2, 0); W(0xC3, 3); W(0xC6, cases[k].filter); W(0xC7, cases[k].wrap); W(0xC8, 0);
+        W(0xC9, 3u | 0x100u); W(0xCB, 0);
+        W(0x1E, 1);
+        W(0x12, 3u | (3u << 7) | (cases[k].xform ? 0u : 1u << 23));
+        prim(4u, 4u, TSZ_VERTS);
+        W(0x0C, 0);
+        expect(ge_run_list(TSZ_LIST, 0) == 0, cases[k].name, "list did not reach END");
+        unsigned wrong = 0;
+        char what[160] = "";
+        for (uint32_t px = 0; px < 256u; px++) {
+            const uint32_t got = MEM_R32(TSZ_FB + px * 4u) & 0xFFFFFFu;   /* alpha keeps the stencil */
+            /* Texel floor(u); linear: the tap floor(u - 0.5) and, at a step of 2, half the next one. */
+            const double u = ((double)px + 0.5) * (double)size / 256.0;
+            const int clamped = cases[k].wrap != 0u;
+            int texel = (int)floor(cases[k].filter ? u - 0.5 : u), next = texel + 1;
+            texel = clamped ? (texel > 511 ? 511 : texel) : texel & 511;
+            next = clamped ? (next > 511 ? 511 : next) : next & 511;
+            int r = texel & 0xFF, g = texel >> 8;
+            if (cases[k].filter) { r = (r + (next & 0xFF)) / 2; g = (g + (next >> 8)) / 2; }
+            const uint32_t want = (uint32_t)r | ((uint32_t)g << 8);
+            if (got != want && !wrong++)
+                snprintf(what, sizeof what, "pixel %u shows %06x, texel %d is %06x", (unsigned)px, (unsigned)got,
+                         texel, (unsigned)want);
+        }
+        char all[200];
+        snprintf(all, sizeof all, "%u of 256 pixels wrong, the first: %s", wrong, what);
+        expect(wrong == 0u, cases[k].name, all);
+    }
+    printf("TEXTURE_DECLARED_SIZE cases=%u\n", (unsigned)(sizeof cases / sizeof cases[0]));
 }
 
 static void test_ge_texture_mip_levels(void) {
@@ -1175,6 +1423,71 @@ static void test_ge_zbuf_row_runs(void) {
         expect(ge_zbuf_materialize_current() && memcmp(SR_HOST(lo), want, sizeof want) == 0, scenario,
                "the write-back did not put each pixel at its own address, or changed another byte");
     }
+}
+
+/* A 256-wide depth buffer at VRAM offset 0x1E0000: its 256 rows end exactly where VRAM ends (#5670;
+ * a PSP-3000 draws with it as with one at 0x1C0000). A tested sprite is drawn in every row the
+ * buffer has and stores its depth there; a farther one drawn over it fails the test. A tested pixel
+ * in a row past the buffer is dropped, and nothing is stored past the end of VRAM. Before, every
+ * draw with the depth test on was dropped. */
+static void test_ge_zbuf_near_vram_end(void) {
+    const char *scenario = "zbuf_near_vram_end";
+    const uint32_t fb = 0x04100000u, zb = 0x041E0000u, stride = 256u;
+    const uint32_t near_color = 0xFF112233u, far_color = 0xFF445566u;
+    const uint32_t sprite = VRAM_TEST_VERTS + 0x700u;
+    memset(SR_HOST(fb), 0, stride * 272u * 4u);
+    sr_gpu_vram_dirty(fb, stride * 272u * 4u);
+    memset(SR_HOST(zb), 0, 0x20000u);
+    ge_zbuf_invalidate_guest_span(zb, 0x20000u);
+    /* Rows 256 to 271 would lie here (their address XOR 0x2040), in bytes no guest address reads:
+     * a pattern shows any store, one of zero included. */
+    static uint8_t past_before[0x4000], past_seed[sizeof past_before];
+    uint8_t *const beyond = (uint8_t *)SR_HOST_LINEAR(0x04200000u);
+    memcpy(past_before, beyond, sizeof past_before);
+    memset(past_seed, 0xA5, sizeof past_seed);
+    memcpy(beyond, past_seed, sizeof past_seed);
+    uint32_t vertex = depth_test_vertex(sprite, 0u, 250u, 0x2000u, near_color);
+    vertex = depth_test_vertex(vertex, 8u, 272u, 0x2000u, near_color);
+    vertex = depth_test_vertex(vertex, 4u, 250u, 0x1000u, far_color);
+    (void)depth_test_vertex(vertex, 12u, 272u, 0x1000u, far_color);
+    s_pc = LIST_FB_DIRECT;
+    W(0x10, 0x080000u);
+    W(0x9C, fb & 0x00FFFFFFu);
+    W(0x9D, stride);
+    W(0xD2, 3u);
+    W(0x9E, zb & 0x00FFFFFFu);
+    W(0x9F, stride);
+    W(0xD4, 0u);
+    W(0xD5, (271u << 10) | 255u);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+    W(0xD3, 0u);
+    W(0xE7, 0u);
+    W(0xE8, 0u);
+    W(0xE9, 0u);
+    W(0x23, 1u);
+    W(0xDE, 7u);                                                /* greater or equal */
+    W(0x12, (7u << 2) | (2u << 7) | (1u << 23));
+    prim(6u, 2u, sprite);
+    prim(6u, 2u, sprite + 24u);
+    W(0x23, 0u);
+    W(0x0C, 0u);
+    expect(ge_run_list(LIST_FB_DIRECT, 0) == 0, scenario, "list did not reach END");
+    unsigned rows = 0, past = 0;
+    for (uint32_t y = 250u; y < 272u; y++) {
+        const uint32_t left = MEM_R32(fb + (y * stride + 5u) * 4u) & 0x00FFFFFFu;
+        const uint32_t right = MEM_R32(fb + (y * stride + 9u) * 4u) & 0x00FFFFFFu;
+        if (y < 256u)
+            rows += left == (near_color & 0x00FFFFFFu) && right == (far_color & 0x00FFFFFFu) &&
+                    MEM_R16((zb + (y * stride + 5u) * 2u) ^ 0x2040u) == 0x2000u &&
+                    MEM_R16((zb + (y * stride + 9u) * 2u) ^ 0x2040u) == 0x1000u;
+        else
+            past += left == 0u && right == 0u;
+    }
+    expect(rows == 6u, scenario, "a row inside the depth buffer was not drawn and stored as tested");
+    expect(past == 16u, scenario, "a tested pixel past the depth buffer's last row was drawn");
+    expect(memcmp(beyond, past_seed, sizeof past_seed) == 0, scenario,
+           "a depth word was stored past the end of VRAM");
+    memcpy(beyond, past_before, sizeof past_before);
 }
 
 /* Immediate-mode vertices arrive as VSCX/VSCY/VSCZ/VTCS/VTCT/VTCQ/VCV/VFC/VSCV
@@ -2422,6 +2735,106 @@ static void test_ge_sprite_transform_corners(void) {
  * high, is written in place on the frame, and its wing pass draws only the left wing: canvas
  * columns 0 to WIDE_D - 1 take its colour and keep their alpha, and guest VRAM must equal what
  * Fill off leaves, beyond the sprite's 32 columns too. */
+/* The counted texture cache (SR_GPU_STATS=2; ge.c's texcache_*) against PSP-GE-TEXCACHE-001's cells, a PSP-3000's answers:
+ * a page is read, its texels are written anew, one thing or nothing is done, and it is read again in another list. A cell
+ * whose second read showed an old texel on the PSP must count one, and any other none. */
+#define TXC_TEX 0x08700000u
+#define TXC_OTHER 0x08740000u
+#define TXC_VTEX 0x04124000u
+static void txc_sprite(uint32_t u, uint32_t v, uint32_t w, uint32_t h, uint32_t y) {
+    const float f[10] = { (float)u, (float)v, 0.0f, (float)y, 0.0f, (float)(u + w), (float)(v + h), (float)w, (float)(y + h), 0.0f };
+    memcpy(SR_HOST(s_wide_vc), f, sizeof f);
+    W(0x1E, 1u); W(0x12, 0x00800183u); W(0x10, (s_wide_vc >> 8) & 0x000F0000u);
+    W(0x01, s_wide_vc & 0x00FFFFFFu); W(0x04, (6u << 16) | 2u);
+    s_wide_vc += (uint32_t)sizeof f;
+}
+static void txc_flat(uint32_t w, uint32_t h) {
+    const uint32_t at = s_wide_vc;
+    wide_vtx(0xFF00C000u, 0.0f, 0.0f);
+    wide_vtx(0xFF00C000u, (float)w, (float)h);
+    W(0x1E, 0u); W(0x12, (7u << 2) | (3u << 7) | (1u << 23)); W(0x10, (at >> 8) & 0x000F0000u);
+    W(0x01, at & 0x00FFFFFFu); W(0x04, (6u << 16) | 2u);
+}
+static void txc_bind(uint32_t at, uint32_t w, uint32_t h, uint32_t bufw, uint32_t fmt) {
+    uint32_t lw = 0, lh = 0;
+    while ((1u << lw) < w) lw++;
+    while ((1u << lh) < h) lh++;
+    W(0xA0, at & 0x00FFFFFFu); W(0xA8, ((at >> 8) & 0x000F0000u) | bufw); W(0xB8, lh << 8 | lw); W(0xC3, fmt);
+}
+static void txc_target(uint32_t at, uint32_t stride) {
+    W(0x9C, at & 0x00FFFFFFu); W(0x9D, stride); W(0xD2, 3u);
+}
+static void txc_run(void) {
+    W(0x0F, 0u); W(0x0C, 0u);
+    expect(ge_run_list(LIST_WIDE, 0) == 0, "texcache_counts", "a list did not reach END");
+    s_pc = LIST_WIDE;
+    s_wide_vc = WIDE_VERTS;
+}
+static void test_ge_texcache_counts(void) {
+    enum { BARE, FLUSH, SYNC, ADDR, OTHERS };
+    enum { STORE, DRAWN, COPIED };
+    static const struct { const char *name; uint8_t vram, how, x, kib, t8, one, cold; uint16_t w, h; uint8_t old; } cell[] = {
+        { "ram-next-bare", 0, STORE, BARE, 0, 0, 0, 0, 32, 32, 1 }, { "ram-next-flush", 0, STORE, FLUSH, 0, 0, 0, 0, 32, 32, 0 },
+        { "ram-next-sync", 0, STORE, SYNC, 0, 0, 0, 0, 32, 32, 1 }, { "ram-next-addr", 0, STORE, ADDR, 0, 0, 0, 0, 32, 32, 1 },
+        { "ram-next-o1", 0, STORE, OTHERS, 1, 0, 0, 0, 32, 32, 1 }, { "ram-next-o8", 0, STORE, OTHERS, 8, 0, 0, 0, 32, 32, 1 },
+        { "ram-next-o16", 0, STORE, OTHERS, 16, 0, 0, 0, 32, 32, 0 }, { "k1-o8", 0, STORE, OTHERS, 8, 0, 0, 0, 16, 16, 1 },
+        { "k1-o16", 0, STORE, OTHERS, 16, 0, 0, 0, 16, 16, 0 }, { "big-ram-next-bare", 0, STORE, BARE, 0, 0, 0, 0, 128, 64, 0 },
+        { "line-one", 0, STORE, BARE, 0, 0, 1, 0, 32, 32, 1 }, { "t8-next-bare", 0, STORE, BARE, 0, 1, 0, 0, 32, 32, 1 },
+        { "t8-next-flush", 0, STORE, FLUSH, 0, 1, 0, 0, 32, 32, 0 },
+        { "vram-next-bare", 1, STORE, BARE, 0, 0, 0, 0, 32, 32, 1 }, { "vram-next-flush", 1, STORE, FLUSH, 0, 0, 0, 0, 32, 32, 0 },
+        { "vram-next-o16", 1, STORE, OTHERS, 16, 0, 0, 0, 32, 32, 0 },
+        { "rtt-next-bare", 1, DRAWN, BARE, 0, 0, 0, 0, 32, 16, 1 }, { "rtt-next-flush", 1, DRAWN, FLUSH, 0, 0, 0, 0, 32, 16, 0 },
+        { "over-cold-next-bare", 1, DRAWN, BARE, 0, 0, 0, 1, 32, 16, 0 },
+        { "xfer-next-bare", 1, COPIED, BARE, 0, 0, 0, 0, 32, 16, 1 }, { "xfer-next-flush", 1, COPIED, FLUSH, 0, 0, 0, 0, 32, 16, 0 },
+    };
+    s_pc = LIST_WIDE;
+    s_wide_vc = WIDE_VERTS;
+    for (size_t i = 0; i < sizeof cell / sizeof cell[0]; i++) {
+        const uint32_t at = cell[i].vram ? TXC_VTEX : TXC_TEX, bufw = cell[i].w < 64u && cell[i].vram ? 64u : cell[i].w;
+        const uint32_t fmt = cell[i].t8 ? 5u : 3u, bytes = bufw * 64u * 4u;
+        GeTexcacheCounts a, b;
+        memset(SR_HOST(at), 0x31, bytes);
+        ge_texcache_count_enable(1);
+        W(0x13, 0u);
+        for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);
+        W(0xD3, 0u); W(0xD4, 0u); W(0xD5, (255u << 10) | 127u); W(0xC0, 0u); W(0xC2, 0u); W(0xC6, 0u); W(0xC7, 0x101u); W(0xC8, 0u);
+        W(0xC9, 0x103u); W(0xE8, 0u); W(0xE9, 0u); W(0xE7, 1u);
+        txc_target(0x04100000u, 128u);
+        txc_bind(at, cell[i].w, cell[i].h, bufw, fmt);
+        W(0xCB, 0u);
+        if (!cell[i].cold) txc_sprite(cell[i].one ? 5u : 0u, cell[i].one ? 3u : 0u, cell[i].one ? 1u : cell[i].w, cell[i].one ? 1u : cell[i].h, 0u);
+        txc_run();
+        if (cell[i].how == STORE) {
+            memset(SR_HOST(at), 0x62, bytes);
+            if (cell[i].vram) sr_gpu_vram_dirty(at, bytes);
+        } else if (cell[i].how == DRAWN) {
+            txc_target(at, 64u);
+            txc_flat(64u, 64u);
+            txc_target(0x04100000u, 128u);
+        } else {
+            W(0xB2, TXC_OTHER & 0x00FFFFF0u); W(0xB3, ((TXC_OTHER >> 8) & 0x00FF0000u) | 64u);
+            W(0xB4, at & 0x00FFFFF0u); W(0xB5, ((at >> 8) & 0x00FF0000u) | 64u);
+            W(0xEB, 0u); W(0xEC, 0u); W(0xEE, 63u | (63u << 10)); W(0xEA, 1u);
+        }
+        if (cell[i].x == FLUSH) W(0xCB, 0u);
+        if (cell[i].x == SYNC) W(0xCC, 0u);
+        if (cell[i].x == OTHERS) {
+            txc_bind(TXC_OTHER, 32u, 8u * cell[i].kib, 32u, 3u);
+            txc_sprite(0u, 0u, 32u, 8u * cell[i].kib, 128u);
+        }
+        if (cell[i].x == OTHERS || cell[i].x == ADDR) txc_bind(at, cell[i].w, cell[i].h, bufw, fmt);
+        ge_texcache_counts(&a);
+        txc_sprite(0u, 0u, cell[i].w, cell[i].h, 64u);
+        txc_run();
+        ge_texcache_counts(&b);
+        char what[96];
+        const unsigned long long old = (b.old_ram - a.old_ram) + (b.old_vram - a.old_vram);
+        snprintf(what, sizeof what, "%s: %llu PRIMs with old texels, a PSP shows %s", cell[i].name, old, cell[i].old ? "some" : "none");
+        expect(old == cell[i].old && (cell[i].vram ? b.old_ram == a.old_ram : b.old_vram == a.old_vram), "texcache_counts", what);
+    }
+    ge_texcache_count_enable(0);
+}
+
 static void test_ge_wide_rgb_clear(void) {
     const char *scenario = "wide_rgb_clear";
     const uint32_t through = (7u << 2) | (3u << 7) | (1u << 23);
@@ -2863,7 +3276,7 @@ static void test_ge_corner_routes(void) {
     static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     static const uint8_t corner[6] = { 0, 1, 2, 2, 1, 3 };
     const float left = (12.53f - 32.0f) / 32.0f, right = (52.0f - 32.0f) / 32.0f;
-    for (int patch = 0; patch < 2; patch++) {
+    for (int patch = 0; patch < 3; patch++) {        /* 2: a patch that the near plane cuts at row 16 */
         memset(SR_HOST(RSB_FB), 0, 512u * 33u * 4u);
         rsb_begin(512u, 512u, 479u);
         W(0x1C, 1u);                                 /* the near plane cuts */
@@ -2873,7 +3286,8 @@ static void test_ge_corner_routes(void) {
         if (patch) {                                 /* rows 16 to 28 */
             for (int k = 0; k < 16; k++)
                 rsb_vtx(CORNER_COLOR, k % 4 == 3 ? right : left + (right - left) * (float)(k % 4) / 3.0f,
-                        0.75f * (float)(k / 4) / 3.0f, 0.0f);
+                        patch == 1 ? 0.75f * (float)(k / 4) / 3.0f : -0.75f + 0.5f * (float)(k / 4),
+                        patch == 1 ? 0.0f : -2.0f + 2.0f * (float)(k / 4) / 3.0f);
             W(0x36, 0x0101u);                        /* one step each way */
             W(0x37, 0u);                             /* as triangles */
             W(0x01, at & 0x00FFFFFFu);
@@ -2892,7 +3306,8 @@ static void test_ge_corner_routes(void) {
             bad += ((rsb_fb(i) & 0x00FFFFFFu) != 0u) != (x >= 13u && x < 52u && y >= 16u && y < 28u);
         }
         if (bad) {
-            fprintf(stderr, "corner_routes: %s: %u pixels differ\n", patch ? "patch" : "near cut", (unsigned)bad);
+            fprintf(stderr, "corner_routes: %s: %u pixels differ\n", !patch ? "near cut" : patch == 1 ? "patch" : "cut patch",
+                    (unsigned)bad);
             expect(0, "corner_routes", "a cut triangle and a patch follow the corner rule");
         }
     }
@@ -3492,6 +3907,486 @@ static void test_ge_line_pixels(void) {
         for (int aa = 0; aa < 2; aa++) test_ge_line_pixels_mode(transform, aa);
 }
 
+/* #5674: a line that starts or ends far off the screen is drawn on it to its end. A PSP drew all 16
+ * columns of a window more than 3,700 pixels from one end of such a line and close to the other, from
+ * either direction and on a slightly sloped line too. Each case is one line and the pixels along its
+ * major axis that must be lit, inside a scissor of columns 100 to 399 where it has one; the pixels
+ * beside them stay black. */
+static void test_ge_long_lines(void) {
+    static const struct { const char *name; float x0, y0, x1, y1; int scissor, lo, hi; } cases[] = {
+        {"to-the-right", -1790.0f, 100.5f, 410.0f, 100.5f, 0, 0, 409},
+        {"to-the-left", 410.0f, 100.5f, -1790.0f, 100.5f, 0, 0, 409},
+        {"across", -2040.0f, 100.5f, 2040.0f, 100.5f, 0, 0, 511},
+        {"across-to-the-left", 2040.0f, 100.5f, -2040.0f, 100.5f, 0, 0, 511},
+        {"sloped", -2040.0f, 60.25f, 480.0f, 110.75f, 0, 0, 479},
+        {"down", 200.5f, -2040.0f, 200.5f, 250.0f, 0, 0, 249},
+        {"up", 200.5f, 2040.0f, 200.5f, 20.25f, 0, 21, 271},   /* ends before it leaves pixel 20's diamond (#3340) */
+        {"scissor", -2040.0f, 100.5f, 2040.0f, 100.5f, 1, 100, 399},
+        {"off-screen", -2040.0f, 100.5f, -3.0f, 100.5f, 0, 0, -1},
+    };
+    for (int transform = 0; transform < 2; transform++) {
+        s_aal_transform = transform;
+        for (int aa = 0; aa < 2; aa++) {
+            for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+                char name[64];
+                snprintf(name, sizeof name, "long_line[%s-%s%s]", cases[k].name, transform ? "transform" : "through",
+                         aa ? "-aa" : "");
+                const int xmajor = fabsf(cases[k].x1 - cases[k].x0) > fabsf(cases[k].y1 - cases[k].y0);
+                const int n = xmajor ? 512 : 272;
+                aal_fill(aal_black, 272);
+                aal_begin(aa);
+                if (cases[k].scissor) { W(0xD4, 100u); W(0xD5, (271u << 10) | 399u); }
+                aal_line(0xFFFFFFFFu, cases[k].x0, cases[k].y0, cases[k].x1, cases[k].y1);
+                aal_end(name);
+                for (int p = 0; p < n; p++) {
+                    int lit = 0;
+                    for (int q = 0; q < (xmajor ? 272 : 512); q++)
+                        lit += (xmajor ? aal_px(p, q) : aal_px(q, p)) != 0u;
+                    const int want = p >= cases[k].lo && p <= cases[k].hi;
+                    if (lit != want) {
+                        fprintf(stderr, "%s: %s %d has %d pixels, want %d\n", name, xmajor ? "column" : "row", p, lit,
+                                want);
+                        expect(0, name, "a long line is not drawn to its end");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    s_aal_transform = 0;
+}
+
+/* The current list's vertices from `at` as PRIMs: `n` of them, the first command with `first` and each
+ * later one, of type 7, with up to `step`. VADDR is set once, or for every command with `resend`. */
+static void prim_split(uint32_t type, uint32_t at, uint32_t n, uint32_t first, uint32_t step, int resend) {
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (type << 16) | first);
+    for (uint32_t done = first; done < n;) {
+        const uint32_t k = n - done < step ? n - done : step;
+        if (resend) W(0x01, (at + done * 24u) & 0x00FFFFFFu);
+        W(0x04, (7u << 16) | k);
+        done += k;
+    }
+}
+
+/* #5672: a PRIM of type 7 that has nothing it can go on with draws nothing, and still uses up its
+ * vertices: before any PRIM of the run (so this runs first), and in through mode after a transform-mode
+ * vertex outside the GE's drawing space, which has no place on the screen. Neither is measured. */
+static void test_ge_prim_continue_nothing(int first) {
+    const char *name = first ? "prim_continue[no-primitive]" : "prim_continue[no-place]";
+    s_aal_transform = !first;
+    aal_fill(aal_black, 272);
+    aal_begin(0);
+    const uint32_t at = s_wide_vc;
+    if (!first) aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, -3000.0f, 50.0f);
+    for (int i = 0; i < 4; i++) aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 100.0f + 40.0f * (float)(i & 1), 50.0f + 40.0f * (float)(i >> 1));
+    W(0x01, at & 0x00FFFFFFu);
+    uint32_t used = 4u;
+    if (!first) {
+        W(0x04, (4u << 16) | 1u);
+        W(0x12, AAL_VT | (1u << 23));
+        used = 5u;
+    }
+    W(0x04, (7u << 16) | 4u);
+    aal_end(name);
+    s_aal_transform = 0;
+    int lit = 0;
+    for (int y = 0; y < 272; y++)
+        for (int x = 0; x < 512; x++) lit += aal_px(x, y) != 0u;
+    expect(lit == 0, name, "a type 7 with nothing to go on with drew something");
+    expect(ge_state_ptr()->vaddr == at + used * 24u, name, "its vertices were not used up");
+}
+
+/* A first vertex whose index or bytes lie outside guest memory leaves nothing to go on with. */
+static void test_ge_prim_continue_outside(void) {
+    for (int indexed = 0; indexed < 2; indexed++) {
+        const char *name = indexed ? "prim_continue[index-outside]" : "prim_continue[vertex-outside]";
+        aal_fill(aal_black, 272);
+        aal_begin(0);
+        const uint32_t at = s_wide_vc;
+        aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 140.0f, 50.0f);
+        aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 100.0f, 90.0f);
+        W(0x01, at & 0x00FFFFFFu);
+        if (indexed) {
+            W(0x12, AAL_VT | (2u << 11) | (1u << 23));
+            W(0x10, 0x0C0000u); W(0x02, 0u);                          /* the first byte past main RAM */
+        } else {
+            W(0x10, 0x0B0000u); W(0x01, 0xFFFFF8u);                   /* its last 8 bytes */
+        }
+        W(0x04, (3u << 16) | 1u);
+        W(0x12, AAL_VT | (1u << 23));
+        W(0x10, 0x080000u); W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (7u << 16) | 2u);
+        aal_end(name);
+        int lit = 0;
+        for (int y = 0; y < 272; y++)
+            for (int x = 0; x < 512; x++) lit += aal_px(x, y) != 0u;
+        expect(lit == 0, name, "a type 7 went on with a vertex outside guest memory");
+    }
+}
+
+/* #5672: a PRIM of type 7 goes on with the primitive before it. First the draws of a PSP recording
+ * (pspautotests gpu/primitives/continue): the corners of a 40x40 square, one in the first command and the
+ * rest in the second. `lit` is how many pixels the recording shows, and `on` and `off` a pixel of the
+ * square it shows lit and one it shows black. Then every type cut into commands in several ways, through
+ * and transform mode, with and without indices, each kind of triangle culled both ways: the picture must
+ * be the one PRIM's. */
+static void test_ge_prim_continue(void) {
+    static const struct { const char *name; uint32_t type, n; int resend, lit, on[2], off[2]; } cases[] = {
+        {"points", 0u, 4u, 1, 4, {0, 0}, {39, 0}},
+        {"lines", 1u, 4u, 1, 80, {39, 0}, {39, 20}},
+        {"line-strip", 2u, 4u, 1, 120, {20, 0}, {0, 20}},
+        {"triangles", 3u, 4u, 1, 820, {20, 20}, {10, 30}},
+        {"strip", 4u, 4u, 1, 1220, {10, 30}, {0, 20}},
+        {"fan", 5u, 4u, 1, 1600, {0, 20}, {-1, 0}},
+        {"sprite", 6u, 2u, 1, 1600, {10, 30}, {-1, 0}},
+        {"fan-one-address", 5u, 4u, 0, 1600, {0, 20}, {-1, 0}},
+    };
+    static const float corner[4][2] = { {0.0f, 0.0f}, {40.0f, 0.0f}, {40.0f, 40.0f}, {0.0f, 40.0f} };
+    char name[96];
+    for (int transform = 0; transform < 2; transform++) {
+        s_aal_transform = transform;
+        for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+            snprintf(name, sizeof name, "prim_continue[%s-%s]", cases[k].name, transform ? "transform" : "through");
+            aal_fill(aal_black, 272);
+            aal_begin(0);
+            const uint32_t at = s_wide_vc;
+            for (uint32_t i = 0; i < cases[k].n; i++) {
+                const float *c = corner[cases[k].type == 6u ? 2u * i : i];
+                aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 100.0f + c[0], 50.0f + c[1]);
+            }
+            prim_split(cases[k].type, at, cases[k].n, 1u, 3u, cases[k].resend);
+            aal_end(name);
+            int lit = 0;
+            for (int y = 0; y < 272; y++)
+                for (int x = 0; x < 512; x++) lit += aal_px(x, y) != 0u;
+            if (lit != cases[k].lit || !aal_px(100 + cases[k].on[0], 50 + cases[k].on[1]) ||
+                aal_px(100 + cases[k].off[0], 50 + cases[k].off[1])) {
+                fprintf(stderr, "%s: %d pixels, recorded %d\n", name, lit, cases[k].lit);
+                expect(0, name, "the continued primitive is not the recorded one");
+            }
+        }
+
+        static uint32_t whole[96][160];
+        static const uint32_t cuts[][2] = { {1u, 1u}, {2u, 1u}, {3u, 2u}, {4u, 3u}, {5u, 9u}, {0u, 4u} };
+        for (uint32_t type = 0; type < 7u; type++)
+            for (uint32_t cull = 0; cull < 3u; cull++)              /* off, and each front face */
+                for (int indexed = 0; indexed < 2; indexed++) {
+                    unsigned drawn = 0;
+                    for (size_t cut = 0; cut < 1u + sizeof cuts / sizeof cuts[0]; cut++) {
+                        snprintf(name, sizeof name, "prim_continue[type-%u-cull-%u-%s-%s-cut-%u]", type, cull,
+                                 indexed ? "indexed" : "plain", transform ? "transform" : "through", (unsigned)cut);
+                        aal_fill(aal_black, 272);
+                        aal_begin(0);
+                        W(0x1D, cull ? 1u : 0u);
+                        W(0x9B, cull == 2u ? 1u : 0u);
+                        const uint32_t at = s_wide_vc;
+                        for (uint32_t i = 0; i < 12u; i++) {        /* a zigzag, or a turn around the hub */
+                            const float a = 0.5f * (float)i;
+                            const float x = type == 5u && i ? 70.0f + 40.0f * cosf(a) : 10.0f + 10.0f * (float)i;
+                            const float y = type == 5u && i ? 45.0f + 40.0f * sinf(a) : i & 1u ? 80.0f : 10.0f + 2.0f * (float)i;
+                            aal_vtx(0xFF000000u | (i * 20u) << 8 | (255u - i * 20u), 0.0f, 0.0f, x, y);
+                            const uint8_t index = (uint8_t)i;
+                            memcpy(SR_HOST(AAL_NARROW + i), &index, 1);
+                        }
+                        if (indexed) {
+                            W(0x12, (AAL_VT | (1u << 11)) | (transform ? 0u : 1u << 23));
+                            W(0x02, AAL_NARROW & 0x00FFFFFFu);
+                            W(0x10, (AAL_NARROW >> 8) & 0x0F0000u);
+                            W(0x02, AAL_NARROW & 0x00FFFFFFu);
+                            W(0x10, 0x080000u);
+                        }
+                        const uint32_t n = 12u;
+                        /* An indexed command moves IADDR alone, so VADDR is set once. */
+                        if (cut == 0) prim_split(type, at, n, n, 1u, 0);
+                        else prim_split(type, at, n, cuts[cut - 1][0], cuts[cut - 1][1], 0);
+                        aal_end(name);
+                        for (int y = 0; y < 96; y++)
+                            for (int x = 0; x < 160; x++) {
+                                if (cut == 0) {
+                                    whole[y][x] = aal_px(x, y);
+                                    drawn += whole[y][x] != 0u;
+                                } else if (aal_px(x, y) != whole[y][x]) {
+                                    fprintf(stderr, "%s: pixel (%d,%d) reads %06x, in one PRIM %06x\n", name, x, y,
+                                            aal_px(x, y), whole[y][x]);
+                                    expect(0, name, "a primitive cut into commands is not the one PRIM's");
+                                    y = 96;
+                                    break;
+                                }
+                            }
+                    }
+                    /* A zigzag strip faces one way, so one of the culled pictures may be empty. */
+                    if (!cull) expect(drawn >= 6u, name, "vacuous: the PRIM draws nothing");
+                }
+    }
+    s_aal_transform = 0;
+}
+
+/* #5776: what lies between a primitive and the type 7 that goes on with it. On a PSP-3000 the vertices
+ * before the change stay as they were transformed and the new ones follow it. Each row draws a primitive
+ * in two commands with one change between them, for a strip, a fan, a line strip, a sprite and a triangle
+ * whose vertices are split, and holds the picture to one PRIM whose new vertices are already where (and
+ * what) the change makes them. The last two rows are not measured by themselves: the kept vertices of a
+ * triangle the near plane cuts stay in place too. */
+enum { PCS_WORLD, PCS_VIEW, PCS_CENTRE, PCS_OFFSET, PCS_TEXSCALE, PCS_FORMAT, PCS_SMOOTH, PCS_TO_THROUGH,
+       PCS_TO_TRANSFORM, PCS_LIST_END, PCS_CENTRE_CUT, PCS_TO_TRANSFORM_CUT, PCS_CASES };
+
+static void pcs_change(int kind) {
+    static const float moved[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 16, 0, 0 };
+    switch (kind) {
+        case PCS_WORLD:      matrix(0x3A, 0x3B, moved, 12); break;
+        case PCS_VIEW:       matrix(0x3C, 0x3D, moved, 12); break;
+        case PCS_CENTRE:
+        case PCS_CENTRE_CUT: W(0x45, f24(2064.0f)); break;
+        case PCS_OFFSET:     W(0x4C, 2032u << 4); break;
+        case PCS_TEXSCALE:   W(0x48, f24(0.5f)); W(0x49, f24(0.5f)); break;
+        case PCS_FORMAT:     W(0x12, 3u | (4u << 2) | (3u << 7)); break;
+        case PCS_SMOOTH:     W(0x50, 1u); break;
+        case PCS_TO_THROUGH: W(0x12, AAL_VT | (1u << 23)); break;
+        case PCS_TO_TRANSFORM:
+        case PCS_TO_TRANSFORM_CUT: W(0x12, AAL_VT); break;
+        default: break;
+    }
+}
+
+/* A line strip that a type 7 goes on with starts where the first PRIM's last line ended, on the grid a PSP puts
+ * that end on (project_line_cvtx, #5777), also when the vertex lies between two pixels: the picture is the
+ * one of a single PRIM. MUTANT: keep the vertex where project_cvtx puts it -- lines differ. */
+static void test_ge_prim_continue_between_pixels(void) {
+    static uint32_t whole[96][240];
+    unsigned differ = 0, drawn = 0;
+    s_aal_transform = 1;
+    for (int k = 0; k < 40; k++)
+        for (int split = 0; split < 2; split++) {
+            aal_fill(aal_black, 96);
+            aal_begin(0);
+            const uint32_t at = s_wide_vc;
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 12.0f, 20.0f);
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 60.0f + 0.043f * (float)k, 30.0f + 0.11f * (float)k);
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 230.0f, 33.0f + 0.13f * (float)k);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (2u << 16) | (split ? 2u : 3u));
+            if (split) W(0x04, (7u << 16) | 1u);
+            aal_end("prim_continue[between-pixels]");
+            for (int y = 0; y < 96; y++)
+                for (int x = 0; x < 240; x++) {
+                    if (!split) { whole[y][x] = aal_px(x, y); drawn += whole[y][x] != 0u; }
+                    else differ += aal_px(x, y) != whole[y][x];
+                }
+        }
+    s_aal_transform = 0;
+    if (differ) fprintf(stderr, "prim_continue[between-pixels]: %u pixels differ\n", differ);
+    expect(drawn > 8000u && differ == 0u, "prim_continue[between-pixels]",
+           "a continued line does not start where the line before it ended");
+}
+
+/* A vertex with a projected coordinate (texture map mode 1, #5673) that a type 7 goes on with in through mode takes
+ * the texel it showed: s and t over its q. The picture is that of one through-mode PRIM with those texels. What a PSP
+ * does there is not measured: it is this renderer's choice, kept by this test. */
+static void test_ge_prim_continue_projected(void) {
+    static const float tgen[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0.5f };   /* s = u, t = v, q = 1/2 */
+    static const float pos[3][2] = { { 10.0f, 5.0f }, { 150.0f, 8.0f }, { 30.0f, 90.0f } };
+    static const float texel[3][2] = { { 200.0f, 60.0f }, { 20.0f, 300.0f }, { 400.0f, 130.0f } };
+    static uint32_t whole[96][160];
+    unsigned differ = 0, drawn = 0;
+    aal_textures();
+    for (int split = 0; split < 2; split++) {
+        aal_fill(aal_black, 96);
+        s_aal_transform = split;
+        aal_begin(0);
+        aal_texture(AAL_COORD, 9u, 9u, 0u, 0x003u);
+        W(0xC0, 1u | (1u << 8));
+        matrix(0x40, 0x41, tgen, 12);
+        const uint32_t at = s_wide_vc;
+        for (int i = 0; i < 3; i++) {
+            const float over = split && !i ? 0.5f / 512.0f : 1.0f;        /* the kept one: normalized, times q */
+            aal_vtx(0xFFFFFFFFu, texel[i][0] * over, texel[i][1] * over, pos[i][0], pos[i][1]);
+        }
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (3u << 16) | (split ? 1u : 3u));
+        if (split) { W(0x12, AAL_VT | (1u << 23)); W(0x04, (7u << 16) | 2u); }
+        W(0xC0, 0u);
+        aal_end("prim_continue[projected-to-through]");
+        for (int y = 0; y < 96; y++)
+            for (int x = 0; x < 160; x++) {
+                if (!split) { whole[y][x] = aal_px(x, y); drawn += whole[y][x] != 0u; }
+                else differ += aal_px(x, y) != whole[y][x];
+            }
+    }
+    s_aal_transform = 0;
+    if (differ) fprintf(stderr, "prim_continue[projected-to-through]: %u of %u pixels differ\n", differ, drawn);
+    expect(drawn > 4000u && differ == 0u, "prim_continue[projected-to-through]",
+           "a kept projected vertex does not take the texel it showed");
+}
+
+static void test_ge_prim_continue_state(void) {
+    static const char *const names[PCS_CASES] = {
+        "world", "view", "viewport-centre", "offset", "texture-scale", "vertex-format", "flat-to-smooth",
+        "to-through", "to-transform", "list-end", "viewport-centre-cut", "to-transform-cut",
+    };
+    static const struct { const char *name; uint32_t type; int n, first; } prims[] = {
+        {"strip", 4u, 6, 4}, {"fan", 5u, 6, 4}, {"line-strip", 2u, 4, 2}, {"sprite", 6u, 2, 1}, {"triangles", 3u, 6, 4},
+        {"strip-of-1", 4u, 6, 1},
+    };
+    static const uint32_t colours[6] = { 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u, 0xFF00FFFFu, 0xFFFF00FFu, 0xFFFFFF00u };
+    static const uint16_t colours565[6] = { 0x001Fu, 0x07E0u, 0xF800u, 0x07FFu, 0xF81Fu, 0xFFE0u };
+    static uint32_t whole[96][160];
+    aal_textures();
+    s_aal_transform = 1;
+    for (int kind = 0; kind < PCS_CASES; kind++)
+        for (size_t k = 0; k < sizeof prims / sizeof prims[0]; k++) {
+            const int n = prims[k].n, first = prims[k].first;
+            const int cut = kind == PCS_CENTRE_CUT || kind == PCS_TO_TRANSFORM_CUT;
+            const int from_through = kind == PCS_TO_TRANSFORM || kind == PCS_TO_TRANSFORM_CUT;
+            if (cut && prims[k].type == 6u) continue;                 /* a sprite is dropped whole */
+            char name[96];
+            snprintf(name, sizeof name, "prim_continue[%s-after-%s]", prims[k].name, names[kind]);
+            unsigned drawn = 0;
+            for (int split = 0; split < 2; split++) {
+                aal_fill(aal_black, 96);
+                aal_begin(0);
+                if (kind == PCS_TEXSCALE) {
+                    aal_texture(AAL_COORD, 9u, 9u, 0u, 0x003u);
+                    W(0x48, f24(1.0f)); W(0x49, f24(1.0f));
+                }
+                if (kind == PCS_SMOOTH) W(0x50, 0u);
+                if (split && from_through) W(0x12, AAL_VT | (1u << 23));
+                const uint32_t at = s_wide_vc;
+                for (int i = 0; i < n; i++) {
+                    const int late = i >= first;
+                    const int moves = kind <= PCS_OFFSET || kind == PCS_CENTRE_CUT;
+                    const float shift = !split && late && moves ? 16.0f : 0.0f;
+                    const float x = prims[k].type == 5u && i ? 70.0f + 40.0f * cosf(0.9f * (float)i) : 20.0f + 14.0f * (float)i;
+                    const float y = prims[k].type == 5u && i ? 45.0f + 40.0f * sinf(0.9f * (float)i) : i & 1 ? 80.0f : 10.0f + 3.0f * (float)i;
+                    const float uv = split && late && kind == PCS_TEXSCALE ? 2.0f : 1.0f;
+                    const uint32_t v = s_wide_vc;
+                    aal_vtx(colours[i], uv * (float)i / 16.0f, uv * (float)(i + 1) / 32.0f, x + shift, y);
+                    if (cut && late) { const float z = -2.0f; memcpy(SR_HOST(v + 20u), &z, 4); }
+                    if (split && late && kind == PCS_FORMAT) memcpy(SR_HOST(v + 8u), &colours565[i], 2);
+                }
+                if (!split) {
+                    W(0x01, at & 0x00FFFFFFu);
+                    W(0x04, (prims[k].type << 16) | (uint32_t)n);
+                } else {
+                    W(0x01, at & 0x00FFFFFFu);
+                    W(0x04, (prims[k].type << 16) | (uint32_t)first);
+                    if (kind == PCS_LIST_END) {                       /* and its vertices are gone by then */
+                        W(0x0F, 0u); W(0x0C, 0u);
+                        expect(ge_run_list(LIST_WIDE, 0) == 0, name, "the first list did not reach END");
+                        memset(SR_HOST(at), 0, (size_t)first * 24u);
+                        s_pc = LIST_WIDE;
+                    } else {
+                        pcs_change(kind);
+                    }
+                    W(0x04, (7u << 16) | (uint32_t)(n - first));
+                }
+                aal_end(name);
+                for (int y = 0; y < 96; y++)
+                    for (int x = 0; x < 160; x++) {
+                        if (!split) {
+                            whole[y][x] = aal_px(x, y);
+                            drawn += whole[y][x] != 0u;
+                        } else if (aal_px(x, y) != whole[y][x]) {
+                            fprintf(stderr, "%s: pixel (%d,%d) reads %06x, want %06x\n", name, x, y, aal_px(x, y),
+                                    whole[y][x]);
+                            expect(0, name, "the earlier vertices did not stay as they were transformed");
+                            y = 96;
+                            break;
+                        }
+                    }
+            }
+            expect(drawn >= 20u, name, "vacuous: the PRIM draws nothing");
+        }
+    s_aal_transform = 0;
+}
+
+/* A primitive the backend's GPU T&L drew leaves its last vertices too, and the type 7 after it does not
+ * go to the GPU T&L, which knows only the command's own vertices. */
+static unsigned s_pct_tnl, s_pct_tris;
+static GeVtx s_pct_tri[4][3];
+static int pct_hook_tnl(const GeTnlPrim *p) { (void)p; s_pct_tnl++; return 1; }
+static int pct_hook_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
+    (void)persp;
+    if (s_pct_tris < 4u) { s_pct_tri[s_pct_tris][0] = *a; s_pct_tri[s_pct_tris][1] = *b; s_pct_tri[s_pct_tris][2] = *c; }
+    s_pct_tris++;
+    return 1;
+}
+
+static void test_ge_prim_continue_tnl(void) {
+    const char *name = "prim_continue[gpu-transform]";
+    const int was_on = ge_tnl_enabled();
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.tri = pct_hook_tri; hooks.sprite = hook_sprite; hooks.line = hook_line; hooks.point = hook_point;
+    hooks.flush = hook_flush; hooks.vram_dirty = hook_vram_dirty; hooks.tnl_prim = pct_hook_tnl;
+    s_pct_tnl = s_pct_tris = 0;
+    s_aal_transform = 1;
+    aal_begin(0);
+    const uint32_t at = s_wide_vc;
+    for (int i = 0; i < 7; i++) aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 20.0f + 10.0f * (float)i, i & 1 ? 80.0f : 10.0f);
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (4u << 16) | 4u);
+    pcs_change(PCS_WORLD);
+    W(0x47, f24(100.0f));                                         /* the viewport's depth centre */
+    W(0x04, (7u << 16) | 3u);
+    ge_tnl_set_enabled(1);
+    ge_set_gpu_hooks(&hooks);
+    aal_end(name);
+    ge_set_gpu_hooks(NULL);
+    ge_tnl_set_enabled(was_on);
+    s_aal_transform = 0;
+    if (s_pct_tnl != 1u || s_pct_tris != 3u) {
+        fprintf(stderr, "%s: %u GPU T&L primitives and %u triangles, want 1 and 3\n", name, s_pct_tnl, s_pct_tris);
+        expect(0, name, "the type 7 did not take the CPU transform");
+        return;
+    }
+    const GeVtx *t = s_pct_tri[0];
+    expect(t[0].x == 40.0f && t[1].x == 50.0f && t[2].x == 76.0f &&
+           t[0].z == 0.0f && t[1].z == 0.0f && t[2].z == 100.0f, name, "the kept vertices are not where they were drawn");
+}
+
+/* #5668: which way a sprite's texture lies, by the corners its two vertices name. Texels 1 to 4 are a
+ * 2x2 picture, row by row; each row below is one 2x2 sprite from its first vertex, texel (0, 0), to its
+ * second, texel (2, 2), as a PSP drew it (pspautotests gpu/textures/rotate.expected, the same in through
+ * and transform mode): from the top right or the bottom left corner the picture is turned by 90 degrees. */
+static void test_ge_sprite_corner_orders(void) {
+    static const struct { const char *name; float x0, y0, x1, y1; uint32_t want[4]; } cases[] = {
+        {"top-left", 0.0f, 0.0f, 2.0f, 2.0f, {0x0100FFu, 0x02FF00u, 0x03FF00u, 0x0400FFu}},
+        {"top-right", 2.0f, 0.0f, 0.0f, 2.0f, {0x03FF00u, 0x0100FFu, 0x0400FFu, 0x02FF00u}},
+        {"bottom-left", 0.0f, 2.0f, 2.0f, 0.0f, {0x02FF00u, 0x0400FFu, 0x0100FFu, 0x03FF00u}},
+        {"bottom-right", 2.0f, 2.0f, 0.0f, 0.0f, {0x0400FFu, 0x03FF00u, 0x02FF00u, 0x0100FFu}},
+    };
+    static const uint32_t tex[16] = { 0x0100FFu, 0x02FF00u, 0u, 0u, 0x03FF00u, 0x0400FFu };
+    memcpy(SR_HOST(AAL_WHITE), tex, sizeof tex);
+    for (int transform = 0; transform < 2; transform++) {
+        s_aal_transform = transform;
+        const float uv = transform ? 0.5f : 2.0f;                     /* TEXSCALE 1 over a 4x4 texture */
+        for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+            char name[64];
+            snprintf(name, sizeof name, "sprite_corners[%s-%s]", cases[k].name, transform ? "transform" : "through");
+            aal_fill(aal_black, 32);
+            aal_begin(0);
+            aal_texture(AAL_WHITE, 2u, 2u, 0u, 0x003u);
+            const uint32_t at = s_wide_vc;
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 20.0f + cases[k].x0, 10.0f + cases[k].y0);
+            aal_vtx(0xFFFFFFFFu, uv, uv, 20.0f + cases[k].x1, 10.0f + cases[k].y1);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (6u << 16) | 2u);
+            aal_end(name);
+            for (int i = 0; i < 4; i++) {
+                const uint32_t got = aal_px(20 + (i & 1), 10 + (i >> 1)) & 0x00FFFFFFu;
+                if (got != cases[k].want[i]) {
+                    fprintf(stderr, "%s: pixel (%d,%d) reads %06x, recorded %06x\n", name, i & 1, i >> 1, got,
+                            cases[k].want[i]);
+                    expect(0, name, "the texture does not lie as a PSP lays it");
+                    break;
+                }
+            }
+        }
+    }
+    s_aal_transform = 0;
+}
+
 static void test_ge_aa_lines(void) {
     ge_wide_set_wing(0);
     aal_textures();
@@ -3731,8 +4626,8 @@ static void test_ge_aa_lines(void) {
     aal_end("aa_line[alpha-flat-shading]");
     aal_check_steep_alpha_msg("aa_line[alpha-flat-shading]", -1, "a coverage alpha is not the rule's");
 
-    /* ge.c's own choices where the measurement is silent (see line_aa_alpha, line_aa_grid and
-     * line_aa_dist in ge.c), held so that a change to one is made on purpose, not by accident:
+    /* ge.c's own choices where the measurement is silent (see ge_line_aa_alpha,
+     * ge_line_aa_grid and ge_line_aa_dist in ge_shared.h), held so that a change to one is made on purpose, not by accident:
      * none of these values is a PSP measurement. */
     /* the alpha's last unit rounds to the nearest: (100, 50) to (103, 51) puts the centres of
      * (100, 50) and (102, 50) a third of a pixel off the line, 128 - 256/3 = 42.67 -> 43 */
@@ -3925,15 +4820,19 @@ static void expect_full_coverage(const char *scenario, const GeCpuProfileStats *
            scenario, "rejects and a skipped sprite-corner decode");
     /* The vertex cache serves the scene's repeated triangle vertices: the fan's shared first
      * vertex and the indexed strip's repeated index 0, plus, without the strip cache, every
-     * strip vertex after the first triangle (see build_lists). */
-    expect(s->primitive_profile_vertex_cache_hits == (!vertex_cache ? 0u : strip_cache ? 5u : 15u),
+     * strip vertex after the first triangle (see build_lists). Of the strip a type 7 goes on with,
+     * those are the 3 repeats among the command's own 3 vertices: the 2 kept from the command before
+     * are not read again. */
+    expect(s->primitive_profile_vertex_cache_hits == (!vertex_cache ? 0u : strip_cache ? 5u : 18u),
            scenario, "vertex cache hits are the scene's repeated triangle vertices");
+    /* Without the strip cache every reference decodes a vertex, except the 5 references to vertices that
+     * an earlier command left for a type 7: 3 in the strip, 1 in the line strip, 1 in the sprite. */
     expect(strip_cache ? (s->primitive_profile_strip_cache_commands > 0 &&
                           s->strip_vertices_reused > 0 &&
                           s->primitive_profile_vertex_references > s->primitive_profile_vertices)
                        : (s->primitive_profile_strip_cache_commands == 0 &&
                           s->strip_vertices_reused == 0 &&
-                          s->primitive_profile_vertex_references == s->primitive_profile_vertices),
+                          s->primitive_profile_vertex_references == s->primitive_profile_vertices + 5u),
            scenario, "strip-cache population matches the cache switch");
     for (unsigned i = 0; i < GE_PRIM_PROFILE_PHASE_COUNT; i++)
         expect(s->primitive_profile_phase[i].calls > 0 && s->primitive_profile_eligible[i] > 0,
@@ -5032,6 +5931,67 @@ static void test_ge_bounding_box_recordings(void) {
            (unsigned)(sizeof boxes / sizeof boxes[0]));
 }
 
+/* #5690: BOUNDINGBOX uses up its vertices as a draw does. Each row is one box and how far a PSP moved
+ * VADDR and IADDR over it (pspautotests gpu/bounding/vertexaddr.expected); then a box and a sprite
+ * share one vertex array with VADDR set once, and the sprite is drawn from the vertices after the
+ * box's. */
+static void test_ge_bounding_box_advance(void) {
+    static const struct { const char *name; uint32_t vtype; uint32_t count, vertices, indices; } cases[] = {
+        {"float", 3u << 7, 1u, 12u, 0u},
+        {"s16", 2u << 7, 1u, 6u, 0u},
+        {"s8", 1u << 7, 1u, 3u, 0u},
+        {"through", (3u << 7) | (1u << 23), 1u, 12u, 0u},
+        {"normal-texcoord-s8", (1u << 7) | (1u << 5) | 1u, 1u, 8u, 0u},
+        {"weights-8", 3u | (7u << 2) | (3u << 5) | (3u << 7) | (3u << 9) | (7u << 14), 1u, 68u, 0u},
+        {"morphs-8", 3u | (7u << 2) | (3u << 5) | (3u << 7) | (3u << 9) | (7u << 18), 1u, 320u, 0u},
+        {"weights-and-morphs", 3u | (7u << 2) | (3u << 5) | (3u << 7) | (3u << 9) | (7u << 14) | (7u << 18), 1u,
+         544u, 0u},
+        {"index16", (3u << 7) | (2u << 11), 64u, 0u, 128u},
+        {"index8", (3u << 7) | (1u << 11), 64u, 0u, 64u},
+        {"index32", (3u << 7) | (3u << 11), 64u, 0u, 256u},
+    };
+    memset(SR_HOST(BBOX_VERTS), 0, 0x400u);
+    memset(SR_HOST(BBOX_INDICES), 0, 0x100u);
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        char name[64];
+        snprintf(name, sizeof name, "bbox_advance[%s]", cases[k].name);
+        s_pc = LIST_BBOX;
+        emit_setup();
+        W(0x12, cases[k].vtype);
+        W(0x01, BBOX_VERTS & 0xFFFFFFu);
+        W(0x02, BBOX_INDICES & 0xFFFFFFu);
+        W(0x07, cases[k].count);
+        W(0x0F, 0); W(0x0C, 0);
+        run_list(LIST_BBOX, name);
+        const GeState *g = ge_state_ptr();
+        if (g->vaddr != BBOX_VERTS + cases[k].vertices || g->iaddr != BBOX_INDICES + cases[k].indices) {
+            fprintf(stderr, "%s: VADDR moved by %d and IADDR by %d, recorded %u and %u\n", name,
+                    (int)(g->vaddr - BBOX_VERTS), (int)(g->iaddr - BBOX_INDICES), cases[k].vertices, cases[k].indices);
+            expect(0, name, "BOUNDINGBOX did not use up its vertices as a PSP does");
+        }
+    }
+
+    uint32_t v = depth_test_vertex(BBOX_SPRITES, 10u, 10u, 0u, BBOX_RED);   /* the box */
+    v = depth_test_vertex(v, 14u, 14u, 0u, BBOX_RED);
+    v = depth_test_vertex(v, 30u, 10u, 0u, BBOX_GREEN);                     /* the object */
+    (void)depth_test_vertex(v, 34u, 14u, 0u, BBOX_GREEN);
+    MEM_W32(bbox_px(BBOX_FB_A, 11u, 11u), BBOX_SENTINEL);
+    MEM_W32(bbox_px(BBOX_FB_A, 31u, 11u), BBOX_SENTINEL);
+    s_pc = LIST_BBOX;
+    emit_setup();
+    W(0x9C, BBOX_FB_A & 0xFFFFFFu); W(0x9D, 512u); W(0xD2, 3u);
+    W(0x21, 0); W(0x22, 0); W(0x24, 0); W(0x27, 0); W(0x28, 0); W(0xD3, 0); W(0xE8, 0); W(0xE9, 0);
+    W(0x12, BBOX_THROUGH16);
+    W(0x01, BBOX_SPRITES & 0xFFFFFFu);
+    W(0x07, 2u);
+    W(0x04, (6u << 16) | 2u);
+    W(0x0F, 0); W(0x0C, 0);
+    run_list(LIST_BBOX, "bbox_advance[draw]");
+    expect(MEM_R32(bbox_px(BBOX_FB_A, 31u, 11u)) == BBOX_GREEN &&
+           MEM_R32(bbox_px(BBOX_FB_A, 11u, 11u)) == BBOX_SENTINEL, "bbox_advance[draw]",
+           "the draw after a box did not go on after the box's vertices");
+}
+
 /* ---- Render-state motion tap (#2081) on the production GE object ----
  *
  * One list on a display framebuffer with depth: a clear sprite, a triangle strip skinned by two
@@ -6028,7 +6988,8 @@ static void vc_state(void) {
     static const float perspective[16] = {
         1, 0, 0, 0,  0, 1, 0, 0,  0, 0, -101.0f / 99.0f, -1,  0, 0, -200.0f / 99.0f, 0,
     };
-    static const float tgen[12] = { 0.31f, 0.05f, 0, -0.04f, 0.27f, 0, 0.11f, 0.09f, 1, 0.5f, 0.25f, 0 };
+    /* q = -z, above 0 for the vertices drawn: below it every pixel shows one texel (#5673). */
+    static const float tgen[12] = { 0.31f, 0.05f, 0, -0.04f, 0.27f, 0, 0.11f, 0.09f, -1, 0.5f, 0.25f, 0 };
     static const float bones[24] = {
         1, 0, 0,  0, 1, 0,  0, 0, 1,  0, 0, 0,
         0.9f, 0.2f, 0,  -0.2f, 0.9f, 0,  0, 0, 1,  0.1f, -0.05f, 0.2f,
@@ -6413,7 +7374,7 @@ static void vc_change_bones(void) {
     matrix(0x2A, 0x2B, bones, 24);
 }
 static void vc_change_texgen(void) {
-    static const float tgen[12] = { -0.2f, 0.4f, 0, 0.3f, 0.1f, 0, 0.05f, -0.2f, 1, 0.1f, 0.6f, 0 };
+    static const float tgen[12] = { -0.2f, 0.4f, 0, 0.3f, 0.1f, 0, 0.05f, -0.2f, -1, 0.1f, 0.6f, 0 };
     matrix(0x40, 0x41, tgen, 12);
 }
 static void vc_change_viewport(void) { W(0x42, f24(48.0f)); W(0x43, f24(-52.0f)); }
@@ -7180,8 +8141,11 @@ int main(int argc, char **argv) {
         return 2;
     }
     g_mem = arena + 0x08000000u;
+    test_ge_prim_continue_nothing(1);
     test_vram_mirror_cpu_stores();
     test_ge_zbuf_span_bounds_cache();
+    test_ge_projected_texture();
+    test_ge_texture_declared_size();
     test_ge_texture_mip_levels();
     test_ge_mip_use_trace_routes();
     test_ge_matrix_cursors();
@@ -7191,6 +8155,7 @@ int main(int argc, char **argv) {
     test_ge_wide_strips();
     test_ge_sprite_transform_corners();
     test_ge_wide_rgb_clear();
+    test_ge_texcache_counts();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
     test_ge_corner_cells();
@@ -7198,6 +8163,15 @@ int main(int argc, char **argv) {
     test_ge_corner_routes();
     test_ge_corner_extra_column();
     test_ge_corner_whole_pixels();
+    test_ge_sprite_corner_orders();
+    test_ge_prim_continue();
+    test_ge_prim_continue_nothing(0);
+    test_ge_prim_continue_state();
+    test_ge_prim_continue_between_pixels();
+    test_ge_prim_continue_projected();
+    test_ge_prim_continue_tnl();
+    test_ge_prim_continue_outside();
+    test_ge_long_lines();
     test_ge_aa_lines();
     build_lists();
     expect_api_contract();
@@ -7320,6 +8294,7 @@ int main(int argc, char **argv) {
     test_ge_vram_depth_bit13_absolute_xor();
     test_ge_bounding_box_branch();
     test_ge_bounding_box_recordings();
+    test_ge_bounding_box_advance();
     test_ge_vram_view_decode();
     test_ge_vram_view_sources();
     test_ge_vertex_cache(strip_cache);
@@ -7349,6 +8324,7 @@ int main(int argc, char **argv) {
     test_ge_vertex_cache_benchmark();
     test_ge_zbuf_installed_span();
     test_ge_zbuf_row_runs();
+    test_ge_zbuf_near_vram_end();
     test_ge_rgb_only_clear();
     test_ge_rgb_clear_twin();
     test_ge_specular_skip();

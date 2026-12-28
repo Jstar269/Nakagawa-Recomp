@@ -29,7 +29,8 @@ import progress_tracker as pt  # noqa: E402
 # Records the runtime writes, quoted from their emitters: a frame the presenter showed
 # (src/rt/hle_display.c, SR_PRESENT_TRACE) and a present that failed (src/rt/gpu_sdl3vk/sdl3vk.c).
 PRESENT_LINE = "HOST_PRESENT_SUBMITTED f=12 buf=0x04000000 fmt=3 stride=512"
-PRESENT_FAILED_LINE = "sdl3vk: pause overlay present failed: vkQueuePresentKHR failed with VK_ERROR_DEVICE_LOST"
+PRESENT_FAILED_LINE = ("sdl3vk: the pause menu's vkQueuePresentKHR failed with VK_ERROR_DEVICE_LOST; the last work given "
+                       "to the graphics card was a pause menu frame (1 operation(s), submission 7); the renderer is terminal")
 VFPU_PASS_LINE = ("vfpu_fuzz: 40/40 distinct words tested (0 not covered by interp oracle), "
                   "0 words diverge, 0/40000 trials mismatched")
 

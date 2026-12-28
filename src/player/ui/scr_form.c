@@ -88,7 +88,7 @@ static const char *scr_wizard_label(NkUi *ui, char *out, size_t cap, const char 
 WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, float width,
                               bool stack_at_design_size) {
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-    WizardColumn column = {WIZARD_VALUE_CELL, false, 0u};
+    WizardColumn column = {WIZARD_VALUE_CELL, false, false, 0u};
     char label[SCR_WIZARD_LABEL_MAX];
     float room;
     for (size_t i = 0u; i < count; ++i) {
@@ -136,17 +136,12 @@ static void scr_wizard_report_cut(NkUiId text_id, const char *name, bool label_c
 }
 #endif
 
-/* A named value and its explanation. A NULL value denotes a binary switch. */
-bool scr_wizard_value(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
-                         const char *value, const char *sentence, bool on, float width,
-                         const WizardColumn *column) {
-    return scr_wizard_value_state(ui, id, text_id, name, value, sentence, on, false, width, column);
-}
-
-/* As scr_wizard_value; a disabled row cannot be focused and its words are dim, sentence included. */
-bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
-                               const char *value, const char *sentence, bool on, bool disabled,
-                               float width, const WizardColumn *column) {
+/* As scr_wizard_value, with the button's NK_UI_BUTTON_DISABLED or NK_UI_BUTTON_FINAL; a disabled
+   row cannot be focused and its words are dim, sentence included. */
+static bool scr_wizard_row(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
+                           const char *value, const char *sentence, bool on, uint32_t state,
+                           float width, const WizardColumn *column) {
+    const bool disabled = (state & NK_UI_BUTTON_DISABLED) != 0u;
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, disabled ? theme->dim : theme->muted);
@@ -177,7 +172,7 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
         NkUiLayout cell = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(column->cell), sizing_fit(),
                                       0.0f);
         if (nk_ui_begin_container(ui, text_id + 1u, &cell, NULL)) {
-            uint32_t flags = NK_UI_BUTTON_GROW | (disabled ? NK_UI_BUTTON_DISABLED : 0u);
+            uint32_t flags = NK_UI_BUTTON_GROW | state;
             pressed = toggle ? nk_ui_toggle_between(ui, id, label, on, flags, 0u, column->down)
                              : nk_ui_button_between(ui, id, label, flags, 0u, column->down);
             access_row(ui, id, name, toggle ? NULL : value, NULL);
@@ -185,10 +180,12 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
         }
     }
     /* Under its button the sentence has the full width and wraps whole: the rows stack so
-       that no sentence is cut, and it says what the setting does nowhere else. */
+       that no sentence is cut, and it says what the setting does nowhere else. Beside it, a
+       column marked whole does the same and its row grows; any other keeps to two lines. */
     {
         const char *shown =
-            column->stacked ? sentence : nk_ui_text_clamp(ui, sentence, &text, room, 2);
+            column->stacked || column->whole
+                ? sentence : nk_ui_text_clamp(ui, sentence, &text, room, 2);
         nk_ui_text(ui, text_id + 2u, shown, &text);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
         scr_wizard_report_cut(text_id, name, text_was_cut(label, buffer),
@@ -199,10 +196,31 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
     return pressed;
 }
 
+bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
+                               const char *value, const char *sentence, bool on, bool disabled,
+                               float width, const WizardColumn *column) {
+    return scr_wizard_row(ui, id, text_id, name, value, sentence, on,
+                          disabled ? NK_UI_BUTTON_DISABLED : 0u, width, column);
+}
+
+/* A named value and its explanation. A NULL value denotes a binary switch. */
+bool scr_wizard_value(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
+                         const char *value, const char *sentence, bool on, float width,
+                         const WizardColumn *column) {
+    return scr_wizard_row(ui, id, text_id, name, value, sentence, on, 0u, width, column);
+}
+
 bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                           const char *sentence, bool on, float width,
                           const WizardColumn *column) {
     return scr_wizard_value(ui, id, text_id, name, NULL, sentence, on, width, column);
+}
+
+bool scr_wizard_online_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
+                              const char *sentence, bool on, bool turn_on_connects, float width,
+                              const WizardColumn *column) {
+    return scr_wizard_row(ui, id, text_id, name, NULL, sentence, on,
+                          (on == turn_on_connects) ? 0u : NK_UI_BUTTON_FINAL, width, column);
 }
 
 bool player_ui_nickname_accepts(uint32_t codepoint, void *user) {
@@ -338,7 +356,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
                      model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
                      : model->local_play_mode ? NK_UI_STR(FORM_LOCAL_PLAY)
-                     : model->server_mode || model->port_mode ? NK_UI_STR(FORM_ONLINE_PLAY) : NK_UI_STR(FORM_NICKNAME),
+                     : model->server_mode || model->port_mode ? NK_UI_STR(SETTINGS_ONLINE_PLAY) : NK_UI_STR(FORM_NICKNAME),
                      theme->info);
     nk_ui_text_role(ui, FLOW_ID_TITLE,
                     model->ra_username_mode ? NK_UI_STR(FORM_USERNAME)

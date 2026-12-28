@@ -199,11 +199,29 @@ bool nk_pbp_homebrew_other_source(const char *pbp_path, const char *iso_path, ch
  * false, with a sentence in problem, when a part could not be deleted. */
 bool nk_pbp_homebrew_delete_import(const char *iso_path, char *problem, size_t problem_size);
 
+/* The file name of that source record, which stands beside the image. It holds the name of the
+ * program's folder on the Memory Stick, so what deletes an import deletes it last (#6002). */
+bool nk_pbp_homebrew_record_name(const char *iso_path, char *out, size_t out_size);
+
 /* Whether anything of an import of the image at iso_path is on the disk: the image, its
  * source record, its view, a staging copy or its seed records. True also when the paths
  * cannot be formed, so a caller that cleans up after a failure keeps what it cannot name.
  * Reads only. */
 bool nk_pbp_homebrew_import_present(const char *iso_path);
+
+/* The PSP/GAME folder a program may have on the Memory Stick although its import can't tell,
+ * because a part of it is missing, damaged or unreadable (#6002), or because where it or the
+ * program that is there now was picked from is not known, so they may be two versions of one. */
+typedef enum {
+    NK_PBP_HB_UNREAD_NONE,  /* the import can be read, or it has no folder there */
+    NK_PBP_HB_UNREAD_NAMED, /* it may be this one, whose name is still known */
+    NK_PBP_HB_UNREAD_ANY    /* no name is left: it may be any */
+} NkPbpHomebrewUnread;
+
+/* What the import of iso_path may have at memstick_root. folder, for at least
+ * NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1 bytes, gets the name for UNREAD_NAMED. Reads only. */
+NkPbpHomebrewUnread nk_pbp_homebrew_unread_folder(const char *iso_path, const char *memstick_root,
+                                                  char *folder, size_t folder_size);
 
 /* Whether the view at view_root is the folder pbp_path is in as it is now: the
  * folder passes nk_pbp_homebrew_check_folder and its manifest, every file read
@@ -224,9 +242,13 @@ NkPbpHomebrewView nk_pbp_homebrew_find_view(const char *iso_path, char *folder,
  * lacks is copied. A file the stick has is replaced only when it still holds the
  * bytes an earlier launch put there (or the view's own bytes) and the view now has
  * others; anything else there (the program's own writes, a file the program
- * changed) stays as it is. What was put there is recorded per Memory Stick in
- * "<image without .iso>.seeded/", beside the image, also when the seed stops part
- * way. Every file copied is checked against the manifest; a view file that is
+ * changed) stays as it is. An earlier launch is one of any version of the program:
+ * versions picked from one place are one program. What was put there is recorded in
+ * "<data folder>/discs/homebrew-folders/", one record for each PSP/GAME folder with
+ * the place its program was picked from, also when the seed stops part way. A folder
+ * without a record takes over what v0.0.4 recorded beside each version's image
+ * ("<image without .iso>.seeded/"), also for the old per-game Memory Stick the
+ * folder was moved from. Every file copied is checked against the manifest; a view file that is
  * missing or differs from it removes the manifest, so adding the program again
  * writes the view afresh. Nothing is written through a link or junction already on
  * the stick: a folder whose real path leads outside the program's folder stops the
@@ -243,10 +265,17 @@ typedef enum {
     NK_PBP_HB_STICK_UNREADABLE
 } NkPbpHomebrewStickOwner;
 
-/* Read the actual EBOOT and the stock seed record for this old or shared
- * Stick. SEEDED means the record for this image claims the installed bytes. */
+/* Whose the PSP/GAME folder on this old or shared Stick is, from its actual EBOOT.PBP and the
+ * records. SEEDED means a record says that these bytes, this image's own, were put there.
+ * SAME_PROGRAM is the same bytes with no such record, another version picked from the same
+ * place, or a change the program made to its own EBOOT.PBP. Reads only. */
 NkPbpHomebrewStickOwner nk_pbp_homebrew_stick_owner(const char *iso_path, const char *folder,
                                                    const char *memstick_root);
+
+/* Name what has the PSP/GAME folder a program wants, for a refusal: "PSP/GAME/<folder>" as the
+ * stick spells it, and " (<title>)" when its EBOOT.PBP gives a title. No host path. */
+void nk_pbp_homebrew_stick_occupant(const char *folder, const char *memstick_root, char *out,
+                                    size_t out_size);
 
 #ifdef __cplusplus
 }

@@ -598,6 +598,22 @@ class GePresentFlightTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("MATCH: 2 events aligned by sequence", result.stdout)
 
+    def test_a_lost_graphics_device_is_a_present_event(self):
+        """Kind 38 (#5857): valid in the present class, refused in another, and named in a report."""
+        baseline = self._display_bundle()
+        baseline["events"].append(event(3, "present", kind=38, arg0=1, arg1=0, version=4))
+        baseline["recorder"]["recorded"] = 3
+        baseline["terminal"]["sequence"] = 3
+        flight_diff.validate_bundle(baseline)
+        candidate = copy.deepcopy(baseline)
+        candidate["events"][2]["arg1"] = 1
+        result = self._run_cli(baseline, candidate)
+        self.assertEqual(result.returncode, flight_diff.EXIT_DIVERGENCE, result.stdout + result.stderr)
+        self.assertIn("graphics-lost (38)", result.stdout)
+        baseline["events"][2]["class"] = "ge"
+        with self.assertRaises(flight_diff.FlightDiffError):
+            flight_diff.validate_bundle(baseline)
+
     def test_first_ge_draw_count_divergence_names_event_and_field(self):
         baseline = self._display_bundle()
         candidate = copy.deepcopy(baseline)
@@ -1529,6 +1545,20 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         with self.assertRaises(flight_diff.FlightDiffError):
             flight_diff.validate_bundle(bundle)
 
+    def test_every_recorder_kind_has_its_name_and_class_here(self):
+        """The C enum, the names this tool prints and the class table agree, the last kind included."""
+        header = (ROOT / "src" / "rt" / "flight_recorder.h").read_text(encoding="utf-8")
+        kinds = {int(value): name.lower().replace("_", "-") for name, value in
+                 re.findall(r"^\s*SR_FLIGHT_KIND_(\w+) = (\d+)u", header, re.M)}
+        self.assertEqual(kinds, flight_diff.EVENT_KIND_NAMES)
+        last = re.search(r"SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_(\w+)", header)
+        assert last is not None
+        self.assertEqual(kinds[max(kinds)], last.group(1).lower().replace("_", "-"))
+        self.assertEqual([kind for kind in kinds if flight_diff._kind_class(kind) is None], [])
+        schema = json.loads(flight_diff.SCHEMA_PATH.read_text(encoding="utf-8"))
+        checkpoint = schema["properties"]["recorder"]["properties"]["triggers"]["properties"]["checkpoint"]
+        self.assertEqual(checkpoint["properties"]["kind"]["maximum"], max(kinds))
+
     def test_trigger_policy_rejects_kinds_it_cannot_record(self):
         for case, triggers, classes in (
             ("watch class disabled", v7_triggers("watch"), ["sched"]),
@@ -1537,6 +1567,8 @@ class TriggerPolicySchemaTests(unittest.TestCase):
              ["fatal"]),
             ("checkpoint class disabled", v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0}),
              ["hle"]),
+            ("a service kind without the service class", v7_triggers("checkpoint", checkpoint={"kind": 33, "occurrence": 1, "after": 0}),
+             ["present"]),
         ):
             with self.subTest(case=case):
                 bundle = v7_bundle([], triggers=triggers, classes=classes)

@@ -305,6 +305,8 @@ extern uint64_t sr_hle_test_io_async_scans(void);
 extern uint32_t sr_hle_test_io_async_pending(void);
 extern uint32_t sr_hle_test_io_chdir(CpuState *s);
 extern uint32_t sr_hle_test_io_rmdir(CpuState *s);
+extern int sr_hle_test_io_set_cwd(const char *path);
+extern const char *sr_hle_test_io_memstick_below(const char *path, const char *name);
 extern uint32_t sr_hle_test_io_chstat(CpuState *s);
 extern uint32_t sr_hle_test_io_sync(CpuState *s);
 extern uint32_t sr_hle_test_io_change_async_priority(CpuState *s);
@@ -518,6 +520,7 @@ static uint32_t vblank_delivered(uint32_t no, uint32_t *arg) {
 
 /* White-box fixture hook defined in hle.c under SR_HLE_THREAD_SELFTEST. */
 extern void sr_hle_test_reset_rtc_epoch(void);
+extern void sr_hle_test_exit_request_reset(void);
 #define NID_SCE_KERNEL_LIBC_TIME 0x27cc57f0u
 #define NID_SCE_KERNEL_LIBC_GETTIMEOFDAY 0x71ec4271u
 #define NID_SCE_KERNEL_CPU_SUSPEND_INTR 0x092968f4u
@@ -897,6 +900,25 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     if (s_test_gui_sample_pixel)
         memcpy(&s_test_gui_first_pixel, SR_HOST_LINEAR(fbaddr), sizeof s_test_gui_first_pixel);
     return 1;
+}
+/* The window's repeat of the picture for a system dialog it does not show as it stands (#5907): a
+ * taken one draws the open dialog, or none, as gui_ace_ui_done reports it. */
+static unsigned long s_test_gui_again_calls;
+static int s_test_gui_again_refuse, s_test_gui_again_draw_fails;
+int gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) {
+    s_test_gui_again_calls++;
+    s_test_gui_last_addr = fbaddr;
+    s_test_gui_last_fmt = fmt;
+    s_test_gui_last_stride = stride;
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+    static const uint32_t pixels[480u * 272u];
+    return sdl3vk_present_rgba(pixels) == 1;     /* the real window reports what it drew */
+#else
+    if (s_test_gui_again_refuse) return 0;
+    if (s_test_gui_again_draw_fails) sr_dialog_ui_drawn(0);
+    else sr_dialog_ui_drawn(1);
+    return 1;
+#endif
 }
 /* The host-neutral HLE selftest omits the Vulkan backend. With no live GPU target,
  * a fully validated descriptor is correctly classified as guest-authoritative.
@@ -3424,7 +3446,10 @@ static void test_runtime_placed_upper_case_libfont(void) {
  * driver's LoadExec loop.
  * MUTANT: take only ms0: in loadexec_declared_program -- the declared disc program is refused.
  * MUTANT: drop the device check there -- the declared flash0: module passes the path check.
- * MUTANT: drop the other disc name -- the umd0: spelling is refused. */
+ * MUTANT: drop the other disc name -- the umd0: spelling is refused.
+ * MUTANT: drop loadexec_missing_on_disc -- a program the disc does not have stops the run.
+ * MUTANT: drop its sceIoOpen probe -- a program the disc has, but the package does not run, is
+ * answered as missing. */
 #define RT_PROGRAM_OLD_ENTRY 0x09300000u
 #define RT_PROGRAM_STAGE 0x08908000u
 static uint32_t s_rt_program_base;
@@ -3505,6 +3530,36 @@ static void test_loadexec_disc_program(void) {
         expect(rc == 0x80020002u && strstr(out, paths[i].want) != NULL &&
                    sr_hle_test_unmodelled_stops() == stops + refused, paths[i].what);
     }
+
+    /* With the disc mounted, a program it does not have is an error the title can handle. One it
+     * has and the package does not run still stops the run, as does a path on another device. */
+    static const struct { const char *guest; uint32_t rc; const char *want, *what; } mounted[] = {
+        {"disc0:/PSP_GAME/USRDIR/missing.prx", 0x8002012fu,
+         "LOAD_EXEC_PROGRAM_NOT_ON_DISC: the first sceKernelLoadExec of a missing program, "
+         "'disc0:/PSP_GAME/USRDIR/missing.prx', returns 0x8002012f (PPSSPP-derived, not PSP-measured)",
+         "LoadExec disc program: a program missing from the disc returns NOFILE and is reported"},
+        {"umd0:/PSP_GAME/USRDIR/missing.prx", 0x8002012fu,
+         "sceKernelLoadExec(\"umd0:/PSP_GAME/USRDIR/missing.prx\") -> 0x8002012f (not on the disc)",
+         "LoadExec disc program: a second missing program returns the same and is logged by path"},
+        {"disc0:/UMD_DATA.BIN", 0x80020002u,
+         "LOAD_EXEC_PACKAGE_PATH_REFUSED: program 'disc0:/UMD_DATA.BIN'",
+         "LoadExec disc program: a file the disc has and the package does not run is refused"},
+        {"ms0:/PSP/GAME/missing.prx", 0x80020002u,
+         "LOAD_EXEC_PACKAGE_PATH_REFUSED: program 'missing.prx'",
+         "LoadExec disc program: an undeclared Memory Stick program is refused"},
+    };
+    s_umd_io_synthetic_enabled = 1;
+    for (size_t i = 0; i < sizeof(mounted) / sizeof(mounted[0]); i++) {
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        CpuState cpu;
+        memset(&cpu, 0, sizeof(cpu));
+        rt_capture_begin();
+        const uint32_t rc = rt_loadexec(&cpu, mounted[i].guest, 0u);
+        out = rt_capture_end();
+        expect(rc == mounted[i].rc && strstr(out, mounted[i].want) != NULL &&
+                   sr_hle_test_unmodelled_stops() == stops + (rc == 0x80020002u), mounted[i].what);
+    }
+    s_umd_io_synthetic_enabled = 0;
 
     s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
     sr_hle_test_partition_reset();
@@ -5391,7 +5446,7 @@ static void test_io_async_and_path_imports(void) {
         CALLBACK_NAME_ADDR = 0x09014000u,
         SCE_KERNEL_ERROR_ASYNC_BUSY = 0x80020329u,
         IO_ERROR_FUNCTION_NOT_SUPPORTED = 0x80010086u,
-        IO_ERROR_DIRECTORY_NOT_EMPTY = 0x8001005au,
+        IO_ERROR_ACCESS_DENIED = 0x8001000du,
     };
     static const char async_guest[] = "ms0:/NAKAGAWA_IO_ASYNC.TXT";
     static const char priority_guest[] = "ms0:/NAKAGAWA_IO_ASYNC_PRIORITY.TXT";
@@ -5795,7 +5850,7 @@ static void test_io_async_and_path_imports(void) {
     fd_guest_copy(PATH_ADDR, directory_guest, sizeof(directory_guest));
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = PATH_ADDR;
-    expect(sr_hle_test_io_rmdir(&cpu) == IO_ERROR_DIRECTORY_NOT_EMPTY,
+    expect(sr_hle_test_io_rmdir(&cpu) == IO_ERROR_ACCESS_DENIED,
            "sceIoRmdir refuses to delete a directory that still contains a file");
     fd_set_path(&cpu, PATH_ADDR, relative_file);
     expect(sr_hle_test_io_remove(&cpu) == 0u, "sceIoRemove resolves the relative CWD path");
@@ -9560,11 +9615,401 @@ static void test_posix_host_path_components(void) {
 }
 #endif
 
+extern uint32_t sr_savedata_execute(uint32_t param);
+
+/* The sceIo file calls below go through sr_syscall, as a game's do. `a1` is the second path's
+ * address, the flags or the mode, by call. */
+enum {
+    NAMES_PATH = 0x09032000u, NAMES_PATH2 = 0x09032200u, NAMES_STAT = 0x09032400u,
+    NAMES_DATA = 0x09032600u,
+    NAMES_OPEN = 0x109f50bcu, NAMES_CLOSE = 0x810c4bc3u, NAMES_READ = 0x6a638d83u,
+    NAMES_WRITE = 0x42ec03acu, NAMES_GETSTAT = 0xace946e8u, NAMES_CHSTAT = 0xb8a740f4u,
+    NAMES_REMOVE = 0xf27a9c51u, NAMES_MKDIR = 0x06a70004u, NAMES_RMDIR = 0x1117c65fu,
+    NAMES_RENAME = 0x779103a0u, NAMES_CHDIR = 0x55f4717du, NAMES_DOPEN = 0xb29ddf9cu,
+    NAMES_DCLOSE = 0xeb092469u,
+    NAMES_CREATE = 0x0602u, NAMES_RDONLY = 0x0001u
+};
+
+static uint32_t names_call(uint32_t nid, const char *path, uint32_t a1, uint32_t a2) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    fd_guest_copy(NAMES_PATH, path, strlen(path) + 1u);
+    cpu.r[4] = NAMES_PATH;
+    cpu.r[5] = a1;
+    cpu.r[6] = a2;
+    return sr_syscall(&cpu, nid);
+}
+
+static uint32_t names_fd_call(uint32_t nid, uint32_t fd, uint32_t a1, uint32_t a2) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = fd;
+    cpu.r[5] = a1;
+    cpu.r[6] = a2;
+    return sr_syscall(&cpu, nid);
+}
+
+static uint32_t names_rename(const char *from, const char *to) {
+    fd_guest_copy(NAMES_PATH2, to, strlen(to) + 1u);
+    return names_call(NAMES_RENAME, from, NAMES_PATH2, 0u);
+}
+
+/* Creates or cuts the file and writes TEXT: 1 when every call succeeded. */
+static int names_write(const char *path, const char *text) {
+    const uint32_t len = (uint32_t)strlen(text), fd = names_call(NAMES_OPEN, path, NAMES_CREATE, 0777u);
+    if (fd >= 64u) return 0;
+    fd_guest_copy(NAMES_DATA, text, len);
+    const uint32_t wrote = names_fd_call(NAMES_WRITE, fd, NAMES_DATA, len);
+    return names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u && wrote == len;
+}
+
+/* 1 when the file opens for reading and holds exactly TEXT. */
+static int names_read_is(const char *path, const char *text) {
+    const uint32_t len = (uint32_t)strlen(text), fd = names_call(NAMES_OPEN, path, NAMES_RDONLY, 0u);
+    if (fd >= 64u) return 0;
+    const uint32_t got = names_fd_call(NAMES_READ, fd, NAMES_DATA, 64u);
+    (void)names_fd_call(NAMES_CLOSE, fd, 0u, 0u);
+    return got == len && memcmp(SR_HOST_LINEAR(NAMES_DATA), text, len) == 0;
+}
+
+static uint32_t names_stat(const char *path) {
+    return names_call(NAMES_GETSTAT, path, NAMES_STAT, 0u);
+}
+
+typedef struct {
+    const char *name;
+    int count;
+} NamesCount;
+static bool names_count_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    ((NamesCount *)ctx)->count += sr_vfs_strcasecmp(name, ((NamesCount *)ctx)->name) == 0;
+    return true;
+}
+
+/* How many entries of guest folder `dir` answer to `name` when letter case is ignored. */
+static int names_spellings(const char *dir, const char *name) {
+    char host[512];
+    NamesCount c = {name, 0};
+    fd_host_path(host, sizeof(host), dir);
+    return nk_platform_list_dir(host, names_count_entry, &c) ? c.count : -1;
+}
+
+#ifndef _WIN32
+static void names_put_host(const char *host, const char *text) {
+    FILE *f = fopen(host, "wb");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+#endif
+
+/* #5623: on every host a Memory Stick name is found when it differs only in letter case, and a
+ * folder can be renamed. */
+static void test_ms0_letter_case_and_folder_rename(void) {
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_letter_case";
+    char *saved_ms = hle_test_env_save("SR_MEMSTICK");
+    nk_platform_remove_tree(ms_root, NULL);
+    nk_platform_mkdir_p(ms_root);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+
+    expect(names_call(NAMES_MKDIR, "ms0:/App", 0777u, 0u) == 0u &&
+               names_write("ms0:/App/CONFIG.INI", "first"), "the letter-case fixture is made");
+    expect(names_read_is("ms0:/app/config.ini", "first"),
+           "#5623 sceIoOpen finds a file whose name differs only in case");
+    expect(names_stat("ms0:/APP/Config.ini") == 0u && MEM_R32(NAMES_STAT + 8u) == 5u &&
+               names_stat("ms0:/APP") == 0u && names_stat("ms0:/APP/NONE.INI") == 0x80010002u,
+           "#5623 sceIoGetstat agrees with sceIoOpen about letter case");
+    const uint32_t dir = names_call(NAMES_DOPEN, "ms0:/aPP", 0u, 0u);
+    expect(dir < 64u && names_fd_call(NAMES_DCLOSE, dir, 0u, 0u) == 0u,
+           "#5623 sceIoDopen agrees with sceIoOpen about letter case");
+    MEM_W32(NAMES_STAT, 0x2000u | 0777u);
+    expect(names_call(NAMES_CHSTAT, "ms0:/app/config.INI", NAMES_STAT, 1u) == 0u,
+           "#5623 sceIoChstat agrees with sceIoOpen about letter case");
+    expect(names_call(NAMES_CHDIR, "ms0:/app", 0u, 0u) == 0u && names_read_is("config.ini", "first") &&
+               names_call(NAMES_CHDIR, "ms0:/", 0u, 0u) == 0u,
+           "#5623 sceIoChdir and a bare name agree with sceIoOpen about letter case");
+    expect(names_write("ms0:/app/config.ini", "second") && names_read_is("ms0:/App/CONFIG.INI", "second") &&
+               names_spellings("ms0:/App", "config.ini") == 1 && names_spellings("ms0:/", "app") == 1,
+           "#5623 a create over a name that differs only in case writes that file and makes no second one");
+    expect(names_call(NAMES_OPEN, "ms0:/app/config.ini", 0x0a02u, 0777u) == 0x80010011u,
+           "#5623 PSP_O_EXCL refuses a name that differs only in case");
+    expect(names_call(NAMES_MKDIR, "ms0:/aPP", 0777u, 0u) == 0x80010011u &&
+               names_spellings("ms0:/", "app") == 1,
+           "#5623 sceIoMkdir refuses a name that differs only in case");
+    expect(names_call(NAMES_REMOVE, "ms0:/app/Config.Ini", 0u, 0u) == 0u &&
+               names_spellings("ms0:/App", "config.ini") == 0,
+           "#5623 sceIoRemove finds a file whose name differs only in case");
+
+    /* PSP-HLE-IO-NAMES-001 io-rename-dir and -dir-back. */
+    expect(names_call(NAMES_MKDIR, "ms0:/App/D1", 0777u, 0u) == 0u && names_write("ms0:/App/D1/A.TXT", "a"),
+           "the folder-rename fixture is made");
+    expect(names_rename("ms0:/App/D1", "ms0:/App/D2") == 0u && names_read_is("ms0:/App/D2/A.TXT", "a") &&
+               names_stat("ms0:/App/D1") == 0x80010002u,
+           "#5623 sceIoRename renames a folder with its files");
+    expect(names_rename("ms0:/app/d2", "ms0:/App/D1") == 0u && names_read_is("ms0:/App/D1/A.TXT", "a") &&
+               names_spellings("ms0:/App", "d2") == 0,
+           "#5623 sceIoRename finds a folder whose name differs only in case");
+#ifndef _WIN32
+    /* The recorded rule for the new name; Windows keeps its own until #5620. */
+    expect(names_call(NAMES_CHDIR, "ms0:/App/D1", 0u, 0u) == 0u && names_rename("ms0:/App/D1", "D2") == 0u &&
+               names_read_is("ms0:/App/D2/A.TXT", "a") && names_call(NAMES_CHDIR, "ms0:/", 0u, 0u) == 0u,
+           "#5623 a folder renamed to a bare name stays in its own parent, not the current directory");
+    /* A bare name names no device, so the current directory's does not count. */
+    static const char *const elsewhere[] = {"disc0:/", "disc0:/PSP_GAME/USRDIR", "flash0:/font"};
+    for (size_t i = 0; i < sizeof(elsewhere) / sizeof(elsewhere[0]); i++) {
+        const char *const from = i % 2u ? "ms0:/App/D1" : "ms0:/App/D2", *const to = i % 2u ? "D2" : "D1";
+        expect(sr_hle_test_io_set_cwd(elsewhere[i]), "the current directory is on another device");
+        expect(names_rename(from, to) == 0u && names_stat(from) == 0x80010002u &&
+                   names_read_is(i % 2u ? "ms0:/App/D2/A.TXT" : "ms0:/App/D1/A.TXT", "a"),
+               "#5623 a folder is renamed to a bare name while the current directory is on another device");
+        expect(names_rename(i % 2u ? "ms0:/App/D2" : "ms0:/App/D1", "disc0:/D3") == 0x80020322u,
+               "#5623 and a new name that names the disc is still another device");
+    }
+    expect(names_call(NAMES_CHDIR, "ms0:/", 0u, 0u) == 0u && names_rename("ms0:/App/D1", "D2") == 0u,
+           "the current directory is back on the Memory Stick");
+    expect(names_rename("ms0:/App/D2", "ms0:/D1") == 0u && names_rename("ms0:/App/D1", "ms0:/NONE/D2") == 0u &&
+               names_rename("ms0:/App/D2", "ms0:/App/D2/D1") == 0u && names_read_is("ms0:/App/D1/A.TXT", "a"),
+           "#5623 only the last part of a folder's new name counts: another, a missing or its own folder");
+    expect(names_call(NAMES_MKDIR, "ms0:/App/TAKEN", 0777u, 0u) == 0u && names_write("ms0:/App/FILE", "f") &&
+               names_rename("ms0:/App/D1", "ms0:/App/TAKEN") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/taken") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/FILE") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/D1") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/d1") == 0x80010011u &&
+               names_read_is("ms0:/App/D1/A.TXT", "a") && names_read_is("ms0:/App/FILE", "f"),
+           "#5623 a folder's new name that is taken, its own included, is 0x80010011 and changes nothing");
+    expect(names_rename("ms0:/App/D1", "host0:/D2") == 0x80020322u &&
+               names_rename("ms0:/App/D1", "fatms0:/App/D2") == 0u && names_read_is("ms0:/App/D2/A.TXT", "a"),
+           "#5623 a folder's new name on another device is 0x80020322, and fatms0: is the same device");
+
+    /* Two host files that differ only in case, as someone's own copy can hold: the exact name. */
+    char host[512];
+    fd_host_path(host, sizeof(host), "ms0:/App/twin.txt");
+    names_put_host(host, "lower");
+    fd_host_path(host, sizeof(host), "ms0:/App/TWIN.TXT");
+    names_put_host(host, "upper");
+    if (names_spellings("ms0:/App", "twin.txt") == 2) {
+        expect(names_read_is("ms0:/App/twin.txt", "lower") && names_read_is("ms0:/App/TWIN.TXT", "upper") &&
+                   names_read_is("ms0:/App/Twin.txt", "upper"),
+               "#5623 the exact name wins, else the first in byte order");
+    }
+
+    /* A save copied in with other letters stays one save. */
+    enum { PARAM = 0x08800000u, SAVE_DATA = 0x08900000u };
+    char sfo[512];
+    fd_host_path(host, sizeof(host), "ms0:/PSP/savedata/nkcase000slot0");
+    nk_platform_mkdir_p(host);
+    for (int pass = 0; pass < 2; pass++) {
+        memset(SR_HOST_LINEAR(PARAM), 0, 0x600);
+        fd_guest_copy(PARAM + 0x3cu, "NKCASE000", sizeof("NKCASE000"));
+        fd_guest_copy(PARAM + 0x4cu, "SLOT0", sizeof("SLOT0"));
+        fd_guest_copy(PARAM + 0x64u, "DATA.BIN", sizeof("DATA.BIN"));
+        MEM_W32(PARAM + 0x30u, pass ? 2u : 3u);   /* LOAD : SAVE */
+        MEM_W32(PARAM + 0x74u, SAVE_DATA);
+        MEM_W32(PARAM + 0x78u, 4u);
+        MEM_W32(PARAM + 0x7cu, 4u);
+        MEM_W32(SAVE_DATA, pass ? 0u : 0x31323334u);
+        expect(sr_savedata_execute(PARAM) == 0u && MEM_R32(SAVE_DATA) == 0x31323334u,
+               pass ? "#5623 LOAD reads the save back from the folder in other case"
+                    : "#5623 SAVE writes into the save folder that is there in other case");
+    }
+    /* A file that stands where a save's folder would is found in other case too: not "no data". */
+    uint32_t taken[2];
+    for (int exact = 0; exact < 2; exact++) {
+        fd_host_path(host, sizeof(host), exact ? "ms0:/PSP/savedata/NKCASE000SLOT1"
+                                               : "ms0:/PSP/savedata/nkcase000slot1");
+        names_put_host(host, "file");
+        memcpy(SR_HOST_LINEAR(PARAM + 0x4cu), "SLOT1", sizeof("SLOT1"));
+        MEM_W32(PARAM + 0x30u, 2u); /* LOAD */
+        taken[exact] = sr_savedata_execute(PARAM);
+        (void)remove(host);
+    }
+    expect(taken[0] == 0x80110305u && taken[1] == taken[0],
+           "#5623 LOAD of a save whose name a file has in other case answers as for the exact name");
+    /* LIST gives a save without a PARAM.SFO the time of its folder, below PSP/savedata too. */
+    enum { IDLIST = 0x08803e00u, IDENTRY = 0x08803f00u };
+    fd_host_path(host, sizeof(host), "ms0:/PSP/savedata/NKCASE000BARE");
+    nk_platform_mkdir_p(host);
+    const struct timespec long_ago[2] = {{1000000000, 0}, {1000000000, 0}}; /* September 2001 */
+    expect(utimensat(AT_FDCWD, host, long_ago, 0) == 0, "the save folder gets a time of its own");
+    memset(SR_HOST_LINEAR(PARAM), 0, 0x600);
+    memset(SR_HOST_LINEAR(IDLIST), 0, 0x200);
+    fd_guest_copy(PARAM + 0x3cu, "NKCASE000", sizeof("NKCASE000"));
+    MEM_W32(PARAM + 0x30u, 11u); /* LIST */
+    MEM_W32(IDLIST + 0u, 1u);
+    MEM_W32(IDLIST + 8u, IDENTRY);
+    MEM_W32(PARAM + 0x5f4u, IDLIST);
+    expect(sr_savedata_execute(PARAM) == 0u && MEM_R32(IDLIST + 4u) == 1u &&
+               strcmp((const char *)SR_HOST_LINEAR(IDENTRY + 52u), "BARE") == 0 &&
+               MEM_R16(IDENTRY + 4u) == 2001u,
+           "#5623 LIST reads the time of a save folder below a folder in other case");
+    fd_host_path(sfo, sizeof(sfo), "ms0:/PSP/savedata/nkcase000slot0/PARAM.SFO");
+    expect(nk_platform_file_exists(sfo) && names_spellings("ms0:/PSP", "savedata") == 1 &&
+               names_spellings("ms0:/PSP/savedata", "nkcase000slot0") == 1,
+           "#5623 the save's folder and PARAM.SFO stay the same files");
+#endif
+    nk_platform_remove_tree(ms_root, NULL);
+    hle_test_env_restore("SR_MEMSTICK", saved_ms);
+    sr_hle_init();
+}
+
+/* #5641: what a PSP answers for a delete (PSPAutotests io/file/file.expected, "Mkdir", "Remove"
+ * and "Rmdir"), and what counts as a file the game still has open. */
+static void test_ms0_remove_and_rmdir_results(void) {
+    enum { DENIED = 0x8001000du, MISSING = 0x80010002u, NO_DEVICE = 0x80020321u,
+           INVALID = 0x80010016u, OPEN_ASYNC = 0x89aa9906u, CLOSE_ASYNC = 0xff5940b6u,
+           WAIT_ASYNC = 0xe23eec33u, WRONLY = 0x0002u, RDWR = 0x0003u };
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_remove";
+    static const char file[] = "ms0:/DIR/OPEN.BIN";
+    char *saved_ms = hle_test_env_save("SR_MEMSTICK");
+    nk_platform_remove_tree(ms_root, NULL);
+    nk_platform_mkdir_p(ms_root);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+
+    /* The recorded rows but the open file. */
+    expect(names_call(NAMES_MKDIR, "ms0:/DIR", 0777u, 0u) == 0u && names_write(file, "kept"),
+           "the remove fixture is made");
+    expect(names_call(NAMES_REMOVE, "ms0:/DIR", 0u, 0u) == DENIED,
+           "#5641 sceIoRemove of a folder is 0x8001000d");
+    expect(names_call(NAMES_RMDIR, "ms0:/DIR", 0u, 0u) == DENIED && names_read_is(file, "kept"),
+           "#5641 sceIoRmdir of a folder that is not empty is 0x8001000d");
+    expect(names_call(NAMES_RMDIR, file, 0u, 0u) == DENIED && names_read_is(file, "kept"),
+           "#5641 sceIoRmdir of a file is 0x8001000d");
+    expect(names_call(NAMES_REMOVE, "nodev0:/file", 0u, 0u) == NO_DEVICE,
+           "#5641 sceIoRemove on a device that does not exist is 0x80020321");
+    expect(names_call(NAMES_RMDIR, "nodev0:/sub", 0u, 0u) == NO_DEVICE,
+           "#5641 sceIoRmdir on a device that does not exist is 0x80020321");
+    expect(names_call(NAMES_MKDIR, "nodev0:/sub", 0777u, 0u) == NO_DEVICE,
+           "#5641 sceIoMkdir on a device that does not exist is 0x80020321");
+    /* The edge of that answer: no record covers a delete on a PSP's other devices. */
+    expect(names_call(NAMES_REMOVE, "disc0:/file", 0u, 0u) == INVALID &&
+               names_call(NAMES_RMDIR, "UMD0:/sub", 0u, 0u) == INVALID &&
+               names_call(NAMES_MKDIR, "host0:/sub", 0777u, 0u) == INVALID &&
+               names_call(NAMES_REMOVE, "msstor0p1:/file", 0u, 0u) == INVALID,
+           "#5641 a PSP's other devices keep the answer they had");
+    expect(names_call(NAMES_REMOVE, "ms0:/DIR/NONE.BIN", 0u, 0u) == MISSING &&
+               names_call(NAMES_REMOVE, "ms0:/NODIR/FILE", 0u, 0u) == MISSING &&
+               names_call(NAMES_RMDIR, "ms0:/NODIR", 0u, 0u) == MISSING,
+           "#5641 a missing name stays 0x80010002");
+
+    /* An open file, whatever it was opened for. */
+    static const uint32_t modes[] = {NAMES_RDONLY, WRONLY, RDWR};
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        const uint32_t fd = names_call(NAMES_OPEN, file, modes[i], 0u);
+        expect(fd < 64u && names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED && names_read_is(file, "kept"),
+               "#5641 sceIoRemove of a file the game has open is 0x8001000d and the file stays");
+        expect(names_call(NAMES_REMOVE, "fatms0:/dir/open.bin", 0u, 0u) == DENIED,
+               "#5641 an open file is found through the other device name and other letter case");
+        expect(names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u, "the open-file fixture closes");
+    }
+    /* DIR/./F is DIR/F (measured, #5619). Windows opens it so; Linux still refuses a "." part, so the
+     * comparison itself is asked there. */
+    static const char *const dotted[] = {"ms0:/DIR/./OPEN.BIN", "ms0:/./DIR/OPEN.BIN", "ms0:/DIR/././OPEN.BIN"};
+    for (size_t i = 0; i < sizeof(dotted) / sizeof(dotted[0]); i++) {
+        const char *rest = sr_hle_test_io_memstick_below(dotted[i], file);
+        const char *back = sr_hle_test_io_memstick_below(file, dotted[i]);
+        expect(rest && !*rest && back && !*back, "#5641 a \".\" part is no folder of its own, on either side");
+#ifdef _WIN32
+        const uint32_t fd = names_call(NAMES_OPEN, dotted[i], NAMES_RDONLY, 0u);
+        expect(fd < 64u && names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED && names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u,
+               "#5641 a file opened with a \".\" part counts as open without it");
+        const uint32_t plain = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+        expect(plain < 64u && names_call(NAMES_REMOVE, dotted[i], 0u, 0u) == DENIED &&
+                   names_fd_call(NAMES_CLOSE, plain, 0u, 0u) == 0u && names_read_is(file, "kept"),
+               "#5641 and the other way round");
+#endif
+    }
+    const char *below = sr_hle_test_io_memstick_below("ms0:/DIR/./SUB/F", "ms0:/DIR/.");
+    expect(below && strcmp(below, "SUB/F") == 0 &&
+               !sr_hle_test_io_memstick_below("ms0:/DIR/.OPEN.BIN", file) &&
+               !sr_hle_test_io_memstick_below("ms0:/DIR/../OPEN.BIN", "ms0:/DIR/OPEN.BIN"),
+           "#5641 a name that starts with a dot, and \"..\", stay parts of a path");
+    /* Another file's descriptor does not count. */
+    expect(names_write("ms0:/DIR/OPEN.BI", "x") && names_write("ms0:/DIR/OPEN.BIN2", "x"),
+           "the neighbour fixtures are made");
+    uint32_t held = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+    expect(held < 64u && names_call(NAMES_REMOVE, "ms0:/DIR/OPEN.BI", 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR/OPEN.BIN2", 0u, 0u) == 0u,
+           "#5641 sceIoRemove of a file beside an open one succeeds");
+    /* Two descriptors: the last close frees the file. */
+    uint32_t second = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+    expect(second < 64u && second != held && names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED,
+           "#5641 one of two descriptors closed leaves the file open");
+    expect(names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u && names_call(NAMES_REMOVE, file, 0u, 0u) == 0u &&
+               names_stat(file) == MISSING,
+           "#5641 closing the last descriptor makes sceIoRemove work again");
+
+    /* An asynchronous open, before and after its result is read, and its asynchronous close. */
+    expect(names_write(file, "kept"), "the asynchronous fixture is made");
+    held = names_call(OPEN_ASYNC, file, NAMES_RDONLY, 0u);
+    expect(held < 64u && names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED,
+           "#5641 a file whose asynchronous open is pending counts as open");
+    expect(names_fd_call(WAIT_ASYNC, held, NAMES_STAT, 0u) == 0u &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED && names_read_is(file, "kept"),
+           "#5641 a file opened asynchronously counts as open");
+    expect(names_fd_call(CLOSE_ASYNC, held, 0u, 0u) == 0u &&
+               names_fd_call(WAIT_ASYNC, held, NAMES_STAT, 0u) == 0u &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == 0u,
+           "#5641 a finished asynchronous close makes sceIoRemove work again");
+
+    /* A rename takes the open descriptor along. */
+    expect(names_write(file, "kept"), "the rename fixture is made");
+    held = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+    expect(held < 64u && names_rename(file, "ms0:/DIR/NEW.BIN") == 0u && names_write(file, "other") &&
+               names_call(NAMES_REMOVE, "ms0:/DIR/NEW.BIN", 0u, 0u) == DENIED &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == 0u,
+           "#5641 an open file that was renamed counts as open under its new name only");
+#ifndef _WIN32
+    /* On Windows the host decides whether a folder that holds an open file can move. */
+    expect(names_rename("ms0:/DIR", "ms0:/DIR2") == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/NEW.BIN", 0u, 0u) == DENIED,
+           "#5641 a file in a renamed folder counts as open under the folder's new name");
+    expect(names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/NEW.BIN", 0u, 0u) == 0u,
+           "#5641 and is removed once closed");
+    /* A renamed folder that lies deeper, and one whose name only starts like it. */
+    expect(names_call(NAMES_MKDIR, "ms0:/DIR2/SUB", 0777u, 0u) == 0u &&
+               names_call(NAMES_MKDIR, "ms0:/DIR2/SUBWAY", 0777u, 0u) == 0u &&
+               names_write("ms0:/DIR2/SUB/F.BIN", "in") && names_write("ms0:/DIR2/SUBWAY/F.BIN", "beside"),
+           "the deeper rename fixture is made");
+    held = names_call(NAMES_OPEN, "ms0:/DIR2/SUB/F.BIN", NAMES_RDONLY, 0u);
+    second = names_call(NAMES_OPEN, "ms0:/DIR2/SUBWAY/F.BIN", NAMES_RDONLY, 0u);
+    expect(held < 64u && second < 64u && names_rename("ms0:/DIR2/SUB", "MOVED") == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/MOVED/F.BIN", 0u, 0u) == DENIED,
+           "#5641 a file in a renamed folder that lies deeper counts as open under its new path");
+    expect(names_call(NAMES_REMOVE, "ms0:/DIR2/SUBWAY/F.BIN", 0u, 0u) == DENIED,
+           "#5641 a folder whose name starts like the renamed one keeps its open file");
+    expect(names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u && names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/MOVED/F.BIN", 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/SUBWAY/F.BIN", 0u, 0u) == 0u,
+           "#5641 and both are removed once closed");
+    /* Two host files that differ only in case are two files. */
+    char host[512];
+    fd_host_path(host, sizeof(host), "ms0:/DIR2/twin.txt");
+    names_put_host(host, "lower");
+    fd_host_path(host, sizeof(host), "ms0:/DIR2/TWIN.TXT");
+    names_put_host(host, "upper");
+    if (names_spellings("ms0:/DIR2", "twin.txt") == 2) {
+        held = names_call(NAMES_OPEN, "ms0:/DIR2/twin.txt", NAMES_RDONLY, 0u);
+        expect(held < 64u && names_call(NAMES_REMOVE, "ms0:/DIR2/twin.txt", 0u, 0u) == DENIED &&
+                   names_call(NAMES_REMOVE, "ms0:/DIR2/TWIN.TXT", 0u, 0u) == 0u &&
+                   names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u,
+               "#5641 only the spelling that is open is refused when the folder holds both");
+    }
+#else
+    expect(names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u, "the renamed fixture closes");
+#endif
+    nk_platform_remove_tree(ms_root, NULL);
+    hle_test_env_restore("SR_MEMSTICK", saved_ms);
+    sr_hle_init();
+}
+
 /* Issue #334: ordinary sceIo* and savedata must share one canonical host
  * Memory Stick root and one path resolver. Fails before the unification (flat
  * fs/ vs hierarchical memstick/) and passes after. */
-extern uint32_t sr_savedata_execute(uint32_t param);
-
 static void test_ms0_unified_namespace(void) {
     enum {
         PARAM_ADDR = 0x08800000u,
@@ -14341,6 +14786,52 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
     expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp_id, 0u, 0u) == 0u,
            "adhoc loopnet: PdpDelete succeeds");
 
+    /* #4859: PdpCreate refuses an address that is not the console's own, and makes no socket. */
+    {
+        char msg[160];
+        const uint32_t other_rc = adh(0x6f92741bu /* PdpCreate */, ADH_P2_PEER_MAC, 0x3004u, 1024u);
+        MEM_W32(ADH_P2_LEN, 0xffu);
+        const uint32_t stat_rc = adh(0xc7c1fc57u /* GetPdpStat */, ADH_P2_LEN, 0u, 0u);
+        snprintf(msg, sizeof(msg), "adhoc PDP: PdpCreate on another console's address answers INVALID_ADDR "
+                 "and makes no socket (got 0x%08x, GetPdpStat 0x%08x, %u bytes)", other_rc, stat_rc,
+                 MEM_R32(ADH_P2_LEN));
+        expect(other_rc == 0x80410702u && stat_rc == 0u && MEM_R32(ADH_P2_LEN) == 0u, msg);
+    }
+
+    /* #4859: a PDP socket keeps the first 50 datagrams, however small they are, and drops the rest;
+     * every send returns 0. The console sends to its own address, as the PSP measurement did. */
+    {
+        extern int sr_hle_test_adhoc_pdp_counts(int id, uint32_t *arrived, uint32_t *drop_full,
+                                                uint32_t *drop_slots);
+        char msg[160];
+        const int32_t sid = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3005u, 1024u);
+        expect(sid > 0, "adhoc PDP slots: PdpCreate with a 1024-byte buffer succeeds");
+        unsigned sent = 0u, kept = 0u;
+        for (uint32_t k = 0u; k < 80u; k++) {
+            MEM_W32(ADH_P2_BUF, k);
+            if (adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)sid, ADH_P2_SELF_MAC,
+                              0x3005u, ADH_P2_BUF, 4u, 0u, 1u, 0u) == 0u)
+                sent++;
+        }
+        uint32_t arrived = 0u, drop_full = 0u, drop_slots = 0u;
+        const int counted = sr_hle_test_adhoc_pdp_counts(sid, &arrived, &drop_full, &drop_slots);
+        for (;;) {
+            MEM_W32(ADH_P2_LEN, 64u);
+            if (adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)sid, ADH_P2_BUF + 64u,
+                              ADH_P2_PORT, ADH_P2_BUF, ADH_P2_LEN, 0u, 1u /* NONBLOCK */, 0u) != 0u ||
+                MEM_R32(ADH_P2_LEN) != 4u || MEM_R32(ADH_P2_BUF) != kept)
+                break;
+            kept++;
+        }
+        snprintf(msg, sizeof(msg), "adhoc PDP slots: 80 sends of 4 bytes return 0 and the first 50 are kept "
+                 "in order (sent %u, kept %u, arrived %u, dropped %u + %u)", sent, kept, arrived, drop_full,
+                 drop_slots);
+        expect(sent == 80u && kept == 50u && counted && arrived == 80u && drop_full == 0u &&
+                   drop_slots == 30u, msg);
+        expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)sid, 0u, 0u) == 0u,
+               "adhoc PDP slots: PdpDelete succeeds");
+    }
+
     /* #4740: a PDP socket holds the bytes the game asked for in PdpCreate, drops the rest as a PSP
      * and PPSSPP do, and counts every drop: five 484-byte datagrams into a 1444-byte socket
      * leave two (968 bytes; a third would make 1452) and three dropped, repeated over five
@@ -14390,7 +14881,7 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
                        strstr(drop_log, "has dropped 10 datagram(s) of 18 so far") != NULL,
                    "adhoc PDP drops: the log names the first drop and the tenth, not every one");
             expect(strstr(drop_log, "HLE: PDP socket port 12291 closed: 15 of 25 received datagram(s) "
-                                    "dropped (15 did not fit its 1444-byte buffer, 0 found all 64 queue "
+                                    "dropped (15 did not fit its 1444-byte buffer, 0 found all 50 queue "
                                     "slots in use)") != NULL,
                    "adhoc PDP drops: closing the socket logs the total");
         }
@@ -14526,6 +15017,102 @@ static void test_adhoc_online_loopnet_e2e(void) {
     sr_hle_test_set_adhoc_transport(nk_loopnet_console(s_adh_p2_net, 1));
     adh_run(ADH_P2_MAIN, adh_p2_loop_main_fn);
     expect(s_adh_p2_loop_done == 1, "adhoc loopnet: full two-console HLE flow completed");
+    hle_net_reset();
+    sr_hle_test_set_adhoc_transport(NULL);
+    adh_fixture_end(loaded_end);
+    nk_loopnet_destroy(s_adh_p2_net);
+    s_adh_p2_net = NULL;
+}
+
+/* #4765: what a PDP socket drops, and what the log says of it, for a buffer of 0 or less, for full
+ * queue slots, for several sockets at once, at the hundredth drop, and when sceNetAdhocTerm closes
+ * the sockets. The console sends to its own address, so no peer is needed. */
+extern int sr_hle_test_adhoc_pdp_counts(int id, uint32_t *arrived, uint32_t *drop_full,
+                                        uint32_t *drop_slots);
+static int s_pdp_limits_done;
+static char s_pdp_limits_log[8192];
+
+/* Sends n datagrams of 4 bytes to the console's own port; returns how many sends returned 0. */
+static unsigned pdp_limits_send_self(CpuState *cpu, int32_t from, uint32_t port, unsigned n) {
+    unsigned ok = 0u;
+    for (unsigned k = 0u; k < n; k++)
+        if (adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)from, ADH_P2_SELF_MAC, port,
+                          ADH_P2_BUF, 4u, 0u, 1u, 0u) == 0u)
+            ok++;
+    return ok;
+}
+
+static void pdp_limits_expect(int32_t id, const char *what, uint32_t arrived, uint32_t full, uint32_t slots) {
+    char msg[192];
+    uint32_t a = 0u, f = 0u, s = 0u;
+    const int ok = sr_hle_test_adhoc_pdp_counts(id, &a, &f, &s);
+    snprintf(msg, sizeof(msg), "adhoc PDP limits: %s (id %d: arrived %u, %u did not fit, %u found no slot)",
+             what, id, a, f, s);
+    expect(ok && a == arrived && f == full && s == slots, msg);
+}
+
+static void pdp_limits_main_fn(CpuState *cpu) {
+    expect(adh_startup() && adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+               adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u,
+           "adhoc PDP limits: Net, Adhocctl and Adhoc init");
+    const int32_t zero = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3011u, 0u);
+    const int32_t negative = (int32_t)adh(0x6f92741bu, ADH_P2_SELF_MAC, 0x3012u, 0xffffffffu);
+    const int32_t small = (int32_t)adh(0x6f92741bu, ADH_P2_SELF_MAC, 0x3013u, 1024u);
+    const int32_t quiet = (int32_t)adh(0x6f92741bu, ADH_P2_SELF_MAC, 0x3014u, 1024u);
+    expect(zero > 0 && negative > 0 && small > 0 && quiet > 0,
+           "adhoc PDP limits: a buffer of 0, of -1 and of 1024 bytes each make a socket");
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const unsigned sent = pdp_limits_send_self(cpu, quiet, 0x3011u, 120u) +
+                          pdp_limits_send_self(cpu, quiet, 0x3012u, 3u) +
+                          pdp_limits_send_self(cpu, quiet, 0x3013u, 80u) +
+                          pdp_limits_send_self(cpu, quiet, 0x3014u, 5u);
+    expect(sent == 208u, "adhoc PDP limits: every send returns 0");
+    pdp_limits_expect(zero, "a buffer of 0 bytes holds nothing", 120u, 120u, 0u);
+    pdp_limits_expect(negative, "a buffer of -1 bytes holds nothing", 3u, 3u, 0u);
+    pdp_limits_expect(small, "80 small datagrams fill 50 slots", 80u, 0u, 30u);
+    pdp_limits_expect(quiet, "a socket beside them keeps its own count", 5u, 0u, 0u);
+    expect(adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u) == 0u, "adhoc PDP limits: AdhocTerm");
+    s_pdp_limits_log[0] = '\0';
+    expect(capturing, "adhoc PDP limits: stderr capture");
+    if (capturing) {
+        hle_data_stderr_capture_end(capture, saved_fd, s_pdp_limits_log, sizeof(s_pdp_limits_log));
+        fprintf(stderr, "%s", s_pdp_limits_log);
+    }
+    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
+           "adhoc PDP limits: AdhocctlTerm + NetTerm");
+    s_pdp_limits_done = 1;
+}
+
+static void test_adhoc_pdp_limits(void) {
+    extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
+    s_adh_p2_net = nk_loopnet_create();
+    expect(s_adh_p2_net != NULL, "adhoc PDP limits: create NkAdhocLoopNet");
+    if (!s_adh_p2_net) return;
+    s_pdp_limits_done = 0;
+    const uint32_t loaded_end = adh_fixture_begin();
+    sr_hle_test_set_adhoc_transport(nk_loopnet_console(s_adh_p2_net, 1));
+    adh_run(ADH_P2_MAIN, pdp_limits_main_fn);
+    expect(s_pdp_limits_done == 1, "adhoc PDP limits: flow completed");
+    const char *log = s_pdp_limits_log;
+    expect(count_occurrences(log, "HLE: PDP socket port 12305 has dropped") == 3 &&
+               strstr(log, "port 12305 has dropped 1 datagram(s) of 1 so far") != NULL &&
+               strstr(log, "port 12305 has dropped 10 datagram(s) of 10 so far") != NULL &&
+               strstr(log, "port 12305 has dropped 100 datagram(s) of 100 so far") != NULL,
+           "adhoc PDP limits: the log names drops 1, 10 and 100 of 120");
+    expect(strstr(log, "did not fit the buffer (queued=0 bytes in 0 datagram(s), bufsize=0)") != NULL &&
+               strstr(log, "found all queue slots in use (queued=200 bytes in 50 datagram(s), bufsize=1024)") !=
+                   NULL &&
+               strstr(log, "the size the game asked for") == NULL,
+           "adhoc PDP limits: the log says which limit a datagram met");
+    expect(count_occurrences(log, " closed: ") == 3 &&
+               strstr(log, "port 12305 closed: 120 of 120 received datagram(s) dropped (120 did not fit its "
+                           "0-byte buffer, 0 found all 50 queue slots in use)") != NULL &&
+               strstr(log, "port 12306 closed: 3 of 3 received") != NULL &&
+               strstr(log, "port 12307 closed: 30 of 80 received datagram(s) dropped (0 did not fit its "
+                           "1024-byte buffer, 30 found all 50 queue slots in use)") != NULL,
+           "adhoc PDP limits: sceNetAdhocTerm logs the total of each socket that dropped anything");
     hle_net_reset();
     sr_hle_test_set_adhoc_transport(NULL);
     adh_fixture_end(loaded_end);
@@ -14897,16 +15484,21 @@ static void adh_audit_main_fn(CpuState *cpu) {
     const int32_t pdp_b = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3102u, 0x4000u);
     expect(pdp_b > 0, "adhoc audit: PdpCreate B");
     s_adh_shim.pdp_send_force = NK_NET_DEAD;
+    s_adh_shim.pdp_recv_dead = 1;
     const uint32_t bdead_rc = adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp_b,
                                             ADH_P2_FLIP_MAC, 0x3102u, ADH_P2_BUF, 8u, 0u, 1u, 0u);
-    s_adh_shim.pdp_send_force = 0;
     const uint32_t after_rc = adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp_b,
                                             ADH_P2_PEER_MAC, 0x3102u, ADH_P2_BUF, 8u, 0u, 1u, 0u);
+    s_adh_shim.pdp_send_force = 0;
+    s_adh_shim.pdp_recv_dead = 0;
+    const uint32_t back_rc = adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp_b,
+                                           ADH_P2_PEER_MAC, 0x3102u, ADH_P2_BUF, 8u, 0u, 1u, 0u);
     {
-        char msg[192];
-        snprintf(msg, sizeof(msg), "adhoc audit: a broadcast on a dead stream answers DISCONNECTED and the "
-                 "socket stays lost (got 0x%08x, then 0x%08x)", bdead_rc, after_rc);
-        expect(bdead_rc == 0x8041070cu && after_rc == 0x8041070cu, msg);
+        char msg[224];
+        snprintf(msg, sizeof(msg), "adhoc audit: a broadcast on a dead stream answers DISCONNECTED, the "
+                 "socket stays lost while the stream is, and works again with it (got 0x%08x, 0x%08x, "
+                 "then 0x%08x)", bdead_rc, after_rc, back_rc);
+        expect(bdead_rc == 0x8041070cu && after_rc == 0x8041070cu && back_rc == 0u, msg);
     }
 
     expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp_a, 0u, 0u) == 0u &&
@@ -14942,14 +15534,463 @@ static void test_adhoc_audit_20261117_shim(void) {
     s_adh_p2_net = NULL;
 }
 
-/* ---- Audit 2026-11-17, second unit: AbortSendData ends the aborted send, a full matching event
- * queue reports what it drops, and GetPtpStat counts no pending bytes on a socket with no
+/* ---- Review of 27 December: matching with a peer that lies or vanishes -------------------------
+ * The game is console 1 of the in-process medium; consoles 0, 2 and 3 are the other players, in the
+ * same group, so the lobby lists them. Every packet is one a console can send through a relay. */
+enum { LIE_PORT = 0x5201 };
+static const uint8_t s_lie_p0[6] = {0x02u, 0x21u, 0x22u, 0x33u, 0x44u, 0x70u};
+static const uint8_t s_lie_p2[6] = {0x02u, 0x21u, 0x22u, 0x33u, 0x44u, 0x72u};
+static const uint8_t s_lie_p3[6] = {0x02u, 0x21u, 0x22u, 0x33u, 0x44u, 0x73u};
+static const uint8_t s_lie_stranger[6] = {0x02u, 0x99u, 0x98u, 0x97u, 0x96u, 0x95u};
+static NkAdhocTransport *s_lie_t[4];
+static int s_lie_pdp[4];
+static uint8_t s_lie_self[6];
+static int s_lie_done;
+
+/* How many matching events with this number the game's callback got since the last reset. */
+static int lie_events(int opcode) {
+    int n = 0;
+    for (int i = 0; i < s_adh_p2_match.count && i < 16; i++) n += s_adh_p2_match.event[i] == opcode ? 1 : 0;
+    return n;
+}
+
+/* The three other consoles join `group` and open their matching sockets; the game starts its libraries
+ * and joins too. */
+static bool lie_setup(CpuState *cpu, const char *group_name) {
+    static const uint8_t *const macs[4] = {s_lie_p0, NULL, s_lie_p2, s_lie_p3};
+    uint8_t grp[8] = {0};
+    for (unsigned i = 0u; i < 8u && group_name[i]; i++) grp[i] = (uint8_t)group_name[i];
+    bool ok = true;
+    for (unsigned i = 0u; i < 4u; i++) {
+        if (i == 1u) continue;
+        s_lie_t[i] = nk_loopnet_console(s_adh_p2_net, i);
+        ok = ok && s_lie_t[i]->ops->login(s_lie_t[i], macs[i], "Liar", "TEST00001") == NK_NET_OK &&
+             s_lie_t[i]->ops->connect(s_lie_t[i], grp) == NK_NET_OK;
+        s_lie_pdp[i] = s_lie_t[i]->ops->pdp_open(s_lie_t[i], LIE_PORT);
+        ok = ok && s_lie_pdp[i] >= 0;
+    }
+    s_adh_events = 0u;
+    ok = ok && adh_startup() && adh(ADH_NID_WLAN_ETHER, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+         adh(ADH_NID_CONNECT, adh_name(0, group_name), 0u, 0u) == 0u;
+    adh_p2_wait_state(cpu, 1u, 1u);
+    for (uint32_t i = 0u; i < 6u; i++) s_lie_self[i] = MEM_R8(ADH_P2_SELF_MAC + i);
+    sr_test_register_guest_fn(ADH_P2_MATCH_CB, adh_p2_match_cb_fn);
+    return ok && adh_state() == 1u && adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u &&
+           adh(0x2a2a1e07u /* MatchingInit */, 0x20000u, 0u, 0u) == 0u;
+}
+
+static void lie_teardown(CpuState *cpu) {
+    (void)adh(0x7945ecdau /* MatchingTerm */, 0u, 0u, 0u);
+    (void)adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u);
+    (void)adh(ADH_NID_DISCONNECT, 0u, 0u, 0u);
+    adh_p2_wait_state(cpu, 0u, 2u);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+}
+
+/* A started matching context on LIE_PORT; `mode` 1 parent, 2 child, 3 P2P. */
+static int32_t lie_context(CpuState *cpu, uint32_t mode, uint32_t maxnum, uint32_t rxbuflen) {
+    const uint32_t saved_sp0 = MEM_R32(cpu->r[29]);
+    MEM_W32(cpu->r[29], ADH_P2_MATCH_CB);
+    const int32_t mid = (int32_t)adh_call_full(0xca5eda6fu /* MatchingCreate */, cpu->r[29], mode, maxnum, LIE_PORT,
+                                               rxbuflen, 200000u, 2000000u, 5u, 50000u);
+    MEM_W32(cpu->r[29], saved_sp0);
+    if (mid <= 0 || adh_call_full(0x93ef3843u /* MatchingStart */, cpu->r[29], (uint32_t)mid, 0x30u, 0x2000u,
+                                  0x30u, 0x2000u, 0u, 0u, 0u) != 0u)
+        return -1;
+    return mid;
+}
+
+static void lie_context_end(int32_t mid) {
+    (void)adh(0x32b156b3u /* MatchingStop */, (uint32_t)mid, 0u, 0u);
+    (void)adh(0xf16eaf4fu /* MatchingDelete */, (uint32_t)mid, 0u, 0u);
+}
+
+static bool lie_send(unsigned from, const uint8_t *pkt, uint32_t len) {
+    return s_lie_t[from]->ops->pdp_send(s_lie_t[from], s_lie_pdp[from], s_lie_self, LIE_PORT, pkt, len) == NK_NET_OK;
+}
+
+/* Console 0 says HELLO, the game asks to join it, and console 0 answers with `accept`. */
+static bool lie_join_round(CpuState *cpu, int32_t mid, const uint8_t *accept, uint32_t accept_len) {
+    static const uint8_t hello[5] = {1u, 0u, 0u, 0u, 0u};
+    memset(&s_adh_p2_match, 0, sizeof(s_adh_p2_match));
+    bool ok = lie_send(0u, hello, sizeof(hello));
+    adh_audit_delay(cpu, 20000u);
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, s_lie_p0[i]);
+    ok = ok && adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u, 0u) == 0u;
+    ok = ok && lie_send(0u, accept, accept_len);
+    adh_audit_delay(cpu, 30000u);
+    return ok;
+}
+
+/* An ACCEPT with no optional data that names `n` members. */
+static uint32_t lie_accept(uint8_t out[9 + 6 * 20], const uint8_t *const *members, unsigned n) {
+    memset(out, 0, 9u);
+    out[0] = 3u;
+    out[5] = (uint8_t)n;
+    for (unsigned i = 0u; i < n; i++) memcpy(out + 9u + 6u * i, members[i], 6u);
+    return 9u + 6u * n;
+}
+
+/* GetMembers answers the game, then console 0 (when `parent`), then `more[0..n)`. */
+static int lie_members_are(int32_t mid, bool parent, const uint8_t *const *more, int n) {
+    uint8_t want[8][6];
+    int count = 0;
+    memcpy(want[count++], s_lie_self, 6u);
+    if (parent) memcpy(want[count++], s_lie_p0, 6u);
+    for (int i = 0; i < n; i++) memcpy(want[count++], more[i], 6u);
+    return adh_audit_members_are(mid, (const uint8_t (*)[6])want, count);
+}
+
+/* Finding 6: a parent's ACCEPT or BIRTH can't give the game more members than it asked for, an
+ * address that is no console's, or a player the lobby does not list for it.
+ * MUTANT: no match_accept_members_ok -- the first case has three members in a room made for two. */
+static void lie_members_main_fn(CpuState *cpu) {
+    static const uint8_t group_mac[6] = {0x03u, 0x00u, 0x5eu, 0x00u, 0x00u, 0x01u};
+    static const uint8_t zero_mac[6] = {0u};
+    uint8_t pkt[9 + 6 * 20];
+    char msg[256];
+    expect(lie_setup(cpu, "NKLIE006"), "lying parent: three consoles and the game are in one group");
+
+    /* A room the game made for two: the parent and the game itself. The ACCEPT names a third. */
+    int32_t mid = lie_context(cpu, 2u, 2u, 16u);
+    expect(mid > 0, "lying parent: a child context for two, with a 16-byte buffer");
+    {
+        const uint8_t *const one[1] = {s_lie_p2};
+        const uint32_t n = lie_accept(pkt, one, 1u);
+        const bool sent = lie_join_round(cpu, mid, pkt, n);
+        const int alone = lie_members_are(mid, false, NULL, 0);
+        snprintf(msg, sizeof(msg), "lying parent: a 15-byte ACCEPT with one more member than a room for two holds "
+                 "is refused (sent %d, ACCEPT %d, ESTABLISHED %d, TIMEOUT %d events, alone %d)", (int)sent,
+                 lie_events(6), lie_events(7), lie_events(8), alone);
+        expect(sent && n == 15u && lie_events(6) == 0 && lie_events(7) == 0 && lie_events(8) == 1 && alone, msg);
+    }
+    lie_context_end(mid);
+
+    /* A room for four. Each lie ends the request with TIMEOUT and leaves the game alone in its list. */
+    mid = lie_context(cpu, 2u, 4u, 0x1000u);
+    expect(mid > 0, "lying parent: a child context for four");
+    {
+        static const struct { const char *what; const uint8_t *m[4]; unsigned n; } lies[] = {
+            {"three members beside the parent and the game", {s_lie_p2, s_lie_p3, s_lie_stranger}, 3u},
+            {"one member twice", {s_lie_p2, s_lie_p2}, 2u},
+            {"a group address", {group_mac}, 1u},
+            {"the address of no console", {zero_mac}, 1u},
+            {"the parent itself", {s_lie_p0}, 1u},
+            {"the game twice", {s_lie_self, s_lie_self}, 2u},
+        };
+        for (size_t i = 0u; i < sizeof(lies) / sizeof(lies[0]); i++) {
+            const uint32_t n = lie_accept(pkt, lies[i].m, lies[i].n);
+            const bool sent = lie_join_round(cpu, mid, pkt, n);
+            snprintf(msg, sizeof(msg), "lying parent: an ACCEPT that names %s is refused (ACCEPT %d, ESTABLISHED %d, "
+                     "TIMEOUT %d events)", lies[i].what, lie_events(6), lie_events(7), lie_events(8));
+            expect(sent && lie_events(6) == 0 && lie_events(7) == 0 && lie_events(8) == 1 &&
+                       lie_members_are(mid, false, NULL, 0), msg);
+        }
+    }
+    {
+        /* An honest list with a player the lobby does not list for this game: the join stands, and
+         * that player is left out. The game's own address in the list is passed over, as before. */
+        const uint8_t *const named[3] = {s_lie_p2, s_lie_stranger, s_lie_self};
+        const uint8_t *const taken[2] = {s_lie_p2, s_lie_p3};
+        const bool sent = lie_join_round(cpu, mid, pkt, lie_accept(pkt, named, 3u));
+        snprintf(msg, sizeof(msg), "lying parent: a member the lobby does not list is left out of an ACCEPT that is "
+                 "taken (ACCEPT %d, ESTABLISHED %d, TIMEOUT %d events)", lie_events(6), lie_events(7), lie_events(8));
+        expect(sent && lie_events(6) == 1 && lie_events(7) == 1 && lie_events(8) == 0 &&
+                   lie_members_are(mid, true, taken, 1), msg);
+
+        /* BIRTH: no address that is no console's, no player the lobby does not list; a listed one comes in. */
+        uint8_t birth[7] = {7u};
+        const uint8_t *const bad[4] = {group_mac, zero_mac, s_lie_p0, s_lie_stranger};
+        bool births = true;
+        for (unsigned i = 0u; i < 4u; i++) {
+            memcpy(birth + 1, bad[i], 6u);
+            births = births && lie_send(0u, birth, sizeof(birth));
+            adh_audit_delay(cpu, 20000u);
+        }
+        expect(births && lie_members_are(mid, true, taken, 1),
+               "lying parent: a BIRTH with a group address, no address, the parent's or an unlisted player's adds nobody");
+        memcpy(birth + 1, s_lie_p3, 6u);
+        const bool born = lie_send(0u, birth, sizeof(birth)) && lie_send(0u, birth, sizeof(birth));
+        adh_audit_delay(cpu, 20000u);
+        expect(born && lie_members_are(mid, true, taken, 2), "lying parent: a BIRTH of a listed player fills the last place, once");
+    }
+    lie_context_end(mid);
+
+    /* A room for three is full with the parent, the game and one more: a BIRTH adds no fourth. */
+    mid = lie_context(cpu, 2u, 3u, 0x1000u);
+    expect(mid > 0, "lying parent: a child context for three");
+    {
+        const uint8_t *const one[1] = {s_lie_p2};
+        const bool sent = lie_join_round(cpu, mid, pkt, lie_accept(pkt, one, 1u));
+        uint8_t birth[7] = {7u};
+        memcpy(birth + 1, s_lie_p3, 6u);
+        const bool born = lie_send(0u, birth, sizeof(birth));
+        adh_audit_delay(cpu, 20000u);
+        snprintf(msg, sizeof(msg), "lying parent: a BIRTH can't add a fourth member to a room for three (ESTABLISHED %d)",
+                 lie_events(7));
+        expect(sent && born && lie_events(7) == 1 && lie_members_are(mid, true, one, 1), msg);
+    }
+    lie_context_end(mid);
+    lie_teardown(cpu);
+    s_lie_done = 1;
+}
+
+/* The next ACCEPT console `at` has received, passing over the game's HELLOs: its length, or 0 for none. */
+static uint32_t lie_received_accept(unsigned at, uint8_t *buf, uint32_t cap) {
+    uint8_t mac[6];
+    uint16_t port = 0u;
+    uint32_t len = 0u;
+    while (s_lie_t[at]->ops->pdp_recv(s_lie_t[at], s_lie_pdp[at], mac, &port, buf, cap, &len) == NK_NET_OK)
+        if (len > 0u && buf[0] == 3u) return len;
+    return 0u;
+}
+
+/* Finding 7: an acceptance, or data, that could not be sent is not reported to the game as sent.
+ * The game is the parent here.
+ * MUTANT: match_send_accept_pkt queues ESTABLISHED whatever the send answered -- "is not established". */
+static void lie_unsent_main_fn(CpuState *cpu) {
+    enum { LIE_OPT = 0x089e8000u, LIE_OPT_MAX = 10231 }; /* 9 + 10231 = 10240 bytes, the most a datagram carries */
+    static const uint8_t join[5] = {2u, 0u, 0u, 0u, 0u};
+    static uint8_t got[10240];
+    char msg[256];
+    expect(lie_setup(cpu, "NKLIE007"), "unsent: three consoles and the game are in one group");
+    for (uint32_t i = 0u; i < (uint32_t)LIE_OPT_MAX + 8u; i++) MEM_W8(LIE_OPT + i, (uint8_t)(i * 7u + 3u));
+    const int32_t mid = lie_context(cpu, 1u, 4u, 0x4000u);
+    expect(mid > 0, "unsent: a parent context for four");
+
+    /* The reviewer's case: 10,232 bytes of optional data make an ACCEPT of 10,241 bytes. */
+    memset(&s_adh_p2_match, 0, sizeof(s_adh_p2_match));
+    expect(lie_send(0u, join, sizeof(join)), "unsent: console 0 asks to join");
+    adh_audit_delay(cpu, 20000u);
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, s_lie_p0[i]);
+    const uint32_t long_rc = adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC,
+                                       (uint32_t)LIE_OPT_MAX + 1u, LIE_OPT, 0u);
+    adh_audit_delay(cpu, 30000u);
+    const uint32_t none = lie_received_accept(0u, got, sizeof(got));
+    snprintf(msg, sizeof(msg), "unsent: an ACCEPT one byte too long for a datagram answers INVALID_OPTLEN and is not "
+             "established (rc 0x%08x, REQUEST %d, ESTABLISHED %d events, the peer received %u bytes)", long_rc,
+             lie_events(2), lie_events(7), (unsigned)none);
+    expect(long_rc == 0x80410805u && lie_events(2) == 1 && lie_events(7) == 0 && none == 0u &&
+               lie_members_are(mid, false, NULL, 0), msg);
+    /* With one byte less the same call goes out whole, and only then the game hears ESTABLISHED. */
+    const uint32_t fit_rc = adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC,
+                                      (uint32_t)LIE_OPT_MAX, LIE_OPT, 0u);
+    adh_audit_delay(cpu, 30000u);
+    const uint32_t len = lie_received_accept(0u, got, sizeof(got));
+    snprintf(msg, sizeof(msg), "unsent: the longest ACCEPT that fits arrives whole and is established (rc 0x%08x, "
+             "ESTABLISHED %d, the peer received %u bytes)", fit_rc, lie_events(7), (unsigned)len);
+    expect(fit_rc == 0u && lie_events(7) == 1 && len == 10240u && got[0] == 3u &&
+               got[9] == 3u && got[10239] == MEM_R8(LIE_OPT + (uint32_t)LIE_OPT_MAX - 1u) &&
+               lie_members_are(mid, false, (const uint8_t *const[]){s_lie_p0}, 1), msg);
+
+    /* A HELLO too long for a datagram would reach nobody: it is refused where the game sets it. */
+    const uint32_t hello_long = adh(0xb58e61b7u /* SetHelloOpt */, (uint32_t)mid, 10236u, LIE_OPT);
+    const uint32_t hello_fit = adh(0xb58e61b7u /* SetHelloOpt */, (uint32_t)mid, 10235u, LIE_OPT);
+    snprintf(msg, sizeof(msg), "unsent: optional HELLO data one byte too long answers INVALID_OPTLEN, the longest "
+             "that fits 0 (0x%08x, 0x%08x)", hello_long, hello_fit);
+    expect(hello_long == 0x80410805u && hello_fit == 0u, msg);
+    expect(adh(0xb58e61b7u /* SetHelloOpt */, (uint32_t)mid, 0u, 0u) == 0u, "unsent: the HELLO is short again");
+
+    /* The context's PDP socket refuses a send (the game set a send alert on it): the acceptance of
+     * console 2 is not made, nothing says it was, and it can be made once the socket sends again. */
+    MEM_W32(ADH_P2_LEN, 20u);
+    const uint32_t stat_rc = adh(0xc7c1fc57u /* GetPdpStat */, ADH_P2_LEN, ADH_P2_STAT, 0u);
+    const uint32_t sock = MEM_R32(ADH_P2_STAT + 4u);
+    expect(stat_rc == 0u && MEM_R32(ADH_P2_LEN) == 20u && MEM_R16(ADH_P2_STAT + 14u) == LIE_PORT,
+           "unsent: the context's PDP socket is the game's one PDP socket");
+    memset(&s_adh_p2_match, 0, sizeof(s_adh_p2_match));
+    expect(lie_send(2u, join, sizeof(join)), "unsent: console 2 asks to join");
+    adh_audit_delay(cpu, 20000u);
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, s_lie_p2[i]);
+    expect(adh(0x73bfd52du /* SetSocketAlert */, sock, 0x10u /* ALERTSEND */, 0u) == 0u, "unsent: the socket refuses sends");
+    const uint32_t refused_rc = adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u, 0u);
+    adh_audit_delay(cpu, 30000u);
+    snprintf(msg, sizeof(msg), "unsent: an ACCEPT the socket refuses answers the socket's error and is not established "
+             "(rc 0x%08x, REQUEST %d, ESTABLISHED %d events)", refused_rc, lie_events(2), lie_events(7));
+    expect(refused_rc == 0x80410708u && lie_events(2) == 1 && lie_events(7) == 0 &&
+               lie_members_are(mid, false, (const uint8_t *const[]){s_lie_p0}, 1), msg);
+
+    /* Data to console 0 on the refusing socket is not acknowledged: DATA_TIMEOUT, as for data nobody answered. */
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_FLIP_MAC + i, s_lie_p0[i]);
+    const uint32_t data_rc = adh_call5(0xf79472d7u /* SendData */, (uint32_t)mid, ADH_P2_FLIP_MAC, 4u, LIE_OPT, 0u);
+    adh_audit_delay(cpu, 400000u);
+    snprintf(msg, sizeof(msg), "unsent: data the socket refuses is not acknowledged (rc 0x%08x, DATA_ACK %d, "
+             "DATA_TIMEOUT %d events)", data_rc, lie_events(12), lie_events(13));
+    expect(data_rc == 0u && lie_events(12) == 0 && lie_events(13) == 1, msg);
+
+    expect(adh(0x73bfd52du /* SetSocketAlert */, sock, 0u, 0u) == 0u, "unsent: the socket sends again");
+    const uint32_t again_rc = adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u, 0u);
+    const uint32_t data2_rc = adh_call5(0xf79472d7u /* SendData */, (uint32_t)mid, ADH_P2_FLIP_MAC, 4u, LIE_OPT, 0u);
+    adh_audit_delay(cpu, 30000u);
+    snprintf(msg, sizeof(msg), "unsent: once the socket sends, the same acceptance is made and data is acknowledged "
+             "(0x%08x, 0x%08x, ESTABLISHED %d, DATA_ACK %d)", again_rc, data2_rc, lie_events(7), lie_events(12));
+    expect(again_rc == 0u && data2_rc == 0u && lie_events(7) == 1 && lie_events(12) == 1 &&
+               lie_members_are(mid, false, (const uint8_t *const[]){s_lie_p0, s_lie_p2}, 2), msg);
+    lie_context_end(mid);
+    lie_teardown(cpu);
+    s_lie_done = 1;
+}
+
+/* Finding 11: an offer ends with its sender. Hosts that said HELLO and left without a BYE no longer
+ * fill a context, a host that is gone can't be selected, and an offer ends too when its sender falls
+ * silent or the game's own group is over.
+ * MUTANT: no match_offer_over in the matching thread -- the sixteenth host's HELLO never arrives. */
+static void lie_offers_main_fn(CpuState *cpu) {
+    static const uint8_t hello[5] = {1u, 0u, 0u, 0u, 0u};
+    const uint8_t grp[8] = {'N', 'K', 'L', 'I', 'E', '0', '1', '1'};
+    uint8_t gone[6] = {0x02u, 0x31u, 0x32u, 0x33u, 0x34u, 0u};
+    char msg[256];
+    expect(lie_setup(cpu, "NKLIE011"), "offers: three consoles and the game are in one group");
+
+    /* Fifteen hosts, one after the other on console 3: each joins the group, says HELLO and is gone. */
+    int32_t mid = lie_context(cpu, 2u, 4u, 0x1000u);
+    expect(mid > 0, "offers: a child context");
+    (void)s_lie_t[3]->ops->logout(s_lie_t[3]);
+    adh_audit_delay(cpu, 10000u);
+    memset(&s_adh_p2_match, 0, sizeof(s_adh_p2_match));
+    bool came = true;
+    for (unsigned k = 0u; k < 15u; k++) {
+        gone[5] = (uint8_t)k;
+        came = came && s_lie_t[3]->ops->login(s_lie_t[3], gone, "Gone", "TEST00001") == NK_NET_OK &&
+               s_lie_t[3]->ops->connect(s_lie_t[3], grp) == NK_NET_OK;
+        const int pdp = s_lie_t[3]->ops->pdp_open(s_lie_t[3], LIE_PORT);
+        adh_audit_delay(cpu, 10000u);
+        came = came && pdp >= 0 &&
+               s_lie_t[3]->ops->pdp_send(s_lie_t[3], pdp, s_lie_self, LIE_PORT, hello, sizeof(hello)) == NK_NET_OK;
+        adh_audit_delay(cpu, 10000u);
+        (void)s_lie_t[3]->ops->logout(s_lie_t[3]);
+        adh_audit_delay(cpu, 10000u);
+    }
+    snprintf(msg, sizeof(msg), "offers: fifteen hosts said HELLO and left without a BYE (%d HELLO events)", lie_events(1));
+    expect(came && s_adh_p2_match.count == 15 && lie_events(1) == 15, msg);
+    memset(&s_adh_p2_match, 0, sizeof(s_adh_p2_match));
+    const bool sixteenth = lie_send(2u, hello, sizeof(hello));
+    adh_audit_delay(cpu, 20000u);
+    snprintf(msg, sizeof(msg), "offers: the sixteenth host's HELLO reaches the game (%d HELLO events)", lie_events(1));
+    expect(sixteenth && lie_events(1) == 1, msg);
+    gone[5] = 0u;
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, gone[i]);
+    const uint32_t gone_rc = adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u, 0u);
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, s_lie_p2[i]);
+    const uint32_t here_rc = adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u, 0u);
+    snprintf(msg, sizeof(msg), "offers: a host that left can't be selected (UNKNOWN_TARGET), one that is there can "
+             "(0x%08x, 0x%08x)", gone_rc, here_rc);
+    expect(gone_rc == 0x8041080cu && here_rc == 0u, msg);
+    lie_context_end(mid);
+
+    /* P2P, where the game hears BYE for an offer that ends. Console 0 says HELLO once and stays in the
+     * group; console 2 says it every ten seconds. After half a minute only console 0's offer is over. */
+    mid = lie_context(cpu, 3u, 2u, 0x1000u);
+    expect(mid > 0, "offers: a P2P context");
+    memset(&s_adh_p2_match, 0, sizeof(s_adh_p2_match));
+    bool said = lie_send(0u, hello, sizeof(hello)) && lie_send(2u, hello, sizeof(hello));
+    for (unsigned k = 0u; k < 3u; k++) {
+        adh_audit_delay(cpu, 10000000u);
+        said = said && lie_send(2u, hello, sizeof(hello));
+    }
+    adh_audit_delay(cpu, 1500000u);
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, s_lie_p0[i]);
+    const uint32_t quiet_rc = adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u, 0u);
+    snprintf(msg, sizeof(msg), "offers: a host that said no HELLO for half a minute is let go with BYE, one that goes on "
+             "saying it stays (HELLO %d, BYE %d events, SelectTarget of the silent one 0x%08x)", lie_events(1),
+             lie_events(10), quiet_rc);
+    expect(said && lie_events(1) == 5 && lie_events(10) == 1 && quiet_rc == 0x8041080cu, msg);
+
+    /* The game leaves its group: the offer it still holds is of a room it is no longer in. */
+    const uint32_t events0 = s_adh_events;
+    expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u, "offers: the game leaves its group");
+    adh_p2_wait_state(cpu, 0u, events0 + 1u);
+    adh_audit_delay(cpu, 20000u);
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, s_lie_p2[i]);
+    const uint32_t left_rc = adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u, 0u);
+    snprintf(msg, sizeof(msg), "offers: out of its group the game holds no offer of it any more (state %u, BYE %d events, "
+             "SelectTarget 0x%08x)", adh_state(), lie_events(10), left_rc);
+    expect(adh_state() == 0u && lie_events(10) == 2 && left_rc == 0x8041080cu, msg);
+    lie_context_end(mid);
+    lie_teardown(cpu);
+    s_lie_done = 1;
+}
+
+/* The same kind as findings 6 and 11, found by reading: a packet that carries the game's own address is
+ * not a peer's. The game's own datagram to itself reaches its matching socket with that address, and a
+ * relay passes whatever address a sender registered.
+ * MUTANT: match_handle_packet without the sender check -- the game gets a request from itself. */
+static void lie_own_address_main_fn(CpuState *cpu) {
+    static const uint8_t join[5] = {2u, 0u, 0u, 0u, 0u};
+    char msg[224];
+    expect(lie_setup(cpu, "NKLIE0SF"), "own address: three consoles and the game are in one group");
+    const int32_t mid = lie_context(cpu, 1u, 4u, 0x1000u);
+    const int32_t own = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x5300u, 0x1000u);
+    expect(mid > 0 && own > 0, "own address: a parent context and a socket of the game's own");
+    memset(&s_adh_p2_match, 0, sizeof(s_adh_p2_match));
+    for (uint32_t i = 0u; i < sizeof(join); i++) MEM_W8(ADH_P2_BUF + i, join[i]);
+    const uint32_t sent = adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)own, ADH_P2_SELF_MAC, LIE_PORT,
+                                        ADH_P2_BUF, (uint32_t)sizeof(join), 0u, 1u, 0u);
+    adh_audit_delay(cpu, 20000u);
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, s_lie_self[i]);
+    const uint32_t self_rc = adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u, 0u);
+    adh_audit_delay(cpu, 20000u);
+    snprintf(msg, sizeof(msg), "own address: a JOIN with the game's own address is no request, and the game can't "
+             "accept itself (PdpSend 0x%08x, REQUEST %d, ESTABLISHED %d events, SelectTarget 0x%08x)", sent,
+             lie_events(2), lie_events(7), self_rc);
+    expect(sent == 0u && lie_events(2) == 0 && lie_events(7) == 0 && self_rc == 0x8041080du &&
+               lie_members_are(mid, false, NULL, 0), msg);
+    MEM_W8(ADH_P2_BUF, 9u); /* BYE */
+    const uint32_t bye = adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)own, ADH_P2_SELF_MAC, LIE_PORT,
+                                       ADH_P2_BUF, 1u, 0u, 1u, 0u);
+    adh_audit_delay(cpu, 20000u);
+    const uint32_t still_rc = adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u, 0u);
+    snprintf(msg, sizeof(msg), "own address: a BYE with the game's own address does not take the game out of its own "
+             "context (PdpSend 0x%08x, BYE %d events, SelectTarget 0x%08x)", bye, lie_events(10), still_rc);
+    expect(bye == 0u && lie_events(10) == 0 && still_rc == 0x8041080du, msg);
+    /* A real console's JOIN is still a request. */
+    const bool asked = lie_send(0u, join, sizeof(join));
+    adh_audit_delay(cpu, 20000u);
+    expect(asked && lie_events(2) == 1, "own address: another console's JOIN is a request, as before");
+    (void)adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)own, 0u, 0u);
+    lie_context_end(mid);
+    lie_teardown(cpu);
+    s_lie_done = 1;
+}
+
+static void lie_run(void (*fn)(CpuState *), const char *what) {
+    extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
+    char msg[96];
+    s_adh_p2_net = nk_loopnet_create();
+    snprintf(msg, sizeof(msg), "%s: create NkAdhocLoopNet", what);
+    expect(s_adh_p2_net != NULL, msg);
+    if (!s_adh_p2_net) return;
+    s_lie_done = 0;
+    const uint32_t loaded_end = adh_fixture_begin();
+    sr_hle_test_set_adhoc_transport(nk_loopnet_console(s_adh_p2_net, 1));
+    adh_run(ADH_P2_MAIN, fn);
+    snprintf(msg, sizeof(msg), "%s: the flow completed", what);
+    expect(s_lie_done == 1, msg);
+    hle_net_reset();
+    sr_hle_test_set_adhoc_transport(NULL);
+    adh_fixture_end(loaded_end);
+    nk_loopnet_destroy(s_adh_p2_net);
+    s_adh_p2_net = NULL;
+}
+
+static void test_adhoc_matching_peers_that_lie(void) {
+    lie_run(lie_members_main_fn, "lying parent");
+    lie_run(lie_unsent_main_fn, "unsent");
+    lie_run(lie_offers_main_fn, "offers");
+    lie_run(lie_own_address_main_fn, "own address");
+}
+
+/* ---- Audit 2026-11-17, second unit: AbortSendData ends the aborted send, matching reads no more
+ * packets than its event queue has room for (#4949), and GetPtpStat counts no pending bytes on a socket with no
  * transport. Over the shim, with peer 0 as the matching child. */
 extern uint32_t sr_hle_test_match_events_dropped(void);
 static NkAdhocTransport *s_u02_peer;
 static int s_u02_peer_pdp;
 static uint8_t s_u02_self_mac[6];
 static int s_u02_flood;    /* BULK packets peer 0 sends at the next DATA delivery */
+static int s_u02_slow;     /* the next DATA delivery takes 11 s, past the peer timeout, and peer 0
+                              sends a PING before it ends */
 static int s_u02_events[16];
 static int s_u02_done;
 
@@ -14963,6 +16004,13 @@ static void u02_match_cb_fn(CpuState *cpu) {
         for (int i = 0; i < n; i++)
             (void)s_u02_peer->ops->pdp_send(s_u02_peer, s_u02_peer_pdp, s_u02_self_mac, 0x5102u, pkt,
                                             sizeof(pkt));
+    }
+    if (ev == 11 /* DATA */ && s_u02_slow) {
+        static const uint8_t ping[1] = {0u};
+        s_u02_slow = 0;
+        adh_audit_delay(cpu, 11000000u);
+        (void)s_u02_peer->ops->pdp_send(s_u02_peer, s_u02_peer_pdp, s_u02_self_mac, 0x5102u, ping,
+                                        sizeof(ping));
     }
     cpu->r[2] = 0u;
 }
@@ -15046,24 +16094,35 @@ static void adh_u02_main_fn(CpuState *cpu) {
     adh_audit_delay(cpu, 50000u);
     expect(s_u02_events[12] == 1, "adhoc audit u02: the send after the abort gets its DATA_ACK");
 
-    /* F-995596b0: a full event queue reports each event it cannot hold. 64 DATA packets wait at
-     * the first delivery (32 already moved to the socket's queue by GetPtpStat's pump, 32 in the
-     * medium); the first DATA delivery has peer 0 send 32 more, which meet a queue with one free
-     * slot. */
+    /* #4949: a burst longer than the event queue loses no event. 50 DATA packets, what a PDP socket
+     * holds, wait at the first delivery (25 already moved to the socket's queue by GetPtpStat's
+     * pump, 25 in the medium); the first DATA delivery has peer 0 send 32 more. */
     const int data0 = s_u02_events[11];
-    u02_peer_send_bulk(32);
+    u02_peer_send_bulk(25);
     MEM_W32(ADH_P2_LEN, 0u);
     (void)adh(0xb9685118u /* GetPtpStat */, ADH_P2_LEN, 0u, 0u);
-    u02_peer_send_bulk(32);
+    u02_peer_send_bulk(25);
     s_u02_flood = 32;
     for (int w = 0; w < 10; w++) adh_audit_delay(cpu, 20000u);
     {
         const int delivered = s_u02_events[11] - data0;
         const uint32_t dropped = sr_hle_test_match_events_dropped();
         char msg[192];
-        snprintf(msg, sizeof(msg), "adhoc audit u02: 96 DATA events, each delivered or counted as dropped "
+        snprintf(msg, sizeof(msg), "adhoc audit u02: all 82 DATA events are delivered "
                  "(delivered %d, dropped %u)", delivered, dropped);
-        expect(s_u02_flood == 0 && dropped > 0u && delivered + (int)dropped == 96, msg);
+        expect(s_u02_flood == 0 && delivered == 82 && dropped == 0u, msg);
+    }
+
+    /* A callback that outlasts the peer timeout: the PING that arrived meanwhile is read before the
+     * peer is judged silent, so the game gets no TIMEOUT for it. */
+    s_u02_slow = 1;
+    u02_peer_send_bulk(1);
+    for (int w = 0; w < 112; w++) adh_audit_delay(cpu, 100000u); /* 11.2 s: the callback has ended */
+    {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "adhoc audit u02: no TIMEOUT for a peer whose PING waited (TIMEOUT %d)",
+                 s_u02_events[8]);
+        expect(s_u02_slow == 0 && s_u02_events[8] == 0, msg);
     }
 
     /* F-05efa617: once peer 0 has left the group a send waits for its timeout; AbortSendData ends
@@ -15190,6 +16249,28 @@ static void adh_u02_scan_main_fn(CpuState *cpu) {
         expect(s_adh_events == 2u && ADH_AT(1).event == 3 && ADH_AT(1).error == 0u && info_rc == 0u &&
                    MEM_R32(ADH_P2_LEN) == 2u * 28u, msg);
     }
+
+    /* #4950: in a group, a lobby that says nothing for longer than the request timeout costs the
+     * game no member: Scan and Create there start no request. */
+    expect(adh(ADH_NID_CONNECT, adh_name(0, "NKSCANA1"), 0u, 0u) == 0u,
+           "adhoc audit u02 scan: Connect joins peer 0's group");
+    adh_p2_wait_state(cpu, 1u, 3u);
+    s_adh_shim.hold_lobby = 1;
+    s_adh_shim.hold_budget = 0u;
+    const uint32_t in_scan_rc = adh(ADH_NID_SCAN, 0u, 0u, 0u);
+    const uint32_t in_create_rc = adh(ADH_NID_CREATE, adh_name(0, "NKOTHER1"), 0u, 0u);
+    for (int w = 0; w < 120; w++) adh_audit_delay(cpu, 50000u); /* 6 s > 5 s */
+    {
+        const uint8_t want[1][6] = {{0x02u, 0x11u, 0x22u, 0x33u, 0x44u, 0x81u}};
+        char msg[224];
+        snprintf(msg, sizeof(msg), "adhoc audit u02 scan: a silent lobby leaves the group and its member "
+                 "alone (Scan 0x%08x, Create 0x%08x, state %u, events %u, last 0x%08x)", in_scan_rc,
+                 in_create_rc, adh_state(), s_adh_events, ADH_AT(s_adh_events - 1u).error);
+        expect(in_scan_rc == 0u && in_create_rc == 0u && adh_state() == 1u && s_adh_events == 5u &&
+                   ADH_AT(3).error == 0x80410b02u && ADH_AT(4).error == 0x80410b02u &&
+                   adh_audit_peer_list_is(want, 1), msg);
+    }
+    s_adh_shim.hold_lobby = 0;
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
            "adhoc audit u02 scan: cleanup");
     s_u02_scan_done = 1;
@@ -15338,6 +16419,15 @@ static int adh_p2_send_all(adh_p2_sock_t s, const void *buf, size_t n) {
 }
 
 extern uint64_t sr_host_monotonic_ms(void);
+
+/* Host time only: no guest thread gets a turn. */
+static void net_test_sleep_ms(unsigned ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    adh_p2_usleep((unsigned long)ms * 1000ul);
+#endif
+}
 
 /* How far a synthetic real-TCP peer thread has got. Each stage is set after the bytes it names
  * have been read or sent, so a guest that sees it can count on them being on the socket. */
@@ -15607,9 +16697,24 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
 }
 
 /* ---- #4085 Local play: a game hosts the room only when the launcher says so ---------------- */
+static int s_lp_room_after_net_term;
+
+/* Whether the runtime's events so far say that the room opened, and not that it closed. */
+static bool lp_room_open(void) {
+    const char *path = getenv("SR_BOOT_EVENT_FILE");
+    FILE *ev = path && path[0] ? fopen(path, "rb") : NULL;
+    char text[512] = "";
+    if (!ev) return false;
+    text[fread(text, 1u, sizeof(text) - 1u, ev)] = '\0';
+    fclose(ev);
+    return strstr(text, NK_LOCAL_PLAY_ROOM_OPEN_EVENT) && !strstr(text, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT);
+}
+
 static int s_lp_wait_connected;
 static int s_lp_connected;
 static int s_lp_closed_at_term;
+static const char *s_lp_offline_path;   /* Go offline is turned on while the game hosts, paused (#4959) */
+static int s_lp_closed_while_paused;
 extern void sr_hle_test_lan_host_any_port(bool on);
 extern void sr_hle_test_lan_host_ports(uint16_t *lobby_port, uint16_t *data_port);
 
@@ -15642,6 +16747,13 @@ static bool lp_ended(adh_p2_sock_t s) {
     return ended;
 }
 
+/* No room is served: the host is gone and names no port. */
+static bool lp_room_closed(void) {
+    uint16_t lobby_port = 0u, data_port = 0u;
+    sr_hle_test_lan_host_ports(&lobby_port, &data_port);
+    return !lobby_port && !data_port;
+}
+
 /* The game's ad hoc session as a game opens it: Net, Adhocctl, a handler and Create; with
  * s_lp_wait_connected, the wait for CONNECTED; then Term, which ends the session. */
 static void lp_main_fn(CpuState *cpu) {
@@ -15656,8 +16768,30 @@ static void lp_main_fn(CpuState *cpu) {
                          adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
                          adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u;
     if (started && s_lp_wait_connected) adh_p2_wait_state(cpu, 1u, 1u);
+    /* The socket library's Init and Term leave the group, and the room, as they are. */
+    s_lp_room_after_net_term = adh(0xe1d621d7u /* sceNetAdhocInit */, 0u, 0u, 0u) == 0u &&
+                               adh(0xa62c6f57u /* sceNetAdhocTerm */, 0u, 0u, 0u) == 0u &&
+                               lp_room_open();
     s_lp_connected = started && adh_state() == 1u && s_adh_events >= 1u &&
                      ADH_AT(0).event == 1 && ADH_AT(0).error == 0u;
+    if (s_lp_offline_path) {
+        /* A connection to each listener, made while the room is open: both end when the paused game
+         * looks, and the host is gone. Port numbers prove nothing here either (#5409). */
+        uint16_t open_lobby = 0u, open_data = 0u;
+        sr_hle_test_lan_host_ports(&open_lobby, &open_data);
+        const bool open = open_lobby && open_data;
+        const adh_p2_sock_t in_lobby = open ? lp_connect(open_lobby) : ADH_P2_BAD_SOCK;
+        const adh_p2_sock_t in_data = open ? lp_connect(open_data) : ADH_P2_BAD_SOCK;
+        FILE *f = fopen(s_lp_offline_path, "wb");
+        if (f) fclose(f);
+        s_lp_closed_while_paused = 0;
+        for (int w = 0; open && w < 600 && !lp_room_closed(); w++) {
+            sr_net_paused_look();
+            net_test_sleep_ms(5u);
+        }
+        const bool lobby_gone = lp_ended(in_lobby), data_gone = lp_ended(in_data);
+        s_lp_closed_while_paused = open && lp_room_closed() && lobby_gone && data_gone;
+    }
     /* Term ends the session, and the room with it: a connection to each listener ends. The port
      * numbers prove nothing then, since another program may take one as soon as it is free (#5409). */
     uint16_t lobby_port = 0u, data_port = 0u;
@@ -15760,6 +16894,16 @@ static void test_local_play_host_lifecycle(void) {
     expect(nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
            "local play: a host address without its prefix is refused the same way");
 
+    /* Go offline (#4959): the same settings that connect or host below do neither, and the game
+     * plays alone as with online play off. */
+    nk_offline_force_for_test(true);
+    lp_run("1", spec, "127.0.0.1/8", 1);
+    expect(s_lp_connected, "offline: the game's group still completes alone");
+    lp_run("1", spec, NULL, 1);
+    expect(s_lp_connected && nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
+           "offline: nothing listens and nothing connects");
+    nk_offline_force_for_test(false);
+
     /* Not hosting: Online play as before; no listener of the runtime's. */
     lp_run("1", spec, NULL, 0);
     expect(nk_lan_host_listeners_opened() == opened,
@@ -15794,10 +16938,275 @@ static void test_local_play_host_lifecycle(void) {
     }
     expect(nk_lan_host_listeners_opened() == opened + 2u,
            "local play: SR_LOCAL_PLAY_HOST naming the server's address opens the two listeners");
+    expect(s_lp_room_after_net_term,
+           "local play: sceNetAdhocTerm alone leaves the room open (#5063)");
     expect(s_lp_connected,
            "local play: the game's own client creates its group on its own host (CONNECTED)");
     expect(s_lp_closed_at_term,
            "local play: sceNetAdhocctlTerm stops the host and closes both listeners");
+
+    /* Go offline (#4959), turned on by any launcher while the hosting game is paused: its room
+     * closes with no guest thread running. Failing before: both listeners took connections until
+     * somebody played on. The host takes ports the system picks here too (#5409). */
+    static char offline_path[512];
+    snprintf(offline_path, sizeof(offline_path), "%s/hle_go_offline.file", HLE_BUILD_ROOT);
+    (void)remove(offline_path);
+    expect(nk_offline_use_file(offline_path) && !nk_offline(), "offline: not on yet");
+    s_lp_offline_path = offline_path;
+    opened = nk_lan_host_listeners_opened();
+    sr_hle_test_lan_host_any_port(true);
+    lp_run("1", spec, "127.0.0.1/8", 1);
+    sr_hle_test_lan_host_any_port(false);
+    expect(s_lp_connected && nk_lan_host_listeners_opened() == opened + 2u && s_lp_closed_while_paused,
+           "offline: a paused game closes the room it hosts");
+    s_lp_offline_path = NULL;
+    (void)remove(offline_path);
+    (void)nk_offline_use_file(NULL);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+/* #5896: this console joins a Local play room in which another player has its MAC address, as after
+ * a portable folder was copied. The host is the test's own, pumped while the game waits. */
+static NkLanHost *s_lp_twin_host;
+static int s_lp_twin_done;
+
+static void lp_twin_wait(CpuState *cpu, unsigned events) {
+    for (int i = 0; i < 80 && s_adh_events < events; i++) {
+        nk_lan_host_pump(s_lp_twin_host);
+        cpu->r[4] = 20000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    }
+}
+
+static void lp_twin_main_fn(CpuState *cpu) {
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+               adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u,
+           "same address: the console's own MAC");
+    uint8_t mac[6], login[NK_LOBBY_LOGIN_SIZE];
+    for (uint32_t i = 0u; i < 6u; i++) mac[i] = MEM_R8(ADH_P2_SELF_MAC + i);
+    adh_p2_sock_t twin = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(nk_lan_host_lobby_port(s_lp_twin_host));
+    const bool sent = twin != ADH_P2_BAD_SOCK && connect(twin, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
+                      nk_lobby_login(login, mac, "Twin", "TEST00001") == sizeof(login) &&
+                      send(twin, (const char *)login, sizeof(login), 0) == (int)sizeof(login);
+    NkLanHostStats st;
+    memset(&st, 0, sizeof(st));
+    for (int i = 0; sent && i < 80 && st.players == 0u; i++) {
+        nk_lan_host_pump(s_lp_twin_host);
+        nk_lan_host_stats(s_lp_twin_host, &st);
+        cpu->r[4] = 20000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    }
+    expect(st.players == 1u, "same address: the other player is in the room first");
+
+    s_test_toasts = 0u;
+    s_test_toast_head[0] = s_test_toast_text[0] = '\0';
+    expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u,
+           "same address: the game asks for its group");
+    lp_twin_wait(cpu, 1u);
+    expect(s_adh_events == 1u && adh_state() == 0u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u,
+           "same address: the game's request ends with ERROR/TIMEOUT, as after any lost lobby");
+    const bool told = s_test_toasts == 1u && strcmp(s_test_toast_head, "Another player has your console ID") == 0 &&
+                     strstr(s_test_toast_text, "Settings > Online and developer > Online play") != NULL &&
+                     strstr(s_test_toast_text, "New console ID") != NULL;
+    expect(told, "same address: the player reads the cause and the way out");
+    expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u, "same address: a second try starts");
+    lp_twin_wait(cpu, 2u);
+    expect(s_adh_events == 2u && ADH_AT(1).event == 0 && ADH_AT(1).error == 0x80410b05u && s_test_toasts == 1u,
+           "same address: it ends the same way and says it no second time");
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+
+    /* A new session. This time a socket call reads the refusal, without the control thread's turn, and
+     * the game's own request is the first to meet the dead lobby. */
+    s_test_toasts = 0u;
+    s_test_toast_head[0] = '\0';
+    s_adh_events = 0u;
+    expect(adh(0xe1d621d7u /* sceNetAdhocInit */, 0u, 0u, 0u) == 0u && adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+               adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+           "same address: a new session");
+    MEM_W32(ADH_P2_LEN, 0u);
+    nk_lan_host_stats(s_lp_twin_host, &st);
+    const uint32_t refused = st.closed_bad_login;
+    unsigned after = 0u; /* reads after the host refused, for the answer to cross loopback */
+    for (int i = 0; i < 400 && after < 50u; i++) {
+        nk_lan_host_pump(s_lp_twin_host);
+        (void)adh(0xc7c1fc57u /* GetPdpStat */, ADH_P2_LEN, 0u, 0u);
+        nk_lan_host_stats(s_lp_twin_host, &st);
+        if (st.closed_bad_login > refused) after++;
+        net_test_sleep_ms(1u);
+    }
+    expect(s_test_toasts == 0u, "same address: nothing is said before the game asks");
+    expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u && s_test_toasts == 1u &&
+               strcmp(s_test_toast_head, "Another player has your console ID") == 0,
+           "same address: a request that meets the refusal first tells the player too");
+    lp_twin_wait(cpu, 1u);
+    expect(s_adh_events == 1u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u && s_test_toasts == 1u,
+           "same address: and that request ends, with nothing said twice");
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)adh(0xa62c6f57u /* sceNetAdhocTerm */, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    if (twin != ADH_P2_BAD_SOCK) adh_p2_close_sock(twin);
+    s_lp_twin_done = 1;
+}
+
+static void test_local_play_same_address(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "same address: WSAStartup");
+#endif
+    NkLanHostConfig cfg;
+    char err[160], spec[64];
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.address = "127.0.0.1";
+    cfg.any_port_for_test = true;
+    s_lp_twin_host = nk_lan_host_start(&cfg, err, sizeof(err));
+    expect(s_lp_twin_host != NULL, "same address: the test's room opens");
+    if (s_lp_twin_host) {
+        snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)nk_lan_host_lobby_port(s_lp_twin_host),
+                 (unsigned)nk_lan_host_data_port(s_lp_twin_host));
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", spec);
+        hle_net_reset();
+        s_lp_twin_done = 0;
+        adh_run(ADH_P2_MAIN, lp_twin_main_fn);
+        expect(s_lp_twin_done, "same address: the game ran to its end");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        adh_fixture_end(loaded_end);
+        nk_lan_host_stop(s_lp_twin_host);
+        s_lp_twin_host = NULL;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+/* Review of 27 December, finding 9: what a joining game is told while the hosting game is paused. The
+ * room is the test's own host with the hosting game's client in it; the game under test is the second
+ * client, on another device as far as the host can tell. A paused hosting game pumps nothing, so here
+ * nobody pumps the host. The joining game's own deadline runs: five seconds of its time. */
+static NkLanHost *s_lp_pause_host;
+static int s_lp_pause_done;
+
+static void lp_pause_main_fn(CpuState *cpu) {
+    static const uint8_t owner_mac[6] = {0x02u, 0x61u, 0x62u, 0x63u, 0x64u, 0x65u};
+    const uint8_t grp[8] = {'P', 'A', 'U', 'S', 'E', 'G', 'R', 'P'};
+    char msg[288];
+    NkLanHostStats st;
+    NkAdhocRelayConfig cfg = {"127.0.0.1", nk_lan_host_lobby_port(s_lp_pause_host),
+                              nk_lan_host_data_port(s_lp_pause_host), NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *owner_rc = nk_relay_client_create(&cfg);
+    NkAdhocTransport *owner = owner_rc ? nk_relay_client_transport(owner_rc) : NULL;
+    const bool hosting = owner && owner->ops->login(owner, owner_mac, "Hosting", "TEST00001") == NK_NET_OK &&
+                         owner->ops->connect(owner, grp) == NK_NET_OK;
+    memset(&st, 0, sizeof(st));
+    for (int i = 0; hosting && i < 400 && st.groups == 0u; i++) {
+        nk_lan_host_pump(s_lp_pause_host);
+        owner->ops->pump(owner);
+        nk_lan_host_stats(s_lp_pause_host, &st);
+        net_test_sleep_ms(1u);
+    }
+    expect(hosting && st.groups == 1u && st.players == 1u, "paused host: the hosting game's room is open");
+    if (!hosting || st.groups != 1u) goto cleanup;
+
+    /* The hosting game is paused from here on. The joining game starts and asks for the room. */
+    s_adh_events = 0u;
+    const bool asked = adh_startup() && adh(ADH_NID_CONNECT, adh_name(0, "PAUSEGRP"), 0u, 0u) == 0u;
+    const uint64_t asked_at = sched_vtime_us();
+    for (int i = 0; i < 400 && s_adh_events < 1u; i++) {
+        owner->ops->pump(owner);
+        cpu->r[4] = 20000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    }
+    const uint64_t waited = sched_vtime_us() - asked_at;
+    nk_lan_host_stats(s_lp_pause_host, &st);
+    snprintf(msg, sizeof(msg), "paused host: with the host paused the join gets no answer and ends after five seconds "
+             "with ERROR/TIMEOUT (asked %d, events %u, event %d, error 0x%08x, state %u, after %u ms, host players %u)",
+             (int)asked, s_adh_events, s_adh_events ? ADH_AT(0).event : -1, s_adh_events ? ADH_AT(0).error : 0u,
+             adh_state(), (unsigned)(waited / 1000u), st.players);
+    expect(asked && s_adh_events == 1u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u && adh_state() == 0u &&
+               waited >= 5000000u && waited < 5600000u && st.players == 1u, msg);
+
+    /* The hosting game goes on. The host reads the login, the join that was given up and its leave; the
+     * late answer changes nothing for the joining game. */
+    for (int i = 0; i < 100; i++) {
+        nk_lan_host_pump(s_lp_pause_host);
+        owner->ops->pump(owner);
+        cpu->r[4] = 5000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    }
+    nk_lan_host_stats(s_lp_pause_host, &st);
+    snprintf(msg, sizeof(msg), "paused host: after the pause the joiner is logged in and out of the room again, and its "
+             "game hears nothing of the answer it gave up (events %u, state %u, host players %u, closed for a rule %u)",
+             s_adh_events, adh_state(), st.players, (unsigned)(st.closed_wrong_state + st.closed_bad_packet));
+    expect(s_adh_events == 1u && adh_state() == 0u && st.players == 2u && st.groups == 1u &&
+               st.closed_wrong_state == 0u && st.closed_bad_packet == 0u && st.closed_handshake == 0u, msg);
+
+    /* The game asks again, as a game does after a timeout, and is in the room with the hosting player. */
+    const uint32_t again = adh(ADH_NID_CONNECT, adh_name(0, "PAUSEGRP"), 0u, 0u);
+    for (int i = 0; i < 400 && s_adh_events < 2u; i++) {
+        nk_lan_host_pump(s_lp_pause_host);
+        owner->ops->pump(owner);
+        cpu->r[4] = 5000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    }
+    MEM_W32(ADH_P2_LEN, 2048u);
+    const uint32_t list_rc = adh(ADH_NID_PEER_LIST, ADH_P2_LEN, ADH_P2_BUF, 0u);
+    snprintf(msg, sizeof(msg), "paused host: asked again, the game is in the room with the hosting player (rc 0x%08x, "
+             "events %u, event %d, error 0x%08x, state %u, peer list 0x%08x with %u bytes)", again, s_adh_events,
+             s_adh_events > 1u ? ADH_AT(1).event : -1, s_adh_events > 1u ? ADH_AT(1).error : 0u, adh_state(), list_rc,
+             MEM_R32(ADH_P2_LEN));
+    expect(again == 0u && s_adh_events == 2u && ADH_AT(1).event == 1 && ADH_AT(1).error == 0u && adh_state() == 1u &&
+               list_rc == 0u && MEM_R32(ADH_P2_LEN) == 152u, msg);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+cleanup:
+    nk_relay_client_destroy(owner_rc);
+    s_lp_pause_done = 1;
+}
+
+static void test_local_play_join_while_the_host_is_paused(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "paused host: WSAStartup");
+#endif
+    NkLanHostConfig cfg;
+    char err[160], spec[64];
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.address = "127.0.0.1";
+    cfg.any_port_for_test = true;
+    s_lp_pause_host = nk_lan_host_start(&cfg, err, sizeof(err));
+    expect(s_lp_pause_host != NULL, "paused host: the test's room opens");
+    if (s_lp_pause_host) {
+        snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)nk_lan_host_lobby_port(s_lp_pause_host),
+                 (unsigned)nk_lan_host_data_port(s_lp_pause_host));
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", spec);
+        hle_net_reset();
+        s_lp_pause_done = 0;
+        adh_run(ADH_P2_MAIN, lp_pause_main_fn);
+        expect(s_lp_pause_done, "paused host: the game ran to its end");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        adh_fixture_end(loaded_end);
+        nk_lan_host_stop(s_lp_pause_host);
+        s_lp_pause_host = NULL;
+    }
 #ifdef _WIN32
     WSACleanup();
 #endif
@@ -16639,6 +18048,7 @@ typedef struct {
     uint32_t peer_id;
     uint8_t mac[6], group[8], nick[128], rx[2048];
     size_t rx_len;
+    uint64_t heard_ms; /* host time of its last lobby byte */
 } MiniRelayPeer;
 
 typedef struct {
@@ -16663,6 +18073,9 @@ typedef struct {
     /* Progress the guest waits for in host time (#3042), counted once the frames are sent. */
     atomic_int joins_answered;    /* group joins answered with their BSSID */
     atomic_int mid_session_drops; /* pump passes that closed every in-group lobby connection */
+    atomic_int pings_seen;        /* lobby PING frames */
+    atomic_int drop_streams;      /* closes every PDP socket's and PTP listener's stream once */
+    atomic_int stream_drops;      /* passes that did */
     volatile int silent_lobby;
     volatile int hold_connect_reply; /* joins the group but keeps the members and the BSSID back */
     volatile int inject_late_reply;  /* sends a member and a BSSID to a logged-in client once */
@@ -16673,6 +18086,8 @@ typedef struct {
     volatile int closed_unmatched_ptp_connects;
     volatile int last_login_ok;
     char last_login_nick[129], last_login_game[10];
+    atomic_int silence_limit_ms; /* closes a lobby connection silent for this long; 0 never */
+    atomic_int silence_drops;    /* lobby connections closed for that */
 #ifdef _WIN32
     uintptr_t th;
 #else
@@ -16725,6 +18140,15 @@ static void mr_send_stale_join_reply(adh_p2_sock_t fd) {
     mr_send(fd, bp, sizeof(bp));
 }
 
+/* After a reset Linux gives the error once and then the end; Windows gives the error every time. */
+static bool mr_would_block(void) {
+#ifdef _WIN32
+    return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+#endif
+}
+
 static void mr_pump_once(AdhP2MiniRelay *r) {
     for (;;) {
         adh_p2_sock_t c = accept(r->lobby_lsn, NULL, NULL);
@@ -16735,6 +18159,7 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
             if (!r->peers[i].active) {
                 memset(&r->peers[i], 0, sizeof(r->peers[i]));
                 r->peers[i].fd = c; r->peers[i].active = 1; r->peers[i].peer_id = (uint32_t)(i + 1);
+                r->peers[i].heard_ms = sr_host_monotonic_ms();
                 placed = 1; break;
             }
         }
@@ -16772,8 +18197,13 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
         }
         while (p->rx_len < sizeof(p->rx)) {
             int n = recv(p->fd, (char *)(p->rx + p->rx_len), (int)(sizeof(p->rx) - p->rx_len), 0);
-            if (n > 0) p->rx_len += (size_t)n;
-            else { if (n == 0) closed = 1; break; }
+            if (n > 0) { p->rx_len += (size_t)n; p->heard_ms = sr_host_monotonic_ms(); }
+            else { if (n == 0 || !mr_would_block()) closed = 1; break; }
+        }
+        const int silence_limit = atomic_load(&r->silence_limit_ms);
+        if (silence_limit && sr_host_monotonic_ms() - p->heard_ms >= (uint64_t)silence_limit) {
+            closed = 1;
+            atomic_fetch_add(&r->silence_drops, 1);
         }
         while (p->rx_len > 0u) {
             const uint8_t op = p->rx[0];
@@ -16783,6 +18213,7 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
             /* A silent lobby holds a scan back unanswered, as a slow server does: TCP keeps the
              * request, and the server answers it, in order, once it speaks again. */
             if (op == 4u && r->silent_lobby) break;
+            if (op == 0u) atomic_fetch_add(&r->pings_seen, 1);
             if (op == 1u) {
                 memcpy(p->mac, p->rx + 1, 6u);
                 memcpy(p->nick, p->rx + 7, 128u);
@@ -16855,6 +18286,14 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
         }
     }
     if (dropped_mid_session) atomic_fetch_add(&r->mid_session_drops, 1);
+    if (atomic_exchange(&r->drop_streams, 0)) {
+        for (int i = 0; i < 24; i++) {
+            MiniRelayConn *dc = &r->conns[i];
+            if (!dc->active || (dc->kind != 0 && dc->kind != 1)) continue;
+            adh_p2_close_sock(dc->fd); dc->fd = ADH_P2_BAD_SOCK; dc->active = 0;
+        }
+        atomic_fetch_add(&r->stream_drops, 1);
+    }
     for (int i = 0; i < 24; i++) {
         MiniRelayConn *dc = &r->conns[i];
         if (!dc->active) continue;
@@ -16968,6 +18407,9 @@ static int mr_start(AdhP2MiniRelay *r) {
     atomic_init(&r->drop_lobby_mid_session, 0);
     atomic_init(&r->joins_answered, 0);
     atomic_init(&r->mid_session_drops, 0);
+    atomic_init(&r->pings_seen, 0);
+    atomic_init(&r->drop_streams, 0);
+    atomic_init(&r->stream_drops, 0);
     r->lobby_lsn = socket(AF_INET, SOCK_STREAM, 0);
     r->data_lsn = socket(AF_INET, SOCK_STREAM, 0);
     if (r->lobby_lsn == ADH_P2_BAD_SOCK || r->data_lsn == ADH_P2_BAD_SOCK) return 0;
@@ -16983,6 +18425,8 @@ static int mr_start(AdhP2MiniRelay *r) {
     r->data_port = ntohs(sa.sin_port);
     mr_nonblock(r->lobby_lsn); mr_nonblock(r->data_lsn);
     r->group_bssid[0] = 0x02u; r->group_bssid[5] = 0x77u;
+    atomic_init(&r->silence_limit_ms, 0);
+    atomic_init(&r->silence_drops, 0);
     for (int i = 0; i < 6; i++) r->peers[i].fd = ADH_P2_BAD_SOCK;
     for (int i = 0; i < 24; i++) { r->conns[i].fd = ADH_P2_BAD_SOCK; r->conns[i].kind = -1; r->conns[i].partner = -1; }
 #ifdef _WIN32
@@ -17199,6 +18643,156 @@ static void test_adhoc_d4_ptp_open_connect_regression(void) {
 #endif
 }
 
+/* ---- #4952 the room rule, as a game and its player meet it ---- */
+static AdhP2MiniRelay *s_fair_srv;
+static int s_fair_done, s_fair_heard;
+static int fair_step(CpuState *cpu, NkAdhocTransport *tp) {
+    NkLobbyEvent ev[8];
+    int in = 0;
+    const size_t n = tp->ops->take_events(tp, ev, 8u);
+    for (size_t i = 0u; i < n; i++) {
+        in |= ev[i].kind == NK_LOBBY_CONNECT_BSSID;
+        s_fair_heard += ev[i].kind == NK_LOBBY_CONNECT;
+    }
+    cpu->r[4] = 2000u;
+    (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+#ifdef _WIN32
+    Sleep(1u);
+#else
+    adh_p2_usleep(1000);
+#endif
+    return in;
+}
+
+/* Online play against a relay that is no Nakagawa: another player has the room, then this game asks
+ * for it, with "Play with PSP and PPSSPP players" on (the default) and off. The game always gets the
+ * room; a player who does not match is not in its peer list, and the player reads why. */
+static void fair_main_fn(CpuState *cpu) {
+    static const NkRoomTag ours = {{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
+    static const char older[] = "Update Nakagawa on every device and rebuild the game.";
+    static const char off[] = "\"Play with PSP and PPSSPP players\" is off in Settings.";
+    static const struct {
+        const NkRoomTag *other;
+        const char *build, *send, *cross_play; /* SR_ADHOC_BUILD, _ROOM_TAG and _CROSS_PLAY; NULL: not set */
+        const char *says; /* NULL: they play */
+        int seen;         /* the other player, whose switch is on, sees this one */
+    } cases[] = {
+        {&ours, "0123456789abcdef", "1", NULL, NULL, 1},
+        {NULL, "0123456789abcdef", "1", NULL, NULL, 1},
+        {NULL, "0123456789abcdef", "1", "1", NULL, 1},
+        {&ours, "fedcba9876543210", "1", "1", older, 0},
+        {&ours, "0123456789abcdef", "1", "0", NULL, 1},
+        {&ours, "fedcba9876543210", "1", "0", older, 0},
+        {NULL, "0123456789abcdef", "1", "0", off, 1},
+        /* No tag goes out before its card is answered: as v0.1.0, it plays with everybody. */
+        {&ours, "fedcba9876543210", "0", NULL, NULL, 1},
+        {&ours, "fedcba9876543210", NULL, NULL, NULL, 1},
+        {&ours, "fedcba9876543210", "0", "0", older, 1},
+        {&ours, "0123456789abcdef", "0", "0", NULL, 1},
+        /* Nor from a game whose build is not known. */
+        {&ours, "unknown", "1", NULL, NULL, 1},
+        {&ours, NULL, "1", NULL, NULL, 1},
+    };
+    static const uint8_t peer_mac[6] = {0x02u, 0x33u, 0x44u, 0x55u, 0x66u, 0x78u};
+    static const uint8_t grp[8] = {'F', 'A', 'I', 'R', 'R', 'O', 'O', 'M'};
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '4'};
+    char msg[360];
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u, "fair: sceNetInit");
+    for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        NkAdhocRelayConfig pcfg = {"127.0.0.1", s_fair_srv->lobby_port, s_fair_srv->data_port, 0u};
+        NkAdhocRelayClient *peer = nk_relay_client_create(&pcfg);
+        NkAdhocTransport *tp = nk_relay_client_transport(peer);
+        nk_relay_client_set_room_tag(peer, cases[c].other, true, true);
+        int peer_in = 0;
+        expect(tp->ops->login(tp, peer_mac, "Other", "TEST00004") == NK_NET_OK && tp->ops->connect(tp, grp) == NK_NET_OK,
+               "fair: the other player asks for the room");
+        for (int w = 0; w < 2000 && !peer_in; w++) peer_in = fair_step(cpu, tp);
+        expect(peer_in, "fair: the other player has the room");
+
+        const unsigned toasts = s_test_toasts;
+        for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+        for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+        hle_test_setenv("SR_ADHOC_BUILD", cases[c].build);
+        hle_test_setenv("SR_ADHOC_CROSS_PLAY", cases[c].cross_play);
+        hle_test_setenv("SR_ADHOC_ROOM_TAG", cases[c].send);
+        s_adh_events = 0u;
+        expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+               "fair: AdhocctlInit and AddHandler return 0");
+        expect(adh(ADH_NID_CONNECT, adh_name(0, "FAIRROOM"), 0u, 0u) == 0u, "fair: Connect returns 0");
+        s_fair_heard = 0;
+        for (int w = 0; w < 2000 && s_adh_events == 0u; w++) (void)fair_step(cpu, tp);
+        for (int w = 0; w < 50; w++) (void)fair_step(cpu, tp);
+        snprintf(msg, sizeof(msg), "fair case %u: the other player %s this one", (unsigned)c,
+                 cases[c].seen ? "hears of" : "does not hear of");
+        expect(s_fair_heard == cases[c].seen, msg);
+        const int joined = s_adh_events >= 1u && ADH_AT(0).event == 1 && ADH_AT(0).error == 0u && adh_state() == 1u;
+        snprintf(msg, sizeof(msg), "fair case %u: the game is in the room (state=%u events=%u)", (unsigned)c,
+                 adh_state(), s_adh_events);
+        expect(joined, msg);
+        MEM_W32(ADH_P2_LEN, 512u);
+        const uint32_t peers = adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u);
+        snprintf(msg, sizeof(msg), "fair case %u: the other player is %s (0x%08x, %u bytes)", (unsigned)c,
+                 cases[c].says ? "not listed" : "listed", peers, MEM_R32(ADH_P2_LEN));
+        expect(peers == 0u && MEM_R32(ADH_P2_LEN) == (cases[c].says ? 0u : 152u), msg);
+        snprintf(msg, sizeof(msg), "fair case %u: the player reads \"%s\"", (unsigned)c, s_test_toast_text);
+        expect(cases[c].says ? s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Some players are hidden") == 0 &&
+                                   strcmp(s_test_toast_text, cases[c].says) == 0
+                             : s_test_toasts == toasts, msg);
+        expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "fair: AdhocctlTerm returns 0");
+        nk_relay_client_destroy(peer);
+        for (int w = 0; w < 50; w++) {
+            cpu->r[4] = 2000u;
+            (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+#ifdef _WIN32
+            Sleep(1u);
+#else
+            adh_p2_usleep(1000);
+#endif
+        }
+    }
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_fair_done = 1;
+}
+
+static void test_adhoc_room_rule(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "fair: WSAStartup");
+#endif
+    static AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "fair: mini relay started");
+    if (srv.running) {
+        char srv_spec[64];
+        char *build = hle_test_env_save("SR_ADHOC_BUILD");
+        char *cross_play = hle_test_env_save("SR_ADHOC_CROSS_PLAY");
+        char *room_tag = hle_test_env_save("SR_ADHOC_ROOM_TAG");
+        snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
+        s_fair_srv = &srv;
+        s_fair_done = 0;
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, fair_main_fn);
+        expect(s_fair_done == 1, "fair: every case ran");
+        expect(srv.kicked == 0, "fair: the lobby put nobody out");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+        hle_test_env_restore("SR_ADHOC_BUILD", build);
+        hle_test_env_restore("SR_ADHOC_CROSS_PLAY", cross_play);
+        hle_test_env_restore("SR_ADHOC_ROOM_TAG", room_tag);
+        adh_fixture_end(loaded_end);
+        mr_stop(&srv);
+        s_fair_srv = NULL;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 /* ---- D3 regression: dead or silent lobby ends Create/Scan/group with event + log -------- */
 static AdhP2MiniRelay *s_d3_srv;
 static int s_d3_done;
@@ -17258,7 +18852,8 @@ static void d3_main_fn(CpuState *cpu) {
            ADH_AT(0).error == 0x80410b05u && adh_state() == 0u, msg);
     expect(adh_ff_works(), "d3.1: fast forward works again after a lobby lost before the join ended");
     const uint32_t after_dead = adh(ADH_NID_SCAN, 0u, 0u, 0u);
-    /* A game that looks only at the events must get one for a request made after the loss, too. */
+    /* Straight after the loss no new login goes out. A game that looks only at the events must get one
+     * for that request, too. */
     for (int w = 0; w < 400 && s_adh_events < 2u; w++) d3_step(cpu);
     snprintf(msg, sizeof(msg), "d3.1: Scan after dead lobby returns 0 and ends with an error (0x%08x events=%u "
              "ev=%d err=0x%08x)", after_dead, s_adh_events, s_adh_events > 1u ? ADH_AT(1).event : -1,
@@ -17266,6 +18861,14 @@ static void d3_main_fn(CpuState *cpu) {
     expect(after_dead == 0u && s_adh_events == 2u && ADH_AT(1).event == 0 && ADH_AT(1).error == 0x80410b05u &&
            adh_state() == 0u, msg);
     expect(adh_ff_works(), "d3.1: a Scan holds nothing");
+    /* #5661: from two seconds after the last login on, a request logs in again. */
+    nk_relay_client_advance_clock_for_test(3000u);
+    s_d3_srv->drop_lobby_on_connect = 0;
+    const uint32_t later_rc = adh(ADH_NID_SCAN, 0u, 0u, 0u);
+    for (int w = 0; w < 200 && s_adh_events < 3u; w++) d3_step(cpu);
+    snprintf(msg, sizeof(msg), "d3.1: a later Scan logs in again and completes (rc=0x%08x events=%u ev=%d)",
+             later_rc, s_adh_events, s_adh_events > 2u ? ADH_AT(2).event : -1);
+    expect(later_rc == 0u && s_adh_events == 3u && ADH_AT(2).event == 3 && ADH_AT(2).error == 0u, msg);
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d3.1: cleanup");
 
@@ -17309,10 +18912,23 @@ static void d3_main_fn(CpuState *cpu) {
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
            adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0u, "d3.3: Scan starts against silent lobby");
     expect(adh_ff_works(), "d3.3: a Scan joins no room: fast forward works during it");
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    static char timeout_log[4096];
+    timeout_log[0] = '\0';
+    for (int w = 0; w < 20; w++) d3_step(cpu); /* the login reaches the server in real time */
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     for (int w = 0; w < 120 && s_adh_events == 0u; w++) {
         cpu->r[4] = 50000u; /* 120 * 50ms = 6.0s virtual time > 5.0s adhocDefaultTimeout */
         (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
     }
+    if (capturing) {
+        hle_data_stderr_capture_end(capture, saved_fd, timeout_log, sizeof(timeout_log));
+        fprintf(stderr, "%s", timeout_log);
+    }
+    expect(strstr(timeout_log, "HLE: online ad hoc scan given up: the server did not answer within 5000 ms; "
+                               "the game gets TIMEOUT and can ask again") != NULL,
+           "d3.3: the log names the request and that the server was silent");
     snprintf(msg, sizeof(msg),
              "d3.3: silent lobby times out Scan with ERROR/TIMEOUT (events=%u ev=%d err=0x%08x state=%u)",
              s_adh_events, s_adh_events ? ADH_AT(0).event : -1,
@@ -17448,16 +19064,337 @@ static void d3_main_fn(CpuState *cpu) {
     s_d3_done = 1;
 }
 
+/* ---- #5954: a lobby lost in a match ends the game's sockets ------------------------------- */
+static AdhP2MiniRelay *s_lost_srv;
+static NkAdhocTransport *s_lost_peer;
+static int s_lost_done;
+
+static void lost_step(CpuState *cpu) {
+    s_lost_peer->ops->pump(s_lost_peer);
+    d3_step(cpu);
+}
+
+/* PdpRecv into ADH_P2_BUF; `timeout_us` 0 asks without waiting. */
+static uint32_t lost_pdp_recv(CpuState *cpu, int32_t pdp, uint32_t timeout_us) {
+    MEM_W32(ADH_P2_LEN, 64u);
+    return adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)pdp, ADH_P2_STAT, ADH_P2_PORT,
+                         ADH_P2_BUF, ADH_P2_LEN, timeout_us, timeout_us ? 0u : 1u /* nonblock */, 0u);
+}
+
+static uint32_t lost_pdp_send(CpuState *cpu, int32_t pdp) {
+    return adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp, ADH_P2_PEER_MAC, 0x5501u,
+                         ADH_P2_BUF, 4u, 0u, 1u /* nonblock */, 0u);
+}
+
+/* The peer's datagram of one byte reaches the game's socket. */
+static bool lost_pdp_works(CpuState *cpu, int peer_pdp, const uint8_t self_mac[6], int32_t pdp, char tag) {
+    if (s_lost_peer->ops->pdp_send(s_lost_peer, peer_pdp, self_mac, 0x5500u, &tag, 1u) != NK_NET_OK) return false;
+    uint32_t rc = 0x80410709u;
+    for (int w = 0; w < 400 && rc == 0x80410709u; w++) {
+        lost_step(cpu);
+        rc = lost_pdp_recv(cpu, pdp, 0u);
+    }
+    return rc == 0u && MEM_R8(ADH_P2_BUF) == (uint8_t)tag;
+}
+
+/* The server closes every lobby connection that is silent for half a second (a PING goes out every
+ * five). True once it closed `conns` of them. */
+static bool lost_by_silence(CpuState *cpu, int conns) {
+    const int before = atomic_load(&s_lost_srv->silence_drops);
+    atomic_store(&s_lost_srv->silence_limit_ms, 500);
+    const bool closed = adh_p2_wait_peer(cpu, &s_lost_srv->silence_drops, before + conns);
+    atomic_store(&s_lost_srv->silence_limit_ms, 0);
+    return closed;
+}
+
+/* A pause of LOST_PAUSE_MS of host time, longer than the server lets a player be silent. The other
+ * player's game goes on. */
+enum { LOST_PAUSE_LIMIT_MS = 8000, LOST_PAUSE_MS = 9000 };
+static uint64_t s_lost_pause_end;
+static SrPauseFrame lost_pause_frame(void) {
+    if (!s_lost_pause_end) s_lost_pause_end = sr_host_monotonic_ms() + (uint64_t)LOST_PAUSE_MS;
+    s_lost_peer->ops->pump(s_lost_peer);
+#ifdef _WIN32
+    Sleep(10u);
+#else
+    adh_p2_usleep(10000ul);
+#endif
+    return sr_host_monotonic_ms() >= s_lost_pause_end ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
+}
+
+static void lost_main_fn(CpuState *cpu) {
+    static const uint8_t peer_mac[6] = {0x02u, 0x54u, 0x54u, 0x54u, 0x54u, 0x54u};
+    const uint8_t grp[8] = {'L', 'O', 'S', 'T', 'G', 'R', 'P', '1'};
+    char msg[320];
+    NkAdhocRelayConfig pcfg = {"127.0.0.1", s_lost_srv->lobby_port, s_lost_srv->data_port, 0u};
+    NkAdhocRelayClient *peer_rc = nk_relay_client_create(&pcfg);
+    s_lost_peer = peer_rc ? nk_relay_client_transport(peer_rc) : NULL;
+    const bool peer_up = s_lost_peer &&
+                         s_lost_peer->ops->login(s_lost_peer, peer_mac, "LostPeer", "TEST00001") == NK_NET_OK &&
+                         s_lost_peer->ops->connect(s_lost_peer, grp) == NK_NET_OK;
+    expect(peer_up, "lost: the peer logs in");
+    if (!peer_up) goto cleanup;
+    const int peer_pdp = s_lost_peer->ops->pdp_open(s_lost_peer, 0x5501u);
+    const int peer_lsn = s_lost_peer->ops->ptp_listen(s_lost_peer, 0x5503u, 4);
+    for (int w = 0; w < 400 && atomic_load(&s_lost_srv->joins_answered) == 0; w++) lost_step(cpu);
+
+    /* In a match: a PDP socket, a PTP stream to the peer and a PTP listener. */
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, peer_mac[i]);
+    s_adh_events = 0u;
+    expect(adh_startup() && adh(ADH_NID_WLAN_ETHER, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "LOSTGRP1"), 0u, 0u) == 0u &&
+               adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u, "lost: the game asks for the group");
+    uint8_t self_mac[6];
+    for (uint32_t i = 0u; i < 6u; i++) self_mac[i] = MEM_R8(ADH_P2_SELF_MAC + i);
+    for (int w = 0; w < 400 && adh_state() != 1u; w++) lost_step(cpu);
+    const int32_t pdp = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x5500u, 0x1000u);
+    const int32_t lsn = (int32_t)adh_call_full(0xe08bdac1u /* PtpListen */, cpu->r[29], ADH_P2_SELF_MAC,
+                                               0x5504u, 0x1000u, 100000u, 3u, 2u, 0u, 0u);
+    const int32_t ptp = (int32_t)adh_call_full(0x877f6d66u /* PtpOpen */, cpu->r[29], ADH_P2_SELF_MAC, 0x5502u,
+                                               ADH_P2_PEER_MAC, 0x5503u, 0x1000u, 100000u, 3u, 0u);
+    uint32_t conn_rc = 0xffffffffu;
+    for (int w = 0; w < 400 && conn_rc != 0u; w++) {
+        lost_step(cpu);
+        conn_rc = adh(0xfc6fc07bu /* PtpConnect */, (uint32_t)ptp, 0u, 1u /* nonblock */);
+    }
+    const bool in_match = adh_state() == 1u && s_adh_events == 1u && pdp > 0 && lsn > 0 && ptp > 0 &&
+                          conn_rc == 0u && peer_pdp >= 0 && peer_lsn >= 0 &&
+                          lost_pdp_works(cpu, peer_pdp, self_mac, pdp, 'a') && lost_pdp_send(cpu, pdp) == 0u;
+    snprintf(msg, sizeof(msg), "lost: in the group with working sockets (state=%u events=%u pdp=%d listen=%d "
+             "ptp=%d connect=0x%08x)", adh_state(), s_adh_events, pdp, lsn, ptp, conn_rc);
+    expect(in_match, msg);
+    if (!in_match) goto cleanup;
+
+    /* A paused game keeps its place: the server closes a lobby silent for 8 seconds, the pause takes 9.
+     * MUTANT: no sr_sched_pause_keep_alive -- the server closes the game's lobby in the pause. */
+    static const SrPauseHost pause_host = {.frame = lost_pause_frame};
+    const SrPauseHost *old_host = sr_sched_pause_host;
+    const int drops0 = atomic_load(&s_lost_srv->silence_drops);
+    const uint64_t pauses0 = sched_pause_count();
+    s_lost_pause_end = 0u;
+    atomic_store(&s_lost_srv->silence_limit_ms, LOST_PAUSE_LIMIT_MS);
+    sr_sched_pause_host = &pause_host;
+    const SrPauseVerdict asked = sched_pause_request(SR_PAUSE_SRC_SCRIPT);
+    for (int w = 0; w < 20 && sched_pause_count() == pauses0; w++) lost_step(cpu);
+    sr_sched_pause_host = old_host;
+    atomic_store(&s_lost_srv->silence_limit_ms, 0);
+    for (int w = 0; w < 20; w++) lost_step(cpu);
+    const int drops = atomic_load(&s_lost_srv->silence_drops) - drops0;
+    snprintf(msg, sizeof(msg), "lost: a paused game keeps its place in the match (verdict %d pauses %u closed %d "
+             "state %u events %u)", (int)asked, (unsigned)(sched_pause_count() - pauses0), drops, adh_state(),
+             s_adh_events);
+    expect(asked == SR_PAUSE_ACCEPTED && sched_pause_count() == pauses0 + 1u && drops == 0 && adh_state() == 1u &&
+               s_adh_events == 1u, msg);
+    expect(lost_pdp_works(cpu, peer_pdp, self_mac, pdp, 'p') && lost_pdp_send(cpu, pdp) == 0u,
+           "lost: its socket still works after the pause");
+    if (drops) goto cleanup;
+
+    /* The server closes the silent lobby and leaves the data streams open. The game gets its event
+     * and, if it ignores that, the answer of a lost data stream from every socket. What a PDP socket
+     * had received can still be read.
+     * MUTANT: adhoc_pump_lobby does not end the sockets -- each call below waits or succeeds. */
+    expect(s_lost_peer->ops->pdp_send(s_lost_peer, peer_pdp, self_mac, 0x5500u, "b", 1u) == NK_NET_OK,
+           "lost: a datagram is on its way");
+    for (int w = 0; w < 40; w++) lost_step(cpu);
+    expect(lost_by_silence(cpu, 2), "lost: the server closed the silent lobby connections");
+    for (int w = 0; w < 400 && s_adh_events < 2u; w++) lost_step(cpu);
+    expect(s_adh_events == 2u && ADH_AT(1).event == 2 && ADH_AT(1).error == 0x80410b09u && adh_state() == 0u,
+           "lost: the game gets one DISCONNECT");
+    const uint32_t queued_rc = lost_pdp_recv(cpu, pdp, 0u);
+    const uint8_t queued = MEM_R8(ADH_P2_BUF);
+    expect(queued_rc == 0u && queued == 'b', "lost: the datagram that had arrived is still read");
+    MEM_W32(ADH_P2_SDS, (uint32_t)pdp);
+    MEM_W32(ADH_P2_SDS + 4u, 0x0003u);
+    MEM_W32(ADH_P2_SDS + 8u, 0u);
+    const uint32_t poll_rc = adh(0x7a662d6bu /* PollSocket */, ADH_P2_SDS, 1u, 100000u);
+    const uint32_t poll_ev = MEM_R32(ADH_P2_SDS + 8u);
+    const uint32_t recv_rc = lost_pdp_recv(cpu, pdp, 1000000u);
+    const uint32_t send_rc = lost_pdp_send(cpu, pdp);
+    MEM_W32(ADH_P2_LEN, 4u);
+    const uint32_t ptp_recv_rc = adh_call5(0x8bea2b3eu /* PtpRecv */, (uint32_t)ptp, ADH_P2_BUF, ADH_P2_LEN,
+                                           1000000u, 0u);
+    MEM_W32(ADH_P2_LEN, 4u);
+    const uint32_t ptp_send_rc = adh_call5(0x4da4c788u /* PtpSend */, (uint32_t)ptp, ADH_P2_BUF, ADH_P2_LEN,
+                                           1000000u, 0u);
+    const uint32_t accept_rc = adh_call5(0x9df81198u /* PtpAccept */, (uint32_t)lsn, 0u, 0u, 1000000u, 0u);
+    snprintf(msg, sizeof(msg), "lost: every socket answers DISCONNECTED (PdpRecv 0x%08x PdpSend 0x%08x PtpRecv "
+             "0x%08x PtpSend 0x%08x PtpAccept 0x%08x)", recv_rc, send_rc, ptp_recv_rc, ptp_send_rc, accept_rc);
+    expect(recv_rc == 0x8041070cu && send_rc == 0x8041070cu && ptp_recv_rc == 0x8041070cu &&
+               ptp_send_rc == 0x8041070cu && accept_rc == 0x8041070cu, msg);
+    snprintf(msg, sizeof(msg), "lost: PollSocket raises DISCONNECT (rc 0x%08x events 0x%x)", poll_rc, poll_ev);
+    expect(poll_rc == 0x80410717u && (poll_ev & 0x0800u) != 0u, msg);
+    for (int w = 0; w < 60; w++) lost_step(cpu);
+    expect(s_adh_events == 2u, "lost: no second event follows");
+
+    /* The game connects again and is in a group: the old sockets stay ended, a new one works. */
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_SELF_MAC + i, self_mac[i]);
+    s_adh_events = 0u;
+    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+               adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "LOSTGRP1"), 0u, 0u) == 0u, "lost: the game connects again");
+    for (int w = 0; w < 400 && adh_state() != 1u; w++) lost_step(cpu);
+    const uint32_t old_recv = lost_pdp_recv(cpu, pdp, 0u), old_send = lost_pdp_send(cpu, pdp);
+    MEM_W32(ADH_P2_LEN, 4u);
+    const uint32_t old_ptp = adh_call5(0x8bea2b3eu /* PtpRecv */, (uint32_t)ptp, ADH_P2_BUF, ADH_P2_LEN, 0u, 1u);
+    snprintf(msg, sizeof(msg), "lost: in a group again, the old sockets stay DISCONNECTED (state %u PdpRecv "
+             "0x%08x PdpSend 0x%08x PtpRecv 0x%08x)", adh_state(), old_recv, old_send, old_ptp);
+    expect(adh_state() == 1u && old_recv == 0x8041070cu && old_send == 0x8041070cu && old_ptp == 0x8041070cu, msg);
+    expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp, 0u, 0u) == 0u, "lost: the old socket is deleted");
+    const int32_t pdp2 = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x5500u, 0x1000u);
+    for (int w = 0; w < 40; w++) lost_step(cpu); /* the new stream reaches the server */
+    expect(pdp2 > 0 && lost_pdp_works(cpu, peer_pdp, self_mac, pdp2, 'c'), "lost: a new socket receives");
+
+    /* Out of a group nothing changes: the sockets of a game that left its group stay as they are. */
+    s_adh_events = 0u;
+    expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u, "lost: the game leaves its group");
+    for (int w = 0; w < 400 && s_adh_events < 1u; w++) lost_step(cpu);
+    const bool left = s_adh_events == 1u && ADH_AT(0).event == 2 && ADH_AT(0).error == 0u;
+    expect(left && lost_by_silence(cpu, 1), "lost: the server closed the lobby of a game in no group");
+    for (int w = 0; w < 60; w++) lost_step(cpu);
+    const uint32_t idle_recv = lost_pdp_recv(cpu, pdp2, 0u), idle_send = lost_pdp_send(cpu, pdp2);
+    snprintf(msg, sizeof(msg), "lost: outside a group the socket waits as before (events %u PdpRecv 0x%08x "
+             "PdpSend 0x%08x)", s_adh_events, idle_recv, idle_send);
+    expect(s_adh_events == 1u && idle_recv == 0x80410709u && idle_send == 0u, msg);
+cleanup:
+    nk_relay_client_destroy(peer_rc);
+    s_lost_peer = NULL;
+    (void)adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    expect(sr_sched_pause_keep_alive == NULL, "lost: no pause calls into an ended session");
+    s_lost_done = 1;
+}
+
+static void test_adhoc_lobby_lost_in_a_match(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "lost: WSAStartup");
+#endif
+    AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "lost: mini relay started");
+    if (srv.running) {
+        s_lost_srv = &srv;
+        char srv_spec[64];
+        snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port,
+                 (unsigned)srv.data_port);
+        s_lost_done = 0;
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, lost_main_fn);
+        expect(s_lost_done == 1, "lost: flow completed");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+        adh_fixture_end(loaded_end);
+        mr_stop(&srv);
+        s_lost_srv = NULL;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+/* ---- Review of 27 December, the same kind as its findings: a scan lists no group whose name no group has ----
+ * A server sends a group's name as some client wrote it. One with a byte that is no letter or digit
+ * could not be joined, and is not handed to the game.
+ * MUTANT: adhoc_record_scan without the name check -- the scan lists one group. */
+static AdhP2MiniRelay *s_scan_srv;
+static int s_scan_done;
+
+static void scan_name_main_fn(CpuState *cpu) {
+    static const uint8_t peer_mac[6] = {0x02u, 0x64u, 0x65u, 0x66u, 0x67u, 0x68u};
+    const uint8_t bad[8] = {'B', 'A', 'D', 0x01u, '-', ' ', '!', 0u};
+    char msg[224];
+    NkAdhocRelayConfig pcfg = {"127.0.0.1", s_scan_srv->lobby_port, s_scan_srv->data_port, 0u};
+    NkAdhocRelayClient *peer_rc = nk_relay_client_create(&pcfg);
+    NkAdhocTransport *tp = peer_rc ? nk_relay_client_transport(peer_rc) : NULL;
+    const bool peer_up = tp && tp->ops->login(tp, peer_mac, "ScanPeer", "TEST00001") == NK_NET_OK &&
+                         tp->ops->connect(tp, bad) == NK_NET_OK;
+    for (int w = 0; peer_up && w < 400 && atomic_load(&s_scan_srv->joins_answered) == 0; w++) {
+        tp->ops->pump(tp);
+        net_test_sleep_ms(1u);
+    }
+    expect(peer_up && atomic_load(&s_scan_srv->joins_answered) == 1, "scan name: a client made a group with a name no group has");
+    s_adh_events = 0u;
+    const bool asked = adh_startup() && adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0u;
+    for (int w = 0; w < 400 && s_adh_events < 1u; w++) {
+        if (tp) tp->ops->pump(tp);
+        d3_step(cpu);
+    }
+    MEM_W32(ADH_P2_LEN, 0xffffu);
+    const uint32_t info_rc = adh(0x81aee1beu /* GetScanInfo */, ADH_P2_LEN, 0u, 0u);
+    snprintf(msg, sizeof(msg), "scan name: the scan ends and lists no group with that name (asked %d, events %u, event %d, "
+             "GetScanInfo 0x%08x with %u bytes)", (int)asked, s_adh_events, s_adh_events ? ADH_AT(0).event : -1, info_rc,
+             MEM_R32(ADH_P2_LEN));
+    expect(asked && s_adh_events == 1u && ADH_AT(0).event == 3 && ADH_AT(0).error == 0u && info_rc == 0u &&
+               MEM_R32(ADH_P2_LEN) == 0u, msg);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    nk_relay_client_destroy(peer_rc);
+    s_scan_done = 1;
+}
+
+static void test_adhoc_scan_lists_only_real_group_names(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "scan name: WSAStartup");
+#endif
+    AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "scan name: mini relay started");
+    if (srv.running) {
+        s_scan_srv = &srv;
+        char srv_spec[64];
+        snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
+        s_scan_done = 0;
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, scan_name_main_fn);
+        expect(s_scan_done == 1, "scan name: flow completed");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+        adh_fixture_end(loaded_end);
+        mr_stop(&srv);
+        s_scan_srv = NULL;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 /* ---- Online play turned off in the launcher while the game runs (#1139) ------------------- */
 static AdhP2MiniRelay *s_off_srv;
 static const char *s_off_path;
 static int s_off_done;
+/* How online play is turned off: by the launcher that started the game (SR_ADHOC_OFF_FILE), or by
+ * Go offline's own file, which any launcher may write (#4959), with the game going on or paused. */
+enum { OFF_BY_LAUNCHER, OFF_BY_GO_OFFLINE, OFF_BY_GO_OFFLINE_PAUSED };
+static int s_off_how;
 
 static int off_active_peers(void) {
     int n = 0;
     for (int i = 0; i < 6; i++) n += s_off_srv->peers[i].active ? 1 : 0;
     return n;
 }
+
+/* What the pause loop does, for up to 3 s and until `done`: no guest thread gets a turn. */
+static bool off_paused_until(bool (*done)(void)) {
+    for (int w = 0; w < 600; w++) {
+        sr_net_paused_look();
+        if (done()) return true;
+        net_test_sleep_ms(5u);
+    }
+    return false;
+}
+static bool off_server_empty(void) { return off_active_peers() == 0; }
 
 static void off_main_fn(CpuState *cpu) {
     char msg[288];
@@ -17493,6 +19430,10 @@ static void off_main_fn(CpuState *cpu) {
     FILE *marker = fopen(s_off_path, "wb");
     expect(marker != NULL, "off: the marker file is written");
     if (marker) fclose(marker);
+    if (s_off_how == OFF_BY_GO_OFFLINE_PAUSED) {
+        expect(off_paused_until(off_server_empty) && s_adh_events == 1u,
+               "off: a paused game leaves the relay with no guest thread running");
+    }
     /* The runtime looks at most every 250 ms of host time; give it up to 3 s. */
     for (int w = 0; w < 600 && (s_adh_events < 2u || off_active_peers() != 0); w++) d3_step(cpu);
     snprintf(msg, sizeof(msg),
@@ -17503,6 +19444,8 @@ static void off_main_fn(CpuState *cpu) {
     expect(s_adh_events == 2u && ADH_AT(1).event == 2 && ADH_AT(1).error == 0x80410b09u &&
            adh_state() == 0u && off_active_peers() == 0, msg);
     expect(adh_ff_works(), "off: fast forward works again after online play was turned off");
+    expect(nk_offline() == (s_off_how != OFF_BY_LAUNCHER),
+           "off: only Go offline refuses every connection of the run (#4959)");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "off: Term");
     /* The game starts ad hoc again in the same run: no connection is made. */
@@ -17522,7 +19465,8 @@ static void off_main_fn(CpuState *cpu) {
     s_off_done = 1;
 }
 
-static void test_adhoc_turned_off_in_launcher(void) {
+static void test_adhoc_turned_off_in_launcher(int how) {
+    s_off_how = how;
 #ifdef _WIN32
     WSADATA wsa;
     expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "off: WSAStartup");
@@ -17543,10 +19487,12 @@ static void test_adhoc_turned_off_in_launcher(void) {
         hle_test_setenv("SR_ADHOC_ENABLED", "1");
         hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
         hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
-        hle_test_setenv("SR_ADHOC_OFF_FILE", path);
+        if (how == OFF_BY_LAUNCHER) hle_test_setenv("SR_ADHOC_OFF_FILE", path);
+        else expect(nk_offline_use_file(path) && !nk_offline(), "off: online before the file is there");
         hle_net_reset();
         adh_run(ADH_P2_MAIN, off_main_fn);
         expect(s_off_done == 1, "off: turned-off regression finished");
+        (void)nk_offline_use_file(NULL);
         hle_net_reset();
         hle_test_setenv("SR_ADHOC_ENABLED", NULL);
         hle_test_setenv("SR_ADHOC_SERVER", NULL);
@@ -17564,9 +19510,10 @@ static void test_adhoc_turned_off_in_launcher(void) {
 }
 
 /* ---- Online play turned off after the lobby is gone: the data streams end too (#1139) ------ */
-/* The lobby can be lost while a game's data streams still run (they use their own connections to
+/* A game can still open data streams after the lobby was lost (they use their own connections to
  * the relay). Turning Online play off must end those as well, and no socket may open after it.
- * (a) a PDP socket's stream, (b) a live PTP stream the game is sending on, (c) new sockets. */
+ * (a) a PDP socket's stream, (b) a live PTP stream the game is sending on, (c) new sockets,
+ * (d) the new login that the next scan makes after a lost lobby. */
 static int s_offd_case;
 static int s_offd_done;
 
@@ -17639,15 +19586,15 @@ static void offd_main_fn(CpuState *cpu) {
     expect(adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u, "offd: AdhocInit");
 
     if (s_offd_case == 0) {
-        /* (a) A PDP socket whose stream outlives the lobby. */
+        /* (a) A PDP socket made after the lobby was lost. */
+        offd_kill_lobby(cpu);
         const int32_t pdp = (int32_t)adh_call_full(0x6f92741bu /* PdpCreate */, cpu->r[29],
                                                    ADH_P2_SELF_MAC, 0x5100u, 0x2000u, 0u, 0u, 0u, 0u, 0u);
         for (int w = 0; w < 200 && offd_guest_conns(peer_mac) != 1; w++) d3_step(cpu);
         snprintf(msg, sizeof(msg), "offd.a: PdpCreate opens one data stream (id=%d streams=%d)", pdp,
                  offd_guest_conns(peer_mac));
         expect(pdp > 0 && offd_guest_conns(peer_mac) == 1, msg);
-        offd_kill_lobby(cpu);
-        snprintf(msg, sizeof(msg), "offd.a: the lobby is lost and the PDP stream still runs "
+        snprintf(msg, sizeof(msg), "offd.a: the lobby is lost and the PDP stream runs "
                                    "(events=%u state=%u streams=%d)",
                  s_adh_events, adh_state(), offd_guest_conns(peer_mac));
         expect(s_adh_events == 2u && ADH_AT(1).event == 2 && adh_state() == 0u &&
@@ -17673,7 +19620,8 @@ static void offd_main_fn(CpuState *cpu) {
                                    "(rc=0x%08x streams=%d)", again, offd_guest_conns(peer_mac));
         expect(again == 0x8041070fu && offd_guest_conns(peer_mac) == 0, msg);
     } else if (s_offd_case == 1) {
-        /* (b) A PTP stream the game is sending on, still live after the lobby is lost. */
+        /* (b) A PTP stream the game is sending on, opened after the lobby was lost. */
+        offd_kill_lobby(cpu);
         const int peer_lsn = tp->ops->ptp_listen(tp, 0x5201u, 4);
         for (int w = 0; w < 40; w++) {
             tp->ops->pump(tp);
@@ -17698,7 +19646,6 @@ static void offd_main_fn(CpuState *cpu) {
         const char *chunks[3] = {"AAAA", "BBBB", "CCCC"};
         uint32_t send_rc[3] = {0xffffffffu, 0xffffffffu, 0xffffffffu};
         for (int k = 0; k < 3; k++) {
-            if (k == 1) offd_kill_lobby(cpu);
             if (k == 2) {
                 offd_turn_off();
                 for (int w = 0; w < 600 && offd_guest_conns(peer_mac) != 0; w++) {
@@ -17723,7 +19670,7 @@ static void offd_main_fn(CpuState *cpu) {
                 d3_step(cpu);
             }
             if (k == 1) {
-                snprintf(msg, sizeof(msg), "offd.b: after the lobby is lost the stream still carries "
+                snprintf(msg, sizeof(msg), "offd.b: with the lobby lost the stream carries "
                                            "data (events=%u state=%u send=0x%08x streams=%d)",
                          s_adh_events, adh_state(), send_rc[1], offd_guest_conns(peer_mac));
                 expect(s_adh_events == 2u && adh_state() == 0u && send_rc[1] == 0u &&
@@ -17740,6 +19687,23 @@ static void offd_main_fn(CpuState *cpu) {
         if (accepted >= 0) tp->ops->ptp_close(tp, accepted);
         if (peer_lsn >= 0) tp->ops->ptp_close(tp, peer_lsn);
         if (ptp > 0) (void)adh(0x157e6225u /* PtpClose */, (uint32_t)ptp, 0u, 0u);
+    } else if (s_offd_case == 3) {
+        /* (d) The game scans in the 250 ms between two looks for the launcher's file. */
+        offd_kill_lobby(cpu);
+        for (int w = 0; w < 400; w++) d3_step(cpu);
+        const int lobbies = off_active_peers();
+        nk_relay_client_advance_clock_for_test(3000u); /* past the pause before a new login */
+        offd_turn_off();
+        const uint32_t scan = adh(ADH_NID_SCAN, 0u, 0u, 0u);
+        int most = lobbies;
+        for (int w = 0; w < 300; w++) {
+            tp->ops->pump(tp);
+            d3_step(cpu);
+            if (off_active_peers() > most) most = off_active_peers();
+        }
+        snprintf(msg, sizeof(msg), "offd.d: a scan right after the turn-off makes no new login "
+                                   "(rc=0x%08x lobby connections %d, at most %d)", scan, lobbies, most);
+        expect(s_adh_events >= 2u && lobbies == 0 && most == 0, msg);
     } else {
         /* (c) Lobby lost, then turned off, with no socket open: nothing opens after it. */
         const int peer_lsn = tp->ops->ptp_listen(tp, 0x5301u, 4);
@@ -17791,7 +19755,7 @@ static void test_adhoc_turned_off_ends_data_streams(void) {
 #endif
     static char path[512];
     snprintf(path, sizeof(path), "%s/hle_adhoc_online_off_data.marker", HLE_BUILD_ROOT);
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < 4; c++) {
         (void)remove(path);
         AdhP2MiniRelay srv;
         expect(mr_start(&srv), "offd: mini relay started");
@@ -17825,6 +19789,405 @@ static void test_adhoc_turned_off_ends_data_streams(void) {
 #ifdef _WIN32
     WSACleanup();
 #endif
+}
+
+/* ---- Review of 27 December, finding 10: the turn-off file is looked for before every new connection ----
+ * The runtime looks for the launcher's file at most every 250 ms while it pumps. Here the file comes
+ * right after such a look, and the game at once (0) ends its session and starts a new one, or (1) opens
+ * a socket: neither may connect on the answer of the last look.
+ * MUTANT: adhocctl_attach_online_transport, or adhoc_pdp_open_internal, without the fresh look. */
+static int s_offn_case;
+static int s_offn_done;
+
+static void offn_main_fn(CpuState *cpu) {
+    static const uint8_t nobody[6] = {0u};
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '1', '3'};
+    char msg[288];
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    const int joins = atomic_load(&s_off_srv->joins_answered);
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+               adh(ADH_NID_WLAN_ETHER, ADH_P2_SELF_MAC, 0u, 0u) == 0u && adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+               adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "OFFNOW1"), 0u, 0u) == 0u &&
+               adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u, "off now: Create");
+    const bool answered = mr_wait_join_answered(cpu, s_off_srv, joins, "off now");
+    if (answered) adh_p2_wait_state(cpu, 1u, 1u);
+    const bool in_group = answered && adh_state() == 1u && off_active_peers() == 1;
+    expect(in_group, "off now: in the group with the lobby connected");
+    if (!in_group) goto cleanup;
+
+    /* Past the time between two looks, then one pump: the runtime has just looked and found no file. */
+    net_test_sleep_ms(300u);
+    d3_step(cpu);
+    const uint64_t looked_ms = sr_host_monotonic_ms();
+    FILE *marker = fopen(s_off_path, "wb");
+    expect(marker != NULL, "off now: the launcher's file is written");
+    if (marker) fclose(marker);
+
+    if (s_offn_case == 0) {
+        s_off_srv->last_login_ok = 0;
+        const uint32_t term_rc = adh(ADH_NID_TERM, 0u, 0u, 0u);
+        const uint32_t init_rc = adh_init(0x2000u, 0x30u, ADH_ID);
+        const uint64_t took_ms = sr_host_monotonic_ms() - looked_ms;
+        for (int w = 0; w < 100; w++) d3_step(cpu);
+        snprintf(msg, sizeof(msg), "off now: a session started right after the turn-off connects to nothing (Term "
+                 "0x%08x, Init 0x%08x %u ms after the last look, logins %d, lobby connections %d)", term_rc,
+                 init_rc, (unsigned)took_ms, s_off_srv->last_login_ok, off_active_peers());
+        expect(term_rc == 0u && init_rc != 0u && s_off_srv->last_login_ok == 0 && off_active_peers() == 0, msg);
+    } else {
+        const uint32_t pdp = adh_call_full(0x6f92741bu /* PdpCreate */, cpu->r[29], ADH_P2_SELF_MAC, 0x5600u, 0x2000u,
+                                           0u, 0u, 0u, 0u, 0u);
+        const uint64_t took_ms = sr_host_monotonic_ms() - looked_ms;
+        int most = offd_guest_conns(nobody);
+        for (int w = 0; w < 100; w++) {
+            d3_step(cpu);
+            if (offd_guest_conns(nobody) > most) most = offd_guest_conns(nobody);
+        }
+        snprintf(msg, sizeof(msg), "off now: a socket opened right after the turn-off is refused and no stream reaches "
+                 "the server (PdpCreate 0x%08x %u ms after the last look, streams at most %d)", pdp, (unsigned)took_ms,
+                 most);
+        expect(pdp == 0x8041070fu && most == 0, msg);
+    }
+cleanup:
+    (void)adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_offn_done = 1;
+}
+
+static void test_adhoc_turned_off_before_a_new_connection(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "off now: WSAStartup");
+#endif
+    static char path[512];
+    snprintf(path, sizeof(path), "%s/hle_adhoc_online_off_now.marker", HLE_BUILD_ROOT);
+    for (int c = 0; c < 2; c++) {
+        (void)remove(path);
+        AdhP2MiniRelay srv;
+        expect(mr_start(&srv), "off now: mini relay started");
+        if (!srv.running) continue;
+        s_off_srv = &srv;
+        s_off_path = path;
+        s_offn_case = c;
+        char srv_spec[64];
+        snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
+        s_offn_done = 0;
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+        hle_test_setenv("SR_ADHOC_OFF_FILE", path);
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, offn_main_fn);
+        expect(s_offn_done == 1, "off now: case finished");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+        hle_test_setenv("SR_ADHOC_OFF_FILE", NULL);
+        adh_fixture_end(loaded_end);
+        mr_stop(&srv);
+        s_off_srv = NULL;
+        s_off_path = NULL;
+    }
+    (void)remove(path);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+/* ---- #5661: a paused game keeps its place, and a short loss ends with the game connected -------- */
+static AdhP2MiniRelay *s_back_srv;
+static NkAdhocTransport *s_back_peer;
+static int s_back_done;
+static int s_back_pings0;
+static unsigned s_back_frames;
+static uint64_t s_back_frame_deadline;
+
+/* The pause menu's frame: each turn stands for six seconds, longer than the PING interval, until the
+ * relay has read three PINGs or five seconds of real time have passed. */
+static SrPauseFrame back_pause_frame(void) {
+    if (s_back_frames++ == 0u) s_back_frame_deadline = sr_host_monotonic_ms() + ADH_P2_PEER_WAIT_MS;
+    if (s_back_frames <= 3u) nk_relay_client_advance_clock_for_test(6000u);
+#ifdef _WIN32
+    Sleep(2u);
+#else
+    adh_p2_usleep(2000u);
+#endif
+    return atomic_load(&s_back_srv->pings_seen) - s_back_pings0 >= 3 ||
+                   sr_host_monotonic_ms() >= s_back_frame_deadline
+               ? SR_PAUSE_FRAME_RESUME
+               : SR_PAUSE_FRAME_CONTINUE;
+}
+
+/* Lobby connections the relay holds: the peer's and the game's. */
+static int back_lobbies(void) {
+    int n = 0;
+    for (int i = 0; i < 6; i++) n += s_back_srv->peers[i].active ? 1 : 0;
+    return n;
+}
+
+static const char *s_back_off_path;
+
+/* The launcher turns Online play off while the pause menu is open. */
+static SrPauseFrame back_turn_off_frame(void) {
+    if (s_back_frames++ == 0u) {
+        FILE *marker = fopen(s_back_off_path, "wb");
+        if (marker) fclose(marker);
+        s_back_frame_deadline = sr_host_monotonic_ms() + ADH_P2_PEER_WAIT_MS;
+    }
+#ifdef _WIN32
+    Sleep(2u);
+#else
+    adh_p2_usleep(2000u);
+#endif
+    return back_lobbies() == 1 || sr_host_monotonic_ms() >= s_back_frame_deadline ? SR_PAUSE_FRAME_RESUME
+                                                                                  : SR_PAUSE_FRAME_CONTINUE;
+}
+
+static void back_step(CpuState *cpu) {
+    s_back_peer->ops->pump(s_back_peer);
+    d3_step(cpu);
+}
+
+static uint32_t back_pdp_recv(CpuState *cpu, int32_t pdp) {
+    MEM_W32(ADH_P2_LEN, 64u);
+    return adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)pdp, ADH_P2_STAT, ADH_P2_PORT,
+                         ADH_P2_BUF, ADH_P2_LEN, 0u, 1u /* nonblock */, 0u);
+}
+
+/* The peer sends one datagram to the game's socket; whether the game receives it. */
+static bool back_pdp_works(CpuState *cpu, int peer_pdp, const uint8_t self_mac[6], int32_t pdp, char tag) {
+    uint32_t rc = 0x80410709u;
+    for (int w = 0; w < 200 && rc != 0u; w++) {
+        if (w % 40 == 0)
+            (void)s_back_peer->ops->pdp_send(s_back_peer, peer_pdp, self_mac, 0x5400u, &tag, 1u);
+        back_step(cpu);
+        rc = back_pdp_recv(cpu, pdp);
+    }
+    while (back_pdp_recv(cpu, pdp) == 0u) {} /* a repeated one */
+    return rc == 0u && MEM_R8(ADH_P2_BUF) == (uint8_t)tag;
+}
+
+static void back_drop_streams(CpuState *cpu) {
+    const int before = atomic_load(&s_back_srv->stream_drops);
+    atomic_store(&s_back_srv->drop_streams, 1);
+    expect(adh_p2_wait_peer(cpu, &s_back_srv->stream_drops, before + 1),
+           "back: fixture relay closed the data streams");
+}
+
+static void back_main_fn(CpuState *cpu) {
+    static const uint8_t peer_mac[6] = {0x02u, 0x54u, 0x55u, 0x66u, 0x77u, 0x88u};
+    const uint8_t grp[8] = {'B', 'A', 'C', 'K', 'G', 'R', 'P', '1'};
+    char msg[256];
+    NkAdhocRelayConfig pcfg = {"127.0.0.1", s_back_srv->lobby_port, s_back_srv->data_port, 0u};
+    NkAdhocRelayClient *peer_rc = nk_relay_client_create(&pcfg);
+    s_back_peer = peer_rc ? nk_relay_client_transport(peer_rc) : NULL;
+    const bool peer_up = s_back_peer &&
+                         s_back_peer->ops->login(s_back_peer, peer_mac, "BackPeer", "TEST00001") == NK_NET_OK &&
+                         s_back_peer->ops->connect(s_back_peer, grp) == NK_NET_OK;
+    expect(peer_up, "back: the peer logs in");
+    if (!peer_up) goto cleanup;
+    const int peer_pdp = s_back_peer->ops->pdp_open(s_back_peer, 0x5401u);
+    for (int w = 0; w < 400 && atomic_load(&s_back_srv->joins_answered) == 0; w++) back_step(cpu);
+    s_adh_events = 0u;
+    expect(adh_startup() && adh(ADH_NID_WLAN_ETHER, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "BACKGRP1"), 0u, 0u) == 0u &&
+               adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u, "back: the game asks for the group");
+    uint8_t self_mac[6];
+    for (uint32_t i = 0u; i < 6u; i++) self_mac[i] = MEM_R8(ADH_P2_SELF_MAC + i);
+    for (int w = 0; w < 400 && adh_state() != 1u; w++) back_step(cpu);
+    const int32_t pdp = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x5400u, 0x1000u);
+    const int32_t lsn = (int32_t)adh_call_full(0xe08bdac1u /* PtpListen */, cpu->r[29], ADH_P2_SELF_MAC,
+                                               0x5402u, 0x1000u, 100000u, 3u, 2u, 0u, 0u);
+    expect(adh_state() == 1u && pdp > 0 && lsn > 0 && peer_pdp >= 0 &&
+               back_pdp_works(cpu, peer_pdp, self_mac, pdp, 'a'),
+           "back: in the group with a PDP socket that receives and a PTP listener");
+
+    /* A pause of 18 seconds: the relay still hears from the game. */
+    static const SrPauseHost pause_host = {.frame = back_pause_frame};
+    const SrPauseHost *old_host = sr_sched_pause_host;
+    sr_sched_pause_host = &pause_host;
+    s_back_frames = 0u;
+    s_back_pings0 = atomic_load(&s_back_srv->pings_seen);
+    const uint64_t pauses0 = sched_pause_count();
+    const SrPauseVerdict asked = sched_pause_request(SR_PAUSE_SRC_SCRIPT);
+    for (int w = 0; w < 20 && sched_pause_count() == pauses0; w++) d3_step(cpu);
+    sr_sched_pause_host = old_host;
+    const int pings = atomic_load(&s_back_srv->pings_seen) - s_back_pings0;
+    snprintf(msg, sizeof(msg), "back: a paused game still pings the relay (verdict %d, pauses %u, turns %u, "
+             "PINGs %d)", (int)asked, (unsigned)(sched_pause_count() - pauses0), s_back_frames, pings);
+    expect(asked == SR_PAUSE_ACCEPTED && sched_pause_count() == pauses0 + 1u && pings >= 3 &&
+               adh_state() == 1u && s_adh_events == 1u, msg);
+
+    /* The relay ends the data streams, the lobby stays up: the sockets go on. */
+    back_drop_streams(cpu);
+    int gone = 0;
+    for (int w = 0; w < 60; w++) {
+        back_step(cpu);
+        if (back_pdp_recv(cpu, pdp) == 0x8041070cu) gone++;
+    }
+    snprintf(msg, sizeof(msg), "back: the PDP socket receives on a new stream and never answered "
+             "DISCONNECTED (%d times)", gone);
+    expect(back_pdp_works(cpu, peer_pdp, self_mac, pdp, 'b') && gone == 0, msg);
+    const int conn = s_back_peer->ops->ptp_open(s_back_peer, 0x5403u, self_mac, 0x5402u);
+    uint32_t child = 0x80410709u;
+    for (int w = 0; w < 200 && (int32_t)child <= 0; w++) {
+        back_step(cpu);
+        child = adh_call_full(0x9df81198u /* PtpAccept */, cpu->r[29], (uint32_t)lsn, 0u, 0u, 0u,
+                              1u /* nonblock */, 0u, 0u, 0u);
+    }
+    snprintf(msg, sizeof(msg), "back: the PTP listener accepts on a new stream (peer %d, PtpAccept 0x%08x)",
+             conn, child);
+    expect(conn >= 0 && (int32_t)child > 0, msg);
+
+    /* The lobby and the streams are lost: the game is told once, and its next Connect brings the
+     * lobby back. The sockets it held in the group ended with the lobby and stay ended (#5954); a
+     * socket made after the new login works. */
+    if (!mr_drop_lobby_mid_session(cpu, s_back_srv, "back")) goto cleanup;
+    back_drop_streams(cpu);
+    uint32_t lost_rc = 0u;
+    for (int w = 0; w < 200 && (s_adh_events < 2u || lost_rc != 0x8041070cu); w++) {
+        back_step(cpu);
+        lost_rc = back_pdp_recv(cpu, pdp);
+    }
+    snprintf(msg, sizeof(msg), "back: with the lobby lost the game gets DISCONNECT and its socket "
+             "DISCONNECTED (events %u, state %u, PdpRecv 0x%08x)", s_adh_events, adh_state(), lost_rc);
+    expect(s_adh_events == 2u && ADH_AT(1).event == 2 && ADH_AT(1).error == 0x80410b09u &&
+               adh_state() == 0u && lost_rc == 0x8041070cu, msg);
+    nk_relay_client_advance_clock_for_test(3000u);
+    expect(nk_relay_client_reconnect(peer_rc) == NK_NET_OK &&
+               s_back_peer->ops->connect(s_back_peer, grp) == NK_NET_OK, "back: the peer returns");
+    const uint32_t join_rc = adh(ADH_NID_CONNECT, adh_name(0, "BACKGRP1"), 0u, 0u);
+    for (int w = 0; w < 400 && s_adh_events < 3u; w++) back_step(cpu);
+    snprintf(msg, sizeof(msg), "back: the next Connect logs in again and joins (rc 0x%08x, events %u, "
+             "state %u)", join_rc, s_adh_events, adh_state());
+    expect(join_rc == 0u && s_adh_events == 3u && ADH_AT(2).event == 1 && ADH_AT(2).error == 0u &&
+               adh_state() == 1u, msg);
+    const uint32_t old_rc = back_pdp_recv(cpu, pdp);
+    snprintf(msg, sizeof(msg), "back: the PDP socket made before the loss stays DISCONNECTED after the new "
+             "login (PdpRecv 0x%08x), and is deleted", old_rc);
+    expect(old_rc == 0x8041070cu && adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp, 0u, 0u) == 0u, msg);
+    const int32_t pdp2 = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x5400u, 0x1000u);
+    for (int w = 0; w < 40; w++) back_step(cpu); /* the new stream reaches the server */
+    expect(pdp2 > 0 && back_pdp_works(cpu, peer_pdp, self_mac, pdp2, 'c'),
+           "back: a PDP socket made after the new login receives");
+
+    /* Online play turned off in the launcher ends the connections of a paused game too. */
+    static const SrPauseHost off_host = {.frame = back_turn_off_frame};
+    const int lobbies = back_lobbies();
+    s_back_frames = 0u;
+    sr_sched_pause_host = &off_host;
+    const uint64_t pauses1 = sched_pause_count();
+    (void)sched_pause_request(SR_PAUSE_SRC_SCRIPT);
+    for (int w = 0; w < 20 && sched_pause_count() == pauses1; w++) d3_step(cpu);
+    sr_sched_pause_host = old_host;
+    snprintf(msg, sizeof(msg), "back: turned off during a pause, the game's lobby connection ends (%d, then "
+             "%d)", lobbies, back_lobbies());
+    expect(lobbies == 2 && back_lobbies() == 1 && sched_pause_count() == pauses1 + 1u, msg);
+cleanup:
+    nk_relay_client_destroy(peer_rc);
+    s_back_peer = NULL;
+    (void)adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    expect(sr_sched_pause_keep_alive == NULL, "back: no pause calls into an ended session");
+    s_back_done = 1;
+}
+
+static void test_adhoc_pause_and_reconnect(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "back: WSAStartup");
+#endif
+    AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "back: mini relay started");
+    if (srv.running) {
+        static char off_path[512];
+        snprintf(off_path, sizeof(off_path), "%s/hle_adhoc_pause_off.marker", HLE_BUILD_ROOT);
+        (void)remove(off_path);
+        s_back_srv = &srv;
+        s_back_off_path = off_path;
+        char srv_spec[64];
+        snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port,
+                 (unsigned)srv.data_port);
+        s_back_done = 0;
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+        hle_test_setenv("SR_ADHOC_OFF_FILE", off_path);
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, back_main_fn);
+        expect(s_back_done == 1, "back: flow completed");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_OFF_FILE", NULL);
+        (void)remove(off_path);
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+        adh_fixture_end(loaded_end);
+        mr_stop(&srv);
+        s_back_srv = NULL;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+/* #4765: a run that ends with a PDP socket still open logs what the socket dropped. The child leaves
+ * the socket to the exit handler the relay client installs. */
+static void pdp_exit_child_fn(CpuState *cpu) {
+    int32_t id = 0;
+    if (adh_startup() && adh(ADH_NID_WLAN_ETHER, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+        adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u)
+        id = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3021u, 8u);
+    exit(id > 0 && pdp_limits_send_self(cpu, id, 0x3021u, 7u) == 7u ? 0 : 97);
+}
+
+static int run_adhoc_pdp_exit_child(void) {
+    char log[MAX_PATH];
+    static AdhP2MiniRelay srv; /* its thread runs until the process ends */
+    if (!adh_fault_log(log, sizeof(log), getenv("SR_FLIGHT_OUTPUT")) || !freopen(log, "w", stderr)) return 96;
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 95;
+#endif
+    if (!mr_start(&srv)) return 94;
+    char srv_spec[64];
+    snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
+    (void)adh_fixture_begin();
+    hle_test_setenv("SR_ADHOC_ENABLED", "1");
+    hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+    hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+    hle_net_reset();
+    adh_run(ADH_P2_MAIN, pdp_exit_child_fn);
+    return 98; /* the run never comes back here */
+}
+
+static void test_adhoc_pdp_drops_logged_at_exit(const char *self) {
+    char log[MAX_PATH], bundle[MAX_PATH];
+    if (!self || !adh_fault_paths(log, bundle, sizeof(log))) {
+        expect(0, "adhoc PDP exit: the selftest knows its own path and its scratch root");
+        return;
+    }
+    remove(log);
+    hle_test_setenv("SR_FLIGHT_OUTPUT", bundle);
+    const int status = aot_spawn_self(self, "--adhoc-pdp-exit-child");
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+    static char text[16384];
+    char msg[160];
+    (void)adh_read_file(log, text, sizeof(text));
+    snprintf(msg, sizeof(msg), "adhoc PDP exit: a run that ends with the socket open logs its total (status %d)",
+             status);
+    expect(status == 0 &&
+               strstr(text, "HLE: PDP socket port 12321 closed: 5 of 7 received datagram(s) dropped (5 did not "
+                            "fit its 8-byte buffer, 0 found all 50 queue slots in use)") != NULL, msg);
+    remove(log);
+    remove(bundle);
 }
 
 static void test_adhoc_d3_dead_and_silent_lobby(void) {
@@ -20975,6 +23338,171 @@ static void test_msg_dialog_in_window(void) {
     sr_hle_test_osk_slot_reset();
 }
 
+static uint32_t display_set(uint32_t addr, int32_t stride, int32_t fmt, uint32_t sync);
+
+/* A program that only calls Update and waits for VBLANK: no flip, no drawing. */
+static uint32_t msg_ui_still_frame(CpuState *cpu, uint32_t pad) {
+    s_osk_test_pulse = pad;
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+    (void)utility_call(cpu, NID_MSG_DIALOG_UPDATE, 0u);
+    return utility_status(cpu, NID_MSG_DIALOG_STATUS);
+}
+
+/* #5907: the picture stands still under the dialog, so the display shows it again until the window
+ * shows the dialog as it stands, and never without a change. */
+static void test_msg_dialog_shown_over_still_picture(void) {
+    extern uint32_t s_last_flip_vcount;
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;
+    s_test_gui_on = 1;
+    s_test_gui_again_refuse = 0;
+    (void)display_set(0x04000000u, 512, 3, 1);
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+    const unsigned long presents = s_test_gui_present_calls, flips = s_test_gpu_guest_flips;
+    const uint32_t last_flip = s_last_flip_vcount;
+    unsigned long again = s_test_gui_again_calls;
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+    expect(s_test_gui_again_calls == again, "still picture: with no dialog nothing is shown again");
+
+    /* The window cannot take the picture at first: it is tried at every VBLANK, and no press counts. */
+    msg_ui_block(0x2c4u, 0x10u, "Delete this data?");
+    expect(msg_ui_open(&cpu) == 2u && sr_dialog_ui_msg_awaiting_draw(),
+           "still picture: the question is open and not drawn");
+    s_test_gui_again_refuse = 1;
+    expect(msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               s_test_gui_again_calls == again + 2u && sr_msgdialog_overlay_active() &&
+               msg_ui_pressed() == 0x5a5a5a5au,
+           "still picture: a refused present is tried at the next VBLANK, and Cross answers nothing");
+    s_test_gui_again_refuse = 0;
+    expect(msg_ui_still_frame(&cpu, 0u) == 2u && s_test_gui_again_calls == again + 3u &&
+               s_test_gui_last_addr == 0x04000000u && !sr_dialog_ui_msg_awaiting_draw(),
+           "still picture: the question is drawn over the picture that was there");
+    int left_running = 0;
+    for (int frame = 0; frame < 30; frame++)
+        if (msg_ui_still_frame(&cpu, 0u) != 2u) left_running++;
+    expect(left_running == 0 && s_test_gui_again_calls == again + 3u,
+           "still picture: once drawn, nothing more is presented for the question");
+    expect(s_test_gui_present_calls == presents && s_test_gpu_guest_flips == flips &&
+               s_last_flip_vcount == last_flip,
+           "still picture: the repeat is no picture and no flip of the title's");
+    expect(msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u &&
+               msg_ui_still_frame(&cpu, 0u) == 3u,
+           "still picture: a press after the draw answers the question");
+    expect(s_test_gui_again_calls == again + 4u && !sr_dialog_ui_awaiting_draw(),
+           "still picture: the answered question is taken off the window, once");
+    sr_hle_test_osk_slot_reset();
+
+    /* A move is drawn before the press that follows it, also when the window refuses it at first. */
+    again = s_test_gui_again_calls;
+    msg_ui_block(0x2c4u, 0x110u, "Delete this data?");
+    expect(msg_ui_open(&cpu) == 2u && msg_ui_still_frame(&cpu, 0u) == 2u &&
+               s_test_gui_again_calls == again + 1u && sr_msgdialog_overlay_view()->cursor == 1,
+           "still picture: a default-No question is drawn with No marked");
+    s_test_gui_again_refuse = 1;
+    expect(msg_ui_still_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && sr_msgdialog_overlay_view()->cursor == 0,
+           "still picture: Right moves to Yes");
+    (void)msg_ui_still_frame(&cpu, 0u);
+    unsigned long moved = s_test_gui_again_calls;
+    s_test_gui_again_refuse = 0;
+    for (int frame = 0; frame < 30; frame++) (void)msg_ui_still_frame(&cpu, 0u);
+    expect(moved > again + 1u && s_test_gui_again_calls == moved + 1u && !sr_dialog_ui_awaiting_draw(),
+           "still picture: the moved cursor is presented until taken, and once taken no more");
+    expect(msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u,
+           "still picture: Cross then gives the button the window marks");
+    sr_hle_test_osk_slot_reset();
+    (void)msg_ui_still_frame(&cpu, 0u);
+
+    /* A message without Yes and No is shown the same way. */
+    again = s_test_gui_again_calls;
+    msg_ui_block(0x2c4u, 0u, "Saved.");
+    expect(msg_ui_open(&cpu) == 2u && msg_ui_still_frame(&cpu, 0u) == 2u &&
+               msg_ui_still_frame(&cpu, 0u) == 2u && s_test_gui_again_calls == again + 1u &&
+               msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u,
+           "still picture: an OK message is shown once and confirmed");
+    sr_hle_test_osk_slot_reset();
+
+    /* A new picture of the title's own draws the dialog, and none is repeated. */
+    again = s_test_gui_again_calls;
+    msg_ui_block(0x2c4u, 0x10u, "Again?");
+    expect(msg_ui_open(&cpu) == 2u, "still picture: the next question opens");
+    sr_dialog_ui_drawn(1);
+    expect(msg_ui_still_frame(&cpu, 0u) == 2u && s_test_gui_again_calls == again,
+           "still picture: a dialog the title's own picture showed is not presented again");
+    sr_hle_test_osk_slot_reset();
+
+    /* A window that takes the picture but cannot draw the dialog ends it (#3714). */
+    msg_ui_block(0x2c4u, 0x10u, "Undrawable?");
+    expect(msg_ui_open(&cpu) == 2u, "still picture: the undrawable question opens");
+    s_test_gui_again_draw_fails = 1;
+    again = s_test_gui_again_calls;
+    expect(msg_ui_still_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 2u && sr_dialog_ui_draw_failed() &&
+               msg_ui_still_frame(&cpu, 0u) == 3u && s_test_gui_again_calls == again + 1u,
+           "still picture: a dialog that cannot be drawn answers No and asks for no more presents");
+    s_test_gui_again_draw_fails = 0;
+    sr_dialog_ui_reset_draw_failed();
+    sr_hle_test_osk_slot_reset();
+
+    /* The keyboard is shown the same way, once per field. */
+    extern int sr_osk_overlay_poll(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int cap,
+                                   uint32_t input_type);
+    wchar_t text[16];
+    again = s_test_gui_again_calls;
+    for (int field = 1; field <= 2; field++) {
+        (void)sr_osk_overlay_poll(L"Name", L"", text, 16, 0u);
+        for (int frame = 0; frame < 3; frame++) {
+            sr_display_advance_vcount(1u);
+            sr_vblank_tick();
+        }
+        expect(sr_osk_overlay_active() && s_test_gui_again_calls == again + (unsigned long)field,
+               "still picture: each keyboard field is shown once");
+        sr_osk_overlay_key(OSK_KEY_CONFIRM);
+        expect(sr_osk_overlay_poll(L"Name", L"", text, 16, 0u) == 1, "still picture: the field is answered");
+    }
+
+    /* So are its cursor, its text and its end, each until the window took it. */
+    sr_vblank_tick();
+    again = s_test_gui_again_calls;
+    (void)sr_osk_overlay_poll(L"Name", L"", text, 16, 0u);
+    s_test_gui_again_refuse = 1;
+    sr_vblank_tick();
+    sr_vblank_tick();
+    expect(s_test_gui_again_calls == again + 2u, "still picture: a refused keyboard is tried again");
+    s_test_gui_again_refuse = 0;
+    for (int change = 0; change < 6; change++) {
+        if (change == 1) sr_osk_overlay_key(OSK_KEY_RIGHT);
+        if (change == 2) sr_osk_overlay_type('a');
+        if (change == 3) {                                    /* another letter, the same length */
+            sr_osk_overlay_key(OSK_KEY_BACKSPACE);
+            sr_osk_overlay_type('b');
+        }
+        if (change == 4) sr_osk_overlay_key(OSK_KEY_CASE);
+        if (change == 5) sr_osk_overlay_key(OSK_KEY_CANCEL);
+        again = s_test_gui_again_calls;
+        for (int frame = 0; frame < 3; frame++) sr_vblank_tick();
+        expect(s_test_gui_again_calls == again + 1u, "still picture: each keyboard change is shown once");
+    }
+    expect(sr_osk_overlay_poll(L"Name", L"", text, 16, 0u) == 0, "still picture: the field is cancelled");
+
+    /* With the display off there is no picture to show the dialog over. */
+    msg_ui_block(0x2c4u, 0x10u, "Dark?");
+    expect(display_set(0u, 0, 0, 1) == 0u && msg_ui_open(&cpu) == 2u, "still picture: display off");
+    again = s_test_gui_again_calls;
+    expect(msg_ui_still_frame(&cpu, 0u) == 2u && s_test_gui_again_calls == again,
+           "still picture: no picture is invented while the display is off");
+    s_test_gui_on = 0;
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+}
+
 static void test_savedata_older_parameter_versions(void) {
     CpuState cpu;
     static const uint32_t sizes[] = {0x5c8u, 0x5dcu};
@@ -22699,6 +25227,32 @@ static void test_savedata_list_in_window(void) {
            "with nobody at the window a LISTDELETE with no saveNameList cancels too (#3473)");
     sr_hle_test_osk_slot_reset();
 
+    /* A person is there, but the host cannot show them a list (a device that draws no dialogs,
+     * a window whose drawing failed and whose message box did not open): nobody chose a row, so
+     * each kind of list is cancelled, as when the player backs out, and nothing is loaded, saved
+     * or deleted on the row the cursor starts on.
+     * MUTANT: savedata_list_open returns SAVEDATA_LIST_NONE for a failed host -- LISTLOAD loads
+     * ONE and LISTSAVE writes onto SLOT1 unseen. */
+    sr_dialog_ui_abandon("selftest: this host cannot show dialogs");
+    sdt_list(4u /* LISTLOAD */, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sdt_loaded()[0] == '\0' &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 1u && sdt_loaded()[0] == '\0',
+           "a LISTLOAD a person cannot be shown is cancelled and loads nothing");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(5u /* LISTSAVE */, 0u, "SLOT1", save_list);
+    sd_ui_save_text("UNSEEN");
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && sdt_read(slot1, text, sizeof(text)) && !strcmp(text, "ONE") &&
+               !nk_platform_file_exists(kept) && !nk_platform_file_exists(slot4),
+           "a LISTSAVE a person cannot be shown is cancelled and writes nothing");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(6u /* LISTDELETE */, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "a LISTDELETE a person cannot be shown is cancelled and deletes nothing");
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+
     /* 1. LISTLOAD: the list waits, the pad moves the cursor, Cross loads the chosen row. */
     s_test_dialog_host = 1;
     sdt_list(4u, 1u, "", listed);
@@ -22804,11 +25358,137 @@ static void dialog_draw_fail_clear_pause(void) {
     s_pause_source = (SrPauseSource)0;
 }
 
+/* ---- a recording a person plays keeps their dialog answers and the date (#4969) ---------------
+ * The production path from the utility calls to the file and back: a message dialog answered No
+ * after two frames and a LISTLOAD whose second row is chosen, recorded with SR_RECORD_PLAYED=1,
+ * then replayed with nobody at a window. The replay opens nothing, keeps each dialog RUNNING for
+ * the same number of Updates, and hands the game the same answers and the same date. */
+static void played_recording_dialogs(CpuState *cpu, int replaying, unsigned polls[2], int *opened) {
+    static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
+    *opened = 0;
+    polls[0] = polls[1] = 0u;
+    s_osk_test_pulse = 0u;
+    msg_ui_block(0x2c4u, 0x10u, "Go on?");
+    expect(msg_ui_open(cpu) == 2u, "played recording: the question stays RUNNING");
+    *opened |= sr_dialog_ui_active();
+    sr_dialog_ui_drawn(1);
+    while (msg_ui_pressed() == 0x5a5a5a5au && polls[0] < 50u) {
+        if (!replaying) {
+            s_osk_test_pulse = polls[0] == 2u ? NK_PSP_BTN_CIRCLE_BIT : 0u;
+            sr_dialog_ui_pad(0u, s_osk_test_pulse);
+        }
+        (void)utility_call(cpu, NID_MSG_DIALOG_UPDATE, 0u);
+        polls[0]++;
+    }
+    s_osk_test_pulse = 0u;
+    sr_hle_test_osk_slot_reset();
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(cpu) == 2u, "played recording: the save list stays RUNNING");
+    *opened |= sr_dialog_ui_active();
+    while (sdt_loaded()[0] == '\0' && polls[1] < 50u) {
+        if (!replaying) {
+            sr_dialog_ui_pad(0u, polls[1] == 1u ? NK_PSP_BTN_DOWN_BIT : polls[1] == 3u ? NK_PSP_BTN_CROSS_BIT : 0u);
+        }
+        (void)utility_call(cpu, NID_SAVEDATA_DIALOG_UPDATE, 0u);
+        polls[1]++;
+    }
+    sr_hle_test_osk_slot_reset();
+}
+
+static void gamedata_block_fill(uint32_t addr, uint32_t size);
+
+static void test_played_recording_dialogs_and_date(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_played_recording";
+    static const char file[] = HLE_BUILD_ROOT "/hle_played_recording.nkrec";
+    char *old = sdt_root_begin(root);
+    const int saved_det = s_det_clock;
+    unsigned recorded[2], replayed[2];
+    int opened = 0;
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000),
+           "played recording: synthetic saves planted");
+    (void)sched_clock_deterministic();
+    s_det_clock = 1;
+
+    s_test_dialog_host = 1;
+    hle_test_setenv("SR_RECORD", file);
+    hle_test_setenv("SR_RECORD_PLAYED", "1");
+    sr_replay_test_restart();
+    sr_hle_test_reset_rtc_epoch();
+    const uint64_t played_date = sr_savedata_guest_rtc_tick();
+    sr_replay_checkpoint_vblank(0u);
+    played_recording_dialogs(&cpu, 0, recorded, &opened);
+    expect(opened && recorded[0] == 3u && msg_ui_pressed() == 2u && !strcmp(sdt_loaded(), "TWO"),
+           "played recording: the person's No and second save reach the game");
+    /* LoadExec with a question open: it ends in the recording as abandoned, so the next program's
+     * first dialog has a number of its own. That one is the gamedata notice, which abandons nothing
+     * before it opens. */
+    msg_ui_block(0x2c4u, 0x10u, "Start the next program?");
+    expect(msg_ui_open(&cpu) == 2u && sr_dialog_ui_active(), "played recording: a question is open at LoadExec");
+    (void)utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 0u);
+    sr_hle_loadexec_reset_guest_state();
+    expect(!sr_dialog_ui_active(), "played recording: LoadExec closes the question");
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x598u);
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u,
+           "played recording: the next program starts a gamedata install");
+    for (int frame = 0; frame < 4 && utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 2u; frame++) { }
+    (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+    expect(sr_dialog_ui_active(), "played recording: the gamedata notice opens in the window");
+    sr_hle_test_exit_request_reset();
+    (void)sr_exit_request_stop_due();          /* the person quits: the recording ends */
+    sr_hle_test_exit_request_reset();
+    char end[64] = "";
+    int abandoned = 0, notice = 0;
+    FILE *f = fopen(file, "rb");
+    if (f) {
+        for (char line[4096]; fgets(line, sizeof line, f);) {
+            snprintf(end, sizeof end, "%.60s", line);
+            abandoned += !strcmp(line, "NKDLG v=1 request=2 pending=1 result=abandoned name=-\n");
+            notice += !strcmp(line, "NKDLG v=1 request=3 pending=0 result=open name=-\n");
+        }
+        fclose(f);
+    }
+    expect(abandoned == 1 && notice == 1,
+           "played recording: the question LoadExec closed is abandoned and the next dialog has its own number");
+    sr_hle_test_osk_slot_reset();
+    sr_msgdialog_overlay_abandon();
+    expect(!strcmp(end, "NKREC_END frame=0\n"), "played recording: asking to quit writes the end of the recording");
+
+    s_test_dialog_host = 0;
+    hle_test_setenv("SR_RECORD", NULL);
+    hle_test_setenv("SR_RECORD_PLAYED", NULL);
+    hle_test_setenv("SR_REPLAY", file);
+    sr_replay_test_restart();
+    sr_hle_test_reset_rtc_epoch();
+    expect(sr_savedata_guest_rtc_tick() == played_date, "played recording: the replay starts at the recorded date");
+    played_recording_dialogs(&cpu, 1, replayed, &opened);
+    expect(!opened && msg_ui_pressed() == 2u && !strcmp(sdt_loaded(), "TWO"),
+           "played recording: the replay hands the game the recorded answers and opens no dialog");
+    expect(recorded[0] == replayed[0] && recorded[1] == replayed[1],
+           "played recording: each dialog stays RUNNING for as many Updates as in the recorded run");
+
+    hle_test_setenv("SR_REPLAY", NULL);
+    sr_replay_test_restart();
+    sr_hle_test_reset_rtc_epoch();
+    const uint64_t fixed_date = sr_savedata_guest_rtc_tick();
+    expect(fixed_date < played_date, "played recording: with none, the deterministic clock keeps its fixed 2012 date");
+    s_det_clock = saved_det;
+    sched_set_savestate_host_paced(0);
+    sr_hle_test_reset_rtc_epoch();
+    remove(file);
+    sdt_root_end(root, old);
+}
+
 /* ---- undrawable utility dialogs must not hold the pad or refuse the pause (#3507) ------------
  * When a message dialog or savedata list opens for a person (gui_dialog_host == 1) and the
  * presenter then reports a failed draw (sr_dialog_ui_drawn(0)), the open overlay is abandoned
  * immediately: the pad reaches the title again, pause is no longer refused, the active dialog
- * finishes on its following Updates (No for a cancellable question, otherwise the default button;
+ * finishes on its following Updates (No for a question, otherwise the default button;
  * CANCEL for a save list),
  * the utility slot stays owned until ShutdownStart (#1386), and later dialogs answer at once. */
 static void test_dialog_draw_failure_releases_pad_and_pause(void) {
@@ -22890,6 +25570,38 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
            "draw-fail: later cancellable question returns No even if Yes is its default");
     sr_hle_test_osk_slot_reset();
 
+    /* The same answer for every question nobody saw (#5899): with a default No, and where Circle is
+     * refused. The log names the question on one line; an OK dialog keeps its button. */
+    static const struct { uint32_t options, answer; } unseen[] = {
+        { 0x10u, 2u }, { 0x110u, 2u }, { 0x90u, 2u }, { 0x190u, 2u }, { 0u, 1u },
+    };
+    for (size_t i = 0; i < sizeof(unseen) / sizeof(unseen[0]); i++) {
+        static char log[4096];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        msg_ui_block(0x2c4u, unseen[i].options, "Overwrite\nthis save?");
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const uint32_t status = msg_ui_open(&cpu);
+        log[0] = '\0';
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(status == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == unseen[i].answer,
+               "draw-fail: a question nobody saw is answered No, an OK dialog with OK");
+        expect(capturing && count_occurrences(log, "the window could not show the question "
+                                                   "\"Overwrite this save?\"; answered NO") ==
+                                (unseen[i].options ? 1 : 0),
+               "draw-fail: the log names the question and its answer");
+        sr_hle_test_osk_slot_reset();
+    }
+
+    /* An open question whose window fails gets it too, a no-cancel one with Yes as its default. */
+    sr_dialog_ui_reset_draw_failed();
+    msg_ui_block(0x2c4u, 0x90u, "Choose.");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(), "draw-fail: a no-cancel question opens");
+    sr_dialog_ui_drawn(0);
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
+           "draw-fail: a no-cancel question that lost its window is answered No, not its default Yes");
+    sr_hle_test_osk_slot_reset();
+
     /* 2. Savedata list (LISTDELETE, including in its confirm prompt):
      * while open it holds the pad and refuses pause; a failed draw releases both at once, cancels
      * the list without deleting anything, and later list dialogs answer at once. */
@@ -22932,11 +25644,12 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
            "draw-fail: savedata dialog shuts down cleanly to NONE");
     sr_hle_test_osk_slot_reset();
 
-    /* Later LISTLOAD in the same run runs at once (focus row) without opening an overlay. */
+    /* A later LISTLOAD in the same run opens no overlay, and, as nobody can be shown its rows,
+     * is cancelled instead of loading the focus row unseen. */
     sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
-    expect(sd_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && !strcmp(sdt_loaded(), "ONE") &&
-               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
-           "draw-fail: later LISTLOAD answers at once without opening an overlay");
+    expect(sd_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && sdt_loaded()[0] == '\0' &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 1u && sdt_loaded()[0] == '\0',
+           "draw-fail: a later LISTLOAD opens no overlay and is cancelled, loading nothing");
     sr_hle_test_osk_slot_reset();
 
     /* 3. Blind-delete regression (#3507): a keyboard burst (Select, Left, Select) queued before
@@ -22979,6 +25692,7 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
 
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
 int gui_dialog_render_test_start(const NkUiTextBackend *text);
+int gui_dialog_render_test_restart(const NkUiTextBackend *text);
 void gui_dialog_render_test_keys(void);
 void gui_dialog_render_test_stop(void);
 void ace_ui_test_scrim_only(int enabled);
@@ -23026,10 +25740,12 @@ static bool dialog_render_raster_question_mark(void *user, int font, int px, uin
     return dialog_render_raster(user, font, px, glyph, out);
 }
 
-/* A text engine without one character, which only one message has (#5931). */
+/* A text engine without one character, which only one message has (#5931); with
+ * s_dialog_render_no_box, also without the box (U+25A1) that stands for such a character. */
+static int s_dialog_render_no_box;
 static bool dialog_render_raster_no_hash(void *user, int font, int px, uint32_t glyph,
                                          NkUiGlyphBitmap *out) {
-    if (glyph == '#') return false;
+    if (glyph == '#' || (s_dialog_render_no_box && glyph == 0x25A1u)) return false;
     return dialog_render_raster(user, font, px, glyph, out);
 }
 
@@ -23072,8 +25788,10 @@ static void dialog_render_later_dialogs(CpuState *cpu, const uint32_t *pixels) {
 }
 
 /* One message the display can or cannot show never decides the next (#5931): 12 lines, 60 lines
- * and no text wait and are answered by the person; a character the fonts lack closes its own
+ * and no text wait and are answered by the person, and so does a question with a character the
+ * fonts lack, which is shown as a box; only where the fonts lack the box too does it close its own
  * question alone. After each an ordinary question and a save list are drawn and wait.
+ * MUTANT: with_boxes copies its text unchanged -- the question with '#' is answered No unseen.
  * MUTANT: gui_dialog_draw_result latches for every result but DRAWN -- the next question is
  * answered at once. MUTANT: dialog_track requires a line of a question without text. */
 static void dialog_render_then_next(CpuState *cpu, const char *message, int shown) {
@@ -23170,7 +25888,10 @@ static int test_dialog_renderer_next(void) {
     dialog_render_then_next(&cpu, lines[0], 1);
     dialog_render_then_next(&cpu, lines[1], 1);
     dialog_render_then_next(&cpu, "", 1);
+    dialog_render_then_next(&cpu, "Use item #4?", 1);
+    s_dialog_render_no_box = 1;
     dialog_render_then_next(&cpu, "Use item #4?", 0);
+    s_dialog_render_no_box = 0;
     dialog_render_list_under_toast(&cpu);
     gui_dialog_render_test_stop();
     sdl3vk_shutdown();
@@ -23185,7 +25906,8 @@ static int test_message_dialog_renderer(const char *which) {
     const int no_glyphs = strcmp(which, "msg-no-glyphs") == 0;
     const int partial_glyphs = strcmp(which, "msg-partial-glyphs") == 0;
     if (strcmp(which, "msg-next") == 0) return test_dialog_renderer_next();
-    const int complete = strcmp(which, "msg-success") == 0;
+    const int still = strcmp(which, "msg-still-picture") == 0;   /* #5907: the title shows no new picture */
+    const int complete = still || strcmp(which, "msg-success") == 0;
     if (!no_glyphs && !partial_glyphs && !complete) return 2;
     if (!sdl3vk_init("Synthetic message dialog")) {
         fprintf(stderr, "SKIP message dialog renderer: SDL3/Vulkan window unavailable\n");
@@ -23210,15 +25932,41 @@ static int test_message_dialog_renderer(const char *which) {
     gui_dialog_render_test_keys();
     dialog_render_key(SDLK_RETURN);
     s_msg_render_enqueue_return = complete;
-    expect(sdl3vk_present_rgba(pixels) == 1, "renderer message: presenter accepts the frame");
+    if (still) {
+        expect(display_set(0x04000000u, 512, 3, 1) == 0u, "renderer message: the title has a picture");
+        sr_display_advance_vcount(1u);
+        sr_vblank_tick();
+        expect(!sr_dialog_ui_msg_awaiting_draw() && s_test_gui_again_calls == 1u,
+               "renderer message: a VBLANK draws the question over the picture that is there");
+    } else {
+        expect(sdl3vk_present_rgba(pixels) == 1, "renderer message: presenter accepts the frame");
+    }
     if (complete) {
         expect(!s_msg_render_enqueue_return, "renderer message: a second Return was queued during rasterization");
         dialog_render_drain_keys();
         expect(msg_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active() &&
                    msg_ui_pressed() == 0x5a5a5a5au,
                "renderer message: keys queued before and during the first complete present are discarded");
+        if (still) {
+            dialog_render_key(SDLK_RIGHT);
+            dialog_render_drain_keys();
+            sr_vblank_tick();
+            sr_vblank_tick();
+            expect(sr_msgdialog_overlay_view()->cursor == 1 && s_test_gui_again_calls == 2u &&
+                       !sr_dialog_ui_awaiting_draw(),
+                   "renderer message: the real window draws a moved cursor once");
+            dialog_render_key(SDLK_LEFT);
+            dialog_render_drain_keys();
+            sr_vblank_tick();
+        }
         dialog_render_key(SDLK_RETURN);
         dialog_render_drain_keys();
+        if (still) {
+            sr_vblank_tick();
+            sr_vblank_tick();
+            expect(s_test_gui_again_calls == 4u && !sr_dialog_ui_awaiting_draw(),
+                   "renderer message: the real window drops the answered question with one present");
+        }
     } else {
         gui_dialog_render_test_keys();
         expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
@@ -23345,7 +26093,9 @@ static int test_dialog_renderer(const char *which) {
     const int terminal_present = strcmp(which, "terminal-present") == 0;
     const int terminal_submit = strcmp(which, "terminal-submit") == 0;
     const int terminal = terminal_present || terminal_submit;
-    const int recover = strcmp(which, "recover") == 0;
+    /* A lost graphics device keeps the dialog waiting: the graphics are made again under it (#5857). */
+    const int lost = strcmp(which, "device-lost") == 0;
+    const int recover = lost || strcmp(which, "recover") == 0;
     const int deletes = recover || strcmp(which, "success") == 0;
     if (!scrim_only && !no_glyphs && !partial_glyphs && !terminal && !deletes) return 2;
     if (!sdl3vk_init("Synthetic utility dialog")) {
@@ -23391,12 +26141,28 @@ static int test_dialog_renderer(const char *which) {
     expect(osk_latched_buttons(&cpu) == 0u, "renderer dialog: open confirmation owns the pad");
 
     ace_ui_test_scrim_only(scrim_only);
-    if (recover) sdl3vk_present_fault_inject(VK_ERROR_OUT_OF_DATE_KHR);
-    if (terminal_present) sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+    if (recover) sdl3vk_present_fault_inject(lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DATE_KHR);
+    if (terminal_present) sdl3vk_present_fault_inject(-9999);   /* a result the presenter cannot place */
     if (terminal_submit) sdl3vk_dialog_test_fail_submit();
+    const int queues_in_present = strcmp(which, "success") == 0;
+    s_msg_render_enqueue_return = queues_in_present;
     expect(sdl3vk_present_rgba(pixels) == (terminal || recover ? -1 : 1),
            "renderer dialog: real presenter reports the requested case");
-    expect(sdl3vk_renderer_terminal() == terminal, "renderer dialog: renderer terminal verdict");
+    expect(sdl3vk_renderer_terminal() == (terminal || lost), "renderer dialog: renderer terminal verdict");
+    if (lost) {
+        expect(sdl3vk_device_lost() && sr_dialog_ui_active() && !sr_dialog_ui_draw_failed() &&
+                   gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG,
+               "renderer dialog: a lost device leaves the confirmation open");
+        expect(gui_dialog_render_test_restart(&text) == 1 && !sdl3vk_renderer_terminal(),
+               "renderer dialog: the graphics are made again under the confirmation");
+    }
+
+    if (queues_in_present) {
+        expect(!s_msg_render_enqueue_return, "renderer dialog: a Return was queued during rasterization");
+        dialog_render_drain_keys();
+        expect(list->status == SAVELIST_OVERLAY_CONFIRM,
+               "renderer dialog: a key queued while the question was first drawn does not answer it");
+    }
 
     /* The events are dispatched after present as in the game window. */
     dialog_render_key(SDLK_LEFT);
@@ -30039,6 +32805,60 @@ static void test_psp_measured_cpu_clock_user_mode_20261024(void) {
            "scePowerSetCpuClockFrequency(222) is accepted (measured)");
     expect(td24b_dispatch4(NID_POWER_GET_CPU_INT, 0u, 0u, 0u, 0u) == 222u,
            "the accepted request is the CPU clock the getter reports");
+    sr_hle_test_power_reset();
+}
+
+/* What `mfc0 $v0, $9` reads now, by the helper both tiers call. */
+static uint32_t cop0_count_now(CpuState *cpu) {
+    cpu->r[2] = 0u;
+    expect(sr_cp0_mfc0(cpu, 2u, SR_CP0_COUNT, 0u, 0u) == 0, "mfc0 of Count succeeds");
+    return cpu->r[2];
+}
+
+/* COP0 Count goes up once per CPU clock cycle: PSP-CPU-EDGES-001 (PSP-3000, 2026-12-22) read 220.8
+ * to 221.1 counts per microsecond of system time at 222 MHz and 331.2 to 331.6 at 333 MHz, over
+ * windows of about 0.1 s. The runtime uses the clock the getters report, within 0.6% of both. */
+static void test_cop0_count_follows_the_cpu_clock(void) {
+    enum { NID_SET_CLOCK = 0x737486f2u, NID_SET_CPU_CLOCK = 0x843fbf43u, WINDOW_US = 100000u };
+    static const struct { uint32_t mhz, bus, low, high; } rate[] = {
+        {222u, 111u, 2208u, 2211u}, {333u, 166u, 3312u, 3316u},   /* tenths, as recorded */
+    };
+    CpuState cpu;
+    reset_fixture();   /* the scheduler's own clock, not the host's */
+    sr_hle_init();
+    sr_hle_test_power_reset();
+    memset(&cpu, 0, sizeof cpu);
+    s_vtime_us = 1000u;
+    expect(cop0_count_now(&cpu) == 222000u, "Count stands at guest time times the boot clock");
+    for (size_t i = 0; i < sizeof rate / sizeof rate[0]; i++) {
+        char what[128];
+        const uint32_t changed = cop0_count_now(&cpu);
+        expect(td24b_dispatch4(NID_SET_CLOCK, rate[i].mhz, rate[i].mhz, rate[i].bus, 0u) == 0u,
+               "scePowerSetClockFrequency sets the CPU clock");
+        const uint32_t before = cop0_count_now(&cpu);
+        expect(before == changed, "a clock change alone does not move Count");
+        s_vtime_us += WINDOW_US;
+        const uint32_t counts = cop0_count_now(&cpu) - before;
+        snprintf(what, sizeof what, "Count goes up %u per microsecond at %u MHz (got %u in %u us)",
+                 rate[i].mhz, rate[i].mhz, counts, (unsigned)WINDOW_US);
+        expect(counts == rate[i].mhz * WINDOW_US, what);
+        const uint32_t tenths = counts / (WINDOW_US / 10u);
+        expect(tenths >= rate[i].low && tenths * 1000u <= rate[i].high * 1006u,
+               "that rate is within 0.6% of the PSP's");
+    }
+    const uint32_t at_333 = cop0_count_now(&cpu);
+    expect(cop0_count_now(&cpu) == at_333, "Count does not move while guest time stands");
+    expect(td24b_dispatch4(NID_SET_CPU_CLOCK, 100u, 0u, 0u, 0u) == 0u && cop0_count_now(&cpu) == at_333,
+           "scePowerSetCpuClockFrequency goes on from the same Count");
+    s_vtime_us += 10u;
+    expect(cop0_count_now(&cpu) - at_333 == 1000u, "and counts on at the new clock");
+    s_vtime_us += UINT64_C(0x100000000);   /* far past the 32-bit wrap */
+    expect(cop0_count_now(&cpu) - at_333 == 1000u, "Count is 32 bits and wraps");
+    cpu.r[3] = 0xfffffff0u;
+    expect(sr_cp0_mtc0(&cpu, 3u, SR_CP0_COUNT, 0u, 0u) == 0 && cop0_count_now(&cpu) == 0xfffffff0u,
+           "a write to Count is what it goes on from");
+    s_vtime_us += 1u;
+    expect(cop0_count_now(&cpu) == 100u - 16u, "and it wraps through zero");
     sr_hle_test_power_reset();
 }
 
@@ -43692,7 +46512,6 @@ static void test_quit_request_notifies_registered_exit_callback(void) {
  * exit callback is notified once and gets the window; a savedata dialog the guest started holds
  * the stop inside the same window, which also bounds it; with neither the stop is due at once. */
 int sr_savedata_pause_busy(void);   /* hle.c: the savedata dialog is running */
-void sr_hle_test_exit_request_reset(void);
 
 static uint32_t quit_check_callback(void) {
     CpuState cpu;
@@ -47947,6 +50766,1644 @@ static void test_dxt_blocks_match_psp(void) {
     }
 }
 
+/* ==== GE family cells (PSP-GE-FAMILY-001, #2808) ====
+ * This block is carried byte for byte by tests/fixtures/psp_oracle/probe_ge_sample.c (the PSP
+ * side, CASE=ge-family) and tests/native/hle_thread_selftest.c (the software GE side);
+ * tools/test_psp_oracle.py pins the copies. Each cell is one display list of project-written
+ * command words over generated bytes (no game data). It draws into the 16x4 window x 16..31,
+ * y 8..11 of a 64x32 8888 colour buffer at VRAM offset GF_FB_OFFSET, whose window holds
+ * gf_dst() and whose other pixels are 0 before the list runs; the result is the window's 64
+ * pixels. The base state turns every per-fragment unit off: no depth or stencil buffer is read
+ * or written. The families are the ones PSP-GE-RASTER-001 leaves out: back-face culling, the
+ * scissor and region rectangles inside the surface, 8-bit and 16-bit index buffers and what a
+ * PRIM leaves in the vertex and index addresses, vertex formats, swizzled, 16-bit and 32-bit
+ * index and DXT textures, the drawing area's edge and the near and far planes. The last twenty
+ * cells are material colours (#5669), highlights beside the texture (#5671), a depth buffer that
+ * ends where video memory ends (#5670; it is read and never written), lines longer than 2048
+ * pixels (#5674) and DXT blocks with equal colours (#5608). */
+
+#define GF_FB_OFFSET 0x00100000u   /* VRAM-relative colour buffer, stride 64, 32 rows */
+#define GF_ZB_OFFSET 0x00110000u   /* set, but never read or written */
+#define GF_STRIDE 64u
+#define GF_ROWS 32u
+#define GF_WX 16u                  /* window x 16..31, y 8..11 */
+#define GF_WY 8u
+#define GF_WW 16u
+#define GF_WH 4u
+#define GF_N 64u
+#define GF_LIST_WORDS 320u
+#define GF_VTX_BYTES 4096u
+#define GF_IDX_BYTES 64u
+#define GF_TEX_BYTES 512u
+#define GF_CLUT_BYTES 1024u
+
+/* GF_K_PAIR: a red and a green triangle of opposite winding. GF_K_STRIP and GF_K_FAN: one
+   primitive whose last triangle winds the other way. GF_K_SPRITE: the textured window.
+   GF_K_DOTS: 64 sprites of one pixel. GF_K_INDEX: eight coloured columns, drawn in part.
+   GF_K_BAND: one triangle over the window with a far vertex. GF_K_QUAD: two triangles over the
+   window that face the viewer. GF_K_LINE: one line through the window. */
+enum { GF_K_PAIR, GF_K_STRIP, GF_K_FAN, GF_K_SPRITE, GF_K_DOTS, GF_K_INDEX, GF_K_BAND, GF_K_QUAD,
+       GF_K_LINE };
+/* Transform mode; textured; white window; the viewport maps z -1..1 to 0..65535, not to 32768;
+   the material and lamp 0 are set; the texture is gf_blocks() and not a stream. */
+enum { GF_XF = 1, GF_TEX = 2, GF_WHITE = 4, GF_ZMAP = 8, GF_LIT = 16, GF_BLK = 32 };
+enum { GF_I_8 = 1, GF_I_16, GF_I_8ODD, GF_I_16ODD, GF_I_8TWICE, GF_I_NONETWICE, GF_I_8THENNONE };
+
+/* arg: the texture's first row (GF_K_SPRITE), the GF_I_* form or the gf_bands row; vt: the
+   vertex type without the through bit; tfmt: TEXFORMAT (textured cells); seed: of the texture's
+   bytes; w: command words applied after the base state, 0 ends them. */
+struct gf_cell {
+    const char *name;
+    uint8_t kind, flags, arg, tfmt, seed;
+    uint16_t vt;
+    uint32_t w[8];
+};
+
+#define GF_VC 0x19cu               /* 8888 colour, float position */
+#define GF_VT 0x183u               /* float u, v and position */
+#define GF_VN 0x1e0u               /* float normal and position, no colour */
+#define GF_VNC 0x1fcu              /* 8888 colour, float normal and position */
+#define GF_VTN 0x1e3u              /* float u, v, normal and position */
+#define GF_CELL_COUNT 95u
+static const struct gf_cell gf_cells[GF_CELL_COUNT] = {
+    {"cu-thr-f0", GF_K_PAIR, 0, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000000u}},
+    {"cu-thr-f1", GF_K_PAIR, 0, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000001u}},
+    {"cu-xf-f0", GF_K_PAIR, GF_XF, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000000u}},
+    {"cu-xf-f1", GF_K_PAIR, GF_XF, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000001u}},
+    {"cu-strip-thr-f0", GF_K_STRIP, 0, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000000u}},
+    {"cu-strip-thr-f1", GF_K_STRIP, 0, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000001u}},
+    {"cu-strip-xf-f0", GF_K_STRIP, GF_XF, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000000u}},
+    {"cu-strip-xf-f1", GF_K_STRIP, GF_XF, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000001u}},
+    {"cu-fan-xf-f0", GF_K_FAN, GF_XF, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000000u}},
+    {"cu-fan-xf-f1", GF_K_FAN, GF_XF, 0, 0, 0, GF_VC, {0x1d000001u, 0x9b000001u}},
+    {"cu-spr-thr-f0", GF_K_SPRITE, GF_TEX, 0, 3, 1, GF_VT, {0x1d000001u, 0x9b000000u}},
+    {"cu-spr-thr-f1", GF_K_SPRITE, GF_TEX, 0, 3, 1, GF_VT, {0x1d000001u, 0x9b000001u}},
+    {"cu-spr-xf-f0", GF_K_SPRITE, GF_XF | GF_TEX, 0, 3, 1, GF_VT, {0x1d000001u, 0x9b000000u}},
+    {"cu-spr-xf-f1", GF_K_SPRITE, GF_XF | GF_TEX, 0, 3, 1, GF_VT, {0x1d000001u, 0x9b000001u}},
+    {"sc-sub", GF_K_SPRITE, GF_TEX, 0, 3, 1, GF_VT, {0xd4002413u, 0xd500281bu}},
+    {"sc-1px", GF_K_SPRITE, GF_TEX, 0, 3, 1, GF_VT, {0xd4002415u, 0xd5002415u}},
+    {"sc-inv-x", GF_K_SPRITE, GF_TEX, 0, 3, 1, GF_VT, {0xd400241bu, 0xd5002813u}},
+    {"rg-end", GF_K_SPRITE, GF_TEX, 0, 3, 1, GF_VT, {0x1600281bu}},
+    {"rg-start", GF_K_SPRITE, GF_TEX, 0, 3, 1, GF_VT, {0x15002413u}},
+    {"ix-8", GF_K_INDEX, 0, GF_I_8, 0, 0, GF_VC, {0}},
+    {"ix-16", GF_K_INDEX, 0, GF_I_16, 0, 0, GF_VC, {0}},
+    {"ix-8-odd", GF_K_INDEX, 0, GF_I_8ODD, 0, 0, GF_VC, {0}},
+    {"ix-16-odd", GF_K_INDEX, 0, GF_I_16ODD, 0, 0, GF_VC, {0}},
+    {"ix-8-twice", GF_K_INDEX, 0, GF_I_8TWICE, 0, 0, GF_VC, {0}},
+    {"ix-none-twice", GF_K_INDEX, 0, GF_I_NONETWICE, 0, 0, GF_VC, {0}},
+    {"ix-8-then-none", GF_K_INDEX, 0, GF_I_8THENNONE, 0, 0, GF_VC, {0}},
+    {"vf-c565", GF_K_DOTS, 0, 0, 0, 0, 0x190u, {0}},
+    {"vf-c5551", GF_K_DOTS, 0, 0, 0, 0, 0x194u, {0}},
+    {"vf-c4444", GF_K_DOTS, 0, 0, 0, 0, 0x198u, {0}},
+    {"vf-xf-p8", GF_K_PAIR, GF_XF, 0, 0, 0, 0x09cu, {0}},
+    {"vf-xf-p16", GF_K_PAIR, GF_XF, 0, 0, 0, 0x11cu, {0}},
+    {"vf-thr-p8", GF_K_PAIR, 0, 0, 0, 0, 0x09cu, {0}},
+    {"vf-xf-t8", GF_K_SPRITE, GF_XF | GF_TEX, 0, 3, 1, 0x181u, {0}},
+    {"vf-xf-t16", GF_K_SPRITE, GF_XF | GF_TEX, 0, 3, 1, 0x182u, {0}},
+    {"vf-xf-t8-c565-p16", GF_K_SPRITE, GF_XF | GF_TEX, 0, 3, 1, 0x111u, {0}},
+    {"tx-8888", GF_K_SPRITE, GF_TEX, 2, 3, 1, GF_VT, {0}},
+    {"tx-sw-8888", GF_K_SPRITE, GF_TEX, 2, 3, 1, GF_VT, {0xc2000001u}},
+    {"tx-sw-565", GF_K_SPRITE, GF_TEX, 2, 0, 2, GF_VT, {0xc2000001u}},
+    {"tx-sw-c4", GF_K_SPRITE, GF_TEX, 2, 4, 3, GF_VT, {0xc2000001u}},
+    {"tx-sw-c8", GF_K_SPRITE, GF_TEX, 2, 5, 4, GF_VT, {0xc2000001u}},
+    {"tx-sw-c16", GF_K_SPRITE, GF_TEX, 2, 6, 5, GF_VT, {0xc2000001u}},
+    {"tx-sw-c32", GF_K_SPRITE, GF_TEX, 2, 7, 6, GF_VT, {0xc2000001u}},
+    {"tx-c16", GF_K_SPRITE, GF_TEX, 0, 6, 7, GF_VT, {0}},
+    {"tx-c16-s8", GF_K_SPRITE, GF_TEX, 0, 6, 7, GF_VT, {0xc500ff23u}},
+    {"tx-c32", GF_K_SPRITE, GF_TEX, 0, 7, 8, GF_VT, {0}},
+    {"tx-c32-s8", GF_K_SPRITE, GF_TEX, 0, 7, 8, GF_VT, {0xc500ff23u}},
+    {"tx-c32-s16", GF_K_SPRITE, GF_TEX, 0, 7, 8, GF_VT, {0xc500ff43u}},
+    {"tx-c32-s24", GF_K_SPRITE, GF_TEX, 0, 7, 8, GF_VT, {0xc500ff63u}},
+    {"tx-dxt1-a", GF_K_SPRITE, GF_TEX, 0, 8, 9, GF_VT, {0}},
+    {"tx-dxt1-b", GF_K_SPRITE, GF_TEX, 4, 8, 9, GF_VT, {0}},
+    {"tx-dxt3-a", GF_K_SPRITE, GF_TEX, 0, 9, 10, GF_VT, {0}},
+    {"tx-dxt3-b", GF_K_SPRITE, GF_TEX, 4, 9, 10, GF_VT, {0}},
+    {"tx-dxt5-a", GF_K_SPRITE, GF_TEX, 0, 10, 11, GF_VT, {0}},
+    {"tx-dxt5-b", GF_K_SPRITE, GF_TEX, 4, 10, 11, GF_VT, {0}},
+    /* The texel's alpha as grey: white window, blended with factors FIX 0 and source alpha. */
+    {"al-dxt1", GF_K_SPRITE, GF_TEX | GF_WHITE, 0, 8, 9, GF_VT, {0x21000001u, 0xdf00002au}},
+    {"al-dxt3", GF_K_SPRITE, GF_TEX | GF_WHITE, 0, 9, 10, GF_VT, {0x21000001u, 0xdf00002au}},
+    {"al-dxt5-a", GF_K_SPRITE, GF_TEX | GF_WHITE, 0, 10, 11, GF_VT, {0x21000001u, 0xdf00002au}},
+    {"al-dxt5-b", GF_K_SPRITE, GF_TEX | GF_WHITE, 4, 10, 11, GF_VT, {0x21000001u, 0xdf00002au}},
+    {"gb-in", GF_K_BAND, GF_XF, 0, 0, 0, GF_VC, {0}},
+    {"gb-last", GF_K_BAND, GF_XF, 1, 0, 0, GF_VC, {0}},
+    {"gb-edge", GF_K_BAND, GF_XF, 2, 0, 0, GF_VC, {0}},
+    {"gb-over", GF_K_BAND, GF_XF, 3, 0, 0, GF_VC, {0}},
+    {"gb-under", GF_K_BAND, GF_XF, 4, 0, 0, GF_VC, {0}},
+    {"nf-near1", GF_K_BAND, GF_XF, 5, 0, 0, GF_VC, {0}},
+    {"nf-near3", GF_K_BAND, GF_XF, 6, 0, 0, GF_VC, {0}},
+    {"nf-far1", GF_K_BAND, GF_XF, 7, 0, 0, GF_VC, {0}},
+    {"nf-far3", GF_K_BAND, GF_XF, 8, 0, 0, GF_VC, {0}},
+    {"nf-near1-c", GF_K_BAND, GF_XF, 5, 0, 0, GF_VC, {0x1c000001u}},
+    {"nf-near3-c", GF_K_BAND, GF_XF, 6, 0, 0, GF_VC, {0x1c000001u}},
+    {"nf-far1-c", GF_K_BAND, GF_XF, 7, 0, 0, GF_VC, {0x1c000001u}},
+    {"nf-far3-c", GF_K_BAND, GF_XF, 8, 0, 0, GF_VC, {0x1c000001u}},
+    {"nf-near1-z", GF_K_BAND, GF_XF | GF_ZMAP, 5, 0, 0, GF_VC, {0}},
+    {"nf-far1-z", GF_K_BAND, GF_XF | GF_ZMAP, 7, 0, 0, GF_VC, {0}},
+    {"nf-near1-zc", GF_K_BAND, GF_XF | GF_ZMAP, 5, 0, 0, GF_VC, {0x1c000001u}},
+    {"nf-far1-zc", GF_K_BAND, GF_XF | GF_ZMAP, 7, 0, 0, GF_VC, {0x1c000001u}},
+    /* 0x55 ambient, 0x56 diffuse, 0x53 colours taken from the vertex, 0x5c the scene's light. */
+    {"ma-ad-lit", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN, {0x5cffffffu, 0x550000ffu, 0x5600ff00u}},
+    {"ma-da-lit", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN, {0x5cffffffu, 0x5600ff00u, 0x550000ffu}},
+    {"ma-ad-unlit", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN, {0x17000000u, 0x550000ffu, 0x5600ff00u}},
+    {"ma-da-unlit", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN, {0x17000000u, 0x5600ff00u, 0x550000ffu}},
+    {"ma-upd-none", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN,
+     {0x5c404040u, 0x18000001u, 0x53000007u, 0x550000ffu, 0x5600ff00u}},
+    {"ma-upd-col", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VNC,
+     {0x5c404040u, 0x18000001u, 0x53000007u, 0x550000ffu, 0x5600ff00u}},
+    /* 0x5e: the highlight in a colour of its own. 0xc9: MODULATE or REPLACE. */
+    {"sp-one", GF_K_QUAD, GF_XF | GF_LIT | GF_TEX, 0, 3, 1, GF_VTN,
+     {0x18000001u, 0x5f000001u, 0x56404040u, 0x57606060u, 0xc9000100u}},
+    {"sp-two", GF_K_QUAD, GF_XF | GF_LIT | GF_TEX, 0, 3, 1, GF_VTN,
+     {0x18000001u, 0x5f000001u, 0x56404040u, 0x57606060u, 0xc9000100u, 0x5e000001u}},
+    {"sp-two-replace", GF_K_QUAD, GF_XF | GF_LIT | GF_TEX, 0, 3, 1, GF_VTN,
+     {0x18000001u, 0x5f000001u, 0x56404040u, 0x57606060u, 0x5e000001u}},
+    {"sp-one-notex", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN,
+     {0x18000001u, 0x5f000001u, 0x56404040u, 0x57606060u}},
+    {"sp-two-notex", GF_K_QUAD, GF_XF | GF_LIT, 0, 0, 0, GF_VN,
+     {0x18000001u, 0x5f000001u, 0x56404040u, 0x57606060u, 0x5e000001u}},
+    /* Depth test ALWAYS with depth writes off: the 256 rows of 256 end with video memory, or there is room. */
+    {"zb-end", GF_K_PAIR, GF_XF, 0, 0, 0, GF_VC, {0x9e1e0000u, 0x9f040100u, 0x23000001u}},
+    {"zb-room", GF_K_PAIR, GF_XF, 0, 0, 0, GF_VC, {0x9e1c0000u, 0x9f040100u, 0x23000001u}},
+    /* The buffer starts at x 3800 of the drawing area. */
+    {"ln-long", GF_K_LINE, GF_XF, 0, 0, 0, GF_VC, {0x45456f80u, 0x4c00ed80u}},
+    {"ln-long-back", GF_K_LINE, GF_XF, 1, 0, 0, GF_VC, {0x45456f80u, 0x4c00ed80u}},
+    {"ln-long-slope", GF_K_LINE, GF_XF, 2, 0, 0, GF_VC, {0x45456f80u, 0x4c00ed80u}},
+    {"eq-dxt1", GF_K_SPRITE, GF_TEX | GF_BLK, 0, 8, 0, GF_VT, {0}},
+    {"eq-dxt3", GF_K_SPRITE, GF_TEX | GF_BLK, 0, 9, 0, GF_VT, {0}},
+    {"eq-dxt5", GF_K_SPRITE, GF_TEX | GF_BLK, 0, 10, 0, GF_VT, {0}},
+    {"al-eq-dxt1", GF_K_SPRITE, GF_TEX | GF_BLK | GF_WHITE, 0, 8, 0, GF_VT, {0x21000001u, 0xdf00002au}},
+};
+
+/* GF_K_BAND: x of the far vertex and of the two left ones, in window-buffer pixels, then the
+   clip-space z of the far vertex and of the other two (w is 1). The drawing area is 4096 wide and
+   the buffer starts at its x 2016, so 2080 is the first x past it and -2016 its x 0. */
+static const float gf_bands[9][4] = {
+    {2000.0f, -100.0f, 0.0f, 0.0f}, {2079.0f, -100.0f, 0.0f, 0.0f}, {2080.0f, -100.0f, 0.0f, 0.0f},
+    {2200.0f, -100.0f, 0.0f, 0.0f}, {2000.0f, -2100.0f, 0.0f, 0.0f}, {64.0f, 8.0f, -2.0f, 0.0f},
+    {64.0f, 8.0f, -2.0f, -2.0f}, {64.0f, 8.0f, 2.0f, 0.0f}, {64.0f, 8.0f, 2.0f, 2.0f},
+};
+
+/* GF_K_LINE: x and y of the first and the last point, in window-buffer pixels. */
+static const float gf_lines[3][4] = {
+    {-3700.0f, 9.5f, 60.0f, 9.5f}, {60.0f, 9.5f, -3700.0f, 9.5f}, {-3700.0f, -64.5f, 60.0f, 10.7f},
+};
+
+/* Generated byte `i` of stream `seed`: a fixed integer hash. */
+static uint8_t gf_byte(uint32_t seed, uint32_t i)
+{
+    uint32_t x = seed * 0x9e3779b9u + i * 0x85ebca6bu + 0x165667b1u;
+    x ^= x >> 15;
+    x *= 0x2c1b3c6du;
+    x ^= x >> 12;
+    x *= 0x297a2d39u;
+    x ^= x >> 15;
+    return (uint8_t)(x >> 24);
+}
+
+/* The bytes of the cell's 16x8 texture, whatever its format reads them as, and the CLUT. */
+static void gf_bytes(uint32_t seed, uint8_t *out, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        out[i] = gf_byte(seed, i);
+    }
+}
+
+/* Four DXT blocks whose rows use the indices 0, 1, 2, 3: equal colours, the first smaller, the
+   first greater, both zero. The format's 8 alpha bytes, all 0xff, follow the colours. */
+static void gf_blocks(uint32_t tfmt, uint8_t *out)
+{
+    static const uint16_t colours[4][2] = {{0x8410u, 0x8410u}, {0x1234u, 0xe7a1u},
+                                           {0xe7a1u, 0x1234u}, {0u, 0u}};
+    const uint32_t size = tfmt == 8u ? 8u : 16u;
+    memset(out, 0xff, 4u * 16u);
+    for (uint32_t k = 0; k < 4u; k++) {
+        memset(out + k * size, 0xe4, 4u);
+        for (uint32_t b = 0; b < 4u; b++) {
+            out[k * size + 4u + b] = (uint8_t)(colours[k][b / 2u] >> (8u * (b & 1u)));
+        }
+    }
+}
+
+static uint32_t gf_dst(const struct gf_cell *c)
+{
+    return (c->flags & GF_WHITE) != 0u ? 0xffffffffu : 0u;
+}
+
+static uint32_t gf_fbits(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static uint32_t gf_put(uint8_t *out, uint32_t at, uint32_t value, uint32_t size)
+{
+    at = (at + size - 1u) & ~(size - 1u);
+    for (uint32_t b = 0; b < size; b++) {
+        out[at + b] = (uint8_t)(value >> (8u * b));
+    }
+    return at + size;
+}
+
+/* One vertex of the cell's type at byte `at`; returns the next vertex's offset. u, v are texels
+   of the 16x8 texture and x, y pixels of the buffer. In transform mode the viewport maps X to
+   32 + 32 X and Y to 16 + 16 Y, and an integer component is a fraction of 128 or 32768. */
+static uint32_t gf_vertex(const struct gf_cell *c, uint8_t *out, uint32_t at, float u, float v,
+                          uint32_t col, float x, float y, float z)
+{
+    const uint32_t tc = c->vt & 3u, cf = (c->vt >> 2) & 7u, pf = (c->vt >> 7) & 3u;
+    const int xf = (c->flags & GF_XF) != 0u;
+    const float uv[2] = {xf ? u / 16.0f : u, xf ? v / 8.0f : v};
+    const float pos[3] = {xf ? (x - 32.0f) / 32.0f : x, xf ? (y - 16.0f) / 16.0f : y, z};
+    const uint32_t align = tc == 3u || cf == 7u || pf == 3u ? 4u : 2u;
+    for (uint32_t k = 0; k < 2u && tc != 0u; k++) {
+        at = tc == 3u ? gf_put(out, at, gf_fbits(uv[k]), 4u)
+                      : gf_put(out, at, (uint32_t)(uv[k] * (tc == 1u ? 128.0f : 32768.0f)), tc);
+    }
+    if (cf != 0u) {
+        at = gf_put(out, at, col, cf == 7u ? 4u : 2u);
+    }
+    for (uint32_t k = 0; k < 3u && (c->vt & 0x60u) != 0u; k++) {
+        at = gf_put(out, at, gf_fbits(k == 2u ? 1.0f : 0.0f), 4u);     /* towards the viewer */
+    }
+    for (uint32_t k = 0; k < 3u; k++) {
+        const float unit = !xf ? 1.0f : pf == 1u ? 128.0f : 32768.0f;
+        at = pf == 3u ? gf_put(out, at, gf_fbits(pos[k]), 4u)
+                      : gf_put(out, at, (uint32_t)(int32_t)(pos[k] * unit), pf);
+    }
+    return (at + align - 1u) & ~(align - 1u);
+}
+
+/* Vertex colour k: distinct and opaque. */
+static uint32_t gf_col(uint32_t k)
+{
+    static const uint32_t cols[8] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xff00ffffu,
+                                     0xffff00ffu, 0xffffff00u, 0xff4080c0u, 0xffc08040u};
+    return cols[k & 7u];
+}
+
+/* The cell's vertices; returns their size in bytes. */
+static uint32_t gf_vertices(const struct gf_cell *c, uint8_t *out)
+{
+    static const float pair[12] = {0.0f, 0.0f, 8.0f, 0.0f, 0.0f, 4.0f,
+                                   8.0f, 0.0f, 8.0f, 4.0f, 16.0f, 0.0f};
+    static const float strip[12] = {0.0f, 0.0f, 0.0f, 4.0f, 8.0f, 0.0f,
+                                    8.0f, 4.0f, 16.0f, 4.0f, 16.0f, 0.0f};
+    static const float fan[12] = {0.0f, 2.0f, 0.0f, 0.0f, 16.0f, 0.0f,
+                                  16.0f, 4.0f, 0.0f, 4.0f, 8.0f, 4.0f};
+    const float x0 = (float)GF_WX, y0 = (float)GF_WY;
+    uint32_t at = 0;
+    if (c->kind == GF_K_PAIR || c->kind == GF_K_STRIP || c->kind == GF_K_FAN) {
+        const float *xy = c->kind == GF_K_PAIR ? pair : c->kind == GF_K_STRIP ? strip : fan;
+        for (uint32_t k = 0; k < 6u; k++) {
+            const uint32_t col = gf_col(c->kind == GF_K_PAIR ? k / 3u : k);
+            at = gf_vertex(c, out, at, 0.0f, 0.0f, col, x0 + xy[2u * k], y0 + xy[2u * k + 1u], 0.0f);
+        }
+    } else if (c->kind == GF_K_SPRITE) {
+        const float v0 = (float)c->arg;
+        at = gf_vertex(c, out, at, 0.0f, v0, 0xffffu, x0, y0, 0.0f);
+        at = gf_vertex(c, out, at, 16.0f, v0 + 4.0f, 0xffffu, x0 + 16.0f, y0 + 4.0f, 0.0f);
+    } else if (c->kind == GF_K_DOTS) {
+        for (uint32_t i = 0; i < GF_N; i++) {
+            const uint32_t col = gf_byte(20u, 2u * i) | ((uint32_t)gf_byte(20u, 2u * i + 1u) << 8);
+            const float x = x0 + (float)(i % GF_WW), y = y0 + (float)(i / GF_WW);
+            at = gf_vertex(c, out, at, 0.0f, 0.0f, col, x, y, 0.0f);
+            at = gf_vertex(c, out, at, 0.0f, 0.0f, col, x + 1.0f, y + 1.0f, 0.0f);
+        }
+    } else if (c->kind == GF_K_INDEX) {
+        for (uint32_t k = 0; k < 8u; k++) {
+            const float x = x0 + 2.0f * (float)k;
+            at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(k), x, y0, 0.0f);
+            at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(k), x + 2.0f, y0 + 4.0f, 0.0f);
+        }
+    } else if (c->kind == GF_K_QUAD) {
+        static const uint8_t corner[6] = {0u, 1u, 2u, 2u, 1u, 3u};
+        for (uint32_t k = 0; k < 6u; k++) {
+            const float u = (corner[k] & 1u) != 0u ? 16.0f : 0.0f, v = corner[k] >= 2u ? 4.0f : 0.0f;
+            at = gf_vertex(c, out, at, u, v, gf_col(6), x0 + u, y0 + v, 0.0f);
+        }
+    } else if (c->kind == GF_K_LINE) {
+        const float *l = gf_lines[c->arg];
+        at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(6), l[0], l[1], 0.0f);
+        at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(6), l[2], l[3], 0.0f);
+    } else {
+        const float *b = gf_bands[c->arg];
+        at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(0), b[1], -100.0f, b[3]);
+        at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(1), b[0], -100.0f, b[2]);
+        at = gf_vertex(c, out, at, 0.0f, 0.0f, gf_col(2), b[1], 1000.0f, b[3]);
+    }
+    return at;
+}
+
+/* Five of the eight columns, out of order, as 8-bit or 16-bit indices from the form's offset. */
+static uint32_t gf_index_offset(const struct gf_cell *c)
+{
+    return c->arg == GF_I_8ODD ? 1u : c->arg == GF_I_16ODD ? 2u : 0u;
+}
+
+static void gf_indices(const struct gf_cell *c, uint8_t *out)
+{
+    static const uint8_t column[5] = {3u, 0u, 7u, 1u, 6u};
+    const uint32_t size = c->arg == GF_I_16 || c->arg == GF_I_16ODD ? 2u : 1u;
+    uint32_t at = gf_index_offset(c);
+    memset(out, 0, GF_IDX_BYTES);
+    for (uint32_t k = 0; k < 5u; k++) {
+        at = gf_put(out, at, 2u * column[k], size);
+        at = gf_put(out, at, 2u * column[k] + 1u, size);
+    }
+}
+
+/* The cell's display list for its vertices, indices, texture and CLUT at these physical
+   addresses; returns the word count. Every state the draw reads is set. */
+static uint32_t gf_list(const struct gf_cell *c, uint32_t vtx, uint32_t idx, uint32_t tex,
+                        uint32_t clut, uint32_t *out)
+{
+    static const uint8_t off_units[13] = {0x17u, 0x1cu, 0x1du, 0x1fu, 0x20u, 0x21u, 0x22u,
+                                          0x23u, 0x24u, 0x25u, 0x26u, 0x27u, 0x28u};
+    const uint32_t full = (GF_STRIDE - 1u) | ((GF_ROWS - 1u) << 10);
+    const uint32_t type = (c->flags & GF_XF) != 0u ? c->vt : c->vt | 0x00800000u;
+    uint32_t n = 0;
+#define GF_W(cmd, data) (out[n++] = ((uint32_t)(cmd) << 24) | ((uint32_t)(data) & 0x00ffffffu))
+#define GF_BASE(address) GF_W(0x10, ((address) >> 8) & 0x000f0000u)
+    GF_W(0x13, 0);              /* address offset 0 */
+    GF_W(0x9c, GF_FB_OFFSET);
+    GF_W(0x9d, GF_STRIDE);
+    GF_W(0xd2, 3);
+    GF_W(0x9e, GF_ZB_OFFSET);
+    GF_W(0x9f, GF_STRIDE);
+    GF_W(0x15, 0);
+    GF_W(0x16, full);
+    GF_W(0xd4, 0);
+    GF_W(0xd5, full);
+    GF_W(0xd6, 0);
+    GF_W(0xd7, 0xffffu);
+    for (uint32_t i = 0; i < 13u; i++) {
+        GF_W(off_units[i], 0);
+    }
+    GF_W(0x9b, 0);
+    GF_W(0x50, 0);              /* flat shading */
+    GF_W(0xd3, 0);              /* clear mode off */
+    GF_W(0xe7, 1);              /* depth writes off */
+    GF_W(0xe8, 0);
+    GF_W(0xe9, 0);
+    GF_W(0xdb, 0x00ff0001u);    /* alpha test ALWAYS */
+    GF_W(0xd8, 1);              /* colour test ALWAYS */
+    GF_W(0xdc, 0x00ff0001u);    /* stencil test ALWAYS */
+    GF_W(0xdd, 0);              /* KEEP, KEEP, KEEP */
+    GF_W(0xde, 1);              /* depth test ALWAYS */
+    GF_W(0xe0, 0);
+    GF_W(0xe1, 0);
+    GF_W(0xe6, 3);              /* logic op COPY */
+    GF_W(0x1e, (c->flags & GF_TEX) != 0u);
+    if ((c->flags & GF_TEX) != 0u) {
+        GF_W(0xc0, 0);          /* UV mapping */
+        GF_W(0xc2, 0);          /* linear layout, one level */
+        GF_W(0xc3, c->tfmt);
+        GF_W(0xa0, tex);
+        GF_W(0xa8, ((tex >> 8) & 0x000f0000u) | (c->tfmt == 4u ? 32u : 16u));
+        GF_W(0xb8, (3u << 8) | 4u);     /* 16x8 */
+        GF_W(0xc6, 0);          /* nearest */
+        GF_W(0xc7, 0x101u);     /* clamp u and v */
+        GF_W(0xc8, 0);
+        GF_W(0xc9, 0x103u);     /* REPLACE, RGBA */
+        GF_W(0xca, 0);
+        GF_W(0x48, gf_fbits(1.0f) >> 8);
+        GF_W(0x49, gf_fbits(1.0f) >> 8);
+        GF_W(0x4a, 0);
+        GF_W(0x4b, 0);
+        GF_W(0xb0, clut);
+        GF_W(0xb1, (clut >> 8) & 0x000f0000u);
+        GF_W(0xc5, 0x00ff03u);  /* 8888 entries, mask 0xff */
+        GF_W(0xc4, GF_CLUT_BYTES / 32u);
+        GF_W(0xcb, 0);          /* texture flush */
+    }
+    if ((c->flags & GF_XF) != 0u) {
+        /* Identity world, view and projection; the viewport of PSP-GE-RASTER-001's transform
+           cells, with the buffer at x 2016, y 2032 of the drawing area. */
+        const int zmap = (c->flags & GF_ZMAP) != 0u;
+        for (uint32_t m = 0; m < 3u; m++) {
+            const uint32_t columns = m == 2u ? 4u : 3u;
+            GF_W(0x3a + 2u * m, 0);
+            for (uint32_t i = 0; i < 4u * columns; i++) {
+                const int one = i % columns == i / columns;
+                GF_W(0x3b + 2u * m, one ? gf_fbits(1.0f) >> 8 : 0u);
+            }
+        }
+        GF_W(0x42, gf_fbits(32.0f) >> 8);
+        GF_W(0x43, gf_fbits(16.0f) >> 8);
+        GF_W(0x44, zmap ? gf_fbits(32767.5f) >> 8 : 0u);
+        GF_W(0x45, gf_fbits(2048.0f) >> 8);
+        GF_W(0x46, gf_fbits(2048.0f) >> 8);
+        GF_W(0x47, gf_fbits(zmap ? 32767.5f : 32768.0f) >> 8);
+        GF_W(0x4c, (2048u - 32u) << 4);
+        GF_W(0x4d, (2048u - 16u) << 4);
+    } else {
+        GF_W(0x4c, 0);
+        GF_W(0x4d, 0);
+    }
+    if ((c->flags & GF_LIT) != 0u) {
+        GF_W(0x17, 1);
+        GF_W(0x18, 0);          /* lamp 0, the only one used, is off until the cell sets it */
+        GF_W(0x19, 0);
+        GF_W(0x1a, 0);
+        GF_W(0x1b, 0);
+        for (uint32_t i = 0x53u; i <= 0x57u; i++) {
+            GF_W(i, 0);         /* no colour from the vertex; no material colours */
+        }
+        GF_W(0x58, 0xffu);
+        GF_W(0x5b, gf_fbits(1.0f) >> 8);
+        GF_W(0x5c, 0);
+        GF_W(0x5d, 0xffu);
+        GF_W(0x5e, 0);
+        GF_W(0x5f, 0);          /* directional, diffuse only */
+        GF_W(0x63, 0);
+        GF_W(0x64, 0);
+        GF_W(0x65, gf_fbits(1.0f) >> 8);
+        GF_W(0x8f, 0);
+        GF_W(0x90, 0xffffffu);
+        GF_W(0x91, 0xffffffu);
+    }
+    for (uint32_t i = 0; i < 8u && c->w[i] != 0u; i++) {
+        out[n++] = c->w[i];
+    }
+    GF_BASE(vtx);
+    GF_W(0x01, vtx);
+    GF_W(0x12, type);
+    if (c->kind == GF_K_INDEX) {
+        const uint32_t wide = c->arg == GF_I_16 || c->arg == GF_I_16ODD;
+        const uint32_t at = idx + gf_index_offset(c);
+        if (c->arg != GF_I_NONETWICE) {
+            GF_BASE(at);
+            GF_W(0x02, at);
+            GF_W(0x12, type | (wide ? 0x1000u : 0x800u));
+        }
+        if (c->arg == GF_I_8TWICE || c->arg == GF_I_NONETWICE) {
+            GF_W(0x04, (6u << 16) | 4u);        /* two columns, then three more */
+            GF_W(0x04, (6u << 16) | 6u);
+        } else if (c->arg == GF_I_8THENNONE) {
+            GF_W(0x04, (6u << 16) | 4u);        /* two indexed columns, then two in order */
+            GF_W(0x12, type);
+            GF_W(0x04, (6u << 16) | 4u);
+        } else {
+            GF_W(0x04, (6u << 16) | 10u);
+        }
+    } else if (c->kind == GF_K_PAIR) {
+        GF_W(0x04, (3u << 16) | 6u);
+    } else if (c->kind == GF_K_STRIP) {
+        GF_W(0x04, (4u << 16) | 6u);
+    } else if (c->kind == GF_K_FAN) {
+        GF_W(0x04, (5u << 16) | 6u);
+    } else if (c->kind == GF_K_BAND) {
+        GF_W(0x04, (3u << 16) | 3u);
+    } else if (c->kind == GF_K_QUAD) {
+        GF_W(0x04, (3u << 16) | 6u);
+    } else if (c->kind == GF_K_LINE) {
+        GF_W(0x04, (1u << 16) | 2u);
+    } else {
+        GF_W(0x04, (6u << 16) | (c->kind == GF_K_DOTS ? 2u * GF_N : 2u));
+    }
+    GF_W(0x0f, 0);
+    GF_W(0x0c, 0);
+#undef GF_BASE
+#undef GF_W
+    return n;
+}
+
+/* FNV-1a 64 over the window's 64 result words, each little-endian. */
+static uint64_t gf_digest(const uint32_t *px)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < GF_N; i++) {
+        for (uint32_t b = 0; b < 4u; b++) {
+            h ^= (px[i] >> (8u * b)) & 0xffu;
+            h *= 0x100000001b3ull;
+        }
+    }
+    return h;
+}
+/* ==== end of the GE family cells ==== */
+
+/* PSP-GE-FAMILY-001 (#2808): the window digest and the count of written pixels outside the window
+ * each cell left on a PSP-3000 (system software 6.61, probe case ge-family,
+ * docs/HARDWARE_ORACLE.md). Index k is gf_cells[k]. The digests are the cited boot 360's. The counts
+ * are not cited: they come from a launch in which the system menu left no pixel beside the window
+ * (al-dxt1 is 0 here and 199 on boot 360). */
+static const struct {
+    const char *name;
+    uint64_t psp;
+    uint32_t outside;
+} s_gf_psp[GF_CELL_COUNT] = {
+    {"cu-thr-f0", 0xf480c9b3e03104c5ull, 0u},
+    {"cu-thr-f1", 0x3018319ac3d17e05ull, 0u},
+    {"cu-xf-f0", 0xf480c9b3e03104c5ull, 0u},
+    {"cu-xf-f1", 0x3018319ac3d17e05ull, 0u},
+    {"cu-strip-thr-f0", 0xa98e8f59466bce7dull, 0u},
+    {"cu-strip-thr-f1", 0x130dffd65fd77d85ull, 0u},
+    {"cu-strip-xf-f0", 0xa98e8f59466bce7dull, 0u},
+    {"cu-strip-xf-f1", 0x130dffd65fd77d85ull, 0u},
+    {"cu-fan-xf-f0", 0x1dfaeeaba42e3c35ull, 0u},
+    {"cu-fan-xf-f1", 0x845fb5306c4d92e5ull, 0u},
+    {"cu-spr-thr-f0", 0x785e4b13f461abc9ull, 0u},
+    {"cu-spr-thr-f1", 0x785e4b13f461abc9ull, 0u},
+    {"cu-spr-xf-f0", 0x785e4b13f461abc9ull, 0u},
+    {"cu-spr-xf-f1", 0x785e4b13f461abc9ull, 0u},
+    {"sc-sub", 0xa8adfc73f23cfe10ull, 0u},
+    {"sc-1px", 0x2763ce36602bd1feull, 0u},
+    {"sc-inv-x", 0xd80ac658736bb725ull, 0u},
+    {"rg-end", 0x50d909690d726b87ull, 0u},
+    {"rg-start", 0xd80ac658736bb725ull, 39u},
+    {"ix-8", 0x834bf640f54c34d5ull, 0u},
+    {"ix-16", 0x834bf640f54c34d5ull, 0u},
+    {"ix-8-odd", 0x834bf640f54c34d5ull, 0u},
+    {"ix-16-odd", 0x834bf640f54c34d5ull, 0u},
+    {"ix-8-twice", 0x834bf640f54c34d5ull, 0u},
+    {"ix-none-twice", 0xf2d2e6d09eb29255ull, 0u},
+    {"ix-8-then-none", 0xf3a51da3c78304d5ull, 0u},
+    {"vf-c565", 0x701df773609908ceull, 0u},
+    {"vf-c5551", 0x88a3f2184e2eb88eull, 0u},
+    {"vf-c4444", 0xb91b85978a1b01fcull, 0u},
+    {"vf-xf-p8", 0x32ab38d2dcc388fdull, 0u},
+    {"vf-xf-p16", 0x32ab38d2dcc388fdull, 0u},
+    {"vf-thr-p8", 0xd80ac658736bb725ull, 0u},
+    {"vf-xf-t8", 0x785e4b13f461abc9ull, 0u},
+    {"vf-xf-t16", 0x785e4b13f461abc9ull, 0u},
+    {"vf-xf-t8-c565-p16", 0x785e4b13f461abc9ull, 0u},
+    {"tx-8888", 0x3d09056ea286c494ull, 0u},
+    {"tx-sw-8888", 0x152d724f9ae79910ull, 0u},
+    {"tx-sw-565", 0xbe588134d3c18769ull, 0u},
+    {"tx-sw-c4", 0xb21ea4d4e3182978ull, 0u},
+    {"tx-sw-c8", 0x250b554f23d740d4ull, 0u},
+    {"tx-sw-c16", 0xcbaf24199579318bull, 0u},
+    {"tx-sw-c32", 0xbb11ec07dd778a98ull, 0u},
+    {"tx-c16", 0x7de12cf5653ee203ull, 0u},
+    {"tx-c16-s8", 0x9a1014faa38c9e4cull, 0u},
+    {"tx-c32", 0x97ba9e365b3296e8ull, 0u},
+    {"tx-c32-s8", 0x50ac9d4cf7343ae9ull, 0u},
+    {"tx-c32-s16", 0x0593d888c464e4e2ull, 0u},
+    {"tx-c32-s24", 0x5fb534ab4dd70516ull, 0u},
+    {"tx-dxt1-a", 0xc43ada65116a9c75ull, 0u},
+    {"tx-dxt1-b", 0x3ffee2f5d6575d99ull, 0u},
+    {"tx-dxt3-a", 0x4eec09a3c9e9d173ull, 0u},
+    {"tx-dxt3-b", 0x68a371e9a5fb1053ull, 0u},
+    {"tx-dxt5-a", 0x9c62d144234fbb7aull, 0u},
+    {"tx-dxt5-b", 0x25c591f7a8f6c0daull, 0u},
+    {"al-dxt1", 0x2590af3457808025ull, 0u},
+    {"al-dxt3", 0x871bd92e5f98d045ull, 0u},
+    {"al-dxt5-a", 0x0eeb6795f3aaa03aull, 0u},
+    {"al-dxt5-b", 0x24276e2096927959ull, 0u},
+    {"gb-in", 0xae8e95531856e125ull, 1984u},
+    {"gb-last", 0xae8e95531856e125ull, 1984u},
+    {"gb-edge", 0xd80ac658736bb725ull, 0u},
+    {"gb-over", 0xd80ac658736bb725ull, 0u},
+    {"gb-under", 0xd80ac658736bb725ull, 0u},
+    {"nf-near1", 0xae8e95531856e125ull, 1540u},
+    {"nf-near3", 0xd80ac658736bb725ull, 0u},
+    {"nf-far1", 0xae8e95531856e125ull, 1540u},
+    {"nf-far3", 0xd80ac658736bb725ull, 0u},
+    {"nf-near1-c", 0xb54bbb2158d6b1a5ull, 832u},
+    {"nf-near3-c", 0xd80ac658736bb725ull, 0u},
+    {"nf-far1-c", 0xae8e95531856e125ull, 1540u},
+    {"nf-far3-c", 0xd80ac658736bb725ull, 0u},
+    {"nf-near1-z", 0xd80ac658736bb725ull, 0u},
+    {"nf-far1-z", 0xd80ac658736bb725ull, 0u},
+    {"nf-near1-zc", 0xb54bbb2158d6b1a5ull, 832u},
+    {"nf-far1-zc", 0xae8e95531856e125ull, 1540u},
+    {"ma-ad-lit", 0xd0fafcf7e3bc9125ull, 0u},
+    {"ma-da-lit", 0xd0fafcf7e3bc9125ull, 0u},
+    {"ma-ad-unlit", 0xd0fafcf7e3bc9125ull, 0u},
+    {"ma-da-unlit", 0xd0fafcf7e3bc9125ull, 0u},
+    {"ma-upd-none", 0x7e78b13d3a947d25ull, 0u},
+    {"ma-upd-col", 0x7c80483fd2f2b725ull, 0u},
+    {"sp-one", 0x7a16345aeb006bdbull, 0u},
+    {"sp-two", 0xff06ae672abd2742ull, 0u},
+    {"sp-two-replace", 0x934a6b32f39cc0fbull, 0u},
+    {"sp-one-notex", 0xe36380afcc2bb725ull, 0u},
+    {"sp-two-notex", 0xe36380afcc2bb725ull, 0u},
+    {"zb-end", 0x32ab38d2dcc388fdull, 0u},
+    {"zb-room", 0x32ab38d2dcc388fdull, 0u},
+    {"ln-long", 0xf04f0a773c0cb725ull, 44u},
+    {"ln-long-back", 0xf04f0a773c0cb725ull, 44u},
+    {"ln-long-slope", 0x37bc77ae0c3f3725ull, 44u},
+    {"eq-dxt1", 0x5c00ecd55ad87585ull, 0u},
+    {"eq-dxt3", 0x5c00ecd55ad87585ull, 0u},
+    {"eq-dxt5", 0x5c00ecd55ad87585ull, 0u},
+    {"al-eq-dxt1", 0x1126f4459278f125ull, 0u},
+};
+
+/* The software GE's window digest for every PSP-GE-FAMILY-001 cell, through production dispatch
+ * with the probe's own list, vertices, indices, texture bytes, CLUT and window contents. A cell
+ * whose window differs from the PSP's is reported with its pixels; returns how many differ. */
+static unsigned gf_run_cells(unsigned *names_ok, unsigned *synced, unsigned char diverged[GF_CELL_COUNT])
+{
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    const uint32_t list = 0x08900000u, vtx = 0x08904000u, idx = 0x08906000u;
+    const uint32_t tex = 0x08910000u, clut = 0x08918000u, fb = 0x04000000u + GF_FB_OFFSET;
+    unsigned count = 0;
+    *names_ok = 1;
+    *synced = 1;
+    gf_bytes(30u, (uint8_t *)SR_HOST(clut), GF_CLUT_BYTES);
+    for (uint32_t k = 0; k < GF_CELL_COUNT; k++) {
+        const struct gf_cell *c = &gf_cells[k];
+        uint32_t px[GF_N];
+        memset(SR_HOST(fb), 0, GF_STRIDE * GF_ROWS * 4u);
+        for (uint32_t i = 0; i < GF_N; i++)
+            MEM_W32(fb + ((GF_WY + i / GF_WW) * GF_STRIDE + GF_WX + i % GF_WW) * 4u, gf_dst(c));
+        (void)gf_vertices(c, (uint8_t *)SR_HOST(vtx));
+        if (c->kind == GF_K_INDEX) gf_indices(c, (uint8_t *)SR_HOST(idx));
+        gf_bytes(c->seed, (uint8_t *)SR_HOST(tex), GF_TEX_BYTES);
+        if ((c->flags & GF_BLK) != 0u) gf_blocks(c->tfmt, (uint8_t *)SR_HOST(tex));
+        (void)gf_list(c, vtx, idx, tex, clut, (uint32_t *)SR_HOST(list));
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = list;
+        const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = qid;
+        if ((qid & 0xFF000000u) != 0x35000000u || sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) != 0u)
+            *synced = 0;
+        uint32_t outside = 0;
+        for (uint32_t i = 0; i < GF_STRIDE * GF_ROWS; i++) {
+            const uint32_t x = i % GF_STRIDE - GF_WX, y = i / GF_STRIDE - GF_WY;
+            const uint32_t v = MEM_R32(fb + i * 4u);
+            if (x < GF_WW && y < GF_WH) px[y * GF_WW + x] = v;
+            else outside += v != 0u;
+        }
+        if (strcmp(s_gf_psp[k].name, c->name) != 0) *names_ok = 0;
+        const uint64_t digest = gf_digest(px);
+        diverged[k] = digest != s_gf_psp[k].psp || outside != s_gf_psp[k].outside;
+        if (!diverged[k]) continue;
+        count++;
+        fprintf(stderr, "GE-FAMILY %s software=0x%016llx psp=0x%016llx, pixels outside the window %u, PSP %u",
+                c->name, (unsigned long long)digest, (unsigned long long)s_gf_psp[k].psp,
+                (unsigned)outside, (unsigned)s_gf_psp[k].outside);
+        for (uint32_t i = 0; i < GF_N; i++)
+            fprintf(stderr, "%s%08x", i % GF_WW ? " " : "\n  ", (unsigned)px[i]);
+        fprintf(stderr, "\n");
+    }
+    return count;
+}
+
+/* The PSP-GE-FAMILY-001 cells the software GE is known to draw differently, each with its reason. */
+static const char *const s_gf_known[] = {
+    "rg-start",    /* #5717: ge.c ignores a region start that is not 0 (rule: PSP-GE-FAMILY-002) */
+    "ma-ad-lit", "ma-ad-unlit",   /* #5669: the diffuse colour, set last, replaces the ambient one */
+    "ma-upd-none",                /* #5669: MATERIALUPDATE used for vertices without a colour */
+    "sp-two", "sp-two-replace",   /* #5671: the separate highlight is mixed in before the texture */
+};
+
+/* Every PSP-GE-FAMILY-001 cell matches the PSP's window, and the count of pixels outside it, but for
+ * exactly the known ones, so a fix removes its row here. */
+static void test_ge_family_cells_match_psp(void) {
+    unsigned char diverged[GF_CELL_COUNT];
+    unsigned names_ok = 0, synced = 0, known = 0;
+    const size_t rows = sizeof(s_gf_known) / sizeof(s_gf_known[0]);
+    const unsigned count = gf_run_cells(&names_ok, &synced, diverged);
+    expect(names_ok, "PSP-GE-FAMILY-001 digest table rows name the cells in table order");
+    expect(synced, "every PSP-GE-FAMILY-001 list is accepted and completes");
+    for (uint32_t k = 0; k < GF_CELL_COUNT; k++)
+        for (size_t n = 0; n < rows; n++)
+            if (diverged[k] && strcmp(gf_cells[k].name, s_gf_known[n]) == 0) known++;
+    expect(count == known, "every PSP-GE-FAMILY-001 cell but the known ones matches the PSP");
+    expect(known == rows, "each known PSP-GE-FAMILY-001 difference is still there");
+}
+
+/* ==== GE family edge cells (PSP-GE-FAMILY-002, #2808) ====
+ * Carried byte for byte by tests/fixtures/psp_oracle/probe_ge_sample.c (CASE=ge-family-edges) and
+ * tests/native/hle_thread_selftest.c, like the GE family cells above, whose base state, vertex writer,
+ * texture and 64x32 colour buffer it uses. The result is the whole buffer, which holds 0 before the list
+ * runs. The questions the first 95 cells left open: at which columns a long sloped line changes its row
+ * (#5777), what a drawing region that does not start at 0 does to a draw and which corner's colour a flat
+ * triangle keeps where the near or the far plane cuts it (#5717), and what a PRIM of type 7, which goes
+ * on with the last primitive, makes of the vertices before it when the state between the two changed
+ * (#5776). */
+
+enum { G2_LINE, G2_REGION, G2_CUT, G2_NEXT, G2_SNAP };
+
+/* arg: the g2_lines row; what a region cell draws (0 the textured 16x4 sprite of the first cells, 1 a
+   sprite of one colour over the buffer, 2 a triangle in transform mode); the corners past the plane (bits
+   0..2, bit 3: the far plane); the G2_N_* form. w: a command word after the base state, 0 for none. */
+struct g2_cell {
+    const char *name;
+    uint8_t kind, arg;
+    uint32_t w;
+};
+
+/* PLAIN to SHADE: a strip of four vertices, one state change, two more by type 7. */
+enum { G2_N_PLAIN, G2_N_WORLD, G2_N_VIEW, G2_N_CENTRE, G2_N_OFFSET, G2_N_SHADE,
+       G2_N_TSCALE,                        /* textured: the texture scale changes */
+       G2_N_FORMAT,                        /* the last two vertices have 565 colours */
+       G2_N_TWICE,                         /* two PRIMs of type 7 with one vertex each */
+       G2_N_TRIS, G2_N_FAN, G2_N_LINES, G2_N_SPRITE, G2_N_SPRITE_WORLD,
+       G2_N_LIST,                          /* the type 7 is the first PRIM of a second list */
+       G2_N_TO_THROUGH, G2_N_TO_XF };
+
+#define G2_CELL_COUNT 78u
+static const struct g2_cell g2_cells[G2_CELL_COUNT] = {
+    {"ls-3760-up", G2_LINE, 0, 0}, {"ls-3760-up-b", G2_LINE, 1, 0},
+    {"ls-1860-up", G2_LINE, 2, 0}, {"ls-1860-up-b", G2_LINE, 3, 0},
+    {"ls-960-up", G2_LINE, 4, 0}, {"ls-960-up-b", G2_LINE, 5, 0},
+    {"ls-360-up", G2_LINE, 6, 0}, {"ls-360-up-b", G2_LINE, 7, 0},
+    {"ls-120-up", G2_LINE, 8, 0}, {"ls-120-up-b", G2_LINE, 9, 0},
+    {"ls-3760-dn", G2_LINE, 10, 0}, {"ls-3760-dn-b", G2_LINE, 11, 0},
+    {"ls-58-up", G2_LINE, 12, 0}, {"ls-58-up-b", G2_LINE, 13, 0},
+    {"ls-steep", G2_LINE, 14, 0}, {"ls-steep-b", G2_LINE, 15, 0},
+    {"ls-steep-long", G2_LINE, 16, 0}, {"ls-steep-long-b", G2_LINE, 17, 0},
+    {"lg-64", G2_LINE, 18, 0}, {"lg-96", G2_LINE, 19, 0}, {"lg-128", G2_LINE, 20, 0},
+    {"lg-200", G2_LINE, 21, 0}, {"lg-256", G2_LINE, 22, 0}, {"lg-500", G2_LINE, 23, 0},
+    {"lg-512", G2_LINE, 24, 0}, {"lg-1000", G2_LINE, 25, 0}, {"lg-1024", G2_LINE, 26, 0},
+    {"lg-1500", G2_LINE, 27, 0}, {"lg-2000", G2_LINE, 28, 0}, {"lg-2048", G2_LINE, 29, 0},
+    {"lg-3000", G2_LINE, 30, 0}, {"lg-3600", G2_LINE, 31, 0}, {"lg-3700", G2_LINE, 32, 0},
+    {"rs-spr-0-0", G2_REGION, 0, 0x15000000u}, {"rs-spr-1-0", G2_REGION, 0, 0x15000001u},
+    {"rs-spr-0-1", G2_REGION, 0, 0x15000400u}, {"rs-spr-8-0", G2_REGION, 0, 0x15000008u},
+    {"rs-spr-0-4", G2_REGION, 0, 0x15001000u}, {"rs-spr-19-9", G2_REGION, 0, 0x15002413u},
+    {"rs-spr-24-0", G2_REGION, 0, 0x15000018u}, {"rs-spr-0-10", G2_REGION, 0, 0x15002800u},
+    {"rs-spr-17-0", G2_REGION, 0, 0x15000011u}, {"rs-spr-18-0", G2_REGION, 0, 0x15000012u},
+    {"rs-spr-19-0", G2_REGION, 0, 0x15000013u},
+    {"rs-full-8-0", G2_REGION, 1, 0x15000008u}, {"rs-full-0-4", G2_REGION, 1, 0x15001000u},
+    {"rs-full-16-8", G2_REGION, 1, 0x15002010u}, {"rs-tri-0-0", G2_REGION, 2, 0x15000000u},
+    {"rs-tri-19-9", G2_REGION, 2, 0x15002413u},
+    {"cut-n-a", G2_CUT, 1, 0x1c000001u}, {"cut-n-b", G2_CUT, 2, 0x1c000001u},
+    {"cut-n-c", G2_CUT, 4, 0x1c000001u}, {"cut-n-ab", G2_CUT, 3, 0x1c000001u},
+    {"cut-n-bc", G2_CUT, 6, 0x1c000001u}, {"cut-n-ca", G2_CUT, 5, 0x1c000001u},
+    {"cut-f-a", G2_CUT, 9, 0x1c000001u}, {"cut-f-b", G2_CUT, 10, 0x1c000001u},
+    {"cut-f-c", G2_CUT, 12, 0x1c000001u}, {"cut-f-ab", G2_CUT, 11, 0x1c000001u},
+    {"cut-f-bc", G2_CUT, 14, 0x1c000001u}, {"cut-f-ca", G2_CUT, 13, 0x1c000001u},
+    {"nx-plain", G2_NEXT, G2_N_PLAIN, 0}, {"nx-world", G2_NEXT, G2_N_WORLD, 0},
+    {"nx-view", G2_NEXT, G2_N_VIEW, 0}, {"nx-centre", G2_NEXT, G2_N_CENTRE, 0},
+    {"nx-offset", G2_NEXT, G2_N_OFFSET, 0}, {"nx-shade", G2_NEXT, G2_N_SHADE, 0},
+    {"nx-tscale", G2_NEXT, G2_N_TSCALE, 0}, {"nx-format", G2_NEXT, G2_N_FORMAT, 0},
+    {"nx-twice", G2_NEXT, G2_N_TWICE, 0}, {"nx-tris", G2_NEXT, G2_N_TRIS, 0},
+    {"nx-fan", G2_NEXT, G2_N_FAN, 0}, {"nx-lines", G2_NEXT, G2_N_LINES, 0},
+    {"nx-sprite", G2_NEXT, G2_N_SPRITE, 0}, {"nx-sprite-world", G2_NEXT, G2_N_SPRITE_WORLD, 0},
+    {"nx-list", G2_NEXT, G2_N_LIST, 0}, {"nx-to-through", G2_NEXT, G2_N_TO_THROUGH, 0},
+    {"nx-to-xf", G2_NEXT, G2_N_TO_XF, 0},
+};
+
+/* PSP-GE-FAMILY-003 (CASE=ge-corner-grid): where a corner that is no whole sixteenth of a pixel goes. Each
+   cell draws 16 rectangles whose left or top edge lies (i - 8) / 64 of a pixel past a pixel's centre, i = 0
+   to 15: the pixel is lit while the corner's rounded place is not past its centre. In the sn-end-* cells it
+   is the right or bottom edge, and the pixel is lit once that is past its centre. arg: bit 0 through mode,
+   bit 1 sprites instead of triangles, bit 2 the top edge, bit 3 the far side of the viewport's centre (x 32,
+   y 16), bit 4 a negative viewport scale, bits 5 and 6 the viewport's centre at 1000 or 3000 (else 2048), bit 7 the end
+   edge. */
+#define G3_CELL_COUNT 48u
+static const struct g2_cell g3_cells[G3_CELL_COUNT] = {
+    {"sn-tri-xf-x-lo", G2_SNAP, 0, 0}, {"sn-tri-xf-x-hi", G2_SNAP, 8, 0},
+    {"sn-tri-xf-y-lo", G2_SNAP, 4, 0}, {"sn-tri-xf-y-hi", G2_SNAP, 12, 0},
+    {"sn-tri-thr-x-lo", G2_SNAP, 1, 0}, {"sn-tri-thr-x-hi", G2_SNAP, 9, 0},
+    {"sn-tri-thr-y-lo", G2_SNAP, 5, 0}, {"sn-tri-thr-y-hi", G2_SNAP, 13, 0},
+    {"sn-spr-xf-x-lo", G2_SNAP, 2, 0}, {"sn-spr-xf-x-hi", G2_SNAP, 10, 0},
+    {"sn-spr-xf-y-lo", G2_SNAP, 6, 0}, {"sn-spr-xf-y-hi", G2_SNAP, 14, 0},
+    {"sn-spr-thr-x-lo", G2_SNAP, 3, 0}, {"sn-spr-thr-x-hi", G2_SNAP, 11, 0},
+    {"sn-spr-thr-y-lo", G2_SNAP, 7, 0}, {"sn-spr-thr-y-hi", G2_SNAP, 15, 0},
+    {"sn-tri-neg-x-lo", G2_SNAP, 16, 0}, {"sn-tri-neg-x-hi", G2_SNAP, 24, 0},
+    {"sn-tri-neg-y-lo", G2_SNAP, 20, 0}, {"sn-tri-neg-y-hi", G2_SNAP, 28, 0},
+    {"sn-tri-c1000-x-lo", G2_SNAP, 32, 0}, {"sn-tri-c1000-x-hi", G2_SNAP, 40, 0},
+    {"sn-tri-c3000-x-lo", G2_SNAP, 64, 0}, {"sn-tri-c3000-x-hi", G2_SNAP, 72, 0},
+    {"sn-end-tri-xf-x-lo", G2_SNAP, 128, 0}, {"sn-end-tri-xf-x-hi", G2_SNAP, 136, 0},
+    {"sn-end-tri-xf-y-lo", G2_SNAP, 132, 0}, {"sn-end-tri-xf-y-hi", G2_SNAP, 140, 0},
+    {"sn-end-tri-thr-x-lo", G2_SNAP, 129, 0}, {"sn-end-tri-thr-x-hi", G2_SNAP, 137, 0},
+    {"sn-end-tri-thr-y-lo", G2_SNAP, 133, 0}, {"sn-end-tri-thr-y-hi", G2_SNAP, 141, 0},
+    {"sn-end-spr-xf-x-lo", G2_SNAP, 130, 0}, {"sn-end-spr-xf-x-hi", G2_SNAP, 138, 0},
+    {"sn-end-spr-xf-y-lo", G2_SNAP, 134, 0}, {"sn-end-spr-xf-y-hi", G2_SNAP, 142, 0},
+    {"sn-end-spr-thr-x-lo", G2_SNAP, 131, 0}, {"sn-end-spr-thr-x-hi", G2_SNAP, 139, 0},
+    {"sn-end-spr-thr-y-lo", G2_SNAP, 135, 0}, {"sn-end-spr-thr-y-hi", G2_SNAP, 143, 0},
+    {"sn-spr-neg-x-lo", G2_SNAP, 18, 0}, {"sn-spr-neg-x-hi", G2_SNAP, 26, 0},
+    {"sn-spr-c1000-x-lo", G2_SNAP, 34, 0}, {"sn-spr-c1000-x-hi", G2_SNAP, 42, 0},
+    {"sn-end-spr-neg-x-lo", G2_SNAP, 146, 0}, {"sn-end-spr-neg-x-hi", G2_SNAP, 154, 0},
+    {"sn-end-spr-c1000-x-lo", G2_SNAP, 162, 0}, {"sn-end-spr-c1000-x-hi", G2_SNAP, 170, 0},
+};
+
+/* x and y of both ends, in buffer pixels. Of the first 18, each odd row is the row before it from the
+   other end; the first is the first cells' ln-long-slope. The others (lg-*) are 64 to 3700 pixels long
+   with a slope of about 0.29 and whole pixels at both ends, so that no rounding of the ends shows. */
+static const float g2_lines[33][4] = {
+    {-3700.0f, -64.5f, 60.0f, 10.7f}, {60.0f, 10.7f, -3700.0f, -64.5f},
+    {-1800.0f, -64.5f, 60.0f, 20.3f}, {60.0f, 20.3f, -1800.0f, -64.5f},
+    {-900.0f, -40.2f, 60.0f, 25.4f}, {60.0f, 25.4f, -900.0f, -40.2f},
+    {-300.0f, -20.6f, 60.0f, 27.1f}, {60.0f, 27.1f, -300.0f, -20.6f},
+    {-60.0f, 1.3f, 60.0f, 29.8f}, {60.0f, 29.8f, -60.0f, 1.3f},
+    {-3700.0f, 164.5f, 60.0f, 4.2f}, {60.0f, 4.2f, -3700.0f, 164.5f},
+    {2.0f, 3.3f, 60.0f, 28.6f}, {60.0f, 28.6f, 2.0f, 3.3f},
+    {10.3f, -100.0f, 50.9f, 30.0f}, {50.9f, 30.0f, 10.3f, -100.0f},
+    {-60.4f, -1900.0f, 40.2f, 30.0f}, {40.2f, 30.0f, -60.4f, -1900.0f},
+    {-4.0f, 5.0f, 60.0f, 24.0f}, {-36.0f, -3.0f, 60.0f, 24.0f}, {-68.0f, -13.0f, 60.0f, 24.0f},
+    {-140.0f, -33.0f, 60.0f, 24.0f}, {-196.0f, -51.0f, 60.0f, 24.0f},
+    {-440.0f, -121.0f, 60.0f, 24.0f}, {-452.0f, -125.0f, 60.0f, 24.0f},
+    {-940.0f, -267.0f, 60.0f, 24.0f}, {-964.0f, -273.0f, 60.0f, 24.0f},
+    {-1440.0f, -411.0f, 60.0f, 24.0f}, {-1940.0f, -557.0f, 60.0f, 24.0f},
+    {-1988.0f, -569.0f, 60.0f, 24.0f}, {-2940.0f, -845.0f, 60.0f, 24.0f},
+    {-3540.0f, -1021.0f, 60.0f, 24.0f}, {-3640.0f, -1049.0f, 60.0f, 24.0f},
+};
+
+/* The first cells' row whose base state the cell uses: transform mode, textured, the vertex type. Both
+   cells that change the mode start from transform mode, so that its matrices and viewport are set. */
+static struct gf_cell g2_base(const struct g2_cell *c)
+{
+    struct gf_cell b = {"", GF_K_PAIR, GF_XF, 0, 0, 0, GF_VC, {0}};
+    if ((c->kind == G2_REGION && c->arg == 0u) || (c->kind == G2_NEXT && c->arg == G2_N_TSCALE)) {
+        b.flags = c->kind == G2_REGION ? GF_TEX : GF_XF | GF_TEX;
+        b.tfmt = 3;
+        b.seed = 1;
+        b.vt = GF_VT;
+    } else if ((c->kind == G2_REGION && c->arg == 1u) || (c->kind == G2_SNAP && (c->arg & 1u) != 0u)) {
+        b.flags = 0;
+    }
+    if (c->kind == G2_LINE) {
+        b.w[0] = 0x45456f80u;            /* the buffer starts at x 3800 of the drawing area */
+        b.w[1] = 0x4c00ed80u;
+    } else if (c->kind == G2_SNAP) {
+        uint32_t n = 0;
+        if ((c->arg & 16u) != 0u) {      /* the scale of the tested axis: -32 or -16 */
+            b.w[n++] = (c->arg & 4u) != 0u ? 0x43c18000u : 0x42c20000u;
+        }
+        if ((c->arg & 96u) != 0u) {      /* the centre's x, and the offset that keeps the buffer in place */
+            const uint32_t centre = (c->arg & 32u) != 0u ? 1000u : 3000u;
+            b.w[n++] = 0x45000000u | (gf_fbits((float)centre) >> 8);
+            b.w[n++] = 0x4c000000u | ((centre - 32u) << 4);
+        }
+    } else {
+        b.w[0] = c->w;
+    }
+    return b;
+}
+
+/* The six corners of a G2_NEXT cell: a strip of columns 4, 20 and 36, rows 4 and 20. */
+static const float g2_corners[12] = {4.0f, 4.0f, 4.0f, 20.0f, 20.0f, 4.0f,
+                                     20.0f, 20.0f, 36.0f, 4.0f, 36.0f, 20.0f};
+#define G2_ALT 512u                     /* where the second form of those vertices starts */
+
+/* The vertices of the cell; returns the size of one. */
+static uint32_t g2_vertices(const struct g2_cell *c, uint8_t *out)
+{
+    const struct gf_cell b = g2_base(c);
+    uint32_t at = 0, size = 0;
+    if (c->kind == G2_SNAP) {
+        const int down = (c->arg & 4u) != 0u, high = (c->arg & 8u) != 0u, neg = (c->arg & 16u) != 0u;
+        for (uint32_t i = 0; i < 16u; i++) {
+            const float edge = (down ? high ? 20.5f : 4.5f : high ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
+            const int end = (c->arg & 128u) != 0u;
+            const float whole = end ? down ? high ? 18.0f : 2.0f : high ? 38.0f : 6.0f
+                                    : down ? high ? 26.0f : 10.0f : high ? 52.0f : 20.0f;
+            const float x0 = down ? 4.0f * (float)i : end ? whole : edge;
+            const float y0 = !down ? 2.0f * (float)i : end ? whole : edge;
+            const float x1 = down ? x0 + 4.0f : end ? edge : whole, y1 = !down ? y0 + 2.0f : end ? edge : whole;
+            static const uint8_t corner[8] = {0u, 1u, 2u, 2u, 1u, 3u, 0u, 3u};
+            const uint32_t first = (c->arg & 2u) != 0u ? 6u : 0u, last = first != 0u ? 8u : 6u;
+            for (uint32_t k = first; k < last; k++) {
+                const float x = (corner[k] & 1u) != 0u ? x1 : x0, y = corner[k] >= 2u ? y1 : y0;
+                at = gf_vertex(&b, out, at, 0.0f, 0.0f, gf_col(6), neg && !down ? 64.0f - x : x,
+                               neg && down ? 32.0f - y : y, 0.0f);
+                size = size == 0u ? at : size;
+            }
+        }
+    } else if (c->kind == G2_LINE) {
+        const float *l = g2_lines[c->arg];
+        size = gf_vertex(&b, out, 0, 0.0f, 0.0f, gf_col(6), l[0], l[1], 0.0f);
+        (void)gf_vertex(&b, out, size, 0.0f, 0.0f, gf_col(6), l[2], l[3], 0.0f);
+    } else if (c->kind == G2_REGION && c->arg < 2u) {
+        const int all = c->arg == 1u;
+        size = gf_vertex(&b, out, 0, 0.0f, 0.0f, gf_col(6), all ? 0.0f : 16.0f, all ? 0.0f : 8.0f, 0.0f);
+        (void)gf_vertex(&b, out, size, 16.0f, 4.0f, gf_col(6), all ? 64.0f : 32.0f, all ? 32.0f : 12.0f,
+                        0.0f);
+    } else if (c->kind != G2_NEXT) {
+        static const float xy[6] = {2.0f, 2.0f, 60.0f, 2.0f, 2.0f, 30.0f};
+        const uint32_t past = c->kind == G2_CUT ? c->arg : 0u;
+        for (uint32_t k = 0; k < 3u; k++) {
+            const float z = ((past >> k) & 1u) == 0u ? 0.0f : (past & 8u) != 0u ? 2.0f : -2.0f;
+            at = gf_vertex(&b, out, at, 0.0f, 0.0f, gf_col(k), xy[2u * k], xy[2u * k + 1u], z);
+            size = k == 0u ? at : size;
+        }
+    } else {
+        struct gf_cell own = b, alt = b;
+        if (c->arg == G2_N_FORMAT) {
+            alt.vt = 0x190u;             /* 565 colour, float position */
+        } else if (c->arg == G2_N_TO_THROUGH) {
+            alt.flags = 0;
+        } else if (c->arg == G2_N_TO_XF) {
+            own.flags = 0;
+        }
+        for (uint32_t k = 0; k < 6u; k++) {
+            const float x = g2_corners[2u * k], y = g2_corners[2u * k + 1u];
+            at = gf_vertex(&own, out, at, (x - 4.0f) / 2.0f, (y - 4.0f) / 2.0f, gf_col(k), x, y, 0.0f);
+            size = k == 0u ? at : size;
+        }
+        at = G2_ALT;
+        for (uint32_t k = 0; k < 6u; k++) {
+            const uint32_t col = c->arg == G2_N_FORMAT ? 0x8410u : gf_col(k);
+            at = gf_vertex(&alt, out, at, 0.0f, 0.0f, col, g2_corners[2u * k], g2_corners[2u * k + 1u], 0.0f);
+        }
+    }
+    return size;
+}
+
+/* Display list `part` (0 or 1) of the cell for its vertices, texture and CLUT at these physical
+   addresses; returns the word count, 0 when the cell has no second list. */
+static uint32_t g2_list(const struct g2_cell *c, uint32_t part, uint32_t vtx, uint32_t tex, uint32_t clut,
+                        uint32_t *out)
+{
+    const struct gf_cell b = g2_base(c);
+    if (part != 0u && (c->kind != G2_NEXT || c->arg != G2_N_LIST)) {
+        return 0u;
+    }
+    uint32_t n = gf_list(&b, vtx, 0, tex, clut, out) - 3u;      /* up to its PRIM */
+    if (c->kind == G2_NEXT && c->arg == G2_N_TO_XF) {
+        out[n - 1u] |= 0x00800000u;                             /* its VTYPE: through mode first */
+    }
+    const uint32_t type = out[n - 1u], address = n - 2u;
+#define G2_W(cmd, data) (out[n++] = ((uint32_t)(cmd) << 24) | ((uint32_t)(data) & 0x00ffffffu))
+#define G2_PRIM(prim, count) G2_W(0x04, ((uint32_t)(prim) << 16) | (count))
+    if (c->kind == G2_SNAP) {
+        const uint32_t sprites = (c->arg & 2u) != 0u;
+        G2_PRIM(sprites ? 6 : 3, sprites ? 32 : 96);
+    } else if (c->kind == G2_LINE) {
+        G2_PRIM(1, 2);
+    } else if (c->kind == G2_REGION && c->arg < 2u) {
+        G2_PRIM(6, 2);
+    } else if (c->kind != G2_NEXT) {
+        G2_PRIM(3, 3);
+    } else if (part != 0u) {
+        out[address] = 0x01000000u | ((vtx + 64u) & 0x00ffffffu);     /* the fifth vertex, 16 bytes each */
+        G2_PRIM(7, 2);
+    } else {
+        const uint32_t form = c->arg;
+        const uint32_t sprite = form == G2_N_SPRITE || form == G2_N_SPRITE_WORLD;
+        if (sprite) {
+            G2_PRIM(6, 1);
+        } else {
+            G2_PRIM(form == G2_N_TRIS ? 3 : form == G2_N_FAN ? 5 : form == G2_N_LINES ? 2 : 4, 4);
+        }
+        if (form == G2_N_WORLD || form == G2_N_VIEW || form == G2_N_SPRITE_WORLD) {
+            const uint32_t matrix = form == G2_N_VIEW ? 0x3cu : 0x3au;
+            G2_W(matrix, 9);                                    /* 16 pixels to the right */
+            G2_W(matrix + 1u, gf_fbits(0.5f) >> 8);
+        } else if (form == G2_N_CENTRE) {
+            G2_W(0x45, gf_fbits(2064.0f) >> 8);
+        } else if (form == G2_N_OFFSET) {
+            G2_W(0x4c, (2048u - 48u) << 4);
+        } else if (form == G2_N_SHADE) {
+            G2_W(0x50, 1);
+        } else if (form == G2_N_TSCALE) {
+            G2_W(0x48, gf_fbits(0.5f) >> 8);
+        } else if (form == G2_N_FORMAT || form == G2_N_TO_THROUGH || form == G2_N_TO_XF) {
+            G2_W(0x01, vtx + G2_ALT + 64u);                     /* the fifth vertex of the second form */
+            G2_W(0x12, form == G2_N_FORMAT ? 0x190u : type ^ 0x00800000u);
+        }
+        if (sprite) {
+            G2_W(0x01, vtx + 48u);                              /* the fourth corner */
+            G2_PRIM(7, 1);
+        } else if (form == G2_N_TWICE) {
+            G2_PRIM(7, 1);
+            G2_PRIM(7, 1);
+        } else if (form != G2_N_LIST) {
+            G2_PRIM(7, 2);
+        }
+    }
+    G2_W(0x0f, 0);
+    G2_W(0x0c, 0);
+#undef G2_PRIM
+#undef G2_W
+    return n;
+}
+
+/* FNV-1a 64 over the whole buffer, each word little-endian. */
+static uint64_t g2_digest(const uint32_t *px)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < GF_STRIDE * GF_ROWS; i++) {
+        for (uint32_t b = 0; b < 4u; b++) {
+            h ^= (px[i] >> (8u * b)) & 0xffu;
+            h *= 0x100000001b3ull;
+        }
+    }
+    return h;
+}
+/* ==== end of the GE family edge cells ==== */
+
+/* PSP-GE-FAMILY-002: the digest of the 64x32 buffer and its count of drawn pixels that each cell left on a
+ * PSP-3000 (system software 6.61, probe case ge-family-edges, docs/HARDWARE_ORACLE.md). Index k is
+ * g2_cells[k]. nx-fan is boot 364's: boot 365's has four pixels of the system menu beside the shape. */
+struct g2_psp {
+    const char *name;
+    uint64_t psp;
+    uint32_t lit;
+};
+static const struct g2_psp s_g2_psp[G2_CELL_COUNT] = {
+    {"ls-3760-up", 0x767ac796fbb1c425ull, 60u},
+    {"ls-3760-up-b", 0x767ac796fbb1c425ull, 60u},
+    {"ls-1860-up", 0xbeb335cd2db1c425ull, 60u},
+    {"ls-1860-up-b", 0xbeb335cd2db1c425ull, 60u},
+    {"ls-960-up", 0x7f1611bf1b3dc425ull, 60u},
+    {"ls-960-up-b", 0x7f1611bf1b3dc425ull, 60u},
+    {"ls-360-up", 0xfb3357988c15c425ull, 60u},
+    {"ls-360-up-b", 0xfb3357988c15c425ull, 60u},
+    {"ls-120-up", 0x71c79988e2f3c425ull, 60u},
+    {"ls-120-up-b", 0x71c79988e2f3c425ull, 60u},
+    {"ls-3760-dn", 0xb75ce892a0dae225ull, 60u},
+    {"ls-3760-dn-b", 0xb75ce892a0dae225ull, 60u},
+    {"ls-58-up", 0x48b55474d6a54b25ull, 58u},
+    {"ls-58-up-b", 0x48b55474d6a54b25ull, 58u},
+    {"ls-steep", 0xb9b7d759e65b9925ull, 30u},
+    {"ls-steep-b", 0xb9b7d759e65b9925ull, 30u},
+    {"ls-steep-long", 0xa0ce80f4564e6825ull, 30u},
+    {"ls-steep-long-b", 0xa0ce80f4564e6825ull, 30u},
+    {"lg-64", 0xc5d76e3fc31dc425ull, 60u},
+    {"lg-96", 0x769616fc42cfc425ull, 60u},
+    {"lg-128", 0xbf1dcf1fd801c425ull, 60u},
+    {"lg-200", 0x9878e938cf7bc425ull, 60u},
+    {"lg-256", 0xfb4082bf72e7c425ull, 60u},
+    {"lg-500", 0x0b1ff96687d5c425ull, 60u},
+    {"lg-512", 0x660051355eb9c425ull, 60u},
+    {"lg-1000", 0x660051355eb9c425ull, 60u},
+    {"lg-1024", 0x0b1ff96687d5c425ull, 60u},
+    {"lg-1500", 0x0b1ff96687d5c425ull, 60u},
+    {"lg-2000", 0x0b1ff96687d5c425ull, 60u},
+    {"lg-2048", 0x5e49bda51b1bc425ull, 60u},
+    {"lg-3000", 0x5e49bda51b1bc425ull, 60u},
+    {"lg-3600", 0x0b1ff96687d5c425ull, 60u},
+    {"lg-3700", 0x0b1ff96687d5c425ull, 60u},
+    {"rs-spr-0-0", 0x7656e350120830c9ull, 64u},
+    {"rs-spr-1-0", 0x19ecfb67dbbb1d21ull, 64u},
+    {"rs-spr-0-1", 0xb64fdcd00fc2c0c9ull, 64u},
+    {"rs-spr-8-0", 0x591446d8955a73c9ull, 64u},
+    {"rs-spr-0-4", 0xeccbf889e67270c9ull, 64u},
+    {"rs-spr-19-9", 0xbc941c5c060f737bull, 39u},
+    {"rs-spr-24-0", 0x21401d1434e4b1acull, 32u},
+    {"rs-spr-0-10", 0x6dff9a905a8311dcull, 32u},
+    {"rs-spr-17-0", 0xe70046283530911dull, 60u},
+    {"rs-spr-18-0", 0xe975374e0f30775bull, 56u},
+    {"rs-spr-19-0", 0xf3e9fde0c9013bb5ull, 52u},
+    {"rs-full-8-0", 0x747185935c3ce325ull, 1792u},
+    {"rs-full-0-4", 0xffe9f75296c4a325ull, 1792u},
+    {"rs-full-16-8", 0x3c0cb4a5c59ca325ull, 1152u},
+    {"rs-tri-0-0", 0x2ce8720315094015ull, 812u},
+    {"rs-tri-19-9", 0x403d8ad464e281a2ull, 169u},
+    {"cut-n-a", 0xcf8dead4476df941ull, 609u},
+    {"cut-n-b", 0x710076c5593b3513ull, 609u},
+    {"cut-n-c", 0x085a2246e429eb05ull, 609u},
+    {"cut-n-ab", 0xda73224d9057e21dull, 203u},
+    {"cut-n-bc", 0xf2043dc22a3702a7ull, 203u},
+    {"cut-n-ca", 0xf31868b2cc8e9ebbull, 203u},
+    {"cut-f-a", 0x2ce8720315094015ull, 812u},
+    {"cut-f-b", 0x2ce8720315094015ull, 812u},
+    {"cut-f-c", 0x2ce8720315094015ull, 812u},
+    {"cut-f-ab", 0x2ce8720315094015ull, 812u},
+    {"cut-f-bc", 0x2ce8720315094015ull, 812u},
+    {"cut-f-ca", 0x2ce8720315094015ull, 812u},
+    {"nx-plain", 0x03d95526b9474aa5ull, 512u},
+    {"nx-world", 0x76dfaf584d27d245ull, 768u},
+    {"nx-view", 0x76dfaf584d27d245ull, 768u},
+    {"nx-centre", 0x76dfaf584d27d245ull, 768u},
+    {"nx-offset", 0x76dfaf584d27d245ull, 768u},
+    {"nx-shade", 0x03d95526b9474aa5ull, 512u},
+    {"nx-tscale", 0x51b4f5ae35d127edull, 512u},
+    {"nx-format", 0xbd2e317265f77905ull, 512u},
+    {"nx-twice", 0x03d95526b9474aa5ull, 512u},
+    {"nx-tris", 0xeaef4f30d65538c5ull, 256u},
+    {"nx-fan", 0x2c6432e9d64c76edull, 403u},
+    {"nx-lines", 0x63d68e07155a08deull, 78u},
+    {"nx-sprite", 0xc606f6253abb0d25ull, 256u},
+    {"nx-sprite-world", 0x35a4899e1ecb7725ull, 512u},
+    {"nx-list", 0x03d95526b9474aa5ull, 512u},
+    {"nx-to-through", 0x03d95526b9474aa5ull, 512u},
+    {"nx-to-xf", 0x03d95526b9474aa5ull, 512u},
+};
+
+/* PSP-GE-FAMILY-003, the same for g3_cells (probe case ge-corner-grid). */
+static const struct g2_psp s_g3_psp[G3_CELL_COUNT] = {
+    {"sn-tri-xf-x-lo", 0xa5ecc8bc35773e25ull, 242u},
+    {"sn-tri-xf-x-hi", 0x5206ef4abbfbd725ull, 248u},
+    {"sn-tri-xf-y-lo", 0x8ebedf569a564425ull, 356u},
+    {"sn-tri-xf-y-hi", 0xfb20689f28cba325ull, 368u},
+    {"sn-tri-thr-x-lo", 0xa3c9855bec63d725ull, 248u},
+    {"sn-tri-thr-x-hi", 0x5206ef4abbfbd725ull, 248u},
+    {"sn-tri-thr-y-lo", 0xd44ca52ce8cba325ull, 368u},
+    {"sn-tri-thr-y-hi", 0xfb20689f28cba325ull, 368u},
+    {"sn-spr-xf-x-lo", 0x50ac142dc4d80a25ull, 250u},
+    {"sn-spr-xf-x-hi", 0x1b59a8f300a4a325ull, 256u},
+    {"sn-spr-xf-y-lo", 0x8ebedf569a564425ull, 356u},
+    {"sn-spr-xf-y-hi", 0xfb20689f28cba325ull, 368u},
+    {"sn-spr-thr-x-lo", 0x24d2646ba0a4a325ull, 256u},
+    {"sn-spr-thr-x-hi", 0x1b59a8f300a4a325ull, 256u},
+    {"sn-spr-thr-y-lo", 0xd44ca52ce8cba325ull, 368u},
+    {"sn-spr-thr-y-hi", 0xfb20689f28cba325ull, 368u},
+    {"sn-tri-neg-x-lo", 0xa5ecc8bc35773e25ull, 242u},
+    {"sn-tri-neg-x-hi", 0x5206ef4abbfbd725ull, 248u},
+    {"sn-tri-neg-y-lo", 0x8ebedf569a564425ull, 356u},
+    {"sn-tri-neg-y-hi", 0xfb20689f28cba325ull, 368u},
+    {"sn-tri-c1000-x-lo", 0xa3c9855bec63d725ull, 248u},
+    {"sn-tri-c1000-x-hi", 0x5206ef4abbfbd725ull, 248u},
+    {"sn-tri-c3000-x-lo", 0xa5ecc8bc35773e25ull, 242u},
+    {"sn-tri-c3000-x-hi", 0x5206ef4abbfbd725ull, 248u},
+    {"sn-end-tri-xf-x-lo", 0x96b54de69bbf4825ull, 206u},
+    {"sn-end-tri-xf-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
+    {"sn-end-tri-xf-y-lo", 0x6f61171bfa730225ull, 156u},
+    {"sn-end-tri-xf-y-hi", 0x0ac6facb6bfda325ull, 144u},
+    {"sn-end-tri-thr-x-lo", 0x5a866a7039756f25ull, 200u},
+    {"sn-end-tri-thr-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
+    {"sn-end-tri-thr-y-lo", 0x29d35145abfda325ull, 144u},
+    {"sn-end-tri-thr-y-hi", 0x0ac6facb6bfda325ull, 144u},
+    {"sn-end-spr-xf-x-lo", 0x96b54de69bbf4825ull, 206u},
+    {"sn-end-spr-xf-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
+    {"sn-end-spr-xf-y-lo", 0x6f61171bfa730225ull, 156u},
+    {"sn-end-spr-xf-y-hi", 0x0ac6facb6bfda325ull, 144u},
+    {"sn-end-spr-thr-x-lo", 0x5a866a7039756f25ull, 200u},
+    {"sn-end-spr-thr-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
+    {"sn-end-spr-thr-y-lo", 0x29d35145abfda325ull, 144u},
+    {"sn-end-spr-thr-y-hi", 0x0ac6facb6bfda325ull, 144u},
+    {"sn-spr-neg-x-lo", 0x50ac142dc4d80a25ull, 250u},
+    {"sn-spr-neg-x-hi", 0x1b59a8f300a4a325ull, 256u},
+    {"sn-spr-c1000-x-lo", 0x24d2646ba0a4a325ull, 256u},
+    {"sn-spr-c1000-x-hi", 0x1b59a8f300a4a325ull, 256u},
+    {"sn-end-spr-neg-x-lo", 0x96b54de69bbf4825ull, 206u},
+    {"sn-end-spr-neg-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
+    {"sn-end-spr-c1000-x-lo", 0x5a866a7039756f25ull, 200u},
+    {"sn-end-spr-c1000-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
+};
+
+/* The PSP-GE-FAMILY-002 cells the software GE is known to draw differently, each with its issue. */
+static const char *const s_g2_known[] = {
+    /* #5717: REGION1 is ignored */
+    "rs-spr-1-0", "rs-spr-0-1", "rs-spr-8-0", "rs-spr-0-4", "rs-spr-19-9", "rs-spr-24-0", "rs-spr-0-10",
+    "rs-spr-17-0", "rs-spr-18-0", "rs-spr-19-0", "rs-full-8-0", "rs-full-0-4", "rs-full-16-8",
+    "rs-tri-19-9",
+};
+
+/* The software GE's buffer for each cell of one table, through production dispatch with the probe's own
+ * lists, vertices and texture. Each cell matches the PSP but for exactly the known ones. */
+static void g2_run_table(const struct g2_cell *cells, const struct g2_psp *want, uint32_t cell_count,
+                         const char *const *known_names, size_t rows) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    const uint32_t list = 0x08900000u, vtx = 0x08904000u, tex = 0x08910000u, clut = 0x08918000u;
+    const uint32_t fb = 0x04000000u + GF_FB_OFFSET;
+    static uint32_t px[GF_STRIDE * GF_ROWS];
+    unsigned names_ok = 1, synced = 1, count = 0, known = 0;
+    gf_bytes(30u, (uint8_t *)SR_HOST(clut), GF_CLUT_BYTES);
+    gf_bytes(1u, (uint8_t *)SR_HOST(tex), GF_TEX_BYTES);
+    for (uint32_t k = 0; k < cell_count; k++) {
+        const struct g2_cell *c = &cells[k];
+        memset(SR_HOST(fb), 0, sizeof(px));
+        (void)g2_vertices(c, (uint8_t *)SR_HOST(vtx));
+        for (uint32_t part = 0; part < 2u; part++) {
+            if (g2_list(c, part, vtx, tex, clut, (uint32_t *)SR_HOST(list)) == 0u) continue;
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = list;
+            const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = qid;
+            if ((qid & 0xFF000000u) != 0x35000000u || sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) != 0u) synced = 0;
+        }
+        uint32_t lit = 0;
+        for (uint32_t i = 0; i < GF_STRIDE * GF_ROWS; i++) {
+            px[i] = MEM_R32(fb + i * 4u);
+            lit += px[i] != 0u;
+        }
+        if (strcmp(want[k].name, c->name) != 0) names_ok = 0;
+        const uint64_t digest = g2_digest(px);
+        if (digest == want[k].psp && lit == want[k].lit) continue;
+        count++;
+        size_t row = 0;
+        while (row < rows && strcmp(known_names[row], c->name) != 0) row++;
+        if (row < rows) {
+            known++;
+            continue;
+        }
+        fprintf(stderr, "GE-FAMILY-EDGE %s software=0x%016llx (%u pixels) psp=0x%016llx (%u)\n", c->name,
+                (unsigned long long)digest, (unsigned)lit, (unsigned long long)want[k].psp, (unsigned)want[k].lit);
+    }
+    expect(names_ok, "the PSP's digest table rows name the cells in table order");
+    expect(synced, "every list is accepted and completes");
+    expect(count == known, "every cell but the known ones matches the PSP");
+    expect(known == rows, "each known difference is still there");
+}
+
+static void test_ge_family_edge_cells_match_psp(void) {
+    g2_run_table(g2_cells, s_g2_psp, G2_CELL_COUNT, s_g2_known, sizeof(s_g2_known) / sizeof(s_g2_known[0]));
+}
+
+static void test_ge_corner_grid_cells_match_psp(void) {
+    g2_run_table(g3_cells, s_g3_psp, G3_CELL_COUNT, NULL, 0u);   /* it draws all of them as the PSP does */
+}
+
+/* The REGION1 rule that docs/HARDWARE_ORACLE.md states for PSP-GE-FAMILY-002 (#5717) is the PSP's own: put
+ * on the picture that the software GE draws with REGION1 at 0, it gives the digest and the count the PSP
+ * left in every rs-* cell. The software GE itself ignores REGION1, so this checks the written rule. */
+static void test_ge_region_start_rule_matches_psp(void) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    const uint32_t list = 0x08900000u, vtx = 0x08904000u, tex = 0x08910000u, clut = 0x08918000u;
+    const uint32_t fb = 0x04000000u + GF_FB_OFFSET;
+    static uint32_t px[GF_STRIDE * GF_ROWS];
+    unsigned cells = 0, odd = 0, matches = 0;
+    gf_bytes(30u, (uint8_t *)SR_HOST(clut), GF_CLUT_BYTES);
+    gf_bytes(1u, (uint8_t *)SR_HOST(tex), GF_TEX_BYTES);
+    for (uint32_t k = 0; k < G2_CELL_COUNT; k++) {
+        if (g2_cells[k].kind != G2_REGION) continue;
+        struct g2_cell c = g2_cells[k];
+        const uint32_t start_x = c.w & 0x3ffu, start_y = (c.w >> 10) & 0x3ffu;
+        const uint32_t left = (start_x + 3u) & ~3u, mirror = (start_x & 1u) != 0u ? 3u : 0u;
+        c.w = 0x15000000u;
+        memset(SR_HOST(fb), 0, sizeof(px));
+        (void)g2_vertices(&c, (uint8_t *)SR_HOST(vtx));
+        (void)g2_list(&c, 0u, vtx, tex, clut, (uint32_t *)SR_HOST(list));
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = list;
+        const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = qid;
+        expect(sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u, "a REGION1 cell's list completes");
+        memset(px, 0, sizeof(px));
+        uint32_t lit = 0;
+        for (uint32_t y = start_y; y < GF_ROWS; y++) {
+            for (uint32_t x = start_x; x < GF_STRIDE; x++) {
+                const uint32_t v = MEM_R32(fb + (y * GF_STRIDE + x) * 4u);
+                /* the rest of the start's own group of four goes to the right edge, 15 rows down */
+                const uint32_t to_x = ((x ^ mirror) - left) % GF_STRIDE;
+                const uint32_t to_y = y - start_y + (x < left ? 15u : 0u);
+                if (v == 0u || to_y >= GF_ROWS) continue;
+                px[to_y * GF_STRIDE + to_x] = v;
+                lit++;
+            }
+        }
+        cells++;
+        odd += mirror != 0u;
+        if (g2_digest(px) == s_g2_psp[k].psp && lit == s_g2_psp[k].lit) {
+            matches++;
+            continue;
+        }
+        fprintf(stderr, "GE-REGION1 %s: the rule gives 0x%016llx (%u pixels), the PSP 0x%016llx (%u)\n", c.name,
+                (unsigned long long)g2_digest(px), (unsigned)lit, (unsigned long long)s_g2_psp[k].psp,
+                (unsigned)s_g2_psp[k].lit);
+    }
+    expect(cells == 16u && odd == 5u, "the REGION1 cells are 16, 5 of them with an odd start x");
+    expect(matches == cells, "the REGION1 rule gives the PSP's buffer in every rs-* cell");
+}
+
+/* The near-plane cut (#5717). Everything here draws into a 64x32 buffer with the state of the probe's
+ * list (tests/fixtures/psp_oracle/probe_ge_sample.c, case ge-family-edges of #5718): flat shading,
+ * clipping on, no texture, culling off unless a caller's extra commands say otherwise. */
+static const uint32_t s_near_cut_state[] = {
+    0x13000000u, 0x9c100000u, 0x9d000040u, 0xd2000003u, 0x9e110000u, 0x9f000040u, 0x15000000u, 0x16007c3fu,
+    0xd4000000u, 0xd5007c3fu, 0xd6000000u, 0xd700ffffu, 0x17000000u, 0x1c000000u, 0x1d000000u, 0x1f000000u,
+    0x20000000u, 0x21000000u, 0x22000000u, 0x23000000u, 0x24000000u, 0x25000000u, 0x26000000u, 0x27000000u,
+    0x28000000u, 0x9b000000u, 0x50000000u, 0xd3000000u, 0xe7000001u, 0xe8000000u, 0xe9000000u, 0xdbff0001u,
+    0xd8000001u, 0xdcff0001u, 0xdd000000u, 0xde000001u, 0xe0000000u, 0xe1000000u, 0xe6000003u, 0x1e000000u,
+    0x3a000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u,
+    0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3c000000u, 0x3d3f8000u, 0x3d000000u,
+    0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u, 0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u,
+    0x3d000000u, 0x3d000000u, 0x3e000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u,
+    0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u,
+    0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x42420000u, 0x43418000u, 0x44000000u, 0x45450000u, 0x46450000u,
+    0x47470000u, 0x4c007e00u, 0x4d007f00u, 0x1c000001u, 0x10080000u, 0x01904000u, 0x1200019cu,
+};
+#define NEAR_CUT_FB 0x04100000u
+struct near_cut_vtx { uint32_t colour, x, y, z; };      /* x and y before the viewport */
+static const struct near_cut_vtx s_near_cut_corner[4] = {
+    {0xff0000ffu, 0xbf700000u, 0xbf600000u, 0u},        /* A: (2,2) red */
+    {0xff00ff00u, 0x3f600000u, 0xbf600000u, 0u},        /* B: (60,2) green */
+    {0xffff0000u, 0xbf700000u, 0x3f600000u, 0u},        /* C: (2,30) blue */
+    {0xffffffffu, 0x3f600000u, 0x3f600000u, 0u},        /* D: (60,30) white */
+};
+struct near_cut_picture { uint64_t digest; uint32_t lit; };
+
+/* Draws `n` vertices with the command `draw` after `extra` over a buffer of `clear`, and returns the
+ * digest over the whole buffer and the number of pixels that changed. */
+static struct near_cut_picture near_cut_draw(const struct near_cut_vtx *v, uint32_t n, const uint32_t *extra,
+                                             uint32_t nextra, uint32_t draw, uint32_t clear) {
+    const uint32_t list = 0x08900000u, vtx = 0x08904000u;
+    CpuState cpu;
+    uint32_t at = list;
+    for (uint32_t i = 0; i < 64u * 32u; i++) MEM_W32(NEAR_CUT_FB + 4u * i, clear);
+    for (uint32_t i = 0; i < sizeof(s_near_cut_state) / sizeof(s_near_cut_state[0]); i++, at += 4u)
+        MEM_W32(at, s_near_cut_state[i]);
+    for (uint32_t i = 0; i < nextra; i++, at += 4u) MEM_W32(at, extra[i]);
+    MEM_W32(at, draw);
+    MEM_W32(at + 4u, 0x0f000000u);
+    MEM_W32(at + 8u, 0x0c000000u);
+    for (uint32_t i = 0; i < n; i++) {
+        MEM_W32(vtx + 16u * i, v[i].colour);
+        MEM_W32(vtx + 16u * i + 4u, v[i].x);
+        MEM_W32(vtx + 16u * i + 8u, v[i].y);
+        MEM_W32(vtx + 16u * i + 12u, v[i].z);
+    }
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = list;
+    const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = qid;
+    expect((qid & 0xFF000000u) == 0x35000000u && sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u,
+           "the near-cut list is accepted and completes");
+    struct near_cut_picture out = {0xcbf29ce484222325ull, 0u};
+    for (uint32_t i = 0; i < 64u * 32u; i++) {
+        const uint32_t px = MEM_R32(NEAR_CUT_FB + 4u * i);
+        out.lit += px != clear;
+        for (uint32_t b = 0; b < 4u; b++) {
+            out.digest ^= (px >> (8u * b)) & 0xffu;
+            out.digest *= 0x100000001b3ull;
+        }
+    }
+    return out;
+}
+
+/* The corners `order` names, the ones in `past` (bit k: corner k) at z -2, behind the near plane. */
+static void near_cut_corners(const uint8_t *order, uint32_t n, uint32_t past, struct near_cut_vtx *v) {
+    for (uint32_t i = 0; i < n; i++) {
+        v[i] = s_near_cut_corner[order[i]];
+        if ((past >> order[i]) & 1u) v[i].z = 0xc0000000u;
+    }
+}
+
+static const uint32_t s_near_cut_cull[2][2] = {{0x1d000001u, 0x9b000000u}, {0x1d000001u, 0x9b000001u}};
+
+/* PSP-GE-FAMILY-002, the cells cut-n-*: the triangle A, B, C with one or two corners past the near plane.
+ * The digest and the pixel count are what a PSP-3000 left. Each piece has the mean colour of the edge that
+ * is cut. The PSP drew them with culling off; that culling, a strip and the reversed order follow the same
+ * rule is this renderer's consistency, not a measurement: culling hides a triangle or leaves it as it is. */
+static void test_ge_flat_near_cut_matches_psp(void) {
+    static const struct {
+        const char *name;
+        uint32_t past;
+        struct near_cut_picture psp;
+    } cells[] = {
+        {"cut-n-a", 1u, {0xcf8dead4476df941ull, 609u}}, {"cut-n-b", 2u, {0x710076c5593b3513ull, 609u}},
+        {"cut-n-c", 4u, {0x085a2246e429eb05ull, 609u}}, {"cut-n-ab", 3u, {0xda73224d9057e21dull, 203u}},
+        {"cut-n-bc", 6u, {0xf2043dc22a3702a7ull, 203u}}, {"cut-n-ca", 5u, {0xf31868b2cc8e9ebbull, 203u}},
+    };
+    static const uint8_t orders[2][3] = {{0u, 1u, 2u}, {0u, 2u, 1u}};
+    const uint32_t triangle = 0x04030003u, strip4 = 0x04040004u;
+    reset_fixture();
+    sr_hle_init();
+    for (size_t k = 0; k < sizeof(cells) / sizeof(cells[0]); k++) {
+        for (uint32_t o = 0; o < 2u; o++) {
+            struct near_cut_vtx v[4];
+            char msg[96];
+            near_cut_corners(orders[o], 3u, cells[k].past, &v[1]);
+            v[0] = v[1];        /* the strip's first triangle has no area, its second is the cell */
+            const struct near_cut_picture off = near_cut_draw(&v[1], 3u, NULL, 0u, triangle, 0u);
+            if (o == 0u) {
+                if (off.digest != cells[k].psp.digest || off.lit != cells[k].psp.lit)
+                    fprintf(stderr, "GE near cut %s: software 0x%016llx (%u pixels), PSP 0x%016llx (%u)\n",
+                            cells[k].name, (unsigned long long)off.digest, (unsigned)off.lit,
+                            (unsigned long long)cells[k].psp.digest, (unsigned)cells[k].psp.lit);
+                expect(off.digest == cells[k].psp.digest && off.lit == cells[k].psp.lit, cells[k].name);
+            }
+            snprintf(msg, sizeof(msg), "%s, order %u: the same number of pixels", cells[k].name, (unsigned)o);
+            expect(off.lit == cells[k].psp.lit, msg);
+            const struct near_cut_picture strip = near_cut_draw(v, 4u, NULL, 0u, strip4, 0u);
+            snprintf(msg, sizeof(msg), "%s, order %u: a strip's odd triangle is the same", cells[k].name, (unsigned)o);
+            expect(strip.digest == off.digest, msg);
+            for (uint32_t cull = 0; cull < 2u; cull++) {
+                const struct near_cut_picture list = near_cut_draw(&v[1], 3u, s_near_cut_cull[cull], 2u, triangle, 0u);
+                const struct near_cut_picture odd = near_cut_draw(v, 4u, s_near_cut_cull[cull], 2u, strip4, 0u);
+                /* A, B, C runs clockwise: CULL 1 keeps it, CULL 0 keeps A, C, B; a strip's odd triangle
+                 * counts as wound the other way. */
+                snprintf(msg, sizeof(msg), "%s, order %u, CULL %u: hidden or unchanged", cells[k].name,
+                         (unsigned)o, (unsigned)cull);
+                expect(cull != o ? list.digest == off.digest : list.lit == 0u, msg);
+                snprintf(msg, sizeof(msg), "%s, order %u, CULL %u: a strip's odd triangle hidden or unchanged",
+                         cells[k].name, (unsigned)o, (unsigned)cull);
+                expect(cull == o ? odd.digest == off.digest : odd.lit == 0u, msg);
+            }
+        }
+    }
+}
+
+/* A Bezier patch of one division is the two triangles (A, C, B) and (B, C, D): its cut must be theirs, for
+ * every set of corners past the plane and with culling off and both ways on. */
+static void test_ge_bezier_near_cut_matches_triangles(void) {
+    static const uint8_t tris[6] = {0u, 2u, 1u, 1u, 2u, 3u};
+    static const uint8_t grid[16] = {0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 2u, 2u, 3u, 3u, 2u, 2u, 3u, 3u};
+    reset_fixture();
+    sr_hle_init();
+    for (uint32_t past = 1u; past < 15u; past++)
+        for (uint32_t cull = 0; cull < 3u; cull++) {
+            const uint32_t extra[5] = {0x36000101u, 0x37000000u, 0x38000000u, cull ? 0x1d000001u : 0x1d000000u,
+                                       cull == 2u ? 0x9b000001u : 0x9b000000u};
+            struct near_cut_vtx list[6], patch[16];
+            char msg[96];
+            near_cut_corners(tris, 6u, past, list);
+            near_cut_corners(grid, 16u, past, patch);
+            const struct near_cut_picture want = near_cut_draw(list, 6u, extra, 5u, 0x04030006u, 0u);
+            const struct near_cut_picture got = near_cut_draw(patch, 16u, extra, 5u, 0x05000404u, 0u);
+            snprintf(msg, sizeof(msg), "Bezier near cut, corners %x past, culling %u: as the triangles",
+                     (unsigned)past, (unsigned)cull);
+            expect((want.lit != 0u) == (cull != 2u) && got.lit == want.lit && got.digest == want.digest, msg);
+        }
+}
+
+/* Two rules of the cut that no PSP cell shows: the alpha is cut off like the colour (this project's reading of
+ * the colour cells), and a piece with a cut point off the 4096 grid is left out while the other one is drawn
+ * (PPSSPP's rule). */
+static void test_ge_near_cut_alpha_and_grid(void) {
+    static const uint8_t order[3] = {0u, 1u, 2u};
+    static const uint32_t blend[2] = {0x21000001u, 0xdf00002au};     /* FIX 0 and source alpha, over white */
+    struct near_cut_vtx v[3];
+    reset_fixture();
+    sr_hle_init();
+    near_cut_corners(order, 3u, 2u, v);
+    for (uint32_t i = 0; i < 3u; i++) v[i].colour = i == 1u ? 0xff000000u : 0u;
+    const struct near_cut_picture alpha = near_cut_draw(v, 3u, blend, 2u, 0x04030003u, 0xffffffffu);
+    uint32_t other = 0;
+    for (uint32_t i = 0; i < 64u * 32u; i++) {
+        const uint32_t px = MEM_R32(NEAR_CUT_FB + 4u * i);
+        other += px != 0xffffffffu && (px & 0x00ffffffu) != 0x007f7f7fu;
+    }
+    expect(alpha.lit == 609u && other == 0u, "half way between alpha ff and 00 is 7f from either end");
+
+    /* B is far to the right. A's cut point is half way to it, off the grid; C lies just before the plane, so
+     * the cut point on its side is near it. Only the piece C, A, E is drawn, in E's colour. The same cut on
+     * the grid goes first: a corner that is not projected must not show as that one's. */
+    near_cut_corners(order, 3u, 2u, v);
+    (void)near_cut_draw(v, 3u, NULL, 0u, 0x04030003u, 0u);
+    v[1].x = 0x43fa0000u;           /* 500 */
+    v[2].z = 0xbf7f7ceeu;           /* -0.998 */
+    const struct near_cut_picture grid = near_cut_draw(v, 3u, NULL, 0u, 0x04030003u, 0u);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < 64u * 32u; i++) kept += (MEM_R32(NEAR_CUT_FB + 4u * i) & 0x00ffffffu) == 0x00fe0000u;
+    if (grid.lit != kept) fprintf(stderr, "GE near cut off the grid: %u pixels, %u in the kept piece's colour\n",
+                                  (unsigned)grid.lit, (unsigned)kept);
+    expect(kept > 300u && grid.lit == kept, "a piece with a cut point off the grid is left out, the other is drawn");
+}
+
+/* The state of the probe's sloped-line lists (case ge-family-edges of probe_ge_sample.c, which arrives with
+ * #5718): a 64x32 buffer at 0x04100000 and coloured float vertices at 0x08904000 in transform mode. */
+static const uint32_t s_ge_line_words[] = {
+    0x13000000u, 0x9c100000u, 0x9d000040u, 0xd2000003u, 0x9e110000u, 0x9f000040u, 0x15000000u, 0x16007c3fu,
+    0xd4000000u, 0xd5007c3fu, 0xd6000000u, 0xd700ffffu, 0x17000000u, 0x1c000000u, 0x1d000000u, 0x1f000000u,
+    0x20000000u, 0x21000000u, 0x22000000u, 0x23000000u, 0x24000000u, 0x25000000u, 0x26000000u, 0x27000000u,
+    0x28000000u, 0x9b000000u, 0x50000000u, 0xd3000000u, 0xe7000001u, 0xe8000000u, 0xe9000000u, 0xdbff0001u,
+    0xd8000001u, 0xdcff0001u, 0xdd000000u, 0xde000001u, 0xe0000000u, 0xe1000000u, 0xe6000003u, 0x1e000000u,
+    0x3a000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u,
+    0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3c000000u, 0x3d3f8000u, 0x3d000000u,
+    0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u, 0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u,
+    0x3d000000u, 0x3d000000u, 0x3e000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u,
+    0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u,
+    0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x42420000u, 0x43418000u, 0x44000000u, 0x45450000u, 0x46450000u,
+    0x47470000u, 0x4c007e00u, 0x4d007f00u, 0x45456f80u, 0x4c00ed80u, 0x10080000u, 0x01904000u, 0x1200019cu,
+};
+
+/* Runs that state, then `extra`, then FINISH and END. */
+static void run_ge_line_list(const uint32_t *extra, uint32_t extra_n, const char *what) {
+    const uint32_t list = 0x08900000u, n = sizeof(s_ge_line_words) / sizeof(s_ge_line_words[0]);
+    CpuState cpu;
+    for (uint32_t i = 0; i < n; i++) MEM_W32(list + 4u * i, s_ge_line_words[i]);
+    for (uint32_t i = 0; i < extra_n; i++) MEM_W32(list + 4u * (n + i), extra[i]);
+    MEM_W32(list + 4u * (n + extra_n), 0x0f000000u);
+    MEM_W32(list + 4u * (n + extra_n + 1u), 0x0c000000u);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = list;
+    const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = qid;
+    expect((qid & 0xFF000000u) == 0x35000000u && sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u, what);
+}
+
+/* PSP-GE-FAMILY-002 (#5777), 14 of its 33 lines: sloped lines in transform mode through a 64x32 buffer. The
+ * digest over the whole buffer and the pixel count are what the probe's list left on a PSP-3000
+ * (docs/HARDWARE_ORACLE.md). test_ge_family_edge_cells_match_psp has all 33, longer than 2048 pixels too. */
+static void test_ge_sloped_lines_match_psp(void) {
+    static const struct {
+        const char *name;
+        uint32_t xy[4];                      /* x and y of both ends before the viewport */
+        uint64_t psp;
+        uint32_t lit;
+    } cells[] = {
+        {"ls-1860-up", {0xc2650000u, 0xc0a10000u, 0x3f600000u, 0x3e899998u}, 0xbeb335cd2db1c425ull, 60u},
+        {"ls-1860-up-b", {0x3f600000u, 0x3e899998u, 0xc2650000u, 0xc0a10000u}, 0xbeb335cd2db1c425ull, 60u},
+        {"ls-960-up", {0xc1e90000u, 0xc060cccdu, 0x3f600000u, 0x3f166666u}, 0x7f1611bf1b3dc425ull, 60u},
+        {"ls-360-up", {0xc1260000u, 0xc0126666u, 0x3f600000u, 0x3f31999au}, 0xfb3357988c15c425ull, 60u},
+        {"ls-360-up-b", {0x3f600000u, 0x3f31999au, 0xc1260000u, 0xc0126666u}, 0xfb3357988c15c425ull, 60u},
+        {"ls-120-up", {0xc0380000u, 0xbf6b3333u, 0x3f600000u, 0x3f5cccccu}, 0x71c79988e2f3c425ull, 60u},
+        {"ls-120-up-b", {0x3f600000u, 0x3f5cccccu, 0xc0380000u, 0xbf6b3333u}, 0x71c79988e2f3c425ull, 60u},
+        {"ls-58-up", {0xbf700000u, 0xbf4b3333u, 0x3f600000u, 0x3f49999au}, 0x48b55474d6a54b25ull, 58u},
+        {"ls-58-up-b", {0x3f600000u, 0x3f49999au, 0xbf700000u, 0xbf4b3333u}, 0x48b55474d6a54b25ull, 58u},
+        {"ls-steep", {0xbf2d999au, 0xc0e80000u, 0x3f173334u, 0x3f600000u}, 0xb9b7d759e65b9925ull, 30u},
+        {"ls-steep-long", {0xc038cccdu, 0xc2ef8000u, 0x3e833334u, 0x3f600000u}, 0xa0ce80f4564e6825ull, 30u},
+        {"lg-64", {0xbf900000u, 0xbf300000u, 0x3f600000u, 0x3f000000u}, 0xc5d76e3fc31dc425ull, 60u},
+        {"lg-500", {0xc16c0000u, 0xc1090000u, 0x3f600000u, 0x3f000000u}, 0x0b1ff96687d5c425ull, 60u},
+        {"lg-2000", {0xc2768000u, 0xc20f4000u, 0x3f600000u, 0x3f000000u}, 0x0b1ff96687d5c425ull, 60u},
+    };
+    static const uint32_t prim[] = {0x04010002u};
+    const uint32_t vtx = 0x08904000u, fb = 0x04100000u;
+    reset_fixture();
+    sr_hle_init();
+    for (size_t k = 0; k < sizeof(cells) / sizeof(cells[0]); k++) {
+        memset(SR_HOST(fb), 0, 64u * 32u * 4u);
+        for (uint32_t v = 0; v < 2u; v++) {
+            MEM_W32(vtx + 16u * v, 0xff4080c0u);
+            MEM_W32(vtx + 16u * v + 4u, cells[k].xy[2u * v]);
+            MEM_W32(vtx + 16u * v + 8u, cells[k].xy[2u * v + 1u]);
+            MEM_W32(vtx + 16u * v + 12u, 0u);
+        }
+        run_ge_line_list(prim, 1u, "the sloped line's list is accepted and completes");
+        uint64_t digest = 0xcbf29ce484222325ull;
+        uint32_t lit = 0;
+        for (uint32_t i = 0; i < 64u * 32u; i++) {
+            const uint32_t px = MEM_R32(fb + 4u * i);
+            lit += px != 0u;
+            for (uint32_t b = 0; b < 4u; b++) {
+                digest ^= (px >> (8u * b)) & 0xffu;
+                digest *= 0x100000001b3ull;
+            }
+        }
+        if (digest != cells[k].psp || lit != cells[k].lit)
+            fprintf(stderr, "GE line %s: software 0x%016llx (%u pixels), PSP 0x%016llx (%u)\n", cells[k].name,
+                    (unsigned long long)digest, (unsigned)lit, (unsigned long long)cells[k].psp, (unsigned)cells[k].lit);
+        expect(digest == cells[k].psp && lit == cells[k].lit, cells[k].name);
+    }
+}
+
+/* Records what the GE hands to a renderer for each line, and draws nothing. */
+static GeVtx s_ge_line_ends[4][2];
+static unsigned s_ge_line_count;
+
+static int ge_line_record_hook(const GeVtx *a, const GeVtx *b, int persp) {
+    (void)persp;
+    if (s_ge_line_count < 4u) {
+        s_ge_line_ends[s_ge_line_count][0] = *a;
+        s_ge_line_ends[s_ge_line_count][1] = *b;
+    }
+    s_ge_line_count++;
+    return 1;
+}
+
+static const GeGpuHooks s_ge_line_record_hooks = {
+    .line = ge_line_record_hook,
+};
+
+static uint32_t ge_float_word(uint32_t op, float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return op << 24 | bits >> 8;
+}
+
+/* The ends of transform-mode lines, as both renderers get them. Not PSP measurements of lines: below a centre
+ * of 2048 the rule is the one measured for triangles and sprites (PSP-GE-FAMILY-003, centre 1000), and a w
+ * other than 1 is not measured at all, so there only an end exactly on a pixel is asked to stay on it. Both
+ * axes get the same viewport and position. */
+static void test_ge_line_ends_on_the_grid(void) {
+    static const struct {
+        const char *name;
+        float scale, centre, w, pos, want;
+    } cells[] = {
+        {"line end 0.03 before centre 1000 rounds down", 16.0f, 1000.0f, 1.0f, -0.03f / 16.0f, 999.9375f},
+        {"line end 0.03 before centre 1000, negative scale", -16.0f, 1000.0f, 1.0f, 0.03f / 16.0f, 999.9375f},
+        {"line end 0.01 before centre 1000 is cut to it", 16.0f, 1000.0f, 1.0f, -0.01f / 16.0f, 1000.0f},
+        {"line end 0.01 before centre 240 rounds down", 16.0f, 240.0f, 1.0f, -0.01f / 16.0f, 239.9375f},
+        {"line end 0.05 before centre 2048 is cut to it", 16.0f, 2048.0f, 1.0f, -0.05f / 16.0f, 2048.0f},
+        {"line end on a pixel, w 41", 16.0f, 2048.0f, 41.0f, 5.125f, 2050.0f},
+        {"line end on a pixel, w 3, scale 240", 240.0f, 2048.0f, 3.0f, 1.5625f, 2173.0f},
+        {"line end on a pixel, w 9, scale 240", 240.0f, 2048.0f, 9.0f, 4.6875f, 2173.0f},
+    };
+    const uint32_t vtx = 0x08904000u;
+    reset_fixture();
+    sr_hle_init();
+    ge_set_gpu_hooks(&s_ge_line_record_hooks);
+    for (size_t k = 0; k < sizeof(cells) / sizeof(cells[0]); k++) {
+        /* patch 0: a line PRIM. patch 1: a flat Bezier patch of lines, whose first line runs from the control
+         * point of row 0 to the one of row 3 (draw_patch, submit_model_line). */
+        for (uint32_t patch = 0; patch < 2u; patch++) {
+            const uint32_t extra[] = {
+                ge_float_word(0x42u, cells[k].scale), ge_float_word(0x43u, cells[k].scale),
+                ge_float_word(0x45u, cells[k].centre), ge_float_word(0x46u, cells[k].centre),
+                0x4c000000u, 0x4d000000u,
+                0x3e00000fu, ge_float_word(0x3fu, cells[k].w),
+                0x36000101u, 0x37000001u,
+                patch ? 0x05000404u : 0x04010002u,
+            };
+            for (uint32_t v = 0; v < 16u; v++) {
+                /* The far end lies 8 pixels on; between them the patch's points only have to be valid. */
+                const uint32_t col = patch ? v % 4u : v, row = patch ? v / 4u : v;
+                const float far_end = cells[k].pos + 8.0f * cells[k].w / fabsf(cells[k].scale);
+                const float x = col ? far_end : cells[k].pos, y = row ? far_end : cells[k].pos;
+                uint32_t xw, yw;
+                memcpy(&xw, &x, sizeof(xw));
+                memcpy(&yw, &y, sizeof(yw));
+                MEM_W32(vtx + 16u * v, 0xff4080c0u);
+                MEM_W32(vtx + 16u * v + 4u, xw);
+                MEM_W32(vtx + 16u * v + 8u, yw);
+                MEM_W32(vtx + 16u * v + 12u, 0u);
+            }
+            memset(s_ge_line_ends, 0, sizeof(s_ge_line_ends));
+            s_ge_line_count = 0;
+            run_ge_line_list(extra, sizeof(extra) / sizeof(extra[0]), "the line ends' list is accepted and completes");
+            const GeVtx *end = &s_ge_line_ends[0][0];
+            const int ok = s_ge_line_count == (patch ? 3u : 1u) && end->x == cells[k].want && end->y == cells[k].want;
+            if (!ok)
+                fprintf(stderr, "GE %s (%s): %u lines, end at %.6f %.6f, want %.6f\n", cells[k].name,
+                        patch ? "patch" : "PRIM", s_ge_line_count, (double)end->x, (double)end->y,
+                        (double)cells[k].want);
+            expect(ok, cells[k].name);
+        }
+    }
+    ge_set_gpu_hooks(NULL);
+}
+
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
  * The lists of probe_ge_sample.c's CASE=ge-weight, through production dispatch and the software
  * GE, checked against the raw windows a PSP-3000 recorded (docs/HARDWARE_ORACLE.md;
@@ -50622,6 +55079,7 @@ static void test_saves_claims_record(void) {
     snprintf(host, sizeof(host), "%s/PSP/SAVEDATA/NKCLAIMASLOT0", ms_root);
     expect(claims_test_open("ms0:/PSP/COMMON/NKNEW.BIN", 0x602u) < 0x80000000u &&
                claims_test_open("ms0:/PSP/COMMON/OLD.BIN", 0x602u) < 0x80000000u &&
+               claims_test_open("ms0:/psp/common/old.bin", 0x602u) < 0x80000000u &&
                claims_test_open("ms0:/PSP/SAVEDATA/NKCLAIMASLOT0/EXTRA.BIN", 0x602u) < 0x80000000u &&
                claims_test_save("NKCLAIMA") == save_plain,
            "the reopen, the old file, the PSP/SAVEDATA file and the second SAVE succeed");
@@ -50697,6 +55155,33 @@ static void test_saves_claims_record(void) {
            "number");
     expect(!strstr(log, CLAIMS_ROOT) && !strstr(log, "NKCLAIMA") && !strstr(log, "BLOCKED"),
            "the write-failure note names no path and no save");
+
+    /* #5945: once it can be written, the next write to the same file, with no new name, puts
+     * every name the run could not write into the record; so does the next SAVE of the same
+     * game. MUTANT: drop claims_retry_locked -- both records stay missing. */
+    nk_platform_remove_tree(blocker, NULL);
+    remove(blocker);
+    nk_platform_mkdir_p(blocker);
+    expect(claims_test_open("ms0:/PSP/COMMON/BLOCKED.BIN", 0x0002u) < 0x80000000u,
+           "a file that exists opens for writing");
+    read = nk_memstick_claims_read_file(blocked, &claims, err, sizeof(err));
+    expect(read == NK_MEMSTICK_CLAIMS_OK && claims.game_name_count == 1u &&
+               strcmp(claims.game_names[0], "NKCLAIMA") == 0 && claims.path_count == 2u &&
+               strcmp(claims.paths[0], "PSP/COMMON/BLOCKED.BIN") == 0 &&
+               strcmp(claims.paths[1], "PSP/COMMON/BLOCKED2.BIN") == 0,
+           "a claims record that could not be written is written at the next write to the same file");
+    nk_memstick_claims_free(&claims);
+    nk_platform_remove_tree(blocker, NULL);
+    claims_test_write(blocker, "not a folder");
+    sr_hle_test_saves_claims_reset();
+    (void)claims_test_save("NKCLAIMA");
+    remove(blocker);
+    nk_platform_mkdir_p(blocker);
+    (void)claims_test_save("NKCLAIMA");
+    read = nk_memstick_claims_read_file(blocked, &claims, err, sizeof(err));
+    expect(read == NK_MEMSTICK_CLAIMS_OK && claims.game_name_count == 1u,
+           "the next SAVE of the same game writes a claims record that could not be written");
+    nk_memstick_claims_free(&claims);
 
     hle_test_setenv("SR_SAVES_CLAIMS", saved_claims);
     hle_test_setenv("SR_MEMSTICK", saved_ms);
@@ -54709,9 +59194,10 @@ static void test_ge_block_transfer_vram_mirror(void) {
 
 /* The software depth surface lies inside the 2 MiB of physical VRAM, seen through the linear
  * 0x040 view. Its accessors copy it through SR_HOST_LINEAR, which does not translate the
- * 0x042-0x046 mirrors, so a span that ends past 0x04200000, or one based in a mirror view,
- * would land in arena bytes no CPU load or VRAM view reads. Each is refused by name
- * (VRAM_DEPTH_SPAN_UNSUPPORTED); before, any span below 0x04800000 was accepted. */
+ * 0x042-0x046 mirrors, so a row past 0x04200000, or a surface based in a mirror view, would land
+ * in arena bytes no CPU load or VRAM view reads. A surface near the end holds its whole rows
+ * inside VRAM (#5670: a PSP draws with one there); one with no whole row, or based in a mirror
+ * view, is refused by name (VRAM_DEPTH_SPAN_UNSUPPORTED). */
 static void test_ge_depth_span_stays_inside_vram(void) {
     reset_fixture();
     sr_hle_init();
@@ -54719,9 +59205,14 @@ static void test_ge_depth_span_stays_inside_vram(void) {
     state->zbw = 512u;
     state->zbp = 0x04088000u;                     /* ends at 0x040cc000 */
     expect(ge_zbuf_ptr() != NULL, "a depth surface inside the 2 MiB of VRAM is accepted");
-    state->zbp = 0x041d0000u;                     /* 272 rows of 1 KiB end past 0x04210000 */
-    expect(ge_zbuf_ptr() == NULL,
-           "a depth surface that runs past the end of the 2 MiB of VRAM is refused");
+    uint32_t first = 0u, end = 0u;
+    state->zbp = 0x041d0000u;                     /* 192 rows of 1 KiB end at 0x04200000 */
+    expect(ge_zbuf_ptr() != NULL && ge_zbuf_rows(0x041d0000u, 512u) == 192u &&
+               ge_zbuf_guest_span_bounds(0x041d0000u, 512u, &first, &end) &&
+               first == 0x041d0000u && end == 0x04200000u,
+           "a depth surface near the end of the 2 MiB of VRAM holds the rows inside it");
+    state->zbp = 0x041ffe00u;                     /* half a row before the end */
+    expect(ge_zbuf_ptr() == NULL, "a depth surface with no whole row inside VRAM is refused");
     state->zbp = 0x04288000u;                     /* the same placement through the 0x042 view */
     expect(ge_zbuf_ptr() == NULL,
            "a depth surface based in a swizzled VRAM mirror view is refused");
@@ -55943,6 +60434,34 @@ static void test_display_gpu_scanout_cpu_writes(void) {
     sr_vblank_tick();
     expect(s_test_gui_present_calls == presents && s_test_gpu_guest_flips == 1u,
            "accepted refresh consumes the CPU update and preserves the guest flip count");
+
+    /* #5709: a program that keeps one buffer draws into the shown picture and never flips. */
+    const uint32_t list = 0x08902000u, vertices = 0x08903000u;
+    static const uint32_t targets[3] = {0x04100000u, 0x04000000u + 480u * 4u, 0x04000000u};
+    static const char *const names[3] = {
+        "a draw into another buffer does not refresh the scanout",
+        "a draw into the scanout's row padding does not refresh it",
+        "a draw into the shown buffer is presented at the next VBLANK without a guest flip",
+    };
+    static const uint16_t corners[6] = {0u, 0u, 0u, 16u, 16u, 0u};
+    for (uint32_t i = 0; i < 6u; i++) MEM_W16(vertices + i * 2u, corners[i]);
+    for (uint32_t k = 0; k < 3u; k++) {
+        const uint32_t words[] = {
+            0x10080000u, 0x01000000u | (vertices & 0xffffffu),   /* BASE, VADDR */
+            0x9c000000u | (targets[k] & 0xffffffu), 0x9d040200u, /* FBP, FBW (512) */
+            0xd2000003u, 0x12800100u, 0x04060002u,               /* 8888, through u16, one sprite */
+            0x0f000000u, 0x0c000000u,
+        };
+        for (uint32_t i = 0; i < sizeof words / sizeof words[0]; i++) MEM_W32(list + i * 4u, words[i]);
+        const unsigned long before = s_test_gui_present_calls;
+        (void)ge_run_list(list, 0);
+        sr_display_advance_vcount(1u);
+        sr_vblank_tick();
+        expect(s_test_gui_present_calls == before + (k == 2u) && s_test_gpu_guest_flips == 1u, names[k]);
+        sr_display_advance_vcount(1u);
+        sr_vblank_tick();
+        expect(s_test_gui_present_calls == before + (k == 2u), "nothing new was drawn: no second present");
+    }
 
     s_test_gui_refuse_once = 0;
     s_test_gui_gpu_source = 0;
@@ -86782,6 +91301,7 @@ enum {
     ADH2P_ROLE_HOST = 1,
     ADH2P_ROLE_JOIN = 2,
     ADH2P_ROLE_OFFLINE = 3,
+    ADH2P_ROLE_HIDDEN = 4,    /* joins the room with another build */
     ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
     ADH2P_CHILD_MS = 90000,   /* host time the parent gives the whole run of children; the Local play cell gives it to each */
     ADH2P_PORTS_TAKEN = 75,   /* a hosting child's exit status: another program bound a port it was given */
@@ -86841,14 +91361,18 @@ static unsigned s_adh2p_pdp_sent;
 
 /* Sends this console's datagram to the peer every call, and reads one if one is waiting. Done
  * once the peer's datagram came in and this console has sent at least 20 after that, so the peer,
- * which may have opened its socket later, gets one too. */
+ * which may have opened its socket later, gets one too. A Local play host that has its datagram may
+ * leave first, which closes the room: the joiner's send then answers DISCONNECTED (#5954), and it is
+ * done as well. Whether the host got its datagram is the host's own check. */
 static int adh2p_pdp_exchanged(int role) {
     const char *mine = role == ADH2P_ROLE_HOST ? "FROM_HOST" : "FROM_JOIN";
     const char *theirs = role == ADH2P_ROLE_HOST ? "FROM_JOIN" : "FROM_HOST";
     for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_P2_BUF + 256u + i, (uint8_t)mine[i]);
-    if (adh_call_full(0xabed3790u /* PdpSend */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_PEER_MAC,
-                      ADH2P_PDP_PORT, ADH_P2_BUF + 256u, 9u, 0u, 1u /* NONBLOCK */, 0u) == 0u)
-        s_adh2p_pdp_sent++;
+    const uint32_t send_rc =
+        adh_call_full(0xabed3790u /* PdpSend */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_PEER_MAC,
+                      ADH2P_PDP_PORT, ADH_P2_BUF + 256u, 9u, 0u, 1u /* NONBLOCK */, 0u);
+    if (send_rc == 0u) s_adh2p_pdp_sent++;
+    const int room_closed = s_adh2p_local_ready && role == ADH2P_ROLE_JOIN && send_rc == 0x8041070cu;
     MEM_W32(ADH_P2_LEN, 64u);
     MEM_W16(ADH_P2_PORT, 0u);
     if (adh_call_full(0xdfe53e03u /* PdpRecv */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_BUF + 512u,
@@ -86864,7 +91388,7 @@ static int adh2p_pdp_exchanged(int role) {
             s_adh2p_pdp_sent = 0u;
         }
     }
-    return s_adh2p_pdp_got && s_adh2p_pdp_sent >= 20u;
+    return s_adh2p_pdp_got && (s_adh2p_pdp_sent >= 20u || room_closed);
 }
 
 static void adh2p_main_fn(CpuState *cpu) {
@@ -87021,6 +91545,49 @@ static void adh2p_main_fn(CpuState *cpu) {
     s_adh2p_done = 1;
 }
 
+static int adh2p_request_ended(int events) {
+    return s_adh_events >= (uint32_t)events;
+}
+
+/* A game whose build is not the room's (#4952): it has the room, as if nobody
+ * else were in it, and the player is told why once for each ad hoc session however often the game joins.
+ * The hosting child, which waits for one peer, never sees it. */
+static void adh2p_hidden_fn(CpuState *cpu) {
+    static const char *const says[] = {"Update Nakagawa on every device"};
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    char msg[240];
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u, "hidden join: sceNetInit returns 0");
+    for (size_t c = 0u; c < sizeof(says) / sizeof(says[0]); c++) {
+        const unsigned toasts = s_test_toasts;
+        hle_test_setenv("SR_ADHOC_BUILD", "fedcba9876543210");
+        s_adh_events = 0u;
+        expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+               "hidden join: AdhocctlInit and AddHandler return 0");
+        for (int ask = 0; ask < 2; ask++) {
+            expect(adh(ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, "hidden join: Connect returns 0");
+            const int joined = adh2p_wait(cpu, adh2p_request_ended, 2 * ask + 1);
+            snprintf(msg, sizeof(msg), "hidden join %s, ask %d: the game has the room (state=%u events=%u)",
+                     says[c], ask, adh_state(), s_adh_events);
+            expect(joined && ADH_AT(2 * ask).event == 1 && ADH_AT(2 * ask).error == 0u && adh_state() == 1u, msg);
+            MEM_W32(ADH_P2_LEN, 512u);
+            expect(adh(ADH_NID_PEER_LIST, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0u && MEM_R32(ADH_P2_LEN) == 0u,
+                   "hidden join: with nobody in it");
+            expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u && adh2p_wait(cpu, adh2p_request_ended, 2 * ask + 2) &&
+                       ADH_AT(2 * ask + 1).event == 2 && ADH_AT(2 * ask + 1).error == 0u,
+                   "hidden join: Disconnect gives the DISCONNECT event with error 0");
+        }
+        snprintf(msg, sizeof(msg), "hidden join: the player is told once, and why (%u: %s: %s)",
+                 s_test_toasts - toasts, s_test_toast_head, s_test_toast_text);
+        expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Some players are hidden") == 0 &&
+                   strstr(s_test_toast_text, says[c]), msg);
+        expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "hidden join: AdhocctlTerm returns 0");
+    }
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_adh2p_done = 1;
+}
+
 /* With Online play off the same calls stay on the lone-console path: the PDP and matching calls
  * refuse 0x80010086 and nothing opens a socket (the parent checks that the relay saw no login). */
 static void adh2p_offline_fn(CpuState *cpu) {
@@ -87066,7 +91633,8 @@ static int run_adhoc_two_process_child(int role, bool local) {
     s_adh2p_done = 0;
     s_adh2p_ports_taken = 0;
     s_adh2p_local_ready = ready;
-    adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE ? adh2p_offline_fn : adh2p_main_fn);
+    adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE   ? adh2p_offline_fn
+                         : role == ADH2P_ROLE_HIDDEN  ? adh2p_hidden_fn : adh2p_main_fn);
     s_adh2p_local_ready = NULL;
     free(ready);
     hle_net_reset();
@@ -87239,6 +91807,10 @@ static void test_adhoc_two_process_loopback(const char *self) {
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+    char *saved_build = hle_test_env_save("SR_ADHOC_BUILD");
+    hle_test_setenv("SR_ADHOC_BUILD", "0123456789abcdef"); /* both games' (#4952) */
+    char *saved_tag = hle_test_env_save("SR_ADHOC_ROOM_TAG");
+    hle_test_setenv("SR_ADHOC_ROOM_TAG", "1");
     /* The launcher's shutdown marker is the caller's, not this cell's: the children start with none. */
     char *saved_off_file = hle_test_env_save("SR_ADHOC_OFF_FILE");
     hle_test_setenv("SR_ADHOC_OFF_FILE", NULL);
@@ -87289,6 +91861,8 @@ static void test_adhoc_two_process_loopback(const char *self) {
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_env_restore("SR_ADHOC_OFF_FILE", saved_off_file);
+    hle_test_env_restore("SR_ADHOC_BUILD", saved_build);
+    hle_test_env_restore("SR_ADHOC_ROOM_TAG", saved_tag);
     mr_stop(&relay);
 }
 
@@ -87310,7 +91884,8 @@ static bool adh2p_free_ports(uint16_t *lobby, uint16_t *data) {
     return found;
 }
 
-/* The first process hosts Local play on two free loopback ports and the second joins it. When
+/* The first process hosts Local play on two free loopback ports, one of another build
+ * comes and goes unseen, and one like it joins. When
  * another program binds one of those ports before the host does, the host exits with
  * ADH2P_PORTS_TAKEN and the test starts it again on fresh ports, at most ADH2P_PORT_TRIES times. */
 static void test_local_play_two_process(const char *self) {
@@ -87320,7 +91895,8 @@ static void test_local_play_two_process(const char *self) {
     expect(self && n > 0 && (size_t)n < sizeof(marker), "local play two-process: fixture paths");
     if (!self || n <= 0 || (size_t)n >= sizeof(marker)) return;
     const char *const env[] = {"SR_ADHOC_ENABLED", "SR_ADHOC_SERVER", "SR_ADHOC_OFF_FILE",
-                               "SR_ADHOC_PORT_OFFSET", "SR_LOCAL_PLAY_HOST", "NK_HLE_LOCAL_PLAY_READY"};
+                               "SR_ADHOC_PORT_OFFSET", "SR_LOCAL_PLAY_HOST", "NK_HLE_LOCAL_PLAY_READY",
+                               "SR_ADHOC_BUILD", "SR_ADHOC_ROOM_TAG"};
     char *saved[sizeof(env) / sizeof(env[0])];
     for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) saved[i] = hle_test_env_save(env[i]);
     Adh2pChild host = {0}, join = {0};
@@ -87332,7 +91908,7 @@ static void test_local_play_two_process(const char *self) {
         found = adh2p_free_ports(&lobby, &data);
         if (!found) break;
         snprintf(server, sizeof(server), "127.0.0.1:%u,%u", (unsigned)lobby, (unsigned)data);
-        const char *const values[] = {"1", server, NULL, NULL, "127.0.0.1/8", marker};
+        const char *const values[] = {"1", server, NULL, NULL, "127.0.0.1/8", marker, "0123456789abcdef", "1"};
         for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++)
             expect(hle_test_setenv(env[i], values[i]), "local play two-process: set child environment");
         nk_remove_utf8(marker);
@@ -87359,11 +91935,20 @@ static void test_local_play_two_process(const char *self) {
     snprintf(msg, sizeof(msg), "local play two-process: the host process created the group "
              "(another program took a port on %d of %d tries)", taken, tries);
     expect(group_ready, msg);
-    if (group_ready && hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL))
+    /* First a game that does not match, to its end; the hosting child then expects one peer, the
+     * joiner, so it never sees the hidden one. */
+    int hidden_rc = -1;
+    if (group_ready && hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL)) {
+        Adh2pChild hidden = {0};
+        adh2p_spawn(&hidden, self, "--local-play-two-process-hidden");
+        hidden_rc = adh2p_reap(&hidden, ADH2P_CHILD_MS);
         adh2p_spawn(&join, self, "--local-play-two-process-join");
+    }
     for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) hle_test_env_restore(env[i], saved[i]);
     const int host_rc = adh2p_reap(&host, ADH2P_CHILD_MS);
     const int join_rc = adh2p_reap(&join, ADH2P_CHILD_MS);
+    snprintf(msg, sizeof(msg), "local play two-process: the hidden runtime passes all guest checks (exit %d)", hidden_rc);
+    expect(hidden_rc == 0, msg);
     snprintf(msg, sizeof(msg), "local play two-process: the hosting runtime passes all guest checks (exit %d)", host_rc);
     expect(host_rc == 0, msg);
     snprintf(msg, sizeof(msg), "local play two-process: the joining runtime passes all guest checks (exit %d)", join_rc);
@@ -89528,6 +94113,8 @@ static void test_cheats_refused_for_the_whole_run(void) {
            "cheats run: a recorded run refuses cheats by name and opens no file");
     cheats_tick(1);
     expect(MEM_R8(CHEAT_BASE + 0x100u) == 0u, "cheats run: a recorded run applies nothing");
+    expect(strstr(s_cheat_log, "BOOT_EVENT") == NULL,
+           "cheats run: a recorded run writes no cheats_applied event (#4117)");
     hle_test_setenv("SR_RECORD", NULL);
     /* No file named, and a file that is not there. */
     cheats_start("1", NULL);
@@ -91771,6 +96358,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_display_static_scanout_host_hook();
         test_display_static_scanout_transient_interrupt();
         test_display_gpu_scanout_cpu_writes();
+        test_msg_dialog_shown_over_still_picture();
         fprintf(stderr, "display-static-scanout: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -91825,6 +96413,8 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--adhocctl-handler-fault-child") == 0)
         return run_adhocctl_handler_fault_child();
+    if (argc > 1 && strcmp(argv[1], "--adhoc-pdp-exit-child") == 0)
+        return run_adhoc_pdp_exit_child();
     if (argc > 1 && strcmp(argv[1], "--vramdump-present-child") == 0)
         return run_vramdump_present_child();
     if (argc > 1 && strcmp(argv[1], "--vramdump-present") == 0) {
@@ -91843,6 +96433,8 @@ static int hle_selftest_main(int argc, char **argv) {
         return run_adhoc_two_process_child(ADH2P_ROLE_HOST, true);
     if (argc > 1 && strcmp(argv[1], "--local-play-two-process-join") == 0)
         return run_adhoc_two_process_child(ADH2P_ROLE_JOIN, true);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-hidden") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_HIDDEN, true);
     if (argc > 1 && strcmp(argv[1], "--local-play-two-process") == 0) {
         test_local_play_two_process(argv[0]);
         fprintf(stderr, "local-play-two-process: %d checks, %d failures\n", s_checks, s_failures);
@@ -91893,19 +96485,30 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_online_play_init_contract();
         test_adhoc_offline_refusal_stays_closed();
         test_adhoc_online_loopnet_e2e();
+        test_adhoc_pdp_limits();
+        test_adhoc_pdp_drops_logged_at_exit(argv[0]);
         test_netconf_adhoc_dialog();
         test_adhoc_audit_20261117_shim();
         test_adhoc_audit_20261117_u02();
         test_adhoc_audit_20261117_u02_scan();
+        test_adhoc_matching_peers_that_lie();
         test_adhoc_online_real_tcp_loopback_e2e();
         test_local_play_host_lifecycle();
+        test_local_play_same_address();
+        test_local_play_join_while_the_host_is_paused();
         test_online_play_is_stock_only();
         test_adhoc_d2_d12_regressions();
         test_adhoc_d1_lifetime_across_term();
         test_adhoc_d4_ptp_open_connect_regression();
+        test_adhoc_room_rule();
         test_adhoc_d3_dead_and_silent_lobby();
-        test_adhoc_turned_off_in_launcher();
+        test_adhoc_lobby_lost_in_a_match();
+        test_adhoc_scan_lists_only_real_group_names();
+        for (int how = OFF_BY_LAUNCHER; how <= OFF_BY_GO_OFFLINE_PAUSED; how++)
+            test_adhoc_turned_off_in_launcher(how);
         test_adhoc_turned_off_ends_data_streams();
+        test_adhoc_turned_off_before_a_new_connection();
+        test_adhoc_pause_and_reconnect();
         test_adhoc_d8_d9_regressions();
         test_adhoc_online_all_39_handlers_real_tcp();
         test_adhoc_four_players_real_tcp();
@@ -92100,6 +96703,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_fd_host_progress();
     test_main_function_exports_link_from_boot();
     test_umd_io_console_model();
+    test_ms0_letter_case_and_folder_rename();
+    test_ms0_remove_and_rmdir_results();
     test_ms0_unified_namespace();
 #ifdef _WIN32
     test_ms0_rename_open_handle();
@@ -92148,18 +96753,29 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_online_play_init_contract();
     test_adhoc_offline_refusal_stays_closed();
     test_adhoc_online_loopnet_e2e();
+    test_adhoc_pdp_limits();
+    test_adhoc_pdp_drops_logged_at_exit(argc > 0 ? argv[0] : NULL);
     test_netconf_adhoc_dialog();
     test_adhoc_audit_20261117_shim();
     test_adhoc_audit_20261117_u02();
     test_adhoc_audit_20261117_u02_scan();
+    test_adhoc_matching_peers_that_lie();
     test_adhoc_online_real_tcp_loopback_e2e();
     test_local_play_host_lifecycle();
+    test_local_play_same_address();
+    test_local_play_join_while_the_host_is_paused();
     test_adhoc_d2_d12_regressions();
     test_adhoc_d1_lifetime_across_term();
     test_adhoc_d4_ptp_open_connect_regression();
+    test_adhoc_room_rule();
     test_adhoc_d3_dead_and_silent_lobby();
-    test_adhoc_turned_off_in_launcher();
+    test_adhoc_lobby_lost_in_a_match();
+    test_adhoc_scan_lists_only_real_group_names();
+    for (int how = OFF_BY_LAUNCHER; how <= OFF_BY_GO_OFFLINE_PAUSED; how++)
+        test_adhoc_turned_off_in_launcher(how);
     test_adhoc_turned_off_ends_data_streams();
+    test_adhoc_turned_off_before_a_new_connection();
+    test_adhoc_pause_and_reconnect();
     test_adhoc_d8_d9_regressions();
     test_adhoc_online_all_39_handlers_real_tcp();
     test_adhoc_four_players_real_tcp();
@@ -92225,6 +96841,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
     test_savedata_list_in_window();
+    test_played_recording_dialogs_and_date();
     test_dialog_draw_failure_releases_pad_and_pause();
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_list_unavailable_row_keeps_the_save();
@@ -92339,6 +96956,15 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_stall_alias_linear_from_uncached_list();
     test_ge_linear_filter_stays_inside_region();
     test_ge_raster_cells_match_psp();
+    test_ge_family_cells_match_psp();
+    test_ge_family_edge_cells_match_psp();
+    test_ge_region_start_rule_matches_psp();
+    test_ge_corner_grid_cells_match_psp();
+    test_ge_flat_near_cut_matches_psp();
+    test_ge_bezier_near_cut_matches_triangles();
+    test_ge_near_cut_alpha_and_grid();
+    test_ge_sloped_lines_match_psp();
+    test_ge_line_ends_on_the_grid();
     test_dxt_blocks_match_psp();
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();
@@ -92399,6 +97025,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_display_static_scanout_host_hook();
     test_display_static_scanout_transient_interrupt();
     test_display_gpu_scanout_cpu_writes();
+    test_msg_dialog_shown_over_still_picture();
     test_vramdump_only_captures_presented_frames(argc > 0 ? argv[0] : NULL);
     test_display_narrow_stride_span();
     test_display_get_mode_span();
@@ -92412,6 +97039,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psp_measured_power_battery_20261024();
     test_pinned_handlers_1814_1815_1816();
     test_psp_measured_cpu_clock_user_mode_20261024();
+    test_cop0_count_follows_the_cpu_clock();
     test_psp_measured_rtc_time64_20261024();
     test_power_set_bus_clock_frequency_autotest();
     test_power_set_clock_frequency_range_checks();

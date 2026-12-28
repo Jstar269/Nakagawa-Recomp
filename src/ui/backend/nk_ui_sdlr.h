@@ -73,8 +73,9 @@ bool nk_ui_sdlr_render(NkUiSdlr *renderer, const NkUiDrawList *list);
    its pixels between calls, as the pause menu's canvas does (#5041). The first call clears
    the target and draws everything. A later one clears and draws only where the list differs
    from the one before, and leaves the pixels a whole draw would. After a failed call, a new
-   scale, another target size, an image or a text left out or nk_ui_sdlr_reset the next call draws everything. The result
-   and the renderer's state are as for nk_ui_sdlr_render. */
+   scale, another target size, an image, a text or a glyph left out because it failed, or
+   nk_ui_sdlr_reset, the next call draws everything. A text without glyphs is not left out. The
+   result and the renderer's state are as for nk_ui_sdlr_render. */
 bool nk_ui_sdlr_render_changes(NkUiSdlr *renderer, const NkUiDrawList *list);
 
 typedef struct {
@@ -151,6 +152,10 @@ bool nk_ui_ttf_add_font(NkUiTtf *ttf, int font, const char *path);
    nk_ui_ttf_last_error) and that font's characters draw as missing. For a large fallback few
    texts need, such as the Japanese face. */
 bool nk_ui_ttf_add_font_deferred(NkUiTtf *ttf, int font, const char *path);
+
+/* A deferred font that could not be read, and a fallback that could not be opened at one size,
+   are tried again while a text needs them: after two seconds, then after twice the last wait
+   each time, up to about four minutes. */
 
 /* The font file bytes read into memory so far: every nk_ui_ttf_add_font file, and each
    deferred one once read. 0 for NULL or a build without SDL3_ttf. */
