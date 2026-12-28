@@ -17597,10 +17597,10 @@ static bool player_stick_unit_in_game_folder(const NkMemstickOwnedUnit *unit) {
 }
 
 /* A folder in PSP/SAVEDATA, `folder` on the host, that may be an install and not a save (#5625). Its
-   PARAM.SFO doesn't say: a PSP writes the same entries for both. Its other files do: an install's are
-   the ones of the disc's PSP_GAME/INSDIR, by name and size (measured on a PSP, #3387). A file or folder
-   that isn't there makes it a save, and so do a picture or a sound alone, no PARAM.SFO, and a disc that
-   can't be read. */
+   PARAM.SFO is no help: a PSP's has 4,912 bytes for both, which is a save's with all its entries (#3387
+   and PSP-HLE-SAVEDATA-NODATA-001). Its other files tell: an install's are the ones of the disc's
+   PSP_GAME/INSDIR, at their sizes there (measured on a PSP, #3387). A file or folder that isn't there
+   makes it a save, and so do a picture or a sound alone, no PARAM.SFO, and a disc that can't be read. */
 typedef struct {
     NkIsoReader *disc;
     const char *folder;
