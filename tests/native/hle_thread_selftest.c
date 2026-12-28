@@ -29691,12 +29691,23 @@ static void test_savedata_delete_screen(void) {
            "three dated list saves can be planted");
     const SaveListOverlay *view = sr_savelist_overlay_view();
     char path[600], text[64];
-    expect(sdt_plant(root, "OTHERSLOT1", "DATA.BIN", "OTHER"), "another game has a save too");
+    /* NKOTHR is as long as NKLIST: taken for this game's, its save would be a second SLOT1 row. */
+    expect(sdt_plant(root, "OTHERSLOT1", "DATA.BIN", "OTHER") &&
+               sdt_plant(root, "NKOTHRSLOT1", "DATA.BIN", "NKOTHR"), "two other games have a save too");
+    /* 21 characters, one more than a saveName holds: cut short, the row could name another save. */
+    expect(sdt_plant(root, "NKLIST" "SLOT1LONGERTHANAPSPS1", "DATA.BIN", "LONG"),
+           "a save whose name does not fit can be planted");
     s_test_dialog_host = 0;
     sdt_list(7u /* LISTALLDELETE */, 1u, "SLOT1", listed);
     expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && !sr_msgdialog_overlay_active() &&
                sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
            "unattended mode 7 shows nothing and cancels without deleting");
+    sr_hle_test_osk_slot_reset();
+    hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "SLOT1");
+    sdt_list(7u, 1u, "SLOT1", listed);
+    expect(sd_ui_open(&cpu) == 2u && sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+           "SR_SAVEDATA_LIST_SELECT chooses no save for mode 7 to delete");
+    hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
     sr_hle_test_osk_slot_reset();
     s_test_dialog_host = 1;
     sdt_list(7u, 1u, "SLOT1", listed);
@@ -29740,6 +29751,9 @@ static void test_savedata_delete_screen(void) {
     sr_hle_test_osk_slot_reset();
     sdt_param(7u, "OTHER", "", "");
     expect(sd_ui_open(&cpu) == 2u && sd_ui_finished_cancelled(&cpu), "an empty list cancels");
+    sr_hle_test_osk_slot_reset();
+    sdt_param(7u, "", "", "");
+    expect(sd_ui_open(&cpu) == 2u && sd_ui_finished_cancelled(&cpu), "no game name lists no game's saves");
     sr_hle_test_osk_slot_reset();
     s_test_dialog_host = 0;
     sdt_root_end(root, old);
