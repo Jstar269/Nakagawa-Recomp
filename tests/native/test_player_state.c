@@ -21187,7 +21187,6 @@ static bool saves_work_killed(PlayerApp *app, PlayerSavesJob job, const char *pa
     assert(WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 3);
     return WEXITSTATUS(status) == 0;
 }
-#endif
 
 /* No unfinished copy, and no record of one, in the folders. */
 static void saves_work_left_nothing(const char *const *folders, size_t count) {
@@ -21206,6 +21205,7 @@ static void saves_work_left_nothing(const char *const *folders, size_t count) {
     }
     saves_tree_free(&now);
 }
+#endif
 
 /* One piece of work on the saves in `live`, stopped and killed at every question it asks, until it
    gets to its end; `all` are the folders it may write in. A stop leaves nothing. After a kill the
