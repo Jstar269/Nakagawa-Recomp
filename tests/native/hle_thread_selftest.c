@@ -9555,7 +9555,7 @@ static void test_io_split_file_of_a_disc_image(void) {
  * MUTANT: sr_enhancement_file_register does not tell iso_mods.c -- the mod replaces the package's file.
  * MUTANT: sr_file_patches_start does not tell iso_mods.c -- the patch finds the mod's file and stops the run. */
 #define DISC_MODS_ROOT HLE_BUILD_ROOT "/hle_disc_mods"
-enum { DISC_MODS_NEW_BYTES = 5000, DISC_MODS_NEW_LBA = 40 };
+enum { DISC_MODS_NEW_BYTES = 5000, DISC_MODS_NEW_LBA = DISC_IMAGE_SECTORS };   /* right after the image */
 
 static uint8_t disc_mods_byte(uint32_t i) { return (uint8_t)(i * 7u + (i >> 8) * 3u + 1u); }
 
@@ -9692,7 +9692,7 @@ static void test_io_disc_mods(void) {
     cpu.r[4] = dir;
     (void)sr_hle_test_io_dclose(&cpu);
 
-    static const char *const names[] = { guest, "disc0:/sce_lbn0x28_size0x1388" };
+    static const char *const names[] = { guest, "disc0:/sce_lbn0x50_size0x1388" };
     for (size_t i = 0; ready && i < 2u; i++) {
         const uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, names[i], 1u);
         uint32_t high = 0u;
@@ -80483,11 +80483,15 @@ static void test_msgpipe_departure_serves_the_next_waiter(void) {
  * (hle_msg_pipe_restored). Whoever moved the bytes has given the call its outcome, so nothing moves again. It ends in
  * a preemption point only if it woke a thread itself before it blocked, which only a call on a pipe without a buffer
  * does. In a program that thread has run by then, so no guest can show it.
- * MUTANT: leave PIPE_PARK_WOKE out of the word -- in the last round the thread whose delay is over is not readied.
- * MUTANT: leave PIPE_PARK_DIRECT out -- in the last two rounds the time left stays as it was. */
+ * Who moved the bytes wrote the time left too. A call on a pipe without a buffer writes it itself when it is
+ * released, which is the last round.
+ * MUTANT: leave PIPE_PARK_WOKE out of the word -- in the third round the thread whose delay is over is not readied.
+ * MUTANT: leave PIPE_PARK_DIRECT out -- in the last round the time left stays as it was. */
 static void test_direct_state_goes_on_with_a_moved_pipe_call(void) {
-    /* A send into a buffer; one without a buffer; one without that gave a receiver its bytes before it blocked. */
-    for (int round = 0; round < 3; ++round) {
+    /* A send into a buffer; one without a buffer; one without that gave a receiver its bytes before it blocked;
+     * one without that is released. */
+    for (int round = 0; round < 4; ++round) {
+        const int released = round == 3;
         SelftestMsgPipeWaiterCtx w[2];
         memset(w, 0, sizeof w);
         const uint32_t size = round == 2 ? 4u : 2u, taken = round ? 2u : 4u;
@@ -80502,9 +80506,12 @@ static void test_direct_state_goes_on_with_a_moved_pipe_call(void) {
         const SrWaitHandle handle = caller->active_wait;
         expect(caller->state == TH_WAIT_OBJ && caller->park_wait == SR_PARK_PIPE && sched_wait_find(handle) &&
                    (round != 2 || w[0].tcb->state == TH_READY), "moved pipe fixture parks a sender");
-        expect(mpc_call(NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE, pipe, MPC_OUT(9), taken, 0u) == 0u &&
-                   caller->state == TH_READY && MEM_R32(MPC_RES(1)) == size,
-               "moved pipe fixture: a receive takes the sender's bytes, or makes room for them");
+        CpuState release = {0};
+        release.r[4] = caller->uid;
+        expect(released ? sr_syscall(&release, 0x2c34e053u) == 0u && caller->state == TH_READY
+                        : mpc_call(NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE, pipe, MPC_OUT(9), taken, 0u) == 0u &&
+                              caller->state == TH_READY && MEM_R32(MPC_RES(1)) == size,
+               "moved pipe fixture: a receive takes the sender's bytes, or makes room for them; or a release");
         /* A weaker thread's delay has run out: a preemption point readies it. */
         MEM_W32(MPC_TMO(1), 0xdeadbeefu);
         s_vtime_us += 3000u;
@@ -80514,15 +80521,16 @@ static void test_direct_state_goes_on_with_a_moved_pipe_call(void) {
         msgpipe_wait_setup(&cpu, pipe, w[1].buffer, size, 0u, w[1].resultp, w[1].toptr);
         caller->state = TH_RUNNING;
         s_cur = (int)(caller - s_tcb);
-        expect(hle_msg_pipe_restored(&cpu, 1, 0) == 0u && caller->park_wait == SR_PARK_NONE &&
-                   !caller->active_wait && !sched_wait_find(handle),
-               "a moved pipe call answers 0 after a load and closes its wait record");
+        expect(hle_msg_pipe_restored(&cpu, 1, 0) == (released ? 0x800201aau : 0u) &&
+                   caller->park_wait == SR_PARK_NONE && !caller->active_wait && !sched_wait_find(handle),
+               "a moved pipe call answers 0 after a load, a released one its error, and closes its wait record");
         SrMsgPipeState st;
-        expect(sr_hle_test_msgpipe_state(pipe, &st) && st.count == (round ? 0u : 2u) && MEM_R32(MPC_RES(1)) == size,
+        expect(sr_hle_test_msgpipe_state(pipe, &st) && st.count == (round ? 0u : 2u) &&
+                   MEM_R32(MPC_RES(1)) == (released ? 0u : size),
                "a moved pipe call moves nothing again after a load");
         const uint32_t left = MEM_R32(MPC_TMO(1));
-        expect(round ? left > 0u && left <= 7000u : left == 0xdeadbeefu,
-               "a moved pipe call keeps its deadline over a load, and writes the time left once");
+        expect(released ? left > 0u && left <= 7000u : left == 0xdeadbeefu,
+               "a released pipe call keeps its deadline over a load, and a moved one writes the time left once");
         expect((late->state == TH_READY) == (round == 2),
                "a moved pipe call ends in a preemption point after a load only if it had woken a thread");
         expect(round != 2 || (mpc_done(&w[0], 0u, 2u) && mpc_is(MPC_OUT(0), 0x44u, 2u)),
