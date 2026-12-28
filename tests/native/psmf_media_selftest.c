@@ -4065,6 +4065,8 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     return -1;
 }
 
+void iso_set_overlay(IsoOverlay overlay) { (void)overlay; }   /* no package patches a file here */
+
 uint32_t iso_physical_lba(uint32_t lba_or_token) { return lba_or_token; }
 
 int iso_sector_count(uint32_t *out_sectors) {
