@@ -15451,7 +15451,7 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(back=back):
                 run = self.run_player("wizard-step-name", (
                     wait, f"MOUSE_ON={self.SETTINGS_NICKNAME}", "TOUCH_DOWN", "TOUCH_UP", wait, "TEXT=Kai", wait,
-                    f"MOUSE_ON={0x0F07}", "MOUSE_DOWN", "MOUSE_UP", wait, "TEXT=Q", *back, wait,
+                    f"MOUSE_ON={0x0F07}", "TOUCH_DOWN", "TOUCH_UP", wait, "TEXT=Q", *back, wait,
                     "PAD_START", wait), width=960, height=540)
                 frames, settings = run["frames"], run["settings"]
                 assert isinstance(frames, list) and isinstance(settings, dict)
