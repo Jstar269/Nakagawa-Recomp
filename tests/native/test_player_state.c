@@ -51922,7 +51922,7 @@ static void test_memstick_stock_entry(const char *self) {
            nk_platform_path_missing(paths.lock));
     assert(!first.shared_stick_deferred);
 
-    /* Where the game runs in a process of its own that cannot hold the stick's lock (Android),
+    /* Where the game runs in a process of its own that cannot hold the stick's lock,
        a package launch keeps the game's own folder, says so by name, and takes neither the
        stick nor its lock. */
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -55193,7 +55193,7 @@ static void test_automatic_launch_save_backups(const char *self) {
     set_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", child_log);
     set_environment_value("SR_MEMSTICK", "");
     /* The game's own save folder, as where its process cannot hold the shared stick's lock
-       (Android, #2744); test_automatic_launch_save_backups_shared_stick covers the stick. */
+       (#2744); test_automatic_launch_save_backups_shared_stick covers the stick. */
 #if defined(NK_SAVES_TEST_SEAMS)
     nk_launch_test_set_title_holds_lock(0);
 #endif

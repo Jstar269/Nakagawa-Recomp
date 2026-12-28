@@ -1051,7 +1051,7 @@ _JAVA_TEXT_HARNESS = r"""
 #define __android_log_print(priority, tag, ...) ((void)(priority), (void)(tag), printf(__VA_ARGS__), puts(""))
 
 typedef uint16_t jchar;
-typedef int32_t jsize;
+typedef int32_t jsize, jint;
 typedef unsigned char jboolean;
 typedef signed char jbyte;
 #define JNI_TRUE 1
@@ -1136,6 +1136,7 @@ static jboolean CallStaticBooleanMethod(JNIEnv *e, jclass c, jmethodID m, ...) {
     for (size_t i = 0; i < env->count; i++) show("env", env->items[i]);
     show("cwd", va_arg(ap, Object *));
     show("log", va_arg(ap, Object *));
+    printf("launch=%d\n", va_arg(ap, jint));
     va_end(ap);
     return JNI_TRUE;
 }
@@ -1259,7 +1260,7 @@ int main(int argc, char **argv) {
     }
     const char *const args[] = { "/program", argv[4], argv[5], NULL };
     const char *const vars[] = { argv[6], argv[7], NULL };
-    const bool started = android_start_title(&env, argv[3], args, vars, argv[8], argv[9], "P=pid", "E=exit");
+    const bool started = android_start_title(&env, argv[3], args, vars, argv[8], argv[9], "P=pid", "E=exit", 7u);
     if (s_pending || s_frames) { puts("left an exception or a local frame"); return 3; }
     printf("started=%d\n", started);
     return 0;
@@ -2353,6 +2354,25 @@ class AndroidAppContractTests(unittest.TestCase):
         assert block is not None
         self.assertIn('android:launchMode="singleTask"', block.group(1))
 
+    def test_a_title_without_the_stick_lock_loads_no_game_code(self) -> None:
+        """#3919: the start of a title on the shared Memory Stick says so and carries the Binder that
+        gives the lock. The title takes the lock before it loads its library, or records a status and
+        ends. test_a_title_holds_the_shared_stick_until_it_ends covers the native half."""
+        java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+        launcher = (java / "LauncherActivity.java").read_text(encoding="utf-8")
+        self.assertRegex(launcher, r"if \(launch != 0\) \{\s+Bundle lock = new Bundle\(\);\s+"
+                                   r"lock\.putBinder\(StickLock\.KEY, new StickLock\(launch\)\);\s+"
+                                   r"intent\.setAction\(StickLock\.KEY\)\.putExtras\(lock\);")
+        title = (java / "TitleActivity.java").read_text(encoding="utf-8")
+        check = re.search(r"if \(StickLock\.KEY\.equals\(getIntent\(\)\.getAction\(\)\) && sStickLock == null\s+"
+                          r"&& !takeStickLock\(getIntent\(\)\)\) \{[^}]*endProcess\(EXIT_NOT_STARTED\);[^\n]*\n"
+                          r"\s+return;", title)
+        self.assertIsNotNone(check)
+        assert check is not None
+        self.assertLess(title.index("mExitFile = value;"), check.start())
+        self.assertLess(check.end(), title.index("TitleLibrary.resolve("))
+        self.assertLess(check.end(), title.index("super.onCreate(savedInstanceState);"))
+
     # The HTML elements a Javadoc comment may use; any other <word> is read as an unknown tag
     # (Android Studio's inspection and javadoc -Xdoclint both report it).
     JAVADOC_HTML_TAGS = frozenset((
@@ -2389,10 +2409,13 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn('FindClass(env, "io/github/jstar269/nakagawa/LauncherActivity")', posix)
         self.assertIn('"startTitle"', posix)
         self.assertRegex(launcher, r"public static boolean startTitle\(String library, String\[\] args, "
-                                   r"String\[\] env, String cwd,\s+String logPath\)")
-        # (String, String[], String[], String, String) -> boolean
+                                   r"String\[\] env, String cwd,\s+String logPath, int launch\)")
+        # (String, String[], String[], String, String, int) -> boolean
         self.assertIn('"(Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;"\n'
-                      '        "Ljava/lang/String;)Z"', posix)
+                      '        "Ljava/lang/String;I)Z"', posix)
+        self.assertIn("private static native int takeStickLock(int launch);", launcher)
+        self.assertIn("jint JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_takeStickLock(\n"
+                      "    JNIEnv *env, jclass cls, jint launch) {", posix)
         self.assertIn('return "nk_android_title_main";', title)
         self.assertIn("int nk_android_title_main(int argc, char **argv)", shim)
         self.assertIn("private static native void nativeImportEnvironment();", launcher)
@@ -2594,6 +2617,7 @@ class AndroidAppContractTests(unittest.TestCase):
         posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
         android = posix[posix.index("static bool android_read_int(const char *path, int *out) {"):]
         android = android[:android.index("\nvoid nk_platform_close_process(")]
+        android = "static void android_stick_withdraw(unsigned launch) { (void)launch; }\n" + android
         with tempfile.TemporaryDirectory(prefix="nk-title-process-") as tmp:
             work = Path(tmp)
             (work / "launcher.c").write_text(_TITLE_PROCESS_HARNESS + android + _TITLE_PROCESS_MAIN,
@@ -2649,6 +2673,37 @@ class AndroidAppContractTests(unittest.TestCase):
             # #5952: a title that has not started yet is told not to start, and then counts as ended.
             self.assertEqual(launcher("stop"), ended)
             self.assertTrue((work / "title.stop").is_file(), "the title was not told to stay away")
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_title_holds_the_shared_stick_until_it_ends(self) -> None:
+        """#3919: the shared stick's lock with the Android backend's own start, take and stop calls.
+        The title of that launch gets the lock once, and it outlives the launcher's; a title that
+        ends, is stopped or cannot start without it leaves the stick free."""
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+
+        def cut(start: str, end: str) -> str:
+            begin = posix.index(start)
+            return posix[begin:posix.index(end, begin)]
+
+        code = (cut("static long long posix_elapsed_ms(", "/* There is no single-instance guard on POSIX yet")
+                + cut("void nk_platform_file_lock_drop(", "\n}\n") + "\n}\n"
+                + cut("/* A duplicate of the launcher's locked", "static bool android_launch_file(")
+                + cut("/* LauncherActivity.StickLock: the title of", "\nvoid nk_platform_close_process("))
+        with tempfile.TemporaryDirectory(prefix="nk-title-stick-") as tmp:
+            work = Path(tmp)
+            (work / "stick.c").write_text(_TITLE_PROCESS_HARNESS + _TITLE_STICK_JNI + code + _TITLE_STICK_MAIN,
+                                          encoding="utf-8")
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src" / "core"),
+                            str(work / "stick.c"), "-o", str(work / "stick")], check=True)
+            ran = subprocess.run([str(work / "stick"), str(work)], check=True, timeout=60,
+                                 stdout=subprocess.PIPE, text=True)
+        self.assertEqual(ran.stdout.splitlines(), [
+            "taken: started=1 another launch=0 title=1 again=0 launcher ended: held title ended: free",
+            "stopped before it started: started=1 launcher let go: free late title=0",
+            "ended without it: started=1 launcher let go: free late title=0",
+            "refused by Java: started=0 launcher let go: free late title=0",
+            "no shared stick: started=1 launch=0",
+        ])
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
     def test_a_stop_ends_a_title_whose_process_starts_late(self) -> None:
@@ -2838,11 +2893,11 @@ class AndroidAppContractTests(unittest.TestCase):
 
             game = "/games/\U0001F3AE/\u3042"
             whole = [f"library={game}/lib.so", f"arg={game}/image.bin", "arg=--gui", "env=A=1",
-                     f"env=B={game}", "env=P=pid", "env=E=exit", f"cwd={game}", f"log={game}/log", "started=1"]
+                     f"env=B={game}", "env=P=pid", "env=E=exit", f"cwd={game}", f"log={game}/log", "launch=7", "started=1"]
             values = [f"{game}/lib.so", f"{game}/image.bin", "--gui", "A=1", f"B={game}", game, f"{game}/log"]
             self.assertEqual(run("start", "0", *values), whole)
             self.assertEqual(run("start", "0", *values[:5], "", ""), [*whole[:7], "cwd=(null)", "log=(null)",
-                                                                      "started=1"])
+                                                                      *whole[-2:]])
             names = ["the library path", "argument 1", "argument 2", "environment entry 0 (A)",
                      "environment entry 1 (B)", "the package folder", "the log path"]
             for index, name in enumerate(names):
@@ -6947,6 +7002,98 @@ static FILE *staged_fopen(const char *path, const char *mode) {
 #define fopen staged_fopen
 
 """
+#: For the test of the shared stick's lock: JNI as far as the start needs it, and
+#: LauncherActivity.startTitle, which keeps the launch number it was given.
+_TITLE_STICK_JNI = r"""
+#include <pthread.h>
+#include <stdint.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#define JNIEXPORT
+#define JNICALL
+#define JNI_OK 0
+#define JNI_VERSION_1_6 0x00010006
+typedef int32_t jint;
+typedef void *jclass;
+typedef const struct Env { int unused; } *JNIEnv;
+typedef const struct Vm *JavaVM;
+struct Vm { jint (*GetEnv)(JavaVM *, void **, jint); jint (*AttachCurrentThread)(JavaVM *, JNIEnv **, void *);
+            jint (*DetachCurrentThread)(JavaVM *); };
+static jint on_this_thread(JavaVM *vm, void **env, jint version) { (void)vm; (void)version; *env = NULL; return JNI_OK; }
+static jint attach(JavaVM *vm, JNIEnv **env, void *args) { (void)vm; (void)env; (void)args; abort(); }
+static jint detach(JavaVM *vm) { (void)vm; abort(); }
+static const struct Vm s_vm = { on_this_thread, attach, detach };
+static JavaVM s_machine = &s_vm, *s_android_vm = &s_machine;
+static int s_method, *s_android_start_title = &s_method;
+static unsigned s_android_launch_serial, s_launch;
+static bool s_java_refuses;
+static bool android_start_title(JNIEnv *env, const char *library, const char *const *argv, const char *const *envp,
+                                const char *cwd, const char *log, const char *pid_env, const char *exit_env,
+                                unsigned launch) {
+    (void)env; (void)library; (void)argv; (void)envp; (void)cwd; (void)log; (void)pid_env; (void)exit_env;
+    s_launch = launch;
+    return !s_java_refuses;
+}
+"""
+_TITLE_STICK_MAIN = r"""
+static char s_lock[NK_MAX_PATH];
+static const char *stick(void) {
+    NkFileLockFailure failure;
+    if (nk_platform_file_lock_probe_existing(s_lock, &failure)) return "free";
+    return failure == NK_FILE_LOCK_HELD ? "held" : "unreadable";
+}
+/* What the Binder thread does for a title: 1 when it got the descriptor, kept in *fd. */
+static int ask(unsigned launch, int *fd) {
+    *fd = Java_io_github_jstar269_nakagawa_LauncherActivity_takeStickLock(NULL, NULL, (jint)launch);
+    return *fd >= 0;
+}
+static bool start(NkFileLock *lock, NkProcessHandle *title) {
+    if (!nk_platform_file_lock_acquire(lock, s_lock, 0u)) { puts("the stick was not free"); exit(1); }
+    const bool started = nk_platform_spawn_locked_process("/lib.so", NULL, NULL, NULL, NULL, lock, title);
+    printf(" started=%d", started);
+    return started;
+}
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    s_dir = argv[1];
+    (void)snprintf(s_lock, sizeof(s_lock), "%s/stick.lock", s_dir);
+    NkFileLock lock;
+    NkProcessHandle title;
+    int fd, other;
+    printf("taken:");
+    (void)start(&lock, &title);
+    printf(" another launch=%d", ask(s_launch + 1u, &other));
+    printf(" title=%d", ask(s_launch, &fd));
+    printf(" again=%d", ask(s_launch, &other));
+    nk_platform_file_lock_drop(&lock);   /* the launcher's process ends */
+    printf(" launcher ended: %s", stick());
+    (void)close(fd);
+    printf(" title ended: %s\n", stick());
+
+    char record[NK_MAX_PATH];
+    const char *const cases[] = { "stopped before it started", "ended without it", "refused by Java" };
+    for (int i = 0; i < 3; ++i) {
+        printf("%s:", cases[i]);
+        s_java_refuses = i == 2;
+        (void)start(&lock, &title);
+        if (i == 0) nk_platform_terminate_process(&title);
+        FILE *f = i == 1 && android_launch_file(s_launch, "exit", record, sizeof(record)) ? fopen(record, "w") : NULL;
+        if (f) { fputs("127\n", f); (void)fclose(f); }
+        if (nk_platform_is_process_running(&title)) printf(" still running");
+        nk_platform_file_lock_drop(&lock);
+        printf(" launcher let go: %s", stick());
+        printf(" late title=%d\n", ask(s_launch, &other));
+        if (f) (void)remove(record);
+    }
+    s_java_refuses = false;
+    s_launch = 99u;
+    printf("no shared stick: started=%d",
+           nk_platform_spawn_process_at_priority("/lib.so", NULL, NULL, NULL, NULL,
+                                                 NK_PROCESS_PRIORITY_NORMAL, &title));
+    printf(" launch=%u\n", s_launch);
+    return 0;
+}
+"""
 _TITLE_PROCESS_MAIN = r"""
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "sleep") == 0) { for (;;) pause(); }
@@ -7157,6 +7304,7 @@ static bool posix_child_priority(const NkProcessHandle *process, NkProcessPriori
     (void)process; (void)out; abort();
 }
 static void launch_stick_give_back(NkLaunchSession *session) { (void)session; }
+static void android_stick_withdraw(unsigned launch) { (void)launch; }
 static void pause_ms(long ms) {
     struct timespec t = { ms / 1000, (ms % 1000) * 1000000L };
     while (nanosleep(&t, &t) != 0 && errno == EINTR) {}

@@ -103,7 +103,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    If it opens the game’s Memory Stick folder instead, look in `PSP/SAVEDATA` inside it. Choose the folder
    that directly contains `PARAM.SFO`, copy it to a location Android’s picker can read, and keep the PC copy.
    If you use a custom `SR_MEMSTICK`, check that location instead.
-   Android normally keeps the active saves under `saves/<DISC_ID>/PSP/SAVEDATA` inside the app's private data,
+   Android normally keeps the active saves under `saves/Memory Stick/PSP/SAVEDATA` inside the app's private data,
    not in `package-import`. **Back up saves** is a local backup inside the app, not a copy you can move to a PC.
    To take a copy out, use **Copy to a folder** (next step). There is no sync or **Open save folder** on Android.
    Do not clear app data or uninstall to fix a package or update. Clearing app data erases the app’s saves and
@@ -146,6 +146,10 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   before it loads the library (#5952). A stop of a title that runs leaves the same file before it
   kills the process: when Android starts the killed activity again, with the same launch, that
   process ends itself the same way and does not play.
+- **The shared Memory Stick** has the [lock it has on a desktop](SETUP.md#your-saves-the-shared-memory-stick). The
+  title asks the launcher for the locked descriptor over Binder before it loads any game code, and holds the stick
+  until its process ends, even if Android ends the launcher's first (#3919). A title that gets no lock logs
+  `STICK_HANDOFF_FAILED` and ends itself, and so does one that Android starts again without the launcher.
 - **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
   (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from

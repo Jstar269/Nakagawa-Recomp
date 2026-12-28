@@ -1024,9 +1024,10 @@ bool nk_platform_spawn_process(
 
 /* Start a game while its launcher holds the shared Memory Stick's lock (#2744). POSIX desktop
  * gives the child a duplicate of the locked descriptor across exec, so the stick stays held
- * while the runtime lives even if the launcher ends first. Win32 and Android start the child
- * as nk_platform_spawn_process does: the launcher's handle holds the lock, and on Win32 the
- * child runs in the launcher's kill-on-close job. The caller keeps its own reference until it
+ * while the runtime lives even if the launcher ends first. On Android the title asks the launcher
+ * for one before it loads any game code, and ends itself (127, STICK_HANDOFF_FAILED in its log)
+ * without it. On Win32 the launcher's handle holds the lock, and the child runs in the
+ * launcher's kill-on-close job. The caller keeps its own reference until it
  * sees the child exit. False, starting nothing, when the lock is not held.
  *
  * A game started by this call or by nk_platform_spawn_process ends with its launcher, however
@@ -1040,12 +1041,10 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                                       const NkFileLock *lock, NkProcessHandle *out_process);
 
 /* Whether a game started by nk_platform_spawn_locked_process keeps the shared Memory Stick
- * held for as long as it runs, even when its launcher ends first (#2744): true on POSIX
- * desktop (the child inherits the locked descriptor) and Win32 (the child dies with the
- * launcher's job). False on Android, where the game is an app process of its own and the lock
- * stays in the launcher's, which Android may end while the game plays: there a package launch
- * keeps the game's own save folder (SHARED_STICK_DEFERRED). The player's Saves page does not
- * ask: with no first move there is no layout record, so it shows the per-game folders too. */
+ * held for as long as it runs, even when its launcher ends first (#2744): true on POSIX desktop
+ * (the child inherits the locked descriptor), Android (the title takes a duplicate of it, #3919)
+ * and Win32 (the child dies with the launcher's job). Where it is false, a package launch keeps
+ * the game's own save folder (SHARED_STICK_DEFERRED). */
 bool nk_platform_title_holds_launch_lock(void);
 
 /* The scheduling priority a spawned process starts at. Its children inherit it, so a

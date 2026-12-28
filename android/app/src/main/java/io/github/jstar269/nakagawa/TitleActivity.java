@@ -7,7 +7,11 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.FileObserver;
 import android.os.Bundle;
+import android.os.IBinder;
+import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
 import android.os.Process;
+import android.os.RemoteException;
 import android.util.Log;
 
 import java.io.BufferedInputStream;
@@ -15,6 +19,8 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.util.function.BooleanSupplier;
+
+import io.github.jstar269.nakagawa.LauncherActivity.StickLock;
 
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
@@ -48,6 +54,9 @@ public class TitleActivity extends SDLActivity {
      * not be recorded. What a POSIX shell gives a command it cannot find.
      */
     static final int EXIT_NOT_STARTED = 127;
+
+    /** The shared stick's lock, held until this process ends, even if Android destroys the activity. */
+    private static ParcelFileDescriptor sStickLock;
 
     /** The launcher's exit file for this launch, from the env extra, or null. */
     private String mExitFile;
@@ -100,6 +109,14 @@ public class TitleActivity extends SDLActivity {
             endProcess(EXIT_NOT_STARTED);   // does not return
             return;
         }
+        // On the shared Memory Stick no game code runs without the stick's lock (#3919).
+        if (StickLock.KEY.equals(getIntent().getAction()) && sStickLock == null
+                && !takeStickLock(getIntent())) {
+            Log.e(NakagawaHost.TAG, "STICK_HANDOFF_FAILED: the launcher did not give this title the"
+                    + " shared Memory Stick's lock, so it does not start");
+            endProcess(EXIT_NOT_STARTED);   // does not return
+            return;
+        }
         if (log != null && TitleLibrary.bootEventsFile(log, cache) == null) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY ignored log " + log
                     + ": not the launcher's boot-event file");
@@ -148,6 +165,26 @@ public class TitleActivity extends SDLActivity {
         NakagawaHost.sendBackToSdl(this);
         // watchStartup() is not called: a run that really stopped ends its process, which brings the
         // launcher back, and Quit from the raised launcher leaves the old game's activity in the way.
+    }
+
+    /** Asks the launcher for the shared stick's locked descriptor (LauncherActivity.StickLock). */
+    private static boolean takeStickLock(Intent intent) {
+        Bundle extras = intent.getExtras();
+        IBinder launcher = extras == null ? null : extras.getBinder(StickLock.KEY);
+        if (launcher == null) return false;
+        Parcel request = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            if (!launcher.transact(StickLock.TAKE, request, reply, 0)) return false;
+            sStickLock = reply.readFileDescriptor();
+            return sStickLock != null;
+        } catch (RemoteException | RuntimeException e) {
+            Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY got no answer for the Memory Stick's lock", e);
+            return false;
+        } finally {
+            reply.recycle();
+            request.recycle();
+        }
     }
 
     /* Android pauses the launcher's SDL loop behind this activity. Bring that same
