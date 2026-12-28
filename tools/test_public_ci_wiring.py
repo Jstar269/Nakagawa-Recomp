@@ -43,6 +43,7 @@ import showcase as showcase_cli  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 from nk_core.git_isolation import isolated_git_env, run_git  # noqa: E402
 from test_ci_test_shards import _bash_path, _posix_sh_env, _step_bash  # noqa: E402
+import test_native_core_build  # noqa: E402
 
 
 _T = TypeVar("_T")
@@ -1650,7 +1651,7 @@ class JobTimeLimitTests(unittest.TestCase):
     WindowsRuntimePartitionTests."""
 
     #: The jobs' own ``timeout-minutes`` (#4694): about twice the slowest successful hosted run
-    #: of the job, except `quick_checks`, which keeps its 20.
+    #: of the job, except `quick_checks`, which keeps its 20, and `static_analysis`, which has no hosted run yet.
     JOB_LIMITS: ClassVar[dict[str, int]] = {
         "quick_checks": 20,
         "native_tools": 60,
@@ -1658,6 +1659,7 @@ class JobTimeLimitTests(unittest.TestCase):
         "linux_arm64": 35,
         "c_coverage": 105,
         "windows_vulkan": 75,
+        "static_analysis": 60,
     }
 
     def test_each_job_holds_its_own_limit(self) -> None:
@@ -2040,10 +2042,14 @@ _GPU_TWIN_MUTANTS_STEP = "Run the GPU coherence host twin mutants on lavapipe (n
 _DIALOG_RENDER_STEP = "Run the utility dialog renderer selftest on lavapipe"
 _GL_PRESENT_STEP = "Run the OpenGL presenter test on Mesa llvmpipe"
 _CORPUS_SMOKE_STEP = "Run the homebrew corpus smoke on the controller and sound samples"
+#: The parts that build with sanitizers, and the step that first proves those sanitizers (#2575).
+_SANITIZER_PROOFS = {part: f"Prove that the sanitizers end a broken program ({part})" for part in ("core", "translation")}
 #: native_tools steps that run only on the nightly schedule.
 _NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP})
 
 _NATIVE_SERIAL_GATES = {
+    **dict.fromkeys(_SANITIZER_PROOFS.values(),
+                    "run: python -m unittest -v tools.test_native_core_build.SanitizerLivenessTests"),
     "Build and run the vendored FFmpeg H.264 media selftest":
         'make CC=gcc H264_FFMPEG=1 BUILD_ROOT="$RUNNER_TEMP/ffmpeg-h264-build" psmf-media-selftest',
     "Run import-coverage and fake-success audit gate": "run: python tools/import_audit_gate.py",
@@ -2244,6 +2250,33 @@ class NativeToolsPartitionTests(unittest.TestCase):
             self.assertIn(required, step)
         for prerequisite in ("Install PSPDEV from the checked-in lock", "Select the lavapipe Vulkan ICD"):
             self.assertLess(self.names.index(prerequisite), self.names.index(name))
+
+    def test_a_part_proves_its_sanitizers_before_it_builds_with_them(self) -> None:
+        """#2575: the proof is the part's first gate, and it covers every compiler and flag set in use."""
+        flags = re.compile(r"-fsanitize=[\w,-]+(?: -f(?:no-)?sanitize[\w=,-]+)*")
+        makefiles = [ROOT / "Makefile", *sorted((ROOT / "mk").glob("*.mk"))]
+        # The job runs make with CC=gcc unless a step also names the flags.
+        used = {("gcc", found) for path in makefiles
+                for found in flags.findall(_uncommented(path.read_text(encoding="utf-8")))}
+        for name in self.names:
+            script = _uncommented("\n".join(_required(self.steps[name], name)))
+            script = re.sub(" +", " ", script.replace("\\\n", " "))
+            for variable, value in re.findall(r'(\w+)="(-fsanitize=[^"]+)"$', script, re.M):
+                script = script.replace(f"${variable} ", f"{value} ").replace(f'{variable}="{value}"', "")
+            for line in script.splitlines():
+                if found := flags.findall(line):
+                    self.assertIn(self.part_of(name), _SANITIZER_PROOFS, f"{name}: its part proves no sanitizer")
+                    compilers = re.findall(r"(?<![\w./-])(gcc|g\+\+|clang)(?= )", line)
+                    self.assertEqual(len(compilers), 1, f"{name}: which compiler gets {found}?")
+                    used.update((compilers[0], entry) for entry in found)
+        self.assertEqual(used, set(test_native_core_build.SanitizerLivenessTests.BUILDS))
+        for part, proof in _SANITIZER_PROOFS.items():
+            with self.subTest(part=part):
+                gates = [name for name in self.names if name not in _NATIVE_OWN_CONDITION and self.part_of(name) == part]
+                self.assertEqual(gates[0], proof)
+                step = _required(self.steps[proof], proof)
+                self.assertIn('          NK_SANITIZERS_REQUIRED: "1"', step)
+                self.assertNotIn("continue-on-error", "\n".join(step))
 
     def test_the_corpus_smoke_needs_a_pass_line_for_both_samples(self) -> None:
         """#2144: a smoke that could not run, or a sample the corpus records as a known failure, is no pass."""
@@ -4442,6 +4475,7 @@ class CoverageWiringTests(unittest.TestCase):
     )
     #: Gates that are not C self-tests, or that would measure deliberately broken code.
     C_NOT_MEASURED = {
+        **dict.fromkeys(_SANITIZER_PROOFS.values(), "a proof of the compilers, not a self-test"),
         "Run import-coverage and fake-success audit gate": "a Python audit",
         "Run provenance record and disposition gap check": "a Python check",
         "Compile host-neutral runtime objects on Linux": "compiles only",
@@ -6480,6 +6514,7 @@ class CmakePinTests(unittest.TestCase):
         "native_tools": "Key the pinned SDL3 install",
         "c_coverage": "Key the pinned SDL3 install",
         "android_build": "Build the Android launcher APK for arm64-v8a",
+        "static_analysis": "List how the project's own C sources are compiled",
     }
 
     def pinned(self) -> str:
@@ -7237,6 +7272,112 @@ class WindowsVulkanWiringTests(unittest.TestCase):
                 self.assertIn(fact, section)
 
 
+class StaticAnalysisWiringTests(unittest.TestCase):
+    """static_analysis lists what cppcheck and clang-tidy find, on a manual run only, and blocks nothing (#2575)."""
+
+    LIST = "List how the project's own C sources are compiled"
+    RUN = "Run cppcheck and clang-tidy"
+    PLANTED = ("arrayIndexOutOfBounds", "clang-diagnostic-array-bounds", "clang-analyzer-unix.Malloc")
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.block = self.blocks["static_analysis"]
+        self.text = "\n".join(self.block)
+
+    def run_step(self, name: str, stubs: str, tmp: str, **variables: str) -> subprocess.CompletedProcess[str]:
+        """Run a step's own script in bash, with stubs for the tools it calls."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _required(_ci_step(self.block, name), f"static_analysis lost its step {name!r}")
+        python = f'python() {{ "{_bash_path(Path(sys.executable))}" "$@"; }}\n'
+        script = python + stubs + textwrap.dedent("\n".join(_run_bodies(step)))
+        return subprocess.run([bash, "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+                              env={**os.environ, "RUNNER_TEMP": _bash_path(Path(tmp)), **variables})
+
+    def test_runs_on_a_manual_run_only_and_no_gate_reads_it(self) -> None:
+        self.assertIn("    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n    needs: [classify]\n", self.text)
+        for event, expected in (("workflow_dispatch", True), ("schedule", False), ("pull_request", False),
+                                ("merge_group", False), ("push", False)):
+            with self.subTest(event=event):
+                context = {"github": {"event_name": event}, "needs": {"classify": {
+                    "result": "success", "outputs": {"allow_substantive": "true"}}}}
+                self.assertEqual(bool(_actions_eval(_job_if(self.block), context)), expected)
+        for name, block in self.blocks.items():
+            if name != "static_analysis":
+                self.assertNotIn("static_analysis", _uncommented("\n".join(block)), name)
+        self.assertNotIn("static_analysis", (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8"))
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_reads_the_projects_own_sources_and_a_planted_file(self) -> None:
+        stubs = """
+            cmake() {
+              mkdir -p "$RUNNER_TEMP/analysis/cmake"
+              printf '[%s]' "$LISTED" > "$RUNNER_TEMP/analysis/cmake/compile_commands.json"
+            }
+            make() {
+              echo 'mkdir -p out'
+              echo 'gcc -O0 -DSR_SDL3VK -c src/rt/hle.c -o out/hle.o'
+              echo 'gcc -O2 -c src/rt/atrac3p/libavcodec/atrac.c -o out/atrac.o'
+            }
+        """
+        files = ["src/core/nk_iso.c", "src/player/main.c", "src/ui/nk_ui.c", "third_party/stb/stb.c", "tests/native/t.c"]
+        listed = [{"directory": str(ROOT), "file": name, "command": f"clang -c {name}"} for name in files]
+        for label, entries, own in (
+            ("every folder", listed, ["src/core/nk_iso.c", "src/player/main.c", "src/ui/nk_ui.c", "src/rt/hle.c", "planted.c"]),
+            ("no launcher source", listed[:1] + listed[2:], None),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory(prefix="static analysis ") as tmp:
+                done = self.run_step(self.LIST, stubs, tmp, LISTED=json.dumps(entries)[1:-1])
+                self.assertEqual(done.returncode == 0, own is not None, done.stdout + done.stderr)
+                if own is None:
+                    self.assertIn("no compile command of src/player was found", done.stderr)
+                    continue
+                database = json.loads((Path(tmp) / "analysis/compile_commands.json").read_text(encoding="utf-8"))
+                names = [Path(entry["file"]).name if "planted" in entry["file"] else entry["file"] for entry in database]
+                self.assertEqual(names, own)
+                self.assertIn("-DSR_SDL3VK", database[3]["arguments"])
+                self.assertIn("return cells[4]", (Path(tmp) / "analysis/planted.c").read_text(encoding="utf-8"))
+
+    def test_findings_pass_and_a_missed_planted_defect_or_a_missing_tool_fails(self) -> None:
+        stubs = """
+            clang() { cat; }
+            cppcheck() { [[ "$BROKEN" != cppcheck ]] || return 127; printf '%s\\n' "$CPPCHECK" >&2; }
+            run-clang-tidy() { [[ "$BROKEN" != clang-tidy ]] || return 127; printf '%s\\n' "$TIDY"; return "$TIDY_STATUS"; }
+        """
+        real = f"{ROOT}/src/core/nk_iso.c:7:3: warning: a finding of the project's own [uninitvar]"
+        planted = {check: f"{ROOT}/planted.c:2:9: warning: planted [{check}]" for check in self.PLANTED}
+        for label, missing, broken, status, passes in (
+            ("findings and the planted defects", None, "", 0, True),
+            ("a source clang-tidy cannot read", None, "", 1, True),
+            *((f"{check} is missed", check, "", 0, False) for check in self.PLANTED),
+            ("no cppcheck", None, "cppcheck", 0, False),
+            ("no clang-tidy", None, "clang-tidy", 0, False),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory(prefix="static analysis ") as tmp:
+                (Path(tmp) / "analysis").mkdir()
+                lines = {check: line for check, line in planted.items() if check != missing}
+                summary = Path(tmp) / "summary.md"
+                done = self.run_step(
+                    self.RUN, stubs, tmp, GITHUB_STEP_SUMMARY=_bash_path(summary), BROKEN=broken, TIDY_STATUS=str(status),
+                    CPPCHECK="\n".join([real, *(line for check, line in lines.items() if check == self.PLANTED[0])]),
+                    TIDY="\n".join(line for check, line in lines.items() if check != self.PLANTED[0]))
+                self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
+                if passes:
+                    self.assertIn("### cppcheck: 1 findings", summary.read_text(encoding="utf-8"))
+                    self.assertIn("| 1 | `uninitvar` |", summary.read_text(encoding="utf-8"))
+                    self.assertIn("### clang-tidy: 0 findings", summary.read_text(encoding="utf-8"))
+                    self.assertEqual("::warning::clang-tidy could not read every file" in done.stdout, status != 0)
+                elif missing:
+                    self.assertIn(f"missed a planted defect: {missing}", done.stderr)
+
+    def test_docs_describe_the_job(self) -> None:
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"), "### Static analysis on request")
+        for fact in ("`static_analysis`", "cppcheck", "clang-tidy", "manual run", "planted", "Not required", "#2575"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, section)
+
+
 class MergeQueueTriggerWiringTests(unittest.TestCase):
     """``merge_group`` is additive: it adds a trigger and changes no existing event's behaviour."""
 
@@ -7442,9 +7583,11 @@ class CiRunHarness(unittest.TestCase):
     #: "Coverage"; windows_vulkan, "Windows drawing on lavapipe"; the two canaries, "GCC 16 canary").
     NIGHTLY = frozenset({"c_coverage", "windows_vulkan", "linux_gcc16", "linux_arm64"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
+    #: Only a manual run starts it (docs/CI.md, "Static analysis on request").
+    ON_REQUEST = frozenset({"static_analysis"})
     LIGHT = QUICK | LIGHT_ONLY
     FULL = QUICK | FULL_ONLY
-    JOBS = QUICK | LIGHT_ONLY | frozenset(QUICK_ROUTED) | FULL_ONLY | HEAVY | NIGHTLY
+    JOBS = QUICK | LIGHT_ONLY | frozenset(QUICK_ROUTED) | FULL_ONLY | HEAVY | NIGHTLY | ON_REQUEST
     RESULT_KEYS = {
         "hygiene": "HYGIENE_RESULT", "public_export": "PUBLIC_EXPORT_RESULT",
         "guest_fixtures": "GUEST_FIXTURES_RESULT",
@@ -7615,8 +7758,10 @@ class DraftLightCiWiringTests(CiRunHarness):
             for switch in ("", "on"):
                 with self.subTest(event=event_name, switch=switch):
                     ran, outputs, green = self._run(event_name, event, ref="refs/heads/main", switch=switch)
-                    nightly = self.NIGHTLY if event_name in self.NIGHTLY_EVENTS else frozenset()
-                    self.assertEqual(ran, set(self.FULL | self.HEAVY | nightly))
+                    extra = self.NIGHTLY if event_name in self.NIGHTLY_EVENTS else frozenset()
+                    if event_name == "workflow_dispatch":
+                        extra |= self.ON_REQUEST
+                    self.assertEqual(ran, set(self.FULL | self.HEAVY | extra))
                     self.assertEqual(outputs["run_main_smoke"], "true")
                     self.assertTrue(green)
 
@@ -7631,7 +7776,7 @@ class DraftLightCiWiringTests(CiRunHarness):
     def test_heavy_jobs_are_skipped_through_the_classifier_alone(self) -> None:
         """One switch: every heavy job gates on allow_substantive, and none reads the draft flag itself."""
         blocks = _workflow_job_blocks("ci.yml")
-        for job in sorted(self.HEAVY | self.NIGHTLY):
+        for job in sorted(self.HEAVY | self.NIGHTLY | self.ON_REQUEST):
             with self.subTest(job=job):
                 self.assertIn("needs.classify.outputs.allow_substantive == 'true'", _job_if(blocks[job]))
                 self.assertNotIn("draft", _job_if(blocks[job]))

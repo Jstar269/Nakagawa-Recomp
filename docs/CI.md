@@ -33,7 +33,7 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Mixed documentation/native changes | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the applicable product gates |
 | Ordinary push to `main` after a validated merge, including one with a path the classifier does not recognise | classification, hygiene/security with its Markdown step when needed and its compact main smoke steps, CI required | expensive platform matrix; the merged PR (or batch) carried it, and an unrecognised path already forced the full matrix there |
 | Workflow push to `main` (a changed workflow, action, CI classifier, aggregate or shard planner), or a push whose change set cannot be read | the full applicable validation above; the main smoke commands run in the `core` part of `native_tools`, so hygiene's main smoke steps skip | none of the substantive public gates |
-| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries and the release prerequisites route, regardless of paths | none |
+| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries, the release prerequisites route and the [static analysis](#static-analysis-on-request), regardless of paths | none |
 | Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries and the release prerequisites route | none |
 | Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage, the Windows drawing job, the two Linux canaries or the release prerequisites route, regardless of paths; every required check reports on the group commit | none |
 
@@ -78,8 +78,9 @@ beside them), make 23, a fifth and a sixth Python shard (#3166) make 25, and ins
 Windows-runtime changes add one path-gated Windows installer job. The nightly schedule and a manual
 run add the informational C coverage job (`c_coverage`): 27 jobs in all, with the installer job
 they also run. The Linux arm64 canary (`linux_arm64`, [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444))
-makes 28, and the nightly and manual Windows drawing job (`windows_vulkan`, #5739) 29. Since 28 December 2026 the two
-Linux canaries run on the nightly schedule and a manual run only, so a full pull request run needs 25 of the 29.
+makes 28, the nightly and manual Windows drawing job (`windows_vulkan`, #5739) 29, and the static analysis of a
+manual run (`static_analysis`, #2575) 30. Since 28 December 2026 the two
+Linux canaries run on the nightly schedule and a manual run only, so a full pull request run needs 25 of the 30.
 Nothing was dropped and no command changed; jobs were merged and their steps run one after another. Three things differ in
 when or how a step runs, and none of them skips a step
 where it ran before:
@@ -111,6 +112,7 @@ The jobs:
 | `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class. With the weights of 2026-12-21 each plans to 622 s (about 10.4 min; expected, no hosted run has measured this plan yet). With the weights before those, shard 0 took 0.7-0.9 min and the slowest shard 11.5-19.8 min in three full runs. Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
 | `windows_runtime` | 6 parts, 4.2-9.7 min (4.5-12.0 in run 42258417250) | 6 groups of parts since #3166, medians 8.9-13.3 min over 21 completed full runs (measured 2026-11-27 to 2026-11-28: smoke-ladder-fuzz 10.9, player 10.0, homebrew 10.2, routes 13.3, cosim 8.9, selftests 11.3), against 9.3-13.6 expected (smoke-ladder-fuzz 13.1, player 10.1, homebrew 10.5, cosim 9.3, selftests 12.4, each the sum of its steps' medians, about half a minute under a whole job; routes at its measured 13.6). Before #3166, 4 groups, 8.1-13.9 min in run 43055225113 (smoke 8.1, routes 13.9, selftests 9.3, ladder-fuzz 9.7), medians 7.3-25.0 min over the 20 full runs of 2026-11-25 to 2026-11-26 (smoke 25.0, selftests 20.1, routes 13.6, ladder-fuzz 7.3) |
 | `windows_vulkan` ("Windows Vulkan on lavapipe (informational)") | not present | 1 `windows-2025` job, added later, on the nightly schedule and a manual run only (not required; [Windows drawing on lavapipe](#windows-drawing-on-lavapipe)) |
+| `static_analysis` ("Static analysis (informational)") | not present | 1 job, added later, on a manual run only (not required, a hosted runner; [Static analysis on request](#static-analysis-on-request)) |
 | `windows_installer` | — | 1 `windows-2025` job on installer and Windows-runtime routes; reuses the Windows player package artifact |
 | `android_build` ("Android launcher build") | not present | 1 job, added later |
 | `ci_required` | 1 job | unchanged on a full run; does not run on a quick one |
@@ -261,7 +263,8 @@ Since #4694 six limits hold more than that, each about twice the slowest success
 newest `CI` runs on 2026-12-16, because a slow hosted runner cancelled the Windows `routes` group at its
 limit in 7 of 17 runs (its native core suite took 13 to 22 minutes): Windows `routes` 50 (slowest
 successful run 22.9 minutes), `cosim` 35 (16.0) and `player` 30 (13.6), `native_tools` 60 (29.1), `linux_gcc16` 35
-(15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). A limit still ends a hung job;
+(15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). `static_analysis` has 60, and no hosted run
+yet. A limit still ends a hung job;
 `tools/test_public_ci_wiring.py` pins the Windows groups' numbers.
 
 The trade-offs: a step that fails stops the later steps of its own job, so a pull request that
@@ -687,6 +690,15 @@ gate runs in exactly one part with the command it had in the serial job:
   fails unless the configure reports the bootstrap; it downloads from `github.com`, as the other
   pinned downloads of this job do.
 
+The two parts that build with sanitizers, `core` and `translation`, first prove that those sanitizers still end a
+broken program ([#2575](https://github.com/Jstar269/nakagawa-recomp/issues/2575)); without that, a flag that a compiler
+drops would let every sanitizer build pass. `SanitizerLivenessTests` (`tools/test_native_core_build.py`)
+builds one small program with each compiler and flag set the job uses. Each planted defect must end its run with the
+right report: a write past a heap block, a signed overflow, a float too large for an `int` and, under clang, an
+offset on a null pointer. The class also shows that it notices a sanitizer that lets the program go on. With
+`NK_SANITIZERS_REQUIRED=1`, as here, a missing compiler or sanitizer is a failure, not a skip. It takes about a second
+per part. It does not cover ClusterFuzzLite or the Python tests that build with sanitizers of their own.
+
 The `routes` part builds the pinned PSPSDK `gu-cube` sample offline and runs it through a fresh
 native player profile under Xvfb and lavapipe. It checks the refused filename, package validation,
 120 accepted presents, changing cube pixels, and a scripted pause: the guest's clock stops, the
@@ -794,7 +806,7 @@ skip counted at coefficient 0) and requires each to fail with its own message.
 ### Ubuntu packages and mirror outages
 
 Every `ci.yml` step that installs Ubuntu packages (the native parts' and `c_coverage`'s
-dependencies, and `libc6-dev-i386` for the quick checks' 32-bit format check) runs one helper, the
+dependencies, `libc6-dev-i386` for the quick checks' 32-bit format check, and the static analysis tools) runs one helper, the
 workflow-level `NK_APT_INSTALL`. So does the candidate Linux build of `provenance-attestation.yml`, the
 release's Linux bundle, from a byte-for-byte copy of the helper and its mirror list in that workflow
 ([#4590](https://github.com/Jstar269/nakagawa-recomp/issues/4590)); no other workflow installs Ubuntu
@@ -855,9 +867,9 @@ as a flag or setting, a `trusted` source option with any value, or an `AllowInse
 
 ### The pinned CMake
 
-The hosted images ship different CMake releases, so the seven Linux jobs of `ci.yml` that run CMake
-(`quick_c_compile`, `quick_python`, `quick_player_ui`, `python_tools`, `native_tools`, `c_coverage` and
-`android_build`) first install one exact release and put it first on `PATH`
+The hosted images ship different CMake releases, so the eight Linux jobs of `ci.yml` that run CMake
+(`quick_c_compile`, `quick_python`, `quick_player_ui`, `python_tools`, `native_tools`, `c_coverage`,
+`android_build` and `static_analysis`) first install one exact release and put it first on `PATH`
 ([#5440](https://github.com/Jstar269/nakagawa-recomp/issues/5440)). The two Python jobs need it because
 some of their tests configure and build with CMake, and the Android job because Gradle's `fetchNativeDeps`
 runs the `cmake` on `PATH`. `NK_CMAKE_INSTALL` installs the `cmake` wheel that
@@ -1399,6 +1411,29 @@ run has measured the job yet.
 
 It does not run the GE's own GPU selftests (`gpu-coherence-selftest` and the others of the Linux `gpu`
 part) and shows nothing about a real graphics card's driver.
+
+### Static analysis on request
+
+The `static_analysis` job ([#2575](https://github.com/Jstar269/nakagawa-recomp/issues/2575)) reads the project's own C
+sources with two tools, without running them: cppcheck (its errors, warnings and portability notes) and a small set of
+clang-tidy's checks (its analyser's memory checks, the compiler's own warnings and a few `bugprone` checks). It runs on a
+manual run of `ci.yml` only. Start that run on `main` or on a branch with a commit of its own,
+[never on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit); it also runs the full matrix.
+
+- **What it reads.** The launcher, the core and the runtime (`src/core`, `src/player`, `src/ui`, `src/rt`), each source as
+  the Linux build compiles it, with what it includes. Vendored sources, and sources that only another host or a self-test
+  compiles, are left out.
+- **What it shows.** The run's summary counts the findings by check, and the artifact `static-analysis-attempt-<n>`
+  holds both tools' full lists for 14 days.
+- **What fails it.** Not a finding: the ones the code already has are not sorted into defects and false alarms yet.
+  A tool that cannot run fails it, and so does one that misses a defect planted for it: both read
+  one extra file with an index past an array and a read of freed memory. A source that clang-tidy cannot
+  read shows a warning on the run.
+- **Not required.** `ci_required` neither needs nor reads it. A nightly run, and a list of accepted findings that
+  makes a new one fail, are still open in #2575.
+
+On 28 December 2026 the job's two scripts read 198 sources in about 10 minutes on four local cores and listed 49
+findings of cppcheck and 137 of clang-tidy. No hosted run has measured the job yet.
 
 ## Local readiness before opening a pull request
 
@@ -2980,7 +3015,7 @@ the pool by a narrower rule of its own, for a landing batch only
 Linux jobs never read the outputs and stay on
 their fixed hosted images: the quick checks (`quick_checks`, `quick_c_compile`, `quick_python`,
 `quick_player_ui`, `ci_quick`), which a landing batch does not run,
-the GCC 16 and arm64 canaries, `c_coverage`, `coverage_upload` and `android_build`. The Windows gates
+the GCC 16 and arm64 canaries, `c_coverage`, `coverage_upload`, `static_analysis` and `android_build`. The Windows gates
 stay on GitHub's Windows runners. The outputs name the pool only for a trusted run, whose code is
 already the maintainer's:
 

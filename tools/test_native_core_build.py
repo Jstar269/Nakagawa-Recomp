@@ -8,6 +8,9 @@ checks read the target's dry run, which lists every command Make would execute, 
 without building anything: every test binary the dry run shows being linked is run after its
 link, every binary run on its own line is linked, and the core sources compile once per flag
 set. A recipe that names its binary through a shell variable is not seen.
+
+``SanitizerLivenessTests`` is the one part that compiles: hosted CI runs it before its sanitizer
+builds to show that their sanitizers end a broken program (#2575).
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 import sys
+from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from makefile_text import read_makefile, selftest_object_rules  # noqa: E402
@@ -391,6 +395,116 @@ class DialogRenderSelftestWiringTests(unittest.TestCase):
             commands.index(headers[0]), commands.index(links[0]),
             "the dialog link ran before the generic title config was generated (#3753)",
         )
+
+
+#: A program with one planted defect for each sanitizer. Its argument names the defect, and volatile
+#: hides it from the compiler. Nothing in the program checks anything, so only a live sanitizer
+#: keeps a run from its last line.
+_BROKEN_PROGRAM = """\
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    const char *defect = argc > 1 ? argv[1] : "none";
+    volatile int zero = 0;
+    char *volatile block = (char *)malloc(8);
+    if (!block) return 3;
+    if (!strcmp(defect, "address")) block[8 + zero] = 1;
+    if (!strcmp(defect, "undefined")) { volatile int sum = INT_MAX - zero; sum = sum + 1; }
+    if (!strcmp(defect, "float-cast-overflow")) { volatile double huge = 1e30; zero = (int)huge; }
+    if (!strcmp(defect, "pointer-overflow")) { char *volatile none = NULL; none = none + zero; }
+    free(block);
+    puts("reached the end");
+    return 0;
+}
+"""
+
+
+class SanitizerLivenessTests(unittest.TestCase):
+    """The sanitizers that hosted CI builds with end a broken program (#2575).
+
+    A flag that a compiler drops, or a finding that a run survives, would let every sanitizer build
+    pass. CI runs this class before those builds, with NK_SANITIZERS_REQUIRED=1: a compiler or a
+    sanitizer that is missing then fails, and skips elsewhere.
+    """
+
+    #: Every sanitizer build of the native_tools job: the compiler, then its flags.
+    #: tools/test_public_ci_wiring.py fails when the job or its Makefiles use another.
+    BUILDS = (
+        ("gcc", "-fsanitize=address,undefined -fno-sanitize-recover=all"),
+        ("gcc", "-fsanitize=undefined -fno-sanitize-recover=all"),
+        ("gcc", "-fsanitize=undefined,float-cast-overflow -fno-sanitize-recover=all"),
+        ("g++", "-fsanitize=undefined,float-cast-overflow -fno-sanitize-recover=all"),
+        ("gcc", "-fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all"),
+        ("clang", "-fsanitize=undefined -fsanitize-trap=all"),
+    )
+    #: What each sanitizer says about its defect. Trap mode says nothing: a signal ends the run.
+    REPORTS = {
+        "address": "ERROR: AddressSanitizer: heap-buffer-overflow",
+        "undefined": "runtime error: signed integer overflow",
+        "float-cast-overflow": "runtime error: 1e+30 is outside the range of representable values",
+        "pointer-overflow": "runtime error: applying zero offset to null pointer",
+    }
+
+    def missing(self, reason: str) -> NoReturn:
+        if os.environ.get("NK_SANITIZERS_REQUIRED") == "1":
+            self.fail(reason)
+        raise unittest.SkipTest(f"NOT_RUN: {reason}")
+
+    def survivors(self, compiler: str, flags: str, **environment: str) -> list[str]:
+        """The defects that a program built with these flags survives: none while its sanitizers are alive."""
+        if shutil.which(compiler) is None:
+            self.missing(f"{compiler} is not on PATH")
+        with tempfile.TemporaryDirectory(prefix="nk-sanitizer-") as tmp:
+            source, program = Path(tmp) / "broken.c", Path(tmp) / "broken"
+            source.write_text(_BROKEN_PROGRAM, encoding="utf-8")
+
+            def run(*argv: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(argv, env={**os.environ, **environment}, capture_output=True, text=True,
+                                      timeout=120, check=False)
+
+            built = run(compiler, "-O1", *flags.split(), str(source), "-o", str(program))
+            if built.returncode:
+                self.missing(f"{compiler} cannot build with {flags}: {built.stderr.strip()[-300:]}")
+            sound = run(str(program), "none")
+            self.assertEqual((sound.returncode, sound.stdout.strip()), (0, "reached the end"), sound.stderr)
+            defects = [name for names in re.findall(r"-fsanitize=(\S+)", flags) for name in names.split(",")]
+            if compiler == "clang" and "undefined" in defects:
+                # Only clang sees this one: it is why CI builds the parser selftests a second time (#3523).
+                defects.append("pointer-overflow")
+            survived = []
+            for defect in defects:
+                broken = run(str(program), defect)
+                reported = "-fsanitize-trap=all" in flags or self.REPORTS[defect] in broken.stderr
+                if "reached the end" in broken.stdout or not broken.returncode or not reported:
+                    survived.append(defect)
+            return survived
+
+    def test_a_missing_compiler_fails_only_where_ci_requires_it(self) -> None:
+        for required, outcome in (("1", self.failureException), ("", unittest.SkipTest)):
+            with self.subTest(required=required), mock.patch.dict(os.environ, NK_SANITIZERS_REQUIRED=required):
+                with self.assertRaises(outcome):
+                    self.survivors("nk-no-such-compiler", "-fsanitize=address")
+
+    def test_each_sanitizer_build_ends_a_broken_program(self) -> None:
+        for compiler, flags in self.BUILDS:
+            with self.subTest(compiler=compiler, flags=flags):
+                self.assertEqual(self.survivors(compiler, flags), [])
+
+    def test_a_sanitizer_that_lets_a_broken_program_pass_is_noticed(self) -> None:
+        recover = "-fno-sanitize-recover=all"
+        for label, compiler, flags, environment, expected in (
+            ("the run goes on after the report", "gcc", "-fsanitize=undefined", {}, ["undefined"]),
+            ("a later flag switches it off", "gcc", "-fsanitize=address -fno-sanitize=address", {}, ["address"]),
+            ("one check is left out", "clang",
+             "-fsanitize=undefined -fsanitize-trap=all -fno-sanitize=pointer-overflow", {}, ["pointer-overflow"]),
+            ("the job's environment hides the exit status", "gcc", f"-fsanitize=address,undefined {recover}",
+             {"ASAN_OPTIONS": "exitcode=0"}, ["address"]),
+        ):
+            with self.subTest(label):
+                self.assertEqual(self.survivors(compiler, flags, **environment), expected)
 
 
 if __name__ == "__main__":

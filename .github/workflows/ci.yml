@@ -1967,6 +1967,23 @@ jobs:
           printf 'SDL3_ttf %s; ' "$ttf_version"
           "$RUNNER_TEMP/sdl3-ttf-features"
 
+      # #2575: a sanitizer build proves something only while its sanitizer ends a broken program. The two
+      # parts that build with sanitizers show that first: tools/test_native_core_build.py builds a small
+      # program with planted defects with each compiler and flag set they use, and every defect must end
+      # its run, with the right report. NK_SANITIZERS_REQUIRED turns a missing compiler or sanitizer
+      # into a failure, not a skip.
+      - name: Prove that the sanitizers end a broken program (core)
+        if: matrix.part == 'core'
+        env:
+          NK_SANITIZERS_REQUIRED: "1"
+        run: python -m unittest -v tools.test_native_core_build.SanitizerLivenessTests
+
+      - name: Prove that the sanitizers end a broken program (translation)
+        if: matrix.part == 'translation'
+        env:
+          NK_SANITIZERS_REQUIRED: "1"
+        run: python -m unittest -v tools.test_native_core_build.SanitizerLivenessTests
+
       - name: Build and run the vendored FFmpeg H.264 media selftest
         if: matrix.part == 'core'
         # Exercise the pinned, vendored FFmpeg H.264 subset (src/rt/h264_ffmpeg_sub, no system
@@ -4994,6 +5011,144 @@ jobs:
             test_player_package_route.TestPlayerPackageRoute.test_built_package_presents_in_a_shown_window_on_a_desktop_of_its_own \
             2>&1 | tee "$log"
           tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
+
+  static_analysis:
+    name: Static analysis (informational)
+    # cppcheck and a small set of clang-tidy's checks over the project's own C sources (#2575), on
+    # request only: a manual run of this workflow. It lists what the two tools say and blocks
+    # nothing. Findings do not fail it, because the ones the code already has are not sorted yet. It
+    # fails when a tool cannot run or misses a defect planted for it. No other job reads it
+    # (docs/CI.md, "Static analysis on request").
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    needs: [classify]
+    if: >-
+      ${{ always() && needs.classify.result == 'success' &&
+          needs.classify.outputs.allow_substantive == 'true' &&
+          github.event_name == 'workflow_dispatch' }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
+      - name: Install cppcheck and clang-tidy
+        timeout-minutes: 15
+        run: bash -c "$NK_APT_INSTALL" nk-apt-install clang clang-tidy cppcheck libvulkan-dev
+
+      # The launcher's and the core's commands come from CMake's own list, the runtime's from what
+      # make would run. SDL3's headers come from the release CMakeLists.txt pins by SHA-256; it is
+      # configured, not built, so it needs no window system. Vendored code is left out. planted.c
+      # joins the list with two defects that the tools must report beside the real sources.
+      - name: List how the project's own C sources are compiled
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/analysis"
+          mkdir -p "$work"
+          cmake -S . -B "$work/cmake" -DCMAKE_C_COMPILER=clang -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DBUILD_PLAYER=ON -DNK_BOOTSTRAP_SDL3=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON -DCMAKE_DISABLE_FIND_PACKAGE_SDL3_ttf=ON \
+            -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF
+          make -n --no-print-directory CC=clang BUILD_DIR="$work/make" runtime-objects > "$work/make.log"
+          # The one generated header those commands need, for no particular game.
+          python tools/title_runtime_config.py --output "$work/make/sr_title_config.h"
+          python - "$work" <<'PY'
+          import json
+          from pathlib import Path
+          import shlex
+          import sys
+
+          work, root = Path(sys.argv[1]).resolve(), Path.cwd().resolve()
+          vendored = ("src/rt/atrac3p/", "src/rt/h264_ffmpeg_sub/", "src/rt/minimp3/")
+          listed = json.loads((work / "cmake/compile_commands.json").read_text(encoding="utf-8"))
+          # SDL3's headers call the C library's own names under an analyser, strcasecmp among them.
+          extra = ["-D_DEFAULT_SOURCE", f"-I{work}/cmake/_deps/sdl3-src/include"]
+          for line in (work / "make.log").read_text(encoding="utf-8").splitlines():
+              if " -c src/rt/" in line:
+                  words = shlex.split(line) + extra
+                  listed.append({"directory": str(root), "file": words[words.index("-c") + 1], "arguments": words})
+          own = {}
+          for entry in listed:
+              path = Path(entry["directory"], entry["file"]).resolve()
+              name = path.relative_to(root).as_posix() if path.is_relative_to(root) else ""
+              if name.startswith("src/") and not name.startswith(vendored):
+                  own.setdefault(name, entry)
+          for folder in ("core", "player", "rt", "ui"):
+              count = sum(name.startswith(f"src/{folder}/") for name in own)
+              print(f"src/{folder}: {count} C sources")
+              if not count:
+                  sys.exit(f"no compile command of src/{folder} was found")
+          planted = work / "planted.c"
+          planted.write_text("#include <stdlib.h>\n"
+                             "int outside(void) { int cells[4] = {0}; return cells[4]; }\n"
+                             "int freed(void) { int *cell = malloc(4); free(cell); return cell ? *cell : 0; }\n",
+                             encoding="utf-8")
+          own["planted.c"] = {"directory": str(work), "file": str(planted), "arguments": ["clang", "-c", str(planted)]}
+          (work / "compile_commands.json").write_text(json.dumps(list(own.values())), encoding="utf-8")
+          PY
+
+      - name: Run cppcheck and clang-tidy
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/analysis"
+          # cppcheck knows no compiler and reads no system header. It gets clang's own macros, and those
+          # of <fcntl.h>, by which the runtime picks its file code.
+          echo '#include <fcntl.h>' | clang -D_GNU_SOURCE -dM -E -x c - > "$work/predefined.h"
+          cppcheck --project="$work/compile_commands.json" --include="$work/predefined.h" -j "$(nproc)" \
+            --quiet --enable=warning,portability \
+            --template='{file}:{line}:{column}: {severity}: {message} [{id}]' 2> "$work/cppcheck.txt"
+          checks=(
+            '-*' 'clang-diagnostic-*' 'clang-analyzer-core.*' 'clang-analyzer-unix.*'
+            bugprone-{infinite-loop,integer-division,misplaced-widening-cast,not-null-terminated-result}
+            bugprone-{signed-char-misuse,sizeof-expression,swapped-arguments,too-small-loop-variable}
+            bugprone-suspicious-{memory-comparison,memset-usage,realloc-usage,semicolon}
+            bugprone-undefined-memory-manipulation
+          )
+          run-clang-tidy -p "$work" -j "$(nproc)" -quiet -checks="$(IFS=,; echo "${checks[*]}")" \
+            > "$work/clang-tidy.txt" || echo "::warning::clang-tidy could not read every file: see its errors"
+          python - "$work" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from collections import Counter
+          from pathlib import Path
+          import re
+          import sys
+
+          planted = {
+              "cppcheck": {"arrayIndexOutOfBounds"},
+              "clang-tidy": {"clang-diagnostic-array-bounds", "clang-analyzer-unix.Malloc"},
+          }
+          for tool, expected in planted.items():
+              text = Path(sys.argv[1], f"{tool}.txt").read_text(encoding="utf-8")
+              found = re.findall(r"^(.+?):\d+:\d+: \w+: .* \[([\w.,-]+)\]$", text, re.M)
+              missed = expected - {check for path, check in found if path.endswith("/planted.c")}
+              if missed:
+                  sys.exit(f"{tool} missed a planted defect: {', '.join(sorted(missed))}")
+              counts = Counter(check for path, check in found if not path.endswith("/planted.c"))
+              print(f"\n### {tool}: {counts.total()} findings\n\n| Findings | Check |\n| ---: | :--- |")
+              for check, count in counts.most_common():
+                  print(f"| {count} | `{check}` |")
+          PY
+
+      - name: Keep the findings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-analysis-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/analysis/cppcheck.txt
+            ${{ runner.temp }}/analysis/clang-tidy.txt
+          if-no-files-found: warn
+          retention-days: 14
 
   ci_quick:
     # The aggregate of a light run (docs/CI.md, "Quick and full checks"). Green means
