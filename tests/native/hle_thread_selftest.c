@@ -62578,6 +62578,284 @@ static void ge_tim_set_clock(uint32_t pll, uint32_t cpu_mhz, uint32_t bus) {
     expect(sr_syscall(&cpu, NID_SCE_POWER_SET_CLOCK) == 0u, "GE timing: scePowerSetClockFrequency accepted");
 }
 
+/* PSP-3000 medians (#6101). Absolute durations from PSP-WAIT-KINDS-001
+ * (f80526efb170, boot 426). Relative shape from PSP-THREAD-COSTS-001
+ * (ba5ee0973e03, boot 400, CAPTURED only). */
+extern void sr_hle_test_wait_timing(int on);
+typedef struct { uint32_t asked, delay_222, timeout_222, delay_333, timeout_333; } ShortWait;
+static const ShortWait k_short_waits[] = {{10u, 231u, 245u, 220u, 230u}, {500u, 525u, 540u, 517u, 525u}},
+k_short_shape[] = {
+    {5u, 253u, 273u, 236u, 245u},       {10u, 254u, 276u, 234u, 245u},     {20u, 253u, 276u, 237u, 245u},
+    {50u, 258u, 269u, 234u, 247u},      {100u, 258u, 277u, 234u, 245u},    {150u, 253u, 275u, 236u, 245u},
+    {200u, 255u, 274u, 235u, 246u},     {210u, 255u, 273u, 238u, 249u},    {250u, 292u, 315u, 278u, 290u},
+    {300u, 347u, 360u, 327u, 338u},     {400u, 442u, 461u, 427u, 439u},    {500u, 546u, 563u, 530u, 538u},
+    {700u, 742u, 761u, 729u, 740u},     {1000u, 1046u, 1064u, 1027u, 1040u},
+};
+
+/* Ends the newest fixture thread and gives its slot back: the rows make more threads than the table holds. */
+static void short_wait_end(TCB *w) {
+    rv_end(w);
+    if (w == &s_tcb[s_ntcb - 1]) s_ntcb--;
+}
+
+/* Makes the call on a thread of its own at guest time 5000 and answers how far ahead its wait ends. */
+static uint64_t short_wait_length(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2) {
+    RvCall c = { nid, { a0, a1, a2, 0u }, 0u, 0 };
+    s_vtime_us = 5000u;
+    TCB *w = rv_spawn(&c, 0x1f7u, 40);
+    const int waits = !c.returned && (w->state == TH_WAIT_DELAY || w->state == TH_WAIT_OBJ);
+    const uint64_t length = waits ? w->wake - 5000u : UINT64_MAX;
+    short_wait_end(w);
+    return length;
+}
+
+static void short_wait_own_body(void *arg) {
+    (void)arg;
+    sched_delay_current(10u);
+    s_rv_parks++;
+    selftest_park_on_scheduler();
+}
+
+static uint32_t short_wait_psp(const ShortWait *row, int mhz, int timed) {
+    if (mhz == 222) return timed ? row->timeout_222 : row->delay_222;
+    return timed ? row->timeout_333 : row->delay_333;
+}
+
+static uint64_t short_wait_now(uint32_t sema, uint32_t asked, int timed, int on) {
+    sr_hle_test_wait_timing(on);
+    MEM_W32(RV_TIMEOUT_PTR, asked);
+    return timed ? short_wait_length(NID_CNW_WAIT_SEMA, sema, 1u, RV_TIMEOUT_PTR)
+                 : short_wait_length(NID_CNW_DELAY_THREAD, asked, 0u, 0u);
+}
+
+/* Through sched_run and the registered NIDs. Observe the return inside the guest,
+ * before the scheduler checks whether the finished root left anything to run. */
+static unsigned short_wait_us;
+static uint64_t short_wait_edge;
+static uint32_t short_wait_sema;
+static void short_wait_vblank(CpuState *cpu) {
+    short_wait_edge = s_vtime_us;
+    const uint32_t limit = RV_TIMEOUT_PTR + 8u;
+    MEM_W32(limit, 10u);
+    expect(wsv_wait(NID_CNW_DELAY_THREAD, 10u, 0u, 0u) == 0x80020064u &&
+           wsv_wait(NID_CNW_WAIT_SEMA, short_wait_sema, 1u, limit) == 0x80020064u &&
+           MEM_R32(limit) == 10u, "#6101 interrupt refusal precedes timing");
+    cpu->r[2] = 0u;
+}
+
+static void short_wait_guest(CpuState *cpu) {
+    /* The HLE registry survives reset_fixture. Retire the previous test handler. */
+    (void)b1_call(NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, 0u, 0u, 0u);
+    short_wait_sema = wsv_create(0, 1);
+    expect(b1_call(NID_SCE_KERNEL_REGISTER_SUBINTR, 30u, 0u, DELAY_ZERO_LOOP_PEER_ENTRY, 0u) == 0u &&
+           b1_call(NID_SCE_KERNEL_ENABLE_SUBINTR, 30u, 0u, 0u, 0u) == 0u,
+           "#6101 register VBLANK handler");
+    if (short_wait_us) {
+        for (unsigned i = 1; i <= 76; i++) {
+            cpu->r[4] = 10u;
+            expect(sr_syscall(cpu, NID_CNW_DELAY_THREAD) == 0u && s_vtime_us == i * short_wait_us,
+                   "#6101 each 10 us delay resumes at its fitted deadline");
+        }
+    } else {
+        uint32_t flag = b1_call(NID_B1_CREATE_EVF, WSV_NAMEBUF, 0u, 0u, 0u);
+        MEM_W32(RV_TIMEOUT_PTR, 16684u);
+        cpu->r[4] = flag;
+        cpu->r[5] = 1u;
+        cpu->r[6] = cpu->r[7] = 0u;
+        cpu->r[8] = RV_TIMEOUT_PTR;
+        expect(sr_syscall(cpu, NID_CNW_WAIT_EVF) == 0x800201a8u &&
+               !MEM_R32(RV_TIMEOUT_PTR) && s_vtime_us == 16684u,
+               "#6101 event flag times out one us after VBLANK with timing off");
+        (void)b1_call(NID_B1_DELETE_EVF, flag, 0u, 0u, 0u);
+    }
+    expect(s_vbl_count == 1u && short_wait_edge == 16683u,
+           "#6101 one VBLANK delivered at the edge before the wait returns");
+    /* Let the blocking audio producer set the pace across the next edge.
+     * The second output waits for the first block's remaining 960 frames. */
+    CpuState audio;
+    const uint64_t start = s_vtime_us;
+    sr_hle_test_audio_wait_reset();
+    expect(audio_dispatch(&audio, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u,
+           "#6101 reserve audio channel");
+    for (unsigned i = 0; i < 2; i++)
+        expect(audio_dispatch(&audio, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u,
+                              AUDIO_SIM_BUF) == 1024u, "#6101 blocking output");
+    expect(s_vtime_us - start == sr_hle_test_audio_wait_total_us() &&
+           s_vbl_count == 2u && short_wait_edge == 33366u,
+           "#6101 audio wait crosses one edge without an extra period");
+    (void)b1_call(NID_SCE_KERNEL_DISABLE_SUBINTR, 30u, 0u, 0u, 0u);
+    (void)b1_call(NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, 0u, 0u, 0u);
+    wsv_delete(short_wait_sema);
+    cpu->r[2] = 0u;
+}
+
+static void test_short_waits_cross_vblank(void) {
+    static const unsigned clocks[] = {0, 222, 333};   /* 0 selects the event flag case */
+    for (unsigned i = 0; i < 3; i++) {
+        unsigned mhz = clocks[i];
+        reset_fixture();
+        sr_hle_init();
+        sr_test_guest_fn_reset();
+        sr_test_register_guest_fn(DELAY_ZERO_LOOP_ENTRY, short_wait_guest);
+        g_worker_uid = SR_ROLE_UID_NONE;
+        s_det_clock = 1;
+        s_det_slice_us = 100u;
+        s_vbl_next_us = 16683u;
+        s_vbl_event_period_rem = 20000u;
+        short_wait_edge = 0;
+        sr_test_register_guest_fn(DELAY_ZERO_LOOP_PEER_ENTRY, short_wait_vblank);
+        sr_hle_test_wait_timing(mhz != 0);
+        if (mhz) ge_tim_set_clock(mhz, mhz, mhz / 2);
+        short_wait_us = mhz == 222 ? 231u : mhz == 333 ? 220u : 0u;
+        expect(sched_run(DELAY_ZERO_LOOP_ENTRY, 0u, 0u) == 0 && short_wait_edge,
+               "#6101 short-wait guest ran to completion");
+    }
+    sr_test_guest_fn_reset();
+    sr_hle_test_power_reset();
+    sr_hle_test_wait_timing(0);
+    s_det_clock = 0;
+    s_det_slice_us = SCHED_DET_SLICE_US_DEFAULT;
+}
+
+static void test_short_wait_deadlines(void) {
+    char msg[200];
+    const uint32_t timeout = RV_TIMEOUT_PTR, clock = RV_TIMEOUT_PTR + 8u;
+    (void)wsv_begin();
+    const uint32_t sema = wsv_create(0, 1);
+    for (int mhz = 222; mhz <= 333; mhz += 111) {
+        ge_tim_set_clock((uint32_t)mhz, (uint32_t)mhz, mhz == 222 ? 111u : 166u);
+        for (int timed = 0; timed <= 1; timed++) {
+            const char *kind = timed ? "timeout" : "delay";
+            uint64_t ten = 0u;
+            for (size_t i = 0; i < sizeof k_short_waits / sizeof k_short_waits[0]; i++) {
+                const uint32_t asked = k_short_waits[i].asked, psp = short_wait_psp(&k_short_waits[i], mhz, timed);
+                const uint64_t got = short_wait_now(sema, asked, timed, 1);
+                if (asked == 10u) ten = got;
+                snprintf(msg, sizeof msg, "#6101 a %s of %u us at %d MHz takes %llu us, a PSP %u", kind, asked, mhz,
+                         (unsigned long long)got, psp);
+                expect(got + 2u >= psp && got <= psp + 2u, msg);
+            }
+            for (size_t i = 0; i < sizeof k_short_shape / sizeof k_short_shape[0]; i++) {
+                const uint32_t asked = k_short_shape[i].asked;
+                const int64_t psp = (int64_t)short_wait_psp(&k_short_shape[i], mhz, timed) -
+                                    short_wait_psp(&k_short_shape[1], mhz, timed);
+                const int64_t got = (int64_t)(short_wait_now(sema, asked, timed, 1) - ten);
+                snprintf(msg, sizeof msg, "#6101 a %s of %u us at %d MHz takes %lld us more than one of 10, a PSP %lld",
+                         kind, asked, mhz, (long long)got, (long long)psp);
+                expect(got - psp <= 10 && psp - got <= 10, msg);
+                snprintf(msg, sizeof msg, "#6101 with the switch off a %s of %u us is as asked", kind, asked);
+                expect(short_wait_now(sema, asked, timed, 0) == asked, msg);
+            }
+        }
+    }
+    sr_hle_test_wait_timing(1);
+
+    /* Calls outside the model and a runtime wait keep their deadlines. */
+    static const struct { const char *name; int sema; } others[] = {
+        {"sceKernelDelayThreadCB", 0}, {"sceKernelDelaySysClockThread", 0},
+        {"sceKernelDelaySysClockThreadCB", 0}, {"sceKernelWaitSemaCB", 1},
+    };
+    for (size_t i = 0; i < sizeof others / sizeof others[0]; i++) {
+        MEM_W32(timeout, 10u);
+        MEM_W32(clock, 10u);
+        MEM_W32(clock + 4u, 0u);
+        const uint64_t got = short_wait_length(hle_selftest_nid(others[i].name),
+                                               others[i].sema ? sema : i == 0u ? 10u : clock, 1u, timeout);
+        snprintf(msg, sizeof msg, "#6101 %s of 10 us doesn't follow yet and stays %llu us", others[i].name,
+                 (unsigned long long)got);
+        expect(got == 10u, msg);
+    }
+    {
+        TCB *w = fixture_thread(0x1f8u, TH_READY, 40);
+        w->started = 1;
+        w->coro = sr_coro_create(short_wait_own_body, NULL, (size_t)1 << 20);
+        s_vtime_us = 5000u;
+        if (w->coro) rv_resume(w);
+        expect(w->state == TH_WAIT_DELAY && w->wake == 5010u, "#6101 a wait of the runtime's own keeps its length");
+        short_wait_end(w);
+    }
+
+    /* No wait at all, and the longest one. */
+    RvCall none = { NID_CNW_DELAY_THREAD, { 0u, 0u, 0u, 0u }, 0u, 0 };
+    TCB *w = rv_spawn(&none, 0x1f9u, 40);
+    expect(none.returned && none.ret == 0u, "#6101 a delay of 0 still returns at once");
+    short_wait_end(w);
+    MEM_W32(timeout, 0u);
+    expect(short_wait_length(NID_CNW_WAIT_SEMA, sema, 1u, timeout) == 1u, "#6101 a limit of 0 is as before");
+    expect(short_wait_length(NID_CNW_DELAY_THREAD, 0xffffffffu, 0u, 0u) == 0xffffffffull + 17u,
+           "#6101 the longest delay doesn't wrap");
+    MEM_W32(timeout, 0xffffffffu);
+    expect(short_wait_length(NID_CNW_WAIT_SEMA, sema, 1u, timeout) == 0xffffffffull,
+           "#6101 the longest limit doesn't wrap");
+
+    /* Unmeasured policy: a signal can win throughout the fitted 230 us window. */
+    static const struct { uint32_t after, left; } signals[] = {{30u, 70u}, {99u, 1u}, {100u, 0u}, {200u, 0u}};
+    for (size_t i = 0; i < sizeof signals / sizeof signals[0]; i++) {
+        MEM_W32(timeout, 100u);
+        RvCall c = { NID_CNW_WAIT_SEMA, { sema, 1u, timeout, 0u }, 0u, 0 };
+        s_vtime_us = 5000u;
+        w = rv_spawn(&c, 0x1fau, 40);
+        const uint64_t end = w->wake;
+        /* Woken without its count, it waits on to the same end. */
+        s_vtime_us = 5010u;
+        (void)sched_wake(sema);
+        rv_resume(w);
+        expect(!c.returned && w->state == TH_WAIT_OBJ && w->wake == end && end == 5230u,
+               "#6101 a wait that goes on keeps its end: the 200 us aren't added again");
+        s_vtime_us = 5000u + signals[i].after;
+        expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u) == 0u, "#6101 the count is signalled");
+        rv_resume(w);
+        snprintf(msg, sizeof msg, "#6101 signalled after %u of 100 us: 0x%08x, %u us left", signals[i].after, c.ret,
+                 MEM_R32(timeout));
+        expect(c.returned && c.ret == 0u && MEM_R32(timeout) == signals[i].left, msg);
+        short_wait_end(w);
+    }
+
+    MEM_W32(timeout, 100u);
+    RvCall expired = {NID_CNW_WAIT_SEMA, {sema, 1u, timeout, 0u}, 0u, 0};
+    s_vtime_us = 5000u;
+    w = rv_spawn(&expired, 0x1fau, 40);
+    s_vtime_us = 5229u;
+    sched_promote_expired_waits();
+    expect(w->state == TH_WAIT_OBJ, "#6101 still waiting");
+    s_vtime_us = 5230u;
+    sched_promote_expired_waits();
+    expect(w->state == TH_READY, "#6101 expired");
+    rv_resume(w);
+    expect(expired.returned && expired.ret == 0x800201a8u && !MEM_R32(timeout), "#6101 timeout result and zero");
+    short_wait_end(w);
+    /* A count arriving between a retry wake and dispatch takes the fallback path. */
+    MEM_W32(timeout, 100u);
+    expired.returned = 0;
+    s_vtime_us = 5000u;
+    w = rv_spawn(&expired, 0x1fau, 40);
+    s_vtime_us = 5030u;
+    (void)sched_wake(sema);
+    (void)wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u);
+    rv_resume(w);
+    expect(expired.returned && expired.ret == 0u && MEM_R32(timeout) == 70u, "#6101 count acquired on retry");
+    short_wait_end(w);
+    ge_tim_set_clock(333u, 222u, 111u);
+    expect(short_wait_now(sema, 10u, 0, 1) == 231u, "#6101 CPU differs from PLL");
+    expect(short_wait_now(sema, 1u, 0, 1) == 231u && short_wait_now(sema, 2u, 1, 1) == 245u, "#6101 model of 1 and 2");
+    sr_hle_test_power_reset();   /* 222 MHz */
+    /* Only "1" turns it on. */
+    static const struct { const char *value; uint64_t length; } switches[] = {
+        {NULL, 10u}, {"", 10u}, {"0", 10u}, {"on", 10u}, {"01", 10u}, {"1x", 10u}, {"1", 231u}};
+    char *saved = hle_test_env_save("SR_WAIT_TIMING");
+    for (size_t i = 0; i < sizeof switches / sizeof switches[0]; i++) {
+        hle_test_setenv("SR_WAIT_TIMING", switches[i].value);
+        sr_hle_test_wait_timing(-1);
+        snprintf(msg, sizeof msg, "#6101 SR_WAIT_TIMING=%s", switches[i].value ? switches[i].value : "(unset)");
+        expect(short_wait_length(NID_CNW_DELAY_THREAD, 10u, 0u, 0u) == switches[i].length, msg);
+    }
+    hle_test_setenv("SR_WAIT_TIMING", saved);
+    free(saved);
+    sr_hle_test_wait_timing(0);
+    wsv_delete(sema);
+    s_cur = -1;
+}
+
 static void ge_tim_setup(void) {
     reset_fixture();
     sr_hle_init();
@@ -110140,6 +110418,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_terminate_interrupted_thread_from_its_handler();
     test_terminate_delete_waiter_from_interrupt_leaves_nothing();
     test_sema_timed_wait_writes_time_left();
+    test_short_wait_deadlines();
+    test_short_waits_cross_vblank();
     test_lwmutex_waiter_order();
     test_lwmutex_delete_schedules_released_waiter(18); /* stronger */
     test_lwmutex_delete_schedules_released_waiter(32); /* equal */
