@@ -3182,6 +3182,7 @@ uint32_t sr_ctrl_live_buttons(void);
 uint32_t sr_audio_vbl(void);
 void     sr_audio_dump_stats(void);
 void     sr_audio_dump_finish(void);
+void     sr_audio_cleanup(void);                   /* close the host device even on an immediate exit */
 int      sched_guest_thread_running(void);
 void     sched_request_guest_reset(void);
 void     sched_exit_current(int32_t status);        /* non-delete exit; normalize signed-negative status */
@@ -3226,10 +3227,12 @@ void     sched_block_on(uint32_t obj);              /* block current thread unti
  * the scheduler until it is done, so the other threads run meanwhile. usable is true only in a
  * paced run, on a guest thread that may wait; otherwise the caller makes its call itself. run
  * must not touch guest state. The submitter finishes a done item; if its thread ends first the
- * item is abandoned, and drop (may be NULL) releases ctx once the call has returned. */
+ * item is abandoned, and drop (may be NULL) releases ctx once the call has returned or
+ * been cancelled at shutdown. A cancelled item has no result and may only be abandoned. */
 typedef struct SrHostWork SrHostWork;
 typedef void (*SrHostWorkFn)(void *ctx);
 int      sched_host_work_usable(void);
+void     sched_host_work_stop(void);                /* join after the current call and cancel queued calls */
 SrHostWork *sched_host_work_submit(SrHostWorkFn run, SrHostWorkFn drop, void *ctx);   /* NULL: make the call yourself */
 int      sched_host_work_done(SrHostWork *work);
 uint64_t sched_host_work_finish(SrHostWork *work);    /* after done: releases the item, not ctx; the host ns run took */

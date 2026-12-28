@@ -99,8 +99,9 @@ static int driver_stop_requested(void) {
  * Returning from main flushes stdio and runs every atexit handler (#1377). */
 static void driver_run_teardown(void) {
     /* Before the window goes. gui_shutdown quits only SDL's subsystems. No SDL_Quit may ever run
-     * before this call: after one, SDL_WaitThread returns at once and the thread would live on. */
+     * before these calls: after one, SDL_WaitThread returns at once and the threads would live on. */
     sched_preempt_timer_stop();
+    sched_host_work_stop();
     sr_perf_shutdown();
     gui_shutdown();
     sr_trace_close();
