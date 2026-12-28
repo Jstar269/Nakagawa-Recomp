@@ -302,6 +302,9 @@ typedef struct {
     uint64_t start_time_ms;
     uint32_t elapsed_ms;
     bool is_building;
+    /* The disc is checked before the builder starts (package_builder_begin_disc_check):
+       is_building is true and there is no child yet. */
+    bool checking_disc;
     bool is_complete;
     bool is_failed;
     bool is_cancelled;
@@ -356,6 +359,13 @@ void package_builder_init_session(
     const char *disc_id,
     const char *title_name
 );
+
+/* The build's first part, before package_builder_start (#6154): the caller checks the disc on a
+ * worker. The session counts as building, so no other build starts and Cancel ends it.
+ * package_builder_end_disc_check leaves it ready for package_builder_start; it does nothing once
+ * the check was cancelled. */
+void package_builder_begin_disc_check(PackageBuildSession *session);
+void package_builder_end_disc_check(PackageBuildSession *session);
 
 /* Fraction of the compile parts finished, or -1 when no part count is known
  * (the build card then shows an indeterminate bar). */

@@ -6769,6 +6769,81 @@ static void destroy_disc_check_job(PlayerDiscCheckJob **job_slot) {
     *job_slot = NULL;
 }
 
+/* The disc check before a build (PlayerBuildDiscCheck, #6154): the image is read whole on this
+   worker. The frame takes its answer; a session that no longer waits cancels it, and an answer
+   that comes all the same starts nothing (player_app_build_disc_check_finish). */
+enum { PLAYER_BUILD_DISC_EVENT_CODE = 0x42444953 };
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt cancel;
+    SDL_AtomicInt finished;
+    PlayerBuildDiscRequest request;
+    PlayerBuildDiscAnswer answer;   /* the worker's until finished */
+} PlayerBuildDiscJob;
+
+static bool build_disc_job_cancelled(void *userdata) {
+    return SDL_GetAtomicInt(&((PlayerBuildDiscJob *)userdata)->cancel) != 0;
+}
+
+static int SDLCALL build_disc_thread_main(void *userdata) {
+    PlayerBuildDiscJob *job = (PlayerBuildDiscJob *)userdata;
+    player_ui_test_hold_build_disc_check();
+    player_build_disc_read(&job->request, build_disc_job_cancelled, job, &job->answer);
+    SDL_SetAtomicInt(&job->finished, 1);
+    /* Only wakes the frame loop: the job may be gone when this is read, so it isn't named. */
+    SDL_Event event;
+    memset(&event, 0, sizeof(event));
+    event.type = SDL_EVENT_USER;
+    event.user.code = PLAYER_BUILD_DISC_EVENT_CODE;
+    SDL_PushEvent(&event);
+    return 0;
+}
+
+static void destroy_build_disc_job(PlayerBuildDiscJob **job_slot) {
+    PlayerBuildDiscJob *job = *job_slot;
+    if (!job) return;
+    SDL_SetAtomicInt(&job->cancel, 1);
+    SDL_WaitThread(job->thread, NULL);
+    player_build_disc_request_free(&job->request);
+    free(job);
+    *job_slot = NULL;
+}
+
+/* One worker at a time: a cancelled one that still waits for its drive holds the next check, not
+   the window. */
+static void player_build_disc_tick(PlayerApp *app, PlayerBuildDiscJob **job_slot) {
+    PlayerBuildDiscJob *job = *job_slot;
+    if (job) {
+        const bool waits =
+            player_app_build_disc_check_waits(app, job->request.session_generation);
+        if (!waits) SDL_SetAtomicInt(&job->cancel, 1);
+        /* The answer starts a build from the library, which a removal is changing and a launch
+           is reading: it waits for both. */
+        if (!SDL_GetAtomicInt(&job->finished) ||
+            (waits && (player_app_removal_running(app) || app->launch_pending))) return;
+        const PlayerBuildDiscAnswer answer = job->answer;
+        destroy_build_disc_job(job_slot);
+        (void)player_app_build_disc_check_finish(app, &answer);
+    }
+    PlayerBuildDiscRequest request;
+    if (!player_app_build_disc_check_take(app, &request)) return;
+    job = (PlayerBuildDiscJob *)calloc(1, sizeof(*job));
+    if (job) {
+        job->request = request;
+        job->thread = SDL_CreateThread(build_disc_thread_main, "nakagawa-build-disc", job);
+        if (job->thread) {
+            *job_slot = job;
+            return;
+        }
+        free(job);
+    }
+    /* No thread to be had: the window waits for the check, which is never left out. */
+    PlayerBuildDiscAnswer answer;
+    player_build_disc_read(&request, NULL, NULL, &answer);
+    player_build_disc_request_free(&request);
+    (void)player_app_build_disc_check_finish(app, &answer);
+}
+
 /* Size labels are snapshots, never work for a draw or an expose. Each tree
    gets its own budget so a large tools folder cannot hide the other sizes. */
 typedef struct {
@@ -7742,7 +7817,12 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
     snprintf(line, sizeof(line), "Building %s for this %s. This can take a while.", what,
              nk_device_word(nk_platform_host_kind(), nk_platform_device_form()));
     player_prepare_progress(base, line);
-    if (!player_app_start_package_build(app, index)) {
+    bool started = player_app_start_package_build(app, index);
+    if (app->build_session.checking_disc) {
+        player_app_build_disc_check_run(app);   /* no window to keep drawing */
+        started = app->build_session.is_building || app->active_view != VIEW_ERROR;
+    }
+    if (!started) {
         fprintf(stderr, "[PLAYER] The build did not start: %s\n",
                 app->last_error.message[0] ? app->last_error.message
                                            : "no reason was given.");
@@ -8908,6 +8988,7 @@ struct PlayerRun {
     PlayerStagingJob *staging_job;
     PlayerPsnJob *psn_job;
     PlayerDiscCheckJob *disc_check_job;
+    PlayerBuildDiscJob *build_disc_job;
     PlayerCoverArt cover_art;
     PlayerSteamArtJob *steam_art_job;
     char steam_art_key[NK_STEAM_ART_KEY_MAX + 1u];   /* the user's own; wiped at shutdown */
@@ -12998,6 +13079,7 @@ static void player_frame_requests(PlayerRun *run) {
     /* Rebuild all: the next title starts once nothing else is building,
        and which games an older Nakagawa built is read again when asked. */
     player_app_rebuild_queue_step(app);
+    player_build_disc_tick(app, &run->build_disc_job);
     player_app_update_build_awake(app);
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, false);
 
@@ -13193,7 +13275,7 @@ static bool player_factory_reset_settling(PlayerRun *run) {
         settling = true;
     }
     /* The package checks end by themselves, as the reads for the library's pictures do. */
-    return settling || run->package_status_job || run->outdated_scan_job ||
+    return settling || run->package_status_job || run->outdated_scan_job || run->build_disc_job ||
            player_ui_nk_reading_files(run->next_ui);
 }
 
@@ -13402,6 +13484,7 @@ static int player_shutdown(PlayerRun *run) {
     player_app_finish_content_import(app, false);
     content_import_discard_shutdown(app);
     destroy_disc_check_job(&run->disc_check_job);
+    destroy_build_disc_job(&run->build_disc_job);
     /* Closing waits for the measurement to end, and frees the reset question's folders. */
     if (run->storage.thread) {
         SDL_SetAtomicInt(&run->storage.cancel, 1);

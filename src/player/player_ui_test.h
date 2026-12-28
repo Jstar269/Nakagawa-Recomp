@@ -90,6 +90,7 @@ enum {
     PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED,
     PLAYER_UI_TEST_ACTION_PRESENT_FAILS,
     PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL,
+    PLAYER_UI_TEST_ACTION_RELEASE_BUILD_DISC,
     PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK,
     PLAYER_UI_TEST_ACTION_WAIT_COVER_ART,
     PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK,
@@ -283,6 +284,9 @@ void player_ui_test_report_post_build_validation(int status, const char *reason,
 void player_ui_test_report_post_build_transition(PlayerApp *app, const char *disc_id,
                                                  int current_index);
 void player_ui_test_hold_disc_check(void);
+/* NK_UI_TEST_BUILD_DISC_HOLD=1: the disc check before a build stays in its first read, as on a
+   drive that does not answer, until RELEASE_BUILD_DISC. Cancel does not end it. */
+void player_ui_test_hold_build_disc_check(void);
 /* Before each removal's thread starts: a release belongs to one removal. */
 void player_ui_test_begin_removal(void);
 /* NK_UI_TEST_REMOVE_HOLD_MS holds the worker for a time or until RELEASE_REMOVAL. Stop cancels either. */
@@ -484,6 +488,7 @@ static inline void player_ui_test_report_post_build_transition(PlayerApp *app,
     (void)app; (void)disc_id; (void)current_index;
 }
 static inline void player_ui_test_hold_disc_check(void) {}
+static inline void player_ui_test_hold_build_disc_check(void) {}
 static inline void player_ui_test_begin_removal(void) {}
 static inline void player_ui_test_hold_removal(SDL_AtomicInt *stop) { (void)stop; }
 static inline bool player_ui_test_answer_picker(SDL_DialogFileCallback callback,

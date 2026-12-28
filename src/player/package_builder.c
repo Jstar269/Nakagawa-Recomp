@@ -3992,6 +3992,22 @@ void package_builder_init_session(
     safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "idle");
 }
 
+void package_builder_begin_disc_check(PackageBuildSession *session) {
+    if (!session || package_builder_is_alive(session)) return;
+    session->is_building = true;
+    session->checking_disc = true;
+    session->current_stage = PACKAGE_BUILD_STAGE_PREFLIGHT;
+    safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "preflight");
+}
+
+void package_builder_end_disc_check(PackageBuildSession *session) {
+    if (!session || !session->checking_disc) return;
+    session->is_building = false;
+    session->checking_disc = false;
+    session->current_stage = PACKAGE_BUILD_STAGE_IDLE;
+    safe_str_copy(session->current_stage_name, sizeof(session->current_stage_name), "idle");
+}
+
 /* Appends line with its mark: sentence_at is where its sentence starts. A marked line whose
    sentence did not fit whole, or is empty, is kept unmarked. */
 static void add_marked_output_line(PackageBuildSession *session, const char *line,
@@ -5611,12 +5627,14 @@ void package_builder_cancel(PackageBuildSession *session) {
        result, including any final progress lines we have not read yet. */
     poll_build_exit(session);
     if (session->is_building) {
+        const bool had_child = !session->checking_disc;
+        session->checking_disc = false;
         /* Terminate waits a bounded time for the build to end (nk_platform.h), so a
            cancelled build is not still writing once its caller goes on or the player
            exits. The wait runs on the caller's thread, the UI thread for Cancel; a
            killed process normally ends in milliseconds. A build still running after
            it is reported, never hidden. */
-        nk_platform_terminate_process(&session->process);
+        if (had_child) nk_platform_terminate_process(&session->process);
         if (session->process.is_active) {
             fprintf(stderr, "[BUILD] Cancel: the build process had not ended after it was "
                             "stopped; it may still be writing\n");
@@ -5643,7 +5661,8 @@ void package_builder_cancel(PackageBuildSession *session) {
             safe_str_copy(session->current_message, sizeof(session->current_message),
                           "Build canceled.");
         }
-        package_builder_add_output_line(session, "[build] CANCEL: Process terminated by user");
+        if (had_child)
+            package_builder_add_output_line(session, "[build] CANCEL: Process terminated by user");
         /* A build that had already reported its failure still shows it: measured here
            too, as when it ends on its own. */
         if (session->is_failed) package_builder_measure_disk_at_failure(session);

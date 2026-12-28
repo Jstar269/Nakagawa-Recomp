@@ -2306,14 +2306,19 @@ static bool nk_manifest_json_escape(const char *source, char *out, size_t out_le
 
 static NkTitleManifestCancelFn s_manifest_cancel_check = NULL;
 static void *s_manifest_cancel_user = NULL;
-/* The inbox comparison's own stop, for its thread only: leaving the title page
- * stops that comparison and nothing else. */
+/* One worker's own stop, for its thread only: leaving the title page stops the inbox
+ * comparison, Cancel the disc check before a build, and nothing else. */
 static _Thread_local NkTitleManifestCancelFn s_thread_cancel_check = NULL;
 static _Thread_local void *s_thread_cancel_user = NULL;
 
 void nk_title_manifest_set_cancel_check(NkTitleManifestCancelFn cancelled, void *user) {
     s_manifest_cancel_check = cancelled;
     s_manifest_cancel_user = user;
+}
+
+void nk_title_manifest_set_thread_cancel_check(NkTitleManifestCancelFn cancelled, void *user) {
+    s_thread_cancel_check = cancelled;
+    s_thread_cancel_user = user;
 }
 
 static bool manifest_cancelled(void) {
@@ -2336,6 +2341,9 @@ static void media_memo_lock(void);
 static void media_memo_unlock(void);
 
 static uint64_t s_media_hash_count = 0;
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+void (*nk_title_manifest_test_media_read)(void) = NULL;
+#endif
 
 uint64_t nk_title_manifest_source_media_hash_count(void) {
     media_memo_lock();
@@ -2376,6 +2384,9 @@ static bool media_member_sha256(NkIsoReader *reader, const char *relative_path,
     while (offset < size) {
         uint32_t count = (uint64_t)size - offset < chunk_size
             ? (uint32_t)((uint64_t)size - offset) : chunk_size;
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        if (nk_title_manifest_test_media_read) nk_title_manifest_test_media_read();
+#endif
         int read_count = nk_iso_reader_read(reader, lba, offset, chunk, count);
         if (read_count != (int)count || (cancellable && manifest_cancelled())) {
             ok = false;
@@ -8783,6 +8794,24 @@ static JsonNode *package_read_package_json(const char *user_data_root, const cha
     return package;
 }
 
+/* The identity of a package that records the source media it was built from, else NULL. */
+static const JsonNode *package_recorded_media_identity(const JsonNode *package) {
+    char error[320] = "";
+    const JsonNode *identity = obj_get(package, "title_input_identity");
+    const JsonNode *media = obj_get(identity, "source_media");
+    return package_validate_title_input_identity(identity, error, sizeof(error)) &&
+           media && media->type == JSON_OBJECT ? identity : NULL;
+}
+
+bool nk_title_manifest_aot_package_records_disc(const char *user_data_root, const char *disc_id,
+                                                const char *enhancement_package_id) {
+    JsonNode *package = package_read_package_json(user_data_root, disc_id, enhancement_package_id);
+    if (!package) return false;
+    bool recorded = package_recorded_media_identity(package) != NULL;
+    json_free(package);
+    return recorded;
+}
+
 bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const char *disc_id,
                                                const char *enhancement_package_id,
                                                const char *iso_path, bool *matches) {
@@ -8792,10 +8821,8 @@ bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const
     if (!iso_path || !*iso_path) return false;
     JsonNode *package = package_read_package_json(user_data_root, disc_id, enhancement_package_id);
     if (!package) return false;
-    const JsonNode *identity = obj_get(package, "title_input_identity");
-    const JsonNode *media = obj_get(identity, "source_media");
-    bool recorded = package_validate_title_input_identity(identity, error, sizeof(error)) &&
-                    media && media->type == JSON_OBJECT;
+    const JsonNode *identity = package_recorded_media_identity(package);
+    bool recorded = identity != NULL;
     if (recorded) {
         *matches = package_validate_live_source_media(iso_path, identity, NK_SOURCE_MEDIA_FULL,
                                                       error, sizeof(error));

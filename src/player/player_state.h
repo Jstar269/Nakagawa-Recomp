@@ -1533,8 +1533,10 @@ typedef struct {
     /* The image whose page queued it (#4923), as a hash of its iso_path: two images can
        share a disc ID and its package folder, and the build reads this one. A whole path
        would add 2 MB to a queue of NK_MAX_GAMES entries. 0, for Rebuild all and old
-       entries without an image, is the first card with the disc ID.
-       PLAYER_REBUILD_IMAGE_NO_CARD is no card's: Rebuild all found that the package says of
+       entries without an image, is the first card with the disc ID; when several share it, a
+       rebuild takes the image the package was built from, which the disc check at its turn
+       finds (PlayerBuildDiscCheck.choose).
+       PLAYER_REBUILD_IMAGE_NO_CARD is no card's: that check found that the package says of
        every image here that it was not built from it, so it is left alone, skipped as for a
        missing disc, and every card of the disc ID shows that note. */
     uint64_t image;
@@ -1625,6 +1627,52 @@ typedef struct {
     /* The line after a check that could not finish, until Hide; empty for none. */
     char note[96];
 } PlayerDiscCheckState;
+
+/* The disc check before a build (#6154). A game that has a package is built again only from an
+   image that holds the executable and modules the package records. They are hashed in full on a
+   worker main.c owns: the check is the first part of the build session
+   (PackageBuildSession.checking_disc), so Cancel, the queue's Pause and the refusal of a second
+   build are the build's own. */
+typedef struct {
+    uint64_t session_generation;    /* the session that waits for the answer; 0 for none */
+    bool taken;                     /* a worker has it */
+    bool from_queue;
+    /* Rebuild all: several images share the disc ID, and the check says which one the package
+       was built from. The session has no iso_path until then. */
+    bool choose;
+} PlayerBuildDiscCheck;
+
+typedef struct {
+    char iso_path[MAX_PATH_LEN];
+    char content_sha1[41];
+} PlayerBuildDiscImage;
+
+/* What the worker needs, so that it never reads the app. */
+typedef struct {
+    uint64_t session_generation;
+    char root[NK_MAX_PATH];         /* the folder that holds packages/ */
+    char disc_id[MAX_DISC_ID_LEN];
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    bool choose;
+    int image_count;                /* one, unless choose */
+    PlayerBuildDiscImage *images;   /* player_build_disc_request_free */
+} PlayerBuildDiscRequest;
+
+typedef enum {
+    PLAYER_BUILD_DISC_CANCELLED = 0,
+    PLAYER_BUILD_DISC_MATCHES,      /* iso_path was read whole and is the package's */
+    PLAYER_BUILD_DISC_DIFFERS,      /* no image that is there is the package's */
+    PLAYER_BUILD_DISC_GONE,         /* the package is from an image whose file is gone: iso_path */
+    PLAYER_BUILD_DISC_UNRECORDED    /* the package records no disc: there is nothing to compare */
+} PlayerBuildDiscResult;
+
+/* The answer names the session, the package and the image it is about. */
+typedef struct {
+    uint64_t session_generation;
+    char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    char iso_path[MAX_PATH_LEN];
+    PlayerBuildDiscResult result;
+} PlayerBuildDiscAnswer;
 
 /* Also forward-declared by ui/player_ui_nk.h; C99 allows one typedef of a name. */
 #ifndef NK_PLAYER_APP_TYPEDEF
@@ -2401,6 +2449,7 @@ struct PlayerApp {
     /* Games built by an older Nakagawa, and the Rebuild all queue. */
     PlayerOutdatedState outdated;
     PlayerRebuildQueue rebuild_queue;
+    PlayerBuildDiscCheck build_disc_check;
     /* Games just added, in the order their setup ended, until their package check says whether
        they need a build (Settings > Build games when added, #4009). */
     PlayerGameIdentity added_games[MAX_LIBRARY_GAMES];
@@ -5105,8 +5154,25 @@ bool player_app_asking_remove_fonts(const PlayerApp *app);
 void player_app_answer_remove_fonts(PlayerApp *app, bool remove);
 void player_app_refresh_font_status(PlayerApp *app);
 
-/* Package build actions */
+/* Package build actions. A game with a package is built only once its disc was checked: true
+   then says that the check waits for its worker (build_session.checking_disc). */
 bool player_app_start_package_build(PlayerApp *app, int game_index);
+/* The disc check before a build (PlayerBuildDiscCheck), for the worker's owner. take: the check
+   that waits for a worker, once; false when none does. read: on the worker, all of the reading;
+   `cancelled` stops it between 1 MiB reads. waits: whether that session still wants an answer;
+   its worker is cancelled when not. finish: an answer for the session, package and image that
+   wait starts that build, or says why it does not; any other one starts nothing, and is false.
+   run does the three in turn, for a caller with no window to keep drawing. */
+bool player_app_build_disc_check_take(PlayerApp *app, PlayerBuildDiscRequest *out);
+void player_build_disc_request_free(PlayerBuildDiscRequest *request);
+void player_build_disc_read(const PlayerBuildDiscRequest *request,
+                            bool (*cancelled)(void *user), void *user,
+                            PlayerBuildDiscAnswer *out);
+bool player_app_build_disc_check_waits(const PlayerApp *app, uint64_t session_generation);
+bool player_app_build_disc_check_finish(PlayerApp *app, const PlayerBuildDiscAnswer *answer);
+void player_app_build_disc_check_run(PlayerApp *app);
+/* The disc of this game is checked for a build now. */
+bool player_app_build_checks_disc(const PlayerApp *app, const GameRecord *game);
 /* Rebuild an existing package when validation marks it incompatible, or when an
    older Nakagawa built it. Uses the same prerequisite consent and
    package-builder transaction as a new build. */
@@ -5218,9 +5284,11 @@ bool player_app_rebuild_all(PlayerApp *app);
 bool player_app_rebuild_has_others(const PlayerApp *app, const char *disc_id);
 /* Queues every old package of one game, built from the disc image at iso_path: the page's own
    card, since another card can share the disc ID (#5911). NULL for both: every game in Rebuild
-   all, each package once and from the image it was built from when the package says which. */
+   all, each package once and from the image it was built from when the package says which
+   (found at its turn, on the disc check's worker). */
 bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id, const char *iso_path);
-/* Edit one visible package by queue index. Zero removes it, -1/+1 moves it. */
+/* Edit one visible package by queue index. Zero removes it, -1/+1 moves it. The one that builds
+   is not edited; while its disc is still being checked it can be removed, which ends the check. */
 bool player_app_build_queue_edit(PlayerApp *app, int index, int direction);
 bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id);
 /* The title page's Add to queue: the game goes last in the build queue (a
