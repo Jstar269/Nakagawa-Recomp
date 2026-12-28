@@ -5049,6 +5049,13 @@ static int player_state_package_builder_child(int argc, char **argv) {
     }
 
     const char *mode = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE");
+    if (mode && (strcmp(mode, "idle") == 0 || strcmp(mode, "busy") == 0)) {
+        bool idle = false;
+        for (int i = 4; i < argc; i++)
+            if (strcmp(argv[i], "--idle-player") == 0) idle = true;
+        assert(idle == (strcmp(mode, "idle") == 0));
+        mode = "reuse";
+    }
     if (mode && strcmp(mode, "success") == 0) {
         const char *title_id = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_TITLE_ID");
         const char *source_media = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_SOURCE_MEDIA");
@@ -13584,6 +13591,35 @@ static void test_queue_case_old_notes_go(const char *root) {
          "PASS");
 }
 
+/* #4265: only an idle player offers the first build more jobs. */
+static void test_idle_player_build(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 3);
+    char path[NK_MAX_PATH];
+    write_tree_file(root, "locks/build-package-TEST00099.lock", "");
+    snprintf(path, sizeof(path), "%s/locks/build-package-TEST00099.lock", root);
+    NkFileLock other;
+    assert(nk_platform_file_lock_acquire(&other, path, 0u));
+    for (int i = 0; i < 3; ++i)
+        assert(player_app_build_queue_add(app, queue_case_game(app, i)));
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "busy");
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    queue_case_finish_build(app, true);
+    nk_platform_file_lock_release(&other);
+    app->is_game_running = true;
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 1));
+    queue_case_finish_build(app, true);
+    app->is_game_running = false;
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "idle");
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 2));
+    queue_case_finish_build(app, true);
+    assert(app->settings.build_speed == PACKAGE_BUILD_SPEED_BALANCED);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    queue_case_end(app);
+}
+
 /* The whole queue waited while its next game was played. It goes on with the one behind it,
    comes back when the game ends, and starts and writes nothing while only that game is left. */
 static void test_queue_case_next_game_is_played(const char *root) {
@@ -14101,6 +14137,7 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_build_during_check(root);
     test_queue_case_not_built_twice(root);
     test_queue_case_old_notes_go(root);
+    test_idle_player_build(root);
     test_queue_case_next_game_is_played(root);
     test_queue_case_tools_try_again(root);
     test_queue_case_tools_question_in_setup(root);

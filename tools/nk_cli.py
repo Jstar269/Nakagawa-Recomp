@@ -3309,13 +3309,15 @@ def lower_build_priority() -> bool:
         return False
 
 
-def build_speed_log_line(speed: str, override: str | None) -> str:
+def build_speed_log_line(speed: str, override: str | None, *, first_build: bool = False) -> str:
     """The build log's line naming the build speed, and NK_PACKAGE_JOBS when it overrides."""
     what = {
         "background": "at most 2 jobs, below normal priority",
         "balanced": "jobs sized to the free memory and the CPUs, at most 8",
         "fastest": "a job for every logical CPU the free memory allows",
     }[speed]
+    if first_build:
+        what = f"first build with the player idle, {what}"
     line = f"BUILD_SPEED: {speed} ({what})"
     if override is not None and override.strip():
         line += (f"; {_PACKAGE_JOBS_ENV}={override.strip()} overrides its job count "
@@ -4546,6 +4548,17 @@ def _raise_planner_disk_full(completed: subprocess.CompletedProcess[str]) -> Non
         raise PackageDiskFullError(last_line, status=completed.returncode)
 
 
+def _first_host_package(packages: Path, disc_id: str) -> bool:
+    """Check all variants after the cache check has restored any interrupted swap."""
+    try:
+        return not any(path.name.upper() == disc_id or path.name.upper().startswith(disc_id + "-")
+                       for path in packages.iterdir())
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def _package_codegen(st):
     """Plan the build command and, for a codegen stage, generate the AOT code."""
     (args, decision, entry_package, entry_root, reporter, stage_observer, target_dir, target_valid) = (
@@ -4583,8 +4596,14 @@ def _package_codegen(st):
     )
     _name_shared_build_root(build_environment, st.user_root)
     speed = getattr(args, "build_speed", None) or _BUILD_SPEED_DEFAULT
+    override = build_environment.get(_PACKAGE_JOBS_ENV)
+    first_build = (speed == "balanced" and getattr(args, "idle_player", False)
+                   and not (override or "").strip() and _package_target(args) == "host"
+                   and _first_host_package(target_dir.parent, st.disc_id))
+    if first_build:
+        speed = "fastest"
     build_environment[_BUILD_SPEED_ENV] = speed
-    reporter.log(build_speed_log_line(speed, build_environment.get(_PACKAGE_JOBS_ENV)))
+    reporter.log(build_speed_log_line(speed, override, first_build=first_build))
     command = _package_planner_command(st, build_dir)
     if reuse_source is not None:
         command.extend(("--reuse-aot-from", str(reuse_source)))
@@ -9158,6 +9177,7 @@ def main() -> int:
     p_build.add_argument("--no-shared-libraries", action="store_true",
                          help="compile the disc's system libraries for this game only, "
                               "without the shared library cache")
+    p_build.add_argument("--idle-player", action="store_true", help=argparse.SUPPRESS)
     p_build.add_argument("--build-speed", choices=_BUILD_SPEEDS, default=_BUILD_SPEED_DEFAULT,
                          help="background: at most 2 jobs at low priority; balanced (default): "
                               "jobs sized to the free memory and the CPUs, at most 8; fastest: "

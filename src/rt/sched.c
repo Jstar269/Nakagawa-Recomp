@@ -4876,23 +4876,25 @@ void sched_preempt_timer_start(void) {
  * time stays a function of the guest's work.
  *
  * One mutex guards the queue and every item's state. An item belongs to its submitter until
- * it is finished (after done) or abandoned (the submitter's thread ended while it waited):
- * an abandoned item is dropped by whoever comes last, the worker when it finishes the call or
- * the abandoning thread when the call had already finished. run and drop are called with the
- * mutex released; run never touches guest state, which only the scheduler's thread may. */
+ * it is finished or abandoned. The worker drops an abandoned item when it finishes or
+ * cancels the call. If that happened first, the submitter drops it on abandonment.
+ * Both callbacks run outside the mutex. Only the scheduler's thread may touch guest state. */
 struct SrHostWork {
     SrHostWorkFn run, drop;
     void *ctx;
-    int done, abandoned;
+    int done, abandoned, cancelled;
     uint64_t host_ns;   /* how long run took */
     struct SrHostWork *next;
 };
-static int s_host_work_state;   /* 0 not started, 1 running, -1 unavailable */
+/* An exit handler may stop the worker from another host thread. */
+static atomic_int_least32_t s_host_work_state;   /* 0 not started, 1 running, -1 unavailable or stopped */
 #ifdef SR_HLE_THREAD_SELFTEST
 static int s_host_work_test_force;   /* a fixture on a virtual clock asks for the worker anyway */
 #endif
 
 #if SCHED_HOST_SDL3
+static SDL_Thread *s_host_work_thread;   /* the handle and the id below belong to the mutex once it exists */
+static SDL_ThreadID s_host_work_id;
 static SDL_Mutex *s_host_work_mutex;
 static SDL_Condition *s_host_work_cond;
 static SrHostWork *s_host_work_head, *s_host_work_tail;
@@ -4901,7 +4903,8 @@ static int SDLCALL sched_host_work_main(void *unused) {
     (void)unused;
     sr_perf_exclude_thread();   /* the perf counters are the scheduler thread's alone */
     SDL_LockMutex(s_host_work_mutex);
-    for (;;) {
+    s_host_work_id = SDL_GetCurrentThreadID();
+    while (s_host_work_state >= 0 || s_host_work_head) {
         SrHostWork *w = s_host_work_head;
         if (!w) {
             SDL_WaitCondition(s_host_work_cond, s_host_work_mutex);
@@ -4909,13 +4912,18 @@ static int SDLCALL sched_host_work_main(void *unused) {
         }
         s_host_work_head = w->next;
         if (!s_host_work_head) s_host_work_tail = NULL;
-        SDL_UnlockMutex(s_host_work_mutex);
-        const uint64_t from = SDL_GetTicksNS();
-        w->run(w->ctx);
-        const uint64_t host_ns = SDL_GetTicksNS() - from;
-        SDL_LockMutex(s_host_work_mutex);
-        w->host_ns = host_ns;
-        w->done = 1;
+        if (s_host_work_state < 0) {
+            /* The GUI may still hold the item until gui_shutdown abandons it. */
+            w->cancelled = 1;
+        } else {
+            SDL_UnlockMutex(s_host_work_mutex);
+            const uint64_t from = SDL_GetTicksNS();
+            w->run(w->ctx);
+            const uint64_t host_ns = SDL_GetTicksNS() - from;
+            SDL_LockMutex(s_host_work_mutex);
+            w->host_ns = host_ns;
+            w->done = 1;
+        }
         if (w->abandoned) {
             SDL_UnlockMutex(s_host_work_mutex);
             if (w->drop) w->drop(w->ctx);
@@ -4923,6 +4931,7 @@ static int SDLCALL sched_host_work_main(void *unused) {
             SDL_LockMutex(s_host_work_mutex);
         }
     }
+    SDL_UnlockMutex(s_host_work_mutex);
     return 0;
 }
 
@@ -4942,8 +4951,13 @@ static int sched_host_work_start(void) {
         s_host_work_state = -1;
         return 0;
     }
-    SDL_DetachThread(thread);
+    s_host_work_thread = thread;
     s_host_work_state = 1;
+    if (atexit(sched_host_work_stop) != 0) {
+        fprintf(stderr, "sched: no exit handler for the host worker; using synchronous calls\n");
+        sched_host_work_stop();
+        return 0;
+    }
     return 1;
 }
 #else
@@ -4957,6 +4971,34 @@ static int sched_host_work_start(void) {
     return 0;
 }
 #endif
+
+/* Stop before SDL_Quit. Only the call already taken off the queue may finish.
+ * Keep the mutex for submitters that abandon their items during teardown.
+ * One caller joins the thread and the others wait for it, so each returns only once the worker
+ * has ended. A call on the worker itself closes the queue and returns: it cannot join itself. */
+void sched_host_work_stop(void) {
+#if SCHED_HOST_SDL3
+    static int joining;
+    if (!s_host_work_state || !s_host_work_mutex) return;
+    SDL_LockMutex(s_host_work_mutex);
+    s_host_work_state = -1;
+    SDL_BroadcastCondition(s_host_work_cond);
+    if (s_host_work_id != SDL_GetCurrentThreadID()) {
+        while (joining) SDL_WaitCondition(s_host_work_cond, s_host_work_mutex);
+        if (s_host_work_thread) {
+            joining = 1;
+            SDL_UnlockMutex(s_host_work_mutex);
+            SDL_WaitThread(s_host_work_thread, NULL);
+            SDL_LockMutex(s_host_work_mutex);
+            s_host_work_thread = NULL;
+            s_host_work_id = 0;   /* the host may give the id to another thread */
+            joining = 0;
+            SDL_BroadcastCondition(s_host_work_cond);
+        }
+    }
+    SDL_UnlockMutex(s_host_work_mutex);
+#endif
+}
 
 int sched_host_work_usable(void) {
     pace_setup();
@@ -4977,6 +5019,11 @@ SrHostWork *sched_host_work_submit(SrHostWorkFn run, SrHostWorkFn drop, void *ct
     w->drop = drop;
     w->ctx = ctx;
     SDL_LockMutex(s_host_work_mutex);
+    if (s_host_work_state < 0) {
+        SDL_UnlockMutex(s_host_work_mutex);
+        free(w);
+        return NULL;
+    }
     if (s_host_work_tail) s_host_work_tail->next = w;
     else s_host_work_head = w;
     s_host_work_tail = w;
@@ -5014,12 +5061,12 @@ void sched_host_work_abandon(SrHostWork *w) {
 #if SCHED_HOST_SDL3
     SDL_LockMutex(s_host_work_mutex);
 #endif
-    const int done = w->done;
+    const int release = w->done || w->cancelled;
     w->abandoned = 1;
 #if SCHED_HOST_SDL3
     SDL_UnlockMutex(s_host_work_mutex);
 #endif
-    if (!done) return;   /* the worker drops it when the call returns */
+    if (!release) return;   /* the worker still owns the call */
     if (w->drop) w->drop(w->ctx);
     free(w);
 }

@@ -62424,6 +62424,53 @@ static void test_at3_largest_sample_count_5432(void) {
     }
 }
 
+extern void sr_hle_test_atrac_first_frame_note_reset(void);
+static void test_at3_first_frame_note_3703(void) {
+    static const struct { uint32_t delay; int samples, notes; const char *what; } rows[] = {
+        {1798u, 181, 0, "#3703: delay 1798 follows the rule between measured delays"},
+        {1854u, 125, 0, "#3703: delay 1854 follows the rule between measured delays"},
+        {1978u, 1, 0, "#3703: delay 1978 was measured"},
+        {3072u, 955, 0, "#3703: delay 3072 was measured"},
+        {3073u, 954, 1, "#3703: delay 3073 still reports ATRAC3_NOT_MEASURED"},
+    };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    char log[4096];
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        const uint32_t size = tk_build_at3(rows[r].delay, 12000u);
+        uint32_t end = 0u;
+        /* An earlier track may have printed the one-time note. */
+        sr_hle_test_atrac_first_frame_note_reset();
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const uint32_t id = tk_open(size);
+        const int samples = id < 8u ? tk_decode(id, &end) : -1;
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(capturing && samples == rows[r].samples && !end &&
+                   count_occurrences(log, "ATRAC3_NOT_MEASURED") == rows[r].notes, rows[r].what);
+        tk_close(id);
+    }
+
+    /* A 4-byte fact chunk has no delay word. The parser refuses it before the first decode. */
+    const uint32_t size = tk_build_at3(0u, 12000u) - 4u;
+    uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+    memmove(f + 64u, f + 68u, size - 64u);
+    fixture_wr32(f + 4u, size - 8u);
+    fixture_wr32(f + 56u, 4u);
+    sr_hle_test_atrac_first_frame_note_reset();
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t id = tk_open(size);
+    const uint32_t again = tk_open(size);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(capturing && id == ATRAC_ERROR_UNKNOWN_FORMAT && again == ATRAC_ERROR_UNKNOWN_FORMAT &&
+               count_occurrences(log, "ATRAC3_NOT_MEASURED") == 1,
+           "#3703: a 4-byte fact chunk is refused twice with one unmeasured note");
+    tk_close(id);
+    tk_close(again);
+}
+
 /* Where the sound starts: a 12-byte fact chunk, a start in frame 2 or later, and an ATRAC3+ stream's
  * first frame, which is decoded after frame 0. */
 static void test_atrac_start_rules_5685(void) {
@@ -63224,9 +63271,8 @@ extern void sr_hle_test_atrac_refusals_reset(void);
  * MEASURED on a PSP-3000 (2026-10-24; tests/fixtures/psp_oracle/README.md
  * `at3-decode`): an AT3 stream whose 8-byte fact chunk carries delay 2048 is
  * refused by sceAtracSetData with 0x80630008, and the sceAtracDecodeData that
- * follows returns 0x80630010. Only delay 2048 is measured; 1024 and below are
- * accepted, and no threshold in between is known, so 2047 stays accepted. The
- * synthetic fixture is the #1096 AT3 frame; no game data. */
+ * follows returns 0x80630010. The #3703 sweep below showed why: the samples
+ * overrun the data. A fitting track at the same delay is accepted. */
 static void test_at3_set_data_delay_2048_1096(void) {
     enum {
         TRACK = 0x08002000u,
@@ -63270,8 +63316,8 @@ static void test_at3_set_data_delay_2048_1096(void) {
      * fit its data frames x 1024, with no upper delay bound; one sample over is refused with
      * 0x80630008 and leaves no data. Each row is one measured track: SetData's result, and for an
      * accepted track the next-sample count before the first decode and the per-call counts of up
-     * to five sceAtracDecodeData calls (the frames are silent, so which samples are output is not
-     * measured). The probe's header is plain stereo: the PSP refused the joint-stereo 304-byte
+     * to five sceAtracDecodeData calls on silent frames. PSP-AT3-003 measured which samples came
+     * out with sound on 2026-12-23. The PSP refused the joint-stereo 304-byte
      * header td1096_build_at3_frames writes. After each call but the last,
      * sceAtracGetNextDecodePosition is the samples returned so far; after the end it and
      * sceAtracDecodeData answer 0x80630024 (#3776). After a refusal the queries answer 0x80630010. */
@@ -102869,6 +102915,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac3plus_loop_after_end_5685();
     test_atrac3plus_data_overrun_5432();
     test_at3_largest_sample_count_5432();
+    test_at3_first_frame_note_3703();
     test_atrac_start_rules_5685();
     test_atrac3plus_queries_5685();
     test_atrac_queries_without_track_3703();

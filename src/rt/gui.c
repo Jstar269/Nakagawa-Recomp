@@ -95,7 +95,7 @@ enum {
     PRESENT_CAP_SCANOUT = -2
 };
 
-/* gui-present-selftest compiles this file alone. It exercises the host present pacing below
+/* gui-present-selftest exercises the host present pacing below, the run recorder
  * and, with the SDL3 presenter, the input and quit hand-off after Ace Mode's held present
  * (gui_ace_vblank): the events that present reads must reach the game's input state before
  * its controller sample, and a closed window must request quit. That hand-off and the input
@@ -505,7 +505,7 @@ static bool gui_pause_render_scale_saved(void) {
 }
 #endif
 
-/* Output slots sit on a host-time grid one period apart, its phase set by the first present.
+/* Outside a recording, output slots sit on a host-time grid phased by the first present.
  * A submission takes the slot nearest to it, so one that arrives up to half a period before
  * the next slot is still presented. Guest VBLANKs reach the host with scheduling jitter: with
  * a floor rule (present only once the slot has started), every flip that came a little ahead
@@ -513,6 +513,17 @@ static bool gui_pause_render_scale_saved(void) {
  * still advances one period per present, so the long-run rate never exceeds the cap, and a
  * second submission inside the same slot is dropped. */
 static int present_slot_due_at(uint64_t now) {
+    /* A recording writes one picture per guest VBLANK. Consecutive VBLANKs can reach
+     * the host in the same time slot, which would turn the second picture into a repeat. */
+    if (sr_videorec_active()) {
+        static int have_slot;
+        static uint32_t last_vcount;
+        uint32_t vcount = sr_display_vcount();
+        if (have_slot && last_vcount == vcount) return 0;
+        last_vcount = vcount;
+        have_slot = 1;
+        return 1;
+    }
     uint64_t period = present_period_ns();
     if (!period) return 1;
 
@@ -620,6 +631,11 @@ static AcePresentKind s_ace_present_kind;
 static AceShow s_ace_show_pending;     /* what the show pass showed, until its present ends */
 static uint64_t s_ace_between_serial;  /* the in-between it showed, for its measurement */
 static AceMotionQueue s_ace_motion_queue;
+#ifdef SR_GUI_PRESENT_SELFTEST
+/* The fake renderer counts keeps without submitting pixels to the recorder. */
+static void selftest_frame_keep(void);
+#define sr_videorec_frame_keep selftest_frame_keep
+#endif
 /* Software keys are part of a real picture. The next upload reuses its
  * map, so keep a copy with the frame that smooth motion holds. */
 static const OskHitMap *s_ace_held_keyboard, *s_ace_recorded_keyboard;
@@ -5191,7 +5207,7 @@ uint64_t ace_smooth_between_serial(const AceBetween *s) { (void)s; return s_stub
 const AceSmoothAux *ace_hud_take(VkImage src) { (void)src; return NULL; }
 void ace_hud_stats(AceSmoothAuxStats *out) { (void)out; }
 uint64_t sdl3vk_present_completed(void) { return s_stub_smooth.completed; }
-void sr_videorec_frame_keep(void) { if (s_busy) s_busy->keeps++; }
+static void selftest_frame_keep(void) { if (s_busy) s_busy->keeps++; }
 
 /* A record read before the presenter saw its submission finish may be torn: that fails the test.
  * One the ring no longer holds is refused, as ace_smooth.c refuses it. */
@@ -6727,6 +6743,56 @@ static void selftest_dialog_env(const char *name, const char *value) {
 #endif
 }
 
+static uint32_t s_selftest_vcount;
+uint32_t sr_display_vcount(void) { return s_selftest_vcount; }
+
+#ifdef SR_VIDEOREC_SELFTEST
+/* Two NEXTFRAME flips reach the presenter only 1 ms apart on the host (#6109).
+ * As in sr_vblank_tick, offer each picture before writing its VBLANK. */
+static void selftest_recording_slots(const char *exe) {
+    char dir[900], path[940];
+    int n = snprintf(dir, sizeof dir, "%s.recording", exe);
+    assert(n > 0 && (size_t)n < sizeof dir);
+    selftest_dialog_env("SR_VIDEOREC_DIR", dir);
+    selftest_dialog_env("SR_VIDEOREC_CODEC", "raw");
+    selftest_dialog_env("SR_VIDEOREC_START", NULL);
+    selftest_dialog_env("SR_DETERMINISTIC_CLOCK", "1");
+    assert(sr_videorec_test_start_from_env());
+    selftest_reset_slots(NULL);
+    const uint32_t pictures[] = { 0x00112233u, 0x00445566u };
+    for (uint32_t i = 0; i < 2; i++) {
+        s_selftest_vcount = i;
+        sr_videorec_guest_flip();
+        if (present_slot_due_at(SELFTEST_T0_NS + i * SELFTEST_MS_NS))
+            sr_videorec_frame(&pictures[i], 1, 1, 4, SR_CAP_ORDER_BGRX);
+        sr_videorec_vblank(i, i * SR_DISPLAY_PERIOD_US);
+    }
+    /* Host time alone cannot open another slot for the same VCOUNT. */
+    int duplicate = present_slot_due_at(SELFTEST_T0_NS + 2u * PSP_SCANOUT_PERIOD_NS);
+    assert(sr_videorec_finish());
+    SrVideoRecStats stats;
+    sr_videorec_test_stats(&stats);
+    assert(stats.frames == 2 && stats.new_frames == 2 && stats.repeat_frames == 0);
+    assert(stats.first_vcount == 0 && stats.guest_flips == 2 && !duplicate);
+    snprintf(path, sizeof path, "%s/video.bgr0", dir);
+    FILE *f = fopen(path, "rb");
+    uint32_t written[2];
+    assert(f && fread(written, sizeof written, 1, f) == 1);
+    assert(fclose(f) == 0 && memcmp(written, pictures, sizeof pictures) == 0);
+    selftest_dialog_env("SR_VIDEOREC_DIR", NULL);
+    selftest_dialog_env("SR_VIDEOREC_CODEC", NULL);
+    selftest_dialog_env("SR_DETERMINISTIC_CLOCK", NULL);
+    sr_videorec_test_reset();
+    /* With recording off, the same two submissions still share a host slot. */
+    assert(present_slot_due_at(SELFTEST_T0_NS));
+    assert(!present_slot_due_at(SELFTEST_T0_NS + SELFTEST_MS_NS));
+    selftest_reset_slots(NULL);
+}
+#else
+/* The Lite pause-menu harness links no recorder. */
+int sr_videorec_active(void) { return 0; }
+#endif
+
 static int s_stub_msg_active;
 static int s_stub_list_active;
 static unsigned s_stub_dialog_draw_fails;
@@ -7663,6 +7729,9 @@ int main(int argc, char **argv) {
         return 0;
     }
     selftest_auto_load_host_poll_veto();
+#endif
+#ifdef SR_VIDEOREC_SELFTEST
+    selftest_recording_slots(argv[0]);
 #endif
     s_present_cap = present_cap_from_value(NULL);
     assert(PSP_SCANOUT_PERIOD_NS == 16683333ull);

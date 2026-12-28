@@ -100,8 +100,9 @@ static int driver_stop_requested(void) {
 static void driver_run_teardown(void) {
     ge_thread_gate(GE_THREAD_WAIT_END);
     /* Before the window goes. gui_shutdown quits only SDL's subsystems. No SDL_Quit may ever run
-     * before this call: after one, SDL_WaitThread returns at once and the thread would live on. */
+     * before these calls: after one, SDL_WaitThread returns at once and the threads would live on. */
     sched_preempt_timer_stop();
+    sched_host_work_stop();
     sr_perf_shutdown();
     gui_shutdown();
     sr_trace_close();

@@ -3110,6 +3110,10 @@ continuing where its last buffer ended, as the PSP plays it. Frame *k* and audio
 `k * 44100 * 1001 / 60000` are the same guest instant, so picture and sound cannot drift apart. The
 recorder writes no guest memory.
 
+While recording, the presenter takes the first flip or changed scanout of each guest VBLANK.
+The host frame cap (`SR_FPS_CAP`) does not drop a picture just because two VBLANKs reach the
+host close together. Without a recording the cap still follows host time.
+
 A recording needs `SR_DETERMINISTIC_CLOCK=1`. Reading the picture back, copying it and writing it to
 the encoder take host time on the thread that runs the guest. On the default paced clock that time
 would make the guest skip VBLANKs that a run without the recording keeps, so the recorder refuses to

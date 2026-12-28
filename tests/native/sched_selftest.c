@@ -2784,6 +2784,7 @@ static void test_long_sleep_needs_the_granted_priority(void) {
  * the thread's loop end at once. */
 static void test_paced_host_threads_ask_for_high_priority(void) {
     const int saved_pace = s_pace_on;
+    const int handlers = g_exit_handlers;
     s_pace_on = 0;
     sched_preempt_timer_start();
     expect(SDL_GetAtomicInt(&g_prio_high_calls) == 0 && s_preempt_timer_mode == SCHED_PREEMPT_TIMER_OFF,
@@ -2800,7 +2801,7 @@ static void test_paced_host_threads_ask_for_high_priority(void) {
            "the scheduler's own thread asks for high priority");
     expect(g_prio_first_thread != g_prio_second_thread,
            "the preemption timer's thread asks for itself");
-    expect(g_exit_handlers == 1 && g_exit_handler == sched_preempt_timer_stop,
+    expect(g_exit_handlers == handlers + 1 && g_exit_handler == sched_preempt_timer_stop,
            "a started timer registers its own end with atexit");
     SDL_LockMutex(s_preempt_timer_mutex);
     s_preempt_timer_at_ns = SDL_GetTicksNS() + 60000000000ull;   /* a minute away */
@@ -4703,8 +4704,16 @@ typedef struct {
     SDL_ThreadID thread;
 } HostWorkProbe;
 
+static SDL_TLSID g_worker_tls;
+static SDL_AtomicInt g_workers_ended;
+static void SDLCALL host_worker_ended(void *unused) {
+    (void)unused;
+    SDL_AddAtomicInt(&g_workers_ended, 1);
+}
+
 static void host_work_probe_run(void *ctx) {
     HostWorkProbe *p = (HostWorkProbe *)ctx;
+    (void)SDL_SetTLS(&g_worker_tls, &g_workers_ended, host_worker_ended);
     p->thread = SDL_GetCurrentThreadID();
     SDL_SetAtomicInt(&p->running, 1);
     if (p->gate) SDL_WaitSemaphore(p->gate);
@@ -4727,6 +4736,7 @@ static int host_work_probe_reaches(SDL_AtomicInt *value, int want) {
 
 static void test_host_work_runs_off_the_scheduler_thread(void) {
     reset_sched();
+    const int handlers = g_exit_handlers;
     begin_clock_fixture(0, 0u);
     s_host_ns_fn = NULL;
     expect(!sched_host_work_usable(),
@@ -4776,6 +4786,110 @@ static void test_host_work_runs_off_the_scheduler_thread(void) {
     expect(SDL_GetAtomicInt(&late.dropped) == 1 && SDL_GetAtomicInt(&late.ran) == 1,
            "host work: an item abandoned after its call returned is dropped at once, once");
     SDL_DestroySemaphore(blocked.gate);
+
+    expect(g_exit_handlers == handlers + 1 && g_exit_handler == sched_host_work_stop,
+           "host work: a started worker registers its stop once");
+    sched_host_work_stop();
+    expect(SDL_GetAtomicInt(&g_workers_ended) == 1, "host work: stop joins an idle worker");
+}
+
+/* Hold the first call until stop has closed the queue. A timeout fails the test even if the
+ * worker eventually ends. The TLS destructor records thread exit, after the call returns. */
+static void host_work_wait_for_stop(void *ctx) {
+    HostWorkProbe *p = (HostWorkProbe *)ctx;
+    (void)SDL_SetTLS(&g_worker_tls, &g_workers_ended, host_worker_ended);
+    SDL_SetAtomicInt(&p->running, 1);
+    const uint64_t give_up = SDL_GetTicksNS() + 5000000000ull;
+    while (s_host_work_state >= 0 && SDL_GetTicksNS() < give_up) SDL_Delay(1);
+    if (s_host_work_state < 0) SDL_AddAtomicInt(&p->ran, 1);
+    SDL_SetAtomicInt(&p->running, 0);
+}
+
+/* #6079: losing the join returns before the TLS destructor. Draining the queue runs a
+ * second call. Freeing every queued item leaves the GUI with a dangling handle. */
+static void test_host_work_stop_with_pending_calls(void) {
+    if (SDL_GetAtomicInt(&g_workers_ended) != 1) return;   /* the idle stop above failed */
+    SDL_DestroyCondition(s_host_work_cond);
+    SDL_DestroyMutex(s_host_work_mutex);
+    s_host_work_state = 0;   /* a fresh worker for this case */
+    static HostWorkProbe active, queued, orphan;
+    SrHostWork *first = sched_host_work_submit(host_work_wait_for_stop, host_work_probe_drop, &active);
+    expect(first && host_work_probe_reaches(&active.running, 1), "host work: first call is in progress");
+    SrHostWork *next = sched_host_work_submit(host_work_probe_run, host_work_probe_drop, &queued);
+    SrHostWork *last = sched_host_work_submit(host_work_probe_run, host_work_probe_drop, &orphan);
+    expect(next && last, "host work: two calls queued behind it");
+    sched_host_work_abandon(last);
+    sched_host_work_stop();
+    expect(SDL_GetAtomicInt(&g_workers_ended) == 2, "host work: the worker ended before stop returned");
+    if (SDL_GetAtomicInt(&g_workers_ended) != 2) return;   /* the worker may still use first */
+    expect(SDL_GetAtomicInt(&active.ran) == 1 && sched_host_work_done(first),
+           "host work: the call in progress finished during stop");
+    (void)sched_host_work_finish(first);
+    expect(!SDL_GetAtomicInt(&orphan.ran) && SDL_GetAtomicInt(&orphan.dropped) == 1,
+           "host work: stop dropped abandoned work without running it");
+    expect(!SDL_GetAtomicInt(&queued.ran) && !SDL_GetAtomicInt(&queued.dropped) && !sched_host_work_done(next),
+           "host work: a cancelled item still belongs to its submitter and has no result");
+    sched_host_work_abandon(next);
+    sched_host_work_stop();
+    expect(SDL_GetAtomicInt(&queued.dropped) == 1 && SDL_GetAtomicInt(&g_workers_ended) == 2,
+           "host work: late abandon drops once and another stop does nothing");
+    expect(!sched_host_work_submit(host_work_probe_run, NULL, &queued),
+           "host work: a stopped worker takes no more calls");
+}
+
+static void host_work_stop_from_the_worker(void *ctx) {
+    sched_host_work_stop();
+    host_work_probe_run(ctx);   /* says it is running only once that stop has returned, then waits at the gate */
+}
+
+typedef struct {
+    SDL_AtomicInt entered, returned, early;   /* early: stop returned while the worker still ran */
+    int ended_before;
+} HostWorkStopper;
+
+static int SDLCALL host_work_stopper(void *ctx) {
+    HostWorkStopper *s = (HostWorkStopper *)ctx;
+    SDL_AddAtomicInt(&s->entered, 1);
+    sched_host_work_stop();
+    if (SDL_GetAtomicInt(&g_workers_ended) == s->ended_before) SDL_AddAtomicInt(&s->early, 1);
+    SDL_AddAtomicInt(&s->returned, 1);
+    return 0;
+}
+
+/* #6079: stop called on the worker itself, then by two other threads at once while the worker's
+ * call still waits. The worker cannot join itself, only one caller may join it, and neither may
+ * return before it has ended.
+ * MUTANT: the worker's own stop joins and forgets the handle -- the callers return early.
+ * MUTANT: both callers join the same handle -- one may never return, and the wait below ends. */
+static void test_host_work_stop_from_the_worker_and_two_callers(void) {
+    const int ended = SDL_GetAtomicInt(&g_workers_ended);
+    if (ended != 2) return;   /* an earlier stop failed */
+    SDL_DestroyCondition(s_host_work_cond);
+    SDL_DestroyMutex(s_host_work_mutex);
+    s_host_work_state = 0;   /* a fresh worker for this case */
+    static HostWorkProbe busy;
+    static HostWorkStopper stoppers;
+    stoppers.ended_before = ended;
+    busy.gate = SDL_CreateSemaphore(0);
+    SrHostWork *work = sched_host_work_submit(host_work_stop_from_the_worker, NULL, &busy);
+    expect(busy.gate && work && host_work_probe_reaches(&busy.running, 1),
+           "host work: stop on the worker itself returns");
+    SDL_Thread *callers[2];
+    for (int i = 0; i < 2; ++i) callers[i] = SDL_CreateThread(host_work_stopper, "stopper", &stoppers);
+    expect(callers[0] && callers[1] && host_work_probe_reaches(&stoppers.entered, 2),
+           "host work: two threads call stop");
+    SDL_Delay(50);   /* time for a wrong stop to return while the worker still waits */
+    expect(!SDL_GetAtomicInt(&stoppers.returned), "host work: no caller returns while the worker still runs");
+    SDL_SignalSemaphore(busy.gate);
+    const int both = host_work_probe_reaches(&stoppers.returned, 2);
+    expect(both, "host work: both callers return once the worker has ended");
+    expect(!SDL_GetAtomicInt(&stoppers.early) && SDL_GetAtomicInt(&g_workers_ended) == ended + 1,
+           "host work: the worker ended once, before either caller returned");
+    if (!both) return;   /* a caller may still use the stopped worker */
+    for (int i = 0; i < 2; ++i) SDL_WaitThread(callers[i], NULL);
+    expect(sched_host_work_done(work), "host work: the call that asked for the stop finished");
+    (void)sched_host_work_finish(work);
+    SDL_DestroySemaphore(busy.gate);
 }
 
 static void test_paced_vtime_is_host_anchored(void) {
@@ -10500,6 +10614,8 @@ int main(int argc, char **argv) {
     test_idle_wait_runs_a_wait_that_came_due();
     test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank();
     test_host_work_runs_off_the_scheduler_thread();
+    test_host_work_stop_with_pending_calls();
+    test_host_work_stop_from_the_worker_and_two_callers();
     test_paced_vblank_has_one_authority();
     test_busy_guest_observes_every_display_period();
     test_masked_window_keeps_the_enabled_backlog();

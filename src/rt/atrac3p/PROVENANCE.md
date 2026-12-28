@@ -365,19 +365,21 @@ contract:
   `setdata.expected` has for no bytes at all (a shorter one gets that code from
   the calls that take an ID, and `0x80630006` from those that give one); a whole file without a data chunk is refused with
   `0x80630006`, which it has for zeroed data. No PSP run covers the three.
-  `NOT_MEASURED`: the MOut calls, which share the check, and 4-byte and
-  12-byte `fact` chunks, which are not checked. Counting a partial last frame
+  `NOT_MEASURED`: the MOut calls, which share the check, and the fit rule for
+  4-byte and 12-byte `fact` chunks. Counting a partial last frame
   (the data bytes rounded up to frames) stays `INFERRED`, because those tracks
   held whole frames. The HLE matches every call of the sweep's fitting tracks
   from 1387 to 3072, with the end flag, the position between the calls and
-  `0x80630024` after the end (#3776). Which decoded samples the calls carry is
-  not measured (the frames are silent). Delays `1798 .. 1854` (the length
-  rule is applied) and a 12-byte `fact` chunk (the full decoder frame is
-  kept) stay `NOT_MEASURED`, and the HLE reports `ATRAC3_NOT_MEASURED` once.
-  A sweep with sound (PSP-AT3-003, 2026-12-23, #3703) measured which frames
-  are heard. Its frame numbers are relative; the comment above
-  `atrac_decoder_delay()` places them in the file. A 12-byte `fact` chunk
-  whose two offsets are equal follows the pspautotests `sas` record.
+  `0x80630024` after the end (#3776).
+- PSP-AT3-003 (2026-12-23, #3703) measured which samples the calls returned
+  on whole ATRAC3 tracks with sound at delays up to 3072. The comment above
+  `atrac_decoder_delay()` maps the probe's relative frame numbers to the file.
+  The rule for delays `1798 .. 1854` is `INFERRED` between the measurements at
+  1797 and 1855. A game's own use was not measured. Above 3072 the HLE applies
+  the same length rule and reports `ATRAC3_NOT_MEASURED` once. The same note
+  covers a refused 4-byte ATRAC3 `fact` chunk and a 12-byte chunk with unequal
+  offsets, which keeps the full decoder frame. Equal offsets follow the
+  pspautotests `sas` record.
 
 ## Licensing notes
 

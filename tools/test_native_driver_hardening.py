@@ -163,9 +163,10 @@ static int g_loadexec_boot_refused = 0;
 /* The run's ordered teardown (driver.c): how often each ran, and whether the presenter was
  * shut down when the trace closed. */
 static int g_gui_shutdown_calls = 0;
-/* The scheduler's timer thread ended (sched.c), and whether it had when the presenter shut down. */
+/* Both scheduler threads must end before the presenter shuts down. */
 static int g_timer_stop_calls = 0;
-static int g_timer_stopped_at_gui_shutdown = 0;
+static int g_worker_stop_calls = 0;
+static int g_threads_stopped_at_gui_shutdown = 0;
 static int g_trace_close_calls = 0;
 
 uint32_t g_sr_debug = 0;
@@ -283,7 +284,10 @@ void gui_pause_leave(void) {{}}
 /* No window to quit and no GE capture to finish (gui.c, ge.c): nothing stops a scheduler run. */
 int gui_stop_requested(void) {{ return 0; }}
 int gui_quit_requested(void) {{ return 0; }}
-void gui_shutdown(void) {{ g_gui_shutdown_calls++; g_timer_stopped_at_gui_shutdown = g_timer_stop_calls; }}
+void gui_shutdown(void) {{
+    g_gui_shutdown_calls++;
+    g_threads_stopped_at_gui_shutdown = g_timer_stop_calls == 1 && g_worker_stop_calls == 1;
+}}
 int ge_capture_exit_due(void) {{ return 0; }}
 int g_ge_thread_busy;
 void ge_thread_gate_slow(GeThreadWait why) {{ (void)why; }}
@@ -328,6 +332,7 @@ int sched_clock_deterministic(void) {{ return 0; }}
 /* The scheduler thread's priority raise (sched.c) happens here. */
 void sched_preempt_timer_start(void) {{ g_audio_init_calls_at_timer_start = g_audio_init_calls; }}
 void sched_preempt_timer_stop(void) {{ g_timer_stop_calls++; }}
+void sched_host_work_stop(void) {{ g_worker_stop_calls++; }}
 /* sceKernelLoadExec restart seam (driver.c --sched loop). Unless a mode arms a restart, take
  * reports none and the loop ends, and the rest refuse instead of pretending a replacement
  * program booted. An armed restart boots the same synthetic entry again, with no arguments. */
@@ -819,8 +824,8 @@ int main(int argc, char **argv) {{
                     g_gui_shutdown_calls, g_trace_close_calls);
             return 129;
         }}
-        if (g_timer_stopped_at_gui_shutdown != 1) {{
-            fprintf(stderr, "the scheduler's timer thread still ran when the presenter shut down\\n");
+        if (!g_threads_stopped_at_gui_shutdown) {{
+            fprintf(stderr, "a scheduler thread still ran when the presenter shut down\\n");
             return 137;
         }}
         return result;
