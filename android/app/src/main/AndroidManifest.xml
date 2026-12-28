@@ -111,6 +111,26 @@
             android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
             android:preferMinimalPostProcessing="true" />
 
+        <!-- The same activity for a handheld held one way up (TitleActivity.entry, #6103): Android
+             turns the screen to this entry's orientation before the game's process exists. The
+             launcher starts one of the three, the same one each time on a device. -->
+        <activity
+            android:name=".TitleActivity$Landscape"
+            android:process=":title"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="landscape"
+            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
+            android:preferMinimalPostProcessing="true" />
+        <activity
+            android:name=".TitleActivity$ReverseLandscape"
+            android:process=":title"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="reverseLandscape"
+            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
+            android:preferMinimalPostProcessing="true" />
+
         <!-- Keeps a package build going while the screen is off (BuildService, #5103). In the
              main process, whose child the build is. -->
         <service

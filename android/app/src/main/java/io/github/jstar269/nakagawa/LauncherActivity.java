@@ -1191,7 +1191,8 @@ public class LauncherActivity extends SDLActivity {
                                      String logPath, int launch) {
         LauncherActivity launcher = sCurrent;
         if (launcher == null) return false;
-        Intent intent = new Intent(launcher, TitleActivity.class);
+        Intent intent = new Intent(launcher,
+                TitleActivity.entry(NakagawaHost.deviceLandscape(launcher)));
         intent.putExtra(TitleActivity.EXTRA_LIBRARY, library);
         intent.putExtra(TitleActivity.EXTRA_ARGS, args);
         intent.putExtra(TitleActivity.EXTRA_ENV, env);

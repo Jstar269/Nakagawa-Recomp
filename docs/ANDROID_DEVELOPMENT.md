@@ -1164,7 +1164,9 @@ needs route B.
   check that the pad stays below it. Tap Cross, Pause and Resume after each change.
   A handheld with its own buttons and a home screen fixed
   to landscape keeps one rotation, its home screen's (`HANDHELD_LANDSCAPE` in the log: 0 or 8, or
-  -1 on other devices, which follow the user's setting, #5470).
+  -1 on other devices, which follow the user's setting, #5470). Its games start in that rotation
+  too, with no turn in between (#6103): start one twenty times with the device held so that its
+  sensor reads the other way round.
 - **Background and return.** Press Home while the demo runs, wait ten seconds, and switch back;
   then do it once more. Before the presenter replaced a lost surface, the demo in the emulator
   kept running unseen and did not draw again after returning. With that change (the Lifecycle

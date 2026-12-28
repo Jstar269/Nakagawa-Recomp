@@ -219,12 +219,10 @@ final class NakagawaHost {
     }
 
     /**
-     * Asks for the handheld's own landscape and returns true, or returns false where the activity
-     * follows the user's rotation setting, including portrait. Decided once per process so a controller
-     * connected or removed later never turns the screen. Each activity calls it before SDL starts
-     * and again in place of SDL's own request, which would let the sensor turn the window.
+     * This device's {@link #handheldLandscape(int[], boolean, boolean, int)}. Decided once in each
+     * process, so a controller connected or removed later never turns the screen.
      */
-    static synchronized boolean holdHandheldLandscape(Activity activity) {
+    static synchronized int deviceLandscape(Activity activity) {
         if (sHandheldLandscape == null) {
             PackageManager packages = activity.getPackageManager();
             sHandheldLandscape = handheldLandscape(systemHomes(packages), hasGamepad(),
@@ -232,8 +230,18 @@ final class NakagawaHost {
                     Resources.getSystem().getConfiguration().smallestScreenWidthDp);
             Log.i(TAG, "HANDHELD_LANDSCAPE " + sHandheldLandscape);
         }
-        if (sHandheldLandscape == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) return false;
-        activity.setRequestedOrientation(sHandheldLandscape);
+        return sHandheldLandscape;
+    }
+
+    /**
+     * Asks for the handheld's own landscape and returns true, or returns false where the activity
+     * follows the user's rotation setting, including portrait. Each activity calls it before SDL
+     * starts and again in place of SDL's own request, which would let the sensor turn the window.
+     */
+    static boolean holdHandheldLandscape(Activity activity) {
+        int landscape = deviceLandscape(activity);
+        if (landscape == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) return false;
+        activity.setRequestedOrientation(landscape);
         return true;
     }
 

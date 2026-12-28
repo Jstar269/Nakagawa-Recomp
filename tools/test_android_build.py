@@ -10907,7 +10907,8 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
                  "    private static final int LARGE_SCREEN_DP = 600;\n"
                  "    private static Integer sHandheldLandscape;\n"
                  + "".join(_java_method(host, name) for name in (
-                     "    static int handheldLandscape(", "    static synchronized boolean holdHandheldLandscape(",
+                     "    static int handheldLandscape(", "    static synchronized int deviceLandscape(",
+                     "    static boolean holdHandheldLandscape(",
                      "    private static int[] systemHomes(", "    private static boolean hasGamepad()"))
                  + _HANDHELD_LANDSCAPE_PROBE)
         self.assertIn("    private static final int LARGE_SCREEN_DP = 600;", host)
@@ -10931,9 +10932,50 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
         self.assertIn("if (!NakagawaHost.holdHandheldLandscape(this)) "
                       "super.setOrientationBis(w, h, resizable, hint);", launcher)
 
+    def test_a_game_starts_in_the_direction_its_device_is_held_in(self) -> None:
+        """#6103: Android turns the screen to the manifest entry's orientation before the game's
+        process exists, so a handheld needs an entry that names its one landscape: with the
+        sensor's, the picture could start upside down. The launcher picks the entry, compiled and
+        run with the host JDK, and the manifest says the matching orientation for each."""
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            self.skipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        assert java
+        title = (self.JAVA / "TitleActivity.java").read_text(encoding="utf-8")
+        probe = ("class ActivityInfo { static final int SCREEN_ORIENTATION_LANDSCAPE = 0,"
+                 " SCREEN_ORIENTATION_REVERSE_LANDSCAPE = 8; }\nclass TitleActivity {\n"
+                 + _java_method(title, "    public static final class Landscape extends TitleActivity ")
+                 + _java_method(title, "    public static final class ReverseLandscape extends TitleActivity ")
+                 + _java_method(title, "    static Class<? extends TitleActivity> entry(")
+                 + "    public static void main(String[] args) {\n        for (String value : args) {\n"
+                 "            System.out.println(entry(Integer.parseInt(value)).getName());\n        }\n    }\n}\n")
+        with tempfile.TemporaryDirectory(prefix="title-entry-") as directory:
+            source = Path(directory) / "TitleActivity.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
+            entries = subprocess.run([java, "-cp", directory, "TitleActivity", "0", "8", "-1"], check=True,
+                                     capture_output=True, text=True, timeout=60).stdout.split()
+        manifest = ET.parse(ANDROID / "app/src/main/AndroidManifest.xml").getroot()
+        declared = {str(activity.get(ANDROID_NS + "name")): dict(activity.attrib)
+                    for activity in manifest.iter("activity")}
+        self.assertEqual([declared["." + name][ANDROID_NS + "screenOrientation"] for name in entries],
+                         ["landscape", "reverseLandscape", "fullUser"])
+        # Otherwise each entry is the same activity: its process, one instance, private, and the
+        # changes it handles without a restart.
+        differs = (ANDROID_NS + "name", ANDROID_NS + "screenOrientation")
+        same = [{key: value for key, value in declared["." + name].items() if key not in differs}
+                for name in entries]
+        self.assertEqual(same[0], same[2])
+        self.assertEqual(same[1], same[2])
+        launcher = (self.JAVA / "LauncherActivity.java").read_text(encoding="utf-8")
+        start = _java_method(launcher, "    public static boolean startTitle(")
+        self.assertIn("TitleActivity.entry(NakagawaHost.deviceLandscape(launcher))", start)
+
     def test_the_decision_is_made_once_from_the_systems_home_screens(self) -> None:
         host = (self.JAVA / "NakagawaHost.java").read_text(encoding="utf-8")
-        hold = _java_method(host, "    static synchronized boolean holdHandheldLandscape(")
+        hold = _java_method(host, "    static synchronized int deviceLandscape(")
         self.assertEqual(host.count("sHandheldLandscape = "), 1)
         self.assertLess(hold.index("if (sHandheldLandscape == null) {"), hold.index("sHandheldLandscape = "))
         homes = _java_method(host, "    private static int[] systemHomes(")
