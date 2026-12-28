@@ -12,10 +12,12 @@
 
 **[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0) · [Your first game](docs/FIRST_GAME.md) · [How it works](#how-it-works) · [Which games work](docs/COMPATIBILITY.md) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
 
-[![Latest release: v0.1.0](docs/images/badges/release.svg)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
-[![CI](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml)
-[![License: GPL-3.0-or-later](docs/images/badges/license.svg)](LICENSE)
-[![Platform: Windows 11 · Linux and Android (Experimental)](docs/images/badges/platform.svg)](docs/SETUP.md)
+[![Latest release](https://img.shields.io/github/v/release/Jstar269/Nakagawa-Recomp?style=flat&label=release&labelColor=1c2430&color=2f6fdb)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
+[![Downloads](https://img.shields.io/github/downloads/Jstar269/Nakagawa-Recomp/total?style=flat&label=downloads&labelColor=1c2430&color=2f6fdb)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
+[![Stars on GitHub](https://img.shields.io/github/stars/Jstar269/Nakagawa-Recomp?style=flat&label=stars&labelColor=1c2430&color=2f6fdb)](https://github.com/Jstar269/Nakagawa-Recomp/stargazers)
+[![Tests on main](https://img.shields.io/github/actions/workflow/status/Jstar269/Nakagawa-Recomp/ci.yml?branch=main&style=flat&label=tests&labelColor=1c2430)](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2f6fdb?style=flat&labelColor=1c2430)](LICENSE)
+[![Platform: Windows 11 · Linux and Android (Experimental)](https://img.shields.io/badge/platform-Windows%2011%20%C2%B7%20Linux%20and%20Android%20%28Experimental%29-2f6fdb?style=flat&labelColor=1c2430)](docs/SETUP.md)
 
 <img src="docs/media/readme-four-games-960.png" width="100%" alt="Four PSP games running in Nakagawa Recomp: Hot Shots Tennis, God of War: Chains of Olympus, LittleBigPlanet and Guilty Gear XX Accent Core Plus">
 

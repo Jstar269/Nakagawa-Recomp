@@ -165,7 +165,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `hle_registry_meta.py` | Curated classification metadata for the HLE registration manifest. |
 | `gen_nidnames.py` | Generate the NID name header from the tracked NID corpus. |
 | `gen_ui_assets.py` | Embed the vendored Kenney prompt glyphs and UI sounds (`third_party/kenney/`) in `src/ui/nk_ui_assets.c`; `--check` reports a stale file. |
-| `gen_badges.py` | Draw the README's own badges, `docs/images/badges/*.svg`, from the release notes, the release manifest, `docs/PLATFORMS.md` and the recorded hst-decomp figure; `--check` reports a stale one, `--refresh-hst-decomp` reads that figure again over the network. |
+| `gen_badges.py` | Update the current README row and redraw the SVGs. We keep our drawings because shields.io can be slow or down. Use `--row local` to show them with GitHub CI and `--row live` to restore Shields. `--check` works offline. `--refresh-hst-decomp` fetches the latest figure. |
 | `gen_credits_table.py` | Write the launcher's Love All credits table, `src/player/ui/love_all_credits.c`, from `CREDITS.md`; `--check` reports a stale file. |
 | `nid_name_proof.py` | Independently verify and classify the entries of the generated NID name header. |
 | `nidseq.py` | Extract a trace's import sequence and verify it against an oracle trace. |
