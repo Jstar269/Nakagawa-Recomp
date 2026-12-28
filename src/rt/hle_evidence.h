@@ -14,18 +14,16 @@
 #include <stdint.h>
 
 #ifndef SR_EVIDENCE_NO_NIDS
-#define SR_HLE_UNVERIFIED_NID_COUNT 20u
+#define SR_HLE_UNVERIFIED_NID_COUNT 17u
 /* Sorted ascending for binary search. */
-static const uint32_t sr_hle_unverified_nids[20] = {
+static const uint32_t sr_hle_unverified_nids[17] = {
     0x0c116e1bu,
     0x0ed48fe2u,
     0x1575d64bu,
     0x46f186c3u,
-    0x4aa9ead6u,
     0x64d4540eu,
     0x71040d5cu,
     0x732b042au,
-    0x7497ea85u,
     0x7cff8cf3u,
     0x8218b4ddu,
     0x8ab81558u,
@@ -36,7 +34,6 @@ static const uint32_t sr_hle_unverified_nids[20] = {
     0xb9848a74u,
     0xcc393e48u,
     0xd1f59fdbu,
-    0xf6107f00u,
 };
 #endif
 

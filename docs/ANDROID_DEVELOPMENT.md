@@ -161,6 +161,23 @@ at install time. The player still asks you to approve each server. The relay use
 native sockets, so it needs no exception to Android's [cleartext policy](https://developer.android.com/reference/android/security/NetworkSecurityPolicy).
 The manifest keeps `usesCleartextTraffic="false"` for components that enforce it.
 
+**Manual check on a device** ([#4957](https://github.com/Jstar269/Nakagawa-Recomp/issues/4957)).
+This uses a public relay. Both players must agree to send the [data listed on the card](ONLINE_FEATURES.md#online-play)
+over an unencrypted connection.
+
+1. Start a fresh [Android log capture](#what-to-report). On the Android device and a second installation
+   with a different console ID, leave **Local play** off. Open **Settings > Online and developer > Online play**.
+   Check that the card names `socom.cc` on both, then choose **TURN ON**.
+   Android needs only the install-time `INTERNET` permission for this public server.
+2. Start the same version of an ad hoc game on both, with cheats and 60 FPS game logic off. Create a room
+   in the game on one and join it on the other. Check that both screens show the other player and that
+   each player's actions appear on the other screen during play.
+3. Look under `nakagawa-title` for `HLE: online ad hoc stack active`. This shows the game entered the
+   network code. Note any login failure, timeout or lobby disconnect. Quit and turn **Online play** off on both.
+4. Record the model, Android version, launcher and package commits, game, server and observations in #4957.
+   Mark **PASS** only with the log line and play in both directions, **BLOCKED** if the peer, relay or
+   log is unavailable, or **FAIL** with the first failed step. Keep raw logs, names and console IDs private.
+
 ## Prerequisites
 
 Command-line tools from the Android SDK are enough; Android Studio is not needed. The versions
@@ -494,12 +511,21 @@ What keeps the two builds equal:
   (`NK_PLAYER_BUILD_EPOCH` in `CMakeLists.txt`). A build outside a Git checkout with no
   `SOURCE_DATE_EPOCH` has no build date, and its `libmain.so` differs from a checkout's.
 
-Measured on Windows 11 with the versions under [Prerequisites](#prerequisites) and the JDK of
-Android Studio, from two clones at different paths sharing one Gradle cache: the two APKs were
-identical. Not yet measured: builds on two machines, on Linux (F-Droid builds on Debian), with
-another JDK, or with `nk.demos`, `nk.titles`
-or `nk.toolchain`. Compare unsigned APKs: signing adds the signature to the file, so a signed APK
-never equals an unsigned build.
+On Debian 13, two clean clones of v0.1.0 (`0034d3ef5af5c8a0e4ab32487b6939005c21a34c`) built the
+unsigned arm64-v8a APK one after the other with separate Gradle user homes and `--no-build-cache`.
+Both used OpenJDK 21.0.13, Gradle 9.9.4, Android Gradle plugin 9.5.3, Kotlin 2.5.0, Android command-line
+tools 23.0, platform `android-37.2` revision 2, build-tools 37.0.0, platform-tools 37.0.3, NDK
+30.0.16248370, CMake 4.1.2, Git 2.56.1, GNU Make 4.4.1 and Python 3.12.14.
+`package_repro_check.py` reported `IDENTICAL` and `sha256sum` confirmed both hashes.
+
+| Clone relative to `/tmp` | Unsigned APK SHA-256 |
+| --- | --- |
+| `a/nakagawa` | `ba4ccfac40d8262197ea25159a0710cb9c38a07ca053bf2468830cfc03b0427d` |
+| `longer-name/b/nakagawa` | `ba4ccfac40d8262197ea25159a0710cb9c38a07ca053bf2468830cfc03b0427d` |
+
+An earlier Windows 11 check with Android Studio's JDK and a shared Gradle cache also produced two
+identical APKs. Builds across machines or JDKs and builds with `nk.demos`, `nk.titles` or
+`nk.toolchain` remain untested. Compare unsigned APKs because signing changes the file.
 
 ### A title library from the package route
 
@@ -562,7 +588,8 @@ was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its conten
 says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
 cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
 folders are still the export. A title manifest allows a guest module name of up to 128 characters, but the exported
-file at most 64: the build names such a module before it compiles. This route is Experimental, like the rest of the Android build route; the picker round
+file at most 64. An Android export stops before the build and names the module with `ANDROID_MODULE_NAME_TOO_LONG`.
+This route is Experimental, like the rest of the Android build route; the picker round
 trip on a device is unverified until a device result is recorded here.
 
 The file is read as untrusted input. All integers are little-endian.

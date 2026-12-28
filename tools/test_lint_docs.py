@@ -267,6 +267,21 @@ class TestDocFreshnessLinter(unittest.TestCase):
             lint_docs.relocate_doc_links(badge, "source"),
             "[![Platform: A (Experimental)](source/docs/a.svg)](source/docs/B.md) ![C (d)](source/docs/c.svg)")
 
+    def test_parentheses_in_a_badge_do_not_hide_its_link(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            doc = root / "README.md"
+            remote = 'https://example.org/a.svg "Release (beta)"'
+            for image, staged in ((remote, remote), ("a(v2).svg", "source/a(v2).svg"),
+                                  ("<a (v2).svg> (title)", "<source/a (v2).svg> (title)")):
+                with self.subTest(image=image):
+                    badge = f"[![A]({image})](missing(v2).md)"
+                    doc.write_text(badge, encoding="utf-8")
+                    errors = lint_doc_links_and_topology(doc, root)
+                    self.assertTrue(any(error.endswith("target: missing(v2).md") for error in errors), errors)
+                    self.assertEqual(lint_docs.relocate_doc_links(badge, "source"),
+                                     f"[![A]({staged})](source/missing(v2).md)")
+
     def test_a_link_differing_only_in_letter_case_is_rejected(self) -> None:
         """Failing-before on a case-insensitive file system: docs/setup.md found docs/SETUP.md."""
         with tempfile.TemporaryDirectory() as temp_dir:

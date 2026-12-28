@@ -168,7 +168,8 @@ it; the phase-1 disc route then runs unchanged.
   allocation in `pgd_open`. The DNAS table, `sceDrmBBMacFinal2`, `bbmac_getkey` and block decryption
   are unchanged from the pin above. LOCAL DELTA: require the game's key, check both header MACs before
   parsing the descriptor, bound padded ciphertext to the ISO member and read one block at a time.
-  Console-bound types return `CONTEXT_REQUIRED`. The ioctl reports every setup failure, a failed MAC
+  For DRM type 2, disc PGD and PSP-EDAT use the type-2 MAC and cipher above with the user's own
+  Fuse ID (#5126). Without it they return `CONTEXT_REQUIRED`. The ioctl reports every setup failure, a failed MAC
   included, as `0x80510204`; the named boundary line keeps the cause. This mapping is
   PPSSPP-derived, not PSP-measured.
 - PSP-EDAT data ([#5124](https://github.com/Jstar269/nakagawa-recomp/issues/5124)), 2026-12-19,

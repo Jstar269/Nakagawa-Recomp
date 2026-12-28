@@ -330,20 +330,28 @@ int main(int argc, char **argv) {
             s0.vfpuCtrl[3] = rng() & 0x3Fu;     /* VFPU_CC */
             for (int i = 4; i < 16; i++) s0.vfpuCtrl[i] = rng();
 
-            /* vcrsp/vqmul and vrot have hardware-quirky prefix interactions that neither
-             * side models (the game never prefixes them) — fuzz those identity-prefix only */
+            /* Keep the mixed matrix encodings at identity here. The alias sweep also tries
+             * pending prefixes and checks refusals for the unrecorded widths and overlaps. */
             uint32_t sub3 = (w >> 23) & 7;
-            if (top == 0x3c && (sub3 == 5 || (sub3 == 7 && ((w >> 21) & 0x1F) == 29))) {
+            const uint32_t which = (w >> 16) & 0xF;
+            const int constant_matrix = sub3 == 7 && ((w >> 21) & 0x1F) == 28 &&
+                                        (which == 3u || which == 6u || which == 7u);
+            if (top == 0x3c && sub3 != 0 && !constant_matrix) {
                 s0.vfpuCtrl[0] = 0xe4; s0.vfpuCtrl[1] = 0xe4; s0.vfpuCtrl[2] = 0;
             }
-            /* vrndi is defined only under identity prefixes (issue #326): both sides refuse
-             * a pending prefix and stop the run, so fuzz it identity-prefix only, with RCX
-             * (controls 8-15) left random. */
-            if (top == 0x34 && ((w >> 16) & 0x3FFu) == 0x21u) {
-                s0.vfpuCtrl[0] = 0xe4; s0.vfpuCtrl[1] = 0xe4; s0.vfpuCtrl[2] = 0;
-            }
-            /* The PSP-VFPU-FORMS-001 forms (vh2f, vuc2i, vrndf1/vrndf2, vsocp, vwbn) are
-             * likewise defined only under identity prefixes (issue #326). */
+            /* A swizzle outside an unpack or a pair pack replays an earlier prefix-unit
+             * word. Keep constant selectors and all other prefix bits random. */
+            const uint32_t width_bits = w & 0x8080u, form = w >> 16;
+            unsigned lanes = 0;
+            if (form == 0xd03bu || (form == 0xd03au && width_bits < 0x8000u))  /* vs2i, vus2i */
+                lanes = width_bits ? 2u : 1u;
+            if ((form == 0xd03eu || form == 0xd03fu) && width_bits < 0x8000u)  /* vi2us, vi2s */
+                lanes = 2u;
+            for (unsigned i = 0; i < lanes; i++)
+                if (!(s0.vfpuCtrl[0] & (0x1000u << i)))
+                    s0.vfpuCtrl[0] &= ~((4u - lanes) << (2 * i));
+            /* Leave the less common encodings at identity in this corpus. The native
+             * prefix tests exercise their recorded cells and random-unit controls. */
             if (top == 0x34) {
                 const uint32_t jump = (w >> 21) & 0x1Fu, sel = (w >> 16) & 0x1Fu;
                 if (jump >= 24u || (jump == 1u && (sel == 2u || sel == 3u || sel == 19u || sel == 24u)) ||

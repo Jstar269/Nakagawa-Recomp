@@ -1604,8 +1604,12 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                      info->name, info->textures,
                      info->textures == 1u ? NK_UI_STR(ADAPTER_TEXPACK_TEXTURE)
                                           : NK_UI_STR(ADAPTER_TEXPACK_TEXTURES));
-            snprintf(player->texpack_sentence, sizeof(player->texpack_sentence),
-                     NK_UI_STR(ADAPTER_TEXPACK_IN_USE));
+            if (info->missing > 1u)
+                snprintf(player->texpack_sentence, sizeof(player->texpack_sentence),
+                         NK_UI_STR(ADAPTER_TEXPACK_MISSING), info->missing);
+            else
+                snprintf(player->texpack_sentence, sizeof(player->texpack_sentence), "%s",
+                         info->missing ? NK_UI_STR(ADAPTER_TEXPACK_MISSING_ONE) : NK_UI_STR(ADAPTER_TEXPACK_IN_USE));
         } else {
             snprintf(player->texpack_value, sizeof(player->texpack_value), "%s",
                      NK_UI_STR(ADAPTER_TEXPACK_REFUSED));
@@ -1726,6 +1730,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                 title >= 0 ? player_settings_title_render_scale(settings, app->games[title].disc_id, NULL)
                            : player_settings_enhanced_render_scale(settings));
         }
+        if (player_display_part_sentence(app, p)) row->sentence = player_display_part_sentence(app, p);
         if (model->enhanced_on) {
             const char *unavailable =
                 player_enhanced_part_unavailable_label(p, row->on, smooth_on);
@@ -1780,13 +1785,14 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             used += snprintf(line + used, sizeof(line) - (size_t)used, "|render_scale=%s",
                              model->render_scale_value);
         }
-        /* Supersampling's sentence, which warns at a render scale of 3x or 4x. */
+        /* The sentences that change with the run: Supersampling's, which warns at a render scale of
+           3x or 4x, and those of the two parts a display or driver may not have. */
         for (int p = 0; p < (int)model->enhanced_row_count; p++) {
-            if (model->enhanced_rows[p].part == PLAYER_PART_SSAA && used > 0 &&
-                (size_t)used < sizeof(line)) {
-                used += snprintf(line + used, sizeof(line) - (size_t)used,
-                                 "|ssaa_sentence=%s", model->enhanced_rows[p].sentence);
-                break;
+            const int part = model->enhanced_rows[p].part;
+            if ((part == PLAYER_PART_SSAA || part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR) &&
+                used > 0 && (size_t)used < sizeof(line)) {
+                used += snprintf(line + used, sizeof(line) - (size_t)used, "|%s_sentence=%s",
+                                 player_enhanced_part(part)->key, model->enhanced_rows[p].sentence);
             }
         }
         /* Each switch this game's own package does not have, with the reason its row shows. */
@@ -2401,6 +2407,12 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     if (model.page == PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT) {
         const PlayerReportState *report = &app->report;
         model.report_step = (PlayerUiReportStep)report->phase;
+        model.report_game = report->game.title_name[0] ? report->game.title_name
+                          : report->game.disc_id[0] ? report->game.disc_id : NULL;
+        if (app->report_next_waiting) {
+            model.report_next_game = app->report_next.title_name[0] ? app->report_next.title_name
+                                                                    : app->report_next.disc_id;
+        }
         model.report_command = report->command;
         model.report_message = report->message;
         snprintf(player->report_path, sizeof(player->report_path), "%s", report->path);
@@ -2423,6 +2435,14 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                 reported_more = more;
                 printf("[PLAYER_UI_TEST] next_ui_report_more lines=%zu total=%zu more=%zu\n",
                        model.report_line_count, model.report_file_total, more);
+                fflush(stdout);
+            }
+            /* The game the page names, on every new step of its report. */
+            static int reported_step = -1;
+            if ((int)model.report_step != reported_step) {
+                reported_step = (int)model.report_step;
+                printf("[PLAYER_UI_TEST] next_ui_report_game step=%d game=%s\n", reported_step,
+                       model.report_game ? model.report_game : "none");
                 fflush(stdout);
             }
         }
@@ -6130,8 +6150,12 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
             } else {
                 snprintf(part, sizeof(part), "%s", info->name);
             }
-            /* Lower case, but for a "2D": the Smart 2D filter reads "smart 2D filter". */
+            /* Lower case, but for a "2D" and "HDR": the Smart 2D filter reads "smart 2D filter". */
             for (char *c = part; *c; c++) {
+                if (strncmp(c, "HDR", 3u) == 0) {
+                    c += 2;
+                    continue;
+                }
                 if (*c == 'D' && c > part && c[-1] >= '0' && c[-1] <= '9') continue;
                 *c = (char)tolower((unsigned char)*c);
             }

@@ -97,6 +97,7 @@ enum {
     PLAYER_UI_TEST_ACTION_KEY_DOWN_TO,
     PLAYER_UI_TEST_ACTION_ANDROID_BUILD_FAILS,
     PLAYER_UI_TEST_ACTION_VPAD,
+    PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL,
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -271,7 +272,7 @@ void player_ui_test_report_post_build_validation(int status, const char *reason,
 void player_ui_test_report_post_build_transition(PlayerApp *app, const char *disc_id,
                                                  int current_index);
 void player_ui_test_hold_disc_check(void);
-/* The removal worker waits NK_UI_TEST_REMOVE_HOLD_MS before it starts, or until stop is set. */
+/* NK_UI_TEST_REMOVE_HOLD_MS holds the worker for a time or until RELEASE_REMOVAL. Stop cancels either. */
 void player_ui_test_hold_removal(SDL_AtomicInt *stop);
 /* The host file picker, answered by the script's PICK_FILE=<path> the way SDL answers it: the
    callback runs on a thread of its own, as SDL's dialog thread calls it on Windows. False, and

@@ -243,6 +243,7 @@ static SDL_AtomicInt s_ui_test_start_frames;
    waits for, and whether that wait ran out. */
 static SDL_AtomicInt s_ui_test_disc_check_frames;
 static SDL_AtomicInt s_ui_test_disc_check_unseen;
+static SDL_AtomicInt s_ui_test_removal_released;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -588,6 +589,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     }
     if (strcmp(token, "CLOSE") == 0) {
         event->type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+        return 1;
+    }
+    if (strcmp(token, "RELEASE_REMOVAL") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL;
         return 1;
     }
     /* WAIT_MS=<ms>: at least that long, and until the launcher's work that started by itself has
@@ -2339,6 +2345,9 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
         snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
                  "Sign in to connect.");
     }
+    /* One line of a session's event file, as if a game had just written it. */
+    const char *event_line = getenv("NK_UI_TEST_SESSION_EVENT");
+    if (t->mode && event_line) player_app_consume_render_path_line(app, event_line);
     const char *tools = getenv("NK_UI_TEST_TOOLS");
     if (t->mode && tools && strcmp(tools, "progress-after-library") != 0 &&
         player_app_prereq_begin(app, 0, false, true) &&
@@ -3184,7 +3193,10 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 *running = false;
             }
         } else if (scripted_event.type == SDL_EVENT_USER &&
-            scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MS) {
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL) {
+            SDL_SetAtomicInt(&s_ui_test_removal_released, 1);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MS) {
             t->wait_deadline = ui_test_now + scripted_event.user.windowID;
             t->waiting_for_time = true;
             t->waiting_for_time_only = scripted_event.user.timestamp != 0;
@@ -4048,8 +4060,11 @@ void player_ui_test_hold_disc_check(void) {
 void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
     const char *hold = getenv("NK_UI_TEST_REMOVE_HOLD_MS");
     if (!hold || !hold[0]) return;
+    const bool scripted = strcmp(hold, "until-release") == 0;
     const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(stop)) SDL_Delay(1u);
+    while (!SDL_GetAtomicInt(stop) &&
+           (scripted ? !SDL_GetAtomicInt(&s_ui_test_removal_released) : SDL_GetTicks() < end))
+        SDL_Delay(1u);
 }
 
 /* NK_UI_TEST_SCREENSHOT_DELAY_MS waits before --screenshot draws its frame, so a test can

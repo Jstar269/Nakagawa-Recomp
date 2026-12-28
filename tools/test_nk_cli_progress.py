@@ -1844,8 +1844,10 @@ class NkCliProgressTests(unittest.TestCase):
                                                                            encoding="ascii")
 
             def probe(**variables: str) -> tuple[bool, bool]:
+                # -nostdinc still searches header folders supplied through the environment.
                 environ = {name: value for name, value in os.environ.items()
-                           if name not in {"VULKAN_SDK", "LDFLAGS", "CFLAGS", "LIBS", *_OUTER_MAKE}}
+                           if name not in {"VULKAN_SDK", "LDFLAGS", "CFLAGS", "LIBS",
+                                           "CPATH", "C_INCLUDE_PATH", *_OUTER_MAKE}}
                 environ.update({"LIBS": "-lSDL3 -lvulkan_nk_4053 -lm"}, **variables)
                 found: tuple[bool, bool] = nk_doctor_checks.linux_vulkan_gaps(environ)
                 return found

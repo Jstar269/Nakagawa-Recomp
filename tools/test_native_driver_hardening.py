@@ -140,6 +140,7 @@ static uint32_t g_module_start_argp = 0;
 static char g_module_start_arg[128];
 static int g_direct_stack_below_args = 0;
 static uint32_t g_host_entry_ra = 0;
+static uint32_t g_host_entry_fcr31 = 0;
 /* The host audio opens (sr_audio_init below), and how many had happened when the guest's
  * first instruction ran, by either boot: the scheduler's or the direct entry's; when the
  * scheduler thread was raised (sched_preempt_timer_start); and at the latest sched_run, of
@@ -149,6 +150,8 @@ static int g_audio_init_calls_at_guest_start = -1;
 static int g_audio_init_calls_at_timer_start = -1;
 static int g_audio_init_calls_at_last_sched_run = -1;
 static int g_sched_runs = 0;
+/* FCR31 of the first state each of the first two sched_run calls gets. */
+static uint32_t g_sched_run_fcr31[2];
 static void note_guest_start(void) {{
     if (g_audio_init_calls_at_guest_start < 0) g_audio_init_calls_at_guest_start = g_audio_init_calls;
 }}
@@ -160,9 +163,10 @@ static int g_loadexec_boot_refused = 0;
 /* The run's ordered teardown (driver.c): how often each ran, and whether the presenter was
  * shut down when the trace closed. */
 static int g_gui_shutdown_calls = 0;
-/* The scheduler's timer thread ended (sched.c), and whether it had when the presenter shut down. */
+/* Both scheduler threads must end before the presenter shuts down. */
 static int g_timer_stop_calls = 0;
-static int g_timer_stopped_at_gui_shutdown = 0;
+static int g_worker_stop_calls = 0;
+static int g_threads_stopped_at_gui_shutdown = 0;
 static int g_trace_close_calls = 0;
 
 uint32_t g_sr_debug = 0;
@@ -258,6 +262,7 @@ RecompFn sr_lookup(uint32_t addr) {{
 void dispatch_from_host(CpuState *s, uint32_t entry) {{
     note_guest_start();
     g_host_entry_ra = s->r[31];
+    g_host_entry_fcr31 = s->fcr31;
     RecompFn fn = sr_lookup(entry);
     if (fn) sr_call_body(fn, s);
 }}
@@ -294,8 +299,13 @@ int sr_net_rooms_over(void) {{ return g_rooms_over; }}
 /* No window to quit and no GE capture to finish (gui.c, ge.c): nothing stops a scheduler run. */
 int gui_stop_requested(void) {{ return 0; }}
 int gui_quit_requested(void) {{ return 0; }}
-void gui_shutdown(void) {{ g_gui_shutdown_calls++; g_timer_stopped_at_gui_shutdown = g_timer_stop_calls; }}
+void gui_shutdown(void) {{
+    g_gui_shutdown_calls++;
+    g_threads_stopped_at_gui_shutdown = g_timer_stop_calls == 1 && g_worker_stop_calls == 1;
+}}
 int ge_capture_exit_due(void) {{ return 0; }}
+int g_ge_thread_busy;
+void ge_thread_gate_slow(GeThreadWait why) {{ (void)why; }}
 void ge_capture_exit_set_deferred(int deferred) {{ (void)deferred; }}
 /* No GE, so no texture dump to finish where the run ends (ge.c, ge_shared.h). */
 void sr_texdump_exit_finish(void) {{}}
@@ -338,6 +348,7 @@ int sched_clock_deterministic(void) {{ return 0; }}
 /* The scheduler thread's priority raise (sched.c) happens here. */
 void sched_preempt_timer_start(void) {{ g_audio_init_calls_at_timer_start = g_audio_init_calls; }}
 void sched_preempt_timer_stop(void) {{ g_timer_stop_calls++; }}
+void sched_host_work_stop(void) {{ g_worker_stop_calls++; }}
 /* sceKernelLoadExec restart seam (driver.c --sched loop). Unless a mode arms a restart, take
  * reports none and the loop ends, and the rest refuse instead of pretending a replacement
  * program booted. An armed restart boots the same synthetic entry again, with no arguments. */
@@ -377,6 +388,8 @@ static void synthetic_module_start(uint32_t args, uint32_t argp) {{
  * created: no guest thread ran. */
 int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {{
     note_guest_start();
+    if (g_sched_runs < 2) g_sched_run_fcr31[g_sched_runs] = s_cpu->fcr31;
+    s_cpu->fcr31 = 0x01000003u;   /* the guest's own word: a LoadExec restart must not see it */
     g_sched_runs++;
     g_audio_init_calls_at_last_sched_run = g_audio_init_calls;
     const char *fails = getenv("HARNESS_SCHED_RUN_FAILS");
@@ -754,8 +767,10 @@ int main(int argc, char **argv) {{
 
     if (strcmp(mode, "image_entry_ra") == 0) {{
         /* #1375: the direct entry's $ra is the host return address unless the reference
-         * trace recorded one. argv: image, reference trace (or none), expected $ra. */
-        if (argc < 5) return 116;
+         * trace recorded one. Its FCR31 is the PSP's thread-entry word without a trace, and with
+         * one the word the trace names, or 0. argv: image, reference trace (or none), expected
+         * $ra, expected FCR31. */
+        if (argc < 6) return 116;
         char *argv_fake[] = {{ "driver", "--image", argv[2], "0x08000000", "0x08000010", argv[3], "none" }};
         int result = driver_main(7, argv_fake);
         if (result != 0) return result;
@@ -764,6 +779,11 @@ int main(int argc, char **argv) {{
         if (g_host_entry_ra != expected) {{
             fprintf(stderr, "entry $ra 0x%08x, expected 0x%08x\\n", g_host_entry_ra, expected);
             return 118;
+        }}
+        if (!parse_hex32(argv[5], &expected)) return 117;
+        if (g_host_entry_fcr31 != expected) {{
+            fprintf(stderr, "entry FCR31 0x%08x, expected 0x%08x\\n", g_host_entry_fcr31, expected);
+            return 134;
         }}
         return 0;
     }}
@@ -820,8 +840,8 @@ int main(int argc, char **argv) {{
                     g_gui_shutdown_calls, g_trace_close_calls);
             return 129;
         }}
-        if (g_timer_stopped_at_gui_shutdown != 1) {{
-            fprintf(stderr, "the scheduler's timer thread still ran when the presenter shut down\\n");
+        if (!g_threads_stopped_at_gui_shutdown) {{
+            fprintf(stderr, "a scheduler thread still ran when the presenter shut down\\n");
             return 137;
         }}
         return result;
@@ -937,6 +957,14 @@ int main(int argc, char **argv) {{
                             "expected 1\\n", g_sched_runs, expected_runs,
                     g_audio_init_calls_at_last_sched_run);
             return 125;
+        }}
+        /* The program's first state and a LoadExec replacement's: PSP-FPU-001 fpu-boot-fcr31. */
+        for (int run = 0; run < expected_runs; run++) {{
+            if (g_sched_run_fcr31[run] != 0x00000e00u) {{
+                fprintf(stderr, "sched_run %d started with FCR31 0x%08x, expected 0x00000e00\\n",
+                        run + 1, g_sched_run_fcr31[run]);
+                return 135;
+            }}
         }}
         if (g_audio_init_calls != 1) {{
             fprintf(stderr, "audio opens by the driver: %d, expected 1\\n", g_audio_init_calls);
@@ -1219,15 +1247,22 @@ int main(int argc, char **argv) {{
                     self.assertEqual(refused.returncode, 2, refused.stderr + refused.stdout)
 
             # 6b. The direct entry's $ra (#1375): the host return address unless the
-            # reference trace recorded one, as the reference runner starts too.
+            # reference trace recorded one, as the reference runner starts too. Its FCR31 is the
+            # PSP's thread-entry word, but an init line that leaves it out means 0, because the
+            # trace writer leaves out registers that are zero.
             unrecorded_ra = tmpdir / "unrecorded-ra.trace"
             unrecorded_ra.write_text("# init r29=09f00000\n", encoding="ascii", newline="\n")
             recorded_ra = tmpdir / "recorded-ra.trace"
             recorded_ra.write_text("# init r29=09f00000 r31=08812340\n", encoding="ascii", newline="\n")
-            for trace, expected_ra in (("none", "fffffff0"), (str(unrecorded_ra), "fffffff0"),
-                                       (str(recorded_ra), "08812340")):
+            recorded_fcr31 = tmpdir / "recorded-fcr31.trace"
+            recorded_fcr31.write_text("# init r29=09f00000 fcr31=01000003\n", encoding="ascii", newline="\n")
+            for trace, expected_ra, expected_fcr31 in (
+                    ("none", "fffffff0", "00000e00"), (str(unrecorded_ra), "fffffff0", "00000000"),
+                    (str(recorded_ra), "08812340", "00000000"),
+                    (str(recorded_fcr31), "fffffff0", "01000003")):
                 entry_ra = subprocess.run(
-                    [str(exe), "image_entry_ra", str(sample_img), trace, expected_ra],
+                    [str(exe), "image_entry_ra", str(sample_img), trace, expected_ra,
+                     expected_fcr31],
                     capture_output=True, text=True,
                 )
                 self.assertEqual(entry_ra.returncode, 0,

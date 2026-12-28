@@ -107,7 +107,7 @@ The jobs:
 | `c_coverage` ("C coverage (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only (not required, a hosted runner; [Coverage](#coverage)) |
 | `coverage_upload` ("Upload coverage to Codecov (informational)") | not present | 1 job, added later, about a minute after `python_tools` (and `c_coverage`) end: the only job with `id-token: write`, it runs no candidate byte (not required, a hosted runner; [Coverage](#coverage)) |
 | `native_tools` | 3 parts, 7.9-9.2 min | 5 parts since #3166 ([Native gates in parallel parts](#native-gates-in-parallel-parts)): `core`, `translation`, `gpu`, `player`, `routes`, medians 7.0-15.1 min over 12 successful full runs (measured 2026-11-27 to 2026-11-28: core 15.1, translation 9.1, gpu 12.9, player 12.3, routes 7.0), against 6.4-12.9 expected from the step medians |
-| `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class. With the weights of 2026-12-21 each plans to 622 s (about 10.4 min; expected, no hosted run has measured this plan yet). With the weights before those, shard 0 took 0.7-0.9 min and the slowest shard 11.5-19.8 min in three full runs. Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
+| `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class. The current plan estimates 608.1 s per shard. With the weights of 2026-12-21 each was planned at 622 s (about 10.4 min). With the weights before those, shard 0 took 0.7-0.9 min and the slowest shard 11.5-19.8 min in three full runs. Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
 | `windows_runtime` | 6 parts, 4.2-9.7 min (4.5-12.0 in run 42258417250) | 6 groups of parts since #3166, medians 8.9-13.3 min over 21 completed full runs (measured 2026-11-27 to 2026-11-28: smoke-ladder-fuzz 10.9, player 10.0, homebrew 10.2, routes 13.3, cosim 8.9, selftests 11.3), against 9.3-13.6 expected (smoke-ladder-fuzz 13.1, player 10.1, homebrew 10.5, cosim 9.3, selftests 12.4, each the sum of its steps' medians, about half a minute under a whole job; routes at its measured 13.6). Before #3166, 4 groups, 8.1-13.9 min in run 43055225113 (smoke 8.1, routes 13.9, selftests 9.3, ladder-fuzz 9.7), medians 7.3-25.0 min over the 20 full runs of 2026-11-25 to 2026-11-26 (smoke 25.0, selftests 20.1, routes 13.6, ladder-fuzz 7.3) |
 | `windows_vulkan` ("Windows Vulkan on lavapipe (informational)") | not present | 1 `windows-2025` job, added later, on the nightly schedule and a manual run only (not required; [Windows drawing on lavapipe](#windows-drawing-on-lavapipe)) |
 | `windows_installer` | — | 1 `windows-2025` job on installer and Windows-runtime routes; reuses the Windows player package artifact |
@@ -948,9 +948,22 @@ later. A synthetic canary tests both revision scopes. Both scans explicitly load
 report a finding even on a line with an inline allow marker (`--no-allow-signatures`).
 In v2, `-v` enables provider validation. Betterleaks does not scan the file it loads,
 and that file's filters decide what both scans report, so `.betterleaks.toml` is a
-CI-protected path (`CI_CHANGE_UNAPPROVED` below). The history scan raises the blob
-limit to GitHub's 100 MiB file limit (`--git-max-blob-mib=100`) and fails when
-Betterleaks logs that it skipped content over a limit, which it otherwise does with
+CI-protected path (`CI_CHANGE_UNAPPROVED` below).
+
+An exception counts on a pull request only when its base commit has it too
+([#5382](https://github.com/Jstar269/nakagawa-recomp/issues/5382)). The history scan reads the pull
+request's commits twice, once with its own `.betterleaks.toml` and once with the base commit's copy
+(`git show "$BASE_SHA:.betterleaks.toml"`), and both scans must be clean. So an exception that the
+pull request adds does not excuse its commits, and one that it removes does not either. The second
+scan also reads the pull request's `.betterleaks.toml` itself, which the first one skips.
+A value that needs an exception takes two pull requests: the exception lands first, then the value.
+A push to `main`, the schedule, a manual run and a merge group have no base commit in this step and
+read the checkout's file alone. So does the hook, on a contributor's machine and in Hygiene's
+all-files run: it can pass a value that the history scan then refuses. The canary checks both halves
+with the pinned binary: an exception on the base takes effect, one added by the head does not.
+
+The history scan raises the blob limit to GitHub's 100 MiB file limit (`--git-max-blob-mib=100`)
+and fails when Betterleaks logs that it skipped content over a limit, which it otherwise does with
 exit 0. The canary makes the pinned binary print that warning, so an upgrade that rewords
 it fails Hygiene. Every check that needs the binary is in the canary, a CI-protected file:
 no Python test job builds the hook, and Hygiene runs no test module, which a pull request
@@ -1675,20 +1688,24 @@ weights when the suite's cost moves materially, or when the shards' step times d
 apart. The shard step runs `unittest -v`, and every hosted log line carries a
 timestamp, so each test's time on the hosted runner, under coverage, is the gap between
 its status line and the previous test's status line; the gaps are summed per module (per
-class for a split module). The current weights are the medians of those sums over three
+class for a split module). The December 21 weights are the medians of those sums over three
 green landing-batch runs of the whole suite (runs 50946835550, 50837092295 and 50708886478,
 2026-12-21 01:40 to 2026-12-22 03:08 UTC), because one hosted runner can be half again as slow as
 another: the suite's units took 3093, 3765 and 4265 seconds in them. A module measured below
-0.01 seconds is recorded as 0.01. The unit medians sum to 3734 seconds (62.2 minutes).
+0.01 seconds is recorded as 0.01. Those unit medians summed to 3734 seconds (62.2 minutes).
 
 The weights before those, from 2026-11-30, gave `test_production_smoke.TestSanitizedBringup`
 824.16 seconds and so a shard of its own. The class had come down to 39 to 53 seconds, so
 shard 0 ended in about a minute while the slowest shard's tests took 690, 1044 and 1190 seconds
 in the same three runs.
 
-The suite runs on six shards, and the Makefile-coupled subset on five. `--plan` gives six shards of
-622 seconds for the full suite, and `--plan --select makefile --num-shards 5` five of 741 seconds.
-Five shards would plan the full suite to 747 seconds each. `tools/test_ci_test_shards.py` holds both
+The suite runs on six shards, and the Makefile-coupled subset on five. Since that measurement, two
+modules were removed (#5996). The weight for `test_player_ui_numbers` is the median of three local Linux
+runs without coverage (0.38 seconds). Replace it at the next hosted refresh.
+
+`--plan` estimates 608.1 seconds per shard for the full suite, and `--plan --select makefile --num-shards 5`
+estimates 724.5 seconds per shard. Five shards would plan the full suite to 729.7 seconds each.
+`tools/test_ci_test_shards.py` holds both
 plans to two bounds: the slowest shard plans within 5 % of the fastest, and none plans over 15
 minutes. The first fails when one unit outweighs a whole shard, as that class did: refresh the
 weights, and if the weight is right, split the module or drop a shard. The second fails when the
@@ -2137,7 +2154,12 @@ commit's tree as blobs and binds the upload to the queue ref and the group commi
 without uploading partial results and uploads all four in one SARIF. Just before the upload it
 reads the target again. When the pull request's head, base or merge commit, the group's ref or `main` moved during
 the analysis, or the pull request closed, it uploads nothing, and the run ends green with a notice and a summary that name what
-moved. So a green `Trusted CodeQL` run is not evidence for a head; only the `CodeQL` check is, and a run that
+moved. A run that waited until its pull request had closed or got a new head ends the same way in
+`prepare`, before anything is analysed ([#5781](https://github.com/Jstar269/nakagawa-recomp/issues/5781)):
+when no open pull request has the wake's exact head, `prepare` looks the head up among the closed ones too. A
+head with no pull request, one whose pull request closed before the wake ran, malformed input, an API error and
+a dispatch that names a closed pull request still fail the run.
+So a green `Trusted CodeQL` run is not evidence for a head; only the `CodeQL` check is, and a run that
 uploaded nothing creates none. Any other failure of the step still fails the run. Each uploaded run's
 `automationDetails.id` is `/language:<lang>/`: code scanning stores a run under the
 part of the id before its last `/`, so the trailing slash keeps the four languages
@@ -2482,7 +2504,7 @@ and each token's remaining budget.
 
 | Code | Fails when |
 | --- | --- |
-| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.github/markdownlint/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `.betterleaks.toml`, which the Betterleaks hook and history scan load and do not scan themselves, so a filter there would hide a secret; the Betterleaks ignore files `.betterleaksignore` and `.gitleaksignore`; markdownlint's settings, a file or folder named `.markdownlint-cli2.*` or `.markdownlint.*`, which can turn its rules off; `GATE_CONFIG_NAMES` and `GATE_CONFIG_NAME_PREFIXES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
+| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.github/markdownlint/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `.betterleaks.toml`, which the Betterleaks hook and, once it has landed, the history scan load and do not scan themselves, so a filter there would hide a secret; the Betterleaks ignore files `.betterleaksignore` and `.gitleaksignore`; markdownlint's settings, a file or folder named `.markdownlint-cli2.*` or `.markdownlint.*`, which can turn its rules off; `GATE_CONFIG_NAMES` and `GATE_CONFIG_NAME_PREFIXES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
 | `CI_DEFINITION_BEHIND` | `main` changed one of those files after the branch point; the integrator merges `main` when it lands the pull request; the author merges it only for a real conflict in content that is not generated, or when asked (`AGENTS.md` section 10). No label waives it |
 | `CI_CONTEXT_COLLISION` | another workflow names `Trusted CI verdict`, or a check run uses that name |
 | `FOREIGN_PRODUCER` | a check run or status under an intended context is not from the intended workflow path and event at this head |

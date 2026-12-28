@@ -87,6 +87,9 @@ typedef struct {
                                    is for this run only, and its row doesn't say it is saved (#5339) */
     int present_scaling;  /* NK_PRESENT_SCALING_*; prepare_session defaults to SHARP */
     int present_upscale;  /* NK_PRESENT_UPSCALE_*; prepare_session defaults to OFF */
+    int hdr_nits;         /* SR_HDR: white in cd/m2 for HDR10 output (#2298), 0 off; exported as low_latency is */
+    bool low_latency;     /* SR_LOW_LATENCY=on (#2299); always exported, "off" for an authentic session;
+                             the launcher's own SR_LOW_LATENCY=measure is kept in any other */
     /* How many times normal speed fast forward runs at (docs/ENHANCEMENT_CONTRACT.md 10.15), 2 to
        8, always exported as SR_FAST_FORWARD_SPEED. prepare_session leaves the default, 3, and any
        other value exports that too. Not on the SR_ACE line: a runtime built before the choice

@@ -439,6 +439,12 @@ Two kinds of quick test run for a file they do not name: one that lists its fold
 for a file that another source includes, one that names that source and starts a compiler, if it is measured
 at `INCLUDE_READER_SECONDS` or less. Any other test that opens a file without naming it is not selected.
 
+`tools.test_contrib_check.TestTreeReadersAreDeclared` keeps that list whole, and runs when a changed `tools/`
+module lists folders. It follows a `glob` or `rglob` whose folder is written out (`ROOT / "src" / "rt"`, a name for
+it, a loop over a written tuple of folders) and names every other one whose pattern fits a source file. For one it
+names, write the folder where it is listed, or enter in `TREE_READER_DECLARED_SCANS` what it lists: `()` when that
+is no source tree.
+
 A change to prose documents is narrowed the same way, by a separate list in the review
 (`document_drop`). The prose documents are `AGENTS.md`, `CONTRIBUTING.md` and `README.md` at the top
 of the checkout and the pages directly in `docs/`. Deeper folders such as `docs/cleanroom/` are

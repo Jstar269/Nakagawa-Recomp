@@ -84,7 +84,7 @@ before any request. There is no placeholder key:
 each file holds the owner's real public key or does not exist.
 
 `mingw32-make --no-print-directory native-core-tests` runs `test_update_check`, which, when the files are
-there, checks that the keys the build embedded read back.
+there, checks that the keys the build embedded read back and that they verify v0.1.0's published signatures.
 
 ## Make the keys
 
@@ -161,6 +161,9 @@ old one.
   signed with the new key. Players older than that release see "Signed with another key" for later releases
   and get no link to the release page, so keep the changeover release as the newest one for a while before
   publishing the next.
+- **The test that holds a signed release.** `test_published_release` in `tests/native/test_update_check.c` checks
+  v0.1.0's signatures with the keys in the build, so the commit that replaces a key takes that test out, and the
+  first release signed with the new key brings it back with that release's checksum file and signatures.
 - **Lost key or password.** Make a new key pair, commit it and sign the next release with it. Installed players
   refuse that release ("Signed with another key") and don't offer its release page, so users have to download it by
   hand once, from the project's page on GitHub. Say so in the release notes and where users are told of releases.
@@ -367,13 +370,17 @@ and is the owner's decision alone.
 
 ## Tests
 
-The tests never touch the internet and never use the update-signing keys. `tests/native/test_nk_sig.c` checks
+The tests never touch the internet and never sign with the update-signing keys. `tests/native/test_nk_sig.c` checks
 `nk_minisign_verify` against real minisign 0.12 output made with a TEST-ONLY key whose secret half was deleted,
 and `nk_slhdsa_sha2_128s_verify` against NIST's ACVP SLH-DSA-SHA2-128s known answers (key generation, signing
 and the accept and reject cases of signature verification, from `usnistgov/ACVP-Server` at revision
 `c719d09ba78c58c8a2083f0967c23fafb2e088bc`). It checks `nk_minisign2_verify` on `.minisig2` files written in
-minisign 2.0.0's format by a TEST-ONLY signer; no file made by the `minisign` program itself is in the tests
-yet. `tests/native/test_update_check.c` and `tests/native/test_player_ui.py` sign with TEST-ONLY keys derived
+minisign 2.0.0's format by a TEST-ONLY signer. `tests/native/test_update_check.c` also holds one real release's
+files, v0.1.0's Windows checksum file with the `.minisig` and the `.minisig2` that the `minisign` program made with
+the update-signing keys. It checks them through the player's own functions with the public keys the build embeds, and
+refuses them after one changed character
+([#4978](https://github.com/Jstar269/nakagawa-recomp/issues/4978)). No test downloads or installs that release's
+283 MB ZIP. `tests/native/test_update_check.c` and `tests/native/test_player_ui.py` sign with TEST-ONLY keys derived
 from a fixed label at run time: valid `ED`, `Ed` and `SL` signatures, a changed checksum file or trusted
 comment, another key ID, another key, cut or garbled base64, a missing `.minisig` or `.minisig2` (a release
 signed only the Ed25519 way included), the two swapped, a build without both keys, and another release's

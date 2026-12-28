@@ -146,7 +146,8 @@ static uint32_t volatile_part_alloc(uint32_t type, uint32_t size, uint32_t arg) 
  * Type dispatch, measured on a PSP-3000 6.61 in partition 2 by PSP-KERNEL-PARTITION-001
  * (docs/HARDWARE_ORACLE.md, 2026-12-08):
  *   0 Low        -> alloc_block first-fit/bump: bottom-up and packed, a gap below a later block
- *                   reused; the 5th argument is ignored.
+ *                   reused; the 5th argument is ignored. When neither holds it, the lowest gap
+ *                   between High blocks and thread stacks (partition_gap_alloc_low).
  *   1 High       -> alloc_block_high: top-down and packed, the end of the highest free range
  *                   that holds the size rounded up to 256 bytes (two 0x100 blocks 0x100 apart, the
  *                   second below; 0x101 takes 0x200); the 5th argument is ignored.
@@ -312,20 +313,30 @@ static uint32_t h_TotalFreeMemSize(CpuState *s) {
     (void)s;
     uint32_t f = partition_top_free();
     for (int i = 0; i < s_nfree_blocks; i++) f += s_free_blocks[i].size;
-    return f;
+    /* The gaps between live High blocks and thread stacks too. PSP-MODULE-START-001
+     * (docs/HARDWARE_ORACLE.md): freeing a 0x40000-byte stack above a live one raises the total by
+     * exactly that. */
+    uint32_t largest_gap;
+    return f + partition_gap_bytes(&largest_gap);
 }
-/* sceKernelMaxFreeMemSize: the largest contiguous free range, above the bump pointer or in the
- * free list. A Low block of exactly this size allocates and one 0x100 larger does not
- * (freesize.expected, "Allocate near limits"). */
+/* sceKernelMaxFreeMemSize: the largest contiguous free range, above the bump pointer, in the free
+ * list, or in a gap above the lowest live High block or thread stack. A Low block of exactly this
+ * size allocates and one 0x100 larger does not (freesize.expected, "Allocate near limits"). */
 static uint32_t h_MaxFreeMemSize(CpuState *s) {
     (void)s;
     uint32_t max_free = partition_top_free();
     for (int i = 0; i < s_nfree_blocks; i++) {
-        if (s_free_blocks[i].size > max_free) {
-            max_free = s_free_blocks[i].size;
-        }
+        /* Beside a fixed block a free block can start or end inside a 256-byte slot. */
+        const uint32_t start = (s_free_blocks[i].addr + 0xffu) & ~0xffu;
+        const uint32_t end = (s_free_blocks[i].addr + s_free_blocks[i].size) & ~0xffu;
+        if (end > start && end - start > max_free) max_free = end - start;
     }
-    return max_free;
+    uint32_t gap;
+    (void)partition_gap_bytes(&gap);
+    if (gap > max_free) max_free = gap;
+    /* A block takes whole 256-byte slots (memblock.expected, recorded on a PSP, quoted in hle.c
+     * above partition_high_modelled), so bytes past the last whole slot are free to no request (#5927). */
+    return max_free & ~0xffu;
 }
 /* PSP-measured 2026-10-15 (PSP-3000, firmware 6.61, probe on e45e667b; docs/HARDWARE_ORACLE.md
  * 2026-10-15 entry, PR #1003): an unknown or deleted FPL id returns SCE_KERNEL_ERROR_UNKNOWN_FPLID,
@@ -415,6 +426,17 @@ static uint32_t fpl_wait_ended(uint32_t uid, uint32_t thread_uid, uint32_t resul
     return result;
 }
 
+/* The code for an address that sceKernelFreeFpl and sceKernelFreeVpl refuse: 0x800200D3 for a
+ * kernel address and 0x800201B6 for any other that is no block the pool gave out (NULL, a stack
+ * address, a block already free, an offset into a block, another pool's block). pspautotests
+ * tests/threads/fpl/free.expected and tests/threads/vpl/free.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP). They record 0x800200D3 for
+ * 0xDEADBEEF alone; that bit 31 is what counts is inferred from it. */
+#define POOL_NOT_A_BLOCK 0x800201b6u
+static uint32_t pool_bad_block(uint32_t addr) {
+    return (addr & 0x80000000u) ? SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR : POOL_NOT_A_BLOCK;
+}
+
 static int s_fpl_bad_opt_noted;   /* the unreadable-option refusal has been logged this run */
 
 static uint32_t h_CreateFpl(CpuState *s) {
@@ -424,25 +446,21 @@ static uint32_t h_CreateFpl(CpuState *s) {
     uint32_t bsize = A3;
     uint32_t nblocks = stack_arg(s, 0);
     uint32_t opt = stack_arg(s, 1);
-    if (bsize == 0) return FPL_ILLEGAL_MEMSIZE;
-    if (nblocks == 0) nblocks = 1;
+    if (!bsize || !nblocks) return FPL_ILLEGAL_MEMSIZE;
     /* The option struct is SceKernelFplOptParam2 {size, alignment}. Every block starts on the
      * alignment, so blocks lie blockSize rounded up to it apart. pspautotests
      * tests/threads/fpl/allocate.expected (recorded on a PSP): with alignment 32 a 0x10-byte
      * pool's second block is 32 bytes after its first; tests/threads/fpl/create.expected: an
      * alignment that is not a power of two (-1, 3, 5, 6, 7, 36, 0x7FFFFFFF) is
      * SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT, and 0, 1, 2 and the powers up to 4096 make a pool.
-     * UNMEASURED: which size words make the alignment count (here 4 or more, as PPSSPP reads it),
-     * and the stride with no option or an alignment below 4 (here blockSize itself; PPSSPP
-     * rounds it up to 4). */
-    uint32_t align = 1u;
+     * hle-async-pools (#2397, boot 453): minimum stride alignment 4. Option sizes 0 and 4
+     * ignore alignment, 7 and above use it. Sizes 5 and 6 are inferred. */
+    uint32_t align = 4u;
     if (opt) {
-        /* An option struct the guest cannot read (its size word, or the alignment word that size
-         * names) is refused with SCE_KERNEL_ERROR_ILLEGAL_ADDR, as sceKernelCreateTlspl refuses
-         * its options. UNMEASURED: no recording shows CreateFpl with an unreadable option
-         * pointer; the code is a project model, logged once per run so the refusal is visible. */
+        if (opt & 0x80000000u) return SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR;
+        /* An unreadable user option remains unmeasured. */
         if (!sr_guest_span_readable(opt, 4u) ||
-            (MEM_R32(opt) >= 4u && !sr_guest_span_readable(opt, 8u))) {
+            (MEM_R32(opt) > 4u && !sr_guest_span_readable(opt, 8u))) {
             if (!s_fpl_bad_opt_noted) {
                 s_fpl_bad_opt_noted = 1;
                 fprintf(stderr, "HLE: sceKernelCreateFpl: option pointer 0x%08x is not readable; "
@@ -451,11 +469,11 @@ static uint32_t h_CreateFpl(CpuState *s) {
             }
             return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
         }
-    }
-    if (opt && MEM_R32(opt) >= 4u) {
-        align = MEM_R32(opt + 4u);
-        if ((align & (align - 1u)) != 0u) return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
-        if (align == 0u) align = 1u;
+        if (MEM_R32(opt) > 4u) {
+            align = MEM_R32(opt + 4u);
+            if ((align & (align - 1u)) != 0u) return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
+            if (align < 4u) align = 4u;
+        }
     }
     const uint64_t stride64 = ((uint64_t)bsize + align - 1u) & ~(uint64_t)(align - 1u);
     /* The pool spans stride * nblocks bytes, computed without wrapping. A product past 4 GB is
@@ -507,8 +525,8 @@ static uint32_t h_CreateFpl(CpuState *s) {
 /* The blocks are given out in turn: first each one from the bottom up, then the freed ones, the
  * longest free first. pspautotests tests/threads/fpl/tryallocate.expected and allocate.expected,
  * "Allocation order" (recorded on a PSP): with block 2 of 8 held and block 1 freed, the next
- * allocation is block 3, and with that freed, block 4. UNMEASURED: the order among blocks freed out
- * of address order, which no recording shows. */
+ * allocation is block 3, and with that freed, block 4. hle-async-pools confirms FIFO reuse
+ * after freeing blocks 2, 0, 3, 1. */
 static uint32_t fpl_try_allocate_internal(FplPool *p, uint32_t *addr_out) {
     if (p->end - p->cur >= p->stride) {
         uint32_t addr = p->cur;
@@ -555,10 +573,12 @@ static uint32_t h_TryAllocateFpl(CpuState *s) {
  * sceKernelTryAllocateFpl they are subject to the interrupt/dispatch context rule.
  * waits.expected puts the context decision ahead of the FPL object lookup: a bad
  * fpl id answers CAN_NOT_WAIT rather than the bad-id error, and so does a valid
- * pool that could have satisfied the request immediately. One leading check
- * covers both cases before any lookup or mutation. */
+ * pool that could have satisfied the request immediately; in an interrupt handler
+ * both answer ILLEGAL_CONTEXT (L347-L350). One leading check covers all of them
+ * before any lookup or mutation. */
 static uint32_t allocate_fpl_common(CpuState *s, int is_cb) {
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
 
     uint32_t uid = A0, out = A1, toptr = A2;
     FplPool *p = fpl_lookup(uid);
@@ -747,20 +767,20 @@ static uint32_t h_CancelFpl(CpuState *s) {
 }
 
 static uint32_t h_FreeFpl(CpuState *s) {
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     uint32_t uid = A0, addr = A1;
     FplPool *p = fpl_lookup(uid);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_FPLID;
-    /* Offsets, so no sum wraps: the block [addr, addr + stride) lies wholly inside the pool. */
+    /* UNMEASURED: whether a kernel address is refused before an unknown pool, as FreeVpl does.
+     * Offsets, so no sum wraps: the block [addr, addr + stride) lies wholly inside the pool. */
     uint32_t span = p->end - p->base;
     uint32_t off = addr - p->base;
     if (addr < p->base || off >= span || span - off < p->stride || (off % p->stride) != 0) {
-        /* Exact bad-address error code for FreeFpl is UNMEASURED; using SCE_KERNEL_ERROR_ILLEGAL_ADDR (0x80000103u) as defined in hle.c. */
-        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+        return pool_bad_block(addr);
     }
     uint32_t bidx = off / p->stride;
     if (p->allocated && bidx < (uint32_t)p->nblocks && !p->allocated[bidx]) {
-        /* Double-free or block not currently in use; exact error code is UNMEASURED, returning SCE_KERNEL_ERROR_ILLEGAL_ADDR */
-        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+        return pool_bad_block(addr);   /* already free */
     }
     if (p->allocated && bidx < (uint32_t)p->nblocks) p->allocated[bidx] = 0;
     if (p->free_blocks && p->nfree < p->nblocks) {
@@ -832,17 +852,14 @@ static uint32_t h_ReferFplStatus(CpuState *s) {
  * run from high addresses downward. PSP-HLE-KERNEL-STATUS-002 (2026-11-10, PSP-3000) agrees: a
  * 0x1000-byte VPL takes 15 allocations of 0x100 and refuses the 16th with NO_MEMORY, and
  * pspautotests tests/threads/vpl/refer.expected reports poolSize 0xFFE0 for a 0x10000 pool.
- * UNMEASURED: where the 0x20 bytes and each block's 8 bytes sit (here: the pool's first 0x20
- * bytes, and the 8 bytes below the address handed out), and a pool size that is not a multiple
- * of 8 (here rounded down), and which span a fragmented pool carves from (here the highest
- * span that holds the block). */
+ * hle-async-pools (#2397, boot 453): round up to 8, reserve the first 0x18 and last 8
+ * bytes, and put each block's 8-byte header just below its address. */
 #define VPL_POOL_HEADER 0x20u
 #define VPL_BLOCK_HEADER 8u
 #define VPL_GRANULE 8u
 /* PSP-measured (docs/HARDWARE_ORACLE.md kernel-object error table, PSP-B1-01): an unknown VPL id
  * returns SCE_KERNEL_ERROR_UNKNOWN_VPLID. */
-/* UNMEASURED: a create of size 0 and a blocking allocate outside a thread keep this
- * pre-measurement value, not the FPL code. */
+/* UNMEASURED: a blocking allocate outside a thread. */
 #define VPL_EXHAUSTED 0x800200d9u
 /* pspautotests tests/threads/vpl/try.expected ("More than remaining", "All remaining", "1 byte
  * (none left)"): a request that no free block can hold answers SCE_KERNEL_ERROR_NO_MEMORY, as the
@@ -882,10 +899,12 @@ static void vpl_insert_free(VplPool *p, uint32_t addr, uint32_t size) {
     memmove(&p->free[i + 1], &p->free[i], (size_t)(p->nfree - i) * sizeof *p->free);
     p->free[i] = (VplSpan){addr, size};
     p->nfree++;
+    p->next_free = i;
     /* Coalesce all touching neighbors. */
     for (i = 0; i + 1 < p->nfree;) {
         if (p->free[i].addr + p->free[i].size == p->free[i + 1].addr) {
             p->free[i].size += p->free[i + 1].size;
+            if (p->next_free == i + 1) p->next_free = i;
             for (int j = i + 1; j + 1 < p->nfree; ++j) p->free[j] = p->free[j + 1];
             --p->nfree;
         } else ++i;
@@ -912,24 +931,21 @@ static void vpl_free_allocation(VplPool *p, int index) {
 
 /* The bytes a pool hands out, which ReferVplStatus reports as poolSize. */
 static uint32_t vpl_pool_size(const VplPool *p) {
-    return p->size > VPL_POOL_HEADER ? (p->size - VPL_POOL_HEADER) & ~(VPL_GRANULE - 1u) : 0u;
+    return p->size <= 0x30u ? 0u : p->size - VPL_POOL_HEADER;
 }
 
-/* A request no block of this pool can ever hold: 0 bytes, -1 bytes and more than the pool
- * answer VPL_ILLEGAL_SIZE (pspautotests, above). UNMEASURED: a request within the create size
- * whose cost exceeds the bytes the pool hands out gets the same code here, so a blocking
- * allocate fails instead of waiting for space that can never exist. The request bound also
- * keeps the cost from wrapping. */
+/* hle-async-pools: the last eight sizes are legal but leave no room for a block header. */
 static int vpl_request_illegal(const VplPool *p, uint32_t request) {
-    if (request == 0 || request > p->size) return 1;
-    return ((request + (VPL_GRANULE - 1u)) & ~(VPL_GRANULE - 1u)) + VPL_BLOCK_HEADER > vpl_pool_size(p);
+    return request == 0 || request > vpl_pool_size(p);
 }
 
 /* pspautotests tests/threads/vpl/create.expected (70e72391, recorded on a PSP): a pool the
  * partition cannot hold (0x10000000 bytes) is SCE_KERNEL_ERROR_NO_MEMORY (0x80020190). */
 static uint32_t h_CreateVpl(CpuState *s) {
     uint32_t size = A3;
-    if (size == 0) return VPL_EXHAUSTED; /* exact zero-size result is UNMEASURED */
+    if (size == 0) return VPL_ILLEGAL_SIZE;
+    if (size > UINT32_MAX - (VPL_GRANULE - 1u)) return VPL_NO_SPACE;
+    size = (size + VPL_GRANULE - 1u) & ~(VPL_GRANULE - 1u);
     uint32_t block_uid = alloc_block(size);
     if (block_uid == 0xFFFFFFFFu) return VPL_NO_SPACE;
     uint32_t base = block_addr(block_uid);
@@ -940,18 +956,17 @@ static uint32_t h_CreateVpl(CpuState *s) {
     /* The UID comes from the shared pool, so it never aliases another kernel object. */
     p->uid = sr_alloc_uid();
     if (A0) (void)guest_cstr(A0, p->name, (int)sizeof p->name);
-    if (vpl_pool_size(p)) vpl_insert_free(p, base + VPL_POOL_HEADER, vpl_pool_size(p));
+    if (vpl_pool_size(p)) vpl_insert_free(p, base + 0x18u, vpl_pool_size(p));
     return p->uid;
 }
 
 static uint32_t vpl_try_allocate_internal(VplPool *p, uint32_t request,
                                           SrWaitHandle reservation, uint32_t *addr_out) {
     if (vpl_request_illegal(p, request)) return VPL_ILLEGAL_SIZE;
-    /* PSP-B1-01: roundup(request, 8) + 8 bytes, carved from the top (the span choice is
-     * UNMEASURED, above) of the highest span that
-     * holds them. */
+    /* vpl-holes and vpl-fit: start at the last free or split, then search upward and wrap. */
     uint32_t need = ((request + (VPL_GRANULE - 1u)) & ~(VPL_GRANULE - 1u)) + VPL_BLOCK_HEADER;
-    for (int i = p->nfree - 1; i >= 0; --i) {
+    for (int n = 0; n < p->nfree; ++n) {
+        int i = (p->next_free + n) % p->nfree;
         if (p->free[i].size >= need) {
             p->free[i].size -= need;
             uint32_t addr = p->free[i].addr + p->free[i].size + VPL_BLOCK_HEADER;
@@ -959,6 +974,7 @@ static uint32_t vpl_try_allocate_internal(VplPool *p, uint32_t request,
                 for (int j = i; j + 1 < p->nfree; ++j) p->free[j] = p->free[j + 1];
                 --p->nfree;
             }
+            p->next_free = i < p->nfree ? i : 0;
             p->allocs = vpl_reserve(p->allocs, &p->allocs_cap, p->nallocs + 1, sizeof *p->allocs);
             p->allocs[p->nallocs++] = (VplAlloc){addr, need, reservation};
             *addr_out = addr;
@@ -1020,7 +1036,8 @@ static int vpl_detach_wait(SrWaitHandle invocation, uint32_t uid) {
     for (int i = 0; i < p->nwaiters; ++i) {
         if (p->waiters[i].invocation == invocation) {
             vpl_erase_waiter(p, i);
-            break;
+            /* A non-fitting head can block smaller requests even in a free pool. */
+            return vpl_grant_waiters(p, 0u);
         }
     }
     int index = vpl_reservation_index(p, invocation);
@@ -1043,7 +1060,8 @@ static uint32_t h_TryAllocateVpl(CpuState *s) {
 }
 
 static uint32_t allocate_vpl_common(CpuState *s, int is_cb) {
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
 
     uint32_t uid = A0, request = A1, out = A2, toptr = A3;
     VplPool *p = vpl_lookup(uid);
@@ -1154,9 +1172,17 @@ static uint32_t h_AllocateVplCB(CpuState *s) {
     return allocate_vpl_common(s, 1);
 }
 
+/* pspautotests tests/threads/vpl/free.expected (issue #5681): 0xDEADBEEF is 0x800200D3 with a live
+ * pool and with pool 0, so the address comes before the pool; an unknown pool with a readable address
+ * is 0x8002019C; NULL, a block freed before, an address 4 bytes beside a block, another pool's block
+ * and memory outside the pool are 0x800201B6. Not recorded: an unaligned address (it crashes the PSP)
+ * and other addresses outside memory; pool_bad_block answers them by bit 31. */
 static uint32_t h_FreeVpl(CpuState *s) {
-    VplPool *p = vpl_lookup(A0);
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     uint32_t addr = A1;
+    /* vpl/free.expected "NULL + Invalid": a kernel address is refused before an unknown pool. */
+    if (addr & 0x80000000u) return pool_bad_block(addr);
+    VplPool *p = vpl_lookup(A0);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_VPLID;
     for (int i = 0; i < p->nallocs; ++i) {
         if (p->allocs[i].addr != addr || p->allocs[i].reservation) continue;
@@ -1164,7 +1190,7 @@ static uint32_t h_FreeVpl(CpuState *s) {
         if (vpl_grant_waiters(p, 0u)) sched_preempt();
         return 0;
     }
-    return SCE_KERNEL_ERROR_UNKNOWN_VPLID;
+    return pool_bad_block(addr);
 }
 
 /* As h_DeleteFpl: the pool is gone before a waiter wakes with WAIT_DELETE. */
@@ -1213,7 +1239,8 @@ static uint32_t h_ReferVplStatus(CpuState *s) {
     MEM_W32(info + 0, 52u);
     for (uint32_t i = 0; i < 32u; ++i) MEM_W8(info + 4u + i, (uint8_t)p->name[i]);
     MEM_W32(info + 36, p->attr);
-    MEM_W32(info + 40, vpl_pool_size(p));
+    /* hle-async-pools: tiny pools report -24. Never use that word as free space. */
+    MEM_W32(info + 40, p->size <= 0x30u ? 0xffffffe8u : vpl_pool_size(p));
     uint32_t free_size = 0;
     for (int i = 0; i < p->nfree; ++i) free_size += p->free[i].size;
     MEM_W32(info + 44, free_size);
@@ -1241,6 +1268,30 @@ static int s_tlspl_highmem_noted;   /* the derived attr 0x4000 placement note ha
 #ifdef SR_HLE_THREAD_SELFTEST
 void sr_hle_test_tlspl_highmem_note_reset(void) { s_tlspl_highmem_noted = 0; }
 #endif
+
+void tlspl_table_reset(void) {
+    for (int i = 0; i < TLSPL_MAX; ++i) free(s_tlspls[i].thread_uids);
+    memset(s_tlspls, 0, sizeof(s_tlspls));
+}
+
+/* sceKernelGetTlsAddr with an id that names no pool. A PSP's user-mode call first looks for the
+ * block the thread already holds, by a pool slot number it takes from the id, and asks the kernel,
+ * which checks the whole id, only without one. pspautotests tests/threads/tls/get.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP), with a block of the pools in slots
+ * 0 and 1 held: ids 0 and 1 give slot 0's block, 0xF gives slot 1's, and 0x10, 0x17, 0x18, -1 and
+ * 0xDEADBEEF give NULL. The slot number id >> 3, 4 bits wide for the 16 slots, is inferred from
+ * those rows. This runtime's pool ids do not carry their slot, so only an id made of nothing but
+ * the slot number and the three bits below it is read this way; a larger one that names no pool
+ * gives NULL. UNMEASURED: a larger id, such as a deleted pool's, whose slot bits name a slot the
+ * thread holds a block of. */
+static uint32_t tlspl_held_by_slot_number(uint32_t id) {
+    const uint32_t slot = id >> 3, thread_uid = sched_current_uid();
+    if (slot >= TLSPL_MAX || !s_tlspls[slot].used || !thread_uid) return 0u;
+    const TlsplPool *p = &s_tlspls[slot];
+    for (uint32_t i = 0; i < p->num_blocks; ++i)
+        if (p->thread_uids[i] == thread_uid) return p->base + i * p->stride;
+    return 0u;
+}
 
 static TlsplPool *tlspl_find(uint32_t uid) {
     for (int i = 0; i < TLSPL_MAX; ++i)
@@ -1506,7 +1557,7 @@ static uint32_t h_FreeTlspl(CpuState *s) {
  * UNMEASURED: the wait type sceKernelReferThreadStatus shows during the wait; none is set here. */
 static uint32_t h_GetTlsAddr(CpuState *s) {
     TlsplPool *p = tlspl_find(A0);
-    if (!p) return 0u;
+    if (!p) return tlspl_held_by_slot_number(A0);
     uint32_t thread_uid = sched_current_uid();
     if (!thread_uid) {
         fprintf(stderr, "TLSPL_CURRENT_THREAD_UNAVAILABLE: sceKernelGetTlsAddr (0xfa835cde); in the works (#339)\n");

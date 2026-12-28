@@ -258,12 +258,22 @@ class PortEventTests(unittest.TestCase):
         for kind, work in places.items():
             with self.subTest(kind=kind):
                 call = f"NK_PORT_EVENT({kind}, "
-                # A movie also ends with sceMpegFinish, which drops all of them at once.
-                places_of = 2 if kind == "NK_PORT_MOVIE_DELETED" else 1
                 found = [text[:at.start()] for text in source for at in re.finditer(re.escape(call), text)]
-                self.assertEqual(len(found), places_of)
+                self.assertEqual(len(found), 1)
                 for before in found:
                     self.assertIn(work, before[-1100:], "it stands right behind the work")
+
+    def test_every_movie_release_reports_deletion(self) -> None:
+        mpeg = (ROOT / "src" / "rt" / "mpeg.c").read_text(encoding="utf-8")
+        release = mpeg.split("static void mpeg_release(Mpeg *ctx, const char *reason) {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("NK_PORT_EVENT(NK_PORT_MOVIE_DELETED, ctx->guestAddr,", release)
+        for name, call in (
+            ("finish", 'if (s_mpeg[i].used) mpeg_release(&s_mpeg[i], "finish");'),
+            ("delete", 'mpeg_release(ctx, "delete");'),
+            ("create", 'mpeg_release(ctx, "re-create");'),
+        ):
+            body = mpeg.split(f"uint32_t mpeg_{name}(", 1)[1].split("\n}", 1)[0]
+            self.assertIn(call, body)
 
 
 def package_version() -> int:

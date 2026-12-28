@@ -804,18 +804,35 @@ class LightTierVerdictTests(VerdictAssertions):
         self.assertIn(f"`{ctv.LIGHT_PENDING}`", report)
 
 
+def _config_origin(variable: str, step: str) -> set[str]:
+    """The files of the tree that a step's shell variable (``$config``) stands for: each value the step gives it,
+    itself or through the list a ``for`` loop reads. A file that the step writes with
+    ``git show "$BASE_SHA:PATH" > "FILE"`` counts as PATH. What stays unknown is returned as written, which is no
+    file of the tree."""
+    name = variable.strip("${}")
+    if loop := re.search(rf'(?m)^\s*for {name} in "\$\{{(\w+)\[@\]\}}"; do$', step):
+        name = loop[1]
+    values = re.findall(rf"(?m)^\s*{name}\+?=\(?[\"']?([^\s\"')]+)", step)
+    shown = {file: path for path, file in re.findall(r'(?m)^\s*git show "\$BASE_SHA:([^"\s]+)" > "([^"]+)"$', step)}
+    return {shown.get(value, value) for value in values} or {variable}
+
+
 def _betterleaks_configs(text: str) -> set[str]:
     """The configuration files a workflow or pre-commit configuration gives Betterleaks: --config, -c or
-    BETTERLEAKS_CONFIG. -c is read only in a step or hook that names Betterleaks, because other tools use it too."""
+    BETTERLEAKS_CONFIG. -c is read only in a step or hook that names Betterleaks, because other tools use it too.
+    A shell variable stands for the files its own step gives it (``_config_origin``)."""
     text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     if "BETTERLEAKS_CONFIG_TOML" in text:
         raise AssertionError("BETTERLEAKS_CONFIG_TOML passes a configuration that no protected path holds")
     separator, path = r"[=\s,\"']", r"([^\s,\"'\]]+)"
     found = {match[1] for match in re.finditer(rf"--config{separator}+{path}", text)}
     found |= {match[1] for match in re.finditer(rf"\bBETTERLEAKS_CONFIG[\"']?\s*[:=]\s*[\"']?{path}", text)}
-    for item in re.split(r"(?m)^(?= *- )", text):
-        if "betterleaks" in item.lower():
-            found |= {match[1] for match in re.finditer(rf"(?<![^\s\"'\[,])-[A-Za-z]*?c{separator}*{path}", item)}
+    items = [item for item in re.split(r"(?m)^(?= *- )", text) if "betterleaks" in item.lower()]
+    for item in items:
+        found |= {match[1] for match in re.finditer(rf"(?<![^\s\"'\[,])-[A-Za-z]*?c{separator}*{path}", item)}
+    for variable in {name for name in found if re.fullmatch(r"\$(\w+|\{\w+\})", name)}:
+        origins = [_config_origin(variable, item) for item in items if variable in item]
+        found = (found - {variable}).union(*origins or [{variable}])
     return found
 
 
@@ -979,6 +996,19 @@ class ProtectedPathTests(unittest.TestCase):
             "shell environment": f"{step}        run: BETTERLEAKS_CONFIG={extra} betterleaks git .\n",
             "hook args": f"  - repo: https://example.invalid/betterleaks\n    hooks:\n      - id: betterleaks\n"
                          f"        args: [\"-c\", \"{extra}\"]\n",
+            "shell variable": f"{step}        run: |\n          config={extra}\n"
+                              "          betterleaks git . --config \"$config\"\n",
+            "shell variable after -c": f"{step}        run: |\n          config='{extra}'\n"
+                                       "          betterleaks git . -c \"${config}\"\n",
+            "a file the step shows from the base": f"{step}        run: |\n"
+                                                   f"          git show \"$BASE_SHA:{extra}\" > \"$RUNNER_TEMP/x\"\n"
+                                                   "          config=\"$RUNNER_TEMP/x\"\n"
+                                                   "          betterleaks git . --config \"$config\"\n",
+            "a loop over a list": f"{step}        run: |\n          configs=({extra})\n"
+                                  f"          git show \"$BASE_SHA:{extra}\" > \"$RUNNER_TEMP/x\"\n"
+                                  "          configs+=(\"$RUNNER_TEMP/x\")\n"
+                                  "          for config in \"${configs[@]}\"; do\n"
+                                  "            betterleaks git . --config \"$config\"\n",
         }.items():
             with self.subTest(form=label):
                 self.assertEqual(_betterleaks_configs(text), {extra})
@@ -990,6 +1020,18 @@ class ProtectedPathTests(unittest.TestCase):
         }.items():
             with self.subTest(form=label):
                 self.assertEqual(_betterleaks_configs(text), set())
+        # A file of unknown origin stays as written, so the check above finds no such file and fails: a variable
+        # that its own step never sets, and a temporary file filled from the head, by a download or not at all.
+        unknown = "$RUNNER_TEMP/x.toml"
+        filled = (f'git show "HEAD:{extra}" > "{unknown}"', f'curl -o "{unknown}" https://example.invalid/x', "true")
+        for label, text, found in (
+            ("another step's variable", f"      - name: Other\n        run: config={extra}\n{step}"
+                                        "        run: betterleaks git . --config $config\n", {"$config"}),
+            *((line, f"{step}        run: |\n          config=\"{unknown}\"\n          {line}\n"
+                     "          betterleaks git . --config \"$config\"\n", {unknown}) for line in filled),
+        ):
+            with self.subTest(form=label):
+                self.assertEqual(_betterleaks_configs(text), found)
         with self.assertRaisesRegex(AssertionError, "BETTERLEAKS_CONFIG_TOML"):
             _betterleaks_configs(f"{step}        env:\n          BETTERLEAKS_CONFIG_TOML: x\n")
 

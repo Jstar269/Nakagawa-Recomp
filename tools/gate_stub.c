@@ -105,6 +105,7 @@ int      sched_current_is_launcher(void) { return 0; }
 void    sched_init(CpuState *cpu) { (void)cpu; }
 void    sched_preempt_timer_start(void) {}
 void    sched_preempt_timer_stop(void) {}
+void    sched_host_work_stop(void) {}
 uint32_t sched_terminate_thread(uint32_t uid) { (void)uid; return 0; }
 void    sched_exit_current(int32_t status) { (void)status; }
 void    sched_exit_current_delete(int32_t status) { (void)status; }
@@ -226,6 +227,9 @@ uint32_t ge_run_list(uint32_t addr, int resume) { (void)addr; (void)resume; retu
 uint32_t ge_last_finish_id(void) { return 0u; }
 uint32_t ge_framebuffer(void) { return 0u; }
 uint32_t g_ge_stall_addr = 0;
+/* No GE thread (ge_shared.h): the driver's gates at the end of a run find nothing in flight. */
+int g_ge_thread_busy = 0;
+void ge_thread_gate_slow(int why) { (void)why; }
 typedef struct GeGpuHooks GeGpuHooks;
 GeGpuHooks *ge_hooks = NULL;
 int ge_loaded = 0;
