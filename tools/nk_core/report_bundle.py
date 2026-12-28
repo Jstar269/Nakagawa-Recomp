@@ -70,7 +70,7 @@ EXCLUDED_SUFFIXES = frozenset({
     ".mdmp", ".dump", ".trace", ".tr", ".etl", ".key", ".keys", ".pem", ".pfx", ".p12", ".der",
     ".sav", ".dat", ".sfo", ".pgf", ".at3", ".atrac", ".pmf", ".mp4", ".wav", ".zip", ".7z",
     ".rar", ".gz", ".exe", ".dll", ".o", ".obj", ".so", ".psarc", ".db", ".sqlite", ".ghidra",
-    ".gzf", ".rep",
+    ".gzf", ".rep", ".nkrec",
 })
 #: Words in a file name that mark console-bound or key material.
 EXCLUDED_NAME_WORDS = ("fuseid", "fuse_id", "secure_install", "secureinstall", "idstorage",
@@ -540,6 +540,10 @@ def _read_allowed(path: Path, limit: int, plan: BundlePlan, label: str,
     text = raw.decode(encoding, errors="replace") if encoding and cut else _decode(raw)
     if not looks_like_text(text.encode("utf-8") if encoding else raw):
         plan.skipped.append((label, "is not plain text"))
+        return None
+    # A replay is text. Refuse it even under a log name or with its header outside the tail.
+    if re.search(r"^(?:NKREC|NKPAD|NKANSW|NKDLG|NKCLK|NKCKPT|NKREC_END) ", text, re.MULTILINE):
+        plan.skipped.append((label, "contains replay data"))
         return None
     if identity is not None:
         text = redact_text(text, identity)

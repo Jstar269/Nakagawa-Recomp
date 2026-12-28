@@ -133,6 +133,7 @@
 #define TITLE_ID_RECORD_LAST TITLE_ID(0x0000E5u)
 #define TITLE_ID_RECORD_PATH TITLE_ID(0x0000E6u)
 #define TITLE_ID_RECORD_PRIVATE TITLE_ID(0x0000E7u)
+#define TITLE_ID_RECORD_SPACE TITLE_ID(0x0000E8u)
 #define TITLE_ID_PROMPTS TITLE_ID(0x000040u)
 #define TITLE_ID_WAVES TITLE_ID(0x000050u)
 
@@ -1657,6 +1658,12 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                 model->record_next ? NK_UI_STR(TITLE_RECORD_ON_DETAIL)
                                                    : NK_UI_STR(TITLE_RECORD_OFF_DETAIL),
                                 NK_UI_TYPE_BODY_S, theme->paper);
+                if (model->record_space != NULL) {
+                    char space[96];
+                    (void)snprintf(space, sizeof(space), NK_UI_STR(TITLE_RECORD_SPACE_FORMAT),
+                                   model->record_space);
+                    nk_ui_text_role(ui, TITLE_ID_RECORD_SPACE, space, NK_UI_TYPE_BODY_S, theme->paper);
+                }
                 if (model->record_line != NULL) {
                     nk_ui_text_role(ui, TITLE_ID_RECORD_LAST, model->record_line, NK_UI_TYPE_BODY_S,
                                     theme->paper);

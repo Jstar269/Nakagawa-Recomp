@@ -2768,7 +2768,7 @@ static int repeat_launch_child_mode(void) {
     }
     if (fclose(report) != 0) ok = 0;
     /* A recorded session (#4969): what the launch exported for it, as the recording's own text. A
-       run that ends well writes the end line, as the runtime does; a scripted failure has none. */
+       run that ends well writes the end line, as the runtime does; a scripted failure is cut inside it. */
     const char *record = getenv("SR_RECORD");
     if (record && *record) {
         const char *played = getenv("SR_RECORD_PLAYED"), *clock = getenv("SR_DETERMINISTIC_CLOCK");
@@ -2777,7 +2777,7 @@ static int repeat_launch_child_mode(void) {
         if (!recording) return 4;
         if (fprintf(recording, "NKREC played=%s clock=%s cheats=%s online=%s\n%s", played ? played : "",
                     clock ? clock : "", cheats ? cheats : "", online ? online : "",
-                    exit_code == 0 ? "NKREC_END frame=9\n" : "NKPAD cut\n") < 0) ok = 0;
+                    exit_code == 0 ? "NKREC_END frame=9\n" : "NKREC_END frame=9") < 0) ok = 0;
         if (fclose(recording) != 0) ok = 0;
     }
     if (!ok || nk_rename_utf8(pending_report, report_path) != 0) {
@@ -3756,7 +3756,7 @@ static void test_report_this_game(void) {
     PlayerReportFacts facts = {
         "Synthetic & Co. #1 + \xE3\x83\x86\xE3\x83\x8B\xE3\x82\xB9", "TEST00042", "1.01",
         "v0.0.2-dev (commit 3efc890)", "Windows (x86-64)",
-        "stopped at unsupported-import-scenetadhocinit"
+        "stopped at unsupported-import-scenetadhocinit", NULL
     };
     assert(player_report_discussion_url(&facts, RP_HOME, user, NULL, url, sizeof(url)));
     assert(strncmp(url, "https://github.com/Jstar269/nakagawa-recomp/discussions/new"
@@ -3790,6 +3790,7 @@ static void test_report_this_game(void) {
         PlayerReportFacts big = facts;
         big.title_name = long_title;
         big.problem = long_title;
+        big.recording = "complete, 18446744073709551615 bytes, end frame 4294967295";
         assert(player_report_discussion_url(&big, RP_HOME, user, NULL, url, sizeof(url)));
         assert(strlen(url) <= PLAYER_REPORT_URL_MAX);
         assert(report_url_is_encoded(url));
@@ -3836,7 +3837,7 @@ static void test_report_this_game(void) {
         assert(strcmp(value, "stopped at unsupported-import-scenetadhocinit") == 0);
         PlayerReportFacts from_card = {
             app->games[0].title_name, app->games[0].disc_id, app->games[0].disc_version,
-            "v0.0.2-dev", player_platform_name(), value
+            "v0.0.2-dev", player_platform_name(), value, NULL
         };
         assert(player_report_discussion_url(&from_card, RP_HOME, user, NULL, url, sizeof(url)));
         assert(strstr(url, "Synthetic") == NULL && strstr(url, "synthetic") == NULL);
@@ -4223,7 +4224,7 @@ static void test_report_this_game(void) {
                 assert(strstr(report, "alice") == NULL);
 
                 PlayerReportFacts named = {"alice 1", "alice 2", "alice 3",
-                                           "alice 4", "alice 5", "alice 6"};
+                                           "alice 4", "alice 5", "alice 6", NULL};
                 assert(player_report_discussion_url(&named, NULL, "alice", NULL, url,
                                                     sizeof(url)));
                 assert(strstr(url, "alice") == NULL);
@@ -30945,7 +30946,7 @@ static void test_home_behind_a_link_is_hidden(void) {
     assert(strstr(report, name) == NULL);
     snprintf(text, sizeof(text), "stopped at %s%cx", real, sep);
     PlayerReportFacts facts = {"Synthetic", "TEST00042", "1.00", "v0.0.0-test",
-                               player_platform_name(), text};
+                               player_platform_name(), text, NULL};
     assert(player_report_discussion_url(&facts, home, NULL, NULL, url, sizeof(url)));
     assert(strstr(url, name) == NULL);
     free(app);
@@ -55598,6 +55599,13 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     const PlayerSettings settings = app->settings;
     assert(nk_platform_get_path(NK_PATH_LOGS, logs, sizeof(logs)));
 
+    /* The space is there to read before the folder is, and reading it makes none. */
+    char folder[NK_MAX_PATH], url[PLAYER_REPORT_URL_MAX + 1], body[2048];
+    uint64_t free_bytes = 0u;
+    removal_test_path(folder, sizeof(folder), logs, "recordings", NULL, NULL);
+    assert(player_app_recording_space(&free_bytes) && free_bytes > 0u);
+    assert(nk_platform_path_missing(folder));
+
     /* Off: nothing is recorded, and nothing is named. */
     assert(!player_app_record_next(app, index));
     recording_test_session(app, index, "0");
@@ -55636,7 +55644,26 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     assert(player_app_recording_state(app, other) == PLAYER_RECORDING_NONE);
     memcpy(app->games[other].disc_id, other_id, sizeof(other_id));
 
-    /* The same with Local play on, which reaches the launch as online play. */
+    assert(player_app_recording_space(&free_bytes) && free_bytes > 0u);
+    snprintf(first, sizeof(first), "%s", app->recording_path);
+    assert(player_app_report_url(app, index, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)));
+    snprintf(text, sizeof(text), "- Last recording: complete, %llu bytes, end frame 9\n",
+             (unsigned long long)app->recording_bytes);
+    assert(strstr(body, text) && !strstr(body, "nkrec"));
+
+    /* The same with Local play on, which reaches the launch as online play. Every name of the next
+       minute is taken: this recording gets a numbered one, and those files stay.
+       MUTANT: player_recording_new_file takes the name as it is -- a file of that name is lost. */
+    const int stem = (int)(strlen(first) - strlen("20261224-120000.nkrec"));
+    const time_t start = time(NULL);
+    char stamp[16], taken[NK_MAX_PATH];
+    for (int s = 0; s < 60; s++) {
+        const time_t when = start + s;
+        assert(strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&when)) == 15u);
+        snprintf(taken, sizeof(taken), "%.*s%s.nkrec", stem, first, stamp);
+        if (strcmp(taken, first) != 0) write_text_file(taken, "kept");
+    }
     player_app_set_record_next(app, index, true);
     app->settings.online_play = false;
     app->settings.local_play = true;
@@ -55648,6 +55675,19 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     app->settings = settings;
     assert(player_app_recording_state(app, index) == PLAYER_RECORDING_WHOLE);
     assert(player_app_recording_state(app, other) == PLAYER_RECORDING_NONE);
+    assert(player_app_report_url(app, other, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)) && !strstr(body, "Last recording"));
+    assert(strstr(app->recording_path, "-2.nkrec") && nk_platform_file_exists(first));
+    for (int s = 0; s < 60; s++) {
+        const time_t when = start + s;
+        assert(strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&when)) == 15u);
+        snprintf(taken, sizeof(taken), "%.*s%s.nkrec", stem, first, stamp);
+        if (strcmp(taken, first) == 0) continue;
+        char *kept = read_file_contents(taken, &size);
+        assert(kept && size == 4u && memcmp(kept, "kept", 4u) == 0);
+        free(kept);
+        assert(nk_remove_utf8(taken) == 0);
+    }
     snprintf(first, sizeof(first), "%s", app->recording_path);
     assert(strncmp(first, logs, strlen(logs)) == 0 && strstr(first, "recordings") != NULL);
     char *held = read_file_contents(first, &size);
@@ -55667,16 +55707,19 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     recording_test_session(app, index, "3");
     assert(player_app_recording_state(app, index) == PLAYER_RECORDING_CUT_SHORT && app->recording_bytes > 0u);
     assert(dev_log_contains(app, ".nkrec: cut short, "));
+    assert(player_app_report_url(app, index, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)));
+    assert(strstr(body, "- Last recording: cut short, ") && !strstr(body, "end frame"));
 
     for (int how = 0; how < 3; how++) recording_test_stopped_session(app, index, how);
 
     /* A folder that cannot be used: the game does not start, the switch stays on, and turning it
        off plays without a recording. */
-    char folder[NK_MAX_PATH], aside[NK_MAX_PATH];
-    removal_test_path(folder, sizeof(folder), logs, "recordings", NULL, NULL);
+    char aside[NK_MAX_PATH];
     removal_test_path(aside, sizeof(aside), logs, "recordings-aside", NULL, NULL);
     assert(rename(folder, aside) == 0);
     write_text_file(folder, "a file in the folder's place");
+    assert(!player_app_recording_space(&free_bytes));
     player_app_set_record_next(app, index, true);
     assert(!player_app_launch_game(app, index) && !app->is_game_running);
     assert(strcmp(app->last_error.error_code, "RECORDING_FOLDER_UNAVAILABLE") == 0);
@@ -55709,6 +55752,51 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     free(old_code);
     puts("SESSION_RECORDING one start, then off, and what each session left PASS");
 }
+
+#ifdef NK_SESSION_RUNTIME
+/* #4969, docs/DEBUGGING.md, "A run a person plays": the launcher's recorded session with the real
+   recorder, then its replay with other live input and no window for the dialogs. */
+static void check_recording_replay(PlayerApp *app, int index, const char *root, const char *source) {
+    const GameRecord *game = &app->games[index];
+    char executable_name[sizeof(game->title_id) + sizeof(".exe")];
+    snprintf(executable_name, sizeof(executable_name), "%s.exe", game->title_id);
+    write_runtime_package_fixture_with_source_media(
+        root, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION, executable_name,
+        FIXTURE_SHA256, NK_SESSION_RUNTIME, source);
+    player_app_set_record_next(app, index, true);
+    recording_test_session(app, index, "0");
+    assert(player_app_recording_state(app, index) == PLAYER_RECORDING_WHOLE);
+    assert(dev_log_contains(app, "CHILD_HOST paced=1 "));
+    char state[160] = "";
+    for (size_t i = 0; i < player_dev_log_count(app); ++i) {
+        const char *start = strstr(player_dev_log_line(app, i), "CHILD_FINAL ");
+        if (!start) continue;
+        const char *end = strstr(start, " live_polls=");
+        assert(end && (size_t)(end - start) < sizeof(state));
+        memcpy(state, start, (size_t)(end - start));
+    }
+    assert(state[0]);
+    set_environment_value("SR_REPLAY", app->recording_path);
+    set_environment_value("SR_DETERMINISTIC_CLOCK", "1");
+    recording_test_session(app, index, "0");
+    set_environment_value("SR_REPLAY", "");
+    set_environment_value("SR_DETERMINISTIC_CLOCK", "");
+    assert(dev_log_contains(app, "REPLAY_COMPLETE frame=23 checkpoints=1 "));
+    assert(dev_log_contains(app, "CHILD_HOST paced=0 dialog_calls=0 dialogs=6"));
+    assert(dev_log_count(app, state) == 2u);
+
+    char url[PLAYER_REPORT_URL_MAX + 1], body[2048], expected[96];
+    assert(player_app_report_url(app, index, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)));
+    snprintf(expected, sizeof(expected), "- Last recording: complete, %llu bytes, end frame 23\n",
+             (unsigned long long)app->recording_bytes);
+    assert(strstr(body, expected));
+    assert(!strstr(body, ".nkrec") && !strstr(body, "NKPAD") && !strstr(body, "NKANSW") &&
+           !strstr(body, "NKDLG") && !strstr(body, "SLOT-2") && !strstr(body, "SAVEDATA") &&
+           !strstr(body, "DATA.BIN") && !strstr(body, root) && !strpbrk(body, "/\\"));
+    puts("SESSION_RECORDING synthetic replay and public report PASS");
+}
+#endif
 
 /* #3951: a package launch on the shared Memory Stick backs up the title's units before Play, as
    Back up on the Saves page takes them: a change to them makes a snapshot, an unchanged stick or
@@ -55999,6 +56087,9 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     }
 
     check_session_recording(app, index, 1, scratch, self, source);
+#ifdef NK_SESSION_RUNTIME
+    check_recording_replay(app, index, scratch, source);
+#endif
 
     restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
     restore_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", old_report_env, had_report_env);

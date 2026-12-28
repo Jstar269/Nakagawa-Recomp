@@ -2128,6 +2128,7 @@ struct PlayerApp {
     char recording_path[NK_MAX_PATH];
     PlayerRecordingState recording_state;
     uint64_t recording_bytes;
+    uint32_t recording_end_frame;
     /* Settings > Enhanced opened from a title's page (player_app_open_title_enhanced): that
        game's normalised disc key, so a re-sync that reorders the games cannot point the page at
        another game; empty for the library's page. Any other view clears it, and a re-sync that
@@ -3422,6 +3423,8 @@ typedef struct {
     const char *version;      /* "v0.1.0 (commit 3efc890)" */
     const char *platform;     /* player_platform_name() */
     const char *problem;      /* the named boundary or stop code; "" from a title page */
+    const char *recording;    /* how the game's last recorded session ended (#4969): its result,
+                                 size and last frame, never its name, path or input; NULL or "" for none */
 } PlayerReportFacts;
 /* "Windows (x86-64)", "Linux (arm64)", ...: the system the player was built for. */
 const char *player_platform_name(void);
@@ -4454,6 +4457,8 @@ typedef struct {
  * while a game starts or runs. */
 bool player_app_record_next(const PlayerApp *app, int index);
 void player_app_set_record_next(PlayerApp *app, int index, bool on);
+/* The bytes free where recordings are saved. It creates no folder. */
+bool player_app_recording_space(uint64_t *available);
 /* What became of the last recorded session of games[index]: NONE when this launcher recorded
  * none. */
 PlayerRecordingState player_app_recording_state(const PlayerApp *app, int index);

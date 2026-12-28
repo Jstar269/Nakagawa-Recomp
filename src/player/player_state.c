@@ -4338,20 +4338,33 @@ PlayerRecordingState player_app_recording_state(const PlayerApp *app, int index)
         ? app->recording_state : PLAYER_RECORDING_NONE;
 }
 
-/* A new file in <logs>/recordings, named for the game and the time so none is replaced. False
-   with the folder in `folder` when it cannot be made or a name does not fit. */
+static bool player_recording_folder(char folder[NK_MAX_PATH], char logs[NK_MAX_PATH]) {
+    if (nk_platform_get_path(NK_PATH_LOGS, logs, NK_MAX_PATH) &&
+        player_join_path(folder, NK_MAX_PATH, logs, "recordings")) return true;
+    folder[0] = '\0';
+    return false;
+}
+
+bool player_app_recording_space(uint64_t *available) {
+    char folder[NK_MAX_PATH], logs[NK_MAX_PATH];
+    if (!player_recording_folder(folder, logs)) return false;
+    if (nk_platform_path_missing(folder)) return nk_platform_available_disk_bytes(logs, available);
+    return nk_platform_dir_exists(folder) && nk_platform_available_disk_bytes(folder, available);
+}
+
+static bool player_saves_free_path(char *out, size_t out_size, const char *base,
+                                   const char *ext, unsigned first, unsigned last);
+
+/* A new file in <logs>/recordings, named for the game and the time, and numbered where a start in
+   the same second has the name, so none is replaced. False with the folder in `folder` when it
+   cannot be made or a name does not fit. */
 static bool player_recording_new_file(const char *key, char folder[NK_MAX_PATH], char path[NK_MAX_PATH]) {
-    char logs[NK_MAX_PATH], stamp[16], name[64];
-    folder[0] = path[0] = '\0';
-    if (!nk_platform_get_path(NK_PATH_LOGS, logs, sizeof(logs))) return false;
-    if (!player_join_path(folder, NK_MAX_PATH, logs, "recordings")) {
-        folder[0] = '\0';
-        return false;
-    }
+    char logs[NK_MAX_PATH], stamp[16], name[64], base[NK_MAX_PATH];
     player_app_save_stamp_now(stamp, sizeof(stamp));
-    snprintf(name, sizeof(name), "%s-%s.nkrec", key, stamp);
-    if (nk_platform_mkdir_p_private(folder) && nk_platform_dir_exists(folder) &&
-        player_join_path(path, NK_MAX_PATH, folder, name)) return true;
+    snprintf(name, sizeof(name), "%s-%s", key, stamp);
+    if (player_recording_folder(folder, logs) && nk_platform_mkdir_p_private(folder) &&
+        nk_platform_dir_exists(folder) && player_join_path(base, sizeof(base), folder, name) &&
+        player_saves_free_path(path, NK_MAX_PATH, base, ".nkrec", 1u, 99u)) return true;
     path[0] = '\0';
     return false;
 }
@@ -4376,8 +4389,19 @@ static void player_recording_ended(PlayerApp *app) {
         fclose(file);
     }
     tail[got] = '\0';
-    const char *end = strstr(tail, "\nNKREC_END frame=");
-    if (end && tail[got - 1u] == '\n') app->recording_state = PLAYER_RECORDING_WHOLE;
+    static const char marker[] = "\nNKREC_END frame=";
+    const char *end = strstr(tail, marker);
+    if (end) {
+        const char *digits = end + sizeof(marker) - 1u;
+        size_t count = strspn(digits, "0123456789");
+        if (count && count <= 10u && digits + count == tail + got - 1u && digits[count] == '\n') {
+            unsigned long long frame = strtoull(digits, NULL, 10);
+            if (frame <= UINT32_MAX) {
+                app->recording_end_frame = (uint32_t)frame;
+                app->recording_state = PLAYER_RECORDING_WHOLE;
+            }
+        }
+    }
     const char *name = strrchr(app->recording_path, nk_platform_path_separator());
     name = name ? name + 1 : app->recording_path;
     /* The developer log is in the problem report, so the report names the file; the file itself
@@ -11103,6 +11127,7 @@ bool player_report_discussion_url(const PlayerReportFacts *facts, const char *pr
     char disc_version[24];
     char version[64];
     char platform[48];
+    const char *recording = facts && facts->recording ? facts->recording : "";
     char title[1024];
     char body[1024];
     size_t used = 0;
@@ -11135,13 +11160,14 @@ bool player_report_discussion_url(const PlayerReportFacts *facts, const char *pr
              "- Disc version: %s\n"
              "- Nakagawa: %s\n"
              "- System: %s\n"
-             "%s%s%s"
+             "%s%s%s%s%s%s"
              "\n### What I did\n\n\n"
              "### What I saw\n\n",
              name[0] ? name : "Unknown game", disc_id,
              disc_version[0] ? disc_version : "unknown",
              version[0] ? version : "unknown", platform[0] ? platform : "unknown",
-             problem[0] ? "- Problem: " : "", problem, problem[0] ? "\n" : "");
+             problem[0] ? "- Problem: " : "", problem, problem[0] ? "\n" : "",
+             recording[0] ? "- Last recording: " : "", recording, recording[0] ? "\n" : "");
 
     size_t limit = PLAYER_REPORT_URL_MAX < out_size - 1u ? PLAYER_REPORT_URL_MAX : out_size - 1u;
     static const char base[] = PLAYER_REPORT_REPO_URL "/discussions/new?category="
@@ -11184,9 +11210,20 @@ bool player_app_report_url(const PlayerApp *app, int game_index, const ErrorStat
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
     if (error) (void)player_error_report_problem(error, problem, sizeof(problem));
+    char recording[64] = "";
+    const PlayerRecordingState state = player_app_recording_state(app, game_index);
+    if (state == PLAYER_RECORDING_WHOLE) {
+        snprintf(recording, sizeof(recording), "complete, %llu bytes, end frame %u",
+                 (unsigned long long)app->recording_bytes, (unsigned)app->recording_end_frame);
+    } else if (state == PLAYER_RECORDING_CUT_SHORT) {
+        snprintf(recording, sizeof(recording), "cut short, %llu bytes",
+                 (unsigned long long)app->recording_bytes);
+    } else if (state == PLAYER_RECORDING_MISSING) {
+        snprintf(recording, sizeof(recording), "not made");
+    }
     PlayerReportFacts facts = {
         game->title_name, game->disc_id, game->disc_version, version,
-        player_platform_name(), problem
+        player_platform_name(), problem, recording
     };
     PlayerUserIdentity identity;
     player_dev_log_identity(&identity, &profile, &user, &host);

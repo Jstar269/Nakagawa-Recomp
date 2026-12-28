@@ -335,6 +335,8 @@ struct PlayerUiNk {
     char title_input_summary[128];
     char title_local_play_line[256];
     char title_record_line[256];
+    char record_space[32];
+    uint64_t record_space_next_ms;
     char settings_controller[160];
     char settings_online_play_row[160];
     char settings_online_play_status[320];
@@ -4921,6 +4923,17 @@ static void player_ui_title_recording(PlayerUiNk *player, const PlayerApp *app, 
     title->record_shown = player_ui_host_offers_recording(title->host, app->games[index].disc_id);
     title->record_next = player_app_record_next(app, index);
     title->record_enabled = !app->is_game_running && !app->launch_pending;
+    if (title->record_shown && title->record_next) {   /* read again once a second */
+        const uint64_t now = SDL_GetTicks();
+        if (now >= player->record_space_next_ms) {
+            uint64_t available;
+            player->record_space[0] = '\0';
+            if (player_app_recording_space(&available))
+                player_ui_format_size(player->record_space, sizeof(player->record_space), available);
+            player->record_space_next_ms = now + 1000u;
+        }
+        if (player->record_space[0]) title->record_space = player->record_space;
+    }
     if (state == PLAYER_RECORDING_RUNNING) {
         title->record_line = NK_UI_STR(TITLE_RECORD_RUNNING);
     } else if (state == PLAYER_RECORDING_MISSING) {

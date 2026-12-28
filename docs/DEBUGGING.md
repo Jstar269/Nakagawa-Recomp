@@ -2058,8 +2058,10 @@ with too many threads, prints `RECORDING_STOPPED:` and the game goes on.
 The launcher sets this for **Record the next session** on a game's page (Experimental, on a PC, off by
 default). It records one start, with cheats, Online play and Local play off for that session, a checkpoint
 every 3600 vblanks (about a minute, since hashing the memory holds the game up for a moment), and the file
-in `logs/recordings/<DISC_ID>-<date>-<time>.nkrec`. The problem report never includes that file; the
-launcher's log in it gives the file's name.
+in `logs/recordings/<DISC_ID>-<date>-<time>.nkrec`. A second start in the same second adds a number
+before `.nkrec`. The problem report never includes that file, nor a log that holds recorded lines; the
+launcher's log in it gives the file's name. The report link gives only how the last recording ended, its
+size and, for a complete one, the last frame.
 
 To replay one, start the same package's program with `SR_REPLAY` set to the file, `SR_DETERMINISTIC_CLOCK=1`
 and the settings the session had (disc ID, play mode, nickname, language). A replay runs the game again, so

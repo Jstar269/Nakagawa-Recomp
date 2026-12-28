@@ -1021,11 +1021,14 @@ stutter or run at a different speed. The switch is off by default and never the 
 game starts or runs, holds for one game at a time, and is not saved: the start it records turns it off, and so does
 closing Nakagawa. A start that fails leaves it on.
 
+While the switch is on, one more line gives the free space where recordings are saved, unless it cannot be measured.
+
 After a recorded session one more line says how the last recording ended: complete, cut short (the game stopped early
 or the disk filled, for example) or not made. It stays after later sessions that are not recorded. The first two give
 its size, its path in `DATA` `muted`, and what the file holds and that it stays on this device. While the session runs the
 line says to play until the problem happens and then choose Quit to library in the pause menu, because STOP GAME cuts
-the recording short.
+the recording short. The report link of that game carries the result too: the size and, for a complete recording, the
+last frame.
 
 ### Cheats (built)
 
