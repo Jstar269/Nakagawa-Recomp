@@ -24012,6 +24012,9 @@ void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *s
     bool requeued = false;
     for (int i = queue->count - 1; i >= 0; i--) {
         if (queue->entries[i].state != PLAYER_REBUILD_NO_DISC) continue;
+        /* No card's disc is the package's: the discs that are there do not bring it back. It
+           goes when a disc with its ID is added, or when Rebuild all is asked again. */
+        if (queue->entries[i].image == PLAYER_REBUILD_IMAGE_NO_CARD) continue;
         /* Its own image is back, not another one with the disc ID. */
         int game = player_rebuild_entry_game(app, &queue->entries[i]);
         const PlayerOutdatedTitle *title = player_outdated_find_image(
@@ -24099,13 +24102,13 @@ static int player_rebuild_find_count(const PlayerRebuildQueue *queue, int count,
     return -1;
 }
 
-/* PlayerRebuildEntry.image for an image path: FNV-1a, never 0. */
+/* PlayerRebuildEntry.image for an image path: FNV-1a, never 0 or PLAYER_REBUILD_IMAGE_NO_CARD. */
 static uint64_t player_rebuild_image_key(const char *iso_path) {
     uint64_t hash = 0xcbf29ce484222325ULL;
     for (const unsigned char *c = (const unsigned char *)iso_path; c && *c; c++) {
         hash = (hash ^ *c) * 0x100000001b3ULL;
     }
-    return hash ? hash : 1u;
+    return hash && hash != PLAYER_REBUILD_IMAGE_NO_CARD ? hash : 1u;
 }
 
 /* The card a queue entry builds: the image that queued it (#4923), else the first card
@@ -24128,7 +24131,10 @@ static bool player_game_image_there(const GameRecord *game) {
    first card with the disc ID, unless several images share it (#5911). Then it is the image
    the package was built from, by the executable and modules the package records; `first` when
    the package does not say. When that image's file is gone, another card's is used only if it
-   is the same image. Reads the disc images, so never once a frame. */
+   is the same image, and never one the package says it was not built from, whatever checksums
+   the library stored for it: a file can be replaced in place. -1 when every image is there and
+   the package says that of each: it is rebuilt from none of them. Reads the disc images, so
+   never once a frame. */
 static int player_rebuild_package_card(const PlayerApp *app, int first, const char *variant) {
     const char *disc_id = app->games[first].disc_id;
     char root[NK_MAX_PATH];
@@ -24147,8 +24153,10 @@ static int player_rebuild_package_card(const PlayerApp *app, int first, const ch
             recorded = true;
         }
     }
-    /* No image that is there is the package's, so it was built from one that is gone. */
-    int from = recorded && gone >= 0 ? gone : first;
+    /* No image that is there is the package's, so it was built from one that is gone, or
+       from one that no card has. */
+    if (recorded) return gone;
+    int from = first;
     if (player_game_image_there(&app->games[from]) || !app->games[from].content_sha1[0]) return from;
     for (int i = first; i < app->game_count; i++) {
         if (strcmp(app->games[i].disc_id, disc_id) == 0 &&
@@ -25033,9 +25041,14 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id, const char
                     player_rebuild_entry_game(app, waiting) >= 0) image = waiting->image;
                 player_rebuild_queue_drop(next, at);
             }
+            PlayerRebuildState state = PLAYER_REBUILD_PENDING;
             if (!image && player_app_count_games_with_disc_id(app, title->disc_id) > 1) {
-                image = player_rebuild_image_key(
-                    app->games[player_rebuild_package_card(app, index, variant)].iso_path);
+                int card = player_rebuild_package_card(app, index, variant);
+                /* No disc here is the package's: it is left alone, and its cards ask for its
+                   disc as for any that is missing. */
+                if (card < 0) state = PLAYER_REBUILD_NO_DISC;
+                image = card < 0 ? PLAYER_REBUILD_IMAGE_NO_CARD
+                                 : player_rebuild_image_key(app->games[card].iso_path);
             }
             if (next->count >= MAX_LIBRARY_GAMES) {
                 free(next);
@@ -25047,12 +25060,12 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id, const char
             /* The slot may still hold the entry that just moved down: none of it is kept. */
             memset(entry, 0, sizeof(*entry));
             entry->kind = PLAYER_QUEUE_REBUILD;
-            entry->state = PLAYER_REBUILD_PENDING;
+            entry->state = state;
             entry->pinned = true;
             entry->image = image;
             snprintf(entry->disc_id, sizeof(entry->disc_id), "%s", title->disc_id);
             snprintf(entry->variant, sizeof(entry->variant), "%s", variant);
-            ++added;
+            if (state == PLAYER_REBUILD_PENDING) ++added;
         }
     }
     app->rebuild_queue = *next;
@@ -25064,6 +25077,32 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id, const char
     return player_rebuild_queue_start(app, added);
 }
 
+/* Rebuild all found no disc that the package of disc_id and variant was built from: the
+   package is left alone. The queue notes it as skipped for its missing disc, so each card of
+   the disc ID says "Disc missing" and asks for the disc. A request that already waits or
+   builds is a page's own, and stays. */
+static void player_rebuild_queue_note_no_disc(PlayerApp *app, const char *disc_id,
+                                              const char *variant) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    int index = player_rebuild_find(app, disc_id, variant);
+    if (index >= 0) {
+        if (queue->entries[index].state == PLAYER_REBUILD_PENDING ||
+            queue->entries[index].state == PLAYER_REBUILD_ACTIVE) return;
+        player_rebuild_queue_drop(queue, index);
+    }
+    if (queue->count >= MAX_LIBRARY_GAMES || !player_rebuild_disc_id_valid(disc_id)) return;
+    PlayerRebuildEntry *entry = &queue->entries[queue->count++];
+    memset(entry, 0, sizeof(*entry));
+    entry->kind = PLAYER_QUEUE_REBUILD;
+    entry->state = PLAYER_REBUILD_NO_DISC;
+    entry->pinned = true;
+    entry->image = PLAYER_REBUILD_IMAGE_NO_CARD;
+    snprintf(entry->disc_id, sizeof(entry->disc_id), "%s", disc_id);
+    snprintf(entry->variant, sizeof(entry->variant), "%s", variant);
+    player_dev_log_add(app, "rebuild", "%s: no disc here is the one its package was built from; "
+                       "left alone", disc_id);
+}
+
 bool player_app_rebuild_all(PlayerApp *app) {
     if (!app) return false;
     player_rebuild_queue_begin_run(app);
@@ -25073,7 +25112,12 @@ bool player_app_rebuild_all(PlayerApp *app) {
         const char *iso_path = NULL;
         int first = player_app_find_game_by_disc_id(app, title->disc_id);
         if (first >= 0 && player_app_count_games_with_disc_id(app, title->disc_id) > 1) {
-            iso_path = app->games[player_rebuild_package_card(app, first, title->variant)].iso_path;
+            int card = player_rebuild_package_card(app, first, title->variant);
+            if (card < 0) {
+                player_rebuild_queue_note_no_disc(app, title->disc_id, title->variant);
+                continue;
+            }
+            iso_path = app->games[card].iso_path;
         }
         if (player_rebuild_queue_add(app, title->disc_id, iso_path, PLAYER_QUEUE_REBUILD)) {
             added++;

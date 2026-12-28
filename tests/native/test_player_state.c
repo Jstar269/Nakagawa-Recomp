@@ -12590,6 +12590,46 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
     printf("[PLAYER_STATE_TEST] Rebuild all takes the image the package was built from, once PASS\n");
 
+    /* Review 2026-12-27, finding 1: both discs are there, and the package says of each that it
+       was not built from it (files replaced in place). Neither is used: the package is left
+       alone, and both cards say that its disc is missing, also after the next scan.
+       Failing before: it was queued, and rebuilt, from the first card's disc. */
+    static const char needs_disc[] = "Built by an older Nakagawa, and its disc image is missing. "
+                                     "Add the disc again to rebuild it.";
+    write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", false);
+    for (int all = 0; all < 2; all++) {
+        memset(queue, 0, sizeof(*queue));
+        bool started = all ? player_app_rebuild_all(app)
+                           : player_app_rebuild_packages(app, NULL, NULL);
+        int waiting = 0;
+        for (int i = 0; i < queue->count; i++) {
+            if (queue->entries[i].state == PLAYER_REBUILD_PENDING ||
+                queue->entries[i].state == PLAYER_REBUILD_ACTIVE) waiting++;
+        }
+        printf("[PLAYER_STATE_TEST] %s with two images the package rejects: started=%d, "
+               "waiting=%d, expected 0 and 0\n",
+               all ? "Rebuild all" : "Rebuild all old versions", started, waiting);
+        assert(!started && !queue->active && waiting == 0);
+        for (int scanned = 0; scanned < 2; scanned++) {
+            player_app_rebuild_queue_step(app);
+            assert(!app->build_session.is_building);
+            for (int i = 0; i < 2; i++) {
+                assert(player_app_rebuild_card(app, &app->games[i ? second : 0], &card));
+                assert(strcmp(card.word, "Disc missing") == 0 && !card.can_rebuild &&
+                       strcmp(card.detail, needs_disc) == 0);
+            }
+            scan_outdated(app, "9.9.9-test");
+        }
+    }
+    /* The second card's file is the package's disc again: asked again, it is taken. */
+    write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", true);
+    assert(player_app_rebuild_all(app));
+    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
+    assert(player_app_rebuild_card(app, &app->games[0], &card) &&
+           strcmp(card.word, "Queued") == 0);
+    printf("[PLAYER_STATE_TEST] Rebuild all leaves a package alone when no disc here is its own "
+           "PASS\n");
+
     /* The package's own disc is gone (the first card's) and the other is another image: it is
        not used. The queue skips the game, and only the first card says its disc is missing. */
     assert(nk_remove_utf8(isos[0]) == 0);
@@ -12611,14 +12651,36 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     /* The same scan again: the second card's disc does not bring the skipped one back. */
     scan_outdated(app, "9.9.9-test");
     assert(queue->count == 1 && queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
-    /* The library knows the two files as one image: the one that is there is used. */
+    /* The library's stored checksums call the two files one image, but the file that is there
+       holds another executable now, and the package says so: what the package reads from the
+       disc counts, not the checksums (review 2026-12-27, finding 1). Failing before: it was
+       queued from the second card's file. */
     memset(queue, 0, sizeof(*queue));
     snprintf(app->games[0].content_sha1, sizeof(app->games[0].content_sha1),
              "0123456789012345678901234567890123456789");
     memcpy(app->games[second].content_sha1, app->games[0].content_sha1,
            sizeof(app->games[0].content_sha1));
     assert(player_app_rebuild_packages(app, NULL, NULL));
+    printf("[PLAYER_STATE_TEST] equal checksums beside a disc the package rejects: image index "
+           "%d, expected 0\n", player_app_build_queue_entry_game(app, 0));
+    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == 0);
+    player_app_rebuild_queue_step(app);
+    assert(!app->build_session.is_building && queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
+    /* A package that does not say what it was built from: the library knows the two files as
+       one image, and the one that is there is used. */
+    memset(queue, 0, sizeof(*queue));
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(
+        user_root, disc, saved.title_id, SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe",
+        FIXTURE_SHA256, NULL, NULL);
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_rebuild_packages(app, NULL, NULL));
     assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
+    write_runtime_package_fixture_with_source_media(
+        user_root, disc, saved.title_id, SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe",
+        FIXTURE_SHA256, NULL, source_media_json);
+    g_fixture_build_identity = NULL;
+    player_app_runtime_package_cache_invalidate(app);
     printf("[PLAYER_STATE_TEST] a missing disc is replaced only by the same image PASS\n");
 
     /* The second card's page, with the first card's file still gone. */

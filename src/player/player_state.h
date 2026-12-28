@@ -1268,6 +1268,8 @@ typedef enum {
     PLAYER_QUEUE_BUILD          /* it has no package yet: the title page's Add to queue */
 } PlayerQueueKind;
 
+#define PLAYER_REBUILD_IMAGE_NO_CARD UINT64_MAX
+
 typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     PlayerRebuildState state;
@@ -1277,7 +1279,10 @@ typedef struct {
     /* The image whose page queued it (#4923), as a hash of its iso_path: two images can
        share a disc ID and its package folder, and the build reads this one. A whole path
        would add 2 MB to a queue of NK_MAX_GAMES entries. 0, for Rebuild all and old
-       entries without an image, is the first card with the disc ID. */
+       entries without an image, is the first card with the disc ID.
+       PLAYER_REBUILD_IMAGE_NO_CARD is no card's: Rebuild all found that the package says of
+       every image here that it was not built from it, so it is left alone, skipped as for a
+       missing disc, and every card of the disc ID shows that note. */
     uint64_t image;
     /* This session's library.json did not load, and the game is not in the one that took its
        place: it waits here until it is added again, or until the next start, instead of being
