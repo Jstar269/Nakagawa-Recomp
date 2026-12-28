@@ -1,11 +1,10 @@
 # Android development
 
-Status: the launcher builds for arm64-v8a and x86_64. A local APK can include the source-owned demos on
-arm64-v8a only; the demos have run in the emulator under ARM translation. Four retail games have started from
-unchanged PC exports on one phone and reached their first screens
-([what was seen](#build-the-package-on-the-pc-experimental)); none was played beyond those screens in that test,
-gameplay from an unchanged PC export remains unverified, and the on-device document picker
-round trip is unverified. A supported-device list is unavailable ([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
+The launcher builds for arm64-v8a and x86_64. A local APK can include the source-owned demos on
+arm64-v8a only. Four retail games started from unchanged PC exports on a Pixel 11 Pro Fold.
+On a Retroid Pocket Duo, *Hot Shots Tennis* ran through ten minutes of an exhibition match
+([what was seen](#build-the-package-on-the-pc-experimental)). There is no supported-device list
+([#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)).
 
 This page covers building and running the Android app from source. The plan it belongs to is in
 [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md#3-android).
@@ -13,10 +12,9 @@ This page covers building and running the Android app from source. The plan it b
 ## Play on an Android handheld (Experimental)
 
 This is the player route for a 64-bit ARM handheld with Android 11 or later and Vulkan 1.1. The launcher APK
-does not include games, demos or a compiler. You build your own game on a PC first. With a debug build of the
-app, four retail games have started this way on one phone and reached their first screens. None of the four was
-played beyond those screens in this test, so gameplay from an unchanged PC export remains unverified. The one
-title screen measured ran at about 12 frames per second; gameplay speed remains unmeasured in these four tests.
+does not include games, demos or a compiler. You build your own game on a PC first. The disc image and
+the exported build are separate files. The Retroid test covered choosing the exported build. The notes
+do not say how the disc image was added.
 
 1. **Install and open Nakagawa.** In [Releases](https://github.com/Jstar269/Nakagawa-Recomp/releases), open the
    version you want. If it ships Android, use the signed `nakagawa-recomp-<version>-android-arm64.apk` and
@@ -157,6 +155,23 @@ permissions are [below](#permissions-5103).
 at install time. The player still asks you to approve each server. The relay uses unencrypted TCP through
 native sockets, so it needs no exception to Android's [cleartext policy](https://developer.android.com/reference/android/security/NetworkSecurityPolicy).
 The manifest keeps `usesCleartextTraffic="false"` for components that enforce it.
+
+**Manual check on a device** ([#4957](https://github.com/Jstar269/Nakagawa-Recomp/issues/4957)).
+This uses a public relay. Both players must agree to send the [data listed on the card](ONLINE_FEATURES.md#online-play)
+over an unencrypted connection.
+
+1. Start a fresh [Android log capture](#what-to-report). On the Android device and a second installation
+   with a different console ID, leave **Local play** off. Open **Settings > Online and developer > Online play**.
+   Check that the card names `socom.cc` on both, then choose **TURN ON**.
+   Android needs only the install-time `INTERNET` permission for this public server.
+2. Start the same version of an ad hoc game on both, with cheats and 60 FPS game logic off. Create a room
+   in the game on one and join it on the other. Check that both screens show the other player and that
+   each player's actions appear on the other screen during play.
+3. Look under `nakagawa-title` for `HLE: online ad hoc stack active`. This shows the game entered the
+   network code. Note any login failure, timeout or lobby disconnect. Quit and turn **Online play** off on both.
+4. Record the model, Android version, launcher and package commits, game, server and observations in #4957.
+   Mark **PASS** only with the log line and play in both directions, **BLOCKED** if the peer, relay or
+   log is unavailable, or **FAIL** with the first failed step. Keep raw logs, names and console IDs private.
 
 ## Prerequisites
 
@@ -559,8 +574,9 @@ was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its conten
 says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
 cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
 folders are still the export. A title manifest allows a guest module name of up to 128 characters, but the exported
-file at most 64: the build names such a module before it compiles. This route is Experimental, like the rest of the Android build route; the picker round
-trip on a device is unverified until a device result is recorded here.
+file at most 64: the build names such a module before it compiles. This route is Experimental, like the rest of the
+Android build route. On the Retroid Pocket Duo, choosing an exported file, adding it and selecting **Import and play**
+started the game. Choosing the same file again gave “This build is already installed.”
 
 The file is read as untrusted input. All integers are little-endian.
 
@@ -646,22 +662,25 @@ command names no NDK or APK.
 The unchanged export route is Experimental. A source-owned test title builds through it on Windows, and its
 library passes the same ELF, dependency and symbol check as the CI showcase libraries.
 
-On a physical device, four retail games have started from unchanged exports and reached their first screens. In
-December 2026 the four were built on Windows from `b903b0e6f` (with the PATH workaround of
+In December 2026 four retail games were built on Windows from `b903b0e6f` (with the PATH workaround of
 [#4576](https://github.com/Jstar269/Nakagawa-Recomp/issues/4576)), copied to one phone (a Pixel 11 Pro Fold with
 Android 17, folded, and the CI debug APK of the same commit) and imported there with **IMPORT AND PLAY**, with no
 file in the export edited and nothing else in the app's data touched. Each started and reached its first screens:
 *LittleBigPlanet* (UCUS-98744) its language selection, *Hot Shots Tennis: Get a Grip* (UCUS-98701) its first logo,
 *Gran Turismo* (UCUS-98632) its legal notice and *Star Wars Battlefront: Elite Squadron* (ULUS-10390) its title
-screen. Each was seen once, in screenshots. No game button was pressed and nobody listened to the sound, so
-none of the four was played beyond those screens in this test: gameplay, sound, input and saves from an
-unchanged export are still unverified on a device. The one title screen measured, the last game's, drew 11.6
-frames per second over eight seconds ([#4578](https://github.com/Jstar269/Nakagawa-Recomp/issues/4578)); the
-other three were not measured, and gameplay speed remains unmeasured in these four tests.
+screen. The Pixel test checked one screenshot per game. The last game's title screen drew 11.6 frames per
+second over eight seconds ([#4578](https://github.com/Jstar269/Nakagawa-Recomp/issues/4578)).
+
+On a Retroid Pocket Duo with the debug app and game package built from `7255ea181857`,
+*Hot Shots Tennis: Get a Grip* ran for ten minutes in an exhibition match with Cross pressed once a second.
+The match resumed in the same process after all ten returns from Home. The test also confirmed name entry
+with Android's keyboard. The disc copy was checked by SHA-256. The notes record a separate
+[exported file](#the-exported-file) import but do not say whether the match used that export unchanged
+or whether the disc was picked on the handheld.
+
 Earlier Android gameplay was seen under other conditions, including injected keys or a launch workaround (see
 [#4030](https://github.com/Jstar269/Nakagawa-Recomp/issues/4030) and [`COMPATIBILITY.md`](COMPATIBILITY.md)).
-Those reports do not establish gameplay through the unchanged-export route described here. An earlier device run
-came before
+An earlier device run came before
 [#4100](https://github.com/Jstar269/Nakagawa-Recomp/pull/4100) added `title-manifest.json` to the export, and
 reached gameplay only after the app's own profile for the disc was replaced by hand
 ([#4068](https://github.com/Jstar269/Nakagawa-Recomp/issues/4068)).
@@ -1025,9 +1044,8 @@ needs route B.
    ```
 
 4. Start the launcher from the app drawer. An APK built with `nk.demos` carries the showcase
-   demos where the library looks for them. Whether a device lists them and starts them with
-   **Play** has not been checked; so far only the emulator under ARM translation has, which is
-   not a device result ([Run in the emulator](#run-in-the-emulator), [Limits](#limits)). The
+   demos where the library looks for them. **Play** started the 3D demo on the Retroid Pocket Duo.
+   Both demos ran in the [emulator](#run-in-the-emulator) under ARM translation. The
    `adb shell am start` command under [Run in the emulator](#run-in-the-emulator) starts one
    directly. On a device, `<app files>` is the same `/data/user/0/io.github.jstar269.nakagawa/files`.
 
@@ -1047,7 +1065,8 @@ needs route B.
   then do it once more. Before the presenter replaced a lost surface, the demo in the emulator
   kept running unseen and did not draw again after returning. With that change (the Lifecycle
   row below) the picture comes back in the emulator, after Home and a return and after screen off
-  and on. No physical device has run it yet. Report whether the picture comes back after each return.
+  and on. On the Retroid Pocket Duo the demo drew again after all 50 returns from Home. Screen off
+  and on was not checked there. Report whether the picture comes back after each return.
 - The same rotate, fold and background steps on the launcher.
 - **Name entry.** In a game's text entry (the PSP's own keyboard, such as a new game's name), the
   system keyboard opens. Type a name, then press the system keyboard's Enter or Done: the entry
@@ -1417,14 +1436,14 @@ Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet
 
 | Area | Status |
 | --- | --- |
-| Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
-| Disc import | The system document picker (SAF) hands the launcher a document URI. A background copy checks the provider's length when available and checks the local write against the bytes received. A second file with the same name is refused. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
-| Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); four retail games built this way have been imported on one phone and reached their first screens; none was played beyond those screens in that test. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **IMPORT AND PLAY** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
+| Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder. Both start, run and return to their detail page with exit code 0 in the [emulator](#run-in-the-emulator) under ARM translation. The 3D demo ran on the Retroid Pocket Duo. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
+| Disc import | The system document picker (SAF) hands the launcher a document URI. A background copy checks the provider's length when available and checks the local write against the bytes received. A second file with the same name is refused. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Retroid notes do not confirm use of the disc picker. |
+| Packages from a PC | Experimental. `nk_cli.py build-package --target android` exports a stock arm64 package and its identity. **Import and play** needs a matching disc in the library. Four unchanged exports started on the Pixel. The Retroid test covered picking and starting an [exported file](#the-exported-file). |
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the device | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
-| Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. While the app is in the background the scheduler holds the game: no guest time, VBLANK or alarm passes for the time away, its sound is held once, and a pause menu left open stays open on return. The same holds during text entry or a dialog, and when SDL delivers the background and return events together after the return, as it does when its event pump blocks while the app is paused. Losing focus alone does not pause the game. Checked by host selftests only; the scheduler's background hold has not run on a device. |
+| Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. While the app is in the background the scheduler holds the game: no guest time, VBLANK or alarm passes for the time away, its sound is held once, and a pause menu left open stays open on return. The same holds during text entry or a dialog, and when SDL delivers the background and return events together after the return, as it does when its event pump blocks while the app is paused. Losing focus alone does not pause the game. Host selftests check the scheduler's timing. The Retroid test confirmed that the match resumed after Home. It did not measure guest time while the app was in the background. |
 | Input | SDL gamepads reach the runtime's ordinary input path. Without a controller the game window draws an on-screen touch pad (#4211): L and R in the top corners with Pause between them, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). While a game controller is open the pad hides and touches on it press nothing (a finger held as the controller connects lets go; touch works again as soon as the last controller disconnects). A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. The host touch and in-game UI selftests cover the pad. Device testing is pending. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
-| Devices | The showcase APK results above are from the emulator. Four retail games have started from unchanged PC exports on one phone and reached their first screens ([what was seen](#build-the-package-on-the-pc-experimental)); none was played beyond those screens in that test, so gameplay from an unchanged PC export remains unverified, and the one title screen measured drew 11.6 frames per second. Earlier retail runs on a handheld were made under other conditions (same section). The native test set has run on one physical arm64 Android 16 handheld ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
+| Devices | The Pixel 11 Pro Fold reached the first screens of four games. The Retroid Pocket Duo ran ten minutes of a *Hot Shots Tennis* match ([what was seen](#build-the-package-on-the-pc-experimental)). The [native tests](#native-tests-on-a-device) ran on one physical arm64 Android 16 handheld. Memory and API floors have not been measured. |
 
 <!-- issue-links: #360 -->
