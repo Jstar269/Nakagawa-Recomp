@@ -1,0 +1,74 @@
+diff --git a/docs/RUNTIME_PACKAGING_ARCHITECTURE.md b/docs/RUNTIME_PACKAGING_ARCHITECTURE.md
+index ee4eb46cc..67548869f 100644
+--- a/docs/RUNTIME_PACKAGING_ARCHITECTURE.md
++++ b/docs/RUNTIME_PACKAGING_ARCHITECTURE.md
+@@ -754,9 +754,9 @@ that still runs holds open, and never through a link.
+ Android has no relay: its game writes the run log itself, and gives the blocks
+ between the first 1 MiB and the last 16 MiB back to the file system while it
+ runs. Those parts read as zeros and the file's length and offsets stay as they
+-were. Blocks with a `BOOT_EVENT` or `SEMANTIC_BOUNDARY` line stay too, up to
+-4 MiB of them, so the file takes about 21 MiB at most. The kept log is the last
+-16 MiB, as before. Where the file system refuses, the file ends with an
++were. Blocks with a `BOOT_EVENT`, `SEMANTIC_BOUNDARY` or `SR_MARK` line stay
++too, up to 4 MiB of them, so the file takes about 21 MiB at most. The kept log
++is the last 16 MiB, as before. Where the file system refuses, the file ends with an
+ `OUTPUT_STOPPED` line and the rest is only in the system log
+ ([#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)).
+ 
+diff --git a/src/core/nk_platform_posix.c b/src/core/nk_platform_posix.c
+index 662c80e16..3a4331ddd 100644
+--- a/src/core/nk_platform_posix.c
++++ b/src/core/nk_platform_posix.c
+@@ -4030,8 +4030,9 @@ static bool s_android_log_thread_running;
+    by offset while the game appends to it, but not on the disk: beyond its first
+    NK_ANDROID_RUN_LOG_HEAD_BYTES and its last NK_ANDROID_RUN_LOG_TAIL_BYTES (what
+    nk_launch_keep_run_log keeps: NK_LAUNCH_RUN_LOG_MAX_BYTES) its blocks are given back and read
+-   as zeros. Blocks with a line the launcher takes (BOOT_EVENT, SEMANTIC_BOUNDARY) stay, up to
+-   NK_ANDROID_RUN_LOG_EVENT_BLOCKS of them, since the launcher may read only once the game ends. */
++   as zeros. Blocks with a line the launcher takes (BOOT_EVENT, SEMANTIC_BOUNDARY, a player's
++   SR_MARK) stay, up to NK_ANDROID_RUN_LOG_EVENT_BLOCKS of them, since the launcher may read only
++   once the game ends. */
+ #define NK_ANDROID_RUN_LOG_HEAD_BYTES ((int64_t)1 << 20)
+ #define NK_ANDROID_RUN_LOG_TAIL_BYTES ((int64_t)16 << 20)
+ #define NK_ANDROID_RUN_LOG_EVENT_BLOCKS 1024u
+@@ -4049,7 +4050,7 @@ static bool s_android_run_log_events_dropped;
+    it (the launcher's reader needs that newline: a line it joins after zeros is no line). The
+    launcher takes no line longer than 1023 bytes, so one block on either side is enough. */
+ static void android_run_log_mark_events(const char *data, size_t size, bool *keep) {
+-    static const char *const marks[] = { "BOOT_EVENT", "SEMANTIC_BOUNDARY: " };
++    static const char *const marks[] = { "BOOT_EVENT", "SEMANTIC_BOUNDARY: ", "SR_MARK: " };
+     const size_t block = (size_t)NK_ANDROID_RUN_LOG_BLOCK;
+     const size_t blocks = (size_t)(NK_ANDROID_RUN_LOG_STEP_BYTES / NK_ANDROID_RUN_LOG_BLOCK);
+     for (size_t m = 0; m < sizeof(marks) / sizeof(marks[0]); ++m) {
+diff --git a/tools/test_android_build.py b/tools/test_android_build.py
+index 3b02c3097..c26e2004b 100644
+--- a/tools/test_android_build.py
++++ b/tools/test_android_build.py
+@@ -6329,6 +6329,7 @@ int main(int argc, char **argv) {
+     for (long i = 0; i < lines; ++i) {
+         if (i % every == 0) printf("BOOT_EVENT phase=probe n=%ld\n", i);
+         else if (i % every == every / 2) printf("[hle] %0600d SEMANTIC_BOUNDARY: n=%ld\n", 0, i);
++        else if (i % every == every / 3) printf("SR_MARK: problem=other n=%ld\n", i);
+         else printf("line %09ld .....................................................\n", i);
+     }
+     printf("the last line");
+@@ -6394,14 +6395,17 @@ class AndroidRunLogBoundTests(unittest.TestCase):
+                 return f"BOOT_EVENT phase=probe n={i}\n"
+             if i % every == every // 2:
+                 return f"[hle] {0:0600d} SEMANTIC_BOUNDARY: n={i}\n"
++            if i % every == every // 3:
++                return f"SR_MARK: problem=other n={i}\n"
+             return f"line {i:09d} " + "." * 53 + "\n"
+         return "".join(map(line, range(lines))).encode() + b"the last line\n"
+ 
+     @staticmethod
+     def _taken(data: bytes) -> list[bytes]:
+-        """The event lines the launcher's reader takes: a line with a zero byte is none."""
++        """The event and mark lines the launcher's reader takes: a line with a zero byte is none."""
+         return [line for line in data.split(b"\n")
+-                if b"\0" not in line and (b"BOOT_EVENT" in line or b"SEMANTIC_BOUNDARY: " in line)]
++                if b"\0" not in line and (b"BOOT_EVENT" in line or b"SEMANTIC_BOUNDARY: " in line
++                                          or line.startswith(b"SR_MARK: "))]
+ 
+     def test_a_short_run_is_kept_byte_for_byte(self) -> None:
+         data, _, said = self._run(0, 200000, 5000)

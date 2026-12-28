@@ -2,7 +2,7 @@
 
 Branch `claude/rtz-reviews-20261228`, based on main 26371af4ca8b (#6149 landed). It holds only this file, the reviews and
 patches under `rtz-reviews/`. Take single patches from it; don't merge the branch. Nothing was posted on GitHub and
-nothing was pushed to an author's branch. State: 28 Dec 2026, 23:55Z.
+nothing was pushed to an author's branch. State: 28 Dec 2026, 23:38Z.
 
 ## Verdicts
 
@@ -20,6 +20,7 @@ nothing was pushed to an author's branch. State: 28 Dec 2026, 23:55Z.
 | Issues lane: d123bdd9a (#1386) | d123bdd9a | **CHANGES**, repair ready | [text](rtz-reviews/rtz-issues-fixes.md) |
 | Fixes lane: e549ab544 (#6084), d70306944 (#4027), 3dd5fa6e8 (#4817), 044fbd396 (#5924), 122e6b499 (tests of #4009) | each commit | **APPROVE** | [text](rtz-reviews/rtz-fixes.md) |
 | Fixes lane: 81dc5b63f (#4009) | 81dc5b63f | **CHANGES**, repair ready | [text](rtz-reviews/rtz-fixes.md) |
+| claude/rtz-android-20261228 (#5381, #5211, #6103, #3750, #5109, #5103) | 977b934ae3fa | **CHANGES**, repair ready | [text](rtz-reviews/rtz-android.md) |
 
 Each reviewer was a separate agent that had been given no other opinion and took the author's report as claims to check.
 The lane itself ran the main blocking input of the saves and of the stack switch again, on the old and
@@ -89,6 +90,17 @@ patch file for it here is no longer needed.
 - b273ddfb2 calls its values MEASURED, but PSP-AT3-006 still says NOT_RUN. Fill in the run or change the word.
 - The issues lane's closing text for #317 comes from the comparison branch, whose "ten gates" are main's 13 today. Change it
   before it is posted.
+
+### claude/rtz-android-20261228: one repair, then it can land
+- **The new limit of an Android run log throws away the player's own problem marks.** #6149 keeps the last 64 `SR_MARK`
+  lines of a long run, but the trim (3e472c51a) doesn't know them: of 20 marks in a 69 MB log 5 were left, and the log
+  counted 1 cut mark where 16 is right.
+  Take `patches/rtz-android-3e472c51a-keep-problem-marks.patch`: one word in the code, its comment and page, and the test,
+  which fails without it and passes with it.
+- Everything else holds, the update path included: only the signed release's checksum lets an APK install, no file can be
+  swapped after the check, and the removal at start deletes only this project's own older APKs.
+- Drop `HANDOVER-rtz-android.md`. Its patch for the join is out of date; the review says which parts are still needed.
+- Nothing ran on a device or with the NDK.
 
 ### Contributors' pull requests
 | Pull request | What to land | Checked |
