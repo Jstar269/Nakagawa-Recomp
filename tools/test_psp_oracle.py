@@ -21619,7 +21619,8 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
     def test_the_attended_drive_waits_for_the_person_and_cancels_nothing_early(self) -> None:
         code = self._code("HLE_CASE_UTILITY_ATTENDED_NETCONF")
         self.assertIn("#define HLE_UD_ATTEND_POLLS 5400u", code)
-        self.assertIn("#define HLE_UD_ATTEND_RUN_PROBE 30u", code)
+        # None while the dialog runs: that call never returned on boot 276, and the PSP powered itself off.
+        self.assertIn("\n#define HLE_UD_ATTEND_RUN_PROBE 0u\n", code)
         drive = self._body(code, "static void hle_ud_attend_drive(HleUdRun *r)")
         # Bounded: one poll per vblank, at most the attended window.
         self.assertIn("for (uint32_t i = 0; i < HLE_UD_ATTEND_POLLS; i++) {", drive)
@@ -21627,8 +21628,9 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
         # No cancel bound ends a RUNNING or INIT dialog inside the window.
         for gone in ("HLE_UD_CANCEL_POLLS *", "HLE_UD_INIT_CANCEL_POLLS", "HLE_UD_RUN_SHUTDOWNS"):
             self.assertNotIn(gone, drive)
-        # Update(1) on every RUNNING poll but the one probe poll; every ShutdownStart goes through
-        # the marked helper, once in each status.
+        # The count starts at 1, so poll 0 never comes: Update(1) on every RUNNING poll. Every
+        # ShutdownStart goes through the marked helper, once in each other status.
+        self.assertIn("running++;\n            if (running == HLE_UD_ATTEND_RUN_PROBE", drive)
         self.assertIn("running == HLE_UD_ATTEND_RUN_PROBE && !r->accepted", drive)
         self.assertEqual(drive.count("r->t->update(1)"), 1)
         self.assertNotIn("r->t->shutdown()", drive)
