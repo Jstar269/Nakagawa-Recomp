@@ -316,7 +316,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             badge = model->converting_package ? NK_UI_STR(WIZARD_DISC_BADGE_CONVERTING)
                                               : NK_UI_STR(WIZARD_DISC_BADGE_COPYING);
             tone = theme->warning;
-        } else if (model->extraction_complete) {
+        } else if (model->files_copied) {
             badge = NK_UI_STR(WIZARD_DISC_BADGE_STAGED);
         } else if (model->extraction_failed) {
             badge = NK_UI_STR(WIZARD_DISC_BADGE_COPY_FAILED);
@@ -513,8 +513,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0u, PLAYER_UI_WIZARD_BACK},
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
             };
-            if (model->extraction_complete) buttons[0].label = NK_UI_STR(WIZARD_CONTINUE);
-            else if (model->extraction_failed) buttons[0].label = NK_UI_STR(WIZARD_RETRY_COPY);
+            if (model->extraction_failed) buttons[0].label = NK_UI_STR(WIZARD_RETRY_COPY);
             wizard_foot(ui, buttons, 3u, &result);
         } else {
             static const WizardButton buttons[] = {
@@ -541,22 +540,28 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             buttons[0].op = PLAYER_UI_WIZARD_CANCEL;
             buttons[1] = buttons[2];
         }
-        wizard_text(ui, 0u, model->building ? NK_UI_STR(WIZARD_BUILDING) : model->runtime_ready ? NK_UI_STR(WIZARD_READY_TO_PLAY)
-                            : can_build ? NK_UI_STR(WIZARD_FILES_STAGED_TITLE)
-                                        : NK_UI_STR(WIZARD_DISC_BADGE_STAGED),
-                    NK_UI_TYPE_TITLE_XL, theme->paper);
+        const char *title = can_build ? NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE)
+                                      : NK_UI_STR(ADAPTER_LIBRARY_NEEDS_SETUP);
+        if (model->building) title = NK_UI_STR(WIZARD_BUILDING);
+        else if (model->runtime_ready) title = NK_UI_STR(WIZARD_READY_TO_PLAY);
+        else if (model->files_copied)
+            title = can_build ? NK_UI_STR(WIZARD_FILES_STAGED_TITLE) : NK_UI_STR(WIZARD_DISC_BADGE_STAGED);
+        wizard_text(ui, 0u, title, NK_UI_TYPE_TITLE_XL, theme->paper);
         const uint32_t tone = model->building ? theme->accent_dark
                             : model->runtime_ready ? theme->ready : theme->warning;
         if (scr_wizard_box_begin(ui, tone)) {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_2);
             if (nk_ui_begin_container(ui, WIZ_ID_TEXT + 0x20u, &row, NULL)) {
-                (void)snprintf(line, sizeof(line), NK_UI_STR(ADAPTER_QUEUE_BUILD_PROGRESS), model->percent);
-                nk_ui_status_pill(ui, WIZ_ID_TEXT + 0x21u,
-                                  model->building ? FLOW_MARK_DIAMOND
-                                      : model->runtime_ready ? FLOW_MARK_DOT : FLOW_MARK_TRIANGLE,
-                                  model->building ? line : model->runtime_ready ? NK_UI_STR(WIZARD_READY_TO_PLAY)
-                                                                 : NK_UI_STR(WIZARD_DISC_BADGE_STAGED), tone);
+                if (model->building) {
+                    (void)snprintf(line, sizeof(line), NK_UI_STR(ADAPTER_QUEUE_BUILD_PROGRESS), model->percent);
+                    nk_ui_status_pill(ui, WIZ_ID_TEXT + 0x21u, FLOW_MARK_DIAMOND, line, tone);
+                } else if (model->runtime_ready) {
+                    nk_ui_status_pill(ui, WIZ_ID_TEXT + 0x21u, FLOW_MARK_DOT, title, tone);
+                } else if (model->files_copied) {
+                    nk_ui_status_pill(ui, WIZ_ID_TEXT + 0x21u, FLOW_MARK_TRIANGLE,
+                                      NK_UI_STR(WIZARD_DISC_BADGE_STAGED), tone);
+                }
                 if (model->disc_id != NULL && model->disc_id[0] != '\0') {
                     nk_ui_tag(ui, WIZ_ID_TEXT + 0x22u, model->disc_id);
                 }

@@ -173,6 +173,7 @@ typedef struct {
     float letter_spacing;
     float line_height;
     bool wrap;
+    bool center; /* Centre each line within a wrapped run. */
 } NkUiTextStyle;
 
 typedef struct {

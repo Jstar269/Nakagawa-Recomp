@@ -1227,6 +1227,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     model.build_unavailable = !title_page_can_build_here(model.host);
     model.step = (int)app->wizard.step;
     model.omitted = wizard_omitted(app);
+    model.files_copied = app->wizard.extraction_complete && app->wizard.files_copied;
     model.logical_width = scale.logical_w;
     model.logical_height = scale.logical_h;
     model.disc_id = game->disc_id;
@@ -5195,6 +5196,12 @@ PlayerOpening *player_ui_opening(PlayerUiNk *player) {
 bool player_ui_nk_queue_open(const PlayerUiNk *player) {
     return player != NULL && player->ready &&
            nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_QUEUE;
+}
+
+bool player_ui_nk_confirm_choice_focused(const PlayerUiNk *player) {
+    if (!player || !player->ready) return false;
+    NkUiId id = nk_ui_focused(player->ui);
+    return id == PLAYER_UI_ID_WIZARD_PRIMARY || id == PLAYER_UI_ID_WIZARD_SECOND;
 }
 
 bool player_ui_nk_at_library_root(const PlayerUiNk *player) {

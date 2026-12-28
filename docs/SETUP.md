@@ -463,8 +463,9 @@ program, holds nothing you create, so installing and removing it never touches y
 somewhere safe before you delete or replace a portable copy.
 
 **Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a folder you can't
-write to works too: games are built in your data folder) and start `bin\nakagawa_player.exe`. Choose **Start setup wizard** and pick your disc image.
-**Build game** copies its files and queues the build. **Skip** copies the files so you can build later
+write to works too: games are built in your data folder) and start `bin\nakagawa_player.exe`. Choose **Add a game** on Welcome or
+**Start setup wizard** in the empty library and pick your disc image.
+**Build game** queues the build. **Skip** adds the game so you can build later
 from the library. On a device that cannot build games, import a package built on your computer.
 While the game builds, choose how games look, set up a connected controller, choose a nickname and game
 language, and decide whether to hear about newer versions ([Network use](#network-use)). You can play

@@ -2008,7 +2008,7 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))
         return player_ui_nk_handle_event(next_ui, event);
     if (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_CONTROLS &&
-        event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+        event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && player_ui_nk_confirm_choice_focused(next_ui) &&
         (event->gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH || event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST)) {
         if (app->settings.confirm_east != (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST))
             player_app_toggle_confirm_button(app);
@@ -5362,7 +5362,7 @@ static void finish_staging_job(PlayerApp *app, PlayerStagingJob *job) {
     }
     /* Package status is refreshed by the package worker after this result is
        returned to the UI thread. */
-    if (result == NK_OK && !player_app_register_staged_game(app)) {
+    if (result == NK_OK && !player_app_register_staged_game(app, job->outcome)) {
         result = NK_ERROR_IO;
         snprintf(error_message, sizeof(error_message),
                  "The game's files are in place, but the game could not be saved to the "
@@ -6519,7 +6519,7 @@ static int player_stage_inspected_title(PlayerApp *app) {
     app->inspecting_game.status = app->inspecting_game.is_prepared
         ? NK_STATUS_PREPARED : NK_STATUS_SUPPORTED_PREPARATION;
 
-    if (!player_app_register_staged_game(app)) {
+    if (!player_app_register_staged_game(app, outcome)) {
         player_app_wizard_finish_extraction(
             app, NK_ERROR_IO,
             "The game's files are in place, but the game could not be saved to the library.");

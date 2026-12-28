@@ -1504,7 +1504,7 @@ closes 7% of the gap. Reduce motion sets the level at once. The secondary button
 `scrim` because their edges alone fall below 3:1 over the brightest wave.
 
 The chips show GAME, LOOK, CONTROLS, NAME, UPDATES and PLAY. Completed steps have a check.
-GAME chooses and checks the disc. BUILD GAME copies the files and queues the build. SKIP copies only.
+GAME chooses and checks the disc. BUILD GAME and SKIP save the game and copy files when needed. Only BUILD GAME queues a build.
 The game's tools question comes before LOOK. BACK never queues the same request again.
 LOOK sets the library default, the game's Ace switch where available and text size.
 CONTROLS appears with a controller and offers setup for an unknown one. NAME groups the nickname

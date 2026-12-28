@@ -843,6 +843,7 @@ bool nk_ui_add_tile(NkUi *ui, NkUiId id, const char *title, const char *detail,
     {
         NkUiTextStyle heading = nk_ui_type(NK_UI_TYPE_TILE_TITLE, theme->paper);
         heading.wrap = compact;
+        heading.center = compact;
         nk_ui_text(ui, nk_ui_child_id(id, 3u), title != NULL ? title : "", &heading);
     }
     if (!compact && detail != NULL && detail[0] != '\0') {

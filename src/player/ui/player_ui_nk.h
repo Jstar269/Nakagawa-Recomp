@@ -647,6 +647,7 @@ typedef struct {
     /* The progress is a PSN package turning back into its disc image (#295). */
     bool converting_package;
     bool extraction_complete;
+    bool files_copied;
     bool extraction_failed;
     bool experimental;
     bool recorded;   /* experimental, but on the compatibility list (Hot Shots Tennis) */
@@ -2596,6 +2597,8 @@ bool player_ui_nk_nickname_open(const PlayerUiNk *player);
 bool player_ui_nk_update_question_open(const PlayerUiNk *player);
 /* True while the build queue's page is on screen, over a setup page too (#6152). */
 bool player_ui_nk_queue_open(const PlayerUiNk *player);
+/* Physical South and East choose directly only on the two answer buttons. */
+bool player_ui_nk_confirm_choice_focused(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
