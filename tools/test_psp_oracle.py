@@ -5378,6 +5378,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-CPU-COSTS-001", "PSP-WAIT-KINDS-001",
                 # The 2026-12-28 (UTC) hle-libc-pointers run of ff69de1c469a (#6094, boot 451, XMB context).
                 "PSP-HLE-LIBC-PTR-001",
+                # The 2026-12-26 (UTC) thread-time and module-calls runs (#6094, boots 438, 442, 440, 412 and 450).
+                "PSP-HLE-THREAD-TIME-001", "PSP-HLE-THREAD-TIME-002", "PSP-HLE-MODULE-CALLS-001",
+                "PSP-HLE-MODULE-CALLS-002", "PSP-HLE-MODULE-CALLS-003",
                 # The 2026-12-28 (UTC) hle-unload-armed run of 63ee5522b914 (#5333, boot 459, XMB context).
                 "PSP-HLE-UNLOAD-ARMED-001",
                 # The 2026-12-28 (UTC) hle-rtc-callback run of 63ee5522b914 (#5334, boot 456, XMB context).
