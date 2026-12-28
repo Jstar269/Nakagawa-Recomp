@@ -3941,6 +3941,26 @@ static int check_pspautotests_vdet(void) {
     bad |= psp_autotest_refused("vdet.t under an S prefix", 0x67088400u, 0xf00e4u, 0xe4u, 0u);
     bad |= psp_autotest_refused("vdet.q under a T prefix", 0x67088480u, 0xe4u, 0x1bu, 0u);
     bad |= psp_autotest_refused("vdet.q under a D prefix", 0x67088480u, 0xe4u, 0xe4u, 0x1u);
+    /* The matrix forms with a prefix that PSP-VFPU-PREFIX-002 does not record: only .q, and for vmscl only a
+     * destination clear of the source and the scalar. Each is tried under an S and under a D prefix. */
+    static const struct { const char *label; uint32_t w; } matrix[] = {
+        {"vmscl.p", 0xf2040088u}, {"vmscl.t", 0xf2048008u}, {"vmscl.q in place", 0xf2048080u},
+        {"vmscl.q, scalar in the destination", 0xf2088088u}, {"vmscl.q, second encoding", 0xf3818088u},
+        {"vmmov.p", 0xf3800088u}, {"vmmov.t", 0xf3808008u}, {"vtfm2.p", 0xf0840088u}, {"vtfm3.t", 0xf1048008u},
+        {"vhtfm2.s", 0xf0840008u}, {"vhtfm3.p", 0xf1040088u},
+    };
+    for (unsigned i = 0; i < sizeof(matrix) / sizeof(matrix[0]); i++) {
+        bad |= psp_autotest_refused(matrix[i].label, matrix[i].w, 0xf00e4u, 0xe4u, 0u);
+        bad |= psp_autotest_refused(matrix[i].label, matrix[i].w, 0xe4u, 0xe4u, 0x1u);
+        CpuState plain;
+        setup_identity_compute(&plain);
+        g_checks++;
+        if (sr_vfpu_interp(&plain, matrix[i].w) == SR_VFPU_OTHER) {
+            g_failures++;
+            bad = 1;
+            fprintf(stderr, "FAIL: %s was refused without a prefix\n", matrix[i].label);
+        }
+    }
     return bad;
 }
 
@@ -4321,7 +4341,7 @@ static int check_pspautotests_prefixes(void) {
          {0xc2dc0000u, 0x453b8000u, 0x42aa0000u, 0x00000000u}},
         {"vhtfm4.q", 0xf1858400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x42830000u, 0x44b40000u, 0x42110000u, 0x00000000u}},
-        {"vtfm3.t", 0xf1058400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
+        {"vtfm3.t", 0xf1058400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
          {0x428c0000u, 0x44af0000u, 0x00000000u, 0x00000000u}},
         {"vwbn.s", 0xd30a0400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},

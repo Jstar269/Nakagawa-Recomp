@@ -189,10 +189,24 @@ static const uint32_t sr_cst_bits[32] = {
     0x3f060a92,0x3e9a209b,0x40549a78,0x3f5db3d7,0,0,0,0,0,0,0,0,0,0,0,0,
 };
 
+/* Whether vmscl with a prefix is one PSP-VFPU-PREFIX-002 records: .q, with a destination that holds
+ * neither a lane of the source nor the scalar. The order of the writes in the other case is unknown. */
+static int vfpu_vmscl_prefix_recorded(int vd, int vs, int scalar_reg, int side) {
+    uint8_t sc[1];
+    if (side != 4) return 0;
+    vreg_idx(scalar_reg, 1, sc);
+    for (int d = 0; d < side * side; d++) {
+        const uint8_t at = (uint8_t)mreg_idx(vd, side, d / side, d % side);
+        if (at == sc[0]) return 0;
+        for (int k = 0; k < side * side; k++)
+            if (at == (uint8_t)mreg_idx(vs, side, k / side, k % side)) return 0;
+    }
+    return 1;
+}
+
 /* vmscl: matrix * scalar (op 0x3c sub 4, and its VFPUMatrix1 alias). A prefix reaches only the last
  * column, which then is a vscl of its own (PSP-VFPU-PREFIX-002, .q; pspautotests 49ed32cd
- * prefix_consume.expected shows C000 as with no prefix); its register order against an overlapping
- * source is not recorded. The final row reads the scalar again, after the earlier rows are written. `vd` is named so
+ * prefix_consume.expected shows C000 as with no prefix). The final row reads the scalar again, after the earlier rows are written. `vd` is named so
  * VFPU_NAN reports the destination. Each caller keeps its own return, so the VFPU census
  * (tools/vfpu_coverage_report.py) still tells the two encodings apart by return site. */
 static void vfpu_vmscl(CpuState *s, int vd, int vs, int scalar_reg, int side) {
@@ -928,7 +942,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         }
         float v[4];
         /* vnrcp, vnsin, vrexp2 and vnasin set the S negate bit themselves, so the user's changes nothing
-         * (PSP-VFPU-PREFIX-002: vnrcp.q, vrexp2.q; the other two by extension). */
+         * (PSP-VFPU-PREFIX-002: vnrcp.q, vrexp2.q; INFERRED for vnsin and vnasin). */
         const int form_neg = optype == 24 || optype == 26 || optype == 28 || optype == 31;
         const uint32_t sp = form_neg ? s->vfpuCtrl[0] & ~0x10000u : s->vfpuCtrl[0], dp = s->vfpuCtrl[2];
         vreg_idx(vs, n, si);
@@ -1038,7 +1052,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         vreg_idx(vs, n, si); vreg_idx(vt, n, ti);
         uint8_t dst[1]; vreg_idx(vd, 1, dst);
         /* S's last lane is not read: vhdp ends in 1.0 * b[n-1], that 1.0 under the user's abs and
-         * negate (PSP-VFPU-PREFIX-002, .q) */
+         * negate (PSP-VFPU-PREFIX-002, .q; INFERRED for .p and .t) */
         dd[0] = sr_vfpu_dot4(a, b, s, si, sr_vfpu_one_lane(s->vfpuCtrl[0], n - 1), ti, s->vfpuCtrl[1], n);
         VFPU_NAN("vhdp.s", dd, 1, a, n, b, n);
         sr_vwrite(s, dst, dd, 1, s->vfpuCtrl[2]); eat_prefix(s); return SR_VFPU_COMPUTE;
@@ -1080,7 +1094,8 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 }
                 r[a * 4 + b] = sr_vfpu_sop(ta, tb, side);
             }
-        /* Only the last element takes the prefixes, as a vdot does (PSP-VFPU-PREFIX-002, .q). */
+        /* Only the last element takes the prefixes, as a vdot does (PSP-VFPU-PREFIX-002, .q;
+         * INFERRED for .p and .t). */
         float last[1], sa[4], ta[4];
         uint8_t dst[1];
         for (int k = 0; k < side; k++) {
@@ -1106,10 +1121,11 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
     if (op == 0x3c && (sub == 1 || sub == 2 || sub == 3)) {  /* vtfm / vhtfm */
         /* The prefixes act on the last result lane alone, as a vdot of the matrix row and the vector
          * (pspautotests 49ed32cd prefix_consume.expected; PSP-VFPU-PREFIX-002: vtfm4.q, vhtfm4.q).
-         * The size bits that no assembler writes for the form have no record with a prefix. */
+         * Only the four-lane forms were recorded so: the smaller ones, and size bits that no assembler
+         * writes, stop with a prefix. */
         int ins = sub, side = ins + 1, tn = n < ins + 1 ? n : ins + 1;
         const int prefixed = !sr_vfpu_pfx_none(s);
-        if (prefixed && n != ins && n != side) return SR_VFPU_OTHER;
+        if (prefixed && (side != 4 || n < 3)) return SR_VFPU_OTHER;
         vreg_idx(vt, side, ti); vreg_idx(vd, side, di);
         float r[4];
         for (int i = 0; i < side; i++) {
@@ -1146,6 +1162,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         eat_prefix(s); return SR_VFPU_COMPUTE;
     }
     if (op == 0x3c && sub == 4) {  /* vmscl: matrix * scalar */
+        if (!sr_vfpu_pfx_none(s) && !vfpu_vmscl_prefix_recorded(vd, vs, vt, n)) return SR_VFPU_OTHER;
         vfpu_vmscl(s, vd, vs, vt, n);
         eat_prefix(s); return SR_VFPU_COMPUTE;
     }
@@ -1159,6 +1176,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                  * shows C000 as with none). */
                 int side = n;
                 if (s->vfpuCtrl[0] != 0xe4u || s->vfpuCtrl[2] != 0u) {
+                    if (side != 4) return SR_VFPU_OTHER; /* .p and .t: not recorded with a prefix */
                     float col[4];
                     for (int i = 0; i < side; i++) {
                         si[i] = (uint8_t)mreg_idx(vs, side, side - 1, i);
@@ -1183,6 +1201,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 if (which > 7) return SR_VFPU_OTHER;
                 /* which 1/2/4/5: vmscl alias decoded by the static emitter (codegen.py
                  * VFPUMatrix1 "which <= 7" path); scalar register number = which. */
+                if (!sr_vfpu_pfx_none(s)) return SR_VFPU_OTHER; /* no record of this encoding with a prefix */
                 vfpu_vmscl(s, vd, vs, which & 7, n);
                 eat_prefix(s); return SR_VFPU_COMPUTE;
             }
@@ -1193,7 +1212,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                     s->v[mreg_idx(vd, side, j, i)] = val;
                 }
             /* The last column takes S's abs and negate bits and D, as vidt, vzero and vone do
-             * (PSP-VFPU-PREFIX-002, vmidt.q; the other two by extension). */
+             * (PSP-VFPU-PREFIX-002, vmidt.q; INFERRED for vmzero, vmone, .p and .t). */
             float col[4];
             for (int i = 0; i < side; i++) di[i] = (uint8_t)mreg_idx(vd, side, side - 1, i);
             sr_vfpu_const_read(col, s, side, which == 3 ? 1u << (2 * (side - 1)) : which == 6 ? 0u : 0x55u,
