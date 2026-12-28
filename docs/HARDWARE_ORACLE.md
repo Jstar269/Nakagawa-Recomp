@@ -2207,7 +2207,9 @@ One console is one data point; see §11. Nothing here closes issue #70
     With an x that is no multiple of 4, the drawn pixels of the group of four that x lies in land at the right edge of
     the 64 pixel wide buffer instead, 15 rows further down than the others: one to three columns (x 17, 18 and 19 were
     tried there; the sprite of `rs-spr-1-0` has no pixel in that group). The native selftest applies this rule to the
-    picture drawn with a start of 0 and gets the PSP's buffer in all 16 `rs-*` cells.
+    picture drawn with a start of 0 and gets the PSP's buffer in all 16 `rs-*` cells. Both renderers also draw
+    those lists directly. They apply the rule to 64x32 8888 colour draws without depth and keep wrapped writes
+    inside that buffer. Other layouts and depth are unmeasured. The runtime notes when it ignores REGION1.
   - *A flat triangle that the near plane cuts (#5717), with clipping on.* Let P be the last visible corner before the
     outline leaves, L the point where it leaves and E the one where it comes back. The triangle P, L, E has the colour
     interpolated at L, the rest the one at E, and the two meet along P-E. Half way between `ff` and `00` the colour is
@@ -2242,11 +2244,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   (`ge_corner_rw`). For that there are eight corners, of `ge-exact-rest`'s `persp0` and `persp1`: the one with w 3 lands
   a sixteenth beside its pixel, the others on it (#5832, #6099).
 
-  The native selftest runs the lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer and names each cell
-  that differs from the PSP with its issue: 1 of 95, 14 of 78 and none of 48. `gpu_coherence_selftest --case psp-family`
-  runs the same 221 lists through the Vulkan renderer at render scale 1. Of the 206 that the software renderer draws as
-  the PSP does, 196 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` is 1 off
-  in a colour field. The other 15 agree with the software renderer within 2 per field.
+  The native selftest runs the 221 lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer, which
+  draws all of them as the PSP does. `gpu_coherence_selftest --case psp-family` runs them through the Vulkan renderer
+  at render scale 1: 211 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` is 1 off in a
+  colour field.
 
 - **PSP-3000 runs of `ge-family` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
   (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0

@@ -57160,25 +57160,14 @@ static unsigned gf_run_cells(unsigned *names_ok, unsigned *synced, unsigned char
     return count;
 }
 
-/* The PSP-GE-FAMILY-001 cells the software GE is known to draw differently, each with its reason. */
-static const char *const s_gf_known[] = {
-    "rg-start",    /* #5717: ge.c ignores a region start that is not 0 (rule: PSP-GE-FAMILY-002) */
-};
-
-/* Every PSP-GE-FAMILY-001 cell matches the PSP's window, and the count of pixels outside it, but for
- * exactly the known ones, so a fix removes its row here. */
+/* Every PSP-GE-FAMILY-001 cell matches the PSP's window, and the count of pixels outside it. */
 static void test_ge_family_cells_match_psp(void) {
     unsigned char diverged[GF_CELL_COUNT];
-    unsigned names_ok = 0, synced = 0, known = 0;
-    const size_t rows = sizeof(s_gf_known) / sizeof(s_gf_known[0]);
+    unsigned names_ok = 0, synced = 0;
     const unsigned count = gf_run_cells(&names_ok, &synced, diverged);
     expect(names_ok, "PSP-GE-FAMILY-001 digest table rows name the cells in table order");
     expect(synced, "every PSP-GE-FAMILY-001 list is accepted and completes");
-    for (uint32_t k = 0; k < GF_CELL_COUNT; k++)
-        for (size_t n = 0; n < rows; n++)
-            if (diverged[k] && strcmp(gf_cells[k].name, s_gf_known[n]) == 0) known++;
-    expect(count == known, "every PSP-GE-FAMILY-001 cell but the known ones matches the PSP");
-    expect(known == rows, "each known PSP-GE-FAMILY-001 difference is still there");
+    expect(count == 0u, "every PSP-GE-FAMILY-001 cell matches the PSP");
 }
 
 /* ==== GE family edge cells (PSP-GE-FAMILY-002, #2808) ====
@@ -57635,14 +57624,6 @@ static const struct g2_psp s_g3_psp[G3_CELL_COUNT] = {
     {"sn-end-spr-c1000-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
 };
 
-/* The PSP-GE-FAMILY-002 cells the software GE is known to draw differently, each with its issue. */
-static const char *const s_g2_known[] = {
-    /* #5717: REGION1 is ignored */
-    "rs-spr-1-0", "rs-spr-0-1", "rs-spr-8-0", "rs-spr-0-4", "rs-spr-19-9", "rs-spr-24-0", "rs-spr-0-10",
-    "rs-spr-17-0", "rs-spr-18-0", "rs-spr-19-0", "rs-full-8-0", "rs-full-0-4", "rs-full-16-8",
-    "rs-tri-19-9",
-};
-
 /* The software GE's buffer for each cell of one table, through production dispatch with the probe's own
  * lists, vertices and texture. Each cell matches the PSP but for exactly the known ones. */
 static void g2_run_table(const struct g2_cell *cells, const struct g2_psp *want, uint32_t cell_count,
@@ -57694,7 +57675,7 @@ static void g2_run_table(const struct g2_cell *cells, const struct g2_psp *want,
 }
 
 static void test_ge_family_edge_cells_match_psp(void) {
-    g2_run_table(g2_cells, s_g2_psp, G2_CELL_COUNT, s_g2_known, sizeof(s_g2_known) / sizeof(s_g2_known[0]));
+    g2_run_table(g2_cells, s_g2_psp, G2_CELL_COUNT, NULL, 0u);
 }
 
 static void test_ge_corner_grid_cells_match_psp(void) {
@@ -57703,7 +57684,7 @@ static void test_ge_corner_grid_cells_match_psp(void) {
 
 /* The REGION1 rule that docs/HARDWARE_ORACLE.md states for PSP-GE-FAMILY-002 (#5717) is the PSP's own: put
  * on the picture that the software GE draws with REGION1 at 0, it gives the digest and the count the PSP
- * left in every rs-* cell. The software GE itself ignores REGION1, so this checks the written rule. */
+ * left in every rs-* cell. */
 static void test_ge_region_start_rule_matches_psp(void) {
     CpuState cpu;
     reset_fixture();
@@ -59193,7 +59174,7 @@ static void test_ge_region_end_and_planes_match_psp(void) {
 
     /* nf-*: `past` corners of the triangle have clip z -2 or 2 (w is 1), the others 0. The counts are
      * the cells' 64 window pixels and those the PSP counted beside them: 1540, or 832 when clipping
-     * is on and the near plane cuts the triangle (nf-near1-c, whose colour still differs). */
+     * is on and the near plane cuts the triangle (nf-near1-c). */
     static const struct { const char *cell; int past; float z; int map; uint32_t clip, lit; } plane[] = {
         {"nf-near1", 1, -2.0f, 0, 0u, 1604u}, {"nf-far1", 1, 2.0f, 0, 0u, 1604u},
         {"nf-near3", 3, -2.0f, 0, 0u, 0}, {"nf-far3", 3, 2.0f, 0, 0u, 0},
@@ -59283,6 +59264,27 @@ static void test_ge_region_end_beside_bounding_box_and_replay(void) {
     (void)ge_run_list(list, 0);
     expect(ge_state_ptr()->scis_x2 == 63 && ge_state_ptr()->scis_y2 == 31,
            "a wide scissor in a replay is not held to the live run's region end");
+
+    /* PSP-GE-FAMILY-002: clip before the shift. Check a clear across the wrapped edge
+     * and guard the row past the measured buffer. */
+    gpc_vertex(0, 0xff00ff00u, 16, 8, 0);
+    gpc_vertex(1, 0xff00ff00u, 21, 26, 0);
+    const uint32_t start[] = {0x12000000u | GPC_THROUGH | GPC_VC, 0x15002011u, 0xd4002013u, 0xd3000301u};
+    const uint32_t guard = GPC_FB + (32u * 64u + 60u) * 4u;
+    MEM_W32(guard, 0x12345678u);
+    expect(GPC_DRAW(start, GPC_SPRITE) == 17u + 18u, "only columns 19 and 20 survive the scissor");
+    expect(MEM_R32(guard) == 0x12345678u, "the wrapped column stays inside the target");
+    const GeState shifted = *ge_state_ptr();
+    MEM_W32(list, 0x15000000u);
+    expect(ge_run_list(list, 0) == 0 && !ge_state_ptr()->region_start, "REGION1 resets to zero");
+    ge_replay_restore(&shifted, blob);
+    MEM_W32(GPC_FB + 3u * 4u, 0u);
+    MEM_W32(list, 0x01000000u | (GPC_VTX & 0x00ffffffu));
+    MEM_W32(list + 4u, GPC_SPRITE);
+    MEM_W32(list + 8u, 0x0c000000u);
+    expect(ge_run_list(list, 0) == 0 && ge_get_cmd(0x15) == 0x2011u && MEM_R32(GPC_FB + 12u) == 0xff00ff00u,
+           "replay restores REGION1 for readback and drawing");
+    ge_replay_restore(&state, blob);
 }
 
 /* #5691, recorded on a PSP by the pspautotests tests/gpu cases named below. */

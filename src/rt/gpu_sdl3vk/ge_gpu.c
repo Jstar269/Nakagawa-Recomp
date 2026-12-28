@@ -310,6 +310,7 @@ typedef struct {
 typedef struct {
     PipeKey key;
     int32_t sx, sy, sw, sh;                /* scissor rect */
+    uint32_t region_start;
     float   bconst[4];                     /* blend constants (FIX factors) */
     PushPC  pc;
     VkDescriptorSet dset;
@@ -2429,6 +2430,7 @@ static GeGpuFbDescriptor target_descriptor(uint32_t fba, uint32_t stride, uint32
 static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt) {
     const uint32_t rows = target_rows(fba, stride, fmt);
     if (rows >= FB_H) return 1;
+    if (ge_region_start(s_ge)) return rows >= 32;   /* the wrapped columns can reach past the scissor */
     const int last = s_ge->scis_y2 < (int)FB_H - 1 ? s_ge->scis_y2 : (int)FB_H - 1;
     return last < (int)rows;
 }
@@ -3685,6 +3687,31 @@ static void verts_span(float lo, float hi, int lim0, int lim1, int *g0, int *g1)
     *g1 = x1;
 }
 
+/* A translated viewport keeps the original pixel centres and texture coordinates.
+ * Odd starts need one strip per column. Even starts split only at the wrap. Use the
+ * same strips for the draw, destination hazards and guest write-back (#5717). */
+static SnapRect region_strip(uint32_t start, SnapRect src, int *dy) {
+    const int x = ge_region_column(start, src.x0, dy);
+    int w = src.x1 - src.x0;
+    if (start & 1u) w = 1;
+    if (w > 64 - x) w = 64 - x;
+    SnapRect r = { x, src.y0 + *dy, x + w, src.y1 + *dy };
+    if (r.y1 > 32) r.y1 = 32;
+    return r;
+}
+
+static SnapRect region_rect(uint32_t start, SnapRect src) {
+    if (!start) return src;
+    SnapRect out = k_snap_rect_empty;
+    while (!snap_rect_empty(&src)) {
+        int dy;
+        SnapRect strip = region_strip(start, src, &dy);
+        snap_rect_union(&out, &strip);
+        src.x0 += strip.x1 - strip.x0;
+    }
+    return out;
+}
+
 /* A batch's projected extent clipped to its scissor and the framebuffer. Write-backs use
  * the pixels the extent can cover. Hazards between batches keep the extra overlap margin. */
 static SnapRect raster_rect(const Batch *b, float x0, float y0, float x1, float y1, int exact) {
@@ -3699,7 +3726,7 @@ static SnapRect raster_rect(const Batch *b, float x0, float y0, float x1, float 
         if (sy1 < sy0) sy1 = sy0;
         verts_span(x0, x1, sx0, sx1, &r.x0, &r.x1);
         verts_span(y0, y1, sy0, sy1, &r.y0, &r.y1);
-        return r;
+        return region_rect(b->region_start, r);
     }
     /* Clamp in float before converting: a guard-band vertex may lie far outside int range. */
     float fx0 = floorf(x0) - 1.0f, fy0 = floorf(y0) - 1.0f;
@@ -3708,7 +3735,7 @@ static SnapRect raster_rect(const Batch *b, float x0, float y0, float x1, float 
     r.y0 = fy0 <= (float)sy0 ? sy0 : (fy0 >= (float)sy1 ? sy1 : (int)fy0);
     r.x1 = fx1 >= (float)sx1 ? sx1 : (fx1 <= (float)sx0 ? sx0 : (int)fx1);
     r.y1 = fy1 >= (float)sy1 ? sy1 : (fy1 <= (float)sy0 ? sy0 : (int)fy1);
-    return r;
+    return region_rect(b->region_start, r);
 }
 
 static SnapRect verts_rect_box(const Batch *b, uint32_t first, uint32_t count, int exact) {
@@ -4435,10 +4462,28 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
             else bind_vertices(s_cmd, s_cmd_slot->vbuf, twin ? r->twin_vertex_offset : r->vertex_offset);
             bound_tnl = (int)b->key.tnl;
         }
-        if (b->key.tnl)
-            vkCmdDraw(s_cmd, b->count, 1, b->first - tv0, param_base - p0);
-        else
-            vkCmdDraw(s_cmd, b->count, 1, b->first - v0, 0);
+        const uint32_t first = b->first - (b->key.tnl ? tv0 : v0);
+        const uint32_t instance = b->key.tnl ? param_base - p0 : 0;
+        if (!b->region_start) {
+            vkCmdDraw(s_cmd, b->count, 1, first, instance);
+        } else {
+            SnapRect src = { b->sx, b->sy, b->sx + b->sw, b->sy + b->sh };
+            while (!snap_rect_empty(&src)) {
+                int dy;
+                SnapRect dst = region_strip(b->region_start, src, &dy);
+                VkViewport vp = { (float)((dst.x0 - src.x0) * scale), (float)(dy * scale),
+                                  (float)cw, (float)ch, 0.0f, 1.0f };
+                src.x0 += dst.x1 - dst.x0;
+                if (snap_rect_empty(&dst)) continue;
+                VkRect2D clip = { { dst.x0 * scale, dst.y0 * scale },
+                                  { (uint32_t)((dst.x1 - dst.x0) * scale), (uint32_t)((dst.y1 - dst.y0) * scale) } };
+                vkCmdSetViewport(s_cmd, 0, 1, &vp);
+                vkCmdSetScissor(s_cmd, 0, 1, &clip);
+                vkCmdDraw(s_cmd, b->count, 1, first, instance);
+            }
+            depth_lean(lean, scale, (float)cw, (float)ch);
+            batch_state.have_scissor = 0;
+        }
 #ifdef SR_GPU_COHERENCE_SELFTEST
         if (batch_reads_dst(b)) s_selftest_record_commands.dst_read_draws++;
         {
@@ -10910,6 +10955,8 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
     int sx1 = g->scis_x1 > 0 ? g->scis_x1 : 0, sy1 = g->scis_y1 > 0 ? g->scis_y1 : 0;
     int sx2 = (int)g->scis_x2 < last_col ? (int)g->scis_x2 : last_col;
     int sy2 = g->scis_y2 < FB_H - 1 ? g->scis_y2 : FB_H - 1;
+    b->region_start = ge_region_start(g);
+    ge_region_clip(b->region_start, &sx1, &sy1);
     if (sx1 > sx2 || sy1 > sy2) { b->sw = 0; return 1; }   /* nothing drawable */
     b->sx = sx1; b->sy = sy1; b->sw = sx2 - sx1 + 1; b->sh = sy2 - sy1 + 1;
 
@@ -11391,6 +11438,7 @@ typedef struct {
     int blend_enable; uint32_t blend_mode, fixa, fixb;
     uint32_t mask_rgb; int mask_alpha;
     int scis[4];
+    uint32_t region_start;
     int ztest_enable, zwrite_disable; uint32_t ztest, minz, maxz;
     int cull_enable; uint32_t cull;
     int tex_enable; uint32_t tex_addr, tex_bufw, tex_fmt, tex_wrap, tex_func, tex_env, tex_filter;
@@ -11425,6 +11473,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->blend_enable = g->blend_enable; o->blend_mode = g->blend_mode;
     o->fixa = g->blend_fixa; o->fixb = g->blend_fixb;
     o->mask_rgb = g->mask_rgb; o->mask_alpha = g->mask_alpha;
+    o->region_start = ge_region_start(g);
     o->scis[0] = g->scis_x1; o->scis[1] = g->scis_y1; o->scis[2] = g->scis_x2; o->scis[3] = g->scis_y2;
     o->ztest_enable = g->ztest_enable; o->zwrite_disable = g->zwrite_disable;
     o->ztest = g->ztest; o->minz = g->minz; o->maxz = g->maxz;
@@ -11602,6 +11651,7 @@ static int stencil_depth_blind(const Batch *b) {
 
 static int batch_extends(const Batch *last, const Batch *b, uint32_t first) {
     return last->first + last->count == first && !memcmp(&last->key, &b->key, sizeof(b->key)) &&
+           last->region_start == b->region_start &&
            last->sx == b->sx && last->sy == b->sy && last->sw == b->sw && last->sh == b->sh &&
            !memcmp(last->bconst, b->bconst, sizeof(b->bconst)) &&
            !memcmp(&last->pc, &b->pc, sizeof(b->pc)) && last->dset == b->dset && last->pset == b->pset &&
@@ -12289,6 +12339,9 @@ static int tex_own_forced(int persp, int sprite, float x0, float y0, float x1, f
                ((int)g->scis_x2 < last_col ? (int)g->scis_x2 : last_col) + 1, &px.x0, &px.x1);
     verts_span(y0, y1, g->scis_y1 > 0 ? (int)g->scis_y1 : 0,
                ((int)g->scis_y2 < FB_H - 1 ? (int)g->scis_y2 : FB_H - 1) + 1, &px.y0, &px.y1);
+    const uint32_t start = ge_region_start(g);
+    ge_region_clip(start, &px.x0, &px.y0);
+    px = region_rect(start, px);
     if (snap_rect_empty(&px)) return -1;
     s_tri_state.valid = 0;                 /* each of these primitives asks state_get */
     if (s_own_fba != fba || !state_is_current(persp, sprite)) {
@@ -12868,7 +12921,8 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
         memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     }
     if (!projected && (((uint32_t)b.pc.cfg[0] >> 8) & F_TEX)) {
-        tri_uvq(&s_vcpu[first], A, B, C, persp);
+        /* The planes count from the pixel's place in the target, which a region start moves. */
+        tri_uvq(&s_vcpu[first], A, B, C, persp && !b.region_start);
         if (s_tvcpu)
             for (uint32_t i = first; i < first + 3u; i++)
                 memcpy(s_tvcpu[i].plane, s_vcpu[i].plane, sizeof s_vcpu[i].plane);

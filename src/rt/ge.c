@@ -1306,8 +1306,7 @@ static uint32_t encode_float24(float value) {
 /* The drawing region's end (REGION2) bounds what is drawn as the scissor's does: cell rg-end of
  * PSP-GE-FAMILY-001 (#5717, PSP-3000). ge.scis_x2 and scis_y2 hold the nearer of the two ends, so
  * both renderers stop there; the ends as the list wrote them are kept here. Until a list writes
- * REGION2 only the scissor bounds. A region start other than 0 changes the picture in a way that
- * is not known, and is still ignored. */
+ * REGION2 only the scissor bounds. REGION1 also moves the destination (ge_region_column). */
 #define GE_REGION_END_NONE 0xFFFFFu
 static uint32_t s_scissor_end, s_region_end = GE_REGION_END_NONE;
 
@@ -1324,6 +1323,7 @@ static void ge_state_init(void) {
     s_ge_state_serial++;
     memset(s_ge_command, 0, sizeof(s_ge_command));
     memset(s_ge_proj_readback, 0, sizeof(s_ge_proj_readback));
+    ge.region_start = 0;
     ge_bound_drawing((271u << 10) | 479u, GE_REGION_END_NONE);
     ge.maxz = 0xFFFF;
     ge.tex_scale_u = ge.tex_scale_v = 1.0f;
@@ -1724,6 +1724,7 @@ void ge_replay_restore(const GeState *state, const uint16_t *zbuf) {
     if (!state || !zbuf) return;
     ge = *state;
     for (int i = 0; i < 16; i++) s_ge_proj_readback[i] = encode_float24(ge.proj[i]);
+    s_ge_command[GE_REGION1] = ge.region_start;
     /* A capture holds the bound that was in force, not which of the two set it: a list of the
      * replay that sends a wider scissor draws past a region end the live run had. */
     ge_bound_drawing(((uint32_t)state->scis_y2 << 10) | (uint32_t)state->scis_x2, GE_REGION_END_NONE);
@@ -3802,11 +3803,25 @@ static void pixel_bounds_rect(int *x0, int *y0, int *x1, int *y1) {
     }
     *y0 = ge.scis_y1 > 0 ? ge.scis_y1 : 0;
     *y1 = ge.scis_y2 < 271 ? ge.scis_y2 : 271;
+    if (!s_wing) ge_region_clip(ge_region_start(&ge), x0, y0);
 }
 
 /* Sprite pixels whose colour was computed (selftest only: the scissor clamp of #3407). */
 static uint64_t s_sprite_shaded_px;
 uint64_t ge_sprite_selftest_shaded_pixels(void) { return s_sprite_shaded_px; }
+
+/* Test coverage in drawing coordinates before moving the destination. */
+static int drawing_pixel(int *x, int *y) {
+    if (!pixel_in_bounds(*x, *y)) return 0;
+    if (!ge.region_start || s_wing) return 1;
+    const uint32_t start = ge_region_start(&ge);
+    if (!start) return 1;
+    if (*x < (int)(start & 1023u) || *y < (int)(start >> 10)) return 0;
+    int dy;
+    *x = ge_region_column(start, *x, &dy);
+    *y += dy;
+    return *y < 32;
+}
 
 static uint32_t read_fb_raw(int x, int y) {
     if (__builtin_expect(s_wing != NULL, 0)) return s_wing->color[WING_PX(x, y)];
@@ -4152,7 +4167,6 @@ static void write_stencil_px(int x, int y, int stencil) {
 }
 
 static void compose_px_rgba(int x, int y, int r, int g, int b, int src_a, int stencil) {
-    if (!pixel_in_bounds(x,y)) return;
     if (s_stat_on > 0 && s_in3d && !ge.clear && s_pxpass < 6) {
         s_pxpass++;
         fprintf(stderr, "PXPASS f=%" PRIu32 " xy=(%d,%d) rgba=(%d,%d,%d,%d) fbp=0x%08" PRIx32 " blend=%d/%06" PRIx32 "\n",
@@ -4218,7 +4232,7 @@ static void compose_px_rgba(int x, int y, int r, int g, int b, int src_a, int st
 }
 
 static void put_px_rgba(int x, int y, int r, int g, int b, int a) {
-    compose_px_rgba(x,y,r,g,b,a,a);
+    if (drawing_pixel(&x, &y)) compose_px_rgba(x,y,r,g,b,a,a);
 }
 
 /* PSP-GE-EXACT-008 (#3249). Clear skips the fragment tests, but keeps the scissor and pixel masks. */
@@ -4234,7 +4248,7 @@ static void clear_px(int x, int y, float z, int r, int g, int b, int a) {
 /* Ordered PSP stencil/depth commit. Alpha/color tests and fog have already run in shade(). */
 static void put_px_rgba_tested(int x, int y, uint16_t pz, int use_z,
                                int r, int g, int b, int src_a) {
-    if (!pixel_in_bounds(x,y)) return;
+    if (!drawing_pixel(&x, &y)) return;
     int dr,dg,db,stencil; read_fb_px(x,y,&dr,&dg,&db,&stencil);
     if (ge.stencil_enable && !stencil_test_pass(stencil)) {
         write_stencil_px(x,y,apply_stencil_op((int)(ge.stencil_op&7),stencil));
@@ -6814,6 +6828,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     ge_sprite_span(p0->y, p0->rw, p1->y, p1->rw, persp, 0, v0, v1, &ya, &yb, &v_top, &v_bottom);
 
     if (ge.clear) {
+        const uint32_t start = wing ? 0u : ge_region_start(&ge);   /* each pixel moves (drawing_pixel) */
         /* Clear-mode: bit 10 clears depth (to the sprite's z), bits 8/9 colour/alpha. */
         if (ge.clear_mode & 0x400)
             zbuf_fill_rect(xa, ya, xb - 1, yb - 1, (uint16_t)p1->z);
@@ -6828,11 +6843,11 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         /* Clear mode still dithers and still honours the pixel masks (PSP-GE-RASTER-001
          * clr-ca-dth565, clr-ca-dth8888, clr-ca-msk); only an unmasked, undithered full
          * clear writes one constant value. */
-        if (wc && wa && !ge.dither_enable && fb_write_mask_native() == 0u) {
+        if (!start && wc && wa && !ge.dither_enable && fb_write_mask_native() == 0u) {
             fill_rect_clear_fast(xa, ya, xb, yb, p1->r, p1->g, p1->b, p1->a);
             return;
         }
-        if (wc && !wa && !ge.dither_enable && fb_write_mask_native() == 0u &&
+        if (!start && wc && !wa && !ge.dither_enable && fb_write_mask_native() == 0u &&
             fill_rect_clear_rgb8888(xa, ya, xb, yb, p1))
             return;
         int cx0, cy0, cx1, cy1;
@@ -10047,7 +10062,7 @@ static int ge_cmd_pipeline_state(uint32_t cmd, uint32_t data, uint32_t addr) {
         case GE_ZBUFPTR:   ge.zbp=ge_normalize_vram_target((ge.zbp&0xFF000000)|data); break;
         case GE_ZBUFWIDTH: ge.zbw=data&0xFFFF; ge.zbp=ge_normalize_vram_target((ge.zbp&0x00FFFFFF)|((data&0xFF0000)<<8)); break;
 
-        case GE_REGION1: break;   /* see ge_bound_drawing */
+        case GE_REGION1:  ge.region_start = data & 0xFFFFFu; break;
         case GE_REGION2:  ge_bound_drawing(s_scissor_end, data); break;
 
         case GE_SCISSOR1: ge.scis_x1=data&0x3FF; ge.scis_y1=(data>>10)&0x3FF; break;
@@ -10847,6 +10862,12 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
         s_ge_command[cmd] = data;
         g_ge_list_commands++;
         if (s_cpu_profile) s_cpu_profile_stats.commands++;
+        if (ge.region_start && (cmd == GE_PRIM || cmd == GE_BEZIER || cmd == GE_SPLINE || cmd == GE_VAP) &&
+            !ge_region_start(&ge)) {
+            static int noted;
+            if (!noted) fprintf(stderr, "GE: REGION1 ignored outside 64x32 8888 colour draws without depth (#5717)\n");
+            noted = 1;
+        }
         sig=sig*1000003ul+op;
         switch (cmd) {
             case GE_NOP: case 0xFF: break;   /* 0xFF = GE_CMD_NOP_FF (padding, PPSSPP) */

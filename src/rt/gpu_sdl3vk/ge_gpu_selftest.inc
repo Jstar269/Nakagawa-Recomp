@@ -23358,9 +23358,9 @@ static int coherence_run_psp_dxt(void) {
  *
  * Both blocks and both digest tables are hle_thread_selftest.c's, which carries them from the probe
  * (tools/test_psp_oracle.py compares the copies). Every cell runs through ge.c with the Vulkan hooks at
- * render scale 1 and once more without them. Each is drawn on the GPU and equals the PSP, or a PSP draws
- * nothing and neither do they, but for the cells of two lists: k_gf_vk_ge (ge.c itself differs from the PSP;
- * the GPU then has to agree with ge.c) and k_gf_vk_near (within GR_VK_DIVERGENT_MAX_DELTA per colour field). */
+ * render scale 1 and once more without them. Without them each equals the PSP. With them each is drawn on the
+ * GPU and equals the PSP, or a PSP draws nothing and neither do they, but for the cells of k_gf_vk_near, which
+ * are within GR_VK_DIVERGENT_MAX_DELTA per colour field. */
 /* ==== GE family cells (PSP-GE-FAMILY-001, #2808) ====
  * This block is carried byte for byte by tests/fixtures/psp_oracle/probe_ge_sample.c (the PSP
  * side, CASE=ge-family) and tests/native/hle_thread_selftest.c (the software GE side);
@@ -24440,12 +24440,6 @@ static const struct g2_psp s_g3_psp[G3_CELL_COUNT] = {
     {"sn-end-spr-c1000-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
 };
 
-static const char *const k_gf_vk_ge[] = {   /* s_gf_known and s_g2_known of hle_thread_selftest.c */
-    "rg-start",
-    "rs-spr-1-0", "rs-spr-0-1", "rs-spr-8-0", "rs-spr-0-4", "rs-spr-19-9", "rs-spr-24-0", "rs-spr-0-10",
-    "rs-spr-17-0", "rs-spr-18-0", "rs-spr-19-0", "rs-full-8-0", "rs-full-0-4", "rs-full-16-8",
-    "rs-tri-19-9",
-};
 static const char *const k_gf_vk_near[] = {
     "sp-one",      /* the highlight times the texture: 1 off */
 };
@@ -24506,8 +24500,7 @@ static int gf_vk_is_psp(uint32_t k, const uint32_t px[GF_STRIDE * GF_ROWS]) {
 }
 
 static int coherence_run_psp_family(void) {
-    enum { GF_VK_GE = sizeof(k_gf_vk_ge) / sizeof(k_gf_vk_ge[0]),
-           GF_VK_NEAR = sizeof(k_gf_vk_near) / sizeof(k_gf_vk_near[0]) };
+    enum { GF_VK_NEAR = sizeof(k_gf_vk_near) / sizeof(k_gf_vk_near[0]) };
     static uint32_t px[GF_STRIDE * GF_ROWS], ref[GF_STRIDE * GF_ROWS];
     if (s_scale != 1) {
         fprintf(stderr, "gpu coherence selftest [psp-family]: compares PSP pixels, so it runs only at render "
@@ -24515,7 +24508,7 @@ static int coherence_run_psp_family(void) {
         return 0;
     }
     GeState saved = *s_ge;
-    unsigned equal = 0, close = 0, empty = 0, ge_differs = 0;
+    unsigned equal = 0, close = 0, empty = 0;
     int ok = 1;
     for (uint32_t k = 0; k < GF_CELL_COUNT + G2_CELL_COUNT + G3_CELL_COUNT; k++) {
         const struct gf_cell *c = k < GF_CELL_COUNT ? &gf_cells[k] : NULL;
@@ -24548,14 +24541,11 @@ static int coherence_run_psp_family(void) {
         }
         const int on_gpu = sync == GEGPU_SYNC_OK && fell == 0u;
         const int nothing = sync == GEGPU_SYNC_NO_TARGET && fell == 0u && lit == 0u;
-        const int in_ge = gr_vk_named(k_gf_vk_ge, GF_VK_GE, name);
         const int in_near = gr_vk_named(k_gf_vk_near, GF_VK_NEAR, name);
         int pass;
-        if (in_ge) pass = !ref_ok && fell == 0u && delta <= GR_VK_DIVERGENT_MAX_DELTA;
-        else if (in_near) pass = on_gpu && ref_ok && delta <= GR_VK_DIVERGENT_MAX_DELTA;
+        if (in_near) pass = on_gpu && ref_ok && delta <= GR_VK_DIVERGENT_MAX_DELTA;
         else pass = (on_gpu || nothing) && ref_ok && matches;
-        if (in_ge) ge_differs++;
-        else if (nothing) empty++;
+        if (nothing) empty++;
         else if (matches) equal++;
         else close++;
         if (done && pass) continue;
@@ -24565,16 +24555,32 @@ static int coherence_run_psp_family(void) {
                 name, !done ? "the list did not reach its END" : on_gpu ? "drawn on the GPU" :
                 fell ? "drawn by the software fallback" : "nothing drawn",
                 fell, sync, ref_ok ? "equal" : "not equal", matches ? "equal" : "not equal", (unsigned)delta,
-                in_ge ? "ge.c differs" : in_near ? "near" : "equal to the PSP");
+                in_near ? "near" : "equal to the PSP");
+    }
+    /* Not measured: a texture on two triangles in transform mode under a region start (8, 0) and (17, 0). Both renderers
+     * place it by the drawing coordinates, before the start moves the picture. */
+    static const uint32_t starts[2] = { 0x15000008u, 0x15000011u };
+    for (int i = 0; i < 2; i++) {
+        struct gf_cell c = { "rs-tex", GF_K_QUAD, GF_XF | GF_TEX, 0, 0, 0, GF_VT, {0} };
+        c.tfmt = 3; c.seed = 1; c.w[0] = starts[i];
+        unsigned long long fell = 0, ref_fell = 0;
+        int sync = 0, ref_sync = 0;
+        unsigned lit = 0;
+        int same = gf_vk_draw(&c, NULL, 0, ref, &ref_fell, &ref_sync) && gf_vk_draw(&c, NULL, 1, px, &fell, &sync) &&
+                   sync == GEGPU_SYNC_OK && fell == 0u && memcmp(px, ref, sizeof px) == 0;
+        for (uint32_t k = 0; k < GF_STRIDE * GF_ROWS; k++) lit += ref[k] != 0u;
+        if (same && lit >= 32u) continue;
+        ok = 0;
+        fprintf(stderr, "gpu coherence selftest [psp-family]: a texture under region start %06x: the renderers %s, %u pixels\n",
+                starts[i] & 0xFFFFFFu, same ? "agree" : "differ", lit);
     }
     *s_ge = saved;
     coherence_reset_targets();
     ge_set_gpu_hooks(&k_hooks);
     if (ok)
         printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-001 to -003 at 1x: %u cells drawn on the GPU "
-               "equal the PSP, %u are within %u per field, %u draw nothing, as on the PSP, "
-               "%u agree with ge.c, which differs from the PSP (%u cells)\n", "psp-family", equal, close,
-               GR_VK_DIVERGENT_MAX_DELTA, empty, ge_differs, (unsigned)(GF_CELL_COUNT + G2_CELL_COUNT + G3_CELL_COUNT));
+               "equal the PSP, %u are within %u per field, %u draw nothing, as on the PSP (%u cells)\n", "psp-family",
+               equal, close, GR_VK_DIVERGENT_MAX_DELTA, empty, (unsigned)(GF_CELL_COUNT + G2_CELL_COUNT + G3_CELL_COUNT));
     return ok;
 }
 
