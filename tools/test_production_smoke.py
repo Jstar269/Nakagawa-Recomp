@@ -679,6 +679,28 @@ class TestProductionSmoke(unittest.TestCase):
         for group in link_objects:
             self.assertNotIn(group, recipe, f"{group} is still passed on the link command line")
 
+    def test_the_refusal_links_stay_short_below_a_long_build_folder(self):
+        """Failing-before (#5963): both links spelled every runtime object on the command line, over
+        20000 characters below a 60-letter folder, more than cmd.exe takes."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("TOOLCHAIN_MISSING: no make on PATH")
+        for name in ("twin", "display"):
+            with self.subTest(route=name), tempfile.TemporaryDirectory() as scratch:
+                build_root = f"{Path(scratch).as_posix()}/{'l' * 60}"
+                objects = f"{build_root}/display_smoke/{name}-refusal-title.rsp"
+                printed = subprocess.run(
+                    [make, "-n", "GAME_NAME=display_smoke", f"BUILD_ROOT={build_root}",
+                     f"BUILD_DIR={build_root}/display_smoke", "CC=gcc", f"display-smoke-{name}-refusal-link"],
+                    cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(printed.returncode, 0, printed.stderr)
+                lines = printed.stdout.replace("\\\n", " ").splitlines()
+                link = [line for line in lines if f"/{name}-refusal-title.c" in line]
+                self.assertEqual(len(link), 1, link)
+                self.assertIn(f"@{objects}", link[0])
+                self.assertLess(len(link[0]), 8191)   # the longest line cmd.exe runs
+                self.assertFalse(Path(objects).exists(), "a dry run wrote the response file")
+
     def test_build_and_ci_route_use_the_production_targets(self):
         makefile = read_makefile(ROOT)
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -1078,7 +1100,8 @@ class TestProductionSmokePackage(unittest.TestCase):
     def test_make_unsafe_output_directory_is_refused_with_remedy(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NK_BUILD_ROOT", None)
-            with mock.patch("title_codegen_plan._windows_short_path", return_value=None):
+            with mock.patch("title_codegen_plan._windows_short_path", return_value=None), \
+                    mock.patch("title_codegen_plan._new_work_folder", return_value=None):
                 with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
                     title_codegen_plan.build_package(
                         self.manifest,
@@ -1088,9 +1111,8 @@ class TestProductionSmokePackage(unittest.TestCase):
                         output_dir=self.root / "out dir",
                     )
                 self.assertEqual(caught.exception.code, "PACKAGE_UNSUPPORTED_PATH")
-                self.assertIn("contains spaces", str(caught.exception))
-                self.assertIn("8.3 short names are unavailable on this volume", str(caught.exception))
-                self.assertIn("set NK_BUILD_ROOT to a folder without spaces", str(caught.exception))
+                self.assertIn("its path has a space", str(caught.exception))
+                self.assertIn("to a folder without spaces in its path", str(caught.exception))
 
     def test_make_unsafe_characters_output_directory_is_refused(self):
         with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
@@ -1318,6 +1340,43 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertNotIn(".build-", report_text)
         scratch_dirs = list(safe_build_root.glob(".build-*"))
         self.assertEqual(len(scratch_dirs), 0)
+
+    def test_a_data_folder_with_a_space_and_no_short_names_builds_twice(self):
+        """#5707: the build finds a plain folder itself, leaves nothing there, and the next
+        build of the same game compiles nothing."""
+        make = "mingw32-make" if os.name == "nt" else "make"
+        required = (make, "gcc", "pwsh") if os.name == "nt" else (make, "gcc")
+        if not all(shutil.which(name) for name in required):
+            self.skipTest("TOOLCHAIN_MISSING: the package route requires " + ", ".join(required))
+        self.skip_if_sdl3_toolchain_unavailable()
+        data_root = self.root / "Nakagawa data"
+        output_dir = data_root / "cache" / "package"
+        for build in range(2):
+            log = io.StringIO()
+            with shared_object_cache(), contextlib.redirect_stdout(log), \
+                    mock.patch("title_codegen_plan._windows_short_path", return_value=None):
+                os.environ.pop("NK_BUILD_ROOT", None)
+                title_codegen_plan.build_package(
+                    self.manifest,
+                    manifest_path=self.manifest_path,
+                    game_elf=self.fixture_dir / "guest.prx",
+                    psp_header=self.fixture_dir / "guest.psp",
+                    output_dir=output_dir,
+                    data_root=data_root,
+                    python_command=sys.executable if os.name != "nt" else "python",
+                )
+            valid, reason = package_cache.validate_package_cache(output_dir)
+            self.assertTrue(valid, reason)
+            for name in ("package.json", "build-report.json"):
+                self.assertNotIn("nakagawa-work-", (output_dir / name).read_text(encoding="utf-8"))
+            self.assertEqual(list(self.root.glob("nakagawa-work-*")), [])
+            self.assertEqual(list((data_root / "cache" / "work-folders").iterdir()), [])
+            if build:
+                reused = re.search(r"OBJECT_CACHE: reused (\d+) of (\d+) objects", log.getvalue())
+                self.assertIsNotNone(reused, log.getvalue()[-2000:])
+                assert reused is not None
+                self.assertEqual(reused[1], reused[2])
+            shutil.rmtree(output_dir)
 
     def test_a_title_scale_import_list_still_gets_a_package(self):
         # #3362: Ape Escape Academy lists 139,476 per-module import rows (59 modules of
@@ -6903,13 +6962,13 @@ class TestProductStatusCopy(unittest.TestCase):
     def test_wizard_states_the_open_boundaries(self):
         wizard = launcher_c_source(ROOT / "src/player/ui/scr_wizard.c")
         english = launcher_english_catalog(ROOT)
-        # The note names the host: "this PC" on a desktop, "this device" on Android.
+        # The note names the machine: "this PC" on a desktop, "this device" on Android and a handheld.
         self.assertEqual(
             english["WIZARD_PRIVACY_NOTE"],
             '"Your games stay on this PC. Offline by default."',
         )
         self._assert_ui_copy(
-            wizard, r"\bwizard_text\(ui,\s*6u,\s*pc\s*\?\s*NK_UI_STR\(WIZARD_PRIVACY_NOTE\)\s*:",
+            wizard, r"\bwizard_text\(ui,\s*6u,\s*says_pc\s*\?\s*NK_UI_STR\(WIZARD_PRIVACY_NOTE\)\s*:",
             "WIZARD_PRIVACY_NOTE_DEVICE",
             "Your games stay on this device. Offline by default.", english,
         )

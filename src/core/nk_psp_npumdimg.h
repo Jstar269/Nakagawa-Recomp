@@ -70,6 +70,9 @@ typedef struct NkNpumdimgCallbacks {
     /* Nonzero stops the conversion (CANCELLED); nothing is kept. */
     int (*is_cancelled)(void *user);
     void *user;
+    /* Moves the finished image over `to`, 0 when done; NULL moves it in one try. This file is
+     * built without the platform layer too, so a caller with a worker gives nk_replace_wait_utf8. */
+    int (*replace)(const char *from, const char *to);
 } NkNpumdimgCallbacks;
 
 typedef struct NkNpumdimg NkNpumdimg;
