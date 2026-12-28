@@ -52,15 +52,15 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 25 |
-| `partial` | 711 | 728 |
+| `partial` | 723 | 740 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 4 |
-| `unreviewed` | 34 | 35 |
+| `unreviewed` | 22 | 23 |
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `other` | 1 | 2 | 0 | 0 | 2 | 5 | 5 |
-| `sceAtrac` | 0 | 25 | 0 | 0 | 9 | 34 | 35 |
+| `sceAtrac` | 0 | 28 | 0 | 0 | 6 | 34 | 35 |
 | `sceAudio` | 0 | 18 | 0 | 0 | 1 | 19 | 20 |
 | `sceAudiocodec` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
 | `sceCtrl` | 0 | 12 | 0 | 0 | 0 | 12 | 12 |
@@ -72,10 +72,10 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 | `sceHttp` | 0 | 36 | 0 | 0 | 0 | 36 | 36 |
 | `sceHttps` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
 | `sceImpose` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
-| `sceIo` | 2 | 31 | 0 | 0 | 1 | 34 | 34 |
+| `sceIo` | 2 | 32 | 0 | 0 | 0 | 34 | 34 |
 | `sceKernel` | 3 | 198 | 0 | 0 | 6 | 207 | 227 |
 | `sceMp3` | 0 | 22 | 0 | 0 | 0 | 22 | 22 |
-| `sceMpeg` | 0 | 32 | 0 | 2 | 6 | 40 | 40 |
+| `sceMpeg` | 0 | 33 | 0 | 2 | 5 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
 | `sceNet` | 0 | 85 | 0 | 0 | 0 | 85 | 85 |
 | `sceNp` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
@@ -84,14 +84,14 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 | `scePsmf` | 0 | 18 | 0 | 0 | 0 | 18 | 18 |
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
 | `sceRtc` | 5 | 30 | 0 | 0 | 0 | 35 | 35 |
-| `sceSas` | 0 | 21 | 0 | 1 | 9 | 31 | 32 |
+| `sceSas` | 0 | 28 | 0 | 1 | 2 | 31 | 32 |
 | `sceSsl` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceUmd` | 0 | 13 | 1 | 0 | 0 | 14 | 14 |
 | `sceUtility` | 0 | 40 | 0 | 0 | 0 | 40 | 40 |
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **711** | **1** | **3** | **34** | **763** | **793** |
+| **Total** | **14** | **723** | **1** | **3** | **22** | **763** | **793** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -169,6 +169,18 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_sysclib_snprintf
   - Evidence: uofw/uofw f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/sysmem/sysclib.c prnt/snprintf
   - Evidence: hrydgard/ppsspp cdf563b85c42c275ec2835a0883f48d63a9c9406 Core/HLE/sceKernelInterrupt.cpp sysclib_snprintf
+- **`h_AtracAddStreamData`** (`sceAtrac`): `sceAtracAddStreamData` (0x7db31251)
+  - Limitation: An invalid id returns 0x80630005 and a live id without data returns 0x80630010. A full track refuses even zero with 0x80630009. Overflow returns 0x80630018 without consuming space. Refills after the last queued loop are unmeasured. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-AT3-004)
+  - Evidence: PSPAutotests tests/audio/atrac/addstreamdata.expected and ids.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_add_halfway
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
+- **`h_AtracDecodeData`** (`sceAtrac`): `sceAtracDecodeData` (0x6a8c3cd5)
+  - Limitation: Bad ids, unset data and the measured missing second buffer leave outputs alone. Empty (0x80630023) and past-end (0x80630024) calls write zero samples and flags 0 and 1 respectively, leaving remaining frames alone. Successful decodes can block. PCM hashes, bad pointers, interrupts and suspended dispatch are unverified.
+  - Evidence: at3-decode in tests/fixtures/psp_oracle/README.md
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-AT3-004)
+  - Evidence: PSPAutotests tests/audio/atrac/decode.expected and stream.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
 - **`h_AtracGetAtracID`** (`sceAtrac`): `sceAtracGetAtracID` (0x780f88d1)
   - Limitation: after a sceAtracReinit the ids follow the recording; before one there are two for ATRAC3+ and two for ATRAC3, as measured
   - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
@@ -201,6 +213,12 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 2048 for an ATRAC3+ track
   - Evidence: tests/native/hle_thread_selftest.c:test_at3_synthetic_decode_bookkeeping
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
+- **`h_AtracGetNextSample`** (`sceAtrac`): `sceAtracGetNextSample` (0x36faabfb)
+  - Limitation: Checks id and data before writing. The recorded ATRAC3+ track starts at 1680 samples and ends at zero. The bad pointer result and unusual first-frame delays lack a GetNextSample record here. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-AT3-004)
+  - Evidence: PSPAutotests tests/audio/atrac/atractest.expected and stream.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac3plus_start_and_end_5685
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
 - **`h_AtracGetOutputChannel`** (`sceAtrac`): `sceAtracGetOutputChannel` (0xb3b5d042)
   - Limitation: no recorded cell cited: 1 for a mono track set by an MOut call and 2 otherwise, matching the samples the decoder writes, source-tested
   - Evidence: public ABI (PSPSDK pspatrac3.h)
@@ -991,6 +1009,10 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 - **`h_IoReadAsync`** (`sceIo`): `sceIoReadAsync` (0xa0b5a7c2)
   - Limitation: request completion uses a deterministic synthetic import-boundary scheduler; PSP timing and callback ordering remain unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
+- **`h_IoRename`** (`sceIo`): `sceIoRename` (0x779103a0)
+  - Limitation: Missing sources return 0x80010002. Wildcards return 0x80010016 and ms0 to host0 returns 0x80020322. A folder on Linux and Android follows PSP-HLE-IO-NAMES-001. A file, and a folder on Windows, still moves to the new name's folder and may replace a file or keep its own name (#5620). Combined errors, interrupts and suspended dispatch are unmeasured.
+  - Evidence: PSPAutotests tests/io/file/rename.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_fd_namespace
 - **`h_IoRmdir`** (`sceIo`): `sceIoRmdir` (0x1117c65f)
   - Limitation: empty-directory removal and nonempty refusal are tested with synthetic roots; PSP error precedence beyond those cases remains unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
@@ -2037,6 +2059,11 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Limitation: a live context is torn down and answers 0; the result for an unknown handle, -1, is PPSSPP's
   - Evidence: PSPAutotests tests/video/mpeg/ringbuffer/avail.expected (e37443a6, recorded on a PSP): a ring whose context was deleted answers 0x80618009
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context
+- **`h_MpegFinish`** (`sceMpeg`): `sceMpegFinish` (0x874624d6)
+  - Limitation: The host frees live contexts, clears initialization and returns zero. The thread test uses a library stub. No PSP result is recorded here, including repeated calls or a live context. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: src/rt/mpeg.c:mpeg_finish
+  - Evidence: PSPAutotests tests/video/mpeg/shared.c calls Finish without printing its result (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_mpeg_create_refused_in_interrupt
 - **`h_MpegFreeAvcEsBuf`** (`sceMpeg`): `sceMpegFreeAvcEsBuf` (0xceb870b1)
   - Limitation: a freed buffer is handed out again; the results for index 0 and for others are PPSSPP-derived
   - Evidence: PSPAutotests tests/video/mpeg/decodeend.expected (e37443a6, recorded on a PSP): 0 for an allocated buffer
@@ -2831,10 +2858,29 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Limitation: Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
+- **`h_SasCore`** (`sceSas`): `__sceSasCore` (0xa3589d81)
+  - Limitation: One grain updates PCM, heights and end flags. An interrupt returns 0x80020064 and suspended dispatch or masked interrupts return 0x800201a7. Ordering against bad addresses and exact scheduling are unmeasured. VAG predictors above 4 use predictor 0 here, which differs for example at 7.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003, PSP-SAS-005 and PSP-SAS-006)
+  - Evidence: PSPAutotests tests/intr/delays/delays.expected (59f23c04)
+  - Evidence: PSPAutotests tests/audio/sascore/vag.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_core_context
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_pitch_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_voice_psp_sas_012_cells
 - **`h_SasCoreWithMix`** (`sceSas`): `__sceSasCoreWithMix` (0x50a14dfc)
   - Limitation: this status covers the measured cells only: PSP-SAS-003 is one acceptance-eligible launch on a PSP-3000 (system software 6.61, game context) of the probe built from 3872796c, 204 cells and the done record all PASS, and it calls __sceSasCoreWithMix once per cell on a core of grain 256 initialised fresh, over caller PCM (i - 256) * 97 in shorts 0..511; the selftest replays those calls and asserts the published words in the three windows the probe reads: with no voice keyed, (0x1000, 0x1000) returns 0 and leaves the buffer unchanged, (0x800, 0x800) returns 0 and halves it (0x9f00 becomes 0xcf80), and (0, -0x1000), (0x2000, 0x3000) and (0x7fffffff, 0x80000000) return 0x80420018 and leave it untouched (sas-mix-w-zero-neg-calls, sas-mix-w-over-calls, sas-mix-w-extreme-calls); with voice 0 keyed at 0x1000, (0, 0) returns 0 and leaves the voice alone (0x06fe) and (0x1000, 0x1000) adds it to the caller's PCM (0x9f61 + 0x06fe = 0xa65f); in raw output mode (1), (0x1000, 0x1000) returns 0x80000004 and leaves the buffer untouched (sas-mix-w-raw-unity-calls); the handler accepted every gain and mixed in raw mode until #2807; it now refuses a gain below 0 or above 0x1000 on either side, then raw mode, and reports the first refusal of each kind in a process by name; the record measures that rule only in part, since of its four bounds a cell isolates only the right side's lower one (sas-mix-w-zero-neg-calls), the over and extreme cells being out of range on both sides, and its one raw-mode cell uses good gains; the rest of the rule follows a capture of 2026-11-26 on the same console that is CAPTURED, not measured, and no manifest record (one boot, one run of a probe extension that is not in the public tree; docs/HARDWARE_ORACLE.md, PSP-SAS-003 extension capture 2026-11-26), which test_sas_core_with_mix_capture_20261126_cells and test_sas_core_with_mix_capture_20261126_voice_advance replay by argument: each bound alone is refused with 0x80420018 ((-1, 0x1000), (0x1000, -1), (0x1001, 0x1000), (0x1000, 0x1001) and six more pairs with one bad side), the gain check answers before the raw-mode check (in raw mode (0x2000, 0x3000) and (0, -0x1000) return 0x80420018, and (0x800, 0x800) and (0, 0) return 0x80000004), raw mode set through the SetOutputmode export is refused like raw mode set at init, a refused call of either kind leaves voices that are playing where they were while an accepted one advances them one grain, and each side's sample becomes the floor of the sample times the gain over 4096, odd samples included; unmeasured and not captured: the order of the gain and raw-mode checks against the core, address and dispatch checks, the XMB context and other consoles; they are not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003: sas-mix-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_withmix_cells
+- **`h_SasGetEndFlag`** (`sceSas`): `__sceSasGetEndFlag` (0x68a46b95)
+  - Limitation: Reads the last mix snapshot. Voice 0 clears bit 0 while playing and sets it at the end or on reinit. Simultaneous cores are unverified. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: sas-init in tests/fixtures/psp_oracle/README.md
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002 and PSP-SAS-006)
+  - Evidence: PSPAutotests tests/audio/sascore/vag.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init
+- **`h_SasGetEnvelopeHeight`** (`sceSas`): `__sceSasGetEnvelopeHeight` (0x74ae582a)
+  - Limitation: Reads the last height without advancing. Voices -1 and 32 return 0x80420010. Indices above a reduced voice count and other envelope sequences are unverified. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002 and PSP-SAS-005)
+  - Evidence: PSPAutotests tests/audio/sascore/getheight.expected and keyon.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_key_on_refused_while_the_key_is_down
 - **`h_SasGetGrain`** (`sceSas`): `__sceSasGetGrain` (0xbd11b7c2)
   - Limitation: no PSP measurement: reads the grain last set by an init or __sceSasSetGrain
   - Evidence: public ABI (PSPSDK pspsascore.h: __sceSasGetGrain)
@@ -2898,6 +2944,11 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/audio/sascore/keyoff.expected (e37443a6, recorded on a PSP): 0 for a playing voice; 0x80420016 for a voice with no source, not keyed on or paused; voices -1 and 32 0x80420010
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_envelope_curve_paths_and_refusals
+- **`h_SasSetKeyOn`** (`sceSas`): `__sceSasSetKeyOn` (0x76f01aca)
+  - Limitation: After voice validation a paused or held key returns 0x80420016 without restarting. A sourceless voice takes one key-on. Setting PCM before its first grain is unmeasured. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-005 and PSP-SAS-008)
+  - Evidence: PSPAutotests tests/audio/sascore/keyon.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_key_on_refused_while_the_key_is_down
 - **`h_SasSetNoise`** (`sceSas`): `__sceSasSetNoise` (0xb7660a23)
   - Limitation: the noise changes when a PSP's does at all 64 clock values, and is a PSP's sample for sample at the ten PSP-SAS-008 records; a noise voice beside another and one keyed on again agree with sas-voice (PSP-SAS-012)
   - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-008
@@ -2915,11 +2966,26 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Limitation: the recorded cells are reproduced for voice 0; masks of several voices are PPSSPP-derived
   - Evidence: PSPAutotests tests/audio/sascore/pause.expected (e37443a6, recorded on a PSP): 1, 2, -1 and 0x80000000 pause, 0 resumes, twice changes nothing, and a paused voice keeps its height
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice
+- **`h_SasSetPitch`** (`sceSas`): `__sceSasSetPitch` (0xad84d37f)
+  - Limitation: Checks voice before pitch. Values outside 0 to 0x4000 return 0x80420012. Zero silences VAG without advancing it. PCM at zero is unmeasured. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003 and PSP-SAS-008)
+  - Evidence: PSPAutotests tests/audio/sascore/pitch.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_pitch_range_and_pitch_zero
 - **`h_SasSetSL`** (`sceSas`): `__sceSasSetSL` (0x5f9529f6)
   - Limitation: this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetSL on voice 0 before KeyOn returns 0 for the level 0x20000000 (all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls and the expatk runs), 0x30000000 (bound) and 0x30080000 (bound-half); the selftest replays those calls and asserts those words, and that in both bound runs a linear decay of 0x00100000 per step from the top stops at 0x30000000, so a linear decay ends at the first step at or below the level and keeps that height (sas_envelope.h ended it only below the level and held 0x2ff00000 until #2807); an exponential decay ends at the level too, which rests on pair p4 alone; the DIRECT decay keeps PPSSPP's rule of ending only below the level, because no PSP row measures it at the level; other levels, the refusal of a negative level or one above 0x40000000, and the level's effect under the other decay curves are unmeasured and not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002: sas-adsr-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs
+- **`h_SasSetSimpleADSR`** (`sceSas`): `__sceSasSetSimpleADSR` (0xcbcd4f79)
+  - Limitation: Checks voice before bit 13 of the second word, which returns 0x80420013 without changing the envelope. Nine pairs are tested. Other curves and changes during playback are not fully measured. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002 and PSP-SAS-008)
+  - Evidence: PSPAutotests tests/audio/sascore/setadsr.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_simple_adsr_psp_sas_002_pairs
+- **`h_SasSetVoice`** (`sceSas`): `__sceSasSetVoice` (0x99944089)
+  - Limitation: Checks block size, voice and loop mode in that order. A playing VAG keeps its sound until the next accepted key-on. A null address, size larger than the arena or negative size gives an empty sound here. Only setup is recorded for those cases. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-005 and PSP-SAS-006)
+  - Evidence: PSPAutotests tests/audio/sascore/vag.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_voice_setter_limits
 - **`h_SasSetVoiceATRAC3`** (`sceSas`): `__sceSasSetVoiceATRAC3` (0x4aa9ead6)
   - Limitation: Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)

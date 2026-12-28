@@ -1181,7 +1181,7 @@
     "classification": "dedicated",
     "handler": "h_AtracGetNextSample",
     "name": "sceAtracGetNextSample",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x37295ed8": {
     "classification": "dedicated",
@@ -2114,7 +2114,7 @@
     "classification": "dedicated",
     "handler": "h_SasGetEndFlag",
     "name": "__sceSasGetEndFlag",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x68ab0f86": {
     "classification": "dedicated",
@@ -2144,7 +2144,7 @@
     "classification": "dedicated",
     "handler": "h_AtracDecodeData",
     "name": "sceAtracDecodeData",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x6ad345d7": {
     "classification": "dedicated",
@@ -2308,7 +2308,7 @@
     "classification": "dedicated",
     "handler": "h_SasGetEnvelopeHeight",
     "name": "__sceSasGetEnvelopeHeight",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x74b21701": {
     "classification": "dedicated",
@@ -2350,7 +2350,7 @@
     "classification": "dedicated",
     "handler": "h_SasSetKeyOn",
     "name": "__sceSasSetKeyOn",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x773dd3a3": {
     "classification": "dedicated",
@@ -2362,7 +2362,7 @@
     "classification": "dedicated",
     "handler": "h_IoRename",
     "name": "sceIoRename",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x779242a2": {
     "classification": "dedicated",
@@ -2470,7 +2470,7 @@
     "classification": "dedicated",
     "handler": "h_AtracAddStreamData",
     "name": "sceAtracAddStreamData",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x7de6711b": {
     "classification": "dedicated",
@@ -2633,7 +2633,7 @@
     "classification": "dedicated",
     "handler": "h_MpegFinish",
     "name": "sceMpegFinish",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x87533940": {
     "classification": "dedicated",
@@ -3004,7 +3004,7 @@
     "classification": "dedicated",
     "handler": "h_SasSetVoice",
     "name": "__sceSasSetVoice",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x9a1c91d7": {
     "classification": "dedicated",
@@ -3228,7 +3228,7 @@
     "classification": "dedicated",
     "handler": "h_SasCore",
     "name": "__sceSasCore",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xa3d81169": {
     "classification": "dedicated",
@@ -3410,7 +3410,7 @@
     "classification": "dedicated",
     "handler": "h_SasSetPitch",
     "name": "__sceSasSetPitch",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xae6d2027": {
     "classification": "dedicated",
@@ -3956,7 +3956,7 @@
     "classification": "dedicated",
     "handler": "h_SasSetSimpleADSR",
     "name": "__sceSasSetSimpleADSR",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xcbe9f02a": {
     "classification": "dedicated",

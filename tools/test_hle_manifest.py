@@ -1249,19 +1249,18 @@ class LiveManifestTests(unittest.TestCase):
                       re.MULTILINE | re.DOTALL)
         ).group(0))
         self.assertRegex(source, r"(?m)^#define SAS_ADSR_BOUND_HEIGHT[ \t]+0x30000000u$")
-        # The record also names these handlers. They stay unreviewed: pair p1's end flag and the
-        # exponent attack's height at grain 0 differ from the record, and the probe records no
-        # __sceSasCore result. The selftest prints the two differences as named deviations.
+        # The probe reads heights and flags. The Core return comes from sas-mix.
         for nid, name, handler in (
             (0xCBCD4F79, "__sceSasSetSimpleADSR", "h_SasSetSimpleADSR"),
             (0x74AE582A, "__sceSasGetEnvelopeHeight", "h_SasGetEnvelopeHeight"),
             (0xA3589D81, "__sceSasCore", "h_SasCore"),
         ):
-            with self.subTest(left_unreviewed=handler):
+            with self.subTest(handler=handler):
                 self.assertIn(name, record["apis"])
-                self.assertNotIn(handler, meta.HANDLER_METADATA)
+                self.assertIn("PSP-SAS-003" if handler == "h_SasCore" else "PSP-SAS-002",
+                              " ".join(meta.HANDLER_EVIDENCE[handler]))
                 self.assertEqual(self.regs[nid]["handler"], handler)
-                self.assertEqual(self.regs[nid]["status"], "unreviewed")
+                self.assertEqual(self.regs[nid]["status"], "partial")
         self.assertIn("expect(r->calls[9] == k_sas_adsr_simple_pairs[pair].end_flag, what);", source)
         self.assertIn("expect(runs[0].heights[0] == SAS_ADSR_EXPATK_GRAIN0,", source)
         self.assertRegex(source, r"(?m)^#define SAS_ADSR_EXPATK_GRAIN0[ \t]+0x00a76d9du$")
@@ -1436,20 +1435,17 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertIn(f"if (!{flag}) {{", handler_body)
                 self.assertIn(note, source)
         self.assertRegex(source, r"(?m)^    test_sas_core_with_mix_reports_each_refusal_once\(\);$")
-        # The record also names these handlers, or the probe calls them. They stay unreviewed: the document
-        # publishes no SetVoice, SetVoicePCM or SetPitch answer, and PSP-SAS-012, which settles how
-        # the mixer rounds an in-between sample, is registered with the branch of its probe. The selftest asserts the published values.
-        for nid, name, handler in (
-            (0x99944089, "__sceSasSetVoice", "h_SasSetVoice"),
-            (0xAD84D37F, "__sceSasSetPitch", "h_SasSetPitch"),
-            (0xA3589D81, "__sceSasCore", "h_SasCore"),
-            (0xE1CD9561, "__sceSasSetVoicePCM", "h_SasSetVoicePCM"),
+        for nid, name, handler, status in (
+            (0x99944089, "__sceSasSetVoice", "h_SasSetVoice", "partial"),
+            (0xAD84D37F, "__sceSasSetPitch", "h_SasSetPitch", "partial"),
+            (0xA3589D81, "__sceSasCore", "h_SasCore", "partial"),
+            (0xE1CD9561, "__sceSasSetVoicePCM", "h_SasSetVoicePCM", "unreviewed"),
         ):
-            with self.subTest(left_unreviewed=handler):
-                self.assertNotIn(handler, meta.HANDLER_METADATA)
+            with self.subTest(handler=handler):
+                self.assertEqual(handler in meta.HANDLER_METADATA, status == "partial")
                 self.assertEqual(self.regs[nid]["name"], name)
                 self.assertEqual(self.regs[nid]["handler"], handler)
-                self.assertEqual(self.regs[nid]["status"], "unreviewed")
+                self.assertEqual(self.regs[nid]["status"], status)
         for asserted in (
             'expect((uint16_t)at64 == SAS_MIX_INVERTED, what);', 'expect(zeros == SAS_MIX_PSP_ZEROS, what);',
             'expect(in_between > 0u, "sas-mix-p-vag-1800-g*', 'expect(on_line, what);',
@@ -1793,15 +1789,28 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertEqual(meta.HANDLER_EVIDENCE[handler], evidence)
                 self.assertIn("measur", meta.HANDLER_LIMITATIONS[handler].lower())
 
-        # PSP-IO-001's current source matrix has no Ioctl or Rename call. Rename stays
-        # unreviewed until a direct hardware cell covers it; Ioctl is reviewed on the
-        # PSP-HLE-IO-SEEK-001 cells instead (test_measured_single_imports_are_partial_on_their_cells).
-        for nid, handler in ((0x779103A0, "h_IoRename"),):
-            with self.subTest(nid=f"0x{nid:08x}"):
+    def test_tennis_import_reviews_name_their_sources_and_limits(self) -> None:
+        for nid, handler, source in (
+            (0x779103A0, "h_IoRename", "rename.expected"),
+            (0x874624D6, "h_MpegFinish", "mpeg_finish"),
+            (0x7DB31251, "h_AtracAddStreamData", "addstreamdata.expected"),
+            (0x6A8C3CD5, "h_AtracDecodeData", "decode.expected"),
+            (0x36FAABFB, "h_AtracGetNextSample", "atractest.expected"),
+            (0x68A46B95, "h_SasGetEndFlag", "sas-init"),
+            (0x74AE582A, "h_SasGetEnvelopeHeight", "getheight.expected"),
+            (0x76F01ACA, "h_SasSetKeyOn", "keyon.expected"),
+            (0x99944089, "h_SasSetVoice", "vag.expected"),
+            (0xA3589D81, "h_SasCore", "delays.expected"),
+            (0xAD84D37F, "h_SasSetPitch", "pitch.expected"),
+            (0xCBCD4F79, "h_SasSetSimpleADSR", "setadsr.expected"),
+        ):
+            with self.subTest(handler=handler):
                 self.assertEqual(self.regs[nid]["handler"], handler)
                 self.assertEqual(self.regs[nid]["classification"], "dedicated")
-                self.assertEqual(self.regs[nid]["status"], "unreviewed")
-                self.assertNotIn(handler, meta.HANDLER_METADATA)
+                self.assertEqual(self.regs[nid]["status"], "partial")
+                self.assertNotIn(handler, meta.UNREVIEWED_REASONS)
+                self.assertIn(source, " ".join(meta.HANDLER_EVIDENCE[handler]))
+                self.assertTrue(meta.HANDLER_LIMITATIONS[handler])
 
     def test_route_a_io_batch_nine_has_measured_cells_and_named_limits(self) -> None:
         expected = {

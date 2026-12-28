@@ -1595,7 +1595,16 @@ static int sas_vag_block(SasVoice *v) {
         }
     }
     int pred = (hdr >> 4) & 0xF, shift = hdr & 0xF;
-    if (pred > 4) pred = 0;
+    if (pred > 4) {
+        /* pspautotests audio/sascore/vag.expected shows that 7 differs from 0.
+         * Its seven samples do not establish the general rule. */
+        static int noted;
+        if (!noted && !s_sas_lookahead) {
+            noted = 1;
+            fprintf(stderr, "HLE: SAS_VAG_PREDICTOR: unsupported predictor %d. Using 0 here.\n", pred);
+        }
+        pred = 0;
+    }
     if (flags == 6 && v->loop_requested) v->loop_start = (int)v->pos; /* guest-enabled loop */
     for (int i = 0; i < 28; i++) {
         int byte = MEM_R8(a + 2 + (i >> 1));
@@ -2435,8 +2444,17 @@ static uint32_t h_SasSetVoice(CpuState *s) {
     if (e) return e;
     if (v->type == SAS_VOICE_ATRAC3) return SAS_ERROR_ATRAC_BOUND;
     if (loop != 0 && loop != 1) return SAS_ERROR_LOOP_MODE;
-    const uint32_t size = given < 0 ? 1u : (uint32_t)given;   /* 1: less than a block */
-    if (!A2 || !sr_guest_span_readable(A2, size)) return SAS_ERROR_ADDRESS;
+    uint32_t size = given < 0 ? 1u : (uint32_t)given;   /* 1: less than a block */
+    /* pspautotests audio/sascore/vag.expected accepts zero and sizes larger than RAM.
+     * Playback is unrecorded. Keep the empty sound distinct from "no next sound" (size 0). */
+    if (!A2 || (size > SR_GUEST_ARENA_SIZE && sr_guest_span_readable(A2, 16u))) {
+        static int noted;
+        if (!noted) {
+            noted = 1;
+            fputs("HLE: __sceSasSetVoice: null or oversized VAG. Playback is unmeasured. The sound is empty here.\n", stderr);
+        }
+        size = 1u;
+    } else if (!sr_guest_span_readable(A2, size)) return SAS_ERROR_ADDRESS;
     if (given < 0 && !s_sas_negative_size_noted) {
         s_sas_negative_size_noted = 1;
         fprintf(stderr, "HLE: __sceSasSetVoice took the negative size %d, as a PSP does; the sound is empty here\n", (int)given);
@@ -2758,6 +2776,8 @@ static uint32_t h_SasCore(CpuState *s) {
     if (e) return e;
     e = sas_output_validate(A1, 0);
     if (e) return e;
+    /* pspautotests intr/delays/delays.expected distinguishes a handler from a masked thread. */
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     sas_mix_stateful(A1, 0, SAS_VOLUME_MAX, SAS_VOLUME_MAX); return 0;
 }

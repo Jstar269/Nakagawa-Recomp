@@ -529,6 +529,36 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "no recorded cell: a halfway buffer with mono output, and 0x80630019 for a stereo track, source-tested",
     },
+    "h_AtracAddStreamData": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-AT3-004)",
+            "PSPAutotests tests/audio/atrac/addstreamdata.expected and ids.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_atrac_add_halfway",
+            "tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004",
+        ],
+        "limitation": "An invalid id returns 0x80630005 and a live id without data returns 0x80630010. A full track refuses even zero with 0x80630009. Overflow returns 0x80630018 without consuming space. Refills after the last queued loop are unmeasured. Interrupt and suspended dispatch calls are unmeasured.",
+    },
+    "h_AtracDecodeData": {
+        "status": "partial",
+        "evidence": [
+            "at3-decode in tests/fixtures/psp_oracle/README.md",
+            "docs/HARDWARE_ORACLE.md (PSP-AT3-004)",
+            "PSPAutotests tests/audio/atrac/decode.expected and stream.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004",
+        ],
+        "limitation": "Bad ids, unset data and the measured missing second buffer leave outputs alone. Empty (0x80630023) and past-end (0x80630024) calls write zero samples and flags 0 and 1 respectively, leaving remaining frames alone. Successful decodes can block. PCM hashes, bad pointers, interrupts and suspended dispatch are unverified.",
+    },
+    "h_AtracGetNextSample": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-AT3-004)",
+            "PSPAutotests tests/audio/atrac/atractest.expected and stream.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_atrac3plus_start_and_end_5685",
+            "tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004",
+        ],
+        "limitation": "Checks id and data before writing. The recorded ATRAC3+ track starts at 1680 samples and ends at zero. The bad pointer result and unusual first-frame delays lack a GetNextSample record here. Interrupt and suspended dispatch calls are unmeasured.",
+    },
     "h_AtracGetRemainFrame": {
         "status": "partial",
         "evidence": [
@@ -2162,6 +2192,15 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "a first call answers 0; a second call, or one with no AV module loaded, is not measured",
     },
+    "h_MpegFinish": {
+        "status": "partial",
+        "evidence": [
+            "src/rt/mpeg.c:mpeg_finish",
+            "PSPAutotests tests/video/mpeg/shared.c calls Finish without printing its result (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_mpeg_create_refused_in_interrupt",
+        ],
+        "limitation": "The host frees live contexts, clears initialization and returns zero. The thread test uses a library stub. No PSP result is recorded here, including repeated calls or a live context. Interrupt and suspended dispatch calls are unmeasured.",
+    },
     "h_MpegQueryMemSize": {
         "status": "partial",
         "evidence": [
@@ -2407,10 +2446,74 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "controlled_unsupported",
         "description": "SAS waveform voice entry points without implemented codecs; returns PSP_SAS_ERROR_INVALID_STATE (0x80420016, pspsascore.h).",
     },
+    "h_SasCore": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-003, PSP-SAS-005 and PSP-SAS-006)",
+            "PSPAutotests tests/intr/delays/delays.expected (59f23c04)",
+            "PSPAutotests tests/audio/sascore/vag.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_sas_core_context",
+            "tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_pitch_cells",
+            "tests/native/hle_thread_selftest.c:test_sas_voice_psp_sas_012_cells",
+        ],
+        "limitation": "One grain updates PCM, heights and end flags. An interrupt returns 0x80020064 and suspended dispatch or masked interrupts return 0x800201a7. Ordering against bad addresses and exact scheduling are unmeasured. VAG predictors above 4 use predictor 0 here, which differs for example at 7.",
+    },
+    "h_SasGetEndFlag": {
+        "status": "partial",
+        "evidence": [
+            "sas-init in tests/fixtures/psp_oracle/README.md",
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-002 and PSP-SAS-006)",
+            "PSPAutotests tests/audio/sascore/vag.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init",
+        ],
+        "limitation": "Reads the last mix snapshot. Voice 0 clears bit 0 while playing and sets it at the end or on reinit. Simultaneous cores are unverified. Interrupt and suspended dispatch calls are unmeasured.",
+    },
+    "h_SasGetEnvelopeHeight": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-002 and PSP-SAS-005)",
+            "PSPAutotests tests/audio/sascore/getheight.expected and keyon.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_sas_key_on_refused_while_the_key_is_down",
+        ],
+        "limitation": "Reads the last height without advancing. Voices -1 and 32 return 0x80420010. Indices above a reduced voice count and other envelope sequences are unverified. Interrupt and suspended dispatch calls are unmeasured.",
+    },
+    "h_SasSetKeyOn": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-005 and PSP-SAS-008)",
+            "PSPAutotests tests/audio/sascore/keyon.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_sas_key_on_refused_while_the_key_is_down",
+        ],
+        "limitation": "After voice validation a paused or held key returns 0x80420016 without restarting. A sourceless voice takes one key-on. Setting PCM before its first grain is unmeasured. Interrupt and suspended dispatch calls are unmeasured.",
+    },
+    "h_SasSetPitch": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-003 and PSP-SAS-008)",
+            "PSPAutotests tests/audio/sascore/pitch.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_sas_pitch_range_and_pitch_zero",
+        ],
+        "limitation": "Checks voice before pitch. Values outside 0 to 0x4000 return 0x80420012. Zero silences VAG without advancing it. PCM at zero is unmeasured. Interrupt and suspended dispatch calls are unmeasured.",
+    },
+    "h_SasSetSimpleADSR": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-002 and PSP-SAS-008)",
+            "PSPAutotests tests/audio/sascore/setadsr.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_sas_simple_adsr_psp_sas_002_pairs",
+        ],
+        "limitation": "Checks voice before bit 13 of the second word, which returns 0x80420013 without changing the envelope. Nine pairs are tested. Other curves and changes during playback are not fully measured. Interrupt and suspended dispatch calls are unmeasured.",
+    },
+    "h_SasSetVoice": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-005 and PSP-SAS-006)",
+            "PSPAutotests tests/audio/sascore/vag.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_sas_voice_setter_limits",
+        ],
+        "limitation": "Checks block size, voice and loop mode in that order. A playing VAG keeps its sound until the next accepted key-on. A null address, size larger than the arena or negative size gives an empty sound here. Only setup is recorded for those cases. Interrupt and suspended dispatch calls are unmeasured.",
+    },
     # The SAS envelope setters that PSP-SAS-002 (sas-adsr) measures and this runtime reproduces (#2807).
-    # The record also names __sceSasSetSimpleADSR, __sceSasGetEnvelopeHeight and __sceSasCore; they stay
-    # unreviewed: pair p1's end flag and the exponent attack's height at grain 0 differ from the record,
-    # and the probe records no __sceSasCore result.
     "h_SasSetADSRmode": {
         "status": "partial",
         "evidence": [
@@ -2439,9 +2542,6 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "limitation": "this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetSL on voice 0 before KeyOn returns 0 for the level 0x20000000 (all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls and the expatk runs), 0x30000000 (bound) and 0x30080000 (bound-half); the selftest replays those calls and asserts those words, and that in both bound runs a linear decay of 0x00100000 per step from the top stops at 0x30000000, so a linear decay ends at the first step at or below the level and keeps that height (sas_envelope.h ended it only below the level and held 0x2ff00000 until #2807); an exponential decay ends at the level too, which rests on pair p4 alone; the DIRECT decay keeps PPSSPP's rule of ending only below the level, because no PSP row measures it at the level; other levels, the refusal of a negative level or one above 0x40000000, and the level's effect under the other decay curves are unmeasured and not reviewed here (#2807)",
     },
     # The SAS mix group's handlers that PSP-SAS-003 (sas-mix) measures and this runtime reproduces (#2807).
-    # The record also calls __sceSasSetVoice, __sceSasSetVoicePCM, __sceSasSetPitch and __sceSasCore; they stay
-    # unreviewed: the document publishes no SetVoice, SetVoicePCM or SetPitch answer, and
-    # PSP-SAS-012, which settles the mixer, is registered with the branch of its probe.
     "h_SasCoreWithMix": {
         "status": "partial",
         "evidence": [
@@ -2791,6 +2891,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall",
         ],
         "limitation": "PSP-IO-001 measures 64-bit SEEK_SET 32, SEEK_CUR -16, SEEK_END 0 and the end position after a 32-byte append on one host0 file; PSP-IO-EOF-001 measures a Memory Stick seek before the start as EINVAL with the position unchanged (pspautotests revision f573fe8c9122a8ff5db4f030d74557bed644b4e0 records -1 there, kept for other devices), a seek and write past the end extending the file, and a read past the end returning 0; PSP-KERNEL-SEM-001 measures a Memory Stick position as 32 bits wide (0xFFFFFFFF accepted, beyond it EINVAL with the position unchanged); other devices keep IO_LSEEK_OUT_OF_RANGE there (#1380); PSP-HLE-IO-SEEK-001 measures a read-only flash0: file refusing SEEK_SET and SEEK_END destinations before the start or past the end with 0x80010016 and the position unchanged (high word 0xFFFFFFFF at -1 and size + 16, 0 at 0xFFFFFFFF and 0x100000000 from SEEK_SET), measured on ltn0.pgf; PSP-HLE-IO-SEEK-002 adds, on flash0:/font/ltn0.pgf, SEEK_CUR before the start and past the end, SEEK_SET past 0x100000000 and SEEK_END to 0xFFFFFFFF and 0x100000000, all 0x80010016 with the position unchanged and the high word 0 exactly when the destination is at or above 0x80000000; PSP-HLE-IO-OPEN-001 adds the same refusals and unchanged position on ltn8.pgf, jpn0.pgf and kr0.pgf (their high words were not recorded; applying the ltn0.pgf high word to them, and the whole rule to every other flash0: file, is inferred), the same results through the async calls on ltn0.pgf, and 0x80010016 with high word 0xFFFFFFFF for destinations at or past 0x100000000 on read-only ms0: and fatms0: descriptors; invalid whence and error precedence remain unmeasured (#341). UMD block-device seeks follow PSP-UMDRAW-001's captured but not acceptance-qualified cells (sector positions, SEEK_END at the last sector, 0x8001b003 for a negative or far-past-the-disc position; the negative refusal rests on them alone) and PSP-IO-EOF-002's measured edge: one and two sectors past the last sector, SEEK_END +1 and SEEK_SET 0x100000000 answer 0x8001b003 with the high word 0xFFFFFFFF and the position unchanged",
+    },
+    "h_IoRename": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/io/file/rename.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_fd_namespace",
+        ],
+        "limitation": "Missing sources return 0x80010002. Wildcards return 0x80010016 and ms0 to host0 returns 0x80020322. A folder on Linux and Android follows PSP-HLE-IO-NAMES-001. A file, and a folder on Windows, still moves to the new name's folder and may replace a file or keep its own name (#5620). Combined errors, interrupts and suspended dispatch are unmeasured.",
     },
     "h_IoMkdir": {
         "status": "complete",
@@ -6078,13 +6186,10 @@ WAIVERS: tuple[FindingWaiver, ...] = ()
 # still needs. tools/test_hle_manifest.py fails when an unreviewed handler has no line. Drop a
 # handler's line in the change that gives it a status.
 UNREVIEWED_REASONS: dict[str, str] = {
-    "h_AtracAddStreamData": "to be reviewed against addstreamdata.expected, now that #5844 has settled the buffer rules it feeds",
-    "h_AtracDecodeData": "the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
     "h_AtracEndEntry": "counts the call and answers 0; what the PSP frees, and its result while an id is in use, need a PSP measurement",
     "h_AtracGetInternalErrorInfo": "answers 0 for every id in use; no recorded cell reads a stored decoder error, so that needs a PSP measurement",
     "h_AtracGetLoopStatus": "to be reviewed against atractest.expected, now that #5844 has settled the loop points it reads",
     "h_AtracGetNextDecodePosition": "the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
-    "h_AtracGetNextSample": "the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
     "h_AtracResetPlayPosition": "to be reviewed against resetpos.expected, now that #5844 has landed",
     "h_AtracSetSecondBuffer": "to be reviewed against second/setbuffer.expected, now that #5844 has landed",
     "h_AudioOutputPanned": "must be compared with blocking/errors.expected and sceaudio/output.expected as #5793 left it",
@@ -6092,25 +6197,16 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_CacheInvalidateRangeOther": "the results for a NULL, misaligned or oversized range need a PSP measurement",
     "h_CreateNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
     "h_DeleteNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
-    "h_IoRename": "#5715 carries its PSP measurements (PSP-HLE-IO-NAMES-001); review it on those once they land",
     "h_KernelStdioPrintf": "answers the length of the text; the return value needs a PSP measurement",
     "h_LoadExec": "the refusals and what the next program receives need a PSP measurement",
     "h_LoadModuleByID": "no recorded cell and no test enters it through its NID; a load by descriptor needs both",
     "h_ModuleLogPrint": "one game's own log call, not a PSP function; #5787 checked it against that game, and its status as a stand-in for one title is still to be decided",
     "h_MpegAvcDecode": "its picture and wait come from the host decoder and PPSSPP; the call must be compared with mpeg/basic.expected and avcdetail.expected on a movie the project owns",
     "h_MpegAvcDecodeFlush": "only its 0 is recorded; what the decoder drops needs a PSP measurement",
-    "h_MpegFinish": "no recording prints its result; one with a live context needs a PSP measurement",
     "h_MpegFlushAllStream": "only its 0 is recorded; what happens to the ring and the open unit needs a PSP measurement",
     "h_MpegFlushStream": "answers 0 and flushes nothing; what the PSP drops needs a PSP measurement",
     "h_MpegUnRegistStream": "no recording prints its result, and an unknown handle needs a PSP measurement",
-    "h_SasCore": "sas-voice (PSP-SAS-012, boot 432) agrees in every cell, test_sas_voice_psp_sas_012_cells; its record is registered with the branch of that probe",
     "h_SasGetAllEnvelopeHeights": "must be compared with sascore/getheight.expected as #5747 left it",
-    "h_SasGetEndFlag": "must be compared with PSP-SAS-001 and PSP-SAS-002 as #5747 left it",
-    "h_SasGetEnvelopeHeight": "sas-voice (PSP-SAS-012, boot 432) agrees in every cell, test_sas_voice_psp_sas_012_cells; its record is registered with the branch of that probe",
-    "h_SasSetKeyOn": "must be compared with sascore/keyon.expected as #5747 left it",
-    "h_SasSetPitch": "sas-voice (PSP-SAS-012, boot 432) agrees in every cell, test_sas_voice_psp_sas_012_cells; its record is registered with the branch of that probe",
-    "h_SasSetSimpleADSR": "sas-voice (PSP-SAS-012, boot 432) agrees in every cell, test_sas_voice_psp_sas_012_cells; its record is registered with the branch of that probe",
-    "h_SasSetVoice": "sascore/vag.expected accepts addresses and sizes this handler refuses",
     "h_SasSetVoicePCM": "must be compared with sascore/pcm.expected as #5747 left it",
 }
 

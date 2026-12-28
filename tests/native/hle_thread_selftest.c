@@ -9464,6 +9464,23 @@ static void test_fd_namespace(void) {
     cpu.r[4] = rn_fd;
     expect(sr_hle_test_io_close(&cpu) == 0u, "close rename source file succeeds");
 
+    /* pspautotests io/file/rename.expected (59f23c04). A refusal must leave the source intact. */
+    sr_hle_test_register_iofilemgr();
+    static const char other[] = "host0:/NAKAGAWA_RENAME_SRC.TXT";
+    static const char wild[] = "ms0:/NAKAGAWA_RENAME_*.TXT";
+    fd_guest_copy(rename_dst_addr, other, sizeof(other));
+    cpu.r[4] = rename_src_addr;
+    cpu.r[5] = rename_dst_addr;
+    expect(sr_syscall(&cpu, NID_SCE_IO_RENAME) == 0x80020322u, "sceIoRename refuses ms0 to host0");
+    fd_guest_copy(rename_dst_addr, wild, sizeof(wild));
+    expect(sr_syscall(&cpu, NID_SCE_IO_RENAME) == 0x80010016u, "sceIoRename refuses a wildcard destination");
+    cpu.r[4] = rename_dst_addr;
+    cpu.r[5] = rename_src_addr;
+    expect(sr_syscall(&cpu, NID_SCE_IO_RENAME) == 0x80010016u, "sceIoRename refuses a wildcard source");
+    expect(fd_host_bytes_equal(rename_src_host, rename_payload, sizeof(rename_payload) - 1u),
+           "sceIoRename leaves the source intact after refusals");
+    fd_guest_copy(rename_dst_addr, rename_dst_guest, sizeof(rename_dst_guest));
+
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = rename_src_addr;
     cpu.r[5] = rename_dst_addr;
@@ -60762,6 +60779,31 @@ static void tk_close(uint32_t id) {
     if (id < 8u) (void)tk_call(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 }
 
+/* pspautotests audio/atrac/addstreamdata.expected (59f23c04). Both ATRAC3+ ids are taken
+ * when the probe asks for its "Empty" id (ids.expected). PSP-AT3-004 covers a live id without data. */
+static void test_atrac_add_halfway(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    const uint32_t size = tk_build_at3p(0x800u), half = size / 2u;
+    const uint32_t full = tk_open(size);
+    const uint32_t id = tk_call(TK_HALFWAY, TK_FILE, half, size, 0u);
+    const uint32_t empty = tk_call(NID_SCE_ATRAC_GET_ID, 0x1000u, 0u, 0u, 0u);
+    expect(full == 0u && id == 1u && empty == 0x80630003u &&
+               tk_call(TK_ADD_STREAM, empty, 256u, 0u, 0u) == 0x80630005u &&
+               tk_call(TK_ADD_STREAM, full, 256u, 0u, 0u) == 0x80630009u,
+           "AddStreamData distinguishes a failed allocation from a full track");
+    expect(tk_call(TK_ADD_STREAM, id, 256u, 0u, 0u) == 0u &&
+               tk_call(TK_ADD_STREAM, id, 0u, 0u, 0u) == 0u &&
+               tk_call(TK_ADD_STREAM, id, 1u, 0u, 0u) == 0u &&
+               tk_call(TK_ADD_STREAM, id, size, 0u, 0u) == 0x80630018u &&
+               tk_call(TK_ADD_STREAM, id, half - 257u, 0u, 0u) == 0u &&
+               tk_call(TK_ADD_STREAM, id, 0u, 0u, 0u) == 0x80630009u,
+           "AddStreamData preserves room on overflow and refuses even zero once full");
+    tk_close(id);
+    tk_close(full);
+}
+
 /* The first call and the end (headerfields, stream): whole and streamed alike. */
 static void test_atrac3plus_start_and_end_5685(void) {
     static const struct { uint32_t offset, first; const char *what; } rows[] = {
@@ -67166,8 +67208,7 @@ static void test_sas_pause_flags_and_paused_voice(void) {
 
 /* The key of a voice (#5651) replays pspautotests tests/audio/sascore/keyon.cpp (rev
  * ea71108f00933712c4662276261b39cd42249b1e) against its keyon.expected, which was recorded on a PSP:
- * corroborative, not measured by this project. The height it records after the last grain (0x00060000) is not
- * asserted: this runtime has no key-on delay (#1296). The cells after the replay are this runtime's own: a
+ * corroborative, not measured by this project. The cells after the replay are this runtime's own: a
  * PCM setter lifts the key of a PCM voice, and so do the end of the sound data and an envelope that ends by itself. */
 static void test_sas_key_on_refused_while_the_key_is_down(void) {
     CpuState cpu;
@@ -67197,6 +67238,11 @@ static void test_sas_key_on_refused_while_the_key_is_down(void) {
     (void)sas_mix_core(&cpu);
     expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u, "sas-key: Key on (after a key-off and a grain): OK");
     expect(sas_mix_core(&cpu) == 0u && (sas_mix_end_flag(&cpu) & 1u) == 0u, "sas-key: the voice plays after that key-on");
+    expect(sas_voice_call(&cpu, NID_SAS_GET_ENV_HEIGHT, CORE, 0u) == 0x60000u,
+           "keyon.expected: the first 128 frames include 96 attack steps");
+    expect(sas_mix_core(&cpu) == 0u && sas_mix_core(&cpu) == 0u && sas_mix_core(&cpu) == 0u &&
+               sas_voice_call(&cpu, NID_SAS_GET_ENV_HEIGHT, CORE, 0u) == 0x1e0000u,
+           "getheight.expected: four grains of the same linear attack");
 
     /* This runtime's own rules. */
     cpu.r[4] = CORE; cpu.r[5] = 0; cpu.r[6] = PCM; cpu.r[7] = 90; cpu.r[8] = 0xffffffffu;
@@ -68115,6 +68161,28 @@ static void test_sas_voice_psp_sas_012_cells(void) {
     sr_hle_test_sas_reset();
 }
 
+/* pspautotests intr/delays/delays.expected (59f23c04). Also check that refusal does not mix a grain. */
+static void test_sas_core_context(void) {
+    static const IcProbe core = { .api = "__sceSasCore", .nid = NID_SAS_CORE };
+    CpuState cpu;
+    sas_mix_cell_begin(&cpu);
+    s_cur = (int)(fixture_thread(0x1b0u, TH_RUNNING, 32) - s_tcb);
+    expect(sas_mix_init(&cpu, 0u) == 0u, "sas-context: init");
+    MEM_W32(SAS_MIX_OUT, 0xccccccccu);
+    s_ic_probe_cpu = cpu;
+    s_ic_probe_cpu.r[4] = SAS_MIX_CORE;
+    s_ic_probe_cpu.r[5] = SAS_MIX_OUT;
+    expect(ic_call_in_interrupt(&core) == IC_RET(0x80020064u), "sas-context: core in a VBlank handler");
+    uint32_t state = sched_suspend_interrupts();
+    expect(sas_mix_core(&cpu) == 0x800201a7u, "sas-context: interrupts disabled");
+    sched_resume_interrupts(state);
+    state = sched_suspend_dispatch();
+    expect(sas_mix_core(&cpu) == 0x800201a7u, "sas-context: dispatch suspended");
+    expect(sched_resume_dispatch(state) == 0u && MEM_R32(SAS_MIX_OUT) == 0xccccccccu,
+           "sas-context: refused calls leave the output alone");
+    expect(sas_mix_core(&cpu) == 0u && MEM_R32(SAS_MIX_OUT) == 0u, "sas-context: core on a thread");
+}
+
 /* What the voice setters answer at their limits, on a core initialised for 16 voices: the argument cells of the
  * sas-mix capture of PSP-SAS-003 (sas-mix-a-volume, -voice and -pcm), PSP-measured. A sound of a negative size is
  * empty here and reads nothing. */
@@ -68159,6 +68227,26 @@ static void test_sas_voice_setter_limits(void) {
     ok = ok && sas_adsr_key_on(&cpu) == 0u;
     expect(ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && (sas_mix_end_flag(&cpu) & 1u),
            "sas-mix-a: a sound of size -16 is empty and ends at once");
+    /* pspautotests audio/sascore/vag.expected (59f23c04) records setup only. */
+    expect(sas_voice_do(NID_SAS_SET_VOICE, 0u, 0u, 0x100u, 0u, 0, 0) == 0u, "vag: zero address");
+    expect(sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && (sas_mix_end_flag(&cpu) & 1u),
+           "vag: a null source ends without reading address zero here");
+    expect(sas_voice_do(NID_SAS_SET_VOICE, 0u, SAS_MIX_FLAT, 0x10000000u, 0u, 0, 0) == 0u,
+           "vag: size larger than guest memory");
+    expect(sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && (sas_mix_end_flag(&cpu) & 1u),
+           "vag: a source larger than guest memory ends without decoding here");
+    expect(sas_voice_do(NID_SAS_SET_VOICE, 0u, SAS_MIX_FLAT, 1u, 2u, 0, 0) == 0x80420014u &&
+               sas_voice_do(NID_SAS_SET_VOICE, 0u, SAS_MIX_FLAT, 256u, 2u, 0, 0) == 0x80420015u,
+           "vag: size before loop mode");
+    /* vag.expected has 0x4700 at sample 34 for predictor 7, unlike predictor 0 (0x2000).
+     * The short window does not establish a decoder for this reserved predictor. */
+    MEM_W8(SAS_MIX_FLAT, 0x70u);
+    MEM_W8(SAS_MIX_FLAT + 2u, 0x23u);
+    capture = NULL;
+    ok = hle_data_stderr_capture_begin(&capture, &saved_fd) && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+    if (capture) (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(ok && strstr(log, "SAS_VAG_PREDICTOR"), "vag: name the unsupported predictor");
     sr_hle_test_sas_reset();
 }
 
@@ -101523,6 +101611,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac_context_data_end_5930();
     test_atrac_context_zero_frame_322();
     test_atrac_zero_frame_routes_322(argc > 0 ? argv[0] : NULL);
+    test_atrac_add_halfway();
     test_at3_calls_psp_at3_004();
     test_atrac_decode_without_frame_grid();
     test_atrac3plus_decode_after_end();
@@ -101572,6 +101661,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_noise_all_64_clocks();
     test_sas_voice_psp_sas_012_cells();
     test_sas_pause_in_the_key_on_delay();
+    test_sas_core_context();
     test_sas_voice_setter_limits();
     test_sas_reverb_cells();
     test_sas_reverb_over_an_init();
