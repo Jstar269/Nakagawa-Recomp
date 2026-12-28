@@ -41,6 +41,7 @@ import mypy_baseline  # noqa: E402
 import provenance_ledger  # noqa: E402
 import showcase as showcase_cli  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+from nk_core.git_isolation import isolated_git_env, run_git  # noqa: E402
 from test_ci_test_shards import _bash_path, _posix_sh_env, _step_bash  # noqa: E402
 
 
@@ -3849,10 +3850,11 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", step_text)
         self.assertIn("revision=HEAD", step_text)
         self.assertIn('if [ -n "$BASE_SHA" ]; then\n            revision="${BASE_SHA}..HEAD"', step_text)
+        self.assertNotIn("continue-on-error", step_text)
         options = " ".join((*betterleaks_canary.DETECTION_ONLY, *betterleaks_canary.HISTORY_OPTIONS))
         scans = [line.strip() for line in step or [] if '"$BETTERLEAKS_BIN" git .' in line]
         self.assertEqual(scans, [
-            f'"$BETTERLEAKS_BIN" git . --config .betterleaks.toml {options} --revision="$revision" 2>&1 | tee "$log"',
+            f'"$BETTERLEAKS_BIN" git . --config "$config" {options} --revision="$revision" 2>&1 | tee -a "$log"',
         ])
         self.assertIn("--no-allow-signatures", scans[0].split())
         self.assertIn("--git-max-blob-mib=100", scans[0].split())
@@ -3885,8 +3887,15 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("--no-allow-signatures", entry[1].split())
         self.assertIn("        pass_filenames: true\n        stages: [pre-commit]", config[entry.end():])
 
-    def _run_history_scan(self, scanner: str, base_sha: str = "") -> tuple[subprocess.CompletedProcess[str], str]:
-        """Run the history step's own script as the runner does, with a stub scanner; also return its arguments."""
+    #: The exceptions each side of the history scan's repository holds, told apart by their bytes.
+    BASE_EXCEPTIONS, HEAD_EXCEPTIONS = b"# the base commit's exceptions\n", b"# the pull request's own exceptions\n"
+
+    def _run_history_scan(self, scanner: str, base: str = "",
+                          ) -> tuple[subprocess.CompletedProcess[str], list[str], list[bytes]]:
+        """Run the history step's own script as the runner does, with a stub scanner, in a repository whose HEAD
+        changed .betterleaks.toml. ``base`` names the commit the pull request starts from (none: another event).
+        Also return the arguments of each scan and the bytes of the configuration it was given. The stub's own
+        ``$exceptions`` holds those bytes."""
         bash, reason = _step_bash()
         if bash is None:
             self.skipTest(reason)
@@ -3894,37 +3903,78 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertEqual(_step_fields(step)["shell"], "bash")
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp)
+            repository = scratch / "checkout"
+            repository.mkdir()
+            run_git(["init", "-q"], cwd=repository, check=True, capture_output=True)
+            for name, content in (("before", None), ("base", self.BASE_EXCEPTIONS), ("head", self.HEAD_EXCEPTIONS)):
+                (repository / "note.md").write_text(f"{name}\n", encoding="utf-8")
+                if content is not None:
+                    (repository / ".betterleaks.toml").write_bytes(content)
+                run_git(["-c", "core.autocrlf=false", "add", "."], cwd=repository, check=True, capture_output=True)
+                run_git(["commit", "-qm", name], cwd=repository, check=True)
+                run_git(["tag", name], cwd=repository, check=True, capture_output=True)
             stub = scratch / "betterleaks"
-            stub.write_bytes(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "$NK_TEST_ARGS"\n{scanner}\n'.encode())
+            stub.write_bytes((
+                '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$NK_TEST_ARGS"\n'
+                'while [ "$1" != --config ]; do shift; done\n'
+                'exceptions="$(cat "$2")"\nprintf "%s\\n" "$exceptions" >> "$NK_TEST_ARGS.configs"\n'
+                f"{scanner}\n").encode())
             stub.chmod(0o755)
             script = scratch / "step.sh"
             script.write_bytes(_step_script(step).encode("utf-8"))
             arguments = scratch / "arguments"
-            env = os.environ | {"BASE_SHA": base_sha, "BETTERLEAKS_BIN": _bash_path(stub),
-                                "RUNNER_TEMP": _bash_path(scratch), "NK_TEST_ARGS": _bash_path(arguments)}
+            env = isolated_git_env(root=repository) | {
+                "BASE_SHA": base, "BETTERLEAKS_BIN": _bash_path(stub),
+                "RUNNER_TEMP": _bash_path(scratch), "NK_TEST_ARGS": _bash_path(arguments)}
             done = subprocess.run(
-                [bash, "--noprofile", "--norc", "-eo", "pipefail", _bash_path(script)], cwd=scratch, env=env,
+                [bash, "--noprofile", "--norc", "-eo", "pipefail", _bash_path(script)], cwd=repository, env=env,
                 capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
-            return done, arguments.read_text(encoding="utf-8") if arguments.is_file() else ""
+            configs = scratch / "arguments.configs"
+            return (done, arguments.read_text(encoding="utf-8").splitlines() if arguments.is_file() else [],
+                    configs.read_bytes().splitlines(keepends=True) if configs.is_file() else [])
 
     def test_betterleaks_history_step_passes_only_on_a_complete_clean_scan(self) -> None:
         """The scan's output goes through tee, so without pipefail the step would end with tee's exit code.
         Failing-before: with `set +o pipefail` ahead of the scan a leak exited 0 and every test passed."""
-        for base_sha, revision in (("", "HEAD"), ("abc123", "abc123..HEAD")):
-            with self.subTest(base_sha=base_sha):
-                done, arguments = self._run_history_scan("echo 'INF no leaks found' >&2", base_sha)
+        for base, revision in (("", "HEAD"), ("base", "base..HEAD")):
+            with self.subTest(base=base):
+                done, scans, _ = self._run_history_scan("echo 'INF no leaks found' >&2", base)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertIn("no leaks found", done.stdout)
-                self.assertIn(f"--revision={revision}", arguments.split())
+                self.assertTrue(scans, "the stub scanner did not run")
+                for arguments in scans:
+                    self.assertIn(f"--revision={revision}", arguments.split())
         for label, scanner in {
             "leak": "echo 'WRN leaks found: 1' >&2; exit 1",
             "scanner error": "echo 'FTL unable to load config' >&2; exit 2",
             "size-limit warning": f"echo 'WRN {betterleaks_canary.LIMIT_SKIP}' >&2",
         }.items():
             with self.subTest(label=label):
-                done, arguments = self._run_history_scan(scanner)
-                self.assertTrue(arguments, "the stub scanner did not run")
+                done, scans, _ = self._run_history_scan(scanner)
+                self.assertTrue(scans, "the stub scanner did not run")
                 self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_betterleaks_history_scan_needs_a_pull_requests_exceptions_on_its_base_too(self) -> None:
+        """#5382. Failing before: the scan read .betterleaks.toml from the pull request's own checkout alone, so an
+        exception added beside a secret excused it. A leak that either file reports fails the step. A base commit
+        without the file, or one that cannot be read, stops it before any scan."""
+        clean = "echo 'INF no leaks found' >&2"
+        own, base_own = self.HEAD_EXCEPTIONS, self.BASE_EXCEPTIONS
+        for base, exceptions in (("base", [own, base_own]), ("", [own])):
+            with self.subTest(base=base):
+                done, _, configs = self._run_history_scan(clean, base)
+                self.assertEqual((done.returncode, configs), (0, exceptions), done.stdout + done.stderr)
+        for refusing in (own, base_own):
+            with self.subTest(refusing=refusing):
+                leak = f'if [ "$exceptions" = "{refusing.decode().strip()}" ]; then echo "WRN leaks found: 1"; exit 1; fi'
+                done, _, configs = self._run_history_scan(leak, "base")
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(configs[-1], refusing)
+        for base in ("before", "0" * 40):
+            with self.subTest(base=base):
+                done, scans, _ = self._run_history_scan(clean, base)
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(scans, [], "the scanner ran without the base's exceptions")
 
     def test_hygiene_runs_its_scanner_checks_from_the_protected_canary(self) -> None:
         """A pull request can change a test module without a CI-change approval, so one that Hygiene ran could alter
@@ -9508,6 +9558,17 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
         real_run = subprocess.run
         clean_targets = {("fs", "tools/test_history_audit.py"), ("git", ".")}
 
+        def excepted(command: list[str]) -> bool:
+            """Whether the given configuration names every value that the scanned commits of the
+            exception-origin repository add, as the pinned binary judges an exact exception."""
+            if command[1] != "git" or Path(command[2]).name != "exception-origin-repo":
+                return False
+            revision = next(part.partition("=")[2] for part in command if part.startswith("--revision="))
+            patch = real_run(["git", "log", "-p", "--format=", revision], cwd=command[2], capture_output=True,
+                             text=True, check=True).stdout
+            config = Path(command[command.index("--config") + 1]).read_text(encoding="utf-8")
+            return all(value in config for value in re.findall(r'(?m)^\+api_key = "(\w+)"$', patch))
+
         def marked(command: list[str], cwd: object) -> bool:
             path = Path(str(cwd or ".")) / command[2]
             return (command[1] == "fs" and "--no-allow-signatures" not in command and path.is_file()
@@ -9548,7 +9609,7 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
             if skips_over_limit is not None and skips_over_limit(command):
                 log = 'WRN skipped Git content over a limit content="blob size 70000000 exceeds limit 67108864"\n'
             cwd = kwargs.get("cwd")
-            if marked(command, cwd) or allowed(command, cwd) or (mode, target) in clean_targets or (
+            if marked(command, cwd) or allowed(command, cwd) or excepted(command) or (mode, target) in clean_targets or (
                 mode == "git" and (Path(target).name == "ignored-repo" or
                                    (Path(target).name == "merge-only-repo" and
                                     betterleaks_canary.HISTORY_MERGES not in command))
@@ -9629,6 +9690,27 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(RuntimeError, r"^over-limit-blob-warning: the scanner did not log"):
                 betterleaks_canary.run(self.FAKE)
+
+    def test_only_the_base_commits_exceptions_may_pass_the_canary(self) -> None:
+        """#5382: the canary holds both halves of the hosted scan's rule. It must fail when a pull request's own
+        exception takes effect (its file read instead of the base's) and when the base's has none."""
+        import betterleaks_canary
+
+        real_git = betterleaks_canary.run_git
+        for wrong_commit, label, expected in (("HEAD", "exception-added-by-the-head", "99, got 0"),
+                                              (None, "exception-from-the-base", "0, got 99")):
+            def git(args: list[str], wrong: str | None = wrong_commit, **options: Any) -> subprocess.CompletedProcess:
+                if args[0] != "show":
+                    return real_git(args, **options)
+                if wrong is None:
+                    return subprocess.CompletedProcess(args, 0, b"[extend]\nuseDefault = true\n")
+                return real_git([args[0], wrong + args[1][args[1].index(":"):]], **options)
+
+            with (self.subTest(label=label), self._fake_scanner(broken_rule_config=False),
+                  mock.patch.object(betterleaks_canary, "run_git", side_effect=git),
+                  contextlib.redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(RuntimeError, rf"^{label}: expected exit {expected}"):
+                    betterleaks_canary.run(self.FAKE)
 
     def test_a_config_that_does_not_load_must_be_a_scanner_error(self) -> None:
         """Failing-before: only a unit test that skips without the binary checked this."""

@@ -948,9 +948,22 @@ later. A synthetic canary tests both revision scopes. Both scans explicitly load
 report a finding even on a line with an inline allow marker (`--no-allow-signatures`).
 In v2, `-v` enables provider validation. Betterleaks does not scan the file it loads,
 and that file's filters decide what both scans report, so `.betterleaks.toml` is a
-CI-protected path (`CI_CHANGE_UNAPPROVED` below). The history scan raises the blob
-limit to GitHub's 100 MiB file limit (`--git-max-blob-mib=100`) and fails when
-Betterleaks logs that it skipped content over a limit, which it otherwise does with
+CI-protected path (`CI_CHANGE_UNAPPROVED` below).
+
+An exception counts on a pull request only when its base commit has it too
+([#5382](https://github.com/Jstar269/nakagawa-recomp/issues/5382)). The history scan reads the pull
+request's commits twice, once with its own `.betterleaks.toml` and once with the base commit's copy
+(`git show "$BASE_SHA:.betterleaks.toml"`), and both scans must be clean. So an exception that the
+pull request adds does not excuse its commits, and one that it removes does not either. The second
+scan also reads the pull request's `.betterleaks.toml` itself, which the first one skips.
+A value that needs an exception takes two pull requests: the exception lands first, then the value.
+A push to `main`, the schedule, a manual run and a merge group have no base commit in this step and
+read the checkout's file alone. So does the hook, on a contributor's machine and in Hygiene's
+all-files run: it can pass a value that the history scan then refuses. The canary checks both halves
+with the pinned binary: an exception on the base takes effect, one added by the head does not.
+
+The history scan raises the blob limit to GitHub's 100 MiB file limit (`--git-max-blob-mib=100`)
+and fails when Betterleaks logs that it skipped content over a limit, which it otherwise does with
 exit 0. The canary makes the pinned binary print that warning, so an upgrade that rewords
 it fails Hygiene. Every check that needs the binary is in the canary, a CI-protected file:
 no Python test job builds the hook, and Hygiene runs no test module, which a pull request
@@ -2479,7 +2492,7 @@ and each token's remaining budget.
 
 | Code | Fails when |
 | --- | --- |
-| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.github/markdownlint/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `.betterleaks.toml`, which the Betterleaks hook and history scan load and do not scan themselves, so a filter there would hide a secret; the Betterleaks ignore files `.betterleaksignore` and `.gitleaksignore`; markdownlint's settings, a file or folder named `.markdownlint-cli2.*` or `.markdownlint.*`, which can turn its rules off; `GATE_CONFIG_NAMES` and `GATE_CONFIG_NAME_PREFIXES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
+| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.github/markdownlint/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `.betterleaks.toml`, which the Betterleaks hook and, once it has landed, the history scan load and do not scan themselves, so a filter there would hide a secret; the Betterleaks ignore files `.betterleaksignore` and `.gitleaksignore`; markdownlint's settings, a file or folder named `.markdownlint-cli2.*` or `.markdownlint.*`, which can turn its rules off; `GATE_CONFIG_NAMES` and `GATE_CONFIG_NAME_PREFIXES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
 | `CI_DEFINITION_BEHIND` | `main` changed one of those files after the branch point; the integrator merges `main` when it lands the pull request; the author merges it only for a real conflict in content that is not generated, or when asked (`AGENTS.md` section 10). No label waives it |
 | `CI_CONTEXT_COLLISION` | another workflow names `Trusted CI verdict`, or a check run uses that name |
 | `FOREIGN_PRODUCER` | a check run or status under an intended context is not from the intended workflow path and event at this head |
