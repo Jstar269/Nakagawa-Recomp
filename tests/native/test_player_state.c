@@ -2850,8 +2850,9 @@ static void append_window_ready_after_live_read(PlayerApp *app) {
 static void write_repeat_launch_package(const char *user_root, const char *disc_id,
                                         const char *self_path, const char *source_media_json,
                                         const char *source_record) {
-    char runtime_extra[512] = "";
-    char report_extra[512] = "";
+    /* Static, as every buffer below that a g_fixture_ pointer gets: a global never points into a stack frame. */
+    static char runtime_extra[512], report_extra[512];
+    runtime_extra[0] = report_extra[0] = '\0';
     if (source_record) {
         snprintf(runtime_extra, sizeof(runtime_extra), ",\"source_commit\":%s", source_record);
         snprintf(report_extra, sizeof(report_extra), ",\"runtime_source\":%s", source_record);
@@ -7879,7 +7880,8 @@ static void test_android_generic_package_uses_its_build_manifest(void) {
     char root[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
     char iso[NK_MAX_PATH], seed[NK_MAX_PATH], path[NK_MAX_PATH * 3];
     char package[NK_MAX_PATH * 2], renamed[NK_MAX_PATH * 3];
-    char manifest[2048], hash[65], media[256], reason[1024], profile_id[64];
+    static char manifest[2048];
+    char hash[65], media[256], reason[1024], profile_id[64];
     assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
     assert(snprintf(inbox, sizeof(inbox), "%s/generic-inbox", root) < (int)sizeof(inbox));
     assert(snprintf(destination, sizeof(destination), "%s/generic-library", root) < (int)sizeof(destination));
@@ -8021,7 +8023,8 @@ static void android_staged_fixture(const char *inbox, const char *destination, c
                                    const char *seed, const char *media, const char *input_hash,
                                    const NkGameEntry *entry) {
     const char *disc = entry->disc_id, *title = entry->title_id;
-    char manifest[2048], reason[1024], profile_id[64];
+    static char manifest[2048];
+    char reason[1024], profile_id[64];
     char from[NK_MAX_PATH * 3], to[NK_MAX_PATH * 3];
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
@@ -32901,7 +32904,8 @@ static void test_live_ace_declarations(void) {
     NkEnhancementDeclarationIdentity explicit_declaration;
     assert(nk_title_manifest_enhancement_declaration_identity(
         user_declaration, timing, title, false, &explicit_declaration));
-    char explicit_options[640], map_option[128] = "";
+    static char explicit_options[640];
+    char map_option[128] = "";
     for (int has_digest = 0; has_digest <= 1; has_digest++) {
         if (has_digest)
             snprintf(map_option, sizeof(map_option),
@@ -39201,9 +39205,10 @@ static void test_memstick_refusal_cards(const char *self) {
             assert(nk_platform_remove_empty_dir(probe));
 #if !defined(_WIN32) && !defined(_WIN64)
             if (geteuid() != 0) {
-                assert(chmod(refusing, 0555) == 0);
+                const int folder = open(refusing, O_RDONLY | O_DIRECTORY);
+                assert(folder >= 0 && fchmod(folder, 0555) == 0);
                 assert(!player_app_launch_game(app, 0));
-                assert(chmod(refusing, 0755) == 0);
+                assert(fchmod(folder, 0755) == 0 && close(folder) == 0);
                 memstick_refusal_card_is(app, "SAVES_STICK_NOT_WRITABLE",
                                          NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_TITLE), message);
                 assert(nk_platform_path_missing(probe));
