@@ -100,8 +100,152 @@ Clashes in `FAILURE_CODES.md`, `package_builder.c`, `package_builder.h`, `update
 `scr_settings.c` and `test_android_build.py`, each solved with both sides kept. On top of that,
 Android's client now follows Go offline, passes on the Content-Type 6149 checks, and makes its Java
 strings through `nk_platform_android_new_string` (#5130). The two new title entries take 6149's longer
-`configChanges`. The desktop's joint pull request changes the launcher again, so expect one more
-merge; nothing here is squashed or rebased.
+`configChanges`. Nothing here is squashed or rebased.
+
+## Joining with #6159 (`0c8378392`)
+
+Tried locally, not pushed: whichever lands second takes the merge. Six files clash, one place each.
+#5381's own head is far behind main, so join this branch and not that one.
+
+1. `NakagawaHost.java`: this branch's comment on `deviceLandscape`.
+2. `TitleActivity.java`: both sets of imports.
+3. `docs/ANDROID_DEVELOPMENT.md`: #6159's "follow the user's setting", then this branch's sentence on
+   #6103. Its separate "Fold and unfold" item goes.
+4. `docs/PLATFORM_PORTABILITY.md`: #6159's text, plus this branch's sentence on the first start.
+5. `main.c`: #6159's comment.
+6. `player_ui_nk.c`: #6159's `VIEW_SETTINGS`, this branch's `VIEW_UPDATES`.
+
+Then the patch below (`git apply`). `nk_platform_posix.c` ends up with `android_thread_env` twice, which
+does not compile; the patch keeps this branch's body, which leaves nothing to detach when Java
+refuses the thread. With it all 296 tests of `tools.test_android_build` pass (8 skipped) and 36 native
+tests pass on the joined tree. #6159's TV layout needs this branch: main never reports a TV.
+
+**Four finds on #6159 itself.** They fail there without this branch too. GitHub's Android job does not run
+the first one's class (#5498).
+
+- `SR_MOVIE_CAPTIONS` is missing from `TitleLibrary.java`'s list, so an Android game ignores the
+  caption file and logs an error at each start
+  (`AndroidTitleLibraryTests.test_the_variable_list_is_the_launchers`). In the patch.
+- `test_a_title_holds_the_shared_stick_until_it_ends`: the stand-in Java gives a NULL environment, which
+  `android_spawn_title` now refuses. Only the test is wrong. In the patch.
+- `test_disc_document_runtime` expects "SD card" for -3, which now means lost permission; -4 is the SD
+  card. Only the test is wrong. In the patch.
+- `tools.test_platform_seam`: `nk_platform.h` has 3 host conditionals (1 allowed) and
+  `nk_title_manifest.c` 8 (7 allowed). Not in the patch: whether to allow them is the author's call.
+
+`test_player_state` also aborts on this host at #6159's head (`copy_executable_file`, the
+"Automatic saves stick fixture" case), with and without this branch. The reason was not found; it
+may be this host.
+
+<details><summary>The patch after the merge</summary>
+
+```diff
+diff --git a/android/app/src/main/java/io/github/jstar269/nakagawa/TitleLibrary.java b/android/app/src/main/java/io/github/jstar269/nakagawa/TitleLibrary.java
+index fe36840cb..0d198d9a4 100644
+--- a/android/app/src/main/java/io/github/jstar269/nakagawa/TitleLibrary.java
++++ b/android/app/src/main/java/io/github/jstar269/nakagawa/TitleLibrary.java
+@@ -129,7 +129,7 @@ final class TitleLibrary {
+                     "SR_HDR", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "SR_HIGH_CONTRAST_FOCUS",
+                     "SR_HOST_TIME_ZONE", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_LOCAL_PLAY_HOST",
+                     "SR_LOOSE_CONTENT_ROOTS", "SR_LOW_LATENCY", "SR_MASTER_VOLUME", "SR_MEMSTICK",
+-                    "SR_MODULE_DIR", "SR_MOVIE_UPSCALE", "SR_NICKNAME", "SR_OFFLINE_FILE", "SR_PAUSE_IN_BACKGROUND",
++                    "SR_MODULE_DIR", "SR_MOVIE_CAPTIONS", "SR_MOVIE_UPSCALE", "SR_NICKNAME", "SR_OFFLINE_FILE", "SR_PAUSE_IN_BACKGROUND",
+                     "SR_PRESENT_SCALING", "SR_PRESENT_UPSCALE", "SR_REDUCE_MOTION",
+                     "SR_RENDER_SCALE_NOT_KEPT", "SR_RESOLUTION_SCALE", "SR_SAVES_CLAIMS", "SR_SMART_2D",
+                     "SR_TEX_DUMP", "SR_TEX_REPLACE", "SR_TEX_SCALE", "SR_UI_ROOT",
+diff --git a/src/core/nk_platform_posix.c b/src/core/nk_platform_posix.c
+index 55a099ed6..c37d9737e 100644
+--- a/src/core/nk_platform_posix.c
++++ b/src/core/nk_platform_posix.c
+@@ -3483,11 +3483,19 @@ static void android_disc_init(JNIEnv *env) {
+     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+ }
+ 
++/* This thread's JNI environment, attaching it when Java does not know it yet (*attached: the
++   caller detaches it when its request is done). NULL, with nothing to detach, when that fails. */
+ static JNIEnv *android_thread_env(bool *attached) {
+     JNIEnv *env = NULL;
+-    *attached = (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK;
+-    if (*attached && (*s_android_vm)->AttachCurrentThread(s_android_vm, (void *)&env, NULL) != JNI_OK)
++    *attached = false;
++    if (!s_android_vm) return NULL;
++    jint got = (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6);
++    if (got == JNI_EDETACHED) {
++        if ((*s_android_vm)->AttachCurrentThread(s_android_vm, (void *)&env, NULL) != JNI_OK) return NULL;
++        *attached = true;
++    } else if (got != JNI_OK) {
+         return NULL;
++    }
+     return env;
+ }
+ 
+@@ -4551,22 +4559,6 @@ struct NkAndroidHttps {
+     bool attached;        /* this request attached its thread to Java, and detaches it */
+ };
+ 
+-/* This thread's JNI environment, attaching it when Java does not know it yet (*attached: the
+-   caller detaches it with android_thread_detach when its request is done). */
+-static JNIEnv *android_thread_env(bool *attached) {
+-    JNIEnv *env = NULL;
+-    *attached = false;
+-    if (!s_android_vm) return NULL;
+-    jint got = (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6);
+-    if (got == JNI_EDETACHED) {
+-        if ((*s_android_vm)->AttachCurrentThread(s_android_vm, &env, NULL) != JNI_OK) return NULL;
+-        *attached = true;
+-    } else if (got != JNI_OK) {
+-        return NULL;
+-    }
+-    return env;
+-}
+-
+ static void android_thread_detach(bool attached) {
+     if (attached) (*s_android_vm)->DetachCurrentThread(s_android_vm);
+ }
+diff --git a/tools/test_android_build.py b/tools/test_android_build.py
+index 9132bd418..c56336a08 100644
+--- a/tools/test_android_build.py
++++ b/tools/test_android_build.py
+@@ -2409,6 +2409,8 @@ int main(int argc, char **argv) {
+     failure = -2;
+     assert(strstr(nk_android_disc_error(path), "moved"));
+     failure = -3;
++    assert(strstr(nk_android_disc_error(path), "lost permission"));
++    failure = -4;
+     assert(strstr(nk_android_disc_error(path), "SD card"));
+ }
+ """
+@@ -8900,6 +8902,7 @@ _TITLE_STICK_JNI = r"""
+ #define JNIEXPORT
+ #define JNICALL
+ #define JNI_OK 0
++#define JNI_EDETACHED (-2)
+ #define JNI_VERSION_1_6 0x00010006
+ typedef int32_t jint;
+ typedef void *jclass;
+@@ -8907,7 +8910,9 @@ typedef const struct Env { int unused; } *JNIEnv;
+ typedef const struct Vm *JavaVM;
+ struct Vm { jint (*GetEnv)(JavaVM *, void **, jint); jint (*AttachCurrentThread)(JavaVM *, JNIEnv **, void *);
+             jint (*DetachCurrentThread)(JavaVM *); };
+-static jint on_this_thread(JavaVM *vm, void **env, jint version) { (void)vm; (void)version; *env = NULL; return JNI_OK; }
++static const struct Env s_env;
++static JNIEnv s_this_thread = &s_env;
++static jint on_this_thread(JavaVM *vm, void **env, jint version) { (void)vm; (void)version; *env = &s_this_thread; return JNI_OK; }
+ static jint attach(JavaVM *vm, JNIEnv **env, void *args) { (void)vm; (void)env; (void)args; abort(); }
+ static jint detach(JavaVM *vm) { (void)vm; abort(); }
+ static const struct Vm s_vm = { on_this_thread, attach, detach };
+@@ -11133,7 +11138,7 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
+         declared = {str(activity.get(ANDROID_NS + "name")): dict(activity.attrib)
+                     for activity in manifest.iter("activity")}
+         self.assertEqual([declared["." + name][ANDROID_NS + "screenOrientation"] for name in entries],
+-                         ["landscape", "reverseLandscape", "sensorLandscape"])
++                         ["landscape", "reverseLandscape", "fullUser"])
+         # Otherwise each entry is the same activity: its process, one instance, private, and the
+         # changes it handles without a restart.
+         differs = (ANDROID_NS + "name", ANDROID_NS + "screenOrientation")
+```
+
+</details>
 
 ## Tests at `5f0eb62c0`
 
