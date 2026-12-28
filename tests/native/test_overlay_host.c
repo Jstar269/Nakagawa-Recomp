@@ -908,8 +908,10 @@ static void test_the_quit_question_waits_by_the_clock(void) {
             if (!pointer) {
                 /* The focus goes there at once, and the press comes when it is time. */
                 if (kind == KEYBOARD) (void)key(SDLK_RIGHT);
-                else (void)(pad_button(id, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, true) |
-                            pad_button(id, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, false));
+                else {
+                    (void)pad_button(id, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, true);
+                    (void)pad_button(id, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, false);
+                }
                 (void)presenter_passes(60u, true);
             }
             if (late) {

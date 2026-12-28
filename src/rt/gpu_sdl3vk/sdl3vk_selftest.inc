@@ -4060,6 +4060,7 @@ static int touch_test_dialog(SDL_TouchID screen) {
     touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_LOST);
     UP(4, yes_x, by);
     NOTHING("a finger the window lost with the focus");
+    touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_GAINED);   /* the mouse aims only with the focus */
     DOWN(5, yes_x, by);
     DOWN(6, no_x, by);
     UP(6, no_x, by);

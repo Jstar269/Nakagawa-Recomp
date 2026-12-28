@@ -130,13 +130,13 @@ GL_BITS_AT = "".join(
 GL_REWRITES: dict[str, tuple[tuple[str, str, int], ...]] = {
     "vert": (
         (r"^#version 450\n", "", 1),
-        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?out ", r"\1out ", 6),
+        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?out ", r"\1out ", 7),
         (r"^precise gl_Position;\n", "", 1),
         (r"in_pos\.z \* \(1\.0 / 65535\.0\)", "in_pos.z * (2.0 / 65535.0) - 1.0", 1),
     ),
     "frag": (
         (r"^#version 450\n", GL_BITS_AT, 1),
-        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?in ", r"\1in ", 6),
+        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?in ", r"\1in ", 7),
         (r"^layout\(set = \d+, binding = \d+\) uniform sampler2D ", "uniform sampler2D ", 3),
         (r"^layout\(push_constant\) uniform ", "layout(std140) uniform ", 1),
         (r"\bdFd([xy])Fine\(", r"dFd\1(", 4),

@@ -775,6 +775,10 @@ class Sdl3vkLinkDependencyTests(unittest.TestCase):
         missing = [name for name in called
                    if not re.search(rf"^\w[\w \t*]*\b{name}\s*\([^;{{]*\{{", linked, re.MULTILINE)]
         self.assertEqual(missing, [], "gui.c calls these in the dialog renderer selftest's build, which has no body for them")
+        # overlay_host.c is linked for its fonts and drawing, without the pages and the input reader.
+        self.assertEqual(
+            sorted(set(re.findall(r"\bnk_overlay_host_(?:open|opened_by_touch|event|draw|build|close)\s*\(", built))), [],
+            "a menu's own calls need the pages, which that test does not link")
 
     def test_compiled_lines_follow_the_conditionals(self) -> None:
         text = ("#ifdef A\na\n#elif defined(B)\nb\n#else\nc\n#endif\n"

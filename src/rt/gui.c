@@ -1210,6 +1210,7 @@ static int pause_notice_paint(SDL_Renderer *ren, const PauseNotice *n) {
     return ok;
 }
 
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST   /* that test links no pages (#6118) */
 /* The menu opens for the reason of the pause, with the prompts of what the game was played with:
  * its pad's, or buttons to tap after a finger (#5924). */
 static void gui_pause_open_pages(NkOverlayHost *host) {
@@ -1218,6 +1219,7 @@ static void gui_pause_open_pages(NkOverlayHost *host) {
                          sdl3vk_pad_in_use());
     if (sdl3vk_last_input_touch()) nk_overlay_host_opened_by_touch(host);
 }
+#endif
 
 /* While the pause has no pages: Esc or F1 (not a key's repeat) and the pad's back button (east,
  * or south when the player confirms with east) resume. Guide resumes from any pause (gui_pause_input). */
