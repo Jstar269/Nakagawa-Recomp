@@ -23503,6 +23503,94 @@ static void test_error_card_names_its_own_image(void) {
     printf("[PLAYER_STATE_TEST] an error card names its own image PASS\n");
 }
 
+/* Review 2026-12-27, finding 3: a translation's start was refused after "Play without the
+ * pack", and its card offers Restart game. The translation then leaves the library, and the
+ * original, with the same disc ID, stays. Restart game is the translation's: it starts
+ * nothing. A file that moved is still the card's game once the library has taken the new
+ * file for the same image, and only then.
+ *
+ * Failing before: Restart game started the original, the one card left with the disc ID,
+ * with the translation's choice. */
+static void test_retry_keeps_to_the_named_image(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: Retry keeps to the image its card named\n");
+    const char sep = nk_platform_path_separator();
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    int n = snprintf(app->library.library_path, sizeof(app->library.library_path),
+                     "%s%cretry-image-library.json", native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(app->library.library_path));
+    NkGameEntry retail, translation, moved;
+    seed_entry(&retail, "TEST00071", "Synthetic Retail");
+    n = snprintf(retail.iso_path, sizeof(retail.iso_path), "%s%cretry-retail.iso",
+                 native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(retail.iso_path));
+    seed_entry(&translation, "TEST00071", "Synthetic Translation");
+    n = snprintf(translation.iso_path, sizeof(translation.iso_path),
+                 "%s%cretry-translation.iso", native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(translation.iso_path));
+    write_text_file(retail.iso_path, "retail");
+    write_text_file(translation.iso_path, "translation");
+    assert(nk_library_add_or_update(&app->library, &retail) == NK_OK);
+    assert(nk_library_add_or_update(&app->library, &translation) == NK_OK);
+    assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+    player_app_sync_library(app);
+    assert(app->game_count == 2);
+
+    int index = player_app_find_game_by_image(app, "TEST00071", translation.iso_path);
+    assert(index >= 0);
+    snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "TEST00071");
+    snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s", translation.iso_path);
+    player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0u, 1, 9000u, "TEST00071",
+                                   NULL);
+    app->last_error.launch_choices.without_pack = true;
+    assert(player_app_error_subject_index(app, &app->last_error) == index);
+    assert(player_app_remove_game(app, index) && app->game_count == 1);
+    assert(strcmp(app->games[0].iso_path, retail.iso_path) == 0);
+    int subject = player_app_error_subject_index(app, &app->last_error);
+    bool retried = player_app_retry_from_error(app);
+    printf("[PLAYER_STATE_TEST] Restart game after its image left: subject %d, retried %d, "
+           "start asked %d, pack choice kept %d, expected -1 0 0 0\n", subject, retried,
+           app->request_launch, app->launch_without_pack[0] != '\0');
+    assert(subject == -1 && !retried && !app->request_launch && !app->launch_without_pack[0]);
+    assert(strcmp(app->last_error.error_code, "LIBRARY_TITLE_NOT_FOUND") == 0);
+
+    /* The original's own card, and its file moves: added again from the new place, the
+       library takes it for the same image, and Restart game is still its own. */
+    player_app_set_view(app, VIEW_LIBRARY);
+    snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s", retail.iso_path);
+    player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0u, 1, 9000u, "TEST00071",
+                                   NULL);
+    app->last_error.launch_choices.without_pack = true;
+    moved = retail;
+    n = snprintf(moved.iso_path, sizeof(moved.iso_path), "%s%cretry-retail-moved.iso",
+                 native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(moved.iso_path));
+    assert(nk_rename_utf8(retail.iso_path, moved.iso_path) == 0);
+    assert(player_app_add_game(app, &moved) && app->game_count == 1);
+    assert(strcmp(app->last_error.subject_iso_path, moved.iso_path) == 0);
+    assert(player_app_error_subject_index(app, &app->last_error) == 0);
+    assert(player_app_retry_from_error(app) && app->request_launch &&
+           app->request_launch_index == 0 && app->launch_without_pack[0]);
+    player_app_discard_launch_request(app);
+
+    /* Another image takes its place, with nothing that says it is the same one: the card of
+       the first is nobody's. */
+    snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s", moved.iso_path);
+    player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0u, 1, 9000u, "TEST00071",
+                                   NULL);
+    assert(player_app_error_subject_index(app, &app->last_error) == 0);
+    assert(player_app_remove_game(app, 0) && app->game_count == 0);
+    assert(player_app_add_game(app, &translation) && app->game_count == 1);
+    assert(player_app_error_subject_index(app, &app->last_error) == -1);
+    assert(!player_app_retry_from_error(app) && !app->request_launch);
+
+    assert(nk_remove_utf8(moved.iso_path) == 0 && nk_remove_utf8(translation.iso_path) == 0);
+    (void)nk_remove_utf8(app->library.library_path);
+    free(app);
+    printf("[PLAYER_STATE_TEST] Retry keeps to the image its card named PASS\n");
+}
+
 /* #5911: a game and its fan translation share a disc ID. The one that is played starts and
  * runs; the other does neither, but its package and saves are the same ones, so what is
  * refused while a game runs is refused for both.
@@ -39547,6 +39635,18 @@ static void test_prerequisite_resume_follows_the_title(void) {
     app->game_count = 4;
     assert(player_app_prereq_resume_game(app) == 2);
 
+    /* Review 2026-12-27, finding 3: its own image left the library and the other one stays.
+       Failing before: the resume built the translation, the one card left with the disc ID. */
+    const GameRecord own = app->games[2];
+    app->games[2] = app->games[3];
+    app->game_count = 3;
+    printf("[PLAYER_STATE_TEST] the build after the tools, its image gone and another left: "
+           "game %d, expected -1\n", player_app_prereq_resume_game(app));
+    assert(player_app_prereq_resume_game(app) == -1);
+    app->games[2] = own;
+    app->game_count = 4;
+    assert(player_app_prereq_resume_game(app) == 2);
+
     /* Both images removed: no card, and the resume says so by name and builds nothing. */
     app->game_count = 2;
     assert(player_app_prereq_resume_game(app) == -1);
@@ -44315,6 +44415,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_removal_of_many_files_stops_and_resumes();
     test_removal_without_a_library_file_deletes_nothing();
     test_error_card_names_its_own_image();
+    test_retry_keeps_to_the_named_image();
     test_only_the_played_image_runs();
     test_boot_event_file_is_deleted_under_non_ascii_folder();
     test_bring_in_problem_names_a_step();

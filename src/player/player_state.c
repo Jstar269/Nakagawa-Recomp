@@ -1088,6 +1088,27 @@ static uint64_t player_rebuild_image_key(const char *iso_path);
 static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game,
                                             uint64_t old_image);
 
+/* The library took the file of `game` for the image whose record named another file before
+   (old_image, the key of that file, as for the queue): the same image, moved. What names that
+   image by its file follows it: the open card's Restart game, Play anyway or Try again, and
+   the build that waits for the build tools. This is the only way they come to name another
+   file; without it a card or a wait whose image left the library finds no game
+   (player_app_find_named_game). */
+static void player_named_image_moved(PlayerApp *app, const GameRecord *game, uint64_t old_image) {
+    if (!old_image) return;
+    ErrorState *error = &app->last_error;
+    if (error->subject_iso_path[0] && strcmp(error->subject_disc_id, game->disc_id) == 0 &&
+        player_rebuild_image_key(error->subject_iso_path) == old_image) {
+        snprintf(error->subject_iso_path, sizeof(error->subject_iso_path), "%s", game->iso_path);
+    }
+    if (app->prerequisites.iso_path[0] &&
+        strcmp(app->prerequisites.disc_id, game->disc_id) == 0 &&
+        player_rebuild_image_key(app->prerequisites.iso_path) == old_image) {
+        snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s",
+                 game->iso_path);
+    }
+}
+
 bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
     if (!app || !game || game->disc_id[0] == '\0') return false;
     /* A sample is shown, never added to the user's library. */
@@ -1145,6 +1166,7 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
             player_app_content_import_matches(app, game->source_image_path)) {
             player_app_finish_content_import(app, true);
         }
+        player_named_image_moved(app, game, old_image);
         player_rebuild_queue_disc_added(app, game, old_image);
         (void)player_app_disc_check_queue(app, game);
         for (int i = 0; i < app->library.count; i++) {
@@ -1340,9 +1362,22 @@ bool player_app_other_image_is_live(const PlayerApp *app, int index) {
            !player_app_game_is_starting(app, index) && !player_app_game_is_running(app, index);
 }
 
+/* The card of an image that was named when a choice was offered for it: an error card's
+   Restart game, Play anyway or Try again, and the build that waits for the build tools. It
+   is the card with that file and no other: the one card left with the disc ID can be another
+   image (a game beside its translation), and would be started or built with what was chosen
+   for the first. A file that moved is found again once the library has taken the new file
+   for the same image (player_named_image_moved). A name without a file is the one card with
+   the disc ID. */
+static int player_app_find_named_game(const PlayerApp *app, const char *disc_id,
+                                      const char *iso_path) {
+    if (iso_path[0]) return player_app_find_game_by_image(app, disc_id, iso_path);
+    return player_app_find_built_game(app, disc_id, iso_path);
+}
+
 int player_app_error_subject_index(const PlayerApp *app, const ErrorState *error) {
     if (!app || !error || !error->subject_disc_id[0]) return -1;
-    return player_app_find_built_game(app, error->subject_disc_id, error->subject_iso_path);
+    return player_app_find_named_game(app, error->subject_disc_id, error->subject_iso_path);
 }
 
 int player_app_find_package_card(const PlayerApp *app, const GameRecord *game) {
@@ -1445,6 +1480,7 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
     /* Under the library lock, from what the file holds now (#1768). */
     if (res == NK_OK) res = nk_library_commit_entry(&app->library, &updated, NULL);
     player_app_sync_library(app);
+    player_named_image_moved(app, &updated, old_image);
     if (old_image) player_rebuild_queue_disc_added(app, &updated, old_image);
     if (res != NK_OK) {
         player_dev_log_add(app, "disc check", "%s: the result could not be saved to the library",
@@ -13388,7 +13424,7 @@ bool player_app_prereq_take_resume(PlayerApp *app) {
 
 int player_app_prereq_resume_game(const PlayerApp *app) {
     if (!app || !app->prerequisites.disc_id[0]) return -1;
-    return player_app_find_built_game(app, app->prerequisites.disc_id,
+    return player_app_find_named_game(app, app->prerequisites.disc_id,
                                       app->prerequisites.iso_path);
 }
 
@@ -13425,7 +13461,9 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
                    !player_app_build_session_is_prerequisite_fetch(app) ||
                    strcmp(entry->disc_id, app->prerequisites.disc_id) != 0 ||
                    entry->pinned != app->prerequisites.pinned ||
-                   strcmp(entry->variant, app->prerequisites.variant) != 0)) return false;
+                   strcmp(entry->variant, app->prerequisites.variant) != 0 ||
+                   /* The entry's own image is the one the tools were fetched for. */
+                   player_rebuild_entry_game(app, entry) != game_index)) return false;
     bool started = player_app_start_package_build_view(app, game_index, !queued, NULL,
                                                        queued ? entry : NULL);
     /* As the queue's own start does: the build is the queue's from here, so one that ends
