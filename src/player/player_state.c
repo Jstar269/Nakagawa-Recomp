@@ -13312,9 +13312,26 @@ static bool player_prereq_resume_build(PlayerApp *app) {
     return started;
 }
 
+static bool player_rebuild_entry_played(const PlayerApp *app, const PlayerRebuildEntry *entry);
+
+/* The queue's tools are unpacked behind the library, where its game can leave it or start to be
+   played meanwhile (#4266). The entry then waits again: the queue's next step drops the game, or
+   builds it once it has ended, as for one that needed no unpacking. */
+static bool player_unpack_back_to_queue(PlayerApp *app) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    int active = player_rebuild_active_index(queue);
+    if (!app->prerequisites.unpacked || !app->prerequisites.from_queue || active < 0 ||
+        queue->build_generation) return false;
+    PlayerRebuildEntry *entry = &queue->entries[active];
+    if (player_app_prereq_resume_game(app) >= 0 && !app->launch_pending &&
+        !player_rebuild_entry_played(app, entry)) return false;
+    entry->state = PLAYER_REBUILD_PENDING;
+    return true;
+}
+
 bool player_app_prereq_resume_build(PlayerApp *app) {
     if (!app) return false;
-    bool started = player_prereq_resume_build(app);
+    bool started = !player_unpack_back_to_queue(app) && player_prereq_resume_build(app);
     app->prerequisites.unpacked = false;
     return started;
 }
@@ -13990,6 +14007,7 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
     if (app->is_game_running || app->launch_pending ||
         package_builder_is_alive(&app->build_session) || player_bootstrap_worker_runs(app) ||
         app->prerequisite_job_started || app->prerequisite_fetcher_started ||
+        app->prerequisites.phase == PLAYER_PREREQ_UNPACK ||
         app->update.phase == PLAYER_UPDATE_CHECKING ||
         app->update.phase == PLAYER_UPDATE_DOWNLOADING ||
         app->update.phase == PLAYER_UPDATE_INSTALLING ||

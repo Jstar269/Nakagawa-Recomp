@@ -23699,6 +23699,18 @@ static bool packed_resume(PlayerApp *app) {
     return player_app_prereq_take_resume(app) && player_app_prereq_resume_build(app);
 }
 
+/* The queue with the one game of the library in it; what its last build left is checked. */
+static void packed_queue(PlayerApp *app) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    memset(queue, 0, sizeof(*queue));
+    queue->active = true;
+    queue->count = 1;
+    snprintf(queue->entries[0].disc_id, sizeof(queue->entries[0].disc_id), "%s", app->games[0].disc_id);
+    queue->entries[0].state = PLAYER_REBUILD_PENDING;
+    queue->entries[0].kind = PLAYER_QUEUE_BUILD;
+    app->build_check_outstanding_generation = 0;
+}
+
 static void test_packed_tools_build(const char *self_executable) {
     printf("[PLAYER_STATE_TEST] packed tools: a build, the queue and the report unpack them and go on\n");
     fflush(stdout);
@@ -23780,6 +23792,8 @@ static void test_packed_tools_build(const char *self_executable) {
     assert(app->prerequisites.total_received_bytes == 40 && app->prerequisites.total_bytes == 100);
     player_app_remove_prerequisites(app);
     assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
+    assert(!player_app_factory_reset(app, "20261228-000000") && !app->factory_reset_done);
+    assert(strcmp(app->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
 
     /* Cancel needs no question, and wins over a result that came in the same moment. */
     static const PackageUnpackResult ends[] = {PACKAGE_UNPACK_STOPPED, PACKAGE_UNPACK_DONE, PACKAGE_UNPACK_FAILED};
@@ -23870,12 +23884,7 @@ static void test_packed_tools_build(const char *self_executable) {
 
     /* The build queue unpacks behind whatever is open. */
     PlayerRebuildQueue *queue = &app->rebuild_queue;
-    memset(queue, 0, sizeof(*queue));
-    queue->active = true;
-    queue->count = 1;
-    snprintf(queue->entries[0].disc_id, sizeof(queue->entries[0].disc_id), "%s", game->disc_id);
-    queue->entries[0].state = PLAYER_REBUILD_PENDING;
-    queue->entries[0].kind = PLAYER_QUEUE_BUILD;
+    packed_queue(app);
     memset(app->runtime_package_cache, 0, sizeof(app->runtime_package_cache));
     assert(player_app_open_prerequisite_about(app) && app->prerequisites.bundle_root[0]);
     player_app_set_error(app, "OPEN_CARD", "An open card", "Its text.", "Back to settings", VIEW_SETTINGS);
@@ -23920,6 +23929,47 @@ static void test_packed_tools_build(const char *self_executable) {
     assert(app->active_view == VIEW_ERROR &&
            strcmp(app->last_error.error_code, "PREREQUISITE_BUNDLE_INVALID") == 0);
 
+    /* Its game is started meanwhile: the build waits for the game's end, and no card opens. */
+    queue->paused = false;
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_rebuild_queue_step(app);
+    packed_unpack(app, packed);
+    app->launch_pending = true;
+    assert(!packed_resume(app) && queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    player_app_rebuild_queue_step(app);
+    app->launch_pending = false;
+    app->is_game_running = true;
+    snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s", game->disc_id);
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && !queue->paused && app->active_view == VIEW_SETTINGS);
+    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING && !app->build_session.is_building);
+    queue->entries[0].state = PLAYER_REBUILD_ACTIVE;
+    app->prerequisites.resume_build_pending = app->prerequisites.unpacked = true;
+    assert(!packed_resume(app) && queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    app->is_game_running = false;
+    app->launch_session.disc_id[0] = '\0';
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_SETTINGS && app->build_session.is_building);
+    assert(queue->build_generation == app->build_session.session_generation);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete);
+    assert(native_test_remove_tree(packed->folder));
+
+    /* Its game leaves the library meanwhile: the queue drops it and says nothing. */
+    packed_queue(app);
+    player_app_rebuild_queue_step(app);
+    packed_unpack(app, packed);
+    app->game_count = 0;
+    app->last_error.error_code[0] = '\0';
+    assert(!packed_resume(app));
+    player_app_rebuild_queue_step(app);
+    assert(!queue->active && !queue->paused && queue->count == 0);
+    assert(app->active_view == VIEW_SETTINGS && !app->last_error.error_code[0]);
+    app->game_count = 1;
+    assert(native_test_remove_tree(packed->folder));
+    packed_queue(app);
+    app->last_error.error_code[0] = 'X';
+
     /* Resumed: the game builds, and the page that is open stays. */
     queue->paused = false;
     player_app_set_view(app, VIEW_SETTINGS);
@@ -23934,13 +23984,7 @@ static void test_packed_tools_build(const char *self_executable) {
     assert(native_test_remove_tree(packed->folder));
 
     /* Once more: a build asked for meanwhile waits, the report page joins, and both go on. */
-    memset(queue, 0, sizeof(*queue));
-    queue->active = true;
-    queue->count = 1;
-    snprintf(queue->entries[0].disc_id, sizeof(queue->entries[0].disc_id), "%s", game->disc_id);
-    queue->entries[0].state = PLAYER_REBUILD_PENDING;
-    queue->entries[0].kind = PLAYER_QUEUE_BUILD;
-    app->build_check_outstanding_generation = 0;
+    packed_queue(app);
     player_app_set_view(app, VIEW_SETTINGS);
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_SETTINGS && app->prerequisites.phase == PLAYER_PREREQ_UNPACK);
