@@ -54366,15 +54366,28 @@ static void test_memstick_stock_restart(const char *self) {
         assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
         assert(!player_review_move(&review->move, PLAYER_MOVE_RESTART));
         assert(player_review_move(&review->move, PLAYER_MOVE_REMOVE));
-        write_text_file(file, "changed on the stick");
-        assert(!player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
-        memstick_old_files_unchanged(old, 3u);
-        write_text_file(file, "retired game's loose save");
-        assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
-        assert(player_review_move(&review->move, PLAYER_MOVE_REMOVE));
-        assert(player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
+        /* A game that saved again: the first version goes to Kept copies before its folder goes.
+           Other bytes under that name stop the removal, and nothing is deleted. */
+        if (!orphan) write_text_file(file, "changed on the stick");
+        memstick_join(kept, sizeof(kept), paths.kept_copies, "TEST01234");
+        assert(nk_platform_mkdir_p(kept));
+        memstick_join(kept, sizeof(kept), paths.kept_copies, "TEST01234/LOOSE.BIN");
+        write_text_file(kept, "something else");
+        assert(player_review_move(&review->move, PLAYER_MOVE_CONFIRM) == (orphan != 0));
+        if (!orphan) {
+            memstick_old_files_unchanged(old, 3u);
+            assert(nk_remove_utf8(kept) == 0);
+            assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+            assert(player_review_move(&review->move, PLAYER_MOVE_REMOVE));
+            assert(player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
+        }
         assert(nk_platform_path_missing(own) && nk_platform_path_missing(retired));
-        assert(run_log_contains(file, "retired game's loose save"));
+        assert(run_log_contains(kept, orphan ? "something else" : "retired game's loose save"));
+        assert(run_log_contains(file, orphan ? "retired game's loose save" : "changed on the stick"));
+        /* The next start needs no old folder. */
+        memstick_stock_prepare(&session, &game, root);
+        assert(nk_launch_start(&session) == NK_OK);
+        memstick_restart_end(&session, &paths);
     }
     free(review);
 

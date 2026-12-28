@@ -402,7 +402,9 @@ a folder cannot replace it.
 
 After checking your saves in the game, you can confirm **Remove the old per-game save folders**.
 Keep a backup for older players. Nakagawa checks the moved folders and their copies on the stick
-or in `Kept copies` against the first move. A change can block removal. Skipped folders stay.
+or in `Kept copies` against the first move. If a game has saved again since the move, the first
+version of that save goes to `Kept copies` first. A change in an old folder blocks removal.
+Skipped folders stay.
 If cleanup stops partway, keep any `set-aside-` folders under `.nakagawa-migration`.
 
 **Start without these saves.** If the first copy stops because old folders cannot be read or have changed,

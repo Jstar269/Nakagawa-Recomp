@@ -4326,19 +4326,26 @@ static bool move_remove_old(const NkMemstickPaths *paths, const NkMemstickSavePl
            nk_platform_sync_dir(paths->saves) && nk_platform_sync_dir(paths->migration);
 }
 
-/* After promotion, a game's current save can differ from the first copy. Never
-   count it towards removal unless the original bytes are still accounted for. */
-static bool move_remove_verified(const NkMemstickPaths *paths, const NkMemstickLayout *layout,
-                                 const NkMemstickSavePlan *plan) {
+/* A row's bytes outside its old folder. Once a game has saved again they are only there, so
+   they go to Kept copies first. A name taken there by other bytes refuses the removal. */
+static bool move_keep_original(const NkMemstickPaths *paths, const NkMemstickPlanUnit *row,
+                               NkMemstickPlanUnit copy) {
+    char old[NK_MAX_PATH], parent[NK_MAX_PATH], source[NK_MAX_PATH];
     NkMemstickPaths ready = *paths;
     memcpy(ready.staging, paths->stick, sizeof(ready.staging));
-    for (size_t i = 0; i < plan->unit_count; ++i) {
-        NkMemstickPlanUnit unit = plan->units[i];
-        if (unit.decision == NK_MEMSTICK_PLAN_DEDUPLICATE) continue;
-        if (move_matches_output(&ready, &unit)) continue;
-        unit.decision = NK_MEMSTICK_PLAN_KEEP;
-        if (!move_matches_output(paths, &unit)) return false;
-    }
+    if (move_matches_output(&ready, &copy)) return true;
+    copy.decision = NK_MEMSTICK_PLAN_KEEP;
+    return move_matches_output(paths, &copy) ||
+           (unit_directory(paths->saves, row->slot, false, old) &&
+            unit_parent_path(old, row->parent, false, parent) &&
+            unit_child_path(parent, row->name, row->kind == NK_MEMSTICK_UNIT_TREE, false, source) &&
+            unit_publish_to_layout(paths, source, row->digest, row->slot, row->parent, row->name,
+                                   row->kind, true) == NK_MEMSTICK_COLLISION_COPIED);
+}
+
+/* Check every old folder against the plan before the first one goes. */
+static bool move_remove_verified(const NkMemstickPaths *paths, const NkMemstickLayout *layout,
+                                 const NkMemstickSavePlan *plan) {
     for (size_t i = 0; i < plan->source_count; ++i) {
         const NkMemstickPlanSource *row = &plan->sources[i];
         if (row->status != NK_MEMSTICK_PLAN_SOURCE_READABLE) continue;
@@ -4347,6 +4354,13 @@ static bool move_remove_verified(const NkMemstickPaths *paths, const NkMemstickL
         if (!source || source->status != NK_MEMSTICK_SOURCE_MOVED ||
             !unit_directory(paths->saves, row->slot, false, old)) return false;
         if (!nk_platform_path_missing(old) && !move_verify_store(old, plan, row->slot)) return false;
+    }
+    for (size_t i = 0; i < plan->unit_count; ++i) {
+        const NkMemstickPlanUnit *row = &plan->units[i];
+        char old[NK_MAX_PATH];
+        if (!layout_join(paths->saves, row->slot, old) ||
+            (!nk_platform_path_missing(old) &&
+             !move_keep_original(paths, row, plan->units[row->copy_of]))) return false;
     }
     for (size_t i = 0; i < plan->source_count; ++i) {
         const NkMemstickPlanSource *row = &plan->sources[i];
