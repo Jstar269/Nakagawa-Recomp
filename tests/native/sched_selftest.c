@@ -54,6 +54,12 @@ static void sched_selftest_signal(SDL_Condition *cond);
 #define SDL_SignalCondition sched_selftest_signal
 #define atexit sched_selftest_atexit
 #define SR_SCHED_TEST_DISPLAY_MATH
+/* #4275: the MMCSS calls are recorded here, on every host, and never reach the system. */
+#define SR_SCHED_MMCSS_TEST
+static void *sched_selftest_mmcss_set(unsigned long *error);
+static int sched_selftest_mmcss_revert(void *handle, unsigned long *error);
+#define SCHED_MMCSS_SET sched_selftest_mmcss_set
+#define SCHED_MMCSS_REVERT sched_selftest_mmcss_revert
 #include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_ready_back, ...) visible */
 #undef SDL_DelayPrecise
 #undef SDL_SetCurrentThreadPriority
@@ -92,6 +98,29 @@ static int sched_selftest_atexit(void (*handler)(void)) {
     g_exit_handler = handler;
     g_exit_handlers++;
     return 0;
+}
+
+/* Every MMCSS join and leave sched.c makes (#4275): the joining thread, and the handle left. */
+static SDL_AtomicInt g_mmcss_sets;
+static SDL_ThreadID g_mmcss_set_thread;
+static int g_mmcss_refuse;
+static int g_mmcss_reverts;
+static int g_mmcss_revert_fails;
+static SDL_ThreadID g_mmcss_revert_thread;
+static void *g_mmcss_reverted;
+static char g_mmcss_token;
+static void *sched_selftest_mmcss_set(unsigned long *error) {
+    SDL_AddAtomicInt(&g_mmcss_sets, 1);
+    g_mmcss_set_thread = SDL_GetCurrentThreadID();
+    *error = g_mmcss_refuse ? 5ul : 0ul;
+    return g_mmcss_refuse ? NULL : &g_mmcss_token;
+}
+static int sched_selftest_mmcss_revert(void *handle, unsigned long *error) {
+    g_mmcss_reverts++;
+    g_mmcss_reverted = handle;
+    g_mmcss_revert_thread = SDL_GetCurrentThreadID();
+    *error = g_mmcss_revert_fails ? 6ul : 0ul;
+    return !g_mmcss_revert_fails;
 }
 
 /* Every priority request sched.c makes, by thread; the request itself is not passed on. */
@@ -2789,8 +2818,121 @@ static void test_long_sleep_needs_the_granted_priority(void) {
 #endif
     SDL_SetAtomicInt(&g_prio_high_calls, 0);   /* the next test counts its own requests */
     SDL_SetAtomicInt(&g_prio_recorded, 0);
+    sched_host_thread_end();                    /* and its own join of the MMCSS task (#4275) */
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    g_mmcss_reverts = 0;
     s_host_long_sleep = 0;
     s_pace_on = saved_pace;
+}
+
+/* #4275: MMCSS "Games" for the scheduler's thread. SR_MMCSS=0 or any value other than 1 keeps it
+ * out; otherwise it joins once, a pause leaves the task with the handle it got and the resume
+ * joins again, and a refused join leaves nothing to revert. MUTANT: drop the leave in
+ * sched_pause_begin -- no revert. MUTANT: join whatever SR_MMCSS says -- a call under 0. The paced
+ * start's own join is checked in test_paced_host_threads_ask_for_high_priority. */
+static void test_mmcss_games_task_policy(void) {
+    s_mmcss_wanted = -1;
+    s_mmcss_handle = NULL;
+    pause_test_set_env("SR_MMCSS", "0");
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 0 && s_mmcss_wanted == 0, "SR_MMCSS=0 makes no MMCSS call");
+    sched_mmcss_rejoin(SR_PAUSE_EXIT_RESUME);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 0, "SR_MMCSS=0: a resume makes none either");
+    s_mmcss_wanted = -1;
+    pause_test_set_env("SR_MMCSS", "2");
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 0 && s_mmcss_wanted == 0, "an unknown SR_MMCSS value makes no call");
+
+    s_mmcss_wanted = -1;
+    pause_test_set_env("SR_MMCSS", NULL);
+    sched_mmcss_join();
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == &g_mmcss_token,
+           "unset, the thread joins once and keeps the handle");
+    const uint64_t t0 = sched_pause_begin();
+    expect(g_mmcss_reverts == 1 && g_mmcss_reverted == &g_mmcss_token && s_mmcss_handle == NULL,
+           "a pause leaves the task with the handle it got");
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2 && s_mmcss_handle == &g_mmcss_token, "the resume joins again");
+
+    sched_mmcss_leave();
+    g_mmcss_refuse = 1;
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 3 && s_mmcss_handle == NULL, "a refused join keeps no handle");
+    sched_mmcss_leave();
+    expect(g_mmcss_reverts == 2, "and leaves nothing to revert");
+
+    g_mmcss_refuse = 0;
+    g_mmcss_reverts = 0;
+    g_mmcss_reverted = NULL;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    s_mmcss_wanted = -1;
+    s_mmcss_handle = NULL;
+}
+
+/* Runs one pause through sched_pause_run with the thread in the task; the stop hook answers from
+ * the frame `stop_frame` on (0 = never), and the presenter resumes on the frame `resume_frame`. */
+static int mmcss_pause_run(int resume_frame, int stop_frame) {
+    pause_test_reset(1, 2000u);
+    g_pause_test_resume_after = resume_frame;
+    g_pause_test_stop_after_frame = stop_frame;
+    g_pause_test_frame_advance_ns = 1000000u;
+    sr_sched_stop_requested = pause_test_stop_requested;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    g_mmcss_reverts = 0;
+    s_mmcss_wanted = -1;
+    s_mmcss_handle = NULL;
+    sched_mmcss_join();
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED, "mmcss: the pause is accepted");
+    return sched_pause_run();
+}
+
+/* #4275: how the thread leaves the task when the run ends. MUTANT: rejoin whatever the reason --
+ * a second set after a stop. MUTANT: drop the stop hook from sched_mmcss_rejoin -- a second set
+ * when the frame that resumes also stops. MUTANT: clear the handle when the revert fails -- a
+ * second registration. MUTANT: empty sched_host_thread_end -- no revert at the run's end. */
+static void test_mmcss_leaves_at_the_end_of_a_run(void) {
+    pause_test_set_env("SR_MMCSS", NULL);
+    const SDL_ThreadID self = SDL_GetCurrentThreadID();
+
+    expect(mmcss_pause_run(1, 0) == SR_PAUSE_EXIT_RESUME && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 2 && s_mmcss_handle == &g_mmcss_token,
+           "a resumed pause leaves the task once and joins it once more");
+    g_mmcss_revert_thread = 0;
+    sched_host_thread_end();
+    expect(g_mmcss_reverts == 2 && s_mmcss_handle == NULL && g_mmcss_set_thread == self &&
+               g_mmcss_revert_thread == self,
+           "the end of the run leaves the task on the thread that joined it");
+    sched_host_thread_end();
+    expect(g_mmcss_reverts == 2, "a second end has nothing to leave");
+
+    expect(mmcss_pause_run(100, 3) == SR_PAUSE_EXIT_STOP && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == NULL,
+           "a pause that a stop ends does not join again");
+    expect(mmcss_pause_run(1, 1) == SR_PAUSE_EXIT_RESUME && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == NULL,
+           "nor does one resumed in the frame that asked for the stop");
+    sr_sched_stop_requested = NULL;   /* the reason alone decides, whatever the hook answers later */
+    sched_mmcss_join();
+    sched_pause_end(sched_pause_begin(), SR_PAUSE_EXIT_STOP);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2 && g_mmcss_reverts == 2 && s_mmcss_handle == NULL,
+           "a pause whose end is a stop does not join again once the hook is quiet");
+
+    g_mmcss_revert_fails = 1;
+    expect(mmcss_pause_run(1, 0) == SR_PAUSE_EXIT_RESUME && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == &g_mmcss_token,
+           "a failed revert keeps the handle, so the resume does not register a second time");
+    g_mmcss_revert_fails = 0;
+    sched_host_thread_end();
+    expect(g_mmcss_reverts == 2 && s_mmcss_handle == NULL, "and the end of the run tries again");
+
+    sr_sched_stop_requested = NULL;
+    sr_sched_pause_host = NULL;
+    s_host_ns_fn = NULL;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    g_mmcss_reverts = 0;
+    g_mmcss_reverted = NULL;
+    s_mmcss_wanted = -1;
 }
 
 /* #1296: the paced scheduler's thread and the preemption timer's thread each ask for high host
@@ -2807,6 +2949,7 @@ static void test_paced_host_threads_ask_for_high_priority(void) {
     sched_preempt_timer_start();
     expect(SDL_GetAtomicInt(&g_prio_high_calls) == 0 && s_preempt_timer_mode == SCHED_PREEMPT_TIMER_OFF,
            "a turbo run starts no timer and asks for no host priority");
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 0, "and does not join the MMCSS task");
     s_pace_on = 1;
     sched_preempt_timer_start();
     const uint64_t give_up = SDL_GetTicksNS() + 5000000000ull;
@@ -2821,6 +2964,8 @@ static void test_paced_host_threads_ask_for_high_priority(void) {
            "the preemption timer's thread asks for itself");
     expect(g_exit_handlers == handlers + 1 && g_exit_handler == sched_preempt_timer_stop,
            "a started timer registers its own end with atexit");
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 1 && g_mmcss_set_thread == self && s_mmcss_handle == &g_mmcss_token,
+           "#4275: the paced scheduler's own thread joins MMCSS once; the timer's thread does not");
     SDL_LockMutex(s_preempt_timer_mutex);
     s_preempt_timer_at_ns = SDL_GetTicksNS() + 60000000000ull;   /* a minute away */
     SDL_SignalCondition(s_preempt_timer_cond);
@@ -11912,6 +12057,8 @@ int main(int argc, char **argv) {
     test_fixture_forgets_the_last_host_clock();
     test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
+    test_mmcss_games_task_policy();
+    test_mmcss_leaves_at_the_end_of_a_run();
     test_long_sleep_needs_the_granted_priority();
     test_paced_host_threads_ask_for_high_priority();
     test_taking_turns_does_not_wake_the_timer_thread();   /* starts the timer thread again */
