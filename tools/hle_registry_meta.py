@@ -3156,18 +3156,17 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # accepted and refused reserve shapes listed in docs/HARDWARE_ORACLE.md.
     "h_AudioSRCChReserve": {
         "status": "partial",
-        "limitation": "the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the upper sample-count bound reuses the Output2 range 17..4111, channel counts other than 1, 2 and 4 take the code measured for 4, both unmeasured (#339); the nine sample rates from 8000 to 48000 Hz, 0 as 44100 Hz, and 0x8026000a for any other rate follow PSPAutotests tests/audio/output2/reserve.expected and frequency.expected (49ed32cd, corroboration only) (#5650)",
+        "limitation": "PSP-HLE-AUDIO-SRC-001 measured the slot checks, sample counts 0, 65 and 4096, 48000 Hz and channel counts 1 and 4. PSPAutotests tests/audio/output2/reserve.expected and frequency.expected (49ed32cd, corroboration only) show 17..4111 samples ignoring bit 31, nine rates from 8000 to 48000 Hz, 0 as 44100 Hz and 0x8026000a for other rates. This runtime still rejects counts with bit 31 set and uses the four-channel error for channel counts other than 1 and 2 (#5800).",
     },
     "h_AudioSRCChRelease": {
         "status": "partial",
-        "limitation": "release after a blocking output (0) and release with nothing reserved (0x80260008) are measured (PSP-HLE-AUDIO-SRC-001); whether a release succeeds while samples are still queued, as the Output2 busy rule does, and releasing a reservation made through the other API (refused here as not reserved) are unmeasured (#339)",
+        "limitation": "PSP-HLE-AUDIO-SRC-001 measured 0 after output and 0x80260008 without a reservation. It did not check the queue. With samples queued, release returns 0x80268002 and keeps the slot (PSPAutotests tests/audio/output2/release.expected, 49ed32cd, corroboration only, #5799). Refusing another API's reservation is unmeasured.",
     },
     "h_AudioSRCOutputBlocking": {
         "status": "partial",
-        "limitation": "returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the NULL or unreadable buffer result, which follows the regular output, are both unmeasured; the host mixer runs at 44100 Hz, so a block at any other rate passes through a band-limited converter and keeps its source-rate pacing (#339)",
+        "limitation": "PSP-HLE-AUDIO-SRC-001 measured 0x80260008 without a reservation and the sample count for a played block. A NULL buffer drains the queue and returns 0 (PSPAutotests tests/audio/sceaudio/output.expected, 49ed32cd, corroboration only, #5800). The volume bound 0xFFFFF (PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the unreadable buffer result are unmeasured. Other rates use a band-limited converter to the 44100 Hz mixer (#339).",
     },
-    # sceVaudio* (#286): played through the SRC slot above. No PSP measurement; the
-    # behaviour follows the public reference named at h_VaudioChReserve.
+    # sceVaudio* (#286) plays through the SRC slot above.
     "h_VaudioChReserve": {
         "status": "partial",
         "limitation": "reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and its rates (0 plays at 44100 Hz; others than the PSP's nine 0x8026000a); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference and are unmeasured on a PSP",
@@ -3175,10 +3174,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_VaudioChRelease": {
         "status": "partial",
-        "limitation": "releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); it returns at once, also while a thread waits in an output, where PSPAutotests tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) shows a PSP wait for the queued samples (#5649); whether it frees an SRC reservation as the public reference does is unmeasured",
+        "limitation": "waits for queued sound and returns 0, or 0x80260008 without a reservation (PSPAutotests tests/audio/blocking/vaudio.expected, 49ed32cd, corroboration only, #5799). Refusing an SRC reservation and further outputs or releases during the wait is unmeasured.",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot",
             "tests/native/hle_thread_selftest.c:test_vaudio_reserved_again_under_a_waiting_thread",
+            "tests/native/hle_thread_selftest.c:test_vaudio_release_waits_for_the_queued_sound",
         ],
     },
     "h_VaudioOutputBlocking": {
