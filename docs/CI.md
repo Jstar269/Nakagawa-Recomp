@@ -1386,8 +1386,8 @@ what `windows_runtime` tests. Its packages come as that job's do: current MSYS2 
 `setup-msys2`'s own cache. It has no compiler cache.
 
 Not required: `ci_required` neither needs nor reads it. It runs on the nightly schedule and on a manual
-run only, because a pull request's verdict waits for the whole CI run. Its limit is 75 minutes. No hosted
-run has measured the job yet.
+run only, because a pull request's verdict waits for the whole CI run. Its limit is 75 minutes. The first
+nightly run, on 28 December 2026, was green and took 17 minutes.
 
 It does not run the GE's own GPU selftests (`gpu-coherence-selftest` and the others of the Linux `gpu`
 part) and shows nothing about a real graphics card's driver.
