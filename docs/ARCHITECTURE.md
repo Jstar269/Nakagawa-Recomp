@@ -1362,14 +1362,20 @@ Clock ownership:
   The launcher and the SDL3/Vulkan presenter share the controller selection rule in
   `src/core/nk_input_profile.h`. SDL can report a keyboard or TV remote as a gamepad.
   Keep it usable until a device with at least two axes or one hat opens successfully.
-  A second controller does not displace the first. Both callers scan at startup and
-  after the selected device disconnects. Each owns its SDL handles. Switching from
-  a remote to a controller releases held launcher input and does not pause the game.
-  The pause menu's prompts follow the selected device from the first frame, and a pad
-  the game left closed never leads them or counts as connected (#4981).
+  Every controller is opened and works (#4982); a remote is used only while no
+  controller is open. The game reads the open pads as one. The pad used last is the one in
+  use: the one pressed last, or steered with a stick or trigger pushed halfway, the point at
+  which the menus take it as a move. Settings names it, the prompts follow it (#4981), and
+  its loss pauses the game. A controller that arrives does not take the use or the prompts
+  from the pad in use, in the launcher or the pause menu, and a pad the game left closed never
+  leads them or counts as connected. A guided calibration reads the pad
+  it started on until it ends, and is cancelled if that pad goes. Both callers scan
+  at startup and after the pad in use disconnects. Each owns its SDL handles. Switching
+  from a remote to a controller releases held launcher input and does not pause the
+  game, and neither does unplugging a controller that is not in use.
 
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
-  and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). With
+  and so does losing the controller in use (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). With
   `SR_PAUSE_IN_BACKGROUND` on, so does going to another window for 400 ms, but not while the
   game has an online session open (`sceNetAdhocctlInit` to Term over Online or Local play); the
   scheduler asks again just before that pause opens (`SrPauseHost.online_session`) and drops the

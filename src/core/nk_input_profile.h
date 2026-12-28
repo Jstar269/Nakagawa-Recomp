@@ -14,8 +14,9 @@
 extern "C" {
 #endif
 
-/* SDL may present a keyboard or TV remote as a gamepad. Keep the first usable
- * device until a controller can replace a remote, without displacing a peer. */
+/* SDL may present a keyboard or TV remote as a gamepad. The selected pad is the one in use: it
+ * names the controller in Settings and leads the prompts. Keep the first usable device until a
+ * controller can replace a remote, without displacing a peer. */
 typedef struct NkPadCandidate {
     uint32_t id;
     int axes;
@@ -31,11 +32,28 @@ static inline bool nk_pad_should_select(NkPadCandidate current, NkPadCandidate c
            (!current.id || (!nk_pad_is_controller(current) && nk_pad_is_controller(candidate)));
 }
 
-/* A button event queued by a device that is no longer the selected one (a remote a controller
- * replaced, or a pad that has gone) is stale: the game and the launcher ignore it (#4517). Id 0
- * is SDL's "no device", which no real device has, so an event that names none is not stale. */
-static inline bool nk_pad_event_is_stale(uint32_t selected_id, uint32_t which) {
-    return which != 0 && which != selected_id;
+/* Every connected controller is open and plays, not only the selected one (#4982): a second
+ * controller beside the first works too. A remote stays open only while it is the selected
+ * pad, so a controller still replaces it (#4287). */
+static inline bool nk_pad_should_keep_open(NkPadCandidate current, NkPadCandidate candidate) {
+    return nk_pad_is_controller(candidate) || nk_pad_should_select(current, candidate);
+}
+
+/* A pad is in use from its press, or from a stick or trigger it pushes halfway (#4982): the
+ * point at which the menus take a stick or a trigger as a move (NK_UI_STICK_ENGAGE, half of
+ * full travel), so the pad that moves the menus is the pad in use, and a resting stick's drift
+ * claims nothing. */
+#define NK_PAD_IN_USE_AXIS 16384
+static inline bool nk_pad_axis_claims_use(int value) {
+    return value >= NK_PAD_IN_USE_AXIS || value <= -NK_PAD_IN_USE_AXIS;
+}
+
+/* A button event queued by a device that is not open now (a remote a controller replaced, or a
+ * pad that has gone) is stale: the game and the launcher ignore it (#4517). Every controller is
+ * open, so a press from one that is not selected is heard (#4982). Id 0 is SDL's "no device",
+ * which no real device has, so an event that names none is not stale. */
+static inline bool nk_pad_event_from_closed_pad(bool device_open, uint32_t which) {
+    return which != 0 && !device_open;
 }
 
 /* A pad button that acts only once it has been held: B on the launcher's Controls page. */
@@ -53,11 +71,11 @@ static inline void nk_pad_hold_press(NkPadHold *hold, uint32_t pad, uint64_t now
     hold->since_ms = now_ms;
 }
 
-/* True once, when the button has been down for NK_PAD_HOLD_MS. The hold ends with the pad: no
- * release comes from one that is no longer the selected pad. */
+/* True once, when the button has been down for NK_PAD_HOLD_MS. The hold ends with the pad: none
+ * is left once its pad has gone or another pad is the one in use. */
 static inline bool nk_pad_hold_due(NkPadHold *hold, uint32_t selected_id, uint64_t now_ms) {
     if (!hold->down) return false;
-    if (nk_pad_event_is_stale(selected_id, hold->pad)) {
+    if (hold->pad != 0 && hold->pad != selected_id) {
         hold->down = false;
         return false;
     }

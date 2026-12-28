@@ -4184,7 +4184,7 @@ static void gui_pause_input(const void *event, void *user) {
         break;
     }
     if (nk_overlay_host_is_open(s_pause_host)) {
-        if (nk_overlay_host_event(s_pause_host, ev)) {
+        if (nk_overlay_host_event(s_pause_host, ev, sdl3vk_pad_in_use())) {
             s_pause_dirty = 1;
             s_pause_next_ns = 0;
         }
@@ -8044,9 +8044,10 @@ void nk_overlay_host_close(NkOverlayHost *host) { (void)host; s_pf.page_open = 0
 void nk_overlay_host_unbind(NkOverlayHost *host) { (void)host; }
 bool nk_overlay_host_is_open(const NkOverlayHost *host) { return host && s_pf.page_open; }
 bool nk_overlay_host_due(const NkOverlayHost *host, double now_s) { (void)host; (void)now_s; return false; }
-bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event) {
+bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event, uint32_t pad_in_use) {
     (void)host;
     (void)event;
+    (void)pad_in_use;
     return true;
 }
 
