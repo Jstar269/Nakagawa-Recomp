@@ -44114,24 +44114,31 @@ int main(int argc, char **argv) {
 
         /* A game that Stop could not end may still write its save: it goes on counting as running,
            which keeps its saves and files closed to changes, and the player is told. Failing
-           before: every one of these opened while the game ran on. */
+           before: every one of these opened while the game ran on.
+           The third one wrote a diagnostic before its first picture and no stall: when it ends
+           from that stop, the diagnostic is not blamed. Failing before: the card for a game
+           that needs something Nakagawa can't do yet, and that code kept on the game's page. */
         set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
-        for (int stalled = 0; stalled < 2; ++stalled) {
+        for (int stalled = 0; stalled < 3; ++stalled) {
             NkProcessHandle real;
+            const bool diagnostic = stalled == 2;
             assert(player_app_launch_game(rep, first_index));
             assert(!player_app_monitor_game_session(rep, 12000));
-            assert(append_runtime_event(rep->boot_event_file_path,
-                "BOOT_EVENT phase=stalled observation=no_new_flip "
-                "no_frame_vblanks=1800 seconds=30 ready=1 delay=2 wait=3 spin=4\n"));
+            assert(append_runtime_event(rep->boot_event_file_path, diagnostic
+                ? "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: x\n"
+                : "BOOT_EVENT phase=stalled observation=no_new_flip "
+                  "no_frame_vblanks=1800 seconds=30 ready=1 delay=2 wait=3 spin=4\n"));
             assert(!player_app_monitor_game_session(rep, 43000));
-            bool noticed = rep->stalled_game_notice_visible;
+            bool noticed = diagnostic
+                ? strcmp(rep->startup_reason, "PGD_SETUP_UNAVAILABLE") == 0 && !rep->child_first_frame
+                : rep->stalled_game_notice_visible;
             native_test_make_unstoppable(&rep->launch_session.process, &real);
-            if (stalled) player_app_stop_stalled_game(rep);
+            if (stalled == 1) player_app_stop_stalled_game(rep);
             else player_app_stop_game(rep);
             bool kept = rep->is_game_running && rep->launch_session.is_running &&
                         rep->launch_session.shared_stick_lock.held &&
                         nk_platform_file_exists(rep->boot_event_file_path) &&
-                        rep->stalled_game_notice_visible;
+                        rep->stalled_game_notice_visible == !diagnostic;
             bool blocked = player_app_removal_blocker(rep, first_index) != NULL &&
                            player_app_saves_blocker(rep, first_index) != NULL;
             bool told = rep->active_view == VIEW_ERROR &&
@@ -44143,7 +44150,7 @@ int main(int argc, char **argv) {
             bool followed = !player_app_monitor_game_session(rep, 43500) && rep->is_game_running;
             native_test_make_stoppable(&rep->launch_session.process, &real);
             rep->launch_session.is_running = true;
-            if (stalled) {
+            if (stalled == 1) {
                 /* Stop again, once it can end. */
                 player_app_stop_stalled_game(rep);
                 assert(strcmp(rep->last_error.error_code, "RUNTIME_NO_NEW_FRAMES") == 0);
@@ -44152,12 +44159,37 @@ int main(int argc, char **argv) {
                 nk_platform_terminate_process(&rep->launch_session.process);
                 assert(player_app_monitor_game_session(rep, 44000));
                 assert(rep->active_view == VIEW_LIBRARY);
+                assert(rep->games[first_index].last_startup_stop[0] == '\0');
             }
             assert(noticed && kept && blocked && told && followed);
             assert(!rep->is_game_running && !rep->launch_session.shared_stick_lock.held);
             assert(player_app_saves_blocker(rep, first_index) == NULL);
         }
         set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+
+        /* The start limit could not stop a game either, and the game then wrote only a
+           diagnostic: that line proves it started late, as a boot event does, so its end is that
+           of any game the player was told to quit. Failing before: "Game didn't start". */
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "hold-without-boot-event");
+        {
+            NkProcessHandle real;
+            assert(player_app_launch_game(rep, first_index));
+            rep->launch_time_ms = 20000;
+            native_test_make_unstoppable(&rep->launch_session.process, &real);
+            bool raised = !player_app_monitor_game_session(rep, 35000) &&
+                          strcmp(rep->last_error.error_code, "GAME_STOP_FAILED") == 0;
+            assert(append_runtime_event(rep->boot_event_file_path,
+                                        "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: x\n"));
+            native_test_make_stoppable(&rep->launch_session.process, &real);
+            rep->launch_session.is_running = true;
+            nk_platform_terminate_process(&rep->launch_session.process);
+            assert(player_app_monitor_game_session(rep, 36000));
+            assert(raised && !rep->is_game_running);
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_START_TIMEOUT") != 0);
+            assert(rep->active_view == VIEW_LIBRARY);
+            assert(rep->games[first_index].last_startup_stop[0] == '\0');
+        }
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
         /* #1289: a live synthetic runtime presents, then stops presenting.
            Its watchdog event must surface a notice at 30 seconds, clear on a

@@ -11257,8 +11257,10 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     int code = nk_launch_wait(&app->launch_session, 0);
     /* The child could append its last event after the live read took its snapshot. */
     player_drain_boot_events(app);
-    /* Nothing looks for the first event after a start limit that could not stop the game. */
-    if (app->child_start_stop_failed && player_session_has_boot_event(app->boot_event_file_path)) {
+    /* Nothing looks for the first event after a start limit that could not stop the game. A
+       diagnostic proves that the game reached main too. */
+    if (app->child_start_stop_failed &&
+        (app->startup_reason[0] || player_session_has_boot_event(app->boot_event_file_path))) {
         app->child_boot_event_seen = true;
     }
     char stopped_boundary[96] = "";
@@ -11272,8 +11274,13 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        window_ready alone is not that: it is written before guest code runs. */
     bool premature_exit = elapsed_ms < 500 && (code != 0 || !app->child_first_frame);
     bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
-    /* The run failed before its first frame without a stop event: its last diagnostic names why. */
-    if (runtime_failed && !app->startup_stop[0] && app->startup_reason[0]) {
+    /* A game that Stop could not end has ended while that card is still up: the card is out of
+       date, and the end is the one the player asked for, not a crash. */
+    const bool late_stop = app->active_view == VIEW_ERROR &&
+                           strcmp(app->last_error.error_code, "GAME_STOP_FAILED") == 0;
+    /* The run failed before its first frame without a stop event: its last diagnostic names why.
+       It does not name an end that came from that stop. */
+    if (runtime_failed && !late_stop && !app->startup_stop[0] && app->startup_reason[0]) {
         memcpy(app->startup_stop, app->startup_reason, sizeof(app->startup_stop));
         player_keep_startup_stop(app);
     }
@@ -11282,10 +11289,6 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     char stopped_disc_id[sizeof(app->last_error.subject_disc_id)];
     snprintf(stopped_disc_id, sizeof(stopped_disc_id), "%s",
              app->launch_session.disc_id);
-    /* A game that Stop could not end has ended while that card is still up: the card is out of
-       date, and the end is the one the player asked for, not a crash. */
-    const bool late_stop = app->active_view == VIEW_ERROR &&
-                           strcmp(app->last_error.error_code, "GAME_STOP_FAILED") == 0;
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     player_clear_stalled_game_notice(app, true);
