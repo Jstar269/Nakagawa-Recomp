@@ -1326,6 +1326,17 @@ static bool path_is_within(const char *child, const char *parent) {
            child[parent_length] == '\\';
 }
 
+#if !defined(_WIN32) && !defined(_WIN64)
+/* The link at `path` is still there and still names `target`. */
+static bool path_links_to(const char *path, const char *target) {
+    char named[MAX_PATH_LEN];
+    const ssize_t length = readlink(path, named, sizeof(named) - 1u);
+    if (length < 0) return false;
+    named[length] = '\0';
+    return strcmp(named, target) == 0;
+}
+#endif
+
 static bool get_working_directory(char *out, size_t size) {
 #if defined(_WIN32) || defined(_WIN64)
     return _getcwd(out, (int)size) != NULL;
@@ -4759,7 +4770,6 @@ static void test_settings_the_system_would_not_show_are_kept(void) {
 #if !defined(_WIN32) && !defined(_WIN64)
     /* The settings are a link to a file on a drive that is not plugged in: the link stays. */
     char elsewhere[MAX_PATH_LEN];
-    struct stat entry;
     length = snprintf(elsewhere, sizeof(elsewhere), "%s/not-plugged-in/settings.json",
                       native_test_get_root());
     assert(length > 0 && (size_t)length < sizeof(elsewhere));
@@ -4767,7 +4777,7 @@ static void test_settings_the_system_would_not_show_are_kept(void) {
     assert(player_app_load_settings(app, path) == NK_ERROR_IO);
     assert(app->settings_unreadable && strstr(app->settings_notice, "not saved") != NULL);
     player_app_set_resolution_scale(app, 2);
-    assert(lstat(path, &entry) == 0 && S_ISLNK(entry.st_mode));
+    assert(path_links_to(path, elsewhere));
     assert(unlink(path) == 0);
 #endif
     /* Missing: none yet, and the first change is saved. */
@@ -4815,13 +4825,12 @@ static void test_controls_the_system_would_not_show_are_kept(void) {
 #if !defined(_WIN32) && !defined(_WIN64)
     /* The controls are a link to a file on a drive that is not plugged in: the link stays. */
     char elsewhere[MAX_PATH_LEN];
-    struct stat entry;
     length = snprintf(elsewhere, sizeof(elsewhere), "%s/not-plugged-in/controls.json",
                       native_test_get_root());
     assert(length > 0 && (size_t)length < sizeof(elsewhere));
     assert(symlink(elsewhere, path) == 0);
     controls_not_shown_case(path, aside);
-    assert(lstat(path, &entry) == 0 && S_ISLNK(entry.st_mode));
+    assert(path_links_to(path, elsewhere));
     assert(unlink(path) == 0);
 #endif
     /* Missing: none yet, and a game's own mapping is saved. */
@@ -10208,7 +10217,7 @@ static bool android_inbox_hold(const char *path, AndroidInboxHold *hold) {
     if (!file) return true;
     fclose(file);
 #if !defined(_WIN32) && !defined(_WIN64)
-    assert(chmod(path, hold->mode) == 0);
+    test_path_mode(path, hold->mode);
 #endif
     return false;
 }
