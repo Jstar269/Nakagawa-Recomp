@@ -77,7 +77,6 @@ static void test_directory_sync(void) {
     assert(!nk_platform_sync_dir(dir));
     puts("[PROCESS_TEST] Directory sync reports the sharing refusal and succeeds after release.");
 }
-#endif
 
 /* ---- The stop: every way a forced close could miss --------------------------------------- */
 
@@ -329,6 +328,8 @@ static int stop_launcher_main(const char *game_program, const char *mark) {
     Sleep(60000);
     return 0;
 }
+
+#endif
 
 int main(int argc, char *argv[]) {
     (void)argc;
