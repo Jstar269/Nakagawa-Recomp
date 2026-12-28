@@ -5487,7 +5487,7 @@ S, T and D are the words `vpfxs`, `vpfxt` and `vpfxd` leave pending.
 | --- | --- | --- |
 | `vrcp`, `vrsq`, `vsin`, `vcos`, `vexp2`, `vlog2`, `vsqrt`, `vasin`, `vnrcp`, `vnsin`, `vrexp2`, `vdiv` | A prefix acts on the last lane only, by the fields of lane 0, as on `.s` | `prefix_sat`, `prefix_consume` |
 | `vadd.s/.p/.t` and the last lane above | A swizzle that names a lane past the width writes +0 | `prefix_ctrl`, `prefix_sat` |
-| `vscl` | T applies, with every lane's swizzle read as `x`, a constant's index too | `prefix_consume`, `prefixes` |
+| `vscl` | T applies, but its swizzle is the scalar's own row, a constant's index too (the rows have a scalar in row 0) | `prefix_consume`, `prefixes` |
 | `vcrs.t` | The S swizzle is ignored and the negate applies | `prefix_consume` |
 | `vneg`, `vabs` | A negated lane stays negated; `vabs` takes the absolute value under the negate | `prefix_consume` |
 | `vone`, `vidt` | The S negate applies to the constant | `prefix_consume` |
@@ -5501,21 +5501,37 @@ sine and zero lanes first and takes the cosine of what that register then holds 
 destination overlaps S writes z, then y, then x, each reading S as it is by then (`overlap_vcrsp`). A product
 below the smallest normal is a zero of its sign even where rounding would reach the smallest normal (`fcr31`).
 
-Refused by name in both lanes, because one line per form does not fix a rule. These need a PSP read:
+`PSP-VFPU-PREFIX-002` (69 forms, most at `.q`) and `PSP-VFPU-PREFIX-003` (64 more, the pair, triple and matrix
+widths) fix the rules of the other forms; `check_vfpu_prefix_forms_measured` holds their rows as digests. What no row
+covers is refused, or extended by a rule and listed here.
 
-- `vcrsp.t`, `vqmul.q`, `vtfm` and `vhtfm` under any prefix (only the last result lane changes);
-- `vmmov` under an S or D prefix and `vmscl` under any prefix (the first column is unchanged, the others are not recorded);
-- `vrot` under an S prefix (the sine lanes change, the cosine does not);
-- lane 0's write mask on a last-lane form wider than `.s`;
-- an integer unpack whose S swizzle leaves the width (it replays an earlier word of the prefix unit);
-- `vcrsp.t` with its destination on T.
+Refused by name in both lanes. These need a PSP read:
 
-Extended by rule and not recorded: the +0 lane for `vsub`, `vmul` and `vscl`; `vcrs.t` with a constant or a partly
-negated operand; a T negate on `vfad`, `vavg` and `vbfy`; the T prefix of `vbfy2`, whose one row fits either reading;
-an absolute value or a constant in S on `vc2i.s`, `vus2i` and `vs2i` (recorded on `vuc2i.s` only); a constant lane
-under `vabs`, which keeps its own abs bit; the D write mask on `vsat1`. Unchanged and not recorded: a swizzle past the
-width on `vmin`, `vmax`, the compares, `vmov` and the dot forms, a swizzle in a lane past the width, `vzero` under a
-negate, and `vmmul`, `vmidt`, `vmzero` and `vmone` under a prefix past the first column.
+- a prefix on `vmscl` or `vmmov` whose destination holds a lane of the source or the scalar, because the order of the
+  writes is not recorded, and a prefix on the second encoding of `vmscl`;
+- a prefix on a size no assembler writes: `vmmov.s`, `vmscl.s`, and a transform of a size other than its own two;
+- an integer unpack or a pair pack whose S swizzle leaves the width (it replays an earlier word of the prefix unit).
+
+Extended by rule and not recorded. `check_lane_past_width_is_zero`, `check_prefix_constants_a_form_selects` and
+`check_transform_lane_past_width` pin the first three in both lanes:
+
+- the +0 of a lane past the width in `vsub` and `vmul`; in `vscl` and `vmscl` where 0 times the scalar is -0 or a NaN;
+  in `vmov`, `vabs`, `vneg`, `vsat0`, `vsat1`, `vmin`, `vmax`, the compares and `vcmovt` at `.s` and `.p`; in `vcmovf`,
+  and `vcmovt` under a condition other than 1 and 6; and under a negate bit anywhere but in `vadd` and `vneg.t`, the
+  last column of `vmmov` included;
+- `vabs` of a constant, which takes the constant the abs bit selects, at a width other than `.t`;
+- a lane past the width that both operands of `vtfm2.p`, `vtfm3.t`, `vhtfm2.p` or `vhtfm3.t` fill: it joins the sum,
+  as in `vdot`;
+- `vqmul.q`, and `vcrsp.t` on T, with a destination that overlaps an operand without being it.
+
+PPSSPP-derived, not PSP-measured: a constant in T of `vscl`, or of the last column of `vmscl`, with the scalar in rows
+1 to 3 (hrydgard/ppsspp `bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0`, `Int_VScl` and `Int_Vmscl`; its message names a
+game that needs it). The first use is logged once per run.
+
+PPSSPP `e454d4986d547aa8d6ac6a52cd858a0d49ff00c9` is no second source for these recorded cells, where it gives another
+result: a lane past the width in `vneg` (-0), a `vcmov` lane where only the operand it does not take is past the width
+(it takes the other one), a negate on `y` of T in `vdet` (it cancels the form's own), an infinity facing a lane past
+the width in `vdet`, `vtfm` and `vhtfm` (a NaN), and `vcrsp.t` or `vqmul.q` onto an operand (all operands read first).
 
 ### VFPU prefix forms
 

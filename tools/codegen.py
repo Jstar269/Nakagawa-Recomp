@@ -3312,6 +3312,12 @@ def _vrndi_single_stmt(addr, w):
 _VFPU_PREFIX_PENDING = "s->vfpuCtrl[0]!=0xe4u || s->vfpuCtrl[1]!=0xe4u || s->vfpuCtrl[2]!=0u"
 
 
+def _vfpu_zero_outside(n, t="s->vfpuCtrl[1]"):
+    """The lanes of _d with an operand from outside the width: +0 (PSP-VFPU-PREFIX-003). No lane
+    of a quad is outside."""
+    return f"sr_vfpu_zero_outside(_d,{n},s->vfpuCtrl[0],{t}); " if n < 4 else ""
+
+
 def _vfpu_prefix_stop(addr, w, what, cond=_VFPU_PREFIX_PENDING):
     """Stop by name, with no state change, when `cond` finds a prefix no PSP record covers.
 
@@ -3483,10 +3489,25 @@ _VCRSP_TERMS = (
 )
 
 
-def _vf_chain(terms, s_lanes=("_s[0]", "_s[1]", "_s[2]", "_s[3]")):
+def _vf_chain(terms, si=None, ti=None):
+    """One signed sum of products over _s and _t, or over the registers si and ti as they are."""
+    s_lanes = [f"s->v[{i}]" for i in si] if si else [f"_s[{i}]" for i in range(4)]
+    t_lanes = [f"s->v[{i}]" for i in ti] if ti else [f"_t[{i}]" for i in range(4)]
     sa = ",".join(f"{'-' if sign < 0 else ''}{s_lanes[i]}" for sign, i, _ in terms)
-    sb = ",".join(f"_t[{j}]" for _, _, j in terms)
+    sb = ",".join(t_lanes[j] for _, _, j in terms)
     return f"sr_vfpu_sop((const float[]){{{sa}}},(const float[]){{{sb}}},{len(terms)})"
+
+
+def _vf_cross_lanes(table, di, si, ti):
+    """The lanes of vcrsp.t or vqmul.q in _d. The PSP writes them from the last to the first, and each
+    reads S and T from the registers as they are by then, so a destination on an operand is read back
+    (pspautotests 49ed32cd overlap_vcrsp.expected; PSP-VFPU-PREFIX-003). _s and _t keep the operands
+    as first read: the NaN trap reports them, as sr_vfpu_interp does."""
+    order = range(len(table) - 1, -1, -1)
+    if set(di) & (set(si) | set(ti)):
+        return "".join(f"_d[{lane}]={_vf_chain(table[lane], si, ti)}; s->v[{di[lane]}]=_d[{lane}]; "
+                       for lane in order)
+    return "".join(f"_d[{lane}]={_vf_chain(table[lane])}; " for lane in order)
 
 
 # VFPU memory forms under --lle-cpu use the same sr_cpu_guard_access() call
@@ -3599,7 +3620,7 @@ def _vfpu4_vcmov(addr, w, options, delay_branch_pc):
     if handler is None:
         raise Unsupported(f"vcmov imm3 {imm3} at 0x{addr:08x}")
     move = handler(n, imm3, tf)
-    body = (rd_st + move
+    body = (rd_st + move + _vfpu_zero_outside(n)
             + _nanv(addr, "vcmov.s", vd, "_d", n, "_s", n, "_d", n,
                     options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
@@ -3839,6 +3860,7 @@ def _vfpu4_vv2op_basic(addr, w, options, delay_branch_pc):
     dprefix = "s->vfpuCtrl[2]&0xf00u" if optype == 5 else "s->vfpuCtrl[2]"
     body = (f"float _s[4],_d[4]; sr_vread(_s,s,{_arr(si)},{n},{sprefix}); "
             f"for(int _i=0;_i<{n};_i++) _d[_i]={per}; "
+            + _vfpu_zero_outside(n, "0xe4u")
             + _nanv(addr, "vv2op.s", vd, "_d", n, "_s", n, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},{dprefix});{_EAT}")
     return "{ " + body + " }", None, 0
@@ -4113,6 +4135,7 @@ def _vfpu3_minmax(addr, w, options, delay_branch_pc):
             f"else _r=(_ai<0&&_bi<0)?(_ai<_bi?_ai:_bi):(_bi<_ai?_ai:_bi); memcpy(&_d[_i],&_r,4); }} "
             f"else {{ float _fa=sr_vfpu_daz(_a[_i]),_fb=sr_vfpu_daz(_b[_i]); "
             f"_d[_i]={ismin}?(_fa<_fb?_a[_i]:_b[_i]):(_fb<_fa?_a[_i]:_b[_i]); }} }} "
+            + _vfpu_zero_outside(n)
             + _nanv(addr, "vmin.s" if ismin == "1" else "vmax.s", vd, "_d", n,
                     "_a", n, "_b", n, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
@@ -4149,6 +4172,7 @@ def _vfpu3_sign_compare(addr, w, options, delay_branch_pc):
     body = (f"float _a[4],_b[4],_d[4]; sr_vread(_a,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
             f"sr_vread(_b,s,{_arr(ti)},{n},s->vfpuCtrl[1]); "
             f"for(int _i=0;_i<{n};_i++) {expr} "
+            + _vfpu_zero_outside(n)
             + _nanv(addr, name, vd, "_d", n, "_a", n, "_b", n, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
@@ -4252,7 +4276,7 @@ def _vfpu_vqmul_quaternion(addr, w, options, delay_branch_pc):
     si, ti, di = vreg_indices(vs, 4), vreg_indices(vt, 4), vreg_indices(vd, 4)
     body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},4,0xe4u); "
             f"sr_vread(_t,s,{_arr(ti)},4,0xe4u); "
-            + "".join(f"_d[{lane}]={_vf_chain(terms)}; " for lane, terms in enumerate(_VQMUL_TERMS))
+            + _vf_cross_lanes(_VQMUL_TERMS, di, si, ti)
             + _nanv(addr, "vqmul.q", vd, "_d", 4, "_s", 4, "_t", 4, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,4,0u);")
     return _vfpu_prefix_route(addr, w, body), None, 0
@@ -4261,21 +4285,9 @@ def _vfpu_vqmul_quaternion(addr, w, options, delay_branch_pc):
 def _vfpu_vcrsp_triple(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     si, ti, di = vreg_indices(vs, 3), vreg_indices(vt, 3), vreg_indices(vd, 3)
-    # The PSP writes z, then y, then x, and each reads S from the registers as they are by then
-    # (pspautotests 49ed32cd overlap_vcrsp.expected, recorded on a PSP: three words whose
-    # destination overlaps S). Its one word with the destination on T follows no rule read here.
-    if set(di) & set(ti):
-        raise Unsupported(f"vcrsp.t with its destination on T at 0x{addr:08x}")
-    # _s keeps S as first read: the NaN trap reports it, as sr_vfpu_interp does.
-    if set(di) & set(si):
-        live = [f"s->v[{i}]" for i in si]
-        lanes = "".join(f"_d[{lane}]={_vf_chain(_VCRSP_TERMS[lane], live)}; s->v[{di[lane]}]=_d[{lane}]; "
-                        for lane in (2, 1, 0))
-    else:
-        lanes = "".join(f"_d[{lane}]={_vf_chain(_VCRSP_TERMS[lane])}; " for lane in (2, 1, 0))
     body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},3,0xe4u); "
             f"sr_vread(_t,s,{_arr(ti)},3,0xe4u); "
-            + lanes
+            + _vf_cross_lanes(_VCRSP_TERMS, di, si, ti)
             + _nanv(addr, "vcrsp.t", vd, "_d", 3, "_s", 3, "_t", 3, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,3,0u);")
     return _vfpu_prefix_route(addr, w, body), None, 0
