@@ -786,8 +786,9 @@ exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: 
 the coverage alpha. It checks which pixels lines and line strips draw against the
 diamond-exit rule fitted to the same measurements (#3340): a line that ends on a pixel's diamond
 leaves that pixel out, zero-length and sub-pixel lines can draw nothing, and a pixel two strip
-segments both leave is drawn twice. A 40-pixel line that runs exactly between two pixels must be drawn,
-1000 strips with their corners on halves of a pixel must have no gap, and the pixel of a line shorter
+segments both leave is drawn twice. It also holds the 80 lines and strips of PSP-GE-EXACT-008 (#6057). A
+40-pixel line that runs exactly between two pixels must be drawn, 1000 strips with their corners on halves
+of a pixel must draw the pixels whose diamonds their segments leave, worked out a second way, and the pixel of a line shorter
 than a tenth of a pixel must lie where the line is (#5935; `line-ties` of `gpu_coherence_selftest` holds
 the Vulkan renderer to the same pixels). `ge-aa-line-mutants` compiles `src/rt/ge.c`
 fifteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
@@ -1241,7 +1242,7 @@ line, depth along the line, the major-axis choice, the footprint's filter pick, 
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
 texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the integer
 texel path, the footprint's threshold at exactly one texel per pixel, an antialiased line's coverage alpha and
-its texel point, and a clear-mode line drawn on the GPU with a sprite's clear state).
+its texel point, and clear-mode lines sent back to `ge.c`).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.

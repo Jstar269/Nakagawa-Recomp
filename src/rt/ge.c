@@ -4215,6 +4215,16 @@ static void put_px_rgba(int x, int y, int r, int g, int b, int a) {
     compose_px_rgba(x,y,r,g,b,a,a);
 }
 
+/* PSP-GE-EXACT-008 (#3249). Clear skips the fragment tests, but keeps the scissor and pixel masks. */
+static void clear_px(int x, int y, float z, int r, int g, int b, int a) {
+    if (!pixel_in_bounds(x, y)) return;
+    if (ge.clear_mode & 0x400) {
+        if (s_wing) s_wing->depth[WING_PX(x, y)] = clamp_z(z);
+        else zbuf_write_px(x, y, clamp_z(z));
+    }
+    if (ge.clear_mode & 0x300) put_px_rgba(x, y, r, g, b, a);
+}
+
 /* Ordered PSP stencil/depth commit. Alpha/color tests and fog have already run in shade(). */
 static void put_px_rgba_tested(int x, int y, uint16_t pz, int use_z,
                                int r, int g, int b, int src_a) {
@@ -5030,7 +5040,7 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     /* Colours, and in perspective u and v, step in whole numbers as a PSP's do (ge_shared.h, ge_plane). */
     const GeTriGrid grid = ge_tri_grid(ax, ay, bx, by, cxx, cyy, area2);
     GePlane colour[4] = { { 0, 0, 0 } };
-    if (gouraud && !ge.clear) {
+    if (gouraud) {
         const int cr[3] = { VA->r, VB->r, VC->r }, cg[3] = { VA->g, VB->g, VC->g };
         const int cb[3] = { VA->b, VB->b, VC->b }, ca[3] = { VA->a, VB->a, VC->a };
         colour[0] = ge_plane(&grid, cr, GE_COLOUR_STEP_BITS, 1);
@@ -5091,22 +5101,22 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
             AT_PIX(irw, rw); AT_PIX(iz, z); AT_PIX(ifog, fog);
             if (!zrange_ok(iz, persp)) { if (s_stat_on > 0) s_stat.zrange++; continue; }
 
-            /* Clear-mode triangles: depth (bit 10) writes unconditionally, no z-test — the
-             * normal path below only touches the z-buffer when z-test is enabled, so a game
-             * clearing depth with triangles would leave stale z behind (mass z-rejects). */
+            int r, g, b, a;
+            if (gouraud) {
+                r = ge_colour_at(&colour[0], x * 16ll + 8, y * 16ll + 8);
+                g = ge_colour_at(&colour[1], x * 16ll + 8, y * 16ll + 8);
+                b = ge_colour_at(&colour[2], x * 16ll + 8, y * 16ll + 8);
+                a = ge_colour_at(&colour[3], x * 16ll + 8, y * 16ll + 8);
+            }
+            else         { r=C->r; g=C->g; b=C->b; a=C->a; }
             if (ge.clear) {
-                if (ge.clear_mode & 0x400) {
-                    if (wing) s_wing->depth[WING_PX(x, y)] = clamp_z(iz);
-                    else zbuf_write_px(x, y, clamp_z(iz));
-                }
                 who_init();
                 if (x == s_who_x && y == s_who_y && s_pixwho_n < 400) {
                     s_pixwho_n++;
                     fprintf(stderr, "PIXWHO f=%" PRIu32 " CLEARTRI mode=0x%03" PRIx32 " z=%.0f persp=%d rgba=(%d,%d,%d,%d)\n",
-                            s_ge_frame, ge.clear_mode, iz, persp, C->r, C->g, C->b, C->a);
+                            s_ge_frame, ge.clear_mode, iz, persp, r, g, b, a);
                 }
-                if (ge.clear_mode & 0x300)
-                    put_px_rgba(x, y, C->r, C->g, C->b, C->a);
+                clear_px(x, y, iz, r, g, b, a);
                 continue;
             }
 
@@ -5148,14 +5158,6 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
                 }
                 rho2 = tex_footprint_rho2(iu_dx, iv_dx, iu_dy, iv_dy);
             }
-            int r, g, b, a;
-            if (gouraud) {
-                r = ge_colour_at(&colour[0], x * 16ll + 8, y * 16ll + 8);
-                g = ge_colour_at(&colour[1], x * 16ll + 8, y * 16ll + 8);
-                b = ge_colour_at(&colour[2], x * 16ll + 8, y * 16ll + 8);
-                a = ge_colour_at(&colour[3], x * 16ll + 8, y * 16ll + 8);
-            }
-            else         { r=C->r; g=C->g; b=C->b; a=C->a; }
             uint32_t hl = C->highlight;
             if (gouraud && hl_varies) {
                 hl = 0u;
@@ -5251,8 +5253,8 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  * The rounding of the alpha's last unit, other slopes, lengths, texture sizes and wrap modes than
  * those drawn, clear mode, flat shading and mip levels are not measured; which pixels a segment
  * draws, and that a strip draws each segment on its own, are (ge_line_span, #3340). Rounding to the nearest unit is this file's
- * choice within the measured +-1, and so are leaving clear mode unantialiased (which shows nowhere
- * here yet: a clear-mode line writes no fragment alpha in this file, #3249) and replacing the
+ * choice within the measured +-1, and so are leaving clear mode unantialiased (a clear-mode line writes
+ * its vertices' alpha, #3249) and replacing the
  * alpha flat shading picks. So is how a line's vertices reach the 1/16 grid: every vertex, through
  * or transform mode, is rounded to the nearest 1/16 (ge_line_aa_grid). Every published vertex lies on
  * the grid, so the measurement cannot tell that rule from another, and it differs from the
@@ -5290,6 +5292,7 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
         /* gpuprim, not the counters below: a taken primitive returns before them. */
         if (handled) { s_stat.gpuprim++; return; }
     }
+    if (ge.clear && (ge.clear_mode & 0x400) && !ge_zbuf_prepare_current()) return;
     float dx=B->x-A->x, dy=B->y-A->y;
     float len=fmaxf(fabsf(dx),fabsf(dy));
     int textured = ge.tex_enable && !ge.clear && ge.tex_addr;
@@ -5380,6 +5383,10 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
 #endif
         float lz = A->z+(B->z-A->z)*t;
         if (!zrange_ok(lz, persp)) { if (s_stat_on > 0) s_stat.zrange++; continue; }
+        if (ge.clear) {
+            clear_px(x, y, lz, r, g, b, a);
+            continue;
+        }
         int fog = use_fog ? (int)(clampf01(A->fog+(B->fog-A->fog)*t)*256.0f) : 256;
         int sr,sg,sb,sa;
 #if SR_GE_AA_LINE_MUTANT == 5
@@ -5410,13 +5417,18 @@ static void draw_point_vtx(const Vtx *A, int persp) {
         if (handled) { s_stat.gpuprim++; return; }
     }
     if (!zrange_ok(A->z, persp)) { if (s_stat_on > 0) s_stat.zrange++; return; }
-    int textured = ge.tex_enable && !ge.clear && ge.tex_addr;
+    if (ge.clear) {
+        if ((ge.clear_mode & 0x400) && !ge_zbuf_prepare_current()) return;
+        clear_px((int)A->x, (int)A->y, A->z, A->r, A->g, A->b, A->a);
+        return;
+    }
+    int textured = ge.tex_enable && ge.tex_addr;
     float u=0, fv=0;
     if (textured) {
         u=A->u; fv=A->v;
         if (persp) ge_tex_divide(A->proj, A->proj ? A->rq : A->rw, ge.tex_w, ge.tex_h, &u, &fv);
     }
-    int fog = (persp && ge.fog_enable && !ge.clear) ? (int)(clampf01(A->fog)*256.0f) : 256;
+    int fog = (persp && ge.fog_enable) ? (int)(clampf01(A->fog)*256.0f) : 256;
     s_in3d = persp;
     int sr,sg,sb,sa;
     if (!shade(u,fv,0.0f,ge_lod_log16(0.0f),persp ? A->rw : 1.0f,fog,A->r,A->g,A->b,A->a,A->highlight,&sr,&sg,&sb,&sa)) return;
@@ -6714,6 +6726,12 @@ static int fill_rect_clear_rgb8888(int xa, int ya, int xb, int yb, const Vtx *co
  * During a wing pass (s_wing) it draws into that canvas, host-only, like raster_tri. */
 static int s_sprite_subpixel_noted;   /* fill_sprite's once-per-run note */
 
+/* Keep the half step and floor before converting the texel back to float. */
+static float sprite_sample(GeSpriteStep step, float edge, float start, float dir, int p) {
+    if (!step.step) return start + (float)p * dir;
+    return edge + (float)ge_line_floordiv((2 * p + 1) * step.step, INT64_C(1) << 33);
+}
+
 static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     if (vtx_nonfinite(p0, p1, NULL)) return;
     const int wing = s_wing != NULL;
@@ -6806,6 +6824,8 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
      * endpoint each is, and likewise v (ge_sprite_span, above). */
     float u_dir = (xb > xa) ? (u_right - u_left) / (float)(xb - xa) : 0.0f;
     float v_dir = (yb > ya) ? (v_bottom - v_top) / (float)(yb - ya) : 0.0f;
+    const GeSpriteStep us = ge_sprite_step(&ge, p0, p1, persp, xb-xa, yb-ya, u_left, u_right, v_top, v_bottom, 1);
+    const GeSpriteStep vs = ge_sprite_step(&ge, p0, p1, persp, xb-xa, yb-ya, u_left, u_right, v_top, v_bottom, 0);
     float u_start = u_left + 0.5f * u_dir;
     float v_start = v_top + 0.5f * v_dir;
     float rho2 = tex_footprint_rho2(u_dir, 0.0f, 0.0f, v_dir);
@@ -6821,7 +6841,8 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     who_init();
     if (s_who_x >= 0 && s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
         s_pixwho_n++;
-        const float who_u = u_start + (float)(s_who_x - xa) * u_dir, who_v = v_start + (float)(s_who_y - ya) * v_dir;
+        const float who_u = sprite_sample(us, u_left, u_start, u_dir, s_who_x - xa);
+        const float who_v = sprite_sample(vs, v_top, v_start, v_dir, s_who_y - ya);
         fprintf(stderr,
                 "PIXWHO f=%" PRIu32 " SPRITE persp=%d rect=(%d,%d)-(%d,%d) uv=(%.2f,%.2f) "
                 "tex=0x%08" PRIx32 " fmt=%" PRIu32 " size=%dx%d bufw=%" PRIu32 " filter=0x%08" PRIx32 " wrap=0x%08" PRIx32 " "
@@ -6843,10 +6864,10 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     int cxa = xa > cx0 ? xa : cx0, cxb = xb < cx1 + 1 ? xb : cx1 + 1;
     int cya = ya > cy0 ? ya : cy0, cyb = yb < cy1 + 1 ? yb : cy1 + 1;
     for (int y = cya; y < cyb; y++) {
-        float fv = v_start + (float)(y - ya) * v_dir;
+        float fv = sprite_sample(vs, v_top, v_start, v_dir, y - ya);
         s_sprite_shaded_px += cxb > cxa ? (uint64_t)(cxb - cxa) : 0u;
         for (int x = cxa; x < cxb; x++) {
-            float u = u_start + (float)(x - xa) * u_dir;
+            float u = sprite_sample(us, u_left, u_start, u_dir, x - xa);
             int r, g, b, a;
             if (!shade(turned ? fv : u, turned ? u : fv, rho2, spr_auto16, sq, fog, p1->r, p1->g, p1->b, p1->a, p1->highlight, &r, &g, &b, &a)) continue;
             put_px_rgba_tested(x, y, pz, use_z, r, g, b, a);
@@ -9286,7 +9307,7 @@ static void motion_tap_prim(const DrawPrimCtx *c, uint32_t list_addr, uint32_t c
     }
     if (ge.depth_clip) p.flags |= GE_MOTION_PRIM_DEPTH_CLIP;
     if (ge.cull_enable && !ge.clear) p.flags |= GE_MOTION_PRIM_CULL;
-    if (!ge.shade_gouraud || ge.clear) p.flags |= GE_MOTION_PRIM_FLAT;
+    if (!ge.shade_gouraud || (ge.clear && c->type == 6)) p.flags |= GE_MOTION_PRIM_FLAT;
     if (ge.fog_enable && !ge_env_nofog()) p.flags |= GE_MOTION_PRIM_FOG;
     for (int k = 0; k < 6; k++) p.viewport[k] = decode_float24(ge.viewport_raw[k]);
     p.offset[0] = (float)(ge.offsetx & 0xFFFF) / 16.0f;

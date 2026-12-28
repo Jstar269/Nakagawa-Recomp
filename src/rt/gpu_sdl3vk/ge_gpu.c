@@ -13,7 +13,7 @@
  * Architecture: ge.c keeps doing vertex decode + T&L + clipping + primitive acceptance
  * (the parts validated against PPSSPP), then hands SCREEN-SPACE primitives to this
  * backend through the GeGpuHooks seam. Primitives render on the GPU, except the states it
- * cannot draw exactly (gpu_state_unsupported_reason, clear-mode lines and points, textured ones
+ * cannot draw exactly (gpu_state_unsupported_reason, lines and points textured
  * with mip levels, lines textured from the framebuffer they draw): those go to
  * ge.c's software rasterizer, counted by reason (GEGPU_FALLBACK_*); blend modes fixed function
  * cannot express run in the fragment shader (see build_state). GE framebuffers are PERSISTENT GPU
@@ -99,8 +99,7 @@
  *  - Lines: a line runs ge.c draw_line_vtx's DDA here and draws its pixels as one-pixel
  *    quads (hook_line), a textured one at the texel each pixel samples in ge.c. A point is a
  *    one-pixel quad with ge.c's values (hook_point). Lines textured from
- *    the framebuffer they draw, textures with mip levels on a line or a point, and clear-mode lines
- *    and points fall back to ge.c.
+ *    the framebuffer they draw and mip-textured lines and points fall back to ge.c.
  *  - Render scale (default 1): SR_RESOLUTION_SCALE carries the player's Settings >
  *    Internal Render Resolution choice (1..4); SR_GPU_SCALE overrides it as an
  *    explicit diagnostic (sr_parse_render_scale in ge_gpu.h). Targets/depth/snapshot images are
@@ -2856,7 +2855,7 @@ static void pcache_close(int save) {
 /* ---- pipelines ------------------------------------------------------------------------ */
 
 static PipeKey pipe_clear_key(uint32_t clear_mode, uint32_t rgb_bits, int write_alpha) {
-    /* Bit 10 enables unconditional depth fill for both clear sprites and triangles. */
+    /* CLEAR bit 10 alone decides depth writes for every primitive (#3249). */
     const uint8_t depth = (clear_mode & 0x400u) != 0;
     return (PipeKey) {
         .ztest = depth, .zwrite = depth, .zfunc = VK_COMPARE_OP_ALWAYS,
@@ -12016,7 +12015,7 @@ static unsigned long long s_fallback_sw_prims[GEGPU_FALLBACK_REASONS];
 static unsigned long long s_ctest_sw_prims[GEGPU_CTEST_CAUSES];
 
 /* `forced` is the reason a primitive falls back whatever its fragment state (a textured line, a
- * clear-mode or mip-textured point, a colour test the GPU cannot match), or -1 for one that falls
+ * mip-textured point, a colour test the GPU cannot match), or -1 for one that falls
  * back only under an unsupported state. `counted` 0 leaves the primitive out of the
  * per-reason count: a T&L primitive declined here reaches hook_tri as triangles, and hook_tri counts
  * those it hands to ge.c (it may draw some on the GPU instead). The readback, if any, is counted
@@ -12846,9 +12845,8 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     ensure_room(3);
     uint64_t vertex_started = cpu_profile_now();
     uint32_t first = s_nverts;
-    /* flat shading: provoking vertex is the LAST one on the PSP; clear triangles always
-     * use C's color (raster_tri clear branch) */
-    int flat = !s_ge->shade_gouraud || s_ge->clear;
+    /* Flat shading takes the last vertex, including in clear mode (#3249). */
+    int flat = !s_ge->shade_gouraud;
     const GeVtx *ca = flat ? C : A;
     const GeVtx *cb = flat ? C : B;
     const int lod_box = (((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) != 0;
@@ -13155,6 +13153,13 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[by], &s_uv_box[by + 2]);
     }
     if (corners) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
+    /* Off a texel border, as the PSP steps (#6088). An image with more texels than the guest's texture (a pack's, a
+     * scaled copy) has finer borders of its own, which this would cross. */
+    if (s_scale == 1 && !glyph_bound && !(((uint32_t)b.pc.cfg[0] >> (8 + F_TSCALE_SHIFT)) & 7u)) {
+        const float du = ge_sprite_step(s_ge, p0, p1, persp, ixb-ixa, iyb-iya, ul, ur, vt, vbm, 1).bias;
+        const float dv = ge_sprite_step(s_ge, p0, p1, persp, ixb-ixa, iyb-iya, ul, ur, vt, vbm, 0).bias;
+        ua += du; ub += du; va += dv; vb += dv;
+    }
     put_sprite_vert(sx0, sy0, z, ua, va, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a, p1->highlight);
@@ -13218,14 +13223,14 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  * pixel's alpha with its coverage and samples the texel point ge.c gives it (ge_line_aa_alpha,
  * ge_line_aa_texel), magnified, whatever the vertices' coordinates.
  *
- * Three kinds stay on ge.c (line_forced, GEGPU_FALLBACK_LINE): a texture with mip levels, whose level
- * comes from ge.c's level of detail; a texture that overlaps the framebuffer the line draws
+ * Two kinds stay on ge.c (line_forced, GEGPU_FALLBACK_LINE): a texture with mip levels, whose level
+ * comes from ge.c's level of detail and a texture that overlaps the framebuffer the line draws
  * (line_tex_reads_own_fb), which ge.c samples in guest VRAM as the primitive's earlier lines left it
  * and, past the target's last row, as whatever VRAM holds there, where the GPU path samples a
- * snapshot of the target image; and a line in clear mode. The color test keeps none: the colour it
+ * snapshot of the target image. The color test keeps none: the colour it
  * sees, fog included, is ge.c's integer one.
  *
- * Outside clear mode a line whose state reads the destination opens a new batch when it lands on a
+ * A line whose state reads the destination opens a new batch when it lands on a
  * pixel an earlier line of its batch drew (dst_batch_place), as a point does. These claims are
  * parity with ge.c, not PSP measurements: the PSP's texture coordinate along a line is unmeasured. */
 
@@ -13518,7 +13523,7 @@ static int strip_pixels(const LineSeg *s, uint32_t *at) {
 /* Does the state use the line for something other than its picture? Then it keeps the PSP's pixels: a
  * line that masks colour (into the depth buffer or some channels only, or a blend that keeps the
  * destination), one that marks or tests a stencil or passes a colour key, and one that copies texels
- * out of VRAM. A clear-mode or antialiased line is ge.c's (line_forced). */
+ * out of VRAM. A clear-mode or antialiased line keeps them too. */
 static int line_state_exact(int textured) {
     const GeState *g = s_ge;
     if (g->clear || g->line_aa || (g->mask_rgb & 0x00FFFFFFu) || g->stencil_enable || color_test_active(g)) return 1;
@@ -13722,16 +13727,10 @@ static int line_tex_reads_own_fb(void) {
 #endif
 }
 
-/* Why a line stays on ge.c, or -1 when the GPU draws it as ge.c does: clear mode, mip levels, or a
- * texture that overlaps the line's own framebuffer. Each depends on the GE state alone, so the lines of
- * one primitive all take the same side. A line in clear mode stays on ge.c (#3249): ge.c draws it
- * with its depth, stencil, alpha and colour tests and its ordinary writes (draw_line_vtx has no clear
- * branch), where the GPU path's clear state is a sprite's (no tests, the CLEAR bits choosing what it
- * writes). Which of the two a PSP does is unmeasured, so the line keeps ge.c's picture until a PSP
- * cell decides. */
+/* Only mip levels and framebuffer feedback force a line onto ge.c. Clear samples no texture. */
 static int line_forced(void) {
     const GeState *g = s_ge;
-#if SR_GPU_LINE_MUTANT != 15
+#if SR_GPU_LINE_MUTANT == 15
     if (g->clear) return GEGPU_FALLBACK_LINE;
 #endif
     if (!g->tex_enable || g->clear || !g->tex_addr) return -1;
@@ -13862,7 +13861,7 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         n++;
     }
 #if SR_GPU_LINE_MUTANT != 7
-    if (!s_ge->clear) dst_batch_place(&b, s_at, nat);
+    dst_batch_place(&b, s_at, nat);
 #endif
     LineSeg seg, *chain;
     const int chain_closed = line_cells_join(&seg, &b, A, B, s_px, n, &chain);
@@ -13881,7 +13880,7 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         verts += 6u;
         i += len;
     }
-    if (!s_ge->clear) point_batch_note(&b);
+    point_batch_note(&b);
     seg.first = s_nverts - 6u;
     if (seg.kind != LINE_CHAIN_NONE) line_chain_note(&b, &seg, chain, chain_closed);
     cpu_profile_vertex_done(vertex_started, verts);
@@ -13916,7 +13915,7 @@ static float point_texel_axis(float u, int linear) {
  * marks the pixels of the open batch; s_point_open says which batch that is, and any other batch
  * last in the list (another primitive, a flush) opens a new one. Points and lines draw only on the
  * main canvas (the wing hooks record triangles and sprites), so the open batch is always in s_batch.
- * Lines outside clear mode follow the same rule by the pixels they draw (dst_batch_place): a line
+ * Lines follow the same rule by the pixels they draw (dst_batch_place): a line
  * never draws one pixel twice, and one that lands on a pixel an earlier line of the batch drew
  * opens the next batch. */
 static uint32_t s_point_stamp[FB_W * FB_H], s_point_stamp_now = 1u;
@@ -13977,12 +13976,8 @@ static void point_batch_note(const Batch *b) {
  * magnification filter at level 0, which psp.frag gets from a constant coordinate: the CPU divides
  * it by rw as ge.c does and places it with point_texel_axis, and batch_exact_texel has psp.frag
  * filter it and run the texture function in integers, as for a line. The color test keeps no point:
- * its colour, fog included, is ge.c's. Two kinds stay on ge.c
- * (GEGPU_FALLBACK_POINT): a point in clear mode, which ge.c draws with its tests and without
- * touching alpha (draw_point_vtx has no clear branch) where the GPU path's clear state is a
- * sprite's; and a textured point with mip levels, whose level comes from ge.c's level of detail,
- * which for a slope level reads the point's q. Everything else is the fragment stage of any
- * primitive, so a state the GPU path cannot draw falls back as for a sprite. */
+ * its colour, fog included, is ge.c's. A mip-textured point stays on ge.c for its level of
+ * detail, which for a slope level reads the point's q. Other unsupported states fall back as for a sprite. */
 static int hook_point(const GeVtx *A, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
@@ -13991,7 +13986,7 @@ static int hook_point(const GeVtx *A, int persp) {
     /* ge.c zrange_ok, checked after a declining hook: the point draws nothing on either side. */
     if (persp && ((int)A->z < (int)s_ge->minz || (int)A->z > (int)s_ge->maxz)) return cpu_profile_hook_leave(1);
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    const int forced = s_ge->clear || (textured && ge_tex_mip_active(s_ge)) ? GEGPU_FALLBACK_POINT : point_own_forced(A, persp);
+    const int forced = textured && ge_tex_mip_active(s_ge) ? GEGPU_FALLBACK_POINT : point_own_forced(A, persp);
     const int fb = fallback_hook_result(software_fallback_begin(forced));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
@@ -13999,7 +13994,7 @@ static int hook_point(const GeVtx *A, int persp) {
     if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
     const float x0 = truncf(A->x), y0 = truncf(A->y);   /* ge.c: (int)A->x, (int)A->y */
     const float z = A->z < 0.0f ? 0.0f : A->z > 65535.0f ? 65535.0f : (float)(uint16_t)A->z;
-    const int use_fog = persp && s_ge->fog_enable;
+    const int use_fog = persp && s_ge->fog_enable && !s_ge->clear;
     const float fog = ((float)(use_fog ? (int)(line_clamp01(A->fog) * 256.0f) : 256) + 0.5f) / 256.0f;
     float u = 0.0f, v = 0.0f;
     if (textured) {

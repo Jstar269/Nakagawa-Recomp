@@ -1704,6 +1704,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	done
 	$(GPU_COHERENCE_RUN) --scale 2 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 4 --case exact-modes
+	$(GPU_COHERENCE_RUN) --scale 2 --case primitives
+	$(GPU_COHERENCE_RUN) --scale 4 --case primitives
 	$(GPU_COHERENCE_RUN) --scale 2 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 4 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
@@ -2281,8 +2283,7 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 # sees only a texture that starts inside the framebuffer (fallback-reasons catches 9 and 10), 11 leaves
 # psp.frag's integer texel path off, so a line's filter is picked from derivatives that a line's pixels don't have, 12 calls exactly one texel
 # per pixel minified, 13 keeps the vertex alpha of an antialiased line, 14 samples an antialiased line at
-# its vertices' texture coordinates, and 15 draws a clear-mode line on the GPU
-# with the sprite clear state (#3249), so the lines case's clear-mode list takes no fallback. Each builds its
+# its vertices' texture coordinates, and 15 sends clear-mode lines back to ge.c (#3249). Each builds its
 # own binary and must fail with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the
 # target with status 77.
 gpu-line-mutants: shader-verify $(RT_GE_O)
@@ -2302,7 +2303,7 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 			12) kill="lines\]: tex-mixed-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			13) kill="lines\]: aa-5551: [1-9][0-9]* pixels differ from ge.c";; \
 			14) kill="lines\]: tex-aa-8888: [1-9][0-9]* pixels differ from ge.c";; \
-			15) kill="lines\]: clear-8888 list took the software fallback for 0 primitives";; \
+			15) kill="lines\]: clear-8888 list took the software fallback for 160 primitives";; \
 			*) kill="lines\]: tex-[a-z0-9-]*: [1-9][0-9]* pixels differ from ge.c";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_line_mutant$$m.exe; \

@@ -3681,7 +3681,7 @@ one strip instead (`line_strip` in `src/rt/gpu_sdl3vk/ge_gpu.c`). Section 11.3.1
   that meets one leaves out what its squares cover. Where a horizontal line meets a vertical one, both are the PSP's
   pixels, and its own rule can draw the corner's twice. A shorter step inside a curve is part of the curve's strip.
 - **Lines that keep the PSP's pixels.** By state, a line drawn for something other than its picture: a clear-mode line
-  and an antialiased one (both `ge.c`'s), one that writes no colour or only some channels (a depth-only line), a blend
+  and an antialiased one, one that writes no colour or only some channels (a depth-only line), a blend
   that keeps the destination, a stencil or colour test, a texture in VRAM (a copy of drawn pixels), and a texture with
   one linear and one nearest filter. By the line: one that draws at most one pixel and has nothing that goes on from it
   (a plotted pixel), one with an end more than 4096 pixels off, and one whose depth leaves 16 bits.

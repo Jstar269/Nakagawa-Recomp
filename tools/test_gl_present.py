@@ -722,7 +722,7 @@ static void draw(const GlVert *v, int n, int persp, int sprite) {
 }
 
 static int hook_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
-    const int flat = !ge_state_ptr()->shade_gouraud || ge_state_ptr()->clear;
+    const int flat = !ge_state_ptr()->shade_gouraud;
     if (lod_per_fragment(ge_state_ptr())) tri_lod_box(a, b, c, persp, ge_state_ptr()->scis_x1);
     /* A last: a flat varying is the last vertex's on GL, the first's on Vulkan, and v_vtxa is A. */
     GlVert v[3] = { vert(b, flat ? c : b), vert(c, c), vert(a, flat ? c : a) };

@@ -1922,6 +1922,7 @@ One console is one data point; see §11. Nothing here closes issue #70
     +x when it is longer in y or as long in both. That gives all 160 pictures and the 21 lines of earlier runs.
   - From (100.5, 100) to (140.5, 140) it draws (101, 100) to (140, 139), both ways round. In a strip no pixel is
     missing and none is drawn twice.
+  - Not drawn: a strip that joins a segment at 45 degrees to a flatter or steeper one.
 
   *Clear mode* (`cl-*`, #3249): a line, a point, a sprite and a triangle in 20 states all do the same.
   - No depth, stencil, alpha or colour test runs, and no stencil operation, blending, texture or logic operation.
