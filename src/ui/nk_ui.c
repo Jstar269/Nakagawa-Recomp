@@ -3032,12 +3032,8 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
         ui->frame_ok = false;
     }
     ui->transitioning = nk_ui_clay_transitioning(ui->clay) || ui->art_fading ||
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
-                        ui->toggle_sliding;
-    if (!ui->frame_ok) ui->final_count = 0u;   /* the player never sees this frame */
-=======
                         ui->toggle_sliding || ui->blending;
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
+    if (!ui->frame_ok) ui->final_count = 0u;   /* the player never sees this frame */
     /* A picture not drawn this frame starts afresh when it comes back. */
     {
         size_t kept = 0u;

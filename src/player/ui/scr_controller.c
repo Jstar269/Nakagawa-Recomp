@@ -446,9 +446,10 @@ typedef struct {
 /* The row of buttons under the cards, from left to right. The second stick's button and Back sit at
    its right end, under the stick card, so Down from Calibrate reaches one of them rather than a
    binding in the grid; Left and Right stay in the row. A page at a larger text size is full to its
-   last line, so the row can't become two. The page of a game's own mapping has the most buttons;
-   where they don't fit, the menus' button gives way (`menus` false): it is part of no mapping and
-   stands on the global mapping's page, which the button beside it opens. */
+   last line, so the row can't become two, except on a small screen, whose page scrolls
+   (controller_actions_two_rows). The page of a game's own mapping has the most buttons; where they
+   don't fit, the menus' button gives way (`menus` false): it is part of no mapping and stands on
+   the global mapping's page, which the button beside it opens. */
 static size_t controller_action_list(const PlayerUiControllerModel *model, bool menus,
                                      ControllerAction list[PAD_ACTIONS_MAX]) {
     size_t count = 0u;
@@ -502,16 +503,24 @@ static size_t controller_action_list(const PlayerUiControllerModel *model, bool 
     return count;
 }
 
-/* What the row takes with every word whole; the spacer between its two groups has a gap on both
-   of its sides. */
+/* A small screen with larger text has the buttons of the row's right end in a row of their own. */
+static bool controller_actions_two_rows(NkUi *ui) {
+    return nk_ui_bar_status(ui)->compact && nk_ui_text_scale(ui) > 1.0f;
+}
+
+/* What the row takes with every word whole, the wider one of two; the spacer between its two
+   groups has a gap on both of its sides. */
 static float controller_actions_width(NkUi *ui, const PlayerUiControllerModel *model, bool menus) {
     ControllerAction list[PAD_ACTIONS_MAX];
     const size_t count = controller_action_list(model, menus, list);
-    float width = NK_UI_SPACE_3;
+    const bool two = controller_actions_two_rows(ui);
+    float rows[2] = {0.0f, 0.0f};
     for (size_t i = 0u; i < count; ++i) {
-        width += nk_ui_button_width(ui, list[i].label, NK_UI_BUTTON_ROW) + (i > 0u ? NK_UI_SPACE_3 : 0.0f);
+        float *row = &rows[two && list[i].end ? 1 : 0];
+        *row += nk_ui_button_width(ui, list[i].label, NK_UI_BUTTON_ROW) + (*row > 0.0f ? NK_UI_SPACE_3 : 0.0f);
     }
-    return width;
+    if (two) return rows[0] > rows[1] ? rows[0] : rows[1];
+    return rows[0] + NK_UI_SPACE_3;
 }
 
 /* `room`: the row's width. A row that is full to its end stands closer together. */
@@ -519,12 +528,18 @@ static void controller_actions(NkUi *ui, const PlayerUiControllerModel *model, b
                                float room, PlayerUiAction *result) {
     ControllerAction list[PAD_ACTIONS_MAX];
     const size_t count = controller_action_list(model, menus, list);
-    bool ended = controller_actions_width(ui, model, menus) > room; /* no spacer */
+    const bool two = controller_actions_two_rows(ui);
+    const bool full = controller_actions_width(ui, model, menus) > room;
+    bool ended = full && !two; /* no spacer */
     NkUiLayout layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
-                                    ended ? NK_UI_SPACE_2 : NK_UI_SPACE_3);
+                                    full ? NK_UI_SPACE_2 : NK_UI_SPACE_3);
     if (nk_ui_begin_container(ui, PAD_ID_ACTIONS, &layout, NULL)) {
         for (size_t i = 0u; i < count; ++i) {
-            if (list[i].end && !ended) {
+            if (list[i].end && !ended && two) {
+                ended = true;
+                nk_ui_end_container(ui);
+                if (!nk_ui_begin_container(ui, PAD_ID_SPACER, &layout, NULL)) return;
+            } else if (list[i].end && !ended) {
                 nk_ui_spacer(ui, PAD_ID_SPACER, sizing_grow(), sizing_fixed(1.0f));
                 ended = true;
             }
@@ -775,67 +790,7 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
         }
         nk_ui_end_container(ui);
     }
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
     controller_actions(ui, model, !columns->menus_give_way, column, result);
-=======
-    /* The second stick's button and Back sit at the right end, under the stick card, so Down from
-       Calibrate reaches one of them rather than a binding in the grid; Left and Right stay in the row. */
-    layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
-    if (nk_ui_begin_container(ui, PAD_ID_ACTIONS, &layout, NULL)) {
-        if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_RESET, NK_UI_STR(CONTROLLER_RESET_TO_DEFAULTS),
-                         NK_UI_BUTTON_ROW)) {
-            *result = controller_op(PLAYER_UI_CONTROLLER_RESET, 0u);
-        }
-        /* For the controller, the button that selects in the launcher and the in-game menu
-           (#2576). It is no part of a mapping, so its words name the menus. */
-        if (!model->keyboard &&
-            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_CONFIRM,
-                         model->confirm_east ? NK_UI_STR(CONTROLLER_MENU_SELECT_RIGHT)
-                                             : NK_UI_STR(CONTROLLER_MENU_SELECT_BOTTOM),
-                         NK_UI_BUTTON_ROW)) {
-            *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM, 0u);
-        }
-        /* Global or this game's own, offered only with a game selected (#520). */
-        if (model->offer_scope &&
-            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SCOPE,
-                         model->scope_title ? NK_UI_STR(CONTROLLER_USE_THE_GLOBAL_MAPPING)
-                                            : NK_UI_STR(CONTROLLER_USE_THIS_GAMES_OWN_MAPPING),
-                         NK_UI_BUTTON_ROW)) {
-            *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_SCOPE, 0u);
-        }
-        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_RESET);
-        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_CONFIRM);
-        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_SCOPE);
-        if (nk_ui_bar_status(ui)->compact && nk_ui_text_scale(ui) > 1.0f) {
-            nk_ui_end_container(ui);
-            if (!nk_ui_begin_container(ui, PAD_ID_SPACER, &layout, NULL)) {
-                nk_ui_end_container(ui);
-                return;
-            }
-        } else {
-            nk_ui_spacer(ui, PAD_ID_SPACER, sizing_grow(), sizing_fixed(1.0f));
-        }
-        /* Mouse aiming (#1791) is the keyboard and mouse's: under the stick card, whose stick
-           it moves, its button says whether it is on and opens its settings. The card itself
-           has no room for it at the largest text size. */
-        if (model->keyboard &&
-            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_AIM_OPEN,
-                         safe_text(model->aim, NK_UI_STR(CONTROLLER_AIM_OFF_LABEL)), NK_UI_BUTTON_ROW)) {
-            *result = controller_op(PLAYER_UI_CONTROLLER_AIM_OPEN, 0u);
-        }
-        /* The second stick's buttons (#1791) are the controller's, in the same place. */
-        if (!model->keyboard &&
-            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SECOND_OPEN,
-                         safe_text(model->second_stick, NK_UI_STR(CONTROLLER_SECOND_STICK_OFF_LABEL)),
-                         NK_UI_BUTTON_ROW)) {
-            *result = controller_op(PLAYER_UI_CONTROLLER_SECOND_OPEN, 0u);
-        }
-        if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_BACK, NK_UI_STR(CONTROLLER_BACK), NK_UI_BUTTON_ROW)) {
-            *result = controller_op(PLAYER_UI_CONTROLLER_BACK, 0u);
-        }
-        nk_ui_end_container(ui);
-    }
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
     nk_ui_end_container(ui);
 }
 

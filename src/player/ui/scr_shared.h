@@ -239,14 +239,10 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
                             float width, const WizardColumn *column);
 bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                        const char *sentence, bool on, float width, const WizardColumn *column);
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
 /* A switch that changes network access without another question. The press that permits a
    connection waits a moment (NK_UI_BUTTON_FINAL). */
 bool scr_wizard_online_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                               const char *sentence, bool on, bool turn_on_connects, float width,
                               const WizardColumn *column);
-WizardColumn scr_online_developer_column(NkUi *ui, bool developer, float width);
-=======
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
 
 #endif /* NK_PLAYER_UI_SCR_SHARED_H */

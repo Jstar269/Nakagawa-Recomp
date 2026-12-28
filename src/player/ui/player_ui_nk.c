@@ -1244,7 +1244,6 @@ static PlayerUiNoteKind player_ui_note_kind(PlayerNoteKind kind) {
     }
 }
 
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
 static const char *player_ui_font_message(const PlayerApp *app, PlayerUiNoteKind *kind) {
     if (!app->wizard.font_message[0] && app->wizard.font_manifest_message) {
         *kind = PLAYER_UI_NOTE_ERROR;
@@ -1254,10 +1253,7 @@ static const char *player_ui_font_message(const PlayerApp *app, PlayerUiNoteKind
     return app->wizard.font_message;
 }
 
-/* The PSP font lines the wizard's fonts step and Settings > PSP fonts list:
-=======
 /* The PSP font lines in Settings > PSP fonts:
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
    Japanese, each Latin index, then Korean, up to `cap` lines. */
 static size_t player_ui_font_lines(const PlayerApp *app, const char **lines, size_t cap) {
     size_t count = 0u;
@@ -1305,12 +1301,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     PlayerUiWizardModel model;
     char size[48];
     memset(&model, 0, sizeof(model));
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
     model.host = player_ui_host();
-    model.form = nk_platform_device_form();
-=======
-    model.host = nk_platform_host_kind();
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
     model.build_unavailable = !title_page_can_build_here(model.host);
     model.step = (int)app->wizard.step;
     model.omitted = wizard_omitted(app);
@@ -1319,11 +1310,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     model.logical_height = scale.logical_h;
     model.disc_id = game->disc_id;
     model.title_name = game->title_name;
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
-    model.developer_mode = app->settings.developer_mode;
     model.import_line = player_ui_import_line(app);
-=======
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
     switch (app->wizard.step) {
         case WIZARD_STEP_LOOK: {
             int i = player_app_find_added_game(app, game);
@@ -1408,42 +1395,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
                 player_ui_check_row(&model.checks[model.check_count++], theme, check);
             }
             break;
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
-        case WIZARD_STEP_SYSTEM_FONTS:
-            if (app->wizard.font_slot_detail[0][0] == '\0') player_app_refresh_font_status(app);
-            snprintf(player->wizard_resolution, sizeof(player->wizard_resolution),
-                     NK_UI_STR(ADAPTER_DISC_RESOLUTION),
-                     player_ui_resolution_word(player_settings_enhanced_render_scale(&app->settings)));
-            snprintf(player->wizard_controller, sizeof(player->wizard_controller),
-                     NK_UI_STR(ADAPTER_DISC_CONTROLLER),
-                     player_ui_controller_label(&app->settings));
-            model.resolution_line = player->wizard_resolution;
-            model.controller_line = player->wizard_controller;
-            model.font_line_count = player_ui_font_lines(
-                app, model.font_lines, sizeof(model.font_lines) / sizeof(model.font_lines[0]));
-            model.font_message = player_ui_font_message(app, &model.font_message_kind);
-            model.font_summary = app->wizard.font_summary;
-            model.font_imports_present = app->wizard.font_imports_present;
-            model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
-            break;
-        case WIZARD_STEP_READY_LAUNCH: {
-            PlayerPlayResolved play;
-            player_play_resolve(&app->settings, game->disc_id, &play);
-            model.runtime_ready = game->is_prepared;
-            snprintf(player->wizard_summary, sizeof(player->wizard_summary),
-                     NK_UI_STR(ADAPTER_DISC_SUMMARY),
-                     player_ui_resolution_word(play.on ? play.render_scale : 1),
-                     app->settings.fullscreen ? NK_UI_STR(ADAPTER_FULLSCREEN) : NK_UI_STR(ADAPTER_WINDOWED),
-                     app->settings.master_volume, game->is_prepared
-                         ? NK_UI_STR(ADAPTER_PACKAGE_READY) : NK_UI_STR(ADAPTER_PACKAGE_NOT_BUILT));
-            model.summary_line = player->wizard_summary;
-            break;
-        }
-        case WIZARD_STEP_WELCOME:
-        default:
-=======
         case WIZARD_STEP_UPDATES:
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
             break;
     }
     return player_ui_screen_wizard(player->ui, &model);
@@ -8048,10 +8000,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (player->job_screen && !app->asking_cancel &&
         player_ui_flow_screen(app) != player->job_screen)
         nk_ui_drop_input(player->ui);
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
     const double refresh_hz = player_ui_display_refresh_hz(window);
     nk_ui_set_frame_period(player->ui, refresh_hz > 0.0 ? 1.0 / refresh_hz : 0.0);
-=======
     PlayerOpening *opening = &player->opening;
     bool leaving_intro = opening->page == PLAYER_OPEN_START || opening->page == PLAYER_OPEN_WELCOME;
     int destination = app->active_view == VIEW_SETUP_WIZARD ? PLAYER_OPEN_SETUP + (int)app->wizard.step :
@@ -8059,7 +8009,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             ? PLAYER_OPEN_LIBRARY : PLAYER_OPEN_OTHER;
     player_ui_opening_frame(opening, player->ui, scale, now_s, player_app_reduce_motion(app), destination);
     bool intro = opening->page == PLAYER_OPEN_START || opening->page == PLAYER_OPEN_WELCOME;
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
     nk_ui_begin(player->ui, now_s);
     if (player->online_start_back) {
         player->online_start_back = false;

@@ -1311,7 +1311,6 @@ class FinalButtonSourceTests(unittest.TestCase):
         ("scr_settings.c", "PLAYER_UI_ID_SETTINGS_REMOVE_FONTS"): ASKS,
         ("scr_title.c", "PLAYER_UI_ID_TITLE_REMOVE"): ASKS,
         ("scr_wizard.c", "PLAYER_UI_ID_WIZARD_CANCEL"): AGAIN,
-        ("scr_wizard.c", "PLAYER_UI_ID_WIZARD_REMOVE_FONTS"): ASKS,
     }
 
     @staticmethod
@@ -5073,13 +5072,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(trail[-3:], [button, cancel, button], trail)
             with self.subTest(size=pct, answer="Remove fonts"):
                 gone = self.next_ui_run(
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
                     view, (*ask, "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=200"),
-                    imported_font=True)
-=======
-                    view, (*ask, "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=200"),
                     imported_font=True, settings={"text_size": pct})
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
                 self.assertNotIn(font, gone["data_folder_files"], gone["stdout"])
                 self.assertIn(confirm, self.focus_trail(gone))
                 self.assertEqual({page for page, _ in self.screens(gone)}, {shown})

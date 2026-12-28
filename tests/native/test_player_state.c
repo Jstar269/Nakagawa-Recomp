@@ -5094,7 +5094,8 @@ static void test_play_online_starts_the_original_game(void) {
     /* That launch, and only its own copies. */
     assert(player_app_take_launch_request(app, false) == 0);
     assert(player_app_launch_begin(app, 0, work));
-    assert(!work->game.enhancement_package_id[0] && !player_game_has_timing_package(&work->game));
+    assert(!work->game.enhancement_package_id[0] && !player_game_has_timing_package(&work->game) &&
+           !work->timing_enabled);
     assert(!work->settings.cheats && !work->cheats_session && !work->cheats_file[0]);
     player_play_resolve(&work->settings, game->disc_id, &play);
     assert(play.on && play.mode == PLAYER_PLAY_ENHANCED && !play.logic_60 &&
@@ -16548,6 +16549,25 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
     player_app_prereq_cancel(app);
     assert(!queue->active && app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+    /* A queue's download goes on behind a card. One that ends there, done or canceled, leaves the
+       card open, and its Back leads to the setup that waited. */
+    player_app_start_setup_wizard(app);
+    app->inspecting_game = app->games[0];
+    player_app_wizard_added(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+    for (int canceled = 0; canceled < 2; ++canceled) {
+        app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+        app->wizard.waiting_tools = true;
+        player_app_set_error(app, "CARD_FIXTURE", "Fixture", "Fixture", "Back to library",
+                             VIEW_LIBRARY);
+        if (canceled) player_app_prereq_finish_cancel(app);
+        else player_app_prereq_complete(app);
+        assert(app->active_view == VIEW_ERROR && !app->wizard.waiting_tools);
+        assert(strcmp(app->last_error.recovery_action_label, "Back") == 0);
+        player_app_error_back(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+        assert(queue->active == !canceled && app->prerequisites.resume_build_pending == !canceled);
+    }
     assert(player_app_build_queue_add(app, 0));
     player_app_build_queue_pause(app);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -47000,6 +47020,15 @@ static void test_player_update_question(void) {
         *blockers[i] = false;
         assert(player_app_update_question_visible(app));
     }
+    /* Go offline (#4959) keeps it down here and in the setup, which has a step for it (#6152). */
+    for (int offline = 1; offline >= 0; offline--) {
+        nk_offline_force_for_test(offline != 0);
+        app->active_view = VIEW_LIBRARY;
+        assert(player_app_update_question_visible(app) == (offline == 0));
+        player_app_start_setup_wizard(app);
+        assert(app->wizard.updates == (offline == 0));
+    }
+    app->active_view = VIEW_LIBRARY;
 
     player_app_update_question_answer(app, false);
     assert(!player_app_update_question_visible(app) && !app->settings.check_updates_at_start);
@@ -51129,7 +51158,7 @@ static void test_disc_copy_line_and_place(void) {
        a question or a running setup. */
     app->active_view = VIEW_LIBRARY;
     const unsigned flow = app->content_flow_serial;
-#define PLACE() player_app_content_import_place(app, VIEW_LIBRARY, WIZARD_STEP_WELCOME, flow)
+#define PLACE() player_app_content_import_place(app, VIEW_LIBRARY, WIZARD_STEP_SELECT_GAME, flow)
     assert(PLACE() == PLAYER_IMPORT_OPENS);
     player_app_set_view(app, VIEW_SETTINGS);
     assert(PLACE() == PLAYER_IMPORT_WAITS && player_app_card_may_open(app));
@@ -51156,7 +51185,7 @@ static void test_disc_copy_line_and_place(void) {
     assert(player_app_failure_may_open(app));
     for (size_t i = 0; i < sizeof(cards) / sizeof(cards[0]); ++i) {
         player_app_set_view(app, cards[i]);
-        assert(player_app_content_import_place(app, cards[i], WIZARD_STEP_WELCOME,
+        assert(player_app_content_import_place(app, cards[i], WIZARD_STEP_SELECT_GAME,
                                                app->content_flow_serial) == PLAYER_IMPORT_OPENS);
         assert(!player_app_failure_may_open(app));
     }
@@ -58053,18 +58082,18 @@ static int run_player_state_test(int argc, char **argv) {
         assert(wiz->game_count == 1);
         assert(player_app_find_game_by_disc_id(wiz, "UCUS98701") == 0);
         assert(wiz->games[0].extracted_asset_count == 4);
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
-        assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
-        /* The setup wizard's own copy ends on the library; a copy that Add to library on the
-           disc card started opens the game's page (#4917). */
-        assert(!wiz->open_added_title);
+        assert(wiz->active_view == VIEW_SETUP_WIZARD);
+        /* The setup's own copy goes on in the setup; a copy that Add to library on the disc card
+           started opens the game's page (#4917). */
+        assert(wiz->wizard.setup_copy && !wiz->open_added_title);
+        wiz->wizard.setup_copy = false;
         wiz->wizard.from_disc_card = true;
-        assert(player_app_register_staged_game(wiz) && wiz->game_count == 1);
+        assert(player_app_register_staged_game(wiz, PLAYER_STAGE_TITLE_STAGED) && wiz->game_count == 1);
         assert(wiz->open_added_title && strcmp(wiz->added_title.disc_id, "UCUS98701") == 0);
         assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
-=======
-        assert(wiz->active_view == VIEW_SETUP_WIZARD);
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
+        wiz->open_added_title = wiz->wizard.from_disc_card = false;
+        wiz->wizard.setup_copy = true;
+        wiz->active_view = VIEW_SETUP_WIZARD;
         static NkLibrary persisted;  /* too large for the stack (NK_MAX_GAMES) */
         assert(nk_library_load(&persisted, staged_library_path) == NK_OK);
         const NkGameEntry *persisted_game = nk_library_find_by_disc_id(&persisted, "UCUS98701");

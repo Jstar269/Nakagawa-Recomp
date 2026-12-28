@@ -996,10 +996,6 @@ public class LauncherActivity extends SDLActivity {
         });
     }
 
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
-    /** Called by player_host_ask_local_network on SDL's thread when Local play, or Online play
-     *  with a server on the home network, is turned on. */
-=======
     private void askBuildNotifications() {
         if (mBuildRunning && sCurrent == this) ask(NOTIFICATIONS);
     }
@@ -1010,8 +1006,8 @@ public class LauncherActivity extends SDLActivity {
         return true;
     }
 
-    /** Called by player_host_ask_local_network on SDL's thread when Local play is turned on. */
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
+    /** Called by player_host_ask_local_network on SDL's thread when Local play, or Online play
+     *  with a server on the home network, is turned on. */
     private void askLocalNetwork() {
         runOnUiThread(() -> ask(LOCAL_NETWORK));
     }

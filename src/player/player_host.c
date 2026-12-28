@@ -476,7 +476,6 @@ static jmethodID player_host_launcher_method(JNIEnv *env, jint capacity, const c
 }
 #endif
 
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
 #if defined(__ANDROID__)
 static jbyteArray player_host_bytes(JNIEnv *env, const char *text) {
     const jsize length = (jsize)strlen(text);
@@ -535,10 +534,7 @@ bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *
 #endif
 }
 
-void player_host_build_state(bool running, const char *title, int percent, int process_id) {
-=======
 void player_host_build_state(bool running, const char *title, int percent, int process_id, bool setup) {
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
 #if defined(__ANDROID__)
     /* The title goes as UTF-8 bytes: a disc's title need not be valid modified UTF-8, which
        NewStringUTF requires. */

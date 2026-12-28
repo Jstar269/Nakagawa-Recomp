@@ -419,18 +419,15 @@ enum {
     /* A list to read, no button: one focus stop that up and down scroll through and leave at
        its ends (NK_UI_FOCUS_READS). Never the default focus. For nk_ui_register_button. */
     NK_UI_BUTTON_READS = 1u << 11,
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
     /* What it does can't be undone, moves all the user's data away or lets Nakagawa connect to the
        internet with no further question. A press counts only when it began once the button had been
        on the screen for NK_UI_FINAL_WAIT_S, whatever it came from: the second click of a
        double click on the button that opened the question can land here. An earlier press does
        nothing, and neither does one held from before. Each button has its own second, also one
        that takes another's place on the same page. */
-    NK_UI_BUTTON_FINAL = 1u << 12
-=======
+    NK_UI_BUTTON_FINAL = 1u << 12,
     /* A choice of the welcome page: larger, with a fill of its own over the moving waves. */
-    NK_UI_BUTTON_WELCOME = 1u << 12
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
+    NK_UI_BUTTON_WELCOME = 1u << 13
 };
 #define NK_UI_FINAL_WAIT_S 1.0
 

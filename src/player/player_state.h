@@ -5818,7 +5818,6 @@ bool player_app_take_local_network_ask(PlayerApp *app);
 /* The sentence Local play's row shows while it is on and the host refuses its network
    (local_network_refused), else NULL. */
 const char *player_app_local_play_blocked_text(const PlayerApp *app);
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
 /* The same for Online play, while it is on with a server on the home network, else NULL. */
 const char *player_app_online_play_blocked_text(const PlayerApp *app);
 /* Asks the system whether this device still has the address Local play hosts at. It reads the
@@ -5827,10 +5826,6 @@ void player_app_check_local_play_address(PlayerApp *app);
 /* The sentence shown while that address is gone, for Local play's row in Settings or for a game's
    page, else NULL. */
 const char *player_app_local_play_address_gone_text(const PlayerApp *app, bool settings_row);
-/* The wizard's options step: skipping keeps both switches off. */
-void player_app_wizard_skip_options(PlayerApp *app);
-=======
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
 
 /* Developer log. Adding is cheap and always on; the panel shows it only with
    developer mode. */

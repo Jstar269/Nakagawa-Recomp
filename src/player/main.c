@@ -2743,11 +2743,9 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
         case PLAYER_UI_WIZARD_OPEN_INPUT_FOLDER:
             player_ui_open_inspected_input_folder(app);
             break;
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
         case PLAYER_UI_WIZARD_CHOOSE_FILES:
             (void)player_app_input_files_ask(app, -1);
             break;
-=======
         case PLAYER_UI_WIZARD_TEXT:
             player_app_cycle_text_size(app);
             break;
@@ -2769,7 +2767,6 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             player_app_wizard_next(app);
             break;
         case PLAYER_UI_WIZARD_SKIP_BUILD:
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
         case PLAYER_UI_WIZARD_NEXT:
             if (app->wizard.step == WIZARD_STEP_INSPECT_VERIFY && !app->wizard.is_extracting &&
                 !app->wizard.extraction_complete) {
@@ -2796,31 +2793,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             app->request_file_picker = true;
             break;
         case PLAYER_UI_WIZARD_ADD_EXPERIMENTAL:
-<<<<<<< 7399b64916fec26646b7df15afffe8085e568b61
-            if (player_app_add_game(app, &app->inspecting_game)) {
-                player_app_show_added_game(app);
-            } else {
-                player_app_set_library_write_error(app);
-            }
-            break;
-        case PLAYER_UI_WIZARD_ACCEPT_FONTS:
-            app->wizard.font_confirmed = true;
-            player_app_wizard_next(app);
-            break;
-        case PLAYER_UI_WIZARD_CYCLE_RESOLUTION:
-            player_app_cycle_resolution_scale(app, 1);
-            break;
-        case PLAYER_UI_WIZARD_IMPORT_FONTS:
-            app->request_font_folder_picker = true;
-            break;
-        case PLAYER_UI_WIZARD_REMOVE_FONTS:
-            player_app_ask_remove_fonts(app);
-            break;
-        case PLAYER_UI_WIZARD_PSP_FONTS:
-            player_app_fonts_import_from_psp(app);
-=======
             player_app_wizard_add_experimental(app);
->>>>>>> 1dfa9114d3c6ce1d81b8c48975d3d4e7ddfa2d05
             break;
         case PLAYER_UI_WIZARD_FINISH: {
             int index = player_app_find_added_game(app, &app->inspecting_game);
