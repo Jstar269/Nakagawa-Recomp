@@ -2059,7 +2059,7 @@ _NATIVE_SERIAL_GATES = {
     **dict.fromkeys(_SANITIZER_PROOFS.values(),
                     "run: python -m unittest -v tools.test_native_core_build.SanitizerLivenessTests"),
     "Build and run the vendored FFmpeg H.264 media selftest":
-        'make CC=gcc H264_FFMPEG=1 BUILD_ROOT="$RUNNER_TEMP/ffmpeg-h264-build" psmf-media-selftest',
+        'run: make CC=gcc H264_FFMPEG=1 BUILD_ROOT="$RUNNER_TEMP/ffmpeg-h264-build" psmf-media-selftest',
     "Run import-coverage and fake-success audit gate": "run: python tools/import_audit_gate.py",
     "Run provenance record and disposition gap check": "run: python tools/provenance_record_gap.py --check",
     "Compile host-neutral runtime objects on Linux":
@@ -2282,19 +2282,21 @@ class NativeToolsPartitionTests(unittest.TestCase):
         used = {("gcc", found) for path in makefiles
                 for found in flags.findall(_uncommented(path.read_text(encoding="utf-8")))}
         for name in self.names:
-            if _NATIVE_SERIAL_GATES.get(name, "").endswith(" fuzz-parsers"):
-                # A later make assignment could override either set of flags.
-                self.assertEqual(next(line.strip() for line in _required(self.steps[name], name)
-                                      if line.strip().startswith("run:")), _NATIVE_SERIAL_GATES[name])
             script = _uncommented("\n".join(_required(self.steps[name], name)))
+            command = _NATIVE_SERIAL_GATES.get(name, "")
+            if command.endswith((" fuzz-parsers", " native-core-tests", " psmf-media-selftest")):
+                self.assertEqual(_inline_runs(script), [command], name)
             script = re.sub(" +", " ", script.replace("\\\n", " "))
             for variable, value in re.findall(r'(\w+)="(-fsanitize=[^"]+)"$', script, re.M):
+                self.assertEqual(script.count(f"{variable}="), 1, name)
                 script = script.replace(f"${variable} ", f"{value} ").replace(f'{variable}="{value}"', "")
-            for line in script.splitlines():
+            lines = script.splitlines()
+            for index, line in enumerate(lines):
                 output = re.search(r" -o build/(\S+)", line)
                 if output and (name, output[1]) in expected:
                     actual = " ".join(re.findall(r"-f(?:no-)?sanitize\S*", line))
                     self.assertEqual((line.split()[0], actual), expected.pop((name, output[1])), name)
+                    self.assertEqual(lines[index + 1].strip(), f"./build/{output[1]}", name)
                 if found := flags.findall(line):
                     self.assertIn(self.part_of(name), _SANITIZER_PROOFS, f"{name}: its part proves no sanitizer")
                     compilers = re.findall(r"(?<![\w./-])(gcc|g\+\+|clang)(?= )", line)
@@ -2313,6 +2315,10 @@ class NativeToolsPartitionTests(unittest.TestCase):
 
     def test_the_corpus_smoke_needs_a_pass_line_for_both_samples(self) -> None:
         """#2144: a smoke that could not run, or a sample the corpus records as a known failure, is no pass."""
+        corpus = json.loads((ROOT / "tests/fixtures/homebrew_corpus/corpus.json").read_text(encoding="utf-8"))
+        checks = {program["id"]: program["smoke_checks"] for program in corpus["programs"]}
+        self.assertIn("scripted_input", checks["controller-basic"])
+        self.assertIn("audio_output", checks["audio-polyphonic"])
         step = _required(self.steps[_CORPUS_SMOKE_STEP], "missing the corpus smoke")
         self.assertEqual(self.part_of(_CORPUS_SMOKE_STEP), "routes")
         self.assertIn("          SDL_VIDEODRIVER: x11", step)
@@ -4422,6 +4428,12 @@ def _ci_step_with(block: list[str], needle: str) -> list[str] | None:
     return None
 
 
+def _inline_runs(text: str) -> list[str]:
+    """YAML folds deeper lines into a plain run value, including a later Make override."""
+    folded = re.sub(r"\n(?: *\n)* {9,}", " ", text)
+    return re.findall(r"^        (run: .+)$", folded, re.M)
+
+
 def _folded_run(step: list[str]) -> str:
     """A step's shell text with line continuations folded into single spaces."""
     folded = re.sub(r"\\\s*\n\s*", " ", "\n".join(step))
@@ -4671,6 +4683,10 @@ class CoverageWiringTests(unittest.TestCase):
         native = self.blocks["native_tools"]
         measured = _uncommented("\n".join("\n".join(_ci_step(self.blocks[self.C_JOB], name) or [])
                                           for name in self._measure_steps()))
+        # These recipes use sanitizers too. A command-line override wins over the Makefile.
+        for command in ("make CC=gcc native-core-tests",
+                        "make CC=gcc H264_FFMPEG=1 BUILD_ROOT=build/ffmpeg-h264 psmf-media-selftest"):
+            self.assertIn(f"run: {command}", _inline_runs(measured))
         for step, targets in self.C_MEASURED_BY_MAKE.items():
             gate = _uncommented("\n".join(_ci_step(native, step) or []))
             for target in targets:
@@ -6558,6 +6574,12 @@ class CmakePinTests(unittest.TestCase):
         "static_analysis": "List how the project's own C sources are compiled",
     }
 
+    def test_docs_name_the_manual_parts_of_a_pin_update(self) -> None:
+        section = _markdown_section((ROOT / "docs/CI.md").read_text(encoding="utf-8"), "### The pinned CMake")
+        for path in ("assets/pypi_tool_metadata_*.json", "assets/third_party_components.json",
+                     "tools/test_sbom.py", "tools/test_sbom_fail_closed.py"):
+            self.assertIn(path, section)
+
     def test_dependabot_watches_the_cmake_pin(self) -> None:
         """Dependabot reads requirement files one folder below its directory: with "/" its own commits in pull
         requests 1181, 1833 and 3516 changed tools/requirements-lock.txt. A second entry for /tools would only
@@ -7027,7 +7049,7 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
                 step = _ci_step(self.block, name)
                 self.assertIsNotNone(step)
                 assert step is not None
-                self.assertIn(command, "\n".join(step))
+                self.assertEqual(_inline_runs("\n".join(step)), [command])
 
     def test_is_not_required_and_never_reports_a_failure_green(self) -> None:
         # Until it is promoted, ci_required neither needs nor reads it.
@@ -7044,6 +7066,7 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
         section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
                                     "### GCC 16 canary")
         for fact in ("`linux_gcc16`", "--repo=fedora", "`gcc-16.2.1-2.fc45.1`", "`--init`", "`SR_SOURCE_COMMIT`",
+                     "The nightly run checks the default branch",
                      "system `safe.directory`", "Not required",
                      "no `continue-on-error`", "steps locally against the new digest", "from any event",
                      "conclusion, with none failed by the container", "libavutil/mem.c:272"):
@@ -7126,7 +7149,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
             ("Run the headless display smoke on arm64", "run: make -j2 CC=gcc display-smoke-run"),
         ):
             with self.subTest(step=name):
-                self.assertIn(command, self._step_text(name))
+                self.assertEqual(_inline_runs(self._step_text(name)), [command])
 
     def test_the_core_suite_runs_the_asm_coroutine_switch_on_posix(self) -> None:
         # The reason for an arm64 runner: the core suite reaches sr_coro.c's AArch64 switch.
@@ -7352,6 +7375,7 @@ class StaticAnalysisWiringTests(unittest.TestCase):
                 self.assertEqual("static analysis" in runs, event == "Manual")
                 self.assertEqual("static analysis" in skips, event != "Manual")
                 self.assertEqual("two linux canaries" in runs, event != "Merge-queue")
+                self.assertEqual("two linux canaries" in skips, event == "Merge-queue")
         for path, prefix in (("CONTRIBUTING.md", "| Linux GCC 16 canary"), ("docs/PLATFORMS.md", "| Exists | Linux arm64")):
             with self.subTest(doc=path):
                 row, = (line for line in (ROOT / path).read_text(encoding="utf-8").splitlines() if line.startswith(prefix))
@@ -7360,12 +7384,15 @@ class StaticAnalysisWiringTests(unittest.TestCase):
     def test_reads_the_projects_own_sources_and_a_planted_file(self) -> None:
         stubs = """
             cmake() {
+              [[ " $* " == *" -DBUILD_PLAYER=ON "* ]] || return 1
               mkdir -p "$RUNNER_TEMP/analysis/cmake"
               printf '[%s]' "$LISTED" > "$RUNNER_TEMP/analysis/cmake/compile_commands.json"
             }
             make() {
               echo 'mkdir -p out'
               echo 'gcc -O0 -DSR_SDL3VK -c src/rt/hle.c -o out/hle.o'
+              echo 'gcc -O0 -c src/core/nk_adhoc_net.c -o out/net.o'
+              echo 'gcc -O0 -c src/ui/backend/nk_ui_vk.c -o out/vk.o'
               echo 'gcc -O2 -c src/rt/atrac3p/libavcodec/atrac.c -o out/atrac.o'
             }
         """
@@ -7373,9 +7400,11 @@ class StaticAnalysisWiringTests(unittest.TestCase):
         listed = [{"directory": str(ROOT), "file": name, "command": f"clang -c {name}"} for name in files]
         listed[2]["command"] = "clang -DNK_UI_WITH_SDL3 -c src/ui/nk_ui.c"
         tests = [{"directory": str(ROOT), "file": name, "command": f"clang -DSELFTEST -c {name}",
-                  "output": f"CMakeFiles/test_ui.dir/{name}.o"} for name in (files[2], "src/ui/test_only.c")]
+                  "output": f"CMakeFiles/{target}.dir/{name}.o"}
+                 for target, name in (("test_nk_ui_core", files[2]), ("test_ui", "src/ui/test_only.c"))]
         for label, entries, own in (
-            ("every folder", listed, ["src/core/nk_iso.c", "src/player/main.c", "src/ui/nk_ui.c", "src/rt/hle.c", "planted.c"]),
+            ("every folder", listed, [*files[:3], "src/rt/hle.c", "src/core/nk_adhoc_net.c",
+                                      "src/ui/backend/nk_ui_vk.c", "planted.c"]),
             ("no launcher source", listed[:1] + listed[2:], None),
         ):
             with self.subTest(label), tempfile.TemporaryDirectory(prefix="static analysis ") as tmp:
@@ -7401,7 +7430,7 @@ class StaticAnalysisWiringTests(unittest.TestCase):
         planted = {check: f"{ROOT}/planted.c:2:9: warning: planted [{check}]" for check in self.PLANTED}
         for label, missing, broken, status, passes in (
             ("findings and the planted defects", None, "", 0, True),
-            ("a source clang-tidy cannot read", None, "", 1, True),
+            ("run-clang-tidy reports a failed worker", None, "", 1, False),
             ("clang-tidy failed after reporting", None, "", 2, False),
             ("clang-tidy killed after reporting", None, "", 137, False),
             *((f"{check} is missed", check, "", 0, False) for check in self.PLANTED),
@@ -7417,13 +7446,12 @@ class StaticAnalysisWiringTests(unittest.TestCase):
                     CPPCHECK="\n".join([real, *(line for check, line in lines.items() if check == self.PLANTED[0])]),
                     TIDY="\n".join(line for check, line in lines.items() if check != self.PLANTED[0]))
                 self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
-                if status > 1:
+                if status:
                     self.assertEqual(done.returncode, status)
                 if passes:
                     self.assertIn("### cppcheck: 1 findings", summary.read_text(encoding="utf-8"))
                     self.assertIn("| 1 | `uninitvar` |", summary.read_text(encoding="utf-8"))
                     self.assertIn("### clang-tidy: 0 findings", summary.read_text(encoding="utf-8"))
-                    self.assertEqual("::warning::clang-tidy could not read every file" in done.stdout, status != 0)
                 elif missing:
                     self.assertIn(f"missed a planted defect: {missing}", done.stderr)
 

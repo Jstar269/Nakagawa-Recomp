@@ -5075,7 +5075,7 @@ jobs:
           # SDL3's headers call the C library's own names under an analyser, strcasecmp among them.
           extra = ["-D_DEFAULT_SOURCE", f"-I{work}/cmake/_deps/sdl3-src/include"]
           for line in (work / "make.log").read_text(encoding="utf-8").splitlines():
-              if " -c src/rt/" in line:
+              if " -c src/" in line:
                   words = shlex.split(line) + extra
                   listed.append({"directory": str(root), "file": words[words.index("-c") + 1], "arguments": words})
           own = {}
@@ -5118,12 +5118,9 @@ jobs:
             bugprone-suspicious-{memory-comparison,memset-usage,realloc-usage,semicolon}
             bugprone-undefined-memory-manipulation
           )
+          # run-clang-tidy returns 1 even when a signal killed just one worker.
           run-clang-tidy -p "$work" -j "$(nproc)" -quiet -checks="$(IFS=,; echo "${checks[*]}")" \
-            > "$work/clang-tidy.txt" || {
-              status=$?
-              if [ "$status" -ne 1 ]; then exit "$status"; fi
-              echo "::warning::clang-tidy could not read every file: see its errors"
-            }
+            > "$work/clang-tidy.txt"
           python - "$work" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           from collections import Counter
           from pathlib import Path

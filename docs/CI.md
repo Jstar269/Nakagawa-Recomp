@@ -876,10 +876,11 @@ runs the `cmake` on `PATH`. `NK_CMAKE_INSTALL` installs the `cmake` wheel that
 `tools/requirements-lock.txt` pins, with pip's hash checks, checks the version the binary reports, and
 fails instead of falling back to the image's CMake. The step takes a few seconds.
 
-The lock is the only place that names the release. Dependabot raises it there, hashes included, in its
-monthly pull request; the PyPI artifact list (`assets/pypi_tool_metadata_*.json`) and the licence record
-(`assets/third_party_components.json`) follow by hand in the same pull request, as for the other locked
-packages. The SDL3 and SDL3_ttf cache keys include the CMake version, so an update rebuilds both once.
+The workflow reads the version from the lock. Dependabot updates it and the hashes in its monthly pull
+request. In the same pull request, update the PyPI artifact list (`assets/pypi_tool_metadata_*.json`),
+the licence record (`assets/third_party_components.json`) and the expected release URL, version and artifact
+counts in `tools/test_sbom.py` and `tools/test_sbom_fail_closed.py`. The SDL3 and SDL3_ttf cache keys
+include the CMake version, so an update rebuilds both once.
 
 The pin does not cover the Windows jobs, the other workflows or the Android native build, which uses the
 Android SDK's CMake.
@@ -1279,7 +1280,8 @@ ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against
 
 Until 28 December 2026 it and the arm64 canary also ran on every full pull request run. Neither can block a
 merge, and each held one of the account's 20 runners: 15.1 and 16.4 minutes, medians of the 20 newest
-successful full runs. A pull request that breaks only one of them now shows it in the next nightly run.
+successful full runs. The nightly run checks the default branch, so it can catch a regression only after
+the change lands. To check a change earlier, follow the [manual run guidance](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit).
 
 - **Image and packages.** No hosted Ubuntu image ships GCC 16, so the job runs in the
   `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. The image comes
@@ -1427,13 +1429,13 @@ manual run of `ci.yml` only. Start that run on `main` or on a branch with a comm
   holds both tools' full lists for 14 days.
 - **What fails it.** Not a finding: the ones the code already has are not sorted into defects and false alarms yet.
   A tool that cannot run fails it, and so does one that misses a defect planted for it: both read
-  one extra file with an index past an array and a read of freed memory. Exit 1 from `run-clang-tidy` warns
-  that a source could not be read. Any other nonzero exit fails the step.
+  one extra file with an index past an array and a read of freed memory. Any nonzero exit fails the step.
+  This includes exit 1 from `run-clang-tidy`, which can mean that a signal killed one worker.
 - **Not required.** `ci_required` neither needs nor reads it. A nightly run, and a list of accepted findings that
   makes a new one fail, are still open in #2575.
 
-On 28 December 2026 the job's two scripts read 201 sources in about 10 minutes on four local cores and listed 47
-findings of cppcheck and 142 of clang-tidy. No hosted run has measured the job yet.
+On 28 December 2026 the compilation database contained 201 project sources and the planted file.
+No hosted run has measured the job yet.
 
 ## Local readiness before opening a pull request
 

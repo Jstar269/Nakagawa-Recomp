@@ -305,6 +305,9 @@ class SanitizerRecipeTests(unittest.TestCase):
                  "psmf_producer_media_selftest_csc_mutant.o", "psmf_media_selftest_csc_mutant.o",
                  "psmf_media_selftest_csc_mutant.exe"]
         for goals, compiler, outputs in (
+            (("native-core-tests", "NK_REQUIRE_SDL3=1"), "gcc",
+             ["savecrypt_selftest", "psmf_producer_selftest.exe", *media, "psmf_media_focused_selftest.exe"]),
+            (("psmf-media-selftest", "H264_FFMPEG=1"), "gcc", [*media, "psmf_media_selftest.exe"]),
             (("fuzz-parsers",), "gcc", parsers),
             (("fuzz-parsers", "CC=clang", f"FUZZ_SAN_FLAGS={trap}", f"DISC_EXPAND_UBSAN_FLAGS={trap}"), "clang", parsers),
             (("savecrypt-selftest", "psmf-media-focused-selftest", "psmf-media-selftest-csc-mutant"), "gcc", other),
