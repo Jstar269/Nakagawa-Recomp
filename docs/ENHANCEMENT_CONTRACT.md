@@ -1091,17 +1091,79 @@ it.
 
 The player offers three play modes per game (#2055):
 
-- **Authentic** is the standard: the game as released, recreating the PSP as closely as the project can. It is the
-  default for a new library.
-- **Enhanced** turns on the project-authored improvements that work for any game: texture filtering, crisp system
-  text, the speed readout, the game badge, widescreen, smooth motion, clean pitched sound, finer patches, smooth
-  far textures, sharper enlarging and full 32-bit colour (section 10.11). A new library starts with texture
-  filtering, crisp system text and the game badge on and the rest off, and a graphics preset sets crisp system text
-  and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer patches and smooth far textures are
-  in no preset. Each one is a *part* that can be turned off for the library or for a single game.
-- **Ace** is Enhanced plus the improvements made for that game alone. Today that is the title's 60 FPS game logic
-  package (section 9). The player offers Ace only for a title with a usable package; its own parts can be turned off
-  for that game too.
+- **Authentic:** "The original game, as close to a real PSP as possible." It is the default for a new library.
+- **Enhanced:** "The same game, looking, sounding and running better." It turns on the project-authored improvements
+  that work for any game: texture filtering, crisp system text, the speed readout, the game badge, widescreen, smooth
+  motion, clean pitched sound, finer patches, smooth far textures, sharper enlarging and full 32-bit colour (section
+  10.11). A new library starts with texture filtering, crisp system text and the game badge on and the rest off, and a
+  graphics preset sets crisp system text and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer
+  patches and smooth far textures are in no preset. Each one is a *part* that can be turned off for the library or for
+  a single game.
+- **Ace:** "Improvements made for this one game." It is Enhanced plus the improvements made for that game alone. Today
+  that is the title's 60 FPS game logic package (section 9). The player offers Ace only for a title with a usable
+  package; its own parts can be turned off for that game too.
+
+The three sentences in quotes are the owner's words of 25 December 2026. A page that says what a mode is uses them as
+they are. The owner also approved ", by us or by the community" before the full stop of the Ace sentence, for when
+community packs work. Until then no page shows that.
+
+The owner's rules for the modes, of the same day. "Today" says where the code does not keep one yet:
+
+1. **Authentic covers everything:** performance, loading, picture, sound and controls. Nothing with cheats or mods has
+   that name.
+2. **Enhanced works for every game, and the game itself plays the same.** A part that changes the game's own speed or
+   logic is not an Enhanced part. 60 FPS game logic is Ace. *Today* two things in Enhanced change the speed: the
+   fast-forward keys (section 10.15), and Loading speed on Automatic, which lets the game's clock run faster during
+   silent disc loads (section 10.15.1).
+3. **Ace has everything of Enhanced, plus parts for one game.** They may change how it plays, its camera, controls and
+   options included, and each such part is labelled as one. *Today* the Ace parts have the tag "Ace only", but no label
+   that says that one changes how the game plays, and Smooth motion is off while 60 FPS game logic runs (section 10.5).
+4. **All modes use the same saves.** One made with cheats, or with a part that changes the game, is marked. *Today*
+   nothing marks one.
+5. **In an online room everybody plays by the same rules.** 60 FPS game logic and cheats are refused there; fast
+   forward, Automatic loading and Short waits do nothing (#5841). *Today* two other Ace parts that change what the game
+   gets or does, Stick dead zone and Wider culling, are neither refused nor held off.
+6. **Every improvement has its own switch, and the running mode is always visible.** *Today* the picture shows the mode
+   only in Enhanced and Ace, for 3 seconds at the start, and that badge can be turned off; the pause menu names Enhanced
+   and Ace. Authentic shows nothing.
+
+**The goal for Ace packs made by the community** (#4965, and #3522 for Ace without 60 FPS game logic). None of this
+is built. A pack holds data and artwork only, never a program, and no file of the game. It is made for an exact version
+of the game and refused by name for any other. Nakagawa shows its author and marks it as made by the community. A part
+that changes how the game plays is labelled, and an online room refuses it. A template and a check make one possible for
+somebody who does not program.
+
+What each mode may change (#6091):
+
+| What | Authentic | Enhanced | Ace |
+| --- | --- | --- | --- |
+| The resolution the game is drawn at | Always 1x, 480x272 | 1x to 4x | 1x to 4x |
+| How the finished picture reaches the window: Scaling, VSync, Game fullscreen, Frame pacing | The player's choice | The player's choice, or the preset's | As Enhanced |
+| Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit colour, Supersampling, Sharper enlarging, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions (on a launch line written by hand) | No | Each can be on | As Enhanced |
+| Parts the game itself can notice (the list below) | No | Each can be on | As Enhanced, and this game's own |
+| The game's own program and files | No | No | Its 60 FPS game logic, Wider culling and patched files, from its package |
+| Cheats | Allowed, but the run isn't called Authentic | Allowed | Allowed |
+| Mods (`SR_MODS`, #6047; the player has no list of them yet) | As cheats | Allowed | Allowed |
+| Saves (rule 4) | The same saves in every mode | The same | The same |
+
+A game can notice a part when it can read back a changed picture or sound, or measure a changed time (section 11.1).
+These are all of them:
+
+- **In Enhanced and Ace:** a resolution above 1x, Texture filtering, Clean pitched sound (band-limited sound), Finer
+  patches, Smooth far textures, 32-bit depth, Texture scaling, the Smart 2D filter, Texture pack, Loading speed on
+  Automatic, and Fast forward speed while fast forward runs.
+- **In Ace only:** 60 FPS game logic, Wider culling, Stick dead zone, Short waits, Late pad sampling, Soft shadows,
+  Smooth lines and patched game files (`files=patch`, on a launch line written by hand).
+
+A correction that makes every run more like a PSP is no enhancement. It belongs in every mode, Authentic first.
+
+**The name.** A run with cheats on is not called Authentic: its game's page says "With cheats", Discord status leaves
+the mode out and the launcher's log says "with cheats, so not Authentic". The Cheats switch decides it, before the
+start and without looking for a cheat that fits the game. The game starts as before. A run with mods on isn't called
+Authentic either: `SR_MODS` decides it, Discord status leaves the mode out and the log says "with mods, so not
+Authentic". No words for the game's page are decided for mods, so its button is just "Play mode" then, with no sentence
+under it. `player_run_changes` and `player_app_run_changes` in `src/player/player_state.c` are the one place that knows
+what takes the name away. `tools/boot_gate.py` goes by what happened in the run (section 10.4).
 
 The parts are project-authored code in the player and the runtime (section 7), not a package: no loader, no AOT change,
 no guest hook. Ace's per-title package is the one exception, and section 9 governs it. The runtime keeps the
@@ -1159,6 +1221,16 @@ every play mode, a title's own scale (section 10.25) included. It turns nothing 
 ones the player could have chosen by hand.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
+
+An Authentic session always gets `SR_RESOLUTION_SCALE=1`, whatever the settings, the game's own `"render_scale"` or the
+caller of `nk_launch_start` ask for. `SR_GPU_SCALE`, which the runtime reads first, is taken out of its environment.
+So are the developer switches that leave out one of the PSP's drawing steps or the movies, or change the game's memory
+or which of its modules start (`k_authentic_drops` in `src/core/nk_launch.c`); a runtime started by hand reads them.
+`test_authentic_run_takes_only_what_is_listed` (`tests/native/test_player_state.c`) starts a game with every setting
+changed, and again with every variable of `src/rt/env_registry.h` set that isn't of the kind `system` (HOME, PATH and the
+like), and fails when one reaches the run without being on its short lists, which give a reason for each. A new setting
+or switch fails it until somebody decides. It compares variables, not what is in the files that they name: the
+controller settings, the PSP's own settings and the cheat choices can change unseen by it.
 
 A Nakagawa Lite build (#3492; `make LITE_PROFILE=1`, which defines `SR_LITE_PROFILE`) is one game with its settings
 fixed when it is built, and no launcher starts it. Before the runtime reads any setting, `ace_lite_profile_apply`
@@ -1275,6 +1347,10 @@ applies one writes a `phase=cheats_applied` boot event and puts `"cheats_applied
 on that VBLANK counts as applied. A run whose cheats are off, all refused or held on every VBLANK records nothing of
 this and stays eligible. The acceptance checkpoint refuses the cheats, not the run. `display-smoke-cheats-base0` (part of
 `display-smoke-run`) checks applied, switched-off and refused runs on the full runtime without a window.
+
+A run that reads a mod's files in place of the disc's (#6047) isn't either. It says `DISC_MODS: on: ...` at the start,
+and `tools/boot_gate.py` refuses that log (`mods-run`). A run whose mods were all left out stays eligible, and an
+acceptance run takes none. The flight recorder bundle doesn't name mods yet.
 
 ### 10.5. Per-Title Choice and Precedence
 
@@ -1605,6 +1681,25 @@ and an unknown part value is off. A file with no `"enhanced"` block starts from 
 16x filtering, crisp text and the game badge set for when the player turns Enhanced on. Its `"title_play"` map is
 still read, so a file that sets only `"title_play": {"ULUS10000": {"mode": "ace"}}` plays that title in Ace with the
 default Enhanced parts.
+
+`"authentic_draws_at_1x": true` says that the file is from a player in which Authentic always draws at 1x (#6091). Up
+to v0.1.0 Authentic drew at the Resolution row's scale. When a file without the key has a `"resolution_scale"` above
+1, what played in Authentic moves to Enhanced at that scale with every part off, so it is drawn as before:
+
+- The library, when its default is Authentic. A game that follows it loses the values of its own, which never ran. A
+  game in Enhanced or Ace keeps what it used until now, as values of its own. The graphics preset becomes Custom, as a
+  preset would bring its own scale and parts.
+- Each game that chose Authentic itself, whatever the library's default. When the library stays in Enhanced with a
+  graphics preset, the moved game takes the preset's Scaling, VSync and Game fullscreen in place of the player's own
+  rows: a game has no values of its own for them.
+
+One thing does come on: Tab and F9 fast-forward a moved game (section 10.15), which they never do in Authentic.
+Performance mode holds a moved game at 1x while it is on, like every game; the scale it keeps is the one that was
+chosen.
+
+At 1x nothing moves. The next save writes the key, so a player who goes back to Authentic stays there, unless v0.1.0
+saves the file in between: it drops the key, and the next start moves the player once more. An older player reads the
+file as before. `test_scaled_authentic_moves_to_enhanced` has a case for each.
 
 Development builds after v0.0.1 saved `"ace"`, `"ace_titles"` and `"enhancement_60hz_discs"`. The player reads them only
 when `"enhanced"` is absent, maps them as below (a title that `"title_play"` also names takes its `"title_play"`
@@ -3328,7 +3423,7 @@ the filtered picture (the "Pixels" bullet of section 10.3). It keeps that entry,
 section 11.2 retroactively; a change to it is. A new item is not admitted by analogy with it. Render scale, below,
 is the other existing feature on this line, with its own rule for changes.
 
-A render scale above 1x (the player's Internal Render Resolution, not an Enhanced or Ace item) sits on the same line.
+A render scale above 1x (the player's Resolution row, used in Enhanced and Ace only) sits on the same line.
 Its off switch is 1x, where the picture and every readback are the PSP's values. A change to how the renderer draws
 above 1x is part of this render-scale item, not a new item or a new class, when it keeps 1x byte-identical and above
 1x moves the picture toward the 1x picture. That is a claim about the picture, not about every pixel: the change's

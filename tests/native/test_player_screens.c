@@ -305,14 +305,14 @@ static const PlayerUiTitle k_titles[] = {
      NK_UI_ART_SHOWCASE_SCENE, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false},
     {"Synthetic Showcase Breakout", "TEST00008", "Needs setup", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false},
     {"Synthetic Experimental Fixture", "TEST00006", "Experimental", "",
      "Source-owned compatibility fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_RETRY_PACKAGE_CHECK, "◆", 0xC29AF4FFu,
@@ -320,35 +320,35 @@ static const PlayerUiTitle k_titles[] = {
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "?", 0x9AA4B2FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
      NK_UI_EN_ADAPTER_COMPAT_CANNOT_RUN, "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false}
 };
 
 /* A library with the demos that come with Nakagawa among the user's games, in
@@ -360,28 +360,28 @@ static const PlayerUiTitle k_demo_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false}
 };
 
 /* The demos alone: a first start with nothing added yet. */
@@ -392,14 +392,14 @@ static const PlayerUiTitle k_demo_only_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false}
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
@@ -829,7 +829,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.enhanced_mode_index =
             selected_mode < settings.enhanced_mode_count ? selected_mode : -1;
         settings.enhanced_mode_sentence =
-            title ? NK_UI_STR(ADAPTER_MODE_ENHANCED_DESCRIPTION)
+            title ? NK_UI_STR(ADAPTER_MODE_ENHANCED_NO_ACE_DESCRIPTION)
                   : NK_UI_STR(ADAPTER_MODE_LIBRARY_DESCRIPTION);
         settings.enhanced_row_count = PLAYER_PART_COUNT;
         settings.enhanced_tab = g_enhanced_tab;
@@ -934,7 +934,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.preset = "Ultra";
         settings.preset_notice =
             "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color "
-            "on. Authentic uses your settings.";
+            "on. Authentic always draws at 1x.";
     }
     settings.vsync = true;
     /* The refresh-rate advisory case runs on a 144 Hz display; the rest on 60 Hz. */
@@ -1457,7 +1457,7 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
             break;
         case FLOW_WIZ_FONTS:
             wizard.step = 4;
-            wizard.resolution_line = "Internal resolution: 2x (960x544)";
+            wizard.resolution_line = "Resolution in Enhanced: 2x (960x544). Authentic is always 1x.";
             wizard.controller_line = "Controller: keyboard and mouse";
             for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
                 wizard.font_lines[wizard.font_line_count++] = font_line(i);
@@ -1600,6 +1600,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.ace_in_effect = true;
         fixture.ace_enabled = true;
         fixture.ace_line =
+            "Improvements made for this one game. "
             "Ace for this game: 60 FPS game logic, 16x texture filtering, crisp system text.";
         fixture.options_shown = true;
         fixture.options_enabled = true;
@@ -1646,10 +1647,11 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.ace_in_effect = enhanced;
         fixture.ace_enabled = true;
         fixture.ace_line = enhanced
-            ? "Enhanced for this game: 16x texture filtering, crisp system text, speed "
+            ? "The same game, looking, sounding and running better. "
+              "Enhanced for this game: 16x texture filtering, crisp system text, speed "
               "readout, game badge, widescreen, smooth motion, clean pitched sound, sharper "
               "enlarging."
-            : "Authentic: plays exactly as released, with nothing added.";
+            : "The original game, as close to a real PSP as possible.";
         fixture.ace_last_session = enhanced ? "Last session: 16x filtering, crisp keyboard; "
                                               "the game ran at 30 Hz."
                                             : "";
@@ -1721,12 +1723,14 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.ace_in_effect = !authentic;
         fixture.ace_enabled = true;
         fixture.ace_line = authentic
-            ? "Authentic: plays exactly as released, with nothing added."
-            : ace ? "Ace for this game: 60 FPS game logic, 16x texture filtering, crisp system "
+            ? "The original game, as close to a real PSP as possible."
+            : ace ? "Improvements made for this one game. "
+                    "Ace for this game: 60 FPS game logic, 16x texture filtering, crisp system "
                     "text, speed readout, game badge, widescreen, clean pitched sound, 2x finer "
                     "patches, wider culling, sharper enlarging. Smooth motion is off while it "
                     "runs at 60 FPS: this build smooths only 30 FPS games."
-                  : "Enhanced for this game: 16x texture filtering, crisp system text, speed "
+                  : "The same game, looking, sounding and running better. "
+                    "Enhanced for this game: 16x texture filtering, crisp system text, speed "
                     "readout, game badge, widescreen, smooth motion, clean pitched sound, 2x "
                     "finer patches, wider culling, sharper enlarging.";
         fixture.ace_last_session = "Last session: 16x filtering, crisp keyboard; the game ran "
@@ -1971,6 +1975,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.ace_in_effect = true;
         fixture.ace_enabled = true;
         fixture.ace_line =
+            "Improvements made for this one game. "
             "Ace for this game: 60 FPS game logic, 16x texture filtering, crisp system text.";
         fixture.options_shown = true;
         fixture.options_enabled = true;
@@ -6200,7 +6205,7 @@ static void test_settings_pages(void) {
        value and the preset's whole note; with another row focused the note is not drawn. */
     g_enhanced_preset_note =
         "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color "
-        "on. Authentic uses your settings.";
+        "on. Authentic always draws at 1x.";
     g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_PRESET;
     {
         static const struct { int w; int h; int text; } views[] = {
@@ -6841,7 +6846,7 @@ static void test_settings_pages(void) {
                   PLAYER_UI_ACTION_NONE,
           "Settings shows one Play mode row that opens Settings > Enhanced");
     CHECK(dump_flow_case(FLOW_SETTINGS_ACE, dump, sizeof(dump)) &&
-              strstr(dump, "Enhanced adds modern touches") != NULL,
+              strstr(dump, "looking, sounding and running better") != NULL,
           "Settings > Enhanced says what Enhanced is");
     /* A game's own page: whose it is, and each part following the library until it has its
        own value. */
@@ -6857,7 +6862,7 @@ static void test_settings_pages(void) {
               strstr(dump, "\xE2\x80\xA6\"") == NULL &&
               enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE, 1280, 720, "Play mode",
                                    "Library (Enhanced)",
-                                   NK_UI_EN_ADAPTER_MODE_ENHANCED_DESCRIPTION, NULL, true),
+                                   NK_UI_EN_ADAPTER_MODE_ENHANCED_NO_ACE_DESCRIPTION, NULL, true),
           "a game's Enhanced page says whose it is, what each part follows and why it has no Ace");
     g_enhanced_focus_id = 0u;
     CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS: OFF"),
@@ -10733,7 +10738,7 @@ static int enhanced_rows_shown(FlowCase which, int width, int height, bool *card
    card does not scroll and the Picture tab shows as many whole rows as that room holds. */
 static void test_enhanced_page_fills_its_room(void) {
     static const struct { FlowCase which; int w; int h; int text; int rows; } views[] = {
-        {FLOW_SETTINGS_ACE, 960, 540, 100, 3},        {FLOW_SETTINGS_ACE, 960, 540, 125, 3},
+        {FLOW_SETTINGS_ACE, 960, 540, 100, 4},        {FLOW_SETTINGS_ACE, 960, 540, 125, 3},
         {FLOW_SETTINGS_ACE, 960, 540, 150, 2},        {FLOW_SETTINGS_ACE, 1280, 720, 100, 4},
         {FLOW_SETTINGS_ACE, 1280, 720, 125, 3},       {FLOW_SETTINGS_ACE, 1280, 720, 150, 2},
         {FLOW_SETTINGS_ACE_TITLE, 960, 540, 100, 4},  {FLOW_SETTINGS_ACE_TITLE, 960, 540, 125, 3},
@@ -14790,7 +14795,7 @@ static void test_online_play_text_is_never_cut(void) {
 static void test_game_page_text_is_never_cut(void) {
     static const struct { int w; int h; } sizes[] = {{960, 540}, {960, 544}};
     static const int text_sizes[] = {100, 125, 150};
-    static const char *const authentic_ends[] = {"added.", "Hz."};
+    static const char *const authentic_ends[] = {"possible.", "Hz."};
     static const char *const enhanced_ends[] = {"enlarging.", "Hz."};
     static const char *const ace_ends[] = {"enlarging.", "games.", "Hz."};
     static const struct {
@@ -15346,7 +15351,7 @@ static const char *const k_long_reset_folders[] = {
     LONG_PATH_START "user-own-files\\config-folder", LONG_PATH_START "user-own-files\\caches-folder"};
 
 typedef enum {
-    LONG_LIBRARY, LONG_BADGE, LONG_TITLE, LONG_REMOVE, LONG_SAVES, LONG_STEAM, LONG_CHEATS,
+    LONG_LIBRARY, LONG_BADGE, LONG_TITLE, LONG_TITLE_CHEATS, LONG_REMOVE, LONG_SAVES, LONG_STEAM, LONG_CHEATS,
     LONG_ANDROID, LONG_BUILD, LONG_REBUILD, LONG_STOP, LONG_REPORT, LONG_RESET, LONG_ERROR,
     LONG_DISC, LONG_DISC_FOUND, LONG_DISC_GUIDE, LONG_WIZARD_DISC, LONG_WIZARD_VERIFY,
     LONG_WIZARD_READY, LONG_CASES
@@ -15405,6 +15410,12 @@ static void draw_long_case(NkUi *ui, LongCase which, float width, float height) 
         (void)player_ui_screen_library(ui, &model);
         break;
     }
+    case LONG_TITLE_CHEATS:
+        game.play_badge = NULL;
+        game.ace_in_effect = false;
+        game.with_cheats = true;
+        game.ace_label = "Play mode: With cheats (library default)";
+        /* fall through */
     case LONG_TITLE: {
         PlayerUiTitleModel model;
         memset(&model, 0, sizeof(model));
@@ -15663,6 +15674,7 @@ static void test_long_names_and_paths_stay_in_their_place(void) {
     static const int text_sizes[] = {100, 125, 150};
     const size_t size_count = sizeof(sizes) / sizeof(sizes[0]);
     bool shorter_label = false;
+    bool shorter_cheats = false;
     bool badge_gave_up = false;
     CHECK(strlen(LONG_PATH_ZIP) == 90u && strlen(LONG_PATH_LOG) == 90u,
           "the long paths are 90 letters");
@@ -15717,7 +15729,8 @@ static void test_long_names_and_paths_stay_in_their_place(void) {
             nk_ui_destroy(ui);
             continue;
         }
-        if (which == LONG_TITLE) {
+        if (which == LONG_TITLE || which == LONG_TITLE_CHEATS) {
+            const bool cheats = which == LONG_TITLE_CHEATS;
             /* The game page's right column runs to the page's margin. */
             card.w = scale.logical_w - NK_UI_GUTTER;
             (void)snprintf(message, sizeof(message),
@@ -15730,8 +15743,10 @@ static void test_long_names_and_paths_stay_in_their_place(void) {
                            where);
             CHECK(long_text_in_box(ui, draw, scale.density, PLAYER_UI_ID_TITLE_ACE,
                                    NK_UI_TYPE_LABEL_L, card, text, sizeof(text), &lines) &&
-                      strstr(text, "ENHANCED") != NULL, message);
+                      strstr(text, cheats ? "WITH CHEATS" : "ENHANCED") != NULL, message);
             if (strcmp(text, "PLAY MODE: ENHANCED") == 0) shorter_label = true;
+            /* #6091: the shorter label doesn't call a game with cheats on Authentic. */
+            if (strcmp(text, "PLAY MODE: WITH CHEATS") == 0) shorter_cheats = true;
             nk_ui_destroy(ui);
             continue;
         }
@@ -15813,22 +15828,26 @@ static void test_long_names_and_paths_stay_in_their_place(void) {
         nk_ui_destroy(ui);
     }
     CHECK(shorter_label, "a size gives the Play mode button its shorter label");
+    CHECK(shorter_cheats, "a size gives the button of a game with cheats on its shorter label");
     CHECK(badge_gave_up, "a size makes a library card give up its own badge for the graphics note");
 }
 
 /* #5917: the Play mode button keeps its place through every mode, so a player can press it again
-   and again, though its label's width changes. */
+   and again, though its label's width changes. With cheats on, Authentic has another name (#6091),
+   two letters wider. */
 static void test_play_mode_button_keeps_its_place(void) {
-    static const struct { const char *label; const char *badge; } modes[] = {
-        {"Play mode: Authentic (library default)", NULL},
-        {"Play mode: Enhanced (library default)", "Enhanced"},
-        {"Play mode: Authentic", NULL},
-        {"Play mode: Enhanced", "Enhanced"},
-        {"Play mode: Ace", "Ace"}};
+    static const struct { const char *label; const char *cheats; const char *badge; } modes[] = {
+        {"Play mode: Authentic (library default)", "Play mode: With cheats (library default)", NULL},
+        {"Play mode: Enhanced (library default)", NULL, "Enhanced"},
+        {"Play mode: Authentic", "Play mode: With cheats", NULL},
+        {"Play mode: Enhanced", NULL, "Enhanced"},
+        {"Play mode: Ace", NULL, "Ace"}};
     static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {800, 480}};
     static const int text_sizes[] = {100, 125, 150};
     int under = 0;
-    for (size_t k = 0u; k < 9u; ++k) {
+    for (size_t k = 0u; k < 18u; ++k) {
+        const bool cheats = k >= 9u;
+        const int text_size = text_sizes[k / 3u % 3u];
         NkUiRect first = {0};
         bool still = true;
         bool reached = true;
@@ -15846,10 +15865,11 @@ static void test_play_mode_button_keeps_its_place(void) {
             memset(&config, 0, sizeof(config));
             config.host = NK_UI_HOST_LAUNCHER;
             config.text = &backend;
-            viewport.text_size_pct = text_sizes[k / 3u];
+            viewport.text_size_pct = text_size;
             game.ace_shown = game.ace_enabled = true;
             game.primary_action_enabled = game.save_folder_enabled = true;
-            game.ace_label = modes[m].label;
+            game.with_cheats = cheats;
+            game.ace_label = cheats && modes[m].cheats ? modes[m].cheats : modes[m].label;
             game.play_badge = modes[m].badge;
             memset(&model, 0, sizeof(model));
             model.title = &game;
@@ -15892,12 +15912,12 @@ static void test_play_mode_button_keeps_its_place(void) {
             nk_ui_destroy(ui);
         }
         (void)snprintf(message, sizeof(message),
-                       "%d x %d, %d%% text: the Play mode button keeps its place in every mode",
-                       sizes[k % 3u].w, sizes[k % 3u].h, text_sizes[k / 3u]);
+                       "%d x %d, %d%% text%s: the Play mode button keeps its place in every mode",
+                       sizes[k % 3u].w, sizes[k % 3u].h, text_size, cheats ? ", cheats on" : "");
         CHECK(still, message);
         (void)snprintf(message, sizeof(message),
-                       "%d x %d, %d%% text: Up and Down reach the Play mode button on its own row",
-                       sizes[k % 3u].w, sizes[k % 3u].h, text_sizes[k / 3u]);
+                       "%d x %d, %d%% text%s: Up and Down reach the Play mode button on its own row",
+                       sizes[k % 3u].w, sizes[k % 3u].h, text_size, cheats ? ", cheats on" : "");
         CHECK(reached, message);
     }
     CHECK(under > 0, "a window or text size gives Play mode a row of its own");
@@ -16669,7 +16689,7 @@ static const struct {
     {PLAYER_UI_ID_SETTINGS_VSYNC, NK_UI_STR(SETTINGS_HELP_VSYNC)},
     {PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_STR(SETTINGS_HELP_GAME_FULLSCREEN)},
     {PLAYER_UI_ID_SETTINGS_SCALING, NK_UI_STR(SETTINGS_HELP_SCALING)},
-    {PLAYER_UI_ID_SETTINGS_ACE_OPEN, NK_UI_STR(SETTINGS_HELP_PLAY_MODE)},
+    {PLAYER_UI_ID_SETTINGS_ACE_OPEN, NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION)},
     {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN, NK_UI_STR(SETTINGS_HELP_SAVE_BACKUPS)},
     {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, NK_UI_STR(SETTINGS_HELP_SAVE_BACKUPS)},
     {PLAYER_UI_ID_SETTINGS_PERFORMANCE, NK_UI_STR(SETTINGS_PERFORMANCE_SENTENCE)},
@@ -16833,6 +16853,14 @@ static void test_settings_main_help(int w, int h, int pct) {
                 ++failures;
             }
         }
+        /* Play mode says what the library's mode is, in the approved words (#6091): above
+           Authentic's, here Enhanced's. */
+        model.enhanced_library_on = true;
+        nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_ACE_OPEN);
+        CHECK(settings_help_is(settings_help_text(settings_main_frame(ui, &model)),
+                               NK_UI_STR(ADAPTER_MODE_ENHANCED_DESCRIPTION)),
+              "in an Enhanced library, Play mode's help is Enhanced's sentence");
+        model.enhanced_library_on = false;
         nk_ui_scroll_to(ui, body, 0.0f);
         (void)settings_main_frame(ui, &model);
         /* Touch shows no focus, so the line is empty until a row is touched, then keeps that
@@ -17650,6 +17678,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
    0x4680-0x4682 and 0x4686-0x4688 sit one row lower too: the Picture shape row (#4966), shown
    while Widescreen Fill is on, is a new row above them. At 150% Updates' version and release
    lines, which main ran past the card's edge, wrap onto more lines above its row (#4817).
+   FLOW_SETTINGS_ACE's places at 960x540 and 640x480 are those of the page's shorter lead, and the
+   ENHANCEMENTS card 0x20000060 is a line taller at 150% text, as it says what the mode is (#6091).
    Every other place is origin/main's. */
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x00462Fu, 324, 277, 436, 321},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004634u, 324, 427, 436, 471},
@@ -17729,34 +17759,34 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004473u, 661, 464, 719, 489},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x60000021u, 210, 60, 750, 486},
     {FLOW_DEVLOG, -1, 960, 540, 100, 0x004704u, 164, 440, 329, 473},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004543u, 93, 304, 578, 337},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004544u, 93, 675, 578, 708},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004547u, 93, 338, 578, 371},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Cu, 93, 405, 578, 438},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Fu, 93, 473, 578, 506},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004680u, 93, 507, 578, 540},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004681u, 93, 540, 578, 573},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004682u, 93, 439, 578, 472},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004686u, 93, 574, 578, 607},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004687u, 93, 608, 578, 641},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004688u, 93, 642, 578, 675},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x60000021u, 60, 69, 900, 477},
-    {FLOW_SETTINGS_ACE, 1, 960, 540, 100, 0x004548u, 93, 304, 578, 337},
-    {FLOW_SETTINGS_ACE, 1, 960, 540, 100, 0x60000021u, 60, 69, 900, 477},
-    {FLOW_SETTINGS_ACE, 2, 960, 540, 100, 0x004549u, 93, 304, 578, 337},
-    {FLOW_SETTINGS_ACE, 2, 960, 540, 100, 0x004685u, 93, 338, 578, 371},
-    {FLOW_SETTINGS_ACE, 2, 960, 540, 100, 0x60000021u, 60, 69, 900, 477},
-    {FLOW_SETTINGS_ACE, 3, 960, 540, 100, 0x00454Du, 93, 304, 578, 337},
-    {FLOW_SETTINGS_ACE, 3, 960, 540, 100, 0x60000021u, 60, 69, 900, 477},
-    {FLOW_SETTINGS_ACE, 4, 960, 540, 100, 0x004545u, 93, 304, 578, 337},
-    {FLOW_SETTINGS_ACE, 4, 960, 540, 100, 0x004546u, 93, 338, 578, 371},
-    {FLOW_SETTINGS_ACE, 4, 960, 540, 100, 0x60000021u, 60, 69, 900, 477},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x00454Au, 93, 304, 578, 337},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x00454Bu, 93, 338, 578, 371},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x00454Eu, 93, 372, 578, 405},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x004683u, 93, 405, 578, 438},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x004684u, 93, 439, 578, 472},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x60000021u, 60, 69, 900, 477},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004543u, 93, 279, 578, 312},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004544u, 93, 651, 578, 684},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004547u, 93, 313, 578, 346},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Cu, 93, 381, 578, 414},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x00454Fu, 93, 448, 578, 481},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004680u, 93, 482, 578, 515},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004681u, 93, 516, 578, 549},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004682u, 93, 414, 578, 447},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004686u, 93, 549, 578, 582},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004687u, 93, 583, 578, 616},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004688u, 93, 617, 578, 650},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
+    {FLOW_SETTINGS_ACE, 1, 960, 540, 100, 0x004548u, 93, 279, 578, 312},
+    {FLOW_SETTINGS_ACE, 1, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
+    {FLOW_SETTINGS_ACE, 2, 960, 540, 100, 0x004549u, 93, 279, 578, 312},
+    {FLOW_SETTINGS_ACE, 2, 960, 540, 100, 0x004685u, 93, 313, 578, 346},
+    {FLOW_SETTINGS_ACE, 2, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
+    {FLOW_SETTINGS_ACE, 3, 960, 540, 100, 0x00454Du, 93, 279, 578, 312},
+    {FLOW_SETTINGS_ACE, 3, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
+    {FLOW_SETTINGS_ACE, 4, 960, 540, 100, 0x004545u, 93, 279, 578, 312},
+    {FLOW_SETTINGS_ACE, 4, 960, 540, 100, 0x004546u, 93, 313, 578, 346},
+    {FLOW_SETTINGS_ACE, 4, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x00454Au, 93, 279, 578, 312},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x00454Bu, 93, 313, 578, 346},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x00454Eu, 93, 347, 578, 380},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x004683u, 93, 381, 578, 414},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x004684u, 93, 414, 578, 447},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 150, 0x00462Fu, 243, 236, 327, 269},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 150, 0x004634u, 243, 349, 327, 382},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 150, 0x004635u, 243, 386, 327, 419},
@@ -17782,34 +17812,34 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x004473u, 633, 617, 718, 643},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 150, 0x60000021u, 210, 60, 750, 486},
     {FLOW_DEVLOG, -1, 960, 540, 150, 0x004704u, 188, 440, 419, 473},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004543u, 93, 337, 629, 375},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004544u, 93, 758, 629, 795},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004547u, 93, 375, 629, 413},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Cu, 93, 452, 629, 489},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Fu, 93, 528, 629, 566},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004680u, 93, 567, 629, 604},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004681u, 93, 605, 629, 642},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004682u, 93, 490, 629, 528},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004686u, 93, 643, 629, 681},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004687u, 93, 681, 629, 719},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004688u, 93, 720, 629, 757},
-    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x60000021u, 60, 61, 900, 485},
-    {FLOW_SETTINGS_ACE, 1, 960, 540, 150, 0x004548u, 93, 337, 629, 375},
-    {FLOW_SETTINGS_ACE, 1, 960, 540, 150, 0x60000021u, 60, 61, 900, 485},
-    {FLOW_SETTINGS_ACE, 2, 960, 540, 150, 0x004549u, 93, 337, 629, 375},
-    {FLOW_SETTINGS_ACE, 2, 960, 540, 150, 0x004685u, 93, 375, 629, 413},
-    {FLOW_SETTINGS_ACE, 2, 960, 540, 150, 0x60000021u, 60, 61, 900, 485},
-    {FLOW_SETTINGS_ACE, 3, 960, 540, 150, 0x00454Du, 93, 337, 629, 375},
-    {FLOW_SETTINGS_ACE, 3, 960, 540, 150, 0x60000021u, 60, 61, 900, 485},
-    {FLOW_SETTINGS_ACE, 4, 960, 540, 150, 0x004545u, 93, 337, 629, 375},
-    {FLOW_SETTINGS_ACE, 4, 960, 540, 150, 0x004546u, 93, 375, 629, 413},
-    {FLOW_SETTINGS_ACE, 4, 960, 540, 150, 0x60000021u, 60, 61, 900, 485},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x00454Au, 93, 337, 629, 375},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x00454Bu, 93, 375, 629, 413},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x00454Eu, 93, 414, 629, 451},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x004683u, 93, 452, 629, 489},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x004684u, 93, 490, 629, 528},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x60000021u, 60, 61, 900, 485},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004543u, 93, 325, 629, 363},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004544u, 93, 746, 629, 783},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004547u, 93, 363, 629, 401},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Cu, 93, 440, 629, 477},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x00454Fu, 93, 516, 629, 554},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004680u, 93, 555, 629, 592},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004681u, 93, 593, 629, 630},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004682u, 93, 478, 629, 516},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004686u, 93, 631, 629, 669},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004687u, 93, 669, 629, 707},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004688u, 93, 708, 629, 745},
+    {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
+    {FLOW_SETTINGS_ACE, 1, 960, 540, 150, 0x004548u, 93, 325, 629, 363},
+    {FLOW_SETTINGS_ACE, 1, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
+    {FLOW_SETTINGS_ACE, 2, 960, 540, 150, 0x004549u, 93, 325, 629, 363},
+    {FLOW_SETTINGS_ACE, 2, 960, 540, 150, 0x004685u, 93, 363, 629, 401},
+    {FLOW_SETTINGS_ACE, 2, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
+    {FLOW_SETTINGS_ACE, 3, 960, 540, 150, 0x00454Du, 93, 325, 629, 363},
+    {FLOW_SETTINGS_ACE, 3, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
+    {FLOW_SETTINGS_ACE, 4, 960, 540, 150, 0x004545u, 93, 325, 629, 363},
+    {FLOW_SETTINGS_ACE, 4, 960, 540, 150, 0x004546u, 93, 363, 629, 401},
+    {FLOW_SETTINGS_ACE, 4, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x00454Au, 93, 325, 629, 363},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x00454Bu, 93, 363, 629, 401},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x00454Eu, 93, 402, 629, 439},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x004683u, 93, 440, 629, 477},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x004684u, 93, 478, 629, 516},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
     {FLOW_CONTROLLER_AIM_ON, -1, 640, 480, 150, 0x00462Fu, 162, 218, 218, 240},
     {FLOW_CONTROLLER_AIM_ON, -1, 640, 480, 150, 0x004634u, 162, 293, 218, 315},
     {FLOW_CONTROLLER_AIM_ON, -1, 640, 480, 150, 0x004635u, 162, 318, 218, 340},
@@ -17835,34 +17865,34 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004473u, 427, 412, 479, 429},
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x60000021u, 140, 40, 500, 444},
     {FLOW_DEVLOG, -1, 640, 480, 150, 0x004704u, 127, 413, 283, 435},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004543u, 62, 234, 425, 259},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004544u, 62, 514, 425, 539},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004547u, 62, 259, 425, 284},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Cu, 62, 310, 425, 335},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Fu, 62, 361, 425, 386},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004680u, 62, 387, 425, 412},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004681u, 62, 412, 425, 437},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004682u, 62, 336, 425, 361},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004686u, 62, 438, 425, 463},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004687u, 62, 463, 425, 488},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004688u, 62, 489, 425, 514},
-    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x60000021u, 40, 50, 600, 434},
-    {FLOW_SETTINGS_ACE, 1, 640, 480, 150, 0x004548u, 62, 234, 425, 259},
-    {FLOW_SETTINGS_ACE, 1, 640, 480, 150, 0x60000021u, 40, 50, 600, 434},
-    {FLOW_SETTINGS_ACE, 2, 640, 480, 150, 0x004549u, 62, 234, 425, 259},
-    {FLOW_SETTINGS_ACE, 2, 640, 480, 150, 0x004685u, 62, 259, 425, 284},
-    {FLOW_SETTINGS_ACE, 2, 640, 480, 150, 0x60000021u, 40, 50, 600, 434},
-    {FLOW_SETTINGS_ACE, 3, 640, 480, 150, 0x00454Du, 62, 234, 425, 259},
-    {FLOW_SETTINGS_ACE, 3, 640, 480, 150, 0x60000021u, 40, 50, 600, 434},
-    {FLOW_SETTINGS_ACE, 4, 640, 480, 150, 0x004545u, 62, 234, 425, 259},
-    {FLOW_SETTINGS_ACE, 4, 640, 480, 150, 0x004546u, 62, 259, 425, 284},
-    {FLOW_SETTINGS_ACE, 4, 640, 480, 150, 0x60000021u, 40, 50, 600, 434},
-    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x00454Au, 62, 234, 425, 259},
-    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x00454Bu, 62, 259, 425, 284},
-    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x00454Eu, 62, 285, 425, 310},
-    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x004683u, 62, 310, 425, 335},
-    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x004684u, 62, 336, 425, 361},
-    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x60000021u, 40, 50, 600, 434},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004543u, 62, 213, 425, 238},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004544u, 62, 494, 425, 519},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004547u, 62, 239, 425, 264},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Cu, 62, 290, 425, 315},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x00454Fu, 62, 341, 425, 366},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004680u, 62, 366, 425, 391},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004681u, 62, 392, 425, 417},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004682u, 62, 315, 425, 340},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004686u, 62, 417, 425, 442},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004687u, 62, 443, 425, 468},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004688u, 62, 468, 425, 493},
+    {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
+    {FLOW_SETTINGS_ACE, 1, 640, 480, 150, 0x004548u, 62, 213, 425, 238},
+    {FLOW_SETTINGS_ACE, 1, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
+    {FLOW_SETTINGS_ACE, 2, 640, 480, 150, 0x004549u, 62, 213, 425, 238},
+    {FLOW_SETTINGS_ACE, 2, 640, 480, 150, 0x004685u, 62, 239, 425, 264},
+    {FLOW_SETTINGS_ACE, 2, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
+    {FLOW_SETTINGS_ACE, 3, 640, 480, 150, 0x00454Du, 62, 213, 425, 238},
+    {FLOW_SETTINGS_ACE, 3, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
+    {FLOW_SETTINGS_ACE, 4, 640, 480, 150, 0x004545u, 62, 213, 425, 238},
+    {FLOW_SETTINGS_ACE, 4, 640, 480, 150, 0x004546u, 62, 239, 425, 264},
+    {FLOW_SETTINGS_ACE, 4, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
+    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x00454Au, 62, 213, 425, 238},
+    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x00454Bu, 62, 239, 425, 264},
+    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x00454Eu, 62, 264, 425, 289},
+    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x004683u, 62, 290, 425, 315},
+    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x004684u, 62, 315, 425, 340},
+    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
     {FLOW_PAGE_TITLE_ACE, -1, 1280, 720, 100, 0x00200Au, 604, 477, 758, 521},
     {FLOW_PAGE_TITLE_ACE, -1, 1280, 720, 100, 0x00200Bu, 770, 477, 941, 521},
     {FLOW_PAGE_TITLE_ACE, -1, 1280, 720, 100, 0x002009u, 953, 477, 1175, 521},
@@ -17874,11 +17904,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x00200Au, 453, 404, 616, 437},
     {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x00200Bu, 625, 404, 806, 437},
     {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x002009u, 453, 446, 693, 479},
-    {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x20000060u, 438, 359, 936, 711},
+    {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x20000060u, 438, 359, 936, 735},
     {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x00200Au, 302, 269, 412, 291},
     {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x00200Bu, 418, 269, 541, 291},
     {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x002009u, 302, 297, 465, 319},
-    {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x20000060u, 292, 239, 624, 474},
+    {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x20000060u, 292, 239, 624, 490},
 /* SWITCH_PAGE_PLACES_END */
 };
 

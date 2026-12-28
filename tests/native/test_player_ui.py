@@ -7849,7 +7849,7 @@ class NativePlayerUiTests(unittest.TestCase):
         medium = lines[-1]
         self.assertEqual(medium["note"],
                          "Medium is used in Enhanced and Ace, with crisp text and FSR 1 on. "
-                         "Authentic uses your settings.")
+                         "Authentic always draws at 1x.")
         settings = run["settings"]
         assert isinstance(settings, dict)
         self.assertEqual(settings.get("graphics_preset"), "medium", "two steps: Low, then Medium")
@@ -7885,7 +7885,7 @@ class NativePlayerUiTests(unittest.TestCase):
         ultra = lines[4]
         self.assertIn("Ultra is used in Enhanced and Ace", ultra["note"])
         self.assertIn("with crisp text, FSR 1 and full 32-bit color on", ultra["note"])
-        self.assertIn("Authentic uses your settings", ultra["note"])
+        self.assertIn("Authentic always draws at 1x", ultra["note"])
         self.assertIn("with crisp text on and FSR 1 off", lines[3]["note"])
         self.assertEqual((lines[-1]["note"],), ("",),
                          "an edited row makes the preset Custom and its note goes")
@@ -9932,7 +9932,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     "library", (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
                                 "KEY_RETURN", "WAIT_MS=250", *to_row, "KEY_RIGHT", "WAIT_MS=150"),
                     wait_background=True,
-                    settings={"performance_mode": True, "resolution_scale": 2,
+                    settings={"performance_mode": True, "resolution_scale": 2, "authentic_draws_at_1x": True,
                               "title_play": {"TEST00005": play}})
                 shown = [page["render_scale"] for page in self.enhanced_pages(run) if "render_scale" in page]
                 self.assertEqual((shown[0], shown[-1]), (held, after), self.focus_trail(run)[-3:])
@@ -11245,8 +11245,12 @@ class NativePlayerUiTests(unittest.TestCase):
                  if line.startswith("[PLAYER_UI_TEST] page_text ")]
         self.assertTrue(any("CHEATS (1 ON)" in line for line in shown), "the seeded cheat is counted")
         self.assertEqual(self.screens(run)[-1], ("library", "2"))
-        self.assertIn("CHEATS", shown[-1])
-        self.assertNotIn("CHEATS (", shown[-1])
+        # The Play mode button says it too while cheats are on (#6091); the count is the other button's.
+        play_mode = "PLAY MODE: WITH CHEATS (LIBRARY DEFAULT)"
+        self.assertIn(play_mode, shown[-1])
+        page = shown[-1].replace(play_mode, "")
+        self.assertIn("CHEATS", page)
+        self.assertNotIn("CHEATS (", page)
 
     # The next UI's controller page (player_ui_nk.h), as the frame line prints it.
     CONTROLLER_FOCUS = {
@@ -17391,6 +17395,10 @@ class NativePlayerUiTests(unittest.TestCase):
     LIBRARY_ENHANCED = {"enhanced": {"default": "enhanced", "af": "16", "text": "on",
                                      "readout": "off", "notice": "on", "smooth": "off"}}
 
+    # What a mode is, in the approved words; a game's page says it before the parts that are on.
+    ENHANCED_IS = "The same game, looking, sounding and running better. "
+    ACE_IS = "Improvements made for this one game. "
+
     @staticmethod
     def play_badges(run: dict[str, object], disc: str) -> list[tuple[str, str]]:
         """Each (library badge, title's own choice) a run showed for `disc`, in order."""
@@ -18041,6 +18049,117 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn(trail[-1], (str(0x2011), str(0x2012)), f"the offer came back: {trail}")
         self.assertEqual(self.title_play(back)["TEST00006"]["ace_offer"], "shown")
 
+    def test_next_ui_resolution_says_that_it_counts_in_enhanced(self) -> None:
+        """#6091: while the library plays in Authentic, which always draws at 1x, the Resolution row
+        says that a higher one is Enhanced's. In an Enhanced library it is the plain value."""
+        for library, values in (("authentic", ["1x native (480x272)", "2x in Enhanced", "4x in Enhanced"]),
+                                ("enhanced", ["1x native (480x272)", "2x (960x544)", "4x"])):
+            with self.subTest(library=library):
+                run = self.next_ui_run("settings", ("WAIT_MS=100",) + ("KEY_RETURN", "WAIT_MS=120") * 2,
+                                       settings={"enhanced": {"default": library}})
+                self.assertEqual([value.strip() for value in re.findall(
+                    r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], values)
+        # With a preset, Enhanced draws at the preset's scale, not the row's. Failing before: "3x in
+        # Enhanced" under Low, whose games draw at 1x.
+        for preset, row, value in (("low", 3, "1x native (480x272)"), ("ultra", 2, "4x in Enhanced")):
+            with self.subTest(preset=preset):
+                run = self.next_ui_run("settings", ("WAIT_MS=100",), settings={
+                    "graphics_preset": preset, "resolution_scale": row, "authentic_draws_at_1x": True})
+                self.assertEqual([shown.strip() for shown in re.findall(
+                    r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], [value])
+        # Performance mode (#5339) holds the choice at 1x: the row still shows it, marked as held, and
+        # there is nothing to hold at 1x. The preset's scale decides that too, not the row's. Failing
+        # before: "1x native (480x272)" for the first, as if the choice were gone.
+        for preset, row, value in (("custom", 2, "2x in Enhanced held"), ("ultra", 1, "4x in Enhanced held"),
+                                   ("low", 3, "1x native (480x272)"), ("custom", 1, "1x native (480x272)")):
+            with self.subTest("performance mode", preset=preset, row=row):
+                run = self.next_ui_run("settings", ("WAIT_MS=100",), settings={
+                    "graphics_preset": preset, "resolution_scale": row, "authentic_draws_at_1x": True,
+                    "performance_mode": True})
+                self.assertEqual([shown.strip() for shown in re.findall(
+                    r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], [value])
+
+    def test_next_ui_wizard_says_the_resolution_a_game_draws_at(self) -> None:
+        """#6091: with 2x chosen, the setup wizard's fonts page says that 2x is Enhanced's, and its last
+        page says what the game will draw at: 1x in Authentic, 2x in Enhanced, and 1x in both while
+        Performance mode (#5339) is on."""
+        native, double = "1x native (480x272)", "2x (960x544)"
+        prefix = "[PLAYER_UI_TEST] page_text "
+        for library, performance, enhanced, draws in (
+                ("authentic", False, double, native), ("enhanced", False, double, double),
+                ("authentic", True, native, native), ("enhanced", True, native, native)):
+            for view, said in (
+                    ("wizard4", f"Resolution in Enhanced: {enhanced}. Authentic is always 1x."),
+                    ("wizard5", f"Resolution {draws} ")):
+                with self.subTest(view=view, library=library, performance=performance):
+                    run = self.next_ui_run(view, ("WAIT_MS=100",), env_extra={"NK_UI_TEST_PAGE_TEXT": "1"},
+                                           settings={"enhanced": {"default": library}, "resolution_scale": 2,
+                                                     "authentic_draws_at_1x": True,
+                                                     "performance_mode": performance})
+                    pages = [" ".join(line[len(prefix):].split()) for line in str(run["stdout"]).splitlines()
+                             if line.startswith(prefix)]
+                    self.assertTrue(pages, run["stdout"])
+                    self.assertIn(said, pages[-1])
+
+    def test_next_ui_a_game_with_cheats_on_is_not_called_authentic(self) -> None:
+        """#6091: with the Cheats switch on, a game's page calls neither the library's Authentic nor
+        the game's own Authentic by that name, and says why; Enhanced keeps its name."""
+        def page(settings: dict[str, object]) -> tuple[str, str]:
+            run = self.next_ui_run("library", (*self.OPEN_FIRST, "WAIT_MS=200"), wait_background=True,
+                                   settings=settings)
+            out = str(run["stdout"])
+            labels = re.findall(r"next_ui_title_play_button disc=TEST00005 label=(.*)", out)
+            lines = re.findall(r"next_ui_title_play_line disc=TEST00005 line=(.*)", out)
+            self.assertTrue(labels and lines, out)
+            return labels[-1].strip(), lines[-1].strip()
+
+        own = {"title_play": {"TEST00005": {"mode": "authentic"}}}
+        enhanced = {"title_play": {"TEST00005": {"mode": "enhanced"}}}
+        why = "Cheats are on, so this isn't Authentic. Turn cheats off to play the game as released."
+        plain = "The original game, as close to a real PSP as possible."
+        self.assertEqual(page({"cheats": False}), ("Play mode: Authentic (library default)", plain))
+        self.assertEqual(page({"cheats": True}), ("Play mode: With cheats (library default)", why))
+        self.assertEqual(page({"cheats": False, **own}), ("Play mode: Authentic", plain))
+        self.assertEqual(page({"cheats": True, **own}), ("Play mode: With cheats", why))
+        label, line = page({"cheats": True, **enhanced})
+        self.assertEqual(label, "Play mode: Enhanced")
+        self.assertTrue(line.startswith(self.ENHANCED_IS + "Enhanced for this game:"), line)
+        # Mods (#6047) take the name away as well. No words are decided for them, so the button is just
+        # "Play mode", with no sentence under it.
+        for settings, mode in (({}, "PLAY MODE"), (own, "PLAY MODE"), (enhanced, "PLAY MODE: ENHANCED")):
+            with self.subTest("mods", settings=settings):
+                run = self.next_ui_run("library", (*self.OPEN_FIRST, "WAIT_MS=200"), wait_background=True,
+                                       settings=settings,
+                                       env_extra={"SR_MODS": "better text", "NK_UI_TEST_PAGE_TEXT": "1"})
+                shown = [line for line in str(run["stdout"]).splitlines()
+                         if line.startswith("[PLAYER_UI_TEST] page_text ")]
+                self.assertTrue(shown, run["stdout"])
+                self.assertIn(mode, shown[-1])
+                self.assertNotIn("AUTHENTIC", shown[-1].upper())
+
+    def test_next_ui_a_games_options_page_says_what_its_mode_is(self) -> None:
+        """#6091: a game's Enhanced options page says what the mode in effect is, in the approved
+        words. Failing before: it described Enhanced in every mode, or Ace for a game with a package."""
+        ace_needs = " Ace needs a build made for this game."
+        said = {
+            "library": "The original game, as close to a real PSP as possible." + ace_needs,
+            "authentic": "The original game, as close to a real PSP as possible." + ace_needs,
+            "enhanced": "The same game, looking, sounding and running better." + ace_needs,
+            "cheats": "Cheats are on, so this isn't Authentic. Turn cheats off to play the game as released.",
+        }
+        for mode, sentence in said.items():
+            with self.subTest(mode=mode):
+                # The page of a game in Authentic has the font note above Play mode.
+                down = self.DOWN_TO_PLAY_MODE if mode == "enhanced" else self.DOWN_PAST_FONTS
+                settings: dict[str, object] = {"cheats": True} if mode == "cheats" else {
+                    "title_play": {"TEST00005": {"mode": mode}}}
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_FIRST, *down, *self.TO_PLAY_OPTIONS, "KEY_RETURN", "WAIT_MS=200"),
+                    wait_background=True, settings=settings)
+                pages = [page for page in self.enhanced_pages(run) if page.get("title") == "TEST00005"]
+                self.assertTrue(pages, run["stdout"])
+                self.assertEqual(pages[-1]["sentence"], sentence)
+
     def test_next_ui_title_play_mode_button_steps_its_modes(self) -> None:
         """#2055: the title page's Play mode button steps Library default, Authentic, Enhanced
         and, only for a game with a package of its own, Ace; the choice is saved for that game
@@ -18602,13 +18721,13 @@ class NativePlayerUiTests(unittest.TestCase):
         the parts list (160 bytes) cut "sharper enlarging" to "sharper e", and the Ace line (256 bytes) was
         cut mid-word, with no ellipsis for the page test to see."""
         enhanced = self.every_part_play_line({"mode": "enhanced"})
-        self.assertTrue(enhanced.startswith("Enhanced for this game: "), enhanced)
+        self.assertTrue(enhanced.startswith(self.ENHANCED_IS + "Enhanced for this game: "), enhanced)
         self.assertTrue(enhanced.endswith("smooth motion, clean pitched sound, 2x finer patches, "
                                           "wider culling, sharper enlarging."), enhanced)
         for words in self.EVERY_PART_WORDS:
             self.assertIn(words, enhanced)
         ace = self.every_part_play_line({"mode": "ace"})
-        self.assertTrue(ace.startswith("Ace for this game: 60 FPS game logic, "), ace)
+        self.assertTrue(ace.startswith(self.ACE_IS + "Ace for this game: 60 FPS game logic, "), ace)
         self.assertTrue(ace.endswith("Smooth motion is off while it runs at 60 FPS: this build "
                                      "smooths only 30 FPS games."), ace)
         for words in self.EVERY_PART_WORDS:
@@ -18631,7 +18750,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return str(lines[-1])
 
         off = play_line({}, {"mode": "enhanced"})
-        self.assertTrue(off.startswith("Enhanced for this game: "), off)
+        self.assertTrue(off.startswith(self.ENHANCED_IS + "Enhanced for this game: "), off)
         self.assertNotIn("texture scaling", off)
         self.assertNotIn("smart 2", off)
         library = play_line({"texscale": "4", "smart2d": "on"}, {"mode": "enhanced"})
@@ -18697,7 +18816,7 @@ class NativePlayerUiTests(unittest.TestCase):
                       "the walk reaches Wider culling's row: " + str(run["stdout"]))
         play_lines = re.findall(r"next_ui_title_play_line disc=TEST00006 line=(.+?)\r?$",
                                 str(run["stdout"]), re.M)
-        self.assertTrue(play_lines and play_lines[-1].startswith("Ace for this game: ") and
+        self.assertTrue(play_lines and play_lines[-1].startswith(self.ACE_IS + "Ace for this game: ") and
                         "wider culling" in play_lines[-1], play_lines)
         # The first frame drawn with Wider culling off is the one the switch happened in.
         toggled = None
@@ -18756,15 +18875,15 @@ class NativePlayerUiTests(unittest.TestCase):
         other_game = {"id": "fixture-cull", "target_title_id": "other-title",
                       "category": "guest_memory_code_hook"}
         ace = self.culling_play_line(2, other_game)   # Authentic -> Enhanced -> Ace
-        self.assertTrue(ace.startswith("Ace for this game: "), ace)
+        self.assertTrue(ace.startswith(self.ACE_IS + "Ace for this game: "), ace)
         self.assertTrue(ace.endswith(" Wider culling does nothing in this game. Its culling "
                                      "package is for another game."), ace)
         usable = self.culling_play_line(2, {**other_game,
                                             "target_title_id": "display-smoke-v1"})
-        self.assertTrue(usable.startswith("Ace for this game: "), usable)
+        self.assertTrue(usable.startswith(self.ACE_IS + "Ace for this game: "), usable)
         self.assertNotIn("Wider culling does nothing", usable)
         enhanced = self.culling_play_line(1, other_game)   # Authentic -> Enhanced
-        self.assertTrue(enhanced.startswith("Enhanced for this game: "), enhanced)
+        self.assertTrue(enhanced.startswith(self.ENHANCED_IS + "Enhanced for this game: "), enhanced)
         self.assertNotIn("Wider culling does nothing", enhanced)
 
     def test_focus_disc_import_recognizes_results_without_a_tier(self) -> None:

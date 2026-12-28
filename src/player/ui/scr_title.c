@@ -687,19 +687,24 @@ bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool w
 }
 
 /* How wide the play mode's button can get, in any mode: what decides its row. */
-static float title_mode_widest(NkUi *ui, uint32_t flags) {
-    return fmaxf(nk_ui_button_width(ui, NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_AUTHENTIC), flags),
+static float title_mode_widest(NkUi *ui, const PlayerUiTitle *title, uint32_t flags) {
+    const char *authentic = title->with_cheats ? NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_CHEATS)
+                                               : NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_AUTHENTIC);
+    return fmaxf(nk_ui_button_width(ui, authentic, flags),
                  nk_ui_button_width(ui, NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_ENHANCED), flags));
 }
 
 /* The play mode's button always names the mode in effect. Where the longest of its labels does
    not fit beside the buttons before it, it starts a row of its own, whichever mode is on, so a
    press that changes the mode leaves it under the pointer. A label wider than a row leaves out
-   that the mode is the library's default, then the words "Play mode". */
+   that the mode is the library's default, then the words "Play mode". With cheats or mods on,
+   Authentic goes by no width under that name (#6091): the shortest label is "Play mode" then. */
 static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *title,
                               uint32_t size, NkUiId up) {
     const char *label = safe_text(title->ace_label, NK_UI_STR(TITLE_PLAY_MODE));
-    const char *mode = safe_text(title->play_badge, NK_UI_STR(ADAPTER_MODE_AUTHENTIC));
+    const bool altered = title->play_badge == NULL && (title->with_cheats || title->with_mods);
+    const char *mode = altered ? NK_UI_STR(TITLE_PLAY_MODE)
+                               : safe_text(title->play_badge, NK_UI_STR(ADAPTER_MODE_AUTHENTIC));
     char named[96];
     uint32_t flags = size | NK_UI_BUTTON_NOT_DEFAULT |
         (title->ace_in_effect ? NK_UI_BUTTON_PRIMARY : 0u) |
@@ -707,12 +712,12 @@ static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *
     if (nk_ui_button_width(ui, label, flags) > flow->width) {
         (void)snprintf(named, sizeof(named), NK_UI_STR(FORM_NAME_VALUE_FORMAT),
                        NK_UI_STR(TITLE_PLAY_MODE), mode);
-        label = named;
+        label = !altered ? named : title->with_cheats ? NK_UI_STR(ADAPTER_TITLE_MODE_CHEATS) : mode;
         if (nk_ui_button_width(ui, label, flags) > flow->width) label = mode;
     }
     {
         const float drawn = nk_ui_button_width(ui, label, flags);
-        const float widest = fmaxf(drawn, title_mode_widest(ui, flags));
+        const float widest = fmaxf(drawn, title_mode_widest(ui, title, flags));
         nk_ui_flow_item(ui, flow, widest);
         flow->used -= widest - drawn; /* the next button follows the label drawn */
     }
@@ -1060,7 +1065,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                        it by. They are named instead. */
                     const bool mode_under = has_primary && has_mode &&
                         nk_ui_button_width(ui, primary, primary_flags) + row.gap +
-                                title_mode_widest(ui, NK_UI_BUTTON_LARGE) > flow.width;
+                                title_mode_widest(ui, title, NK_UI_BUTTON_LARGE) > flow.width;
                     uint32_t mode_row = 0u;
                     if (has_primary) {
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, primary, primary_flags));

@@ -497,6 +497,10 @@ typedef struct {
        status; the title's page shows it beside library_status, which stays the game's own.
        Last, as above. */
     const char *older_save_detail;
+    /* Cheats, or mods, are on, so a start in Authentic is not called that (#6091): the Play mode
+       button doesn't say it at any width. Last, as above. */
+    bool with_cheats;
+    bool with_mods;
 } PlayerUiTitle;
 
 /* The adapter and state share this decision. When the on-device builder

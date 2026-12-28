@@ -412,7 +412,9 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             /* The play mode (#2055): one row that opens Settings > Enhanced, where the
                library's default and each part are (#2007). */
             if (settings_row(ui, 12u, PLAYER_UI_ID_SETTINGS_ACE_OPEN, NK_UI_STR(SETTINGS_PLAY_MODE),
-                             NK_UI_STR(SETTINGS_HELP_PLAY_MODE),
+                             /* The approved sentence of the library's mode (#6091). */
+                             model->enhanced_library_on ? NK_UI_STR(ADAPTER_MODE_ENHANCED_DESCRIPTION)
+                                                        : NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION),
                              model->enhanced_library_on ? NK_UI_STR(SETTINGS_ENHANCED_OPTIONS)
                                                         : NK_UI_STR(SETTINGS_AUTHENTIC_OPTIONS),
                              false, rows)) {

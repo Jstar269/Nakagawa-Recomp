@@ -334,7 +334,7 @@ static int test_wrapped_lines_fit_their_box(void) {
         "Stick       0,      0",
         "PSP    128, 128  in dead zone",
         "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color on. "
-        "Authentic uses your settings. This version smooths only 30 FPS games. The choice here "
+        "Authentic always draws at 1x. This version smooths only 30 FPS games. The choice here "
         "applies when this game's 60 FPS game logic is off. Shows more 3D space; the HUD keeps "
         "its shape. Some objects pop in. It is still the same game, if a little wider than it was.",
     };

@@ -72,6 +72,9 @@ NEUTRAL_STALL_OBSERVATIONS = {
 # phase=ace_mode boot event. Its pictures are enhanced, so it is never boot evidence, whatever
 # else the log shows.
 ACE_ON_RE = re.compile(r"(?:^|\s)ACE_MODE: on \(")
+# A run with mods on reads their files in place of the disc's (src/rt/iso_mods.c, #6047), so it is not
+# the game as it is. A mod that was left out changes nothing and does not count.
+MODS_ON_RE = re.compile(r"(?:^|\s)DISC_MODS: on: ")
 # A run with the presentation upscaler on (SR_PRESENT_UPSCALE, #1273) is stamped the same way: an
 # "ACE_MODE: present upscale <mode>" line and a phase=present_upscale boot event. Its window is
 # enhanced, so it is never boot evidence either.
@@ -142,6 +145,7 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
     malformed_paths = 0
     faults: list[str] = []
     ace_mode = False
+    mods = False
     library_survey = False
     present_upscale: str | None = None
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -157,6 +161,8 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
                 faults.append(line.strip())
             if ACE_ON_RE.search(line):
                 ace_mode = True
+            if MODS_ON_RE.search(line):
+                mods = True
             if LIBRARY_SURVEY_RE.search(line):
                 library_survey = True
             upscale = PRESENT_UPSCALE_RE.search(line)
@@ -246,6 +252,8 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         reasons.append("timing-package-run")
     if cheats_applied:
         reasons.append("cheats-applied-run")
+    if mods:
+        reasons.append("mods-run")
     if library_survey:
         reasons.append("library-survey-run")
 
@@ -274,6 +282,7 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         "presentUpscale": present_upscale,
         "timingPackage": timing_package,
         "cheatsApplied": cheats_applied,
+        "mods": mods,
         "librarySurvey": library_survey,
         "disqualifyingReasons": reasons,
         "events": events,
