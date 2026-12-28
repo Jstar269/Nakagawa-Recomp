@@ -1672,13 +1672,10 @@ static int check_psp_measured_sort(void) {
             }
         }
     }
-    /* Other sizes, abs and constant S lanes, and T or D prefixes are unmeasured: refused. */
+    /* The other sizes are unmeasured: refused. */
     static const struct { uint32_t w, ctrl0, ctrl1, ctrl2; } refuse[] = {
         {0xd0400088u, 0xe4u, 0xe4u, 0u},      /* vsrt1.p */
-        {0xd0408088u, 0x001e4u, 0xe4u, 0u},   /* abs on lane 0 */
-        {0xd0408088u, 0x010e4u, 0xe4u, 0u},   /* constant lane 0 */
-        {0xd0498088u, 0xe4u, 0x1bu, 0u},      /* T prefix */
-        {0xd0498088u, 0xe4u, 0xe4u, 0x1u},    /* D prefix */
+        {0xd0498008u, 0xe4u, 0xe4u, 0u},      /* vsrt4.t */
     };
     for (unsigned r = 0; r < sizeof(refuse) / sizeof(refuse[0]); r++) {
         CpuState s, before;
@@ -2084,10 +2081,6 @@ static int check_psp_measured_forms2(void) {
     }
     /* Unmeasured prefixes and widths refuse with no state change. */
     static const struct { uint32_t word, spfx, dpfx; } refuse[] = {
-        {0xd0200000u, 0x0f00e4u, 0u},     /* vrnds.s under negate-all */
-        {0xd0218080u, 0xe4u, 0x3u},       /* vrndi.q under a D prefix */
-        {0xd0320088u, 0x1e4u, 0u},        /* vf2h.p, abs on lane 0 */
-        {0xd0320088u, 0x10e4u, 0u},       /* vf2h.p, constant lane 0 */
         {0xd0320008u, 0xe4u, 0u},         /* vf2h.s */
         {0xd0328008u, 0xe4u, 0u},         /* vf2h.t */
         {0xd0390088u, 0xe4u, 0u},         /* vc2i.p */
@@ -2109,8 +2102,8 @@ static int check_psp_measured_forms2(void) {
  * cell of the measured stream, whose second pass was identical. Each cell is the
  * production interpreter on vfad/vavg S200, C000 with the operand set in C000, the S
  * prefix in force and a VFPU_CC preset; only S200 may change, the prefix is consumed and
- * CC is untouched. wzyx at .p and .t swizzles past the width, which the measurement does
- * not fix in general, so those cells must be refused with no state change. */
+ * CC is untouched. wzyx at .p and .t swizzles past the width: a lane that reads outside adds
+ * nothing, and a lane past the width that reads inside joins the sum (PSP-VFPU-PREFIX-002). */
 static int check_psp_measured_funnel(void) {
     static const uint32_t ops[26][4] = {
         {0x4b800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u},
@@ -2140,8 +2133,7 @@ static int check_psp_measured_funnel(void) {
         {0x3fc00000u, 0x40100000u, 0xbe000000u, 0x322bcc77u},
         {0x7149f2cau, 0x40400000u, 0xf149f2cau, 0x00000000u},
     };
-    /* want[form][size][prefix][set]: form vfad/vavg, size .p/.t/.q, prefix none/negate-all/wzyx
-     * (wzyx at .q only: at .p and .t it swizzles past the width and is refused). */
+    /* want[form][size][prefix][set]: form vfad/vavg, size .p/.t/.q, prefix none/negate-all/wzyx. */
     static const uint32_t want[2][3][3][26] = {
         {
             {
@@ -2155,11 +2147,11 @@ static int check_psp_measured_funnel(void) {
                  0x00000000u, 0x00000000u, 0x7f800001u, 0xff800000u, 0x7f800001u, 0xc0000000u,
                  0x7f800001u, 0x00000000u, 0x00000000u, 0xff800000u, 0x7f800000u, 0xc0000001u,
                  0xc0700000u, 0xf149f2cau},
-                {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u},
+                {0x4b7ffffeu, 0x00000000u, 0x3f7ffffeu, 0x00000000u, 0x71c9f2cau, 0xf149f2cau,
+                 0x40a00000u, 0x40e00000u, 0x3f800000u, 0x42c80000u, 0x00000000u, 0xbf800000u,
+                 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7f800001u, 0x00000000u,
+                 0x7f800001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+                 0xbf400000u, 0x7149f2cau},
             },
             {
                 {0x4b800001u, 0x40400000u, 0x3f800001u, 0x3f800001u, 0x00000000u, 0x00000000u,
@@ -2172,11 +2164,11 @@ static int check_psp_measured_funnel(void) {
                  0x00000000u, 0x00000000u, 0x7f800001u, 0xff800000u, 0x7f800001u, 0x7f800001u,
                  0x7f800001u, 0x00000000u, 0x00000000u, 0xff800000u, 0x7f800000u, 0xc0400002u,
                  0xc0680000u, 0x00000000u},
-                {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u},
+                {0x4b800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u, 0x71c9f2cau, 0xf1c9f2cau,
+                 0x40a00000u, 0x40e00000u, 0x3f800000u, 0x42c80000u, 0x3f800000u, 0x40000000u,
+                 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7f800001u, 0x7f800001u,
+                 0x7f800001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x3f800001u,
+                 0xbf600000u, 0x00000000u},
             },
             {
                 {0x4b800001u, 0x4b800001u, 0x3f800001u, 0x3f800001u, 0x00000000u, 0x00000000u,
@@ -2208,11 +2200,11 @@ static int check_psp_measured_funnel(void) {
                  0x00000000u, 0x00000000u, 0x7f800001u, 0xff800000u, 0x7f800001u, 0xbf800000u,
                  0x7f800001u, 0x00000000u, 0x00000000u, 0xff7fffffu, 0x7f7fffffu, 0xbf800001u,
                  0xbff00000u, 0xf0c9f2cau},
-                {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u},
+                {0x4afffffeu, 0x00000000u, 0x3efffffeu, 0x00000000u, 0x7149f2cau, 0xf0c9f2cau,
+                 0x40200000u, 0x40600000u, 0x3f000000u, 0x42480000u, 0x00000000u, 0xbf000000u,
+                 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7f800001u, 0x00000000u,
+                 0x7f800001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+                 0xbec00000u, 0x70c9f2cau},
             },
             {
                 {0x4aaaaaacu, 0x3f800000u, 0x3eaaaaacu, 0x3eaaaaacu, 0x00000000u, 0x00000000u,
@@ -2225,11 +2217,11 @@ static int check_psp_measured_funnel(void) {
                  0x00000000u, 0x00000000u, 0x7f800001u, 0xff800000u, 0x7f800001u, 0x7f800001u,
                  0x7f800001u, 0x00000000u, 0x00000000u, 0xff2aaaaau, 0x7f2aaaaau, 0xbf800001u,
                  0xbf9aaaabu, 0x00000000u},
-                {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-                 0x00000000u, 0x00000000u},
+                {0x4aaaaaabu, 0x3eaaaaabu, 0x3eaaaaabu, 0x3eaaaaabu, 0x7106a1dcu, 0xf106a1dcu,
+                 0x3fd55555u, 0x40155556u, 0x3eaaaaabu, 0x42055556u, 0x3eaaaaabu, 0x3f2aaaabu,
+                 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7f800001u, 0x7f800001u,
+                 0x7f800001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x3eaaaaacu,
+                 0xbe955554u, 0x00000000u},
             },
             {
                 {0x4a800001u, 0x4a800001u, 0x3e800001u, 0x3e800001u, 0x00000000u, 0x00000000u,
@@ -2272,25 +2264,17 @@ static int check_psp_measured_funnel(void) {
                     s.vfpuCtrl[3] = 0x15u;
                     before = s;
                     const int kind = sr_vfpu_interp(&s, words[f][z]);
-                    const int refused = p == 2 && z < 2;
-                    int ok;
-                    if (refused) {
-                        ok = kind == SR_VFPU_OTHER && memcmp(&s, &before, sizeof(s)) == 0;
-                    } else {
-                        before.vi[di[0]] = want[f][z][p][i];
-                        before.vfpuCtrl[0] = 0xe4u;
-                        ok = kind == SR_VFPU_COMPUTE &&
-                             memcmp(s.vi, before.vi, sizeof(s.vi)) == 0 &&
-                             memcmp(s.vfpuCtrl, before.vfpuCtrl, sizeof(s.vfpuCtrl)) == 0;
-                    }
+                    before.vi[di[0]] = want[f][z][p][i];
+                    before.vfpuCtrl[0] = 0xe4u;
+                    const int ok = kind == SR_VFPU_COMPUTE && memcmp(s.vi, before.vi, sizeof(s.vi)) == 0 &&
+                                   memcmp(s.vfpuCtrl, before.vfpuCtrl, sizeof(s.vfpuCtrl)) == 0;
                     g_checks++;
                     if (!ok) {
                         g_failures++;
                         bad = 1;
                         fprintf(stderr, "FAIL: PSP-VFPU-FUNNEL-001 %s.%c set %d prefix 0x%05x: "
-                                "psp=0x%08x interp=0x%08x kind=%d%s\n", forms[f], sizes[z], i,
-                                prefixes[p], refused ? 0u : want[f][z][p][i], s.vi[di[0]], kind,
-                                refused ? " (want refused)" : "");
+                                "psp=0x%08x interp=0x%08x kind=%d\n", forms[f], sizes[z], i,
+                                prefixes[p], want[f][z][p][i], s.vi[di[0]], kind);
                     }
                 }
             }
@@ -2327,10 +2311,10 @@ static int check_psp_measured_funnel(void) {
                     read_stage[r].want, s.vi[di[0]], kind);
         }
     }
-    /* .s and a swizzle past the width are unmeasured: refused. */
+    /* .s is unmeasured: refused. */
     static const struct { uint32_t w, ctrl0, ctrl1, ctrl2; } refuse[] = {
         {0xd0460008u, 0xe4u, 0xe4u, 0u},      /* vfad.s */
-        {0xd0468008u, 0xe7u, 0xe4u, 0u},      /* vfad.t, lane 0 swizzled from lane 3 */
+        {0xd0470008u, 0xe4u, 0xe4u, 0u},      /* vavg.s */
     };
     for (unsigned r = 0; r < sizeof(refuse) / sizeof(refuse[0]); r++) {
         CpuState s, before;
@@ -3344,28 +3328,28 @@ static int check_vrndi_rule_cells(void) {
         if (c >= 0) seq_ok &= memcmp(&aot, &interp, sizeof(aot)) == 0;
         CHECKB(bad, seq_ok, "six vrndi.s draws from the thread-entry RCX follow the rule in both lanes");
     }
-    /* Outside the measured domain the interpreter refuses with no state change (the AOT
-     * body stops the run on the same prefix test; tools/test_codegen_vfpu_fallback.py
-     * executes that branch): a pending S, T or D prefix, the .p/.t/.q widths, and the
-     * form with no recorded rule (vrnds.s), and vrndf1.s/vrndf2.s under a prefix
-     * (their identity-prefix draws are check_vfpu_forms_measured's). */
-    static const struct { uint32_t w, pfx[3]; } refused[] = {
-        {0xd0210000u, {0xf00e4u, 0xe4u, 0u}},    /* vrndi.s, S prefix pending */
-        {0xd0210000u, {0xe4u, 0x1bu, 0u}},       /* vrndi.s, T prefix pending */
-        {0xd0210000u, {0xe4u, 0xe4u, 0x100u}},   /* vrndi.s, D write mask on lane 0 */
-        {0xd0210000u, {0xe4u, 0xe4u, 0x1u}},     /* vrndi.s, D saturation [0, 1] */
-        {0xd0220000u, {0xf00e4u, 0xe4u, 0u}},    /* vrndf1.s, S prefix pending */
-        {0xd0230000u, {0xe4u, 0x1bu, 0u}},       /* vrndf2.s, T prefix pending */
+    /* PSP-VFPU-PREFIX-002: an S or T prefix changes no draw; D's mask bit keeps the register and the draw is
+     * still taken; D's saturation acts on vrndf1/vrndf2 and not on vrndi. */
+    static const struct { uint32_t w, pfx[3], kept; } prefixed[] = {
+        {0xd0210000u, {0xf00e4u, 0xe4u, 0u}, 0u},    /* vrndi.s, S prefix pending */
+        {0xd0210000u, {0xe4u, 0x1bu, 0u}, 0u},       /* vrndi.s, T prefix pending */
+        {0xd0210000u, {0xe4u, 0xe4u, 0x100u}, 1u},   /* vrndi.s, D write mask on lane 0 */
+        {0xd0210000u, {0xe4u, 0xe4u, 0x1u}, 0u},     /* vrndi.s, D saturation [0, 1] */
+        {0xd0220000u, {0xf00e4u, 0xe4u, 0u}, 0u},    /* vrndf1.s, S prefix pending */
+        {0xd0230000u, {0xe4u, 0x1bu, 0u}, 0u},       /* vrndf2.s, T prefix pending */
     };
-    for (size_t r = 0; r < sizeof(refused) / sizeof(refused[0]); r++) {
-        CpuState s;
+    for (size_t r = 0; r < sizeof(prefixed) / sizeof(prefixed[0]); r++) {
+        CpuState s, plain;
         setup_identity_compute(&s);
         sr_vfpu_thread_ctrl_init(&s);
-        for (int i = 0; i < 3; i++) s.vfpuCtrl[i] = refused[r].pfx[i];
-        const CpuState before = s;
-        const int kind = sr_vfpu_interp(&s, refused[r].w);
-        CHECKB(bad, kind == SR_VFPU_OTHER && memcmp(&s, &before, sizeof(s)) == 0,
-               "unmeasured vrnd form or prefix fails closed with no state change");
+        plain = s;
+        for (int i = 0; i < 3; i++) s.vfpuCtrl[i] = prefixed[r].pfx[i];
+        const uint32_t before = s.vi[0];
+        CHECKB(bad, sr_vfpu_interp(&plain, prefixed[r].w) == SR_VFPU_COMPUTE &&
+                        sr_vfpu_interp(&s, prefixed[r].w) == SR_VFPU_COMPUTE && plain.vi[0] != before,
+               "a vrnd form under a prefix draws");
+        if (prefixed[r].kept) plain.vi[0] = before;
+        CHECKB(bad, memcmp(&s, &plain, sizeof(s)) == 0, "a vrnd form under a prefix follows the recorded rule");
     }
     return bad;
 }
@@ -3753,20 +3737,13 @@ static int check_vfpu_forms_measured(void) {
      * executes that branch): a prefix no record covers, and the widths no cell covered. The
      * prefixes that are recorded are in check_pspautotests_prefixes() and prefixed[] below. */
     static const struct { uint32_t w, pfx[3]; } refused[] = {
-        {0xd0330088u, {0x001e4u, 0xe4u, 0u}},   /* vh2f.p, abs on lane 0 */
-        {0xd0330088u, {0x020e4u, 0xe4u, 0u}},   /* vh2f.p, constant lane 1 */
         {0xd0338008u, {0xe4u, 0xe4u, 0u}},      /* vh2f.t */
         {0xd0338088u, {0xe4u, 0xe4u, 0u}},      /* vh2f.q */
         {0xd0380008u, {0x5001bu, 0xe4u, 0u}},   /* vuc2i.s, swizzle off lane 0 */
         {0xd0380088u, {0xe4u, 0xe4u, 0u}},      /* vuc2i.p */
-        {0xd0450008u, {0xe4u, 0xe4u, 0x100u}},  /* vsocp.s, D write mask */
-        {0xd0450008u, {0x001e4u, 0xe4u, 0u}},   /* vsocp.s, abs on lane 0 */
         {0xd0458008u, {0xe4u, 0xe4u, 0u}},      /* vsocp.t */
-        {0xd37f0008u, {0x5001bu, 0xe4u, 0u}},   /* vwbn.s, swizzle off lane 0 */
-        {0xd37f0008u, {0xe4u, 0xe4u, 0x1u}},    /* vwbn.s, D saturation */
         {0xd37f0088u, {0xe4u, 0xe4u, 0u}},      /* vwbn.p */
         {0xd3e08080u, {0xe4u, 0xe4u, 0u}},      /* vwbn.q */
-        {0xd0220000u, {0xe4u, 0xe4u, 0x3u}},    /* vrndf1.s, D saturation */
     };
     for (size_t r = 0; r < sizeof(refused) / sizeof(refused[0]); r++) {
         CpuState s;
@@ -3958,12 +3935,11 @@ static int check_pspautotests_vdet(void) {
         expect.vi[di[0]] = undefined_rows[k].want;
         bad |= psp_autotest_cell("vdet undefined.expected", undefined_rows[k].form, 0u, &before, &expect);
     }
-    /* vdet.s (undefined.expected records +0 for one input, too little to fix a rule) and any
-     * pending prefix (prefix_lanes.expected records constants in the lanes past .p taking
-     * part in the sum, which no lane models) stay refused. */
+    /* vdet.s (undefined.expected records +0 for one input, too little to fix a rule) and vdet.t and
+     * vdet.q under a prefix (no record) stay refused. */
     bad |= psp_autotest_refused("vdet.s", 0x67080400u, 0xe4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vdet.p under an S prefix", 0x67080480u, 0xf00e4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vdet.p under a T prefix", 0x67080480u, 0xe4u, 0x1bu, 0u);
+    bad |= psp_autotest_refused("vdet.t under an S prefix", 0x67088400u, 0xf00e4u, 0xe4u, 0u);
+    bad |= psp_autotest_refused("vdet.q under a T prefix", 0x67088480u, 0xe4u, 0x1bu, 0u);
     bad |= psp_autotest_refused("vdet.q under a D prefix", 0x67088480u, 0xe4u, 0xe4u, 0x1u);
     return bad;
 }
@@ -4011,12 +3987,9 @@ static int check_pspautotests_vsbn(void) {
             expect.vi[di[0]] = rows[k].want[j];
             bad |= psp_autotest_cell("vsbn.s vector.expected", "vsbn-s-recorded", 0u, &before, &expect);
         }
-    /* No width but .s and no pending prefix was recorded. */
+    /* No width but .s was recorded. */
     bad |= psp_autotest_refused("vsbn.p", 0x61040081u, 0xe4u, 0xe4u, 0u);
     bad |= psp_autotest_refused("vsbn.q", 0x61048081u, 0xe4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vsbn.s under an S prefix", 0x61040001u, 0xf00e4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vsbn.s under a T prefix", 0x61040001u, 0xe4u, 0xf00e4u, 0u);
-    bad |= psp_autotest_refused("vsbn.s under a D prefix", 0x61040001u, 0xe4u, 0xe4u, 0x100u);
     return bad;
 }
 
@@ -4047,11 +4020,9 @@ static int check_pspautotests_vt5551_vt5650(void) {
         expect.vi[di[1]] = rows[k].want[1];
         bad |= psp_autotest_cell(rows[k].label, NULL, rows[k].w, &before, &expect);
     }
-    /* The other widths and every prefix are unrecorded. */
+    /* The other widths are unrecorded. */
     bad |= psp_autotest_refused("vt5551.p", 0xd05a0080u, 0xe4u, 0xe4u, 0u);
     bad |= psp_autotest_refused("vt5650.t", 0xd05b8000u, 0xe4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vt5551.q under negate-all", 0xd05a8081u, 0xf00e4u, 0xe4u, 0u);
-    bad |= psp_autotest_refused("vt5650.q under a D write mask", 0xd05b8081u, 0xe4u, 0xe4u, 0x100u);
     return bad;
 }
 
@@ -4102,8 +4073,8 @@ static int check_pspautotests_byte_unpack_sizes(void) {
  * prefix_consume, prefix_sat, prefix_ctrl, prefix_lanes and prefix_unpack .expected, with rows of
  * vrot, overlap_vcrsp and fcr31 .expected for two operand overlaps and one product, all recorded
  * on a PSP. A row is one instruction with the prefix words in force before it, the operands in
- * C000, C100, C110 and C200, and the C000 the PSP printed. A PR_STOP row keeps the recorded word but the
- * record does not fix the form's rule, so the interpreter refuses it with no state change; the
+ * C000, C100, C110 and C200, and the C000 the PSP printed. A PR_STOP row keeps the recorded word of a form
+ * with no known rule, which the interpreter refuses with no state change; the
  * generated body's stop on the same prefixes is compared in check_alias_edge_sweep(). */
 enum { PR_BOTH, PR_ROUTED, PR_STOP };
 typedef struct {
@@ -4244,9 +4215,9 @@ static int check_pspautotests_prefixes(void) {
          {0x3f800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
         {"vcrs.t", 0x66858400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x3f800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
-        {"vcrsp.t", 0xf2858400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vcrsp.t", 0xf2858400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0xc3110000u, 0xc1200000u, 0x00000000u, 0x00000000u}},
-        {"vqmul.q", 0xf2858480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vqmul.q", 0xf2858480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0xc3020000u, 0xc3480000u, 0x42700000u, 0x00000000u}},
         {"vmov.q", 0xd0008480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
@@ -4292,7 +4263,7 @@ static int check_pspautotests_prefixes(void) {
          {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
         {"vocp.q", 0xd0448480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
-        {"vsocp.p", 0xd0450480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vsocp.p", 0xd0450480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x00000000u, 0x3f800000u, 0x3f800000u, 0x00000000u}},
         {"vbfy1.q", 0xd0428480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_ROUTED,
          {0x3f800000u, 0x00000000u, 0x3f800000u, 0x00000000u}},
@@ -4334,27 +4305,27 @@ static int check_pspautotests_prefixes(void) {
          {0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u}},
         {"vcmp.q", 0x6c058482u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
-        {"vrot.q", 0xf3a08480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vrot.q", 0xf3a08480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0xbf3504f0u, 0x00000000u, 0x00000000u, 0x00000000u}},
-        {"vmmov.q", 0xf3808480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vmmov.q", 0xf3808480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x3fc00000u, 0xc0200000u, 0x40600000u, 0xc0900000u}},
         {"vmzero.q", 0xf3868080u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
         {"vmidt.q", 0xf3838080u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x3f800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
-        {"vmscl.q", 0xf2058480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vmscl.q", 0xf2058480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x41700000u, 0xc1c80000u, 0x420c0000u, 0xc2340000u}},
         {"vmmul.q", 0xf004a480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0xc3ebf000u, 0xc46e0000u, 0xc4b12400u, 0xc4edcc00u}},
-        {"vtfm4.q", 0xf1858480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vtfm4.q", 0xf1858480u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0xc2dc0000u, 0x453b8000u, 0x42aa0000u, 0x00000000u}},
-        {"vhtfm4.q", 0xf1858400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vhtfm4.q", 0xf1858400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x42830000u, 0x44b40000u, 0x42110000u, 0x00000000u}},
-        {"vtfm3.t", 0xf1058400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vtfm3.t", 0xf1058400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x428c0000u, 0x44af0000u, 0x00000000u, 0x00000000u}},
-        {"vwbn.s", 0xd30a0400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vwbn.s", 0xd30a0400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
-        {"vsbn.s", 0x61050400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
+        {"vsbn.s", 0x61050400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_BOTH,
          {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
         {"vsbz.s", 0xd0360400u, 0xf00b1u, 0x0f40du, 0x055u, 0, PR_STOP,
          {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
@@ -4549,7 +4520,7 @@ static int check_pspautotests_prefixes(void) {
          {0x40400000u, 0x00000000u, 0x00000000u, 0x00000000u}},
         {"vdet.p", 0x67080480u, 0x000e4u, 0x000e4u, 0x000u, 9, PR_BOTH,
          {0xbf800000u, 0x00000000u, 0x00000000u, 0x00000000u}},
-        {"vdet.p s=[x,y,3,1/2] t=[x,y,2,1]", 0x67080480u, 0x0c4c4u, 0x0c064u, 0x000u, 9, PR_STOP,
+        {"vdet.p s=[x,y,3,1/2] t=[x,y,2,1]", 0x67080480u, 0x0c4c4u, 0x0c064u, 0x000u, 9, PR_BOTH,
          {0x40b00000u, 0x00000000u, 0x00000000u, 0x00000000u}},
         /* prefix_unpack.expected */
         {"vuc2ifs.s", 0xd0380400u, 0x000e4u, 0x000e4u, 0x000u, 10, PR_BOTH,
@@ -4765,6 +4736,7 @@ static int check_pspautotests_prefixes(void) {
             ok &= interp.vfpuCtrl[0] == 0xe4u && interp.vfpuCtrl[1] == 0xe4u && interp.vfpuCtrl[2] == 0u;
             if (row->how == PR_BOTH) {
                 if (c >= 0) overlap_diff_run_codegen(&aot, c);
+                aot.pc = interp.pc;     /* a generated body names its address before it calls the interpreter */
                 ok &= c >= 0 && memcmp(&aot, &interp, sizeof(aot)) == 0;
             }
         }
@@ -4778,12 +4750,181 @@ static int check_pspautotests_prefixes(void) {
                 row->want[3], interp.vi[lane[0]], interp.vi[lane[1]], interp.vi[lane[2]], interp.vi[lane[3]],
                 aot.vi[lane[0]], aot.vi[lane[1]], aot.vi[lane[2]], aot.vi[lane[3]]);
     }
-    /* No record shows lane 0's write mask on a last-lane form wider than .s. */
-    bad |= psp_autotest_refused("vrcp.p under lane 0's write mask", 0xd0100480u, 0xe4u, 0xe4u, 0x100u);
-    bad |= psp_autotest_refused("vrcp.t under lane 0's write mask", 0xd0108400u, 0xe4u, 0xe4u, 0x100u);
-    bad |= psp_autotest_refused("vrcp.q under lane 0's write mask", 0xd0108480u, 0xe4u, 0xe4u, 0x100u);
-    bad |= psp_autotest_refused("vdiv.q under lane 0's write mask", 0x63858480u, 0xe4u, 0xe4u, 0x100u);
     bad |= check_prefixes_extended_by_rule();
+    return bad;
+}
+
+/* PSP-VFPU-PREFIX-002 (PSP-3000, 2026-12-27, probe case vfpu-prefix-forms, issues #326 and #5706): 69 forms, each
+ * without a prefix over three operand sets (row n) and under eight vpfxs, eight vpfxt and eight vpfxd or combined
+ * words over two of them (rows s0 to d1). A digest is the FNV-1a hash of one recorded row: for each cell a word of
+ * flags (another register changed, VFPU_CC changed, a prefix is left; against the same set without a prefix: the
+ * matrix's other columns, the random unit), then the destination's four words. stop_s and stop_d are the cells
+ * that both lanes refuse, left out of the digest: their swizzle leaves the width of an unpack or a pair pack, and the
+ * PSP then gives an earlier word of its prefix unit. */
+static uint32_t prefix_forms_hash(uint32_t h, uint32_t w) {
+    for (int b = 0; b < 4; b++) h = (h ^ ((w >> (8 * b)) & 0xffu)) * 0x01000193u;
+    return h;
+}
+
+static int check_vfpu_prefix_forms_measured(void) {
+    enum { PLAIN, SEED, MATRIX, ON_S, ON_T };           /* where the result is */
+    static const uint32_t source[8] = {0xf00e4u, 0x00fe4u, 0x000b1u, 0x0001bu, 0x00000u, 0x0f0e4u, 0x0ffe4u, 0x440d0u};
+    static const uint32_t dest[8][3] = {
+        {0xe4u, 0xe4u, 0x055u}, {0xe4u, 0xe4u, 0x0ffu}, {0xe4u, 0xe4u, 0xa00u}, {0xe4u, 0xe4u, 0x500u},
+        {0xe4u, 0xe4u, 0x231u}, {0xf00e4u, 0xf00e4u, 0u}, {0x00fe4u, 0x0f0e4u, 0u}, {0x0001bu, 0x000b1u, 0x0ffu},
+    };
+    static const uint32_t sets[3][3][8] = {             /* C000, then C010 */
+        {{0x3fc00000u, 0xc0100000u, 0x40400000u, 0x3f200000u, 0x3f400000u, 0x40800000u, 0xbfc00000u, 0x40200000u},
+         {0xffc00022u, 0x7f800000u, 0x00000001u, 0x80000000u, 0x3f800000u, 0xff800000u, 0x80000001u, 0x00000000u},
+         {0x00000000u, 0x7f800033u, 0x807fffffu, 0xbf800000u, 0x80000000u, 0x40000000u, 0x7f800000u, 0x7fc00011u}},
+        {{0x00000001u, 0x80000001u, 0x00000000u, 0x007fffffu, 0x00000000u, 0x00000000u, 0x00000001u, 0x00800000u},
+         {0x807fffffu, 0x00800000u, 0x80000000u, 0x3fc00000u, 0x80000000u, 0x007fffffu, 0x80000001u, 0x3fc00000u},
+         {0x7fc00000u, 0x00000001u, 0xff800000u, 0x80800000u, 0x00000001u, 0x7fc00000u, 0x80000001u, 0x807fffffu}},
+        {{0x82404120u, 0x7f80ff01u, 0x01020304u, 0x60dcba98u, 0x3c00c000u, 0x7bff0400u, 0x41204280u, 0xc120c0a0u},
+         {0x41208480u, 0xc0a0c0a0u, 0x42c83e00u, 0x7c01fe00u, 0x80402010u, 0x00ff00ffu, 0x7fffffffu, 0x80000000u},
+         {0x00000000u, 0xffffffffu, 0x3f800000u, 0xbf800000u, 0x00000001u, 0x00018000u, 0x7fff8000u, 0x12345678u}},
+    };
+    static const uint32_t rcx[8] = {
+        0x2468ace0u, 0x13579bdfu, 0x907f6e50u, 0xc4d5e6d8u, 0x3f800001u, 0x55555555u, 0x0f1e2d3cu, 0x7fc00000u,
+    };
+    static const uint8_t seed[4] = {8, 12, 11, 15};     /* RCX0, RCX4, RCX3, RCX7 */
+    static const char *const rows[7] = {"n", "s0", "s1", "t0", "t1", "d0", "d1"};
+    static const struct {
+        const char *name;
+        uint32_t w;
+        uint8_t operands, result, stop_s, stop_d;
+        uint32_t digest[7];
+    } forms[] = {
+        {"vsgn.q", 0xd04a8088u, 0, 0, 0x00, 0x00, {0x7a8e51e5u, 0x1de39cb8u, 0xa801e4b5u, 0x9f701f35u, 0x5c67c025u, 0xbaa02a65u, 0x8a79e438u}},
+        {"vbfy1.p", 0xd0420088u, 0, 0, 0x00, 0x00, {0xf2fbc688u, 0x9c19c3bbu, 0x64243234u, 0x0de947c2u, 0xcf56d565u, 0xccd66ec5u, 0x86ea3288u}},
+        {"vbfy1.q", 0xd0428088u, 0, 0, 0x00, 0x00, {0x2c5202f8u, 0xaf335963u, 0x43ca0713u, 0x0e05219eu, 0x3a9dc4e2u, 0x91cf73edu, 0x4e6e2ec5u}},
+        {"vbfy2.q", 0xd0438088u, 0, 0, 0x00, 0x00, {0xbcb708cdu, 0x2bb7ec7au, 0x8b252f6cu, 0x4dc0355du, 0x99ef7159u, 0x8d1a34e2u, 0x51870f2cu}},
+        {"vsrt1.q", 0xd0408088u, 0, 0, 0x00, 0x00, {0xa3520a6du, 0x56bf608bu, 0xe4e27bc0u, 0x03a45aedu, 0xe48cd7bbu, 0x0aacf15du, 0x101a63afu}},
+        {"vsrt2.q", 0xd0418088u, 0, 0, 0x00, 0x00, {0x61065a64u, 0xf9aa0ca2u, 0x34cc671eu, 0xbdab51f0u, 0x9ccb998fu, 0x247cc8f5u, 0x35e90e74u}},
+        {"vsrt3.q", 0xd0488088u, 0, 0, 0x00, 0x00, {0xae628f59u, 0xdde6be15u, 0x63eb5c6bu, 0x5daa7fcbu, 0x65da9dd4u, 0x8c7a14f5u, 0xac21a40au}},
+        {"vsrt4.q", 0xd0498088u, 0, 0, 0x00, 0x00, {0x150e87b8u, 0x62c34140u, 0xa26c8169u, 0x90e2020fu, 0x69236cbdu, 0xe38bc405u, 0x1d73ad73u}},
+        {"vfad.p", 0xd0460088u, 0, 0, 0x00, 0x00, {0xd147ca10u, 0x063d2e01u, 0x2f348294u, 0xd7f0270du, 0x69a3e345u, 0xb1bf25cdu, 0xfebf0829u}},
+        {"vfad.t", 0xd0468008u, 0, 0, 0x00, 0x00, {0x14a87b35u, 0xd5933354u, 0x2f348294u, 0x9bd3601du, 0x69a3e345u, 0xf4155dddu, 0xfebf0829u}},
+        {"vfad.q", 0xd0468088u, 0, 0, 0x00, 0x00, {0x639c798du, 0x6bb96ad8u, 0x2f348294u, 0x9bdd009du, 0x69a3e345u, 0x69bbd869u, 0xfebf0829u}},
+        {"vavg.p", 0xd0470088u, 0, 0, 0x00, 0x00, {0xd0f1449bu, 0x7a4560ceu, 0x4a359e94u, 0xc7115845u, 0x69a3e345u, 0xedbf1208u, 0xfebf0829u}},
+        {"vavg.t", 0xd0478008u, 0, 0, 0x00, 0x00, {0x4a64c990u, 0xca0fbcf2u, 0x323dbd01u, 0x4e66d1c5u, 0x69a3e345u, 0x66465015u, 0xfebf0829u}},
+        {"vavg.q", 0xd0478088u, 0, 0, 0x00, 0x00, {0x37465988u, 0xfc7c2fb8u, 0x70d31394u, 0xbf1ba6b5u, 0x69a3e345u, 0x07804ec4u, 0xfebf0829u}},
+        {"vocp.p", 0xd0440088u, 0, 0, 0x00, 0x00, {0x8c098a18u, 0xe84a4f3fu, 0x986fcf22u, 0xed9a68a5u, 0x9c1568c5u, 0x40653088u, 0xf8089785u}},
+        {"vocp.q", 0xd0448088u, 0, 0, 0x00, 0x00, {0x0d42440bu, 0x95318a7fu, 0x97f5cdd1u, 0x60692a7eu, 0x8d8126b5u, 0xeed7d980u, 0x34dea7f4u}},
+        {"vsocp.s", 0xd0450008u, 0, 0, 0x00, 0x00, {0x24eb24e5u, 0xd5264a15u, 0x57527755u, 0xaf08b5c5u, 0xd23e1945u, 0x1b66f64du, 0x5798a089u}},
+        {"vsocp.p", 0xd0450088u, 0, 0, 0x00, 0x00, {0xad112d45u, 0x1336394bu, 0x2fee0bc2u, 0xa3862815u, 0x10511485u, 0x38bd2a28u, 0xa6a2c17cu}},
+        {"vwbn.s", 0xd3800008u, 0, 0, 0x00, 0x00, {0xe2fccd16u, 0x1d014c05u, 0xc6db574du, 0x7d2a3fc5u, 0xb546bc75u, 0x793187c0u, 0xd531edf9u}},
+        {"vrcp.q", 0xd0108088u, 0, 0, 0x00, 0x00, {0xa9505985u, 0x0d1da866u, 0xfd693852u, 0x644e8c55u, 0xb63b94c5u, 0x783e2899u, 0x461464d5u}},
+        {"vnrcp.q", 0xd0188088u, 0, 0, 0x00, 0x00, {0x2df25d85u, 0x444f59e6u, 0xa2d742d2u, 0xe6218455u, 0x3ab014c5u, 0x1368d249u, 0x185f156du}},
+        {"vrexp2.q", 0xd01c8088u, 0, 0, 0x00, 0x00, {0x45a0d780u, 0x7e9088c5u, 0x536a4685u, 0x5b2990b5u, 0x8833f4c5u, 0x08204739u, 0x2f814a2du}},
+        {"vf2h.p", 0xd0320088u, 0, 0, 0x00, 0x00, {0x6494c486u, 0x4c714207u, 0x167223dbu, 0x014019c5u, 0xcede8a45u, 0x0ab1e292u, 0x7faddb6eu}},
+        {"vf2h.q", 0xd0328088u, 0, 0, 0x00, 0x00, {0x23c0789fu, 0x1dfb1730u, 0x3455deebu, 0xe023cc85u, 0xea566ec5u, 0xe09f1c54u, 0x432c9d2fu}},
+        {"vf2iz.q", 0xd2258088u, 0, 0, 0x00, 0x00, {0xbcf1403du, 0xe36c692eu, 0x0be06cb5u, 0xfcbb36a5u, 0x23b25005u, 0x7e231432u, 0x962febc5u}},
+        {"vdet.p", 0x67010088u, 0, 0, 0x00, 0x00, {0x2ba64d23u, 0xe3a22e46u, 0xbd193748u, 0xa773e078u, 0x69a3e345u, 0xa8d5dad5u, 0x916f9ef5u}},
+        {"vsbn.s", 0x61010008u, 0, 0, 0x00, 0x00, {0xaad36fbbu, 0x631b8428u, 0x562bc0a4u, 0xb1d3c165u, 0xb546bc75u, 0x0a3be2cdu, 0xd531edf9u}},
+        {"vcrs.t", 0x66818008u, 0, 0, 0x00, 0x00, {0x053845c1u, 0x5423c8f5u, 0x964d52f6u, 0x55814b82u, 0x3d2ba8ddu, 0x34878a5du, 0xe25de584u}},
+        {"vhdp.q", 0x66018088u, 0, 0, 0x00, 0x00, {0x52c2e9b0u, 0xa6f11ec1u, 0x83ac18edu, 0x855406edu, 0x69a3e345u, 0xac92165cu, 0xfebf0829u}},
+        {"vscl.q", 0x65018088u, 0, 0, 0x00, 0x00, {0x314f06eau, 0xdf0ad002u, 0xa32ae716u, 0x46e4f363u, 0x215a38d4u, 0x02531bddu, 0x7f9f1838u}},
+        {"vdiv.q", 0x63818088u, 0, 0, 0x00, 0x00, {0x0f80b22au, 0xddb8eed0u, 0x7ad90d44u, 0x12628ff5u, 0x01d7d479u, 0xb4cbce12u, 0xbbe04e75u}},
+        {"vcmovt.q-1", 0xd2a18088u, 0, 0, 0x00, 0x00, {0x396258b5u, 0x04f2d045u, 0x04f2d045u, 0x25e042eeu, 0x25e042eeu, 0xe5a953bdu, 0xe5a953bdu}},
+        {"vcmovt.q-6", 0xd2a68088u, 0, 0, 0x00, 0x00, {0xa1a8140fu, 0x22ced953u, 0x9916f3f9u, 0xe86cd84du, 0xba4407f5u, 0xf7b0fe70u, 0x60fbb374u}},
+        {"vqmul.q", 0xf2818088u, 0, 0, 0x00, 0x00, {0xc6cb453eu, 0x482c9a8au, 0x24c72c35u, 0x38814ff7u, 0x2c1be245u, 0xcafa13d3u, 0xa5897389u}},
+        {"vcrsp.t", 0xf2818008u, 0, 0, 0x00, 0x00, {0x83d3b7e2u, 0xf8204726u, 0xf3dd88f4u, 0x41cba32fu, 0x60666b45u, 0xca2f8b8du, 0x9b7eea29u}},
+        {"vrot.q", 0xf3a48088u, 0, 0, 0x00, 0x00, {0x32d1bb98u, 0xb3c4c138u, 0x8d676cb8u, 0xb1604dc5u, 0xba366b45u, 0x1029cc79u, 0xb036b179u}},
+        {"vtfm4.q", 0xf1848088u, 0, 0, 0x00, 0x00, {0x6ad52584u, 0x354d7074u, 0xd8c3a5acu, 0x363587d1u, 0x36858c29u, 0x681d0995u, 0xec61fd85u}},
+        {"vhtfm4.q", 0xf1848008u, 0, 0, 0x00, 0x00, {0x13733a7cu, 0x511b82d9u, 0x91241f31u, 0x879eaf69u, 0xce6562d1u, 0xdafe2bffu, 0x2077bb97u}},
+        {"vsge.q", 0x6f018088u, 1, 0, 0x00, 0x00, {0xf07d95d8u, 0x4b77a748u, 0x14d31205u, 0x365b9ee8u, 0xcd7a9ab8u, 0x089fec28u, 0x7affad20u}},
+        {"vslt.q", 0x6f818088u, 1, 0, 0x00, 0x00, {0xc634eb08u, 0x2a8f2568u, 0x5a237a45u, 0x1ae11a88u, 0x8d7cc9d8u, 0x5f95fcfdu, 0x1c04d855u}},
+        {"vscmp.q", 0x6e818088u, 1, 0, 0x00, 0x00, {0xbe2bc465u, 0xd8b99bf5u, 0x53d21265u, 0xa7580668u, 0x753af355u, 0x9b49a895u, 0xc1e99478u}},
+        {"vt4444.q", 0xd0598088u, 2, 0, 0x00, 0x00, {0x101057d5u, 0x991bddc3u, 0xec4dde19u, 0x17a9e5e5u, 0x86f5c1c5u, 0x31728e98u, 0x1257cb16u}},
+        {"vt5551.q", 0xd05a8088u, 2, 0, 0x00, 0x00, {0x305a3bcau, 0x354cc5b4u, 0x4fa55950u, 0x4a2e1165u, 0x279ba205u, 0xc5f5f450u, 0x49810ca0u}},
+        {"vt5650.q", 0xd05b8088u, 2, 0, 0x00, 0x00, {0xb4efc8c8u, 0x016c1bd9u, 0x5c830614u, 0x1e1d5645u, 0xb8dcab45u, 0x06a767bdu, 0x386b4b28u}},
+        {"vh2f.s", 0xd0330008u, 2, 0, 0x00, 0x00, {0x5f20c87du, 0x244dd17du, 0x83e9035du, 0xa0101845u, 0x98974c05u, 0x99627e64u, 0xf32ef9c1u}},
+        {"vh2f.p", 0xd0330088u, 2, 0, 0x00, 0x00, {0x25a5624cu, 0xc4b5468bu, 0xfba369beu, 0xb35cf185u, 0xe1d21585u, 0x7b97f764u, 0x9193a398u}},
+        {"vc2i.s", 0xd0390008u, 2, 0, 0x0c, 0x80, {0x5558f6b3u, 0x400e3ba5u, 0x35aa20a5u, 0xc8338a85u, 0x4f7bb285u, 0x0a4af4a1u, 0xf3a2f83du}},
+        {"vuc2i.s", 0xd0380008u, 2, 0, 0x0c, 0x80, {0x0bdb9b29u, 0x348fb375u, 0x65ae5165u, 0xeff646e5u, 0x96a80dc5u, 0x3c4d6605u, 0xf296f900u}},
+        {"vus2i.s", 0xd03a0008u, 2, 0, 0x0c, 0x80, {0x5972004cu, 0x257178a5u, 0x3f5505a5u, 0x2622a445u, 0xc182acc5u, 0x23597c2au, 0x6cfae4e6u}},
+        {"vus2i.p", 0xd03a0088u, 2, 0, 0x08, 0x80, {0xb6083ef8u, 0x783041d5u, 0x9c99f12cu, 0xee0e9585u, 0xac56b2c5u, 0xdfad538au, 0xd9762347u}},
+        {"vs2i.s", 0xd03b0008u, 2, 0, 0x0c, 0x80, {0x46a59013u, 0xd217c4e5u, 0x57510d25u, 0x026d1d45u, 0x8dd552c5u, 0x8082938bu, 0xf6b659aau}},
+        {"vs2i.p", 0xd03b0088u, 2, 0, 0x08, 0x80, {0x6d57d432u, 0x7706cc8du, 0xaf53f812u, 0xcfe36d45u, 0x96c04e05u, 0x4beac827u, 0xb4b0835bu}},
+        {"vi2uc.q", 0xd03c8088u, 2, 0, 0x00, 0x00, {0xd08e0c4du, 0xf10320bfu, 0x7a389f6bu, 0xe7158bc5u, 0x73aa03a5u, 0xfe26d364u, 0xc5d7ddf9u}},
+        {"vi2c.q", 0xd03d8088u, 2, 0, 0x00, 0x00, {0x3c15e2a3u, 0x80a8d8c4u, 0xbb988412u, 0x3d9946d5u, 0xdacd5c45u, 0x7ebf012cu, 0x3ac28b7au}},
+        {"vi2us.p", 0xd03e0088u, 2, 0, 0x08, 0x80, {0x10b2db86u, 0xe6be9fa6u, 0x956452a6u, 0x718e4a45u, 0x9c4c5715u, 0x63e5ce00u, 0x79b074aeu}},
+        {"vi2us.q", 0xd03e8088u, 2, 0, 0x00, 0x00, {0xd4d68bb7u, 0xeba2ba18u, 0x6a5cc856u, 0xb1b423a5u, 0xfbd84655u, 0xb7779c05u, 0x277f1f5cu}},
+        {"vi2s.p", 0xd03f0088u, 2, 0, 0x08, 0x80, {0x0a43eb87u, 0xce47402bu, 0xa3a34667u, 0x98de7925u, 0xffaaad65u, 0xf563606du, 0xbb880333u}},
+        {"vi2s.q", 0xd03f8088u, 2, 0, 0x00, 0x00, {0x76f21b11u, 0xfbf36082u, 0xfe1b3dd3u, 0x0228ab05u, 0xa767c885u, 0x794455c6u, 0xa490b5a4u}},
+        {"vi2f.q", 0xd2838088u, 2, 0, 0x00, 0x00, {0x3e270643u, 0xc988ec77u, 0x3eec8cbau, 0x33e95e85u, 0xc1ab0be5u, 0xa833ff37u, 0xd396b7ebu}},
+        {"vrndi.s", 0xd0210008u, 2, 0, 0x00, 0x00, {0xd2a8d3f5u, 0xfbd2b645u, 0xfbd2b645u, 0xfbd2b645u, 0xfbd2b645u, 0xf30a8005u, 0xf30a8005u}},
+        {"vrndi.q", 0xd0218088u, 2, 0, 0x00, 0x00, {0x361d3c24u, 0x7bf46285u, 0x7bf46285u, 0x7bf46285u, 0x7bf46285u, 0xab8db485u, 0xab8db485u}},
+        {"vrndf1.s", 0xd0220008u, 2, 0, 0x00, 0x00, {0xe3532f71u, 0x0da8d845u, 0x0da8d845u, 0x0da8d845u, 0x0da8d845u, 0x714e38c1u, 0x714e38c1u}},
+        {"vrndf1.q", 0xd0228088u, 2, 0, 0x00, 0x00, {0x0b854533u, 0x76c73ca5u, 0x76c73ca5u, 0x76c73ca5u, 0x76c73ca5u, 0x32a56c81u, 0x32a56c81u}},
+        {"vrndf2.q", 0xd0238088u, 2, 0, 0x00, 0x00, {0xdb4c4293u, 0x97976a45u, 0x97976a45u, 0x97976a45u, 0x97976a45u, 0xe32504fcu, 0xe32504fcu}},
+        {"vrnds.s", 0xd0200000u, 2, 1, 0x00, 0x00, {0xebf57c55u, 0xd12f2201u, 0x7f0a6569u, 0x04e55a45u, 0xc101a685u, 0x1a48ab99u, 0x26ba79c1u}},
+        {"vmmov.q", 0xf3808088u, 0, 2, 0x00, 0x00, {0x3313b469u, 0xc80b7bb4u, 0xc80b7bb4u, 0x12a6ce65u, 0x12a6ce65u, 0xbf8f5693u, 0xbf8f5693u}},
+        {"vmidt.q", 0xf3838088u, 0, 2, 0x00, 0x00, {0x8e2caf48u, 0xe36fe8bdu, 0xe36fe8bdu, 0x372b7605u, 0x372b7605u, 0x902ce538u, 0x902ce538u}},
+        {"vmscl.q", 0xf2048088u, 0, 2, 0x00, 0x00, {0xe6278d6du, 0xbcc757f3u, 0xbcc757f3u, 0xffa3709du, 0xffa3709du, 0x97f05ddcu, 0x97f05ddcu}},
+        {"vmmul.q", 0xf004a088u, 0, 2, 0x00, 0x00, {0xdcdb57f1u, 0xd4fad825u, 0xb331aaf6u, 0xdfa2e77eu, 0x44a6bdbcu, 0xca6be944u, 0x58a08111u}},
+    };
+    int bad = 0;
+    for (size_t f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) {
+        const uint32_t w = forms[f].w;
+        const unsigned at = forms[f].result == ON_S ? 0u : forms[f].result == ON_T ? 4u : 32u;
+        const unsigned end = at + (forms[f].result == MATRIX ? 4u + ((w >> 5) & 4u) + ((w >> 12) & 8u) : 4u);
+        int body = -1;
+        for (int i = 0; i < OVERLAP_DIFF_NCASES && body < 0; i++)
+            if (overlap_diff_cases[i].w == w) body = i;
+        for (int r = 0; r < 7; r++) {
+            uint32_t h = 0x811c9dc5u;
+            int ok = 1;
+            for (int c = 0; c < (r ? 8 : 3); c++) {
+                const int set = r ? (r - 1) % 2 : c, kind = r ? (r - 1) / 2 : 3;        /* 0 s, 1 t, 2 d */
+                CpuState before, plain, interp;
+                setup_identity_compute(&before);
+                for (int i = 0; i < 128; i++) before.vi[i] = 0x3f800000u | ((uint32_t)i << 16);
+                memcpy(before.vi, sets[forms[f].operands][set], sizeof(sets[0][0]));
+                for (int i = 0; i < 4; i++) before.vi[32 + i] = 0x7a5a5a5au;
+                before.vfpuCtrl[3] = 0x15u;
+                for (int i = 0; i < 8; i++) before.vfpuCtrl[8 + i] = (rcx[i] & 0xfffffu) | 0x3f800000u;
+                plain = before;
+                const int done = sr_vfpu_interp(&plain, w);
+                ok &= done == (forms[f].result == SEED ? SR_VFPU_STATE : SR_VFPU_COMPUTE);
+                if (kind == 0) before.vfpuCtrl[0] = source[c];
+                if (kind == 1) before.vfpuCtrl[1] = source[c];
+                if (kind == 2) memcpy(before.vfpuCtrl, dest[c], sizeof(dest[c]));
+                interp = before;
+                const int rc = sr_vfpu_interp(&interp, w);
+                if (((kind == 0 ? forms[f].stop_s : kind == 2 ? forms[f].stop_d : 0u) >> c) & 1u) {
+                    ok &= rc == SR_VFPU_OTHER && memcmp(&interp, &before, sizeof(before)) == 0;
+                    continue;
+                }
+                ok &= rc == done;
+                uint32_t flags = 0;
+                for (unsigned i = 0; i < 128u; i++) {
+                    flags |= (uint32_t)((i < at || i >= end) && interp.vi[i] != before.vi[i]);
+                    flags |= (uint32_t)(i >= at && i + 4u < end && interp.vi[i] != plain.vi[i]) << 3;
+                }
+                flags |= (uint32_t)(interp.vfpuCtrl[3] != 0x15u) << 1;
+                flags |= (uint32_t)(interp.vfpuCtrl[0] != 0xe4u || interp.vfpuCtrl[1] != 0xe4u ||
+                                    interp.vfpuCtrl[2] != 0u) << 2;
+                flags |= (uint32_t)(memcmp(&interp.vfpuCtrl[8], &plain.vfpuCtrl[8], 8 * sizeof(uint32_t)) != 0) << 4;
+                h = prefix_forms_hash(h, flags);
+                for (unsigned i = 0; i < 4u; i++)
+                    h = prefix_forms_hash(h, forms[f].result == SEED ? interp.vfpuCtrl[seed[i]] : interp.vi[end - 4u + i]);
+                if (body >= 0) {
+                    CpuState aot = before;
+                    overlap_diff_run_codegen(&aot, body);
+                    aot.pc = interp.pc;
+                    ok &= memcmp(&aot, &interp, sizeof(aot)) == 0;
+                }
+            }
+            g_checks++;
+            if (ok && h == forms[f].digest[r]) continue;
+            g_failures++;
+            bad = 1;
+            fprintf(stderr, "FAIL: PSP-VFPU-PREFIX-002 %s row %s: digest %08x, recorded %08x%s\n", forms[f].name,
+                    rows[r], h, forms[f].digest[r], ok ? "" : "; a stop or the generated code is wrong");
+        }
+    }
     return bad;
 }
 
@@ -5686,6 +5827,7 @@ int main(void) {
     bad |= check_pspautotests_vt5551_vt5650();
     bad |= check_pspautotests_byte_unpack_sizes();
     bad |= check_pspautotests_prefixes();
+    bad |= check_vfpu_prefix_forms_measured();
     bad |= check_cop2_control_transfers();
     bad |= check_vfpu_cc_write_mask();
     bad |= check_vcmp_denormal_operands();

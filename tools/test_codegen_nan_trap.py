@@ -853,6 +853,9 @@ uint32_t sr_vfpu_dot_bits(const uint32_t *a, const uint32_t *b, int n) {
     return bits;
 }
 """
+# A generated body leaves a pending prefix to the interpreter, which its fixtures do not link; they set none.
+PREFIX_STUB = "int sr_vfpu_interp(CpuState *s, uint32_t op) { (void)s; (void)op; abort(); }\n"
+VFPU_BODY_STUBS = VFPU_STUBS + PREFIX_STUB
 
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
@@ -871,7 +874,7 @@ class TestVfpuLaneTrap(TrapHarness):
         self.d_index = codegen.vreg_indices(3, 1)[0]
         self.exe = self.compile(
             "vdiv_s",
-            f"{VFPU_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
+            f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
             f"""
 int main(void) {{
     CpuState st; CpuState *s = &st;
@@ -924,7 +927,7 @@ class TestFlightRecorderNanOrigin(TrapHarness):
         self.exe = self.compile(
             "vdiv_s_flight",
             '#include "flight_recorder.h"\n'
-            f"{VFPU_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
+            f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
             f"""
 int main(void) {{
     CpuState st; CpuState *s = &st;
@@ -1012,7 +1015,7 @@ int main(void) {{
         exe = self.compile(
             "vdiv_p_flight",
             '#include "flight_recorder.h"\n'
-            f"{VFPU_STUBS}\nstatic void body(CpuState *s) {{ {statement} }}",
+            f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {statement} }}",
             f"""
 int main(void) {{
     CpuState st; CpuState *s = &st;
@@ -1174,7 +1177,7 @@ class TestVtfmTrap(TrapHarness):
         loads = f"{lane_stores(self.matrix, 'M')} {lane_stores(self.vector, 'V')}"
         self.generated = self.compile(
             "vtfm3",
-            f"{VFPU_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
+            f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
             f"""
 int main(void) {{
     CpuState st; CpuState *s = &st;
@@ -1270,11 +1273,12 @@ class TestVmmulTrap(TrapHarness):
         self.s_lanes, self.t_lanes, self.dest = vmmul_layout(0, 4, 8, 4)
         self.exe = self.compile(
             "vmmul4",
-            f"{VFPU_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
+            f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {self.statement} }}",
             f"""
 int main(void) {{
     CpuState st; CpuState *s = &st;
     memset(s, 0, sizeof *s);
+    s->vfpuCtrl[0] = s->vfpuCtrl[1] = 0xe4u;
     {lane_stores(self.s_lanes, 'S')}{lane_stores(self.t_lanes, 'T')}
     body(s);
     {lane_reads(self.dest)}
@@ -1328,7 +1332,7 @@ int main(void) {{
 """
 
     generated = case.compile(
-        name, f"{VFPU_STUBS}\nstatic void body(CpuState *s) {{ {statement} }}", main("body(s);"))
+        name, f"{VFPU_BODY_STUBS}\nstatic void body(CpuState *s) {{ {statement} }}", main("body(s);"))
     interpreted = case.compile(
         f"{name}_interp", INTERP_STUBS,
         main(f"if (sr_vfpu_interp(s, 0x{word:08x}u) != SR_VFPU_COMPUTE) return 9;"),
@@ -1420,7 +1424,7 @@ class Vfpu3CompareDecodeTests(unittest.TestCase):
 
     def test_sub6_is_vsge_not_a_conditional_move(self):
         body = self._effect(0x6f1e6040)
-        self.assertIn("(_a[_i]>=_b[_i])?1.0f:0.0f", body)
+        self.assertIn("(sr_vfpu_daz(_a[_i])>=sr_vfpu_daz(_b[_i]))?1.0f:0.0f", body)
         self.assertNotIn("vcmov", body)
         self.assertNotIn("vfpuCtrl[3]", body, "a set-compare reads no condition code")
         # the T operand (S720, encoded 0x1e) is read with the T prefix, as any two-operand VFPU3 op
@@ -1428,7 +1432,7 @@ class Vfpu3CompareDecodeTests(unittest.TestCase):
 
     def test_sub7_is_vslt(self):
         body = self._effect(0x6f1e6040 | (1 << 23))
-        self.assertIn("(_a[_i]<_b[_i])?1.0f:0.0f", body)
+        self.assertIn("(sr_vfpu_daz(_a[_i])<sr_vfpu_daz(_b[_i]))?1.0f:0.0f", body)
 
     def test_sub5_is_vscmp(self):
         body = self._effect((0x6f1e6040 & ~(7 << 23)) | (5 << 23))

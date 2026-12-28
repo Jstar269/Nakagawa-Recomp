@@ -3270,16 +3270,27 @@ def _vfpu_prefix_stop(addr, w, what, cond=_VFPU_PREFIX_PENDING):
             "sr_end(s, 0u, 0); return; } ")
 
 
+def _vfpu_prefix_route(addr, w, body, cond=_VFPU_PREFIX_PENDING):
+    """`body`, or sr_vfpu_prefixed (src/rt/recomp.h) when `cond` finds a pending prefix: the
+    measured rules (PSP-VFPU-PREFIX-002, issue #326) are the single-step interpreter's, and what
+    it refuses stops the run by name."""
+    return (f"{{ if ({cond}) {{ s->pc={G(addr)}; if (sr_vfpu_prefixed(s,0x{w:08x}u) == SR_VFPU_OTHER) {{ "
+            f"fprintf(stderr, \"VFPU_UNSUPPORTED: pc=0x{addr:08x} word=0x{w:08x} issue=326\\n\"); "
+            f"sr_unimplemented({G(addr)}, \"VFPU form under a prefix is unmeasured; issue #326\"); "
+            f"sr_end(s, 0u, 0); return; }} }} else {{ {body} }} }}")
+
+
 def _vfpu_forms_stmt(addr, w, what, body, cond=_VFPU_PREFIX_PENDING):
-    """A form recorded under some prefixes only (issue #326): `cond` is the prefixes it refuses.
+    """A form whose helper models some prefixes only (issue #326): `cond` finds the others.
 
     vh2f.s/.p, vuc2i.s, vsocp.s/.p, vwbn.s and vrndf1.s/vrndf2.s were measured on a
     PSP-3000 (2026-10-28, PSP-VFPU-FORMS-001), and vdet, vsbn.s and vuc2i with .q size bits
     come from pspautotests e37443a6 words recorded on a PSP; the rules are the recomp.h
-    helpers sr_vfpu_interp also calls. By default every pending prefix is refused; a form that
-    takes some consumes them in its body. None of these forms writes VFPU_CC.
+    helpers sr_vfpu_interp also calls. By default every pending prefix goes to the
+    interpreter; a form that takes some consumes them in its body. None of these forms writes
+    VFPU_CC.
     """
-    return "{ " + _vfpu_prefix_stop(addr, w, what, cond) + body + " }"
+    return _vfpu_prefix_route(addr, w, body, cond)
 
 
 def _vfpu_forms_effect(addr, w, jump, sel, n):
@@ -3314,8 +3325,7 @@ def _vfpu_form_vh2f(addr, w):
     si, di = vreg_indices(vs, n), vreg_indices(vd, 2 * n)
     calc = " ".join(f"_d[{2 * i}]=sr_vfpu_h2f(_x[{i}]&0xFFFFu); "
                     f"_d[{2 * i + 1}]=sr_vfpu_h2f(_x[{i}]>>16);" for i in range(n))
-    return _vfpu_forms_stmt(addr, w, f"vh2f.{'sp'[n - 1]}", _vfpu_raw_unpack(si, di, calc),
-                            f"sr_vfpu_h2f_unrecorded(s->vfpuCtrl[0],{n})")
+    return "{ " + _vfpu_raw_unpack(si, di, calc) + " }"
 
 
 def _vfpu_raw_unpack(si, di, calc):
@@ -3592,6 +3602,7 @@ def _vfpu4_vocp_direct(addr, w, options, delay_branch_pc):
             f"sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]|0xF0000u); "
             f"sr_vread(_t,s,{_arr(si)},{n},(s->vfpuCtrl[1]&~0xFFu)|0x55u|0xF000u); "
             f"for(int _i=0;_i<{n};_i++) _d[_i]=isnan(_s[_i])?sr_vfpu_from_bits(0x7f800001u):_t[_i]+_s[_i]; "
+            f"sr_vfpu_zero_outside(_d,{n},s->vfpuCtrl[0],0xe4u); "
             + _nanv(addr, "vocp.s", vd, "_d", n, "_s", n, "_t", n,
                     options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
@@ -3665,10 +3676,18 @@ def _vfpu4_vi2c(addr, w, options, delay_branch_pc):
     return "{ " + " ".join(lines) + " }", None, 0
 
 
+def _vfpu_pair_pack_stop(addr, w, n):
+    """vi2us and vi2s of a pair refuse a swizzle that leaves it: it replays an earlier word of the
+    prefix unit, as on the unpacks (PSP-VFPU-PREFIX-002, vi2us.p and vi2s.p)."""
+    return "" if n > 2 else _vfpu_prefix_stop(
+        addr, w, "vi2us/vi2s", "sr_vfpu_unpack_unrecorded(s->vfpuCtrl[0],2)")
+
+
 def _vfpu4_vi2us(addr, w, options, delay_branch_pc):
     vd, vs = w & 0x7F, (w >> 8) & 0x7F
     n = vec_size(w)
-    lines = ["int32_t _s[4]; uint32_t _d[2] = {0};",
+    lines = [_vfpu_pair_pack_stop(addr, w, n),
+             "int32_t _s[4]; uint32_t _d[2] = {0};",
              f"sr_vread((float*)_s, s, {_arr(vreg_indices(vs, 4))}, 4, s->vfpuCtrl[0]);",
              f"int _elems = ({n} + 1) / 2;",
              "for (int _i = 0; _i < _elems; _i++) {",
@@ -3687,7 +3706,8 @@ def _vfpu4_vi2us(addr, w, options, delay_branch_pc):
 def _vfpu4_vi2s(addr, w, options, delay_branch_pc):
     vd, vs = w & 0x7F, (w >> 8) & 0x7F
     n = vec_size(w)
-    lines = ["int32_t _s[4]; uint32_t _d[2] = {0};",
+    lines = [_vfpu_pair_pack_stop(addr, w, n),
+             "int32_t _s[4]; uint32_t _d[2] = {0};",
              f"sr_vread((float*)_s, s, {_arr(vreg_indices(vs, 4))}, 4, s->vfpuCtrl[0]);",
              f"int _elems = ({n} + 1) / 2;",
              "for (int _i = 0; _i < _elems; _i++) {",
@@ -3772,12 +3792,6 @@ def _vfpu4_vv2op_basic(addr, w, options, delay_branch_pc):
     return "{ " + body + " }", None, 0
 
 
-def _vfpu_last_lane_stop(addr, w, what, n):
-    """The one prefix a last-lane form refuses: lane 0's write mask at a width past .s."""
-    return "" if n == 1 else _vfpu_prefix_stop(
-        addr, w, what, f"sr_vfpu_last_lane_unrecorded({n},s->vfpuCtrl[2])")
-
-
 def _vfpu4_vv2op_transcendental(addr, w, options, delay_branch_pc):
     # Optype 28 is vrexp2, which a PSP-3000 measured as exp2(-x) (PSP-VFPU-TRANSCENDENTAL-001,
     # 2026-10-15), not a negated exp2. The other negated entries (25, 27, 29, 30, 31) are
@@ -3794,9 +3808,10 @@ def _vfpu4_vv2op_transcendental(addr, w, options, delay_branch_pc):
     n = vec_size(w)
     di, si = vreg_indices(vd, n), vreg_indices(vs, n)
     optype = (w >> 16) & 0x1F
-    # The prefixes reach the last lane only (sr_vfpu_last_lane_read, src/rt/recomp.h).
-    body = (_vfpu_last_lane_stop(addr, w, _TRANS_NAME[optype], n)
-            + f"float _s[4],_d[4]; sr_vfpu_last_lane_read(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
+    # The prefixes reach the last lane only (sr_vfpu_last_lane_read, src/rt/recomp.h). vnrcp,
+    # vnsin, vrexp2 and vnasin set the S negate bit themselves, so the user's changes nothing.
+    sprefix = "s->vfpuCtrl[0]&~0x10000u" if optype in (24, 26, 28, 31) else "s->vfpuCtrl[0]"
+    body = (f"float _s[4],_d[4]; sr_vfpu_last_lane_read(_s,s,{_arr(si)},{n},{sprefix}); "
             f"for(int _i=0;_i<{n};_i++) _d[_i]={trans[optype]}; "
             f"sr_vfpu_last_lane_zero(_d,{n},s->vfpuCtrl[0],0xe4u); "
             + _nanv(addr, _TRANS_NAME[optype], vd, "_d", n, "_s", n,
@@ -3810,9 +3825,7 @@ def _vfpu4_vv2op_constant(addr, w, options, delay_branch_pc):
     n = vec_size(w)
     di = vreg_indices(vd, n)
     optype = (w >> 16) & 0x1F
-    val = "0.0f" if optype == 6 else "1.0f"
-    negate = "" if optype == 6 else f"sr_vfpu_negate_lanes(_d,{n},s->vfpuCtrl[0]); "
-    body = (f"float _d[4]; for(int _i=0;_i<{n};_i++) _d[_i]={val}; {negate}"
+    body = (f"float _d[4]; sr_vfpu_const_read(_d,s,{n},{'0x0u' if optype == 6 else '0x55u'},s->vfpuCtrl[0]); "
             f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
 
@@ -3821,10 +3834,8 @@ def _vfpu4_vv2op_identity(addr, w, options, delay_branch_pc):
     vd = w & 0x7F
     n = vec_size(w)
     di = vreg_indices(vd, n)
-    offmask = 3 if n >= 3 else 1
-    off = vd & offmask
-    vals = ",".join("1.0f" if i == off else "0.0f" for i in range(n))
-    body = (f"float _d[4]={{{vals}}}; sr_vfpu_negate_lanes(_d,{n},s->vfpuCtrl[0]); "
+    one = 1 << 2 * (vd & (3 if n >= 3 else 1))
+    body = (f"float _d[4]; sr_vfpu_const_read(_d,s,{n},0x{one:x}u,s->vfpuCtrl[0]); "
             f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
 
@@ -4064,8 +4075,8 @@ def _vfpu3_sign_compare(addr, w, options, delay_branch_pc):
     # are the VFPU4 vcmov (jump 0x15) handled above. The flagship's quaternion slerp uses
     # vsge to build its sign term (2 * (dot >= 0) - 1), and the wrong decode multiplied its
     # dot product by stale scratch lanes, which is the one-frame skinned-model corruption
-    # of issue #69. vsge and vslt treat a NaN operand as unordered and write 0.0 (a
-    # denormal operand of theirs is UNMEASURED and keeps the host float compare). vscmp
+    # of issue #69. vsge and vslt treat a NaN operand as unordered and write 0.0, and a
+    # denormal one as a zero (PSP-VFPU-PREFIX-002). vscmp
     # compares raw words: a PSP-3000 orders each lane by sign and magnitude of the bit
     # patterns after flushing a denormal to a zero of its sign, so +0 equals -0, NaN vs
     # 1.5 writes +1.0, 1.5 vs NaN writes -1.0, -NaN vs 1.5 writes -1.0, NaNs order
@@ -4080,8 +4091,8 @@ def _vfpu3_sign_compare(addr, w, options, delay_branch_pc):
                 "if((_bb&0x7f800000u)==0u) _bb&=0x80000000u; "
                 f"int64_t _ka=(_ab>>31)?-{mag_a}:{mag_a},_kb=(_bb>>31)?-{mag_b}:{mag_b}; "
                 "_d[_i]=(_ka<_kb)?-1.0f:((_ka>_kb)?1.0f:0.0f); }"),
-            6: "_d[_i]=(_a[_i]>=_b[_i])?1.0f:0.0f;",
-            7: "_d[_i]=(_a[_i]<_b[_i])?1.0f:0.0f;"}[sub]
+            6: "_d[_i]=(sr_vfpu_daz(_a[_i])>=sr_vfpu_daz(_b[_i]))?1.0f:0.0f;",
+            7: "_d[_i]=(sr_vfpu_daz(_a[_i])<sr_vfpu_daz(_b[_i]))?1.0f:0.0f;"}[sub]
     body = (f"float _a[4],_b[4],_d[4]; sr_vread(_a,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
             f"sr_vread(_b,s,{_arr(ti)},{n},s->vfpuCtrl[1]); "
             f"for(int _i=0;_i<{n};_i++) {expr} "
@@ -4105,6 +4116,10 @@ def _vfpu_matrix_control_effect(addr, w, options, delay_branch_pc):
     return handler(addr, w, options, delay_branch_pc)
 
 
+# vmmov, vmidt, vmzero and vmone take no T prefix.
+_VFPU_MATRIX_PREFIX = "s->vfpuCtrl[0]!=0xe4u || s->vfpuCtrl[2]!=0u"
+
+
 def _vfpu_matrix_identity(addr, w, options, delay_branch_pc):
     vd = w & 0x7F
     side = vec_size(w)
@@ -4113,21 +4128,21 @@ def _vfpu_matrix_identity(addr, w, options, delay_branch_pc):
         for i in range(side):
             val = "1.0f" if i == j else "0.0f"
             writes.append(f"s->v[{mreg_index(vd, side, j, i)}]={val};")
-    return "{ " + " ".join(writes) + _EAT + " }", None, 0
+    return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT, _VFPU_MATRIX_PREFIX), None, 0
 
 
 def _vfpu_matrix_zero(addr, w, options, delay_branch_pc):
     vd, side = w & 0x7F, vec_size(w)
     writes = [f"s->v[{mreg_index(vd, side, j, i)}]=0.0f;"
               for j in range(side) for i in range(side)]
-    return "{ " + " ".join(writes) + _EAT + " }", None, 0
+    return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT, _VFPU_MATRIX_PREFIX), None, 0
 
 
 def _vfpu_matrix_one(addr, w, options, delay_branch_pc):
     vd, side = w & 0x7F, vec_size(w)
     writes = [f"s->v[{mreg_index(vd, side, j, i)}]=1.0f;"
               for j in range(side) for i in range(side)]
-    return "{ " + " ".join(writes) + _EAT + " }", None, 0
+    return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT, _VFPU_MATRIX_PREFIX), None, 0
 
 
 def _vfpu_matrix_move(addr, w, options, delay_branch_pc):
@@ -4140,10 +4155,7 @@ def _vfpu_matrix_move(addr, w, options, delay_branch_pc):
     last_row_vd = [mreg_index(vd, side, col, side - 1) for col in range(side)]
     writes.append(f"float _s[4]; sr_vread(_s, s, {_arr(last_row_vs)}, {side}, 0xe4u);")
     writes.append(f"sr_vwrite(s, {_arr(last_row_vd)}, _s, {side}, 0u);")
-    # pspautotests 49ed32cd prefix_consume.expected (recorded on a PSP): vmmov.q under all three
-    # prefixes leaves C000 as with none; no record shows the other columns.
-    stop = _vfpu_prefix_stop(addr, w, "vmmov", "s->vfpuCtrl[0]!=0xe4u || s->vfpuCtrl[2]!=0u")
-    return "{ " + stop + " ".join(writes) + _EAT + " }", None, 0
+    return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT, _VFPU_MATRIX_PREFIX), None, 0
 
 
 def _vfpu_matrix_scale(addr, w, options, delay_branch_pc):
@@ -4151,10 +4163,8 @@ def _vfpu_matrix_scale(addr, w, options, delay_branch_pc):
 
 
 def _vmscl_effect(addr, w, scalar_vidx, options):
-    """vmscl (op 0x3c sub 4 and its VFPUMatrix1 alias), as sr_vfpu_interp's vfpu_vmscl.
-
-    Identity prefixes only: pspautotests 49ed32cd prefix_consume.expected (recorded on a PSP)
-    shows vmscl.q under all three leaving C000 as with none, and records no other column."""
+    """vmscl (op 0x3c sub 4 and its VFPUMatrix1 alias), as sr_vfpu_interp's vfpu_vmscl, which
+    runs it when a prefix is pending."""
     vd, vs, side = w & 0x7F, (w >> 8) & 0x7F, vec_size(w)
     writes = [f"float _sc = s->v[{scalar_vidx}];"]
     for row in range(side - 1):
@@ -4168,7 +4178,7 @@ def _vmscl_effect(addr, w, scalar_vidx, options):
     writes.append(_nanv(addr, "vmscl", vd, "_d", side, "_s", side, "_t", side,
                         options=options))
     writes.append(f"sr_vwrite(s, {_arr(last_row_vd)}, _d, {side}, 0u);")
-    return "{ " + _vfpu_prefix_stop(addr, w, "vmscl") + " ".join(writes) + " }", None, 0
+    return _vfpu_prefix_route(addr, w, " ".join(writes)), None, 0
 
 
 _VFPU_MATRIX_CONTROL_FORMS = {
@@ -4187,15 +4197,12 @@ def _vfpu_cross_product_effect(addr, w, options, delay_branch_pc):
 def _vfpu_vqmul_quaternion(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     si, ti, di = vreg_indices(vs, 4), vreg_indices(vt, 4), vreg_indices(vd, 4)
-    # pspautotests 49ed32cd prefix_consume.expected (recorded on a PSP): the prefixes act on the
-    # last result lane alone, by a rule its one line per form does not fix (vcrsp.t too).
-    body = (_vfpu_prefix_stop(addr, w, "vqmul.q")
-            + f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},4,0xe4u); "
+    body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},4,0xe4u); "
             f"sr_vread(_t,s,{_arr(ti)},4,0xe4u); "
             + "".join(f"_d[{lane}]={_vf_chain(terms)}; " for lane, terms in enumerate(_VQMUL_TERMS))
             + _nanv(addr, "vqmul.q", vd, "_d", 4, "_s", 4, "_t", 4, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,4,0u);")
-    return "{ " + body + " }", None, 0
+    return _vfpu_prefix_route(addr, w, body), None, 0
 
 
 def _vfpu_vcrsp_triple(addr, w, options, delay_branch_pc):
@@ -4213,13 +4220,12 @@ def _vfpu_vcrsp_triple(addr, w, options, delay_branch_pc):
                         for lane in (2, 1, 0))
     else:
         lanes = "".join(f"_d[{lane}]={_vf_chain(_VCRSP_TERMS[lane])}; " for lane in (2, 1, 0))
-    body = (_vfpu_prefix_stop(addr, w, "vcrsp.t")
-            + f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},3,0xe4u); "
+    body = (f"float _s[4],_t[4],_d[4]; sr_vread(_s,s,{_arr(si)},3,0xe4u); "
             f"sr_vread(_t,s,{_arr(ti)},3,0xe4u); "
             + lanes
             + _nanv(addr, "vcrsp.t", vd, "_d", 3, "_s", 3, "_t", 3, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,3,0u);")
-    return "{ " + body + " }", None, 0
+    return _vfpu_prefix_route(addr, w, body), None, 0
 
 
 _VFPU_CROSS_SIZE_FORMS = {4: _vfpu_vqmul_quaternion, 3: _vfpu_vcrsp_triple}
@@ -4246,16 +4252,13 @@ def _vfpu_rotation_effect(addr, w, options, delay_branch_pc):
         if vs in dnames:
             lines.append(f"_co=sr_vfpu_cos(_d[{dnames.index(vs)}]);")
     lines.append(f"_d[{cos_lane}]=_co;")
-    # An S prefix changes the sine lanes and not the cosine (pspautotests 49ed32cd
-    # prefix_consume.expected), by a rule that one line does not fix.
-    lines.insert(0, _vfpu_prefix_stop(addr, w, "vrot", "s->vfpuCtrl[0]!=0xe4u"))
     # The cosine lane drops its D-prefix saturation (bits 2*lane..2*lane+1) and write-mask
     # (bit 8+lane) fields, as sr_vfpu_interp does (PPSSPP Int_Vrot at
     # 154d52379a3f205002aca1f729e6761b7e06dde7: PPSSPP-derived, not PSP-measured).
     dmask=(3<<(2*cos_lane))|(1<<(8+cos_lane))
     lines.append(_nanv(addr, "vrot", vd, "_d", n, "(&_a)", 1, options=options)
                  + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]&~0x{dmask:x}u);{_EAT}")
-    return "{ " + " ".join(lines) + " }", None, 0
+    return _vfpu_prefix_route(addr, w, " ".join(lines), "s->vfpuCtrl[0]!=0xe4u"), None, 0
 def _vfpu_binary_arithmetic(addr, w, options, delay_branch_pc):
     op = w >> 26
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
@@ -4266,15 +4269,15 @@ def _vfpu_binary_arithmetic(addr, w, options, delay_branch_pc):
     # Call literals, so tools/recomp_helper_inventory.py sees every helper the emitter writes.
     call = {(0x18, 0): "sr_vfpu_add(", (0x18, 1): "sr_vfpu_sub(", (0x18, 7): "sr_vfpu_div(",
             (0x19, 0): "sr_vfpu_mul("}[(op, sub)]
-    stop, read = "", "sr_vread("
+    read = "sr_vread("
     write = f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);"
     # A swizzle past the width makes the lane +0, ahead of the NaN trap: it reports what is written.
     zero = f"sr_vfpu_zero_outside(_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1]); " if n < 4 else ""
     if sub == 7:  # vdiv: the prefixes reach the last lane only
-        stop, read = _vfpu_last_lane_stop(addr, w, "vdiv", n), "sr_vfpu_last_lane_read("
+        read = "sr_vfpu_last_lane_read("
         zero = f"sr_vfpu_last_lane_zero(_d,{n},s->vfpuCtrl[0],s->vfpuCtrl[1]); "
         write = f"sr_vfpu_last_lane_write(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);"
-    body = (f"{stop}float _s[4],_t[4],_d[4]; "
+    body = (f"float _s[4],_t[4],_d[4]; "
             f"{read}_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
             f"{read}_t,s,{_arr(ti)},{n},s->vfpuCtrl[1]); "
             f"for(int _i=0;_i<{n};_i++) _d[_i]={call}_s[_i],_t[_i]); {zero}"
@@ -4282,11 +4285,6 @@ def _vfpu_binary_arithmetic(addr, w, options, delay_branch_pc):
                     options=options)
             + f"{write}{_EAT}")
     return "{ " + body + " }", None, 0
-def _vfpu_dot_lanes(first, n):
-    """The lanes vdot and vhdp sum: n, and any constant pair past the width."""
-    return "4" if n == 4 else f"sr_vfpu_dot_lanes({first},_t,s,{n},s->vfpuCtrl[0],s->vfpuCtrl[1])"
-
-
 def _vfpu_dot_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)
@@ -4294,10 +4292,8 @@ def _vfpu_dot_effect(addr, w, options, delay_branch_pc):
     si = vreg_indices(vs, n)
     ti = vreg_indices(vt, n)
     dst = vreg_indices(vd, 1)[0]
-    body = (f"float _s[4],_t[4]; sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
-            f"sr_vread(_t,s,{_arr(ti)},{n},s->vfpuCtrl[1]); "
-            f"float _d=sr_vfpu_sop(_s,_t,{_vfpu_dot_lanes('_s', n)}); "
-            f"float _dd[1]={{_d}};"
+    body = (f"float _s[4],_t[4]; float _dd[1]={{sr_vfpu_dot4(_s,_t,s,{_arr(si)},s->vfpuCtrl[0],"
+            f"{_arr(ti)},s->vfpuCtrl[1],{n})}};"
             + _nanv(addr, "vdot.s", vd, "_dd", 1, "_s", n, "_t", n, options=options)
             + f" sr_vwrite(s,{_arr([dst])},_dd,1,s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
@@ -4339,11 +4335,9 @@ def _vfpu_horizontal_dot_effect(addr, w, options, delay_branch_pc):
     si = vreg_indices(vs, n)
     ti = vreg_indices(vt, n)
     dst = vreg_indices(vd, 1)[0]
-    body = (f"float _s[4],_t[4]; sr_vread(_s,s,{_arr(si)},{n},s->vfpuCtrl[0]); "
-            f"sr_vread(_t,s,{_arr(ti)},{n},s->vfpuCtrl[1]); "
-            f"float _h[4]={{{','.join([f'_s[{i}]' for i in range(n - 1)] + ['1.0f'])}}}; "
-            f"float _d=sr_vfpu_sop(_h,_t,{_vfpu_dot_lanes('_h', n)}); "
-            f"float _dd[1]={{_d}};"
+    # The last lane of S is the constant 1 under the user's abs and negate (PSP-VFPU-PREFIX-002).
+    body = (f"float _s[4],_t[4]; float _dd[1]={{sr_vfpu_dot4(_s,_t,s,{_arr(si)},"
+            f"sr_vfpu_one_lane(s->vfpuCtrl[0],{n - 1}),{_arr(ti)},s->vfpuCtrl[1],{n})}};"
             + _nanv(addr, "vhdp.s", vd, "_dd", 1, "_s", n, "_t", n, options=options)
             + f" sr_vwrite(s,{_arr([dst])},_dd,1,s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
@@ -4382,13 +4376,13 @@ def _vfpu_matrix_multiply_effect(addr, w, options, delay_branch_pc):
             lines.append(f"float _m{a}_{b}=sr_vfpu_sop((const float[]){{{va}}},(const float[]){{{vb}}},{side});")
     writes = " ".join(f"s->v[{mreg_index(vd, side, a, b)}]=_m{a}_{b};"
                       for a in range(side) for b in range(side))
-    return "{ " + " ".join(lines) + " " + _nan_matrix(
+    return _vfpu_prefix_route(addr, w, " ".join(lines) + " " + _nan_matrix(
         addr, "vmmul", vd,
         [f"_m{a}_{b}" for a in range(side) for b in range(side)],
         [f"s->v[{mreg_index(vs, side, b, a)}]" for a in range(side) for b in range(side)]
         + [f"s->v[{mreg_index(vt, side, a, b)}]" for a in range(side) for b in range(side)],
         options=options,
-    ) + " " + writes + _EAT + " }", None, 0
+    ) + " " + writes + _EAT), None, 0
 def _vfpu_matrix_transform_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)
@@ -4411,14 +4405,12 @@ def _vfpu_matrix_transform_effect(addr, w, options, delay_branch_pc):
         lines.append(f"float _v{i}=sr_vfpu_sop((const float[]){{{','.join(va)}}},"
                      f"(const float[]){{{','.join(vb)}}},{len(va)});")
     writes = " ".join(f"s->v[{di[i]}]=_v{i};" for i in range(side))
-    # pspautotests 49ed32cd prefix_consume.expected (recorded on a PSP): the prefixes act on the
-    # last result lane alone, by a rule its one line per form does not fix.
-    return "{ " + _vfpu_prefix_stop(addr, w, "vhtfm" if ins >= n else "vtfm") + " ".join(lines) + " " + _nan_matrix(
+    return _vfpu_prefix_route(addr, w, " ".join(lines) + " " + _nan_matrix(
         addr, "vtfm", vd,
         [f"_v{i}" for i in range(side)],
         [f"s->v[{mreg_index(vs, side, i, k)}]" for i in range(side) for k in range(side)],
         [f"s->v[{ti[k]}]" for k in range(tn)], options=options,
-    ) + " " + writes + _EAT + " }", None, 0
+    ) + " " + writes + _EAT), None, 0
 def _vfpu_scale_effect(addr, w, options, delay_branch_pc):
     vd, vs, vt = w & 0x7F, (w >> 8) & 0x7F, (w >> 16) & 0x7F
     n = vec_size(w)

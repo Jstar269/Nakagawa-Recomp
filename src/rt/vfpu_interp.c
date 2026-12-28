@@ -189,10 +189,10 @@ static const uint32_t sr_cst_bits[32] = {
     0x3f060a92,0x3e9a209b,0x40549a78,0x3f5db3d7,0,0,0,0,0,0,0,0,0,0,0,0,
 };
 
-/* vmscl: matrix * scalar (op 0x3c sub 4, and its VFPUMatrix1 alias), under identity prefixes
- * only (each caller refuses the others: pspautotests 49ed32cd prefix_consume.expected shows
- * vmscl.q leaving C000 as with no prefix, its last row included, and records no other column).
- * The final row reads the scalar again, after the earlier rows are written. `vd` is named so
+/* vmscl: matrix * scalar (op 0x3c sub 4, and its VFPUMatrix1 alias). A prefix reaches only the last
+ * column, which then is a vscl of its own (PSP-VFPU-PREFIX-002, .q; pspautotests 49ed32cd
+ * prefix_consume.expected shows C000 as with no prefix); its register order against an overlapping
+ * source is not recorded. The final row reads the scalar again, after the earlier rows are written. `vd` is named so
  * VFPU_NAN reports the destination. Each caller keeps its own return, so the VFPU census
  * (tools/vfpu_coverage_report.py) still tells the two encodings apart by return site. */
 static void vfpu_vmscl(CpuState *s, int vd, int vs, int scalar_reg, int side) {
@@ -200,6 +200,23 @@ static void vfpu_vmscl(CpuState *s, int vd, int vs, int scalar_reg, int side) {
     float row[4], t[4], d[4];
     vreg_idx(scalar_reg, 1, sc);
     float scalar = s->v[sc[0]];
+    if (!sr_vfpu_pfx_none(s)) {
+        const int k = side - 1;
+        for (int i = 0; i < side; i++) {
+            src[i] = (uint8_t)mreg_idx(vs, side, k, i);
+            dst[i] = (uint8_t)mreg_idx(vd, side, k, i);
+        }
+        sr_vread(row, s, src, side, s->vfpuCtrl[0]);
+        sr_vfpu_scalar_read(t, s, sc[0], side, s->vfpuCtrl[1]);
+        for (int i = 0; i < side; i++) d[i] = sr_vfpu_mul(row[i], t[i]);
+        sr_vfpu_zero_outside(d, side, s->vfpuCtrl[0], SR_VFPU_PFX_ID);
+        for (int j = 0; j < k; j++)
+            for (int i = 0; i < side; i++)
+                s->v[mreg_idx(vd, side, j, i)] = sr_vfpu_mul(s->v[mreg_idx(vs, side, j, i)], scalar);
+        VFPU_NAN("vmscl", d, side, row, side, t, side);
+        sr_vwrite(s, dst, d, side, s->vfpuCtrl[2]);
+        return;
+    }
     for (int i = 0; i < side - 1; i++)
         for (int j = 0; j < side; j++)
             s->v[mreg_idx(vd, side, j, i)] = sr_vfpu_mul(s->v[mreg_idx(vs, side, j, i)], scalar);
@@ -447,16 +464,16 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
              * treat a NaN operand as unordered and write 0.0; vscmp orders the denormal-flushed
              * raw words by sign and magnitude (vscmp_lane). All 45 cells of PSP-VFPU-CMP-001
              * (PSP-3000, 2026-10-15) and the 30 vscmp cells of PSP-HLE-ISSUES-001 (2026-10-24,
-             * captured) match these lanes. A denormal operand of vsge/vslt is UNMEASURED and
-             * keeps the host float compare. */
+             * captured) match these lanes. vsge and vslt compare a denormal as a zero
+             * (PSP-VFPU-PREFIX-002). */
             float a[4], b[4], d[4];
             vreg_idx(vd, n, di); vreg_idx(vs, n, si); vreg_idx(vt, n, ti);
             sr_vread(a, s, si, n, s->vfpuCtrl[0]);
             sr_vread(b, s, ti, n, s->vfpuCtrl[1]);
             for (int i = 0; i < n; i++) {
                 if (s3 == 5) d[i] = vscmp_lane(a[i], b[i]);
-                else if (s3 == 6) d[i] = (a[i] >= b[i]) ? 1.0f : 0.0f;
-                else d[i] = (a[i] < b[i]) ? 1.0f : 0.0f;
+                else if (s3 == 6) d[i] = sr_vfpu_daz(a[i]) >= sr_vfpu_daz(b[i]) ? 1.0f : 0.0f;
+                else d[i] = sr_vfpu_daz(a[i]) < sr_vfpu_daz(b[i]) ? 1.0f : 0.0f;
             }
             VFPU_NAN(s3 == 5 ? "vscmp.s" : s3 == 6 ? "vsge.s" : "vslt.s", d, n, a, n, b, n);
             sr_vwrite(s, di, d, n, s->vfpuCtrl[2]); eat_prefix(s); return SR_VFPU_COMPUTE;
@@ -478,12 +495,15 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         const int forms_identity = s->vfpuCtrl[0] == 0xe4u && s->vfpuCtrl[1] == 0xe4u &&
                                    s->vfpuCtrl[2] == 0u;
         if (sub21 >= 24) {  /* vwbn: imm8 in bits 16-23 */
-            /* A negate of lane 0 flips the source's sign bit first (PSP-VFPU-FORMS-001). */
-            if (n != 1 || (s->vfpuCtrl[0] & 0x1103u) || s->vfpuCtrl[1] != 0xe4u || s->vfpuCtrl[2] != 0u)
-                return SR_VFPU_OTHER;
+            /* S acts on the raw word as at any .s, a swizzle off lane 0 writes +0, T changes nothing
+             * (PSP-VFPU-FORMS-001, PSP-VFPU-PREFIX-002). */
+            float sf[1];
+            uint32_t d[1];
+            if (n != 1) return SR_VFPU_OTHER;
             vreg_idx(vs, 1, si); vreg_idx(vd, 1, di);
-            s->vi[di[0]] = sr_vfpu_wbn(s->vi[si[0]] ^ (((s->vfpuCtrl[0] >> 16) & 1u) << 31),
-                                       (w >> 16) & 0xFFu);
+            sr_vread(sf, s, si, 1, s->vfpuCtrl[0]);
+            d[0] = sr_vfpu_pfx_outside(s->vfpuCtrl[0], 1) ? 0u : sr_vfpu_wbn(sr_vfpu_bits(sf[0]), (w >> 16) & 0xFFu);
+            vwrite_bits(s, di, d, 1, s->vfpuCtrl[2]);
             eat_prefix(s); return SR_VFPU_COMPUTE;
         }
         if (sub21 == 3) {  /* vcst: broadcast a constant */
@@ -517,15 +537,19 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         if (sub21 == 2) {  /* VFPU9 group */
             int op9 = (w >> 16) & 0x1F;
             if (op9 == 5) {  /* vsocp.s/.p: each lane x -> (sat0(1 - x), sat0(x)) */
-                uint32_t sv[2], d[4];
-                /* PSP-VFPU-FORMS-001: a negate and a swizzle in S change nothing. Abs and
-                 * constant lanes and the T and D prefixes are not told apart by any record. */
-                if (n > 2 || (s->vfpuCtrl[0] & 0xff00u) || s->vfpuCtrl[1] != 0xe4u || s->vfpuCtrl[2] != 0u)
-                    return SR_VFPU_OTHER;
+                /* T + S with S = (-x, x, -y, y) and T = the constants (1, 0, 1, 0). S keeps the
+                 * user's abs and constant bits, T his abs bits, D its write mask; the swizzles, the
+                 * S negates and the [0:1] saturation are the form's own (PSP-VFPU-FORMS-001,
+                 * PSP-VFPU-PREFIX-002; a T negate, taken as for vocp, is not told apart). */
+                float sv[4], tv[4];
+                uint32_t d[4];
+                if (n > 2) return SR_VFPU_OTHER;
                 vreg_idx(vs, n, si); vreg_idx(vd, 2 * n, di);
-                for (int i = 0; i < n; i++) sv[i] = s->vi[si[i]];
-                for (int i = 0; i < n; i++) sr_vfpu_socp(sv[i], &d[2 * i]);
-                for (int i = 0; i < 2 * n; i++) s->vi[di[i]] = d[i];
+                const uint8_t pair[4] = {si[0], si[n - 1], 0, 0};
+                sr_vread(sv, s, pair, 2 * n, (s->vfpuCtrl[0] & 0xff00u) | 0x50000u | 0x50u);
+                sr_vfpu_const_read(tv, s, 2 * n, 0x11u, s->vfpuCtrl[1]);
+                for (int i = 0; i < 2 * n; i++) d[i] = vfpu_add_bits(sr_vfpu_bits(tv[i]), sr_vfpu_bits(sv[i]));
+                vwrite_bits(s, di, d, 2 * n, (s->vfpuCtrl[2] & 0xf00u) | 0x55u);
                 eat_prefix(s); return SR_VFPU_COMPUTE;
             }
             if (op9 == 4) {  /* vocp: d = 1 - s, computed as forced prefixes per PPSSPP:
@@ -541,6 +565,8 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 sr_vread(tv, s, si, n, (s->vfpuCtrl[1] & ~0xFFu) | 0x55u | (0xFu << 12));
                 for (int i = 0; i < n; i++)
                     d[i] = isnan(sv[i]) ? sr_vfpu_from_bits(0x7f800001u) : tv[i] + sv[i];
+                /* A swizzle that leaves the width writes +0, not 1 (PSP-VFPU-PREFIX-002, .p). */
+                sr_vfpu_zero_outside(d, n, s->vfpuCtrl[0], SR_VFPU_PFX_ID);
                 vreg_idx(vd, n, di);
                 VFPU_NAN("vocp.s", d, n, sv, n, tv, n);
                 sr_vwrite(s, di, d, n, s->vfpuCtrl[2]); eat_prefix(s); return SR_VFPU_COMPUTE;
@@ -552,18 +578,14 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
              * and D prefixes for vsgn.q, vbfy1.q and vbfy2.q; constant S lanes are UNMEASURED. */
             if (op9 == 0x0a) {  /* vsgn: +1 or -1 from the raw sign bit of any non-zero
                                  * word, NaN and Inf included; +-0 and denormals give +0 */
-                float sv[4];
-                uint32_t d[4];
+                /* vscmp against the constant 0, which T's abs bit turns into 3 (PSP-VFPU-PREFIX-002) */
+                float sv[4], tv[4], d[4];
                 vreg_idx(vs, n, si);
                 sr_vread(sv, s, si, n, s->vfpuCtrl[0]);
-                for (int i = 0; i < n; i++) {
-                    uint32_t b;
-                    memcpy(&b, &sv[i], 4);
-                    b = vfpu_daz(b);
-                    d[i] = (b & 0x7fffffffu) == 0u ? 0u : ((b >> 31) ? 0xbf800000u : 0x3f800000u);
-                }
+                sr_vfpu_const_read(tv, s, n, 0u, s->vfpuCtrl[1]);
+                for (int i = 0; i < n; i++) d[i] = vscmp_lane(sv[i], tv[i]);
                 vreg_idx(vd, n, di);
-                vwrite_bits(s, di, d, n, s->vfpuCtrl[2]); eat_prefix(s); return SR_VFPU_COMPUTE;
+                sr_vwrite(s, di, d, n, s->vfpuCtrl[2]); eat_prefix(s); return SR_VFPU_COMPUTE;
             }
             if ((op9 == 2 && (n == 2 || n == 4)) || (op9 == 3 && n == 4)) {
                 /* vbfy1 (.p/.q) and vbfy2 (.q): d = S + T. S is vs under the user S prefix
@@ -602,30 +624,25 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                  * after a denormal counts as a zero of its sign (vfpu_daz); the result is the
                  * raw word of the winner, NaNs and denormals included. On equal keys min
                  * returns S and max returns T, so min(+0, -0) is +0 and max(-0, +0) is +0.
-                 * Measured S prefixes: none, negate-all and wzyx with lanes 0/2 negated;
-                 * abs and constant lanes and T or D prefixes are UNMEASURED and refused.
-                 * VFPU_CC is not written. */
-                static const uint8_t tsw_pair[4] = {1, 0, 3, 2}, tsw_rev[4] = {3, 2, 1, 0};
+                 * PSP-VFPU-PREFIX-002: S is read as given, T keeps the user's abs, constant and
+                 * negate bits on its fixed lanes, D acts on the raw words. VFPU_CC is not
+                 * written. */
                 static const uint8_t min_lane[4][4] = {
                     {1, 0, 1, 0}, {1, 1, 0, 0}, {0, 1, 0, 1}, {0, 0, 1, 1},
                 };
                 const int form = op9 == 0 ? 0 : op9 == 1 ? 1 : op9 == 8 ? 2 : 3;
-                const uint8_t *tsw = (form & 1) ? tsw_rev : tsw_pair;
-                const uint32_t sp = s->vfpuCtrl[0];
-                uint32_t raw[4], sv[4], d[4];
-                if (s->vfpuCtrl[1] != 0xe4u || s->vfpuCtrl[2] != 0u || ((sp >> 8) & 0xffu))
-                    return SR_VFPU_OTHER;
+                float sv[4], tv[4];
+                uint32_t d[4];
                 vreg_idx(vs, 4, si);
-                for (int i = 0; i < 4; i++) raw[i] = s->vi[si[i]];
-                for (int i = 0; i < 4; i++)
-                    sv[i] = raw[(sp >> (2 * i)) & 3u] ^ (((sp >> (16 + i)) & 1u) << 31);
+                sr_vread(sv, s, si, 4, s->vfpuCtrl[0]);
+                sr_vread(tv, s, si, 4, sr_vfpu_swizzled_prefix(s->vfpuCtrl[1], (form & 1) ? 0x1bu : 0xb1u));
                 for (int i = 0; i < 4; i++) {
-                    const uint32_t a = sv[i], b = raw[tsw[i]];
+                    const uint32_t a = sr_vfpu_bits(sv[i]), b = sr_vfpu_bits(tv[i]);
                     const int64_t ka = vfpu_sm_key(vfpu_daz(a)), kb = vfpu_sm_key(vfpu_daz(b));
                     d[i] = min_lane[form][i] ? (kb < ka ? b : a) : (ka > kb ? a : b);
                 }
                 vreg_idx(vd, 4, di);
-                for (int i = 0; i < 4; i++) s->vi[di[i]] = d[i];
+                vwrite_bits(s, di, d, 4, s->vfpuCtrl[2]);
                 eat_prefix(s); return SR_VFPU_COMPUTE;
             }
             if ((op9 == 6 || op9 == 7) && n >= 2) {
@@ -633,67 +650,60 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                  * of 1.0 (vfad) or 1/n (vavg: 0.5, 0x3eaaaaab, 0.25), as PSP-VFPU-FUNNEL-001
                  * measured (2026-10-29, issue #326, sr_vfpu_dot_bits in recomp.c). The S prefix was
                  * measured as negation on any lane and swizzles inside the width (no prefix,
-                 * negate-all, and wzyx with lanes 0/2 negated at .q). Abs and constant lanes
-                 * take the S prefix read every other form uses (sr_vread), not a reading of
-                 * these two forms, so they are project-modelled (a title's vfad.t of (x, x, -1)
-                 * needs them). A swizzle reaching past the width and .s are UNMEASURED and
+                 * negate-all, and wzyx with lanes 0/2 negated at .q). .s is UNMEASURED and
                  * refused. Neither form writes VFPU_CC.
                  * pspautotests 49ed32cd (recorded on a PSP) adds the T and D prefixes and the
-                 * lanes past the width: T is a constant in all four lanes with the user's abs
-                 * and negate bits kept (prefix_consume.expected: vfad.q with abs on lane 2 sums
-                 * to -1, so that lane is 1/3), a constant S lane past the width joins the sum
-                 * (prefix_lanes.expected vfad.t, vavg.t), and D is lane 0's. */
-                static const uint32_t one[4] = {0x55u, 0x3u * 0x55u, 0xf55u, 0xfaau}; /* 1, 1/2, 1/3, 1/4 */
-                static const uint8_t any[4] = {0, 0, 0, 0};
-                const uint32_t sp = s->vfpuCtrl[0];
-                const uint32_t tp = (s->vfpuCtrl[1] & 0xf0f00u) | SR_VFPU_PFX_CONST | one[op9 == 6 ? 0 : n - 1];
-                float sv[4], tv[4], tc[4];
-                uint32_t sb[4], tb[4], d[1];
-                if (sr_vfpu_pfx_outside(sp, n)) return SR_VFPU_OTHER;
-                vreg_idx(vs, n, si);
-                sr_vread(sv, s, si, n, sp);
-                sr_vread(tc, s, any, 4, tp);
-                for (int i = 0; i < n; i++) tv[i] = tc[i];
-                const int lanes = sr_vfpu_dot_lanes(sv, tv, s, n, sp, tp);
-                memcpy(sb, sv, sizeof(sb[0]) * (size_t)lanes);
-                memcpy(tb, tv, sizeof(tb[0]) * (size_t)lanes);
-                vreg_idx(vd, 1, di);
-                d[0] = sr_vfpu_dot_bits(sb, tb, lanes);
-                vwrite_bits(s, di, d, 1, s->vfpuCtrl[2]);
+                 * lanes past the width: T is a constant in all four lanes with the user's
+                 * negate bits kept, D is lane 0's (prefix_consume.expected, prefix_lanes.expected
+                 * vfad.t, vavg.t). PSP-VFPU-PREFIX-002 adds S abs, constants and swizzles that leave
+                 * the width (sr_vfpu_read4), and T's abs bits: vfad keeps the user's, vavg has its
+                 * own. */
+                static const uint32_t avg[4] = {0x55u, 0x3u * 0x55u, 0xf55u, 0xfaau}; /* 1, 1/2, 1/3, 1/4 */
+                const uint32_t tp = s->vfpuCtrl[1];
+                float sv[4], tv[4], d[1];
+                vreg_idx(vs, n, si); vreg_idx(vd, 1, di);
+                sr_vfpu_read4(sv, s, si, n, s->vfpuCtrl[0]);
+                if (op9 == 6) sr_vfpu_const_read(tv, s, 4, 0x55u, tp);
+                else sr_vfpu_const_read(tv, s, 4, avg[n - 1] & 0xffu, (tp & 0xf0000u) | (avg[n - 1] & 0xf00u));
+                d[0] = sr_vfpu_sop(sv, tv, 4);
+                sr_vwrite(s, di, d, 1, s->vfpuCtrl[2]);
                 eat_prefix(s); return SR_VFPU_COMPUTE;
             }
             if (op9 == 0x19 && n == 4) {  /* vt4444.q: four 32-bit colours -> a pair of
                                            * 16-bit ones, d[j] = c(s[2j]) | c(s[2j+1]) << 16.
-                                           * The S prefix acts on the raw words; the D
-                                           * prefix applies only its write mask, as for
-                                           * the other integer results. */
+                                           * The S prefix acts on the raw words, T changes
+                                           * nothing, and D saturates and masks the packed
+                                           * words as floats (PSP-VFPU-PREFIX-002). */
+                float sf[4];
                 uint32_t sv[4], d[2];
                 vreg_idx(vs, 4, si);
-                sr_vread((float *)sv, s, si, 4, s->vfpuCtrl[0]);
+                sr_vread(sf, s, si, 4, s->vfpuCtrl[0]);
+                memcpy(sv, sf, sizeof sv);
                 for (int j = 0; j < 2; j++)
                     d[j] = vt4444_pack(sv[2 * j]) | (vt4444_pack(sv[2 * j + 1]) << 16);
                 vreg_idx(vd, 2, di);
-                for (int j = 0; j < 2; j++)
-                    if (!((s->vfpuCtrl[2] >> (8 + j)) & 1u)) s->vi[di[j]] = d[j];
+                vwrite_bits(s, di, d, 2, s->vfpuCtrl[2]);
                 eat_prefix(s); return SR_VFPU_COMPUTE;
             }
-            if ((op9 == 0x1a || op9 == 0x1b) && n == 4 && forms_identity) {
+            if ((op9 == 0x1a || op9 == 0x1b) && n == 4) {
                 /* vt5551.q (0x1a) / vt5650.q (0x1b): four colours to a pair, packed as
                  * vt4444.q packs them. pspautotests e37443a6 tests/cpu/vfpu colors.expected
-                 * and overlap.expected (recorded on a PSP), identity prefixes only: the four
+                 * and overlap.expected (recorded on a PSP): the four
                  * colours FFFF00FF, 801100FF, 7F5500FF and 00AA00FF give FC1F, 881F, 281F,
                  * 541F (5551) and F81F, 101F, 501F, A81F (5650), and the in-place
-                 * C000, C000 form reads every source before writing. A pending prefix is
-                 * unrecorded and fails closed. */
+                 * C000, C000 form reads every source before writing. The prefixes act as on
+                 * vt4444.q (PSP-VFPU-PREFIX-002). */
+                float sf[4];
                 uint32_t sv[4], d[2];
                 vreg_idx(vs, 4, si);
-                for (int i = 0; i < 4; i++) sv[i] = s->vi[si[i]];
+                sr_vread(sf, s, si, 4, s->vfpuCtrl[0]);
+                memcpy(sv, sf, sizeof sv);
                 for (int j = 0; j < 2; j++)
                     d[j] = op9 == 0x1a ? vt5551_pack(sv[2 * j]) | (vt5551_pack(sv[2 * j + 1]) << 16)
                                        : vt5650_pack(sv[2 * j]) | (vt5650_pack(sv[2 * j + 1]) << 16);
                 vreg_idx(vd, 2, di);
-                for (int j = 0; j < 2; j++) s->vi[di[j]] = d[j];
-                return SR_VFPU_COMPUTE;
+                vwrite_bits(s, di, d, 2, s->vfpuCtrl[2]);
+                eat_prefix(s); return SR_VFPU_COMPUTE;
             }
             return SR_VFPU_OTHER;
         }
@@ -727,6 +737,9 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 int c = idx7 - 28, oz;
                 int32_t sv[4];
                 uint32_t d[2] = {0, 0};
+                /* As for the unpacks above, a swizzle out of the pair replays an earlier word
+                 * (PSP-VFPU-PREFIX-002: vi2us.p, vi2s.p). */
+                if (c >= 2 && n <= 2 && sr_vfpu_unpack_unrecorded(s->vfpuCtrl[0], 2)) return SR_VFPU_OTHER;
                 vreg_idx(vs, 4, si);
                 sr_vread((float *)sv, s, si, 4, s->vfpuCtrl[0]);
                 if (c == 0) {          /* vi2uc: clamp negatives to 0, keep top 8 magnitude bits */
@@ -761,29 +774,32 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 sr_vwrite(s, di, (float *)d, oz, s->vfpuCtrl[2]);
                 eat_prefix(s); return SR_VFPU_COMPUTE;
             }
-            if (idx7 == 0 && n == 1 && forms_identity) {
+            if (idx7 == 0 && n == 1) {
                 /* vrnds.s: seed the random unit (PSP-VFPU-FORMS2-001). No VFPU register
-                 * changes and VFPU_CC is not written. */
+                 * changes and VFPU_CC is not written. The seed is S read as at any .s, on the raw
+                 * word; T and D change nothing (PSP-VFPU-PREFIX-002). */
+                float sf[1];
                 vreg_idx(vs, 1, si);
-                sr_vfpu_rnd_seed(&s->vfpuCtrl[8], s->vi[si[0]]);
-                return SR_VFPU_STATE;
+                sr_vread(sf, s, si, 1, s->vfpuCtrl[0]);
+                sr_vfpu_rnd_seed(&s->vfpuCtrl[8], sr_vfpu_bits(sf[0]));
+                eat_prefix(s); return SR_VFPU_STATE;
             }
-            if (idx7 >= 1 && idx7 <= 3 && forms_identity) {
+            if (idx7 >= 1 && idx7 <= 3) {
                 /* vrndi / vrndf1 / vrndf2: one step of the random unit per lane, the LAST
                  * lane first. vrndi.s follows PSP-HLE-ISSUES-001 (issue #326; the step is
                  * sr_vfpu_rnd_step), vrndf1.s/vrndf2.s PSP-VFPU-FORMS-001 (a float of
-                 * [1, 2) / [2, 4)) and .p/.t/.q PSP-VFPU-FORMS2-001 (144 cells), each under
-                 * identity S/T/D prefixes only. How a pending prefix acts on them (consumed
-                 * or not, D mask and saturation) is unmeasured, so a non-identity prefix
-                 * fails closed below with no state change. VFPU_CC is not written. The
-                 * generated code (tools/codegen.py) does the same. */
+                 * [1, 2) / [2, 4)) and .p/.t/.q PSP-VFPU-FORMS2-001 (144 cells). S and T change
+                 * nothing. D acts on the last lane alone, by the fields of lane 0: its mask bit
+                 * holds the lane, and its saturation reads vrndf1/vrndf2's word, not vrndi's
+                 * (PSP-VFPU-PREFIX-002, .s and .q). VFPU_CC is not written. */
                 uint32_t d[4];
                 for (int i = n - 1; i >= 0; i--)
                     d[i] = idx7 == 1 ? sr_vfpu_rnd_step(&s->vfpuCtrl[8])
                                      : sr_vfpu_rndf_step(&s->vfpuCtrl[8], idx7 == 3);
                 vreg_idx(vd, n, di);
-                for (int i = 0; i < n; i++) s->vi[di[i]] = d[i];
-                return SR_VFPU_COMPUTE;
+                for (int i = 0; i < n - 1; i++) s->vi[di[i]] = d[i];
+                vwrite_bits(s, di + n - 1, d + n - 1, 1, idx7 == 1 ? s->vfpuCtrl[2] & 0xf00u : s->vfpuCtrl[2]);
+                eat_prefix(s); return SR_VFPU_COMPUTE;
             }
             if (idx7 == 18 && (n == 2 || n == 4)) {
                 /* vf2h.p/.q (PSP-VFPU-FORMS2-001): source lanes in pairs to packed halves,
@@ -791,20 +807,17 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                  * -> a pair). The S prefix was measured with no prefix, negate-all and
                  * wzyx with lanes 0 and 2 negated (336 cells): a lane takes the raw word
                  * its swizzle names, then the negate bit; a swizzle outside the width
-                 * reads +0, negate ignored. Its abs and constant forms are unmeasured and
-                 * fail closed. pspautotests 49ed32cd prefix_consume.expected (recorded on a PSP):
-                 * the T prefix changes nothing, and the D saturation reads the packed word as a
-                 * float. */
-                const uint32_t sp = s->vfpuCtrl[0];
-                uint32_t sv[4], d[2];
+                 * reads +0, negate ignored. PSP-VFPU-PREFIX-002 adds abs and constants, read as
+                 * for any other form. pspautotests 49ed32cd prefix_consume.expected (recorded on a
+                 * PSP): the T prefix changes nothing, and the D saturation reads the packed word as
+                 * a float. */
+                float sf[4];
+                uint32_t d[2];
                 vreg_idx(vs, n, si);
-                for (int i = 0; i < n; i++) {
-                    const int sel = (int)((sp >> (2 * i)) & 3u);
-                    if ((sp >> (8 + i)) & 0x11u) return SR_VFPU_OTHER;
-                    sv[i] = sel >= n ? 0u : s->vi[si[sel]] ^ (((sp >> (16 + i)) & 1u) << 31);
-                }
+                sr_vread(sf, s, si, n, s->vfpuCtrl[0]);
+                sr_vfpu_zero_outside(sf, n, s->vfpuCtrl[0], SR_VFPU_PFX_ID);
                 for (int j = 0; j < n / 2; j++)
-                    d[j] = sr_vfpu_f2h(sv[2 * j]) | (sr_vfpu_f2h(sv[2 * j + 1]) << 16);
+                    d[j] = sr_vfpu_f2h(sr_vfpu_bits(sf[2 * j])) | (sr_vfpu_f2h(sr_vfpu_bits(sf[2 * j + 1])) << 16);
                 vreg_idx(vd, n / 2, di);
                 vwrite_bits(s, di, d, n / 2, s->vfpuCtrl[2]);
                 eat_prefix(s); return SR_VFPU_COMPUTE;
@@ -829,13 +842,14 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 vwrite_bits(s, di, d, 4, s->vfpuCtrl[2]);
                 eat_prefix(s); return SR_VFPU_COMPUTE;
             }
-            if (idx7 == 19 && n <= 2 && !sr_vfpu_h2f_unrecorded(s->vfpuCtrl[0], n)) {
+            if (idx7 == 19 && n <= 2) {
                 /* vh2f.s/.p: each source word's low then high half to a float32; the
                  * output is double width (.s -> pair, .p -> quad). Sources are read first,
                  * so the in-place form (measured) is the same as a disjoint one. PSP-VFPU-FORMS-001
                  * records the S negate and swizzle (a lane outside the width reads +0, then
                  * negated), pspautotests 49ed32cd prefix_consume.expected the D saturation and a
-                 * T prefix that changes nothing. */
+                 * T prefix that changes nothing, PSP-VFPU-PREFIX-002 abs (bit 31 of the word) and
+                 * constants (their float's word). */
                 float sf[2];
                 uint32_t sv[2], d[4];
                 vreg_idx(vs, n, si); vreg_idx(vd, 2 * n, di);
@@ -905,20 +919,18 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         int optype = (w >> 16) & 0x1F;
         vreg_idx(vd, n, di);
         float d[4];
-        if (optype == 3) {  /* vidt */
-            int offmask = n >= 3 ? 3 : 1, off = vd & offmask;
-            for (int i = 0; i < n; i++) d[i] = (i == off) ? 1.0f : 0.0f;
-            sr_vfpu_negate_lanes(d, n, s->vfpuCtrl[0]);
-            sr_vwrite(s, di, d, n, s->vfpuCtrl[2]); eat_prefix(s); return SR_VFPU_COMPUTE;
-        }
-        if (optype == 6 || optype == 7) {  /* vzero / vone */
-            for (int i = 0; i < n; i++) d[i] = optype == 6 ? 0.0f : 1.0f;
-            if (optype == 7) sr_vfpu_negate_lanes(d, n, s->vfpuCtrl[0]);
+        if (optype == 3 || optype == 6 || optype == 7) {
+            /* vidt / vzero / vone: constants under S's negate bits (prefix_consume.expected), and under its
+             * abs bits as PSP-VFPU-PREFIX-002 records for vmidt.q */
+            const uint32_t one = optype == 6 ? 0u : optype == 7 ? 0x55u : 1u << (2 * (vd & (n >= 3 ? 3 : 1)));
+            sr_vfpu_const_read(d, s, n, one, s->vfpuCtrl[0]);
             sr_vwrite(s, di, d, n, s->vfpuCtrl[2]); eat_prefix(s); return SR_VFPU_COMPUTE;
         }
         float v[4];
-        const uint32_t sp = s->vfpuCtrl[0], dp = s->vfpuCtrl[2];
-        if (optype >= 16 && sr_vfpu_last_lane_unrecorded(n, dp)) return SR_VFPU_OTHER;
+        /* vnrcp, vnsin, vrexp2 and vnasin set the S negate bit themselves, so the user's changes nothing
+         * (PSP-VFPU-PREFIX-002: vnrcp.q, vrexp2.q; the other two by extension). */
+        const int form_neg = optype == 24 || optype == 26 || optype == 28 || optype == 31;
+        const uint32_t sp = form_neg ? s->vfpuCtrl[0] & ~0x10000u : s->vfpuCtrl[0], dp = s->vfpuCtrl[2];
         vreg_idx(vs, n, si);
         if (optype >= 16) sr_vfpu_last_lane_read(v, s, si, n, sp);
         else sr_vread(v, s, si, n, optype == 1 ? sr_vfpu_abs_prefix(sp) : optype == 2 ? sr_vfpu_neg_prefix(sp) : sp);
@@ -961,7 +973,6 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         float a[4], b[4], d[4];
         const uint32_t sp = s->vfpuCtrl[0], tp = s->vfpuCtrl[1], dp = s->vfpuCtrl[2];
         const int vdiv = sub == 7;
-        if (vdiv && sr_vfpu_last_lane_unrecorded(n, dp)) return SR_VFPU_OTHER;
         vreg_idx(vd, n, di); vreg_idx(vs, n, si); vreg_idx(vt, n, ti);
         if (vdiv) {
             sr_vfpu_last_lane_read(a, s, si, n, sp);
@@ -985,48 +996,50 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         float a[4], b[4], dd[1];
         vreg_idx(vs, n, si); vreg_idx(vt, n, ti);
         uint8_t dst[1]; vreg_idx(vd, 1, dst);
-        sr_vread(a, s, si, n, s->vfpuCtrl[0]);
-        sr_vread(b, s, ti, n, s->vfpuCtrl[1]);
-        dd[0] = sr_vfpu_sop(a, b, sr_vfpu_dot_lanes(a, b, s, n, s->vfpuCtrl[0], s->vfpuCtrl[1]));
+        dd[0] = sr_vfpu_dot4(a, b, s, si, s->vfpuCtrl[0], ti, s->vfpuCtrl[1], n);
         VFPU_NAN("vdot.s", dd, 1, a, n, b, n);
         sr_vwrite(s, dst, dd, 1, s->vfpuCtrl[2]); eat_prefix(s); return SR_VFPU_COMPUTE;
     }
     if (op == 0x19 && sub == 6) {  /* vdet .p/.t/.q */
-        /* sr_vfpu_det (recomp.h) under identity prefixes, as the generated code emits it;
-         * vdet.s and every pending prefix are unrecorded and fail closed. */
+        /* sr_vfpu_det (recomp.h) without a prefix. Under one, vdet.p is a sum over four lanes with T
+         * as (y, -x, z, w) and lane 0's D fields (PSP-VFPU-PREFIX-002). vdet.s, and .t and .q under a
+         * prefix, are unrecorded and fail closed. */
         float a[4], b[4], dd[1];
         uint8_t dst[1];
-        if (n == 1 || s->vfpuCtrl[0] != 0xe4u || s->vfpuCtrl[1] != 0xe4u || s->vfpuCtrl[2] != 0u)
-            return SR_VFPU_OTHER;
+        if (n == 1 || (n != 2 && !sr_vfpu_pfx_none(s))) return SR_VFPU_OTHER;
         vreg_idx(vs, n, si); vreg_idx(vt, n, ti); vreg_idx(vd, 1, dst);
-        for (int i = 0; i < n; i++) {
-            a[i] = s->v[si[i]];
-            b[i] = s->v[ti[i]];
+        if (n == 2) {
+            dd[0] = sr_vfpu_dot4(a, b, s, si, s->vfpuCtrl[0], ti, sr_vfpu_vdet_t(s->vfpuCtrl[1]), 2);
+        } else {
+            sr_vread(a, s, si, n, SR_VFPU_PFX_ID);
+            sr_vread(b, s, ti, n, SR_VFPU_PFX_ID);
+            dd[0] = sr_vfpu_det(a, b, n);
         }
-        dd[0] = sr_vfpu_det(a, b, n);
         VFPU_NAN("vdet", dd, 1, a, n, b, n);
-        s->v[dst[0]] = dd[0];
-        return SR_VFPU_COMPUTE;
+        sr_vwrite(s, dst, dd, 1, s->vfpuCtrl[2]);
+        eat_prefix(s); return SR_VFPU_COMPUTE;
     }
     if (op == 0x18 && sub == 2) {  /* vsbn.s */
-        /* sr_vfpu_sbn (recomp.h) under identity prefixes, as the generated code emits it;
-         * the other widths and every pending prefix are unrecorded and fail closed. */
-        if (n != 1 || s->vfpuCtrl[0] != 0xe4u || s->vfpuCtrl[1] != 0xe4u || s->vfpuCtrl[2] != 0u)
-            return SR_VFPU_OTHER;
+        /* sr_vfpu_sbn (recomp.h) with the prefixes as at any .s, on the raw words
+         * (PSP-VFPU-PREFIX-002; its T words cannot tell a T prefix from none). The other widths are
+         * unrecorded and fail closed. */
+        float a[1], b[1];
+        uint32_t d[1];
+        if (n != 1) return SR_VFPU_OTHER;
         vreg_idx(vd, 1, di); vreg_idx(vs, 1, si); vreg_idx(vt, 1, ti);
-        s->vi[di[0]] = sr_vfpu_sbn(s->vi[si[0]], s->vi[ti[0]]);
-        return SR_VFPU_COMPUTE;
+        sr_vread(a, s, si, 1, s->vfpuCtrl[0]);
+        sr_vread(b, s, ti, 1, s->vfpuCtrl[1]);
+        d[0] = sr_vfpu_sbn(sr_vfpu_bits(a[0]), sr_vfpu_bits(b[0]));
+        vwrite_bits(s, di, d, 1, s->vfpuCtrl[2]);
+        eat_prefix(s); return SR_VFPU_COMPUTE;
     }
     if (op == 0x19 && sub == 4) {  /* vhdp */
         float a[4], b[4], dd[1];
         vreg_idx(vs, n, si); vreg_idx(vt, n, ti);
         uint8_t dst[1]; vreg_idx(vd, 1, dst);
-        sr_vread(a, s, si, n, s->vfpuCtrl[0]);
-        sr_vread(b, s, ti, n, s->vfpuCtrl[1]);
-        float h[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int i = 0; i < n - 1; i++) h[i] = a[i];
-        h[n - 1] = 1.0f;  /* a[n-1] is not read: vhdp ends in 1.0 * b[n-1] */
-        dd[0] = sr_vfpu_sop(h, b, sr_vfpu_dot_lanes(h, b, s, n, s->vfpuCtrl[0], s->vfpuCtrl[1]));
+        /* S's last lane is not read: vhdp ends in 1.0 * b[n-1], that 1.0 under the user's abs and
+         * negate (PSP-VFPU-PREFIX-002, .q) */
+        dd[0] = sr_vfpu_dot4(a, b, s, si, sr_vfpu_one_lane(s->vfpuCtrl[0], n - 1), ti, s->vfpuCtrl[1], n);
         VFPU_NAN("vhdp.s", dd, 1, a, n, b, n);
         sr_vwrite(s, dst, dd, 1, s->vfpuCtrl[2]); eat_prefix(s); return SR_VFPU_COMPUTE;
     }
@@ -1067,6 +1080,15 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 }
                 r[a * 4 + b] = sr_vfpu_sop(ta, tb, side);
             }
+        /* Only the last element takes the prefixes, as a vdot does (PSP-VFPU-PREFIX-002, .q). */
+        float last[1], sa[4], ta[4];
+        uint8_t dst[1];
+        for (int k = 0; k < side; k++) {
+            si[k] = (uint8_t)mreg_idx(vs, side, side - 1, k);
+            ti[k] = (uint8_t)mreg_idx(vt, side, side - 1, k);
+        }
+        last[0] = r[side * 5 - 5] = sr_vfpu_dot4(sa, ta, s, si, s->vfpuCtrl[0], ti, s->vfpuCtrl[1], side);
+        dst[0] = (uint8_t)mreg_idx(vd, side, side - 1, side - 1);
 #ifdef SR_NAN_TRAP
         {   float _nt_in[32]; int _nt_n = 0;
             for (int a = 0; a < side; a++)
@@ -1077,14 +1099,17 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
 #endif
         for (int a = 0; a < side; a++)
             for (int b = 0; b < side; b++)
-                s->v[mreg_idx(vd, side, a, b)] = r[a * 4 + b];
+                if (a + b < 2 * side - 2) s->v[mreg_idx(vd, side, a, b)] = r[a * 4 + b];
+        sr_vwrite(s, dst, last, 1, s->vfpuCtrl[2]);
         eat_prefix(s); return SR_VFPU_COMPUTE;
     }
     if (op == 0x3c && (sub == 1 || sub == 2 || sub == 3)) {  /* vtfm / vhtfm */
-        /* pspautotests 49ed32cd prefix_consume.expected (recorded on a PSP): the prefixes act on
-         * the last result lane alone, by a rule its one line per form does not fix. */
-        if (!sr_vfpu_pfx_none(s)) return SR_VFPU_OTHER;
+        /* The prefixes act on the last result lane alone, as a vdot of the matrix row and the vector
+         * (pspautotests 49ed32cd prefix_consume.expected; PSP-VFPU-PREFIX-002: vtfm4.q, vhtfm4.q).
+         * The size bits that no assembler writes for the form have no record with a prefix. */
         int ins = sub, side = ins + 1, tn = n < ins + 1 ? n : ins + 1;
+        const int prefixed = !sr_vfpu_pfx_none(s);
+        if (prefixed && n != ins && n != side) return SR_VFPU_OTHER;
         vreg_idx(vt, side, ti); vreg_idx(vd, side, di);
         float r[4];
         for (int i = 0; i < side; i++) {
@@ -1100,6 +1125,12 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
             }
             r[i] = sr_vfpu_sop(ta, tb, tc);
         }
+        if (prefixed) {
+            float sa[4], ta[4];
+            for (int k = 0; k < side; k++) si[k] = (uint8_t)mreg_idx(vs, side, ins, k);
+            r[ins] = sr_vfpu_dot4(sa, ta, s, si, s->vfpuCtrl[0], ti,
+                                  ins >= n ? sr_vfpu_one_lane(s->vfpuCtrl[1], ins) : s->vfpuCtrl[1], side);
+        }
 #ifdef SR_NAN_TRAP
         /* Two operand groups, matrix then vector: the vector lanes are consumed
          * just as much as the matrix lanes, so a report that omitted them would
@@ -1110,24 +1141,36 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
             for (int k = 0; k < tn; k++) _nt_vec[k] = s->v[ti[k]];
             VFPU_NAN("vtfm", r, side, _nt_mat, side * side, _nt_vec, tn); }
 #endif
-        for (int i = 0; i < side; i++) s->v[di[i]] = r[i];
+        for (int i = 0; i < ins; i++) s->v[di[i]] = r[i];
+        sr_vwrite(s, di + ins, r + ins, 1, s->vfpuCtrl[2]);
         eat_prefix(s); return SR_VFPU_COMPUTE;
     }
     if (op == 0x3c && sub == 4) {  /* vmscl: matrix * scalar */
-        if (!sr_vfpu_pfx_none(s)) return SR_VFPU_OTHER;
         vfpu_vmscl(s, vd, vs, vt, n);
-        return SR_VFPU_COMPUTE;
+        eat_prefix(s); return SR_VFPU_COMPUTE;
     }
     if (op == 0x3c && sub == 7) {
         int idx = (w >> 21) & 0x1F;
         if (idx == 28) {  /* VFPUMatrix1: vmmov (0) / vmidt (3) / vmzero (6) / vmone (7) */
             int which = (w >> 16) & 0xF;
             if (which == 0) { /* vmmov */
-                /* pspautotests 49ed32cd prefix_consume.expected (recorded on a PSP): vmmov.q
-                 * under all three prefixes leaves C000 as with none, its last row included. No
-                 * record shows the other columns, so an S or D prefix is refused. */
+                /* A prefix reaches only the last column, which then is a vmov of its own; T changes
+                 * nothing (PSP-VFPU-PREFIX-002, .q; pspautotests 49ed32cd prefix_consume.expected
+                 * shows C000 as with none). */
                 int side = n;
-                if (s->vfpuCtrl[0] != 0xe4u || s->vfpuCtrl[2] != 0u) return SR_VFPU_OTHER;
+                if (s->vfpuCtrl[0] != 0xe4u || s->vfpuCtrl[2] != 0u) {
+                    float col[4];
+                    for (int i = 0; i < side; i++) {
+                        si[i] = (uint8_t)mreg_idx(vs, side, side - 1, i);
+                        di[i] = (uint8_t)mreg_idx(vd, side, side - 1, i);
+                    }
+                    sr_vread(col, s, si, side, s->vfpuCtrl[0]);
+                    for (int j = 0; j < side - 1; j++)
+                        for (int i = 0; i < side; i++)
+                            s->v[mreg_idx(vd, side, j, i)] = s->v[mreg_idx(vs, side, j, i)];
+                    sr_vwrite(s, di, col, side, s->vfpuCtrl[2]);
+                    eat_prefix(s); return SR_VFPU_COMPUTE;
+                }
                 for (int i = 0; i < side - 1; i++)
                     for (int j = 0; j < side; j++)
                         s->v[mreg_idx(vd, side, j, i)] = s->v[mreg_idx(vs, side, j, i)];
@@ -1140,30 +1183,36 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 if (which > 7) return SR_VFPU_OTHER;
                 /* which 1/2/4/5: vmscl alias decoded by the static emitter (codegen.py
                  * VFPUMatrix1 "which <= 7" path); scalar register number = which. */
-                if (!sr_vfpu_pfx_none(s)) return SR_VFPU_OTHER;
                 vfpu_vmscl(s, vd, vs, which & 7, n);
-                return SR_VFPU_COMPUTE;
+                eat_prefix(s); return SR_VFPU_COMPUTE;
             }
             int side = n;
-            for (int j = 0; j < side; j++)
+            for (int j = 0; j < side - 1; j++)
                 for (int i = 0; i < side; i++) {
                     float val = which == 3 ? (i == j ? 1.0f : 0.0f) : (which == 6 ? 0.0f : 1.0f);
                     s->v[mreg_idx(vd, side, j, i)] = val;
                 }
+            /* The last column takes S's abs and negate bits and D, as vidt, vzero and vone do
+             * (PSP-VFPU-PREFIX-002, vmidt.q; the other two by extension). */
+            float col[4];
+            for (int i = 0; i < side; i++) di[i] = (uint8_t)mreg_idx(vd, side, side - 1, i);
+            sr_vfpu_const_read(col, s, side, which == 3 ? 1u << (2 * (side - 1)) : which == 6 ? 0u : 0x55u,
+                               s->vfpuCtrl[0]);
+            sr_vwrite(s, di, col, side, s->vfpuCtrl[2]);
             eat_prefix(s); return SR_VFPU_COMPUTE;
         }
         if (idx == 29) {  /* vrot (PPSSPP Int_Vrot), with the vd/vs same-register overlap: the PSP
                            * writes the sine and zero lanes first and then takes the cosine of what
                            * the angle register holds (pspautotests 49ed32cd vrot.expected, recorded
-                           * on a PSP, all 32 immediates at .p/.t/.q). An S prefix changes the sine
-                           * lanes and not the cosine (prefix_consume.expected), by a rule that one
-                           * line does not fix, so it is refused. */
-            if (s->vfpuCtrl[0] != 0xe4u) return SR_VFPU_OTHER;
+                           * on a PSP, all 32 immediates at .p/.t/.q). The sine reads S as at any .s,
+                           * but for the negate bit, which the immediate replaces; the cosine takes the
+                           * angle as it is (prefix_consume.expected; PSP-VFPU-PREFIX-002, .q). */
             int imm = (w >> 16) & 0x1F;
             int sl = (imm >> 2) & 3, cl = imm & 3;
             uint8_t ai[1]; vreg_idx(vs, 1, ai);
-            float ang = s->v[ai[0]];
-            float sine = sr_vfpu_sin(ang), cosine = sr_vfpu_cos(ang);
+            float ang = s->v[ai[0]], sa[1];
+            sr_vread(sa, s, ai, 1, s->vfpuCtrl[0] & ~0x10000u);
+            float sine = sr_vfpu_sin(sa[0]), cosine = sr_vfpu_cos(ang);
             if (imm & 0x10) sine = -sine;
             float d[4] = {0, 0, 0, 0};
             if (sl == cl) { for (int i = 0; i < n; i++) d[i] = sine; }
@@ -1199,10 +1248,11 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         return SR_VFPU_OTHER;
     }
     if (op == 0x3c && sub == 5) {  /* vcrsp.t / vqmul.q (PPSSPP Int_CrossQuat) */
-        /* pspautotests 49ed32cd prefix_consume.expected (recorded on a PSP): the prefixes act on
-         * the last result lane alone, by a rule its one line per form does not fix. */
-        if (!sr_vfpu_pfx_none(s)) return SR_VFPU_OTHER;
-        float a[4], b[4], d[4];
+        /* The prefixes act on the last result lane alone: a sum over four lanes in which T keeps its
+         * abs and constant bits under the form's own swizzle and signs (pspautotests 49ed32cd
+         * prefix_consume.expected; PSP-VFPU-PREFIX-002). */
+        const uint32_t dp = s->vfpuCtrl[2];
+        float a[4], b[4], d[4], sl[4], tl[4];
         vreg_idx(vd, n, di); vreg_idx(vs, n, si); vreg_idx(vt, n, ti);
         sr_vread(a, s, si, n, SR_VFPU_PFX_ID);
         sr_vread(b, s, ti, n, SR_VFPU_PFX_ID);
@@ -1214,7 +1264,9 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
              * 49ed32cd). Its one word with the destination on T follows no rule read here. */
             for (int i = 0; i < 9; i++)
                 if (di[i / 3] == ti[i % 3]) return SR_VFPU_OTHER;
-            for (int lane = 2; lane >= 0; lane--) {
+            d[2] = sr_vfpu_dot4(sl, tl, s, si, s->vfpuCtrl[0], ti, sr_vfpu_vcrsp_t(s->vfpuCtrl[1]), 3);
+            sr_vwrite(s, di + 2, d + 2, 1, dp);
+            for (int lane = 1; lane >= 0; lane--) {
                 const int p = (lane + 1) % 3, q = (lane + 2) % 3;
                 const float x[2] = {s->v[si[p]], -s->v[si[q]]}, y[2] = {b[q], b[p]};
                 d[lane] = sr_vfpu_sop(x, y, 2);
@@ -1224,16 +1276,17 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
             const float p0[4] = {a[0], a[1], -a[2], a[3]}, q0[4] = {b[3], b[2], b[1], b[0]};
             const float p1[4] = {-a[0], a[1], a[2], a[3]}, q1[4] = {b[2], b[3], b[0], b[1]};
             const float p2[4] = {a[0], -a[1], a[2], a[3]}, q2[4] = {b[1], b[0], b[3], b[2]};
-            const float p3[4] = {-a[0], -a[1], -a[2], a[3]}, q3[4] = {b[0], b[1], b[2], b[3]};
             d[0] = sr_vfpu_sop(p0, q0, 4);
             d[1] = sr_vfpu_sop(p1, q1, 4);
             d[2] = sr_vfpu_sop(p2, q2, 4);
-            d[3] = sr_vfpu_sop(p3, q3, 4);
+            d[3] = sr_vfpu_dot4(sl, tl, s, si, s->vfpuCtrl[0], ti, sr_vfpu_vqmul_t(s->vfpuCtrl[1]), 4);
+            sr_vwrite(s, di, d, 3, 0u);
+            sr_vwrite(s, di + 3, d + 3, 1, dp);
         } else {
             return SR_VFPU_OTHER;
         }
         VFPU_NAN(n == 3 ? "vcrsp.t" : "vqmul.q", d, n, a, n, b, n);
-        sr_vwrite(s, di, d, n, 0u); eat_prefix(s); return SR_VFPU_COMPUTE;
+        eat_prefix(s); return SR_VFPU_COMPUTE;
     }
 
     return SR_VFPU_OTHER;

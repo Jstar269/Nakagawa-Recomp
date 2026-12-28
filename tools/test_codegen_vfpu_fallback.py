@@ -115,9 +115,10 @@ int main(void) {{ CpuState s = {{0}}; generated(&s); return unsupported == 1 && 
                     self.assertIn(token, body)
 
     @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: a host C compiler is required")
-    def test_vrndi_single_under_a_prefix_stops_before_following_instruction(self):
-        # A pending S, T or D prefix on vrndi.s is unmeasured: the generated body must stop
-        # the run with the state untouched, as sr_vfpu_interp refuses it. With identity
+    def test_vrndi_single_under_a_prefix_runs_in_the_interpreter(self):
+        # With a pending S, T or D prefix the generated body leaves vrndi.s to sr_vfpu_interp
+        # (PSP-VFPU-PREFIX-002) and goes on; if that refuses the word, the run stops with the
+        # state untouched, before the next instruction. With identity
         # prefixes it draws once into the destination lane and the next instruction runs.
         line = codegen.normal_line(0x1234, 0xD021006E)
         source = f'''#include <stdint.h>
@@ -127,7 +128,13 @@ typedef struct CpuState {{ uint32_t pc; uint32_t r[32]; uint32_t vi[128]; uint32
 static void sr_begin(CpuState *s, uint32_t pc, uint32_t op) {{ (void)s; (void)pc; (void)op; }}
 static void sr_end(CpuState *s, uint32_t addr, uint32_t size) {{ (void)s; (void)addr; (void)size; }}
 static uint32_t sr_vfpu_rnd_step(uint32_t *rcx) {{ rcx[0] += 1u; return 0x5eed1234u; }}
-static int unsupported;
+#define SR_VFPU_OTHER 0
+static int refuses, unsupported;
+static int sr_vfpu_prefixed(CpuState *s, uint32_t op) {{
+    if (refuses) return SR_VFPU_OTHER;
+    s->vi[59] = op;
+    return 1;
+}}
 static void sr_unimplemented(uint32_t pc, const char *reason) {{ (void)pc; (void)reason; unsupported = 1; }}
 static void generated(CpuState *s) {{ {line} s->r[1] = 0xdeadbeefu; }}
 static int run(uint32_t sp, uint32_t tp, uint32_t dp, int expect_draw) {{
@@ -140,15 +147,20 @@ static int run(uint32_t sp, uint32_t tp, uint32_t dp, int expect_draw) {{
     if (expect_draw)
         return !unsupported && s.vi[59] == 0x5eed1234u && s.vfpuCtrl[8] == 8u &&
                s.r[1] == 0xdeadbeefu && s.pc == 0u && memcmp(s.vfpuCtrl, before.vfpuCtrl, 8 * sizeof(uint32_t)) == 0;
+    if (!refuses)
+        return !unsupported && s.vi[59] == 0xd021006eu && s.r[1] == 0xdeadbeefu && s.pc == 0x1234u;
     return unsupported && s.r[1] == 0u && s.pc == 0x1234u && s.vi[59] == 0u &&
            memcmp(s.vfpuCtrl, before.vfpuCtrl, sizeof(s.vfpuCtrl)) == 0;
 }}
 int main(void) {{
-    int ok = run(0xe4u, 0xe4u, 0u, 1);
-    ok &= run(0xf00e4u, 0xe4u, 0u, 0);
-    ok &= run(0xe4u, 0x1bu, 0u, 0);
-    ok &= run(0xe4u, 0xe4u, 0x100u, 0);
-    ok &= run(0xe4u, 0xe4u, 0x1u, 0);
+    int ok = 1;
+    for (refuses = 0; refuses < 2; refuses++) {{
+        ok &= run(0xe4u, 0xe4u, 0u, 1);
+        ok &= run(0xf00e4u, 0xe4u, 0u, 0);
+        ok &= run(0xe4u, 0x1bu, 0u, 0);
+        ok &= run(0xe4u, 0xe4u, 0x100u, 0);
+        ok &= run(0xe4u, 0xe4u, 0x1u, 0);
+    }}
     return ok ? 0 : 1;
 }}
 '''
@@ -189,8 +201,9 @@ int main(void) {{
                 self.assertNotIn("sr_vfpu_interp", body)
                 for fragment in fragments:
                     self.assertIn(fragment, body)
+                # vh2f runs under every prefix; the others leave some to the interpreter.
                 for token in ("VFPU_UNSUPPORTED", "issue=326", "sr_unimplemented", "return;"):
-                    self.assertIn(token, body)
+                    self.assertEqual(token in body, word >> 16 != 0xD033)
         # The in-place vh2f.p reads both source words before the first write.
         body = codegen.vfpu_effect(0x3400, 0xD0330080)[0]
         self.assertLess(body.index("memcpy(_x,_s,8);"), body.index("sr_vwrite("))
@@ -204,10 +217,10 @@ int main(void) {{
                 self.assertIn("issue=326", line)
 
     @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: a host C compiler is required")
-    def test_vfpu_forms_under_a_prefix_stop_before_following_instruction(self):
-        # A prefix no record covers must stop the run with the state untouched, as
-        # sr_vfpu_interp refuses it: here any prefix on vdet.p. With identity prefixes the
-        # destination lane changes and the next instruction runs.
+    def test_vfpu_forms_under_a_prefix_run_in_the_interpreter(self):
+        # A form whose body models no prefix leaves a pending one to sr_vfpu_interp: here
+        # vdet.p. If that refuses the word, the run stops with the state untouched. With
+        # identity prefixes the destination lane changes and the next instruction runs.
         line = codegen.normal_line(0x1234, 0x67040080)  # vdet.p S000, C000, C100
         source = f'''#include <stdint.h>
 #include <stdio.h>
@@ -216,7 +229,13 @@ typedef struct CpuState {{ uint32_t pc; uint32_t r[32]; union {{ uint32_t vi[128
 static void sr_begin(CpuState *s, uint32_t pc, uint32_t op) {{ (void)s; (void)pc; (void)op; }}
 static void sr_end(CpuState *s, uint32_t addr, uint32_t size) {{ (void)s; (void)addr; (void)size; }}
 static float sr_vfpu_det(const float *a, const float *b, int n) {{ return a[0] * b[1] - a[1] * b[0] + (float)(n - 2); }}
-static int unsupported;
+#define SR_VFPU_OTHER 0
+static int refuses, unsupported;
+static int sr_vfpu_prefixed(CpuState *s, uint32_t op) {{
+    if (refuses) return SR_VFPU_OTHER;
+    s->vi[0] = op;
+    return 1;
+}}
 static void sr_unimplemented(uint32_t pc, const char *reason) {{ (void)pc; (void)reason; unsupported = 1; }}
 static void generated(CpuState *s) {{ {line} s->r[1] = 0xdeadbeefu; }}
 static int run(uint32_t sp, uint32_t tp, uint32_t dp, int expect_write) {{
@@ -230,16 +249,21 @@ static int run(uint32_t sp, uint32_t tp, uint32_t dp, int expect_write) {{
     if (expect_write)
         return !unsupported && s.v[0] == -1.0f && s.v[1] == 2.0f && s.r[1] == 0xdeadbeefu &&
                s.pc == 0u && memcmp(s.vfpuCtrl, before.vfpuCtrl, sizeof(s.vfpuCtrl)) == 0;
+    if (!refuses)
+        return !unsupported && s.vi[0] == 0x67040080u && s.r[1] == 0xdeadbeefu && s.pc == 0x1234u;
     return unsupported && s.r[1] == 0u && s.pc == 0x1234u &&
            memcmp(s.vi, before.vi, sizeof(s.vi)) == 0 &&
            memcmp(s.vfpuCtrl, before.vfpuCtrl, sizeof(s.vfpuCtrl)) == 0;
 }}
 int main(void) {{
-    int ok = run(0xe4u, 0xe4u, 0u, 1);
-    ok &= run(0xf00e4u, 0xe4u, 0u, 0);
-    ok &= run(0xe4u, 0x1bu, 0u, 0);
-    ok &= run(0xe4u, 0xe4u, 0x100u, 0);
-    ok &= run(0xe4u, 0xe4u, 0x1u, 0);
+    int ok = 1;
+    for (refuses = 0; refuses < 2; refuses++) {{
+        ok &= run(0xe4u, 0xe4u, 0u, 1);
+        ok &= run(0xf00e4u, 0xe4u, 0u, 0);
+        ok &= run(0xe4u, 0x1bu, 0u, 0);
+        ok &= run(0xe4u, 0xe4u, 0x100u, 0);
+        ok &= run(0xe4u, 0xe4u, 0x1u, 0);
+    }}
     return ok ? 0 : 1;
 }}
 '''
@@ -504,8 +528,10 @@ int main(void) {{
         # reassociate. Issue #326: it is one sr_vfpu_sop() call over a0..a(n-2) and 1.0.
         word=(0x19<<26)|(4<<23)|(0<<16)|(1<<15)|(0x20<<8)|(0x20)  # vhdp.t 3-lane, vd=0x20, vs=0x20, vt=0x00
         effect,_,_=codegen.vfpu_effect(0x5200,word)
-        self.assertIn("float _h[4]={_s[0],_s[1],1.0f};",effect)
-        self.assertIn("float _d=sr_vfpu_sop(_h,_t,sr_vfpu_dot_lanes(_h,_t,s,3,s->vfpuCtrl[0],s->vfpuCtrl[1]));",effect)
+        # sr_vfpu_dot4 sums the four lanes with sr_vfpu_sop; lane 2 of S is the constant 1.
+        self.assertRegex(effect, r"float _dd\[1\]=\{sr_vfpu_dot4\(_s,_t,s,\(const uint8_t\[\]\)\{0,4,8\},"
+                                 r"sr_vfpu_one_lane\(s->vfpuCtrl\[0\],2\),\(const uint8_t\[\]\)\{0,1,2\},"
+                                 r"s->vfpuCtrl\[1\],3\)\};")
         self.assertNotIn("float _d=0.0f;",effect)
         self.assertNotRegex(effect, r"float _d=0\.0f\+",
                             "chained vhdp expression reintroduces the NaN payload split")
@@ -554,7 +580,9 @@ int main(void) {{
                     self.assertRegex(effect, r"sr_vfpu_(add|sub|mul|div)\(")
                 if name == "vcrs.t":
                     self.assertEqual(effect.count("sr_vfpu_mul("), 3)
-                if name in ("vdot.q", "vhdp.t", "vcrsp.t", "vqmul.q", "vmmul.t", "vtfm2.t"):
+                if name in ("vdot.q", "vhdp.t"):
+                    self.assertIn("sr_vfpu_dot4(", effect)
+                if name in ("vcrsp.t", "vqmul.q", "vmmul.t", "vtfm2.t"):
                     self.assertIn("sr_vfpu_sop(", effect)
                 self.assertIsNone(bare.search(effect), effect)
 
