@@ -110,7 +110,8 @@ Nakagawa Recomp data folder, and its uninstaller never offers to delete one.
 copyright line in the version resource and the OpenXR engine name all name the upstream in every build.
 Those are credit and licence text, not your application's identity, and the licence asks you to keep
 them. The sentences inside the launcher, the executable and release file names, the update source
-and the Android package are not changed by the two settings either.
+and the Android package are not changed by the two settings either. A renamed player's **Build for
+Android** builds the game without them.
 
 **Values that are refused.** The build stops and names the reason; it never falls back to the
 default identity. `APP_NAME` holds ASCII letters, digits, single spaces and `. _ + -`, starts and ends

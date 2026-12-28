@@ -1996,16 +1996,194 @@ class TitleCodegenPlanTests(unittest.TestCase):
                     res = title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
                     self.assertEqual(res, short_mock)
 
-            # Priority 4: When neither is available, fails with actionable PACKAGE_UNSUPPORTED_PATH
+            # Priority 4: When neither is available, a new folder with a plain path (WorkFolderTests).
+            # Priority 5: Without a place for one, fails with actionable PACKAGE_UNSUPPORTED_PATH.
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("NK_BUILD_ROOT", None)
-                with mock.patch("title_codegen_plan._windows_short_path", return_value=None):
+                with mock.patch("title_codegen_plan._windows_short_path", return_value=None), \
+                        mock.patch.object(plain_names.WORK_FOLDERS, "new", side_effect=PermissionError):
                     with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
                         title_codegen_plan._resolve_make_safe_build_root(spaced_dest)
                     self.assertEqual(caught.exception.code, "PACKAGE_UNSUPPORTED_PATH")
-                    self.assertIn("contains spaces", str(caught.exception))
-                    self.assertIn("8.3 short names are unavailable on this volume", str(caught.exception))
-                    self.assertIn("set NK_BUILD_ROOT to a folder without spaces", str(caught.exception))
+                    self.assertIn(spaced_dest.as_posix(), str(caught.exception))
+                    self.assertIn("its path has a space", str(caught.exception))
+                    self.assertIn("to a folder without spaces in its path", str(caught.exception))
+
+
+class WorkFolderTests(unittest.TestCase):
+    """#5707: a build whose output path has a space, on a drive without short names."""
+
+    def setUp(self) -> None:
+        self.root = _make_safe_temp_dir("nk-work-")
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.temp = self.root / "temp"
+        self.temp.mkdir()
+        self.folders = plain_names.WorkFolders()
+        for patch in (
+            mock.patch.dict(os.environ),
+            mock.patch.object(plain_names, "WORK_FOLDERS", self.folders),
+            mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None),
+            mock.patch.object(tempfile, "gettempdir", return_value=str(self.temp)),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("NK_BUILD_ROOT", None)
+
+    def data(self, *parts: str) -> Path:
+        data: Path = self.root.joinpath(*parts)
+        data.mkdir(parents=True)
+        return data
+
+    def resolve(self, data: Path, needed: int = 0) -> Path:
+        folder: Path = title_codegen_plan._resolve_make_safe_build_root(
+            data / "cache" / "package", data_root=data, needed_bytes=needed)
+        self.addCleanup(self.folders.remove, folder)
+        return folder
+
+    def notes(self, data: Path) -> list[str]:
+        folder = data.joinpath(*plain_names.WorkFolders.NOTES)
+        return sorted(note.name for note in folder.iterdir()) if folder.is_dir() else []
+
+    def test_the_places_in_their_order(self) -> None:
+        beside = self.resolve(self.data("Nakagawa data"))
+        self.assertEqual(beside.parent, self.root)
+        spaced = self.data("My Games", "Nakagawa")
+        self.assertEqual(self.resolve(spaced).parent, self.temp)
+        # The drive's root comes last, also when the data folder is directly in it.
+        drive = self.root / "drive"
+        in_root = self.data("drive", "My Games")
+        with mock.patch.object(title_codegen_plan, "_drive", return_value=drive):
+            self.assertEqual(self.resolve(in_root).parent, self.temp)
+            with mock.patch.object(tempfile, "gettempdir", return_value=str(self.data("spaced temp"))):
+                self.assertEqual(self.resolve(in_root).parent, drive)
+
+    def test_a_temporary_folder_with_a_space_is_used_by_its_short_name(self) -> None:
+        """Drive C: keeps short names where the drive with the data has none."""
+        spaced = self.data("Jane Doe", "Temp")
+        names = {spaced: self.temp}
+        with mock.patch.object(tempfile, "gettempdir", return_value=str(spaced)), \
+                mock.patch.object(title_codegen_plan, "_windows_short_path", side_effect=names.get):
+            self.assertEqual(self.resolve(self.data("My Games", "Nakagawa")).parent, self.temp)
+
+    def test_a_place_that_cannot_be_written_is_passed_over(self) -> None:
+        real = Path.mkdir
+
+        def refused(path: Path, *args, **kwargs) -> None:
+            if path.parent == self.root and path.name.startswith(self.folders.PREFIX):
+                raise PermissionError(13, "denied")
+            real(path, *args, **kwargs)
+
+        data = self.data("Nakagawa data")
+        with mock.patch.object(Path, "mkdir", refused):
+            folder = self.resolve(data)
+        self.assertEqual(folder.parent, self.temp)
+        self.assertEqual(self.notes(data), [folder.name])
+
+    def test_two_builds_get_two_folders_and_leave_none(self) -> None:
+        data = self.data("Nakagawa data")
+        first, second = self.resolve(data), self.resolve(data)
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.notes(data), sorted((first.name, second.name)))
+        self.folders.remove(first)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.is_dir())
+        self.folders.remove(second)
+        self.assertFalse(second.exists())
+        self.assertEqual(self.notes(data), [])
+        # Only what it made: a folder NK_BUILD_ROOT names stays.
+        self.folders.remove(self.temp)
+        self.assertTrue(self.temp.is_dir())
+
+    def test_a_stopped_build_leaves_no_folder_and_a_running_one_keeps_its_own(self) -> None:
+        data = self.data("Nakagawa data")
+        running = self.resolve(data)
+        code = ("import os, sys, pathlib; sys.path.insert(0, sys.argv[1]); from nk_core import plain_names as p; "
+                "f = p.WORK_FOLDERS.new(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])); "
+                "(f / 'unit.o').write_bytes(b'x'); print(f, flush=True); os._exit(9)")
+        done = subprocess.run([sys.executable, "-c", code, str(ROOT / "tools"), str(self.root), str(data)],
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 9, done.stderr)
+        stopped = Path(done.stdout.strip())
+        self.assertTrue((stopped / "unit.o").is_file())
+        # Notes that name something else: nothing of theirs is removed.
+        notes = data.joinpath(*plain_names.WorkFolders.NOTES)
+        kept = self.root / "nakagawa-work-00000000"
+        kept.mkdir()
+        (notes / "nakagawa-work-11111111").write_bytes(os.fsencode(kept))
+        (notes / "nakagawa-work-22222222").write_bytes(b"")
+        plain_names.WorkFolders.remove_stopped(data)
+        self.assertFalse(stopped.exists())
+        self.assertTrue(running.is_dir())
+        self.assertTrue(kept.is_dir())
+        self.assertEqual(self.notes(data),
+                         sorted((running.name, "nakagawa-work-11111111", "nakagawa-work-22222222")))
+
+    def test_a_removal_does_not_follow_a_link(self) -> None:
+        kept = self.data("kept")
+        (kept / "save.bin").write_bytes(b"kept")
+        folder = self.resolve(self.data("Nakagawa data"))
+        self.assertIsNotNone(title_codegen_plan._directory_link(kept, folder / "data-root"))
+        self.assertEqual((folder / "data-root" / "save.bin").read_bytes(), b"kept")
+        self.folders.remove(folder)
+        self.assertFalse(folder.exists())
+        self.assertEqual((kept / "save.bin").read_bytes(), b"kept")
+
+    def usage(self, **free: int):
+        """Free bytes by the name of a folder; ``other`` for the rest."""
+        return mock.patch.object(title_codegen_plan.shutil, "disk_usage", side_effect=lambda path: (
+            mock.Mock(free=free.get(Path(path).name, free["other"]))))
+
+    def test_a_place_without_room_is_passed_over(self) -> None:
+        data = self.data("Nakagawa data")
+        mib = 1024**2
+        with self.usage(cache=900 * mib, temp=900 * mib, other=100 * mib), \
+                mock.patch.object(title_codegen_plan, "_drive", side_effect=lambda path: path):
+            self.assertEqual(self.resolve(data, 500 * mib).parent, self.temp)
+
+    def test_a_full_drive_is_named(self) -> None:
+        data = self.data("My Games", "Nakagawa")
+        mib = 1024**2
+        drive_c, drive_d = Path("/drive-c"), Path("/drive-d")
+        readable = title_codegen_plan._readable_name
+        # Both drives are too full, then only C: could be written. A build on D: also needs
+        # room for the finished copy there.
+        for writable, said in ((True, "3.0 GB of free space on /drive-d"),
+                               (False, "1.5 GB of free space on /drive-c")):
+            with self.subTest(writable=writable), self.usage(cache=9000 * mib, other=100 * mib), \
+                    mock.patch.object(title_codegen_plan, "_drive", side_effect=lambda path: (
+                        drive_c if path == self.temp else drive_d)), \
+                    mock.patch.object(title_codegen_plan, "_readable_name", side_effect=lambda path, usable=writable: (
+                        readable(path) if usable or path != drive_d else None)), \
+                    self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+                self.resolve(data, 1536 * mib)
+            self.assertEqual(caught.exception.code, "PACKAGE_DISK_FULL")
+            self.assertEqual(str(caught.exception).replace("\\", "/"),
+                             f"Building this game needs about {said}, and 100 MB is free.")
+        # No room for the finished package: no place to build in helps.
+        with self.usage(cache=100 * mib, other=9000 * mib), \
+                self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+            self.resolve(data, 500 * mib)
+        self.assertEqual(caught.exception.code, "PACKAGE_DISK_FULL")
+        self.assertIn("500 MB", str(caught.exception))
+        self.assertEqual(list(self.temp.iterdir()), [])
+        self.assertEqual(self.notes(data), [])
+
+    def test_a_package_that_does_not_fit_is_not_copied(self) -> None:
+        folder, target = self.data("built"), self.data("Nakagawa data") / "package"
+        (folder / "game.bin").write_bytes(b"x" * 100)
+        with mock.patch.object(title_codegen_plan.shutil, "disk_usage", return_value=mock.Mock(free=99)), \
+                self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+            title_codegen_plan._require_room_for_package(folder, target)
+        self.assertEqual(caught.exception.code, "PACKAGE_DISK_FULL")
+        with mock.patch.object(title_codegen_plan.shutil, "disk_usage", return_value=mock.Mock(free=100)):
+            title_codegen_plan._require_room_for_package(folder, target)
+
+    def test_a_data_root_with_a_space_is_read_through_a_link(self) -> None:
+        """The 60 FPS packages read the game's files in place, below the same data folder."""
+        spaced = self.data("Nakagawa data", "titles")
+        named = title_codegen_plan._make_safe_directory(spaced, "enhancement data root", link_dir=self.temp)
+        self.assertEqual(named.parent, self.temp)
+        self.assertTrue(os.path.samefile(named, spaced))
 
 
 @unittest.skipUnless(sys.platform == "win32", "SKIP: other systems need no other names")
@@ -2183,9 +2361,11 @@ class PlainNamesTests(unittest.TestCase):
             self.assertNotIn(group, sddl)
 
     def test_no_name_is_a_refusal_that_says_what_to_do(self) -> None:
+        """Without a plain name and without a place for a work folder (#5707)."""
         folder = self.root / self.folders[0]
         with mock.patch.object(plain_names, "windows_short_path", return_value=None), \
                 mock.patch.object(plain_names, "NAMES", self.names), \
+                mock.patch.object(title_codegen_plan, "_new_work_folder", return_value=None), \
                 mock.patch.object(tempfile, "mkdtemp", side_effect=PermissionError(13, "denied")):
             with self.assertRaisesRegex(plain_names.PlainNameError, "--user-data-root"):
                 self.names.name(folder)
@@ -2193,6 +2373,28 @@ class PlainNamesTests(unittest.TestCase):
                 title_codegen_plan._resolve_make_safe_build_root(folder / "output")
         self.assertEqual(refused.exception.code, "PACKAGE_UNSUPPORTED_PATH")
         self.assertIn(self.folders[0], str(refused.exception))
+
+    def test_no_name_builds_in_a_new_work_folder(self) -> None:
+        """#5707: a folder that can get no plain name is no reason to refuse a build while another place
+        has room. The build works there, and the folder goes when it ends."""
+        folder, work = self.root / self.folders[0], plain_names.WorkFolders()
+        temporary = _make_safe_temp_dir("nk-work-")
+        self.addCleanup(shutil.rmtree, temporary, ignore_errors=True)
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(plain_names, "windows_short_path", return_value=None), \
+                mock.patch.object(plain_names, "NAMES", self.names), \
+                mock.patch.object(plain_names, "WORK_FOLDERS", work), \
+                mock.patch.object(tempfile, "gettempdir", return_value=str(temporary)), \
+                mock.patch.object(tempfile, "mkdtemp", side_effect=PermissionError(13, "denied")):
+            os.environ.pop("NK_BUILD_ROOT", None)
+            built = title_codegen_plan._resolve_make_safe_build_root(folder / "output")
+        self.assertEqual(built.parent, temporary)
+        self.assertTrue(built.is_dir())
+        self.assertFalse(plain_names.needs_plain_name(built.as_posix()))
+        self.assertFalse(title_codegen_plan._make_unsafe(built.as_posix()))
+        work.remove(built)
+        self.assertFalse(built.exists())
+        self.assertEqual((folder / "kept.txt").read_text("utf-8"), self.folders[0])
 
     def test_a_build_with_plain_names_is_as_before(self) -> None:
         plain = self.root / "Lukas"
@@ -2375,6 +2577,93 @@ class FolderNamesTests(unittest.TestCase):
                     build_dir="build", cwd=ROOT), 0)
             self.assertEqual("BUILD_OPTION_MISSING: SDL3_ttf is installed in toolchain" in output.getvalue(),
                              toolchain is not None)
+
+    def test_an_android_build_finds_its_folders_below_any_user_folder(self) -> None:
+        """#5728: SDL3's headers, the APK's library and the NDK's compiler are below the user folder.
+
+        The lookup is the Makefile's own. Off Windows a link stands for the 8.3 name or junction
+        that Windows gives a folder, so a name outside the PC's code page is only tried there.
+        """
+        from test_android_build import _isolated_make_environment
+
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("SKIP: GNU Make is needed")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-android-names-")
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name).resolve()
+        if " " in str(root) or not str(root).isascii():
+            self.skipTest("SKIP: the temporary folder needs a plain name")
+        windows = sys.platform == "win32"
+        for number, user in enumerate(("John Doe", "Łukasz", "O'Brien", "José")):
+            home, names = root / user, plain_names.PlainNames()
+            self.addCleanup(names.close)
+            header = home / "SDL" / "include" / "SDL3" / "SDL_version.h"
+            library = home / "sdl3" / "libSDL3.so"
+            text_headers = [home / "SDL_ttf" / "include" / "SDL3_ttf" / name
+                            for name in ("SDL_ttf.h", "SDL_textengine.h")]
+            compiler = home / "ndk" / "bin" / f"aarch64-linux-android29-clang{'.cmd' if windows else ''}"
+            for path in (header, library, *text_headers, compiler):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("", encoding="ascii")
+            header.write_text("#define SDL_MAJOR_VERSION 3\n#define SDL_MINOR_VERSION 4\n"
+                              "#define SDL_MICRO_VERSION 22\n", encoding="ascii")
+            compiler.write_text("@echo compiler ran %1\n" if windows else '#!/bin/sh\necho compiler ran "$1"\n',
+                                encoding="ascii")
+            compiler.chmod(0o755)
+            link = root / f"PLAIN~{number}"
+            if not windows:
+                link.symlink_to(home, target_is_directory=True)
+
+            def short(path: Path, home: Path = home, link: Path = link) -> Path:
+                return link / path.relative_to(home)
+
+            def look(*goals: str, text: bool = True, user: str = user, home: Path = home, compiler: Path = compiler,
+                     names: plain_names.PlainNames = names) -> subprocess.CompletedProcess[str]:
+                here = {"CC": compiler.as_posix(), "NK_TARGET": "android",
+                        "ANDROID_SDL3_INCLUDE": (home / "SDL" / "include").as_posix(),
+                        "ANDROID_SDL3_LIBDIR": (home / "sdl3").as_posix(),
+                        "BUILD_ROOT": (root / "build").as_posix(),
+                        "PYTHON": Path(sys.executable).as_posix()}
+                if text:
+                    here["ANDROID_SDL3_TTF_INCLUDE"] = (home / "SDL_ttf" / "include").as_posix()
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.dict(
+                        os.environ, {**_isolated_make_environment(os.environ), **here}, clear=True))
+                    stack.enter_context(mock.patch.object(plain_names, "NAMES", names))
+                    if not text:
+                        os.environ.pop("ANDROID_SDL3_TTF_INCLUDE", None)
+                    with contextlib.ExitStack() as other:
+                        if not windows:
+                            other.enter_context(mock.patch.object(sys, "platform", "win32"))
+                            other.enter_context(mock.patch.object(plain_names, "windows_short_path", short))
+                        plain_names.use_for_tools()
+                    if not windows and user != "John Doe":
+                        # $(wildcard) finds these names off Windows, so look at the names themselves.
+                        for variable in here:
+                            if variable.startswith("ANDROID_SDL3"):
+                                self.assertIn("PLAIN~", os.environ[variable], variable)
+                    probe = ("nk-names-probe: ; @$(CC) $(or $(SDL3_VERSION),no-header)"
+                             "-$(or $(SDL3_TTF_AVAILABLE),no-text)")
+                    return subprocess.run([make, "--no-print-directory", f"BUILD_ROOT={os.environ['BUILD_ROOT']}",
+                                           "--eval", probe, *goals], cwd=ROOT, capture_output=True,
+                                          text=True, errors="replace", check=False)
+
+            with self.subTest(user=user):
+                found = look("sdl3-check", "nk-names-probe")
+                self.assertEqual(found.returncode, 0, found.stdout + found.stderr)
+                self.assertIn("compiler ran 3.4.22-yes", found.stdout)
+                if user != "John Doe":
+                    continue  # each look reads the whole Makefile, which is slow on Windows
+                # Not named, the text engine's headers are looked for beside SDL's.
+                found = look("nk-names-probe", text=False)
+                self.assertIn("compiler ran 3.4.22-yes", found.stdout, found.stderr)
+                # A missing file still stops the build by name.
+                for missing, variable in ((library, "ANDROID_SDL3_LIBDIR"), (header, "ANDROID_SDL3_INCLUDE")):
+                    missing.unlink()
+                    stopped = look("sdl3-check")
+                    self.assertNotEqual(stopped.returncode, 0, stopped.stdout)
+                    self.assertIn(f"NK_TARGET=android needs {variable}", stopped.stderr)
 
     def test_other_systems_keep_every_name(self) -> None:
         if sys.platform == "win32":

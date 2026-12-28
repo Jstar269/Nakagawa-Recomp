@@ -56,6 +56,7 @@ PUBLIC_TARGETS := \
 	display-smoke-anime4k \
 	display-smoke-quit \
 	display-smoke-player \
+	display-smoke-player-cheats \
 	display-smoke-clean \
 	title-qualification \
 	title-qualification-smoke \
@@ -170,6 +171,7 @@ PUBLIC_TARGETS := \
 	fbcap-selftest \
 	videorec-selftest \
 	osk-text-entry-selftest \
+	savecrypt-selftest \
 	osk-overlay-selftest \
 	msgdialog-overlay-selftest \
 	dialog-ui-selftest \
@@ -300,6 +302,7 @@ HELP_DESCRIPTION_display-smoke-anime4k := compare the display smoke with the Ani
 HELP_DESCRIPTION_display-smoke-fsr1 := compare the display smoke with the FSR 1 presentation upscaler off and on (needs a Vulkan device)
 HELP_DESCRIPTION_display-smoke-quit := close the display smoke window mid-run and check the orderly quit
 HELP_DESCRIPTION_display-smoke-player := build the player and run display smoke
+HELP_DESCRIPTION_display-smoke-player-cheats := apply a cheat chosen in the player and check the Vulkan marker (Windows; SKIP elsewhere)
 HELP_DESCRIPTION_display-smoke-clean := remove display smoke artifacts
 HELP_DESCRIPTION_title-qualification := validate public title manifests, input profiles and staging declarations
 HELP_DESCRIPTION_title-qualification-smoke := launch the public display fixture through the native player and write its bring-up report
@@ -418,6 +421,7 @@ HELP_DESCRIPTION_ge-texture-ref-selftest := run the GE texture sampling referenc
 HELP_DESCRIPTION_fbcap-selftest := run the presenter-neutral frame capture selftest
 HELP_DESCRIPTION_videorec-selftest := run the run-recorder (video and audio capture) selftest
 HELP_DESCRIPTION_osk-text-entry-selftest := run the on-screen keyboard's non-blocking text-entry selftest
+HELP_DESCRIPTION_savecrypt-selftest := run the PSP save decryption selftest (synthetic keys only)
 HELP_DESCRIPTION_osk-overlay-selftest := run the in-window keyboard's state-machine selftest (pure C)
 HELP_DESCRIPTION_msgdialog-overlay-selftest := run the in-window message dialog's state-machine selftest (pure C)
 HELP_DESCRIPTION_dialog-ui-selftest := run the in-window dialogs' policy and save list chooser selftest (pure C)
