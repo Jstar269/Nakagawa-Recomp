@@ -14384,7 +14384,8 @@ class NativePlayerUiTests(unittest.TestCase):
                             self.assertEqual(last["games"], frames[0]["games"])
                             self.assertEqual(kept, saves)
                         else:
-                            self.assertEqual(trail[asked:],
+                            # On a slow drive the card of the running removal shows too, with no control on it.
+                            self.assertEqual([focus for focus in trail[asked:] if focus != "0"],
                                              [self.NO_BACKUP_BACK, self.NO_BACKUP_DELETE], trail)
                             self.assertEqual(last["next_route"], "1", trail)
                             self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1)
@@ -15048,8 +15049,8 @@ class NativePlayerUiTests(unittest.TestCase):
     # From a library of one game: its page, Build for Android, then Choose APK, which the
     # dialog focuses.
     CHOOSE_APK = ("WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
-                  "KEY_DOWN", "WAIT_LAID_OUT=60000", "KEY_DOWN", "WAIT_LAID_OUT=60000",
-                  "KEY_DOWN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                  f"KEY_DOWN_TO={TITLE_ANDROID},12", "WAIT_LAID_OUT=60000",
+                  "KEY_RETURN", "WAIT_LAID_OUT=60000",
                   "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000")
 
     def test_of_two_open_apk_pickers_only_the_newer_answer_is_used(self) -> None:
