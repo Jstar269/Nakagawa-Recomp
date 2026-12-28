@@ -11979,7 +11979,7 @@ bool player_app_add_inspected_game(PlayerApp *app) {
     return true;
 }
 
-bool player_app_register_staged_game(PlayerApp *app) {
+bool player_app_register_staged_game(PlayerApp *app, PlayerStageTitleOutcome outcome) {
     if (!app || !app->inspecting_game.disc_id[0] ||
         !app->inspecting_game.assets_staged ||
         !app->inspecting_game.prepared_root[0]) return false;
@@ -11988,6 +11988,7 @@ bool player_app_register_staged_game(PlayerApp *app) {
     int index = player_app_find_added_game(app, &app->inspecting_game);
     if (index < 0) return false;
     app->selected_game_index = index;
+    app->wizard.files_copied = outcome == PLAYER_STAGE_TITLE_STAGED;
     if (!app->wizard.setup_copy) app->active_view = PLAYER_VIEW_READY_LIBRARY;
     return true;
 }
@@ -22254,6 +22255,7 @@ void player_app_wizard_begin_extraction(PlayerApp *app) {
     app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
     app->wizard.is_extracting = true;
     app->wizard.extraction_requested = true;
+    app->wizard.files_copied = false;
     app->wizard.extraction_cancel_requested = false;
     app->wizard.extraction_complete = false;
     app->wizard.extraction_failed = false;
@@ -22671,6 +22673,7 @@ void player_app_wizard_reset_extraction(PlayerApp *app) {
     app->inspecting_game.extracted_audio_count = 0;
     app->inspecting_game.extracted_visual_count = 0;
     app->inspecting_game.extracted_layout_count = 0;
+    app->wizard.files_copied = false;
     app->wizard.setup_copy = app->wizard.skip_build = app->wizard.notifications = false;
     memset(&app->wizard.build_error, 0, sizeof(app->wizard.build_error));
     app->wizard.extraction_percent = 0;
@@ -22734,7 +22737,7 @@ void player_app_wizard_finish_extraction(PlayerApp *app, NkResult result,
         }
         app->wizard.extraction_complete = true;
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "The game's files are copied.");
+                 "%s", app->wizard.files_copied ? "The game's files are copied." : "");
         app->active_view = PLAYER_VIEW_READY_LIBRARY;
     } else {
         app->wizard.extraction_complete = false;

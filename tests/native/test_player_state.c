@@ -50672,7 +50672,8 @@ static int run_player_state_test(int argc, char **argv) {
         assert(strlen(staged_library_path) < sizeof(wiz->library.library_path));
         memcpy(wiz->library.library_path, staged_library_path,
                strlen(staged_library_path) + 1);
-        assert(player_app_register_staged_game(wiz) == true);
+        assert(player_app_register_staged_game(wiz, PLAYER_STAGE_TITLE_STAGED));
+        assert(wiz->wizard.files_copied);
         assert(wiz->game_count == 1);
         assert(player_app_find_game_by_disc_id(wiz, "UCUS98701") == 0);
         assert(wiz->games[0].extracted_asset_count == 4);
@@ -50715,6 +50716,12 @@ static int run_player_state_test(int argc, char **argv) {
         }
         player_app_wizard_cancel(wiz);
         assert(wiz->active_view == VIEW_LIBRARY);
+        player_app_start_setup_wizard(wiz);
+        player_app_wizard_begin_extraction(wiz);
+        assert(player_app_register_staged_game(wiz, PLAYER_STAGE_TITLE_REUSED));
+        player_app_wizard_finish_extraction(wiz, NK_OK, NULL);
+        assert(wiz->wizard.extraction_complete && !wiz->wizard.files_copied);
+        assert(!wiz->wizard.status_message[0]);
         remove(staged_library_path);
         {
             char staged_library_bak[720];

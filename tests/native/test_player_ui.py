@@ -15389,6 +15389,18 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(frames[-1]["error"], error)
                 self.assertEqual(frames[-1]["drop_pending"], "0")
 
+    def test_wizard_controls_east_button_selects_east(self) -> None:
+        """The pad's physical east button chooses East even when South currently confirms."""
+        wait = "WAIT_LAID_OUT=5000"
+        run = self.run_player("wizard-step-controls", (
+            wait, *self.vpad_press(1, "b"), wait,
+        ), env_extra=self.vpads("xbox"), settings={"confirm_button": "south"})
+        frames, settings = run["frames"], run["settings"] or {}
+        assert isinstance(frames, list) and isinstance(settings, dict)
+        steps = [step for step, _ in itertools.groupby(f["wizard_step"] for f in frames)]
+        self.assertEqual(steps, ["controls", "name"])
+        self.assertEqual(settings.get("confirm_button"), "east")
+
     def test_back_in_the_build_queue_leaves_the_setup_page_alone(self) -> None:
         """#6152: the progress ring opens the build queue over a setup page, and Back closes it.
         Failing before: Back went to the setup's page before, and the queue stayed open."""
@@ -15420,6 +15432,22 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual((len(routes), routes[-1]), (3, routes[0]), routes)
                 self.assertEqual(settings["nickname"], "Kai")
 
+    def test_wizard_controls_pad_opens_the_build_queue(self) -> None:
+        wait = "WAIT_LAID_OUT=5000"
+        for choice, confirm, back in (("south", "a", "b"), ("east", "b", "a")):
+            with self.subTest(choice=choice):
+                run = self.run_player("wizard-step-controls", (
+                    wait, "PAD_DPAD_UP", wait, *self.vpad_press(1, confirm), wait,
+                    *self.vpad_press(1, back), wait,
+                ), env_extra={**self.vpads("xbox"), "SteamDeck": "1"}, width=960, height=540,
+                    settings={"confirm_button": choice, "text_size": 150})
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn(str(0x0F07), [f["next_focus"] for f in frames])
+                self.assertEqual({f["wizard_step"] for f in frames}, {"controls"})
+                routes = [r for r, _ in itertools.groupby(f["next_route"] for f in frames)]
+                self.assertEqual(routes, ["1", "10", "1"])
+
     def test_wizard_skip_build_and_back(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             disc = Path(tmp) / "test.iso"
@@ -15436,7 +15464,10 @@ class NativePlayerUiTests(unittest.TestCase):
                         f"MOUSE_ON={self.SETTINGS_NICKNAME}", "TOUCH_DOWN", "TOUCH_UP", wait, "TEXT=Kai",
                         "PAD_START", wait, f"MOUSE_ON={0x4304}", "TOUCH_DOWN", "TOUCH_UP", wait,
                         "KEY_RIGHT", "KEY_RETURN", wait, "KEY_ESCAPE", wait,
-                    ), width=w, height=h, settings={"text_size": pct})
+                    ), width=w, height=h, settings={"text_size": pct}, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                    pages = self.page_texts(run, "1")
+                    self.assertTrue(any("The game is in your library." in page for page in pages))
+                    self.assertNotIn("files copied", " ".join(pages).lower())
                     frames, settings = run["frames"], run["settings"]
                     assert isinstance(frames, list) and isinstance(settings, dict)
                     steps = [step for step, _ in itertools.groupby(f["wizard_step"] for f in frames)]

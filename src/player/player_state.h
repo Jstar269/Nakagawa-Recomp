@@ -1170,7 +1170,8 @@ typedef struct {
     int files_extracted;
     int total_files;
     bool is_extracting;
-    bool extraction_complete;
+    bool extraction_complete; /* The library accepted the game, even without a copy. */
+    bool files_copied;         /* This staging run extracted the files instead of reusing them. */
     bool extraction_failed;
     bool extraction_requested;
     bool extraction_cancel_requested;
@@ -4170,7 +4171,7 @@ void player_app_finish_game_output(PlayerApp *app);
 /* Commit the inspected, successfully staged title to the persistent library
  * and open the library outside setup. Runtime readiness remains separate:
  * assets_staged may be true while is_prepared is false. */
-bool player_app_register_staged_game(PlayerApp *app);
+bool player_app_register_staged_game(PlayerApp *app, PlayerStageTitleOutcome outcome);
 
 /* Everything one staging run needs, taken from the title's manifest. The
  * request points into the plan's own storage, so a plan is built in place and

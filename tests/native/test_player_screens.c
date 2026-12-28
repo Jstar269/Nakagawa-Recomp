@@ -1469,7 +1469,7 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
             wizard.step = WIZARD_STEP_INSPECT_VERIFY;
             wizard.supported = which == FLOW_WIZ_VERIFY;
             wizard.experimental = which == FLOW_WIZ_EXPERIMENTAL;
-            wizard.extraction_complete = which == FLOW_WIZ_VERIFY;
+            wizard.extraction_complete = wizard.files_copied = which == FLOW_WIZ_VERIFY;
             /* As player_ui_nk fills them: plain names and status words. */
             wizard.checks[0] = (PlayerUiCheckRow){"Ready", "Disc",
                                                   "The disc ID matches a catalog entry.",
@@ -11662,7 +11662,21 @@ static void test_compact_library(int w, int h) {
     nk_ui_begin(ui, 0);
     (void)player_ui_screen_library(ui, &model);
     CHECK(nk_ui_bar_status(ui)->open_queue, "activating the ring requests the queue");
-    CHECK(end_frame(ui) && nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(0), &first) &&
+    const NkUiDrawList *draw = end_frame(ui);
+    int card[4];
+    unsigned lines = 0;
+    if (draw_list_rect_for_id(draw, PLAYER_UI_ID_LIBRARY_ADD, card)) {
+        for (uint32_t i = 0; i < draw->ncmd; ++i) {
+            const NkUiDrawCmd *cmd = &draw->cmd[i];
+            if (cmd->kind != NK_UI_DRAW_TEXT ||
+                cmd->element_id != nk_ui_child_id(PLAYER_UI_ID_LIBRARY_ADD, 3u)) continue;
+            ++lines;
+            CHECK(abs(cmd->bounds[0] + cmd->bounds[2] - card[0] - card[2]) <= 2,
+                  "each line of the add tile is centred within one pixel");
+        }
+    }
+    CHECK(lines > 0, "the add tile shows its title");
+    CHECK(draw && nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(0), &first) &&
           nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ADD, &add) &&
           nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x70u), &demos) &&
           first.w >= 196 && first.h == add.h && add.y + add.h < demos.y &&
@@ -25415,7 +25429,19 @@ static void test_package_actions_by_host(NkUi *ui) {
               "the conversion note names the host");
         if (phone) check_phone_setup_text(dump);
         wizard.extracting = wizard.converting_package = false;
+        wizard.extraction_complete = true;
+        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+        CHECK(dump_says(dump, "CONTINUE") && !dump_says(dump, "FILES COPIED"),
+              "Back to Check after a library-only add offers Continue without claiming a copy");
         wizard.step = WIZARD_STEP_PLAY;
+        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+        CHECK(!dump_says(dump, "Files copied") && !dump_says(dump, "FILES COPIED") &&
+                  dump_says(dump, can_build ? NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE
+                                            : NK_UI_EN_ADAPTER_LIBRARY_NEEDS_SETUP) &&
+                  dump_says(dump, can_build ? NK_UI_EN_WIZARD_FILES_STAGED_NOTE : advice),
+              "Play after a library-only add gives the build instructions without a copy badge");
+        if (!can_build) check_phone_setup_text(dump);
+        wizard.files_copied = true;
         (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
         CHECK(dump_says(dump, !can_build ? "\"Files copied\"" : NK_UI_EN_WIZARD_FILES_STAGED_TITLE) &&
                   dump_says(dump, !can_build ? advice : NK_UI_EN_WIZARD_FILES_STAGED_NOTE),

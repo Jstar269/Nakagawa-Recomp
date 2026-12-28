@@ -104,6 +104,7 @@ NkUiTextStyle nk_ui_type(NkUiTypeRole role, uint32_t rgba) {
     style.rgba = rgba;
     style.letter_spacing = spec->tracking_em * (float)spec->size_px;
     style.line_height = spec->line_height;
+    style.center = false;
     style.wrap = role >= NK_UI_TYPE_TITLE_XL && role <= NK_UI_TYPE_FOOTNOTE;
     return style;
 }
