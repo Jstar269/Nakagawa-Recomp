@@ -1071,6 +1071,30 @@
       }
     },
     {
+      "path": "assets/fonts/ui/noto-sans-kr/NotoSansKR-Regular.otf",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "noto_sans_kr_ui_20261227",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "OFL-1.1",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
+      }
+    },
+    {
+      "path": "assets/fonts/ui/noto-sans-kr/OFL.txt",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "noto_sans_kr_ui_20261227",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "OFL-1.1",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
+      }
+    },
+    {
       "path": "assets/ge_corpus.schema.json",
       "classification": "reviewed_configuration",
       "evidence": {
@@ -22708,14 +22732,6 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
-      }
-    },
-    {
-      "path": "tools/test_present_pacing.py",
-      "classification": "synthetic_fixture",
-      "evidence": {
-        "source": "test-file class rule",
-        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {
