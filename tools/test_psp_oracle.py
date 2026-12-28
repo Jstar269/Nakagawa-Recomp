@@ -9898,8 +9898,10 @@ class HleIssuesProbeTests(unittest.TestCase):
         cls.threadman = (cls.fixture / "threadman_user_imports.S").read_text(encoding="utf-8")
         cls.manifest = json.loads((cls.root / "tools" / "psp_oracle" / "manifest.json")
                                   .read_text(encoding="utf-8"))
-        # The cost cases (285 to 288) have a test class of their own, with their own loops and waits.
-        cls.code = _c_code(cls.probe.replace(costs_section(cls.probe), ""))
+        # The cost cases (285 to 288) and cpu-loops (248) have test classes of their own, with their own loops.
+        loops = cls.probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_CPU_LOOPS\n")
+        cls.code = _c_code((cls.probe[:loops] + cls.probe[cls.probe.index("#endif /* HLE_CASE_CPU_LOOPS */", loops):])
+                           .replace(costs_section(cls.probe), ""))
 
     def _section(self, macro: str) -> str:
         # The section, not the #if chain at the top that names the same macro.
@@ -9916,6 +9918,7 @@ class HleIssuesProbeTests(unittest.TestCase):
             "HLE_CASE_NULL_CALLBACK_INVOCATION",
         ]
         for section in [("HLE_CASE_VFPU_FORMS",), ("HLE_CASE_INTR_CAUSE",), ("HLE_CASE_CPU_EDGES",),
+                        ("HLE_CASE_CPU_LOOPS",),
                         ("HLE_CASE_VFPU_PREFIX_FORMS", "HLE_CASE_VFPU_PREFIX_WIDTHS"),
                         *((macro,) for macro in [*new_macros, *reversed(macros)])]:
             start = text.rindex(f"#if {' || '.join(f'PSP_ORACLE_CASE == {macro}' for macro in section)}\n")
