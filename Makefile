@@ -312,6 +312,15 @@ RUNTIME_OPT ?= -O0
 PERF_AOT_INSTRUCTIONS ?= 0
 CFLAGS     ?= $(RUNTIME_OPT) -fno-strict-aliasing -Isrc/rt -Isrc/core $(SDL3_INC_FLAGS) $(VULKAN_INC_FLAGS) -DSR_SDL3VK -D_CRT_SECURE_NO_WARNINGS -Wall -Wextra
 override CFLAGS += -DSR_FLIGHT_RECORDER_LINKED -DPERF_AOT_INSTRUCTIONS=$(PERF_AOT_INSTRUCTIONS)
+# One rounding per operation on every host (#5863): where the target has a joined
+# multiply-add (arm64), GCC forms it across statements and Clang within one expression, and its
+# single rounding differs from x86-64's two. Every flag set that compiles the runtime or
+# generated code (CFLAGS, GE_CFLAGS, RECOMP_FLAGS, PORTABLE_CORE_CFLAGS, LITE_CFLAGS) carries this
+# flag, the ones a caller can set through an override, so none can lose it; CMakeLists.txt sets
+# the same one, and tools/test_build_system_parity.py checks each way. An intended joined
+# operation is written fma().
+override FP_CONTRACT_FLAG := -ffp-contract=off
+override CFLAGS += $(FP_CONTRACT_FLAG)
 
 # ---------------------------------------------------------------------------
 # Application identity (#3395; docs/FORKING.md, "Give your build its own name").
