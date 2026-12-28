@@ -979,7 +979,9 @@ def _module_source_scopes(root: Path, module_path: Path, text: str,
         users = [body for module, _, body in _test_module_texts(root) if str(module_path) in imports[module]]
         users.extend(_helper_text(path) for path in _all_helpers(root)
                      if path != str(module_path) and module_path.stem in _helper_text(path))
-        wildcard = any(re.search(r"\bimport\s+\*", body) for body in users)
+        # A module import also exposes classes through discovery, without spelling their names.
+        wildcard = any(name == "*" or name.rsplit(".", 1)[-1] == module_path.stem
+                       for body in users for _, names in _imported_names(body) for name in names)
         for cls in tree.body:
             if not isinstance(cls, ast.ClassDef) or not cls.name.startswith("Test"):
                 continue

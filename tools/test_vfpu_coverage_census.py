@@ -669,14 +669,29 @@ class VfpuCoverageCensusTests(unittest.TestCase):
         self.assertLessEqual(census.REFUSED_DISPOSITIONS, census.BOUNDARY_DISPOSITIONS)
         self.assertIs(verification_ledger.VFPU_REFUSED_DISPOSITIONS, census.REFUSED_DISPOSITIONS)
 
+    def test_mixed_width_aliases_use_physical_lanes(self):
+        import vfpu_overlap_diff_gen as gen
+
+        for word, signature in (
+                (0x660100A0, "d~s,d|t,s|t"),  # vhdp.p writes only lane 1
+                (0x6488E060, "d|s,d|t,s|t"),  # vdot.t writes lane 3, reads 4,8,12
+                (0xF0018181, "d=s,d=t,s=t"),  # whole matrices
+                (0xF0040081, "d~s,d|t,s|t"),  # two pairs share a column
+                (0xD03E0080, "d~s"),           # pair packed to one word
+                (0xD0330000, "d~s"),           # half unpacked to a pair
+                (0xD2008080, "d=s"),           # scale is immediate
+                (0xF3A00080, "d~s")):          # angle is scalar
+            with self.subTest(word=hex(word)):
+                self.assertEqual(gen.alias_signature(word), signature)
+
     def test_alias_signature_names_each_overlap(self):
         import vfpu_overlap_diff_gen as gen
 
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x00}, 4), "d=s")
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x01}, 4), "d|s")  # C000 / C010
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x20}, 4), "d~s")  # C000 / R000
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x00, "t": 0x04}, 4), "d=s,d|t,s|t")
-        self.assertEqual(gen.alias_signature({}, 1), "as-encoded")
+        self.assertEqual(gen.alias_signature(0xD0008080), "d=s")
+        self.assertEqual(gen.alias_signature(0xD0008180), "d|s")  # C000 / C010
+        self.assertEqual(gen.alias_signature(0xD000A080), "d~s")  # C000 / R000
+        self.assertEqual(gen.alias_signature(0x60048080), "d=s,d|t,s|t")
+        self.assertEqual(gen.alias_signature(0xD0060000), "as-encoded")
 
     def test_measured_selftests_credit_only_the_measured_widths(self):
         # Each PSP-pinned check is credited to the forms and widths it runs; the widths it

@@ -3250,8 +3250,8 @@ def _vrndi_single_stmt(addr, w):
     """vrndi.s: one draw of the VFPU random unit (issue #326).
 
     The step is sr_vfpu_rnd_step (src/rt/recomp.h), the rule a PSP-3000 measured for
-    vrndi.s under identity S/T/D prefixes (PSP-HLE-ISSUES-001). A pending prefix is
-    unmeasured, so it stops the run with no state change, as sr_vfpu_interp refuses it.
+    vrndi.s under identity S/T/D prefixes (PSP-HLE-ISSUES-001). A pending prefix
+    takes the interpreter route (PSP-VFPU-PREFIX-002).
     """
     d0 = vreg_indices(w & 0x7F, 1)[0]
     return _vfpu_forms_stmt(
@@ -3810,6 +3810,7 @@ def _vfpu4_vv2op_transcendental(addr, w, options, delay_branch_pc):
     optype = (w >> 16) & 0x1F
     # The prefixes reach the last lane only (sr_vfpu_last_lane_read, src/rt/recomp.h). vnrcp,
     # vnsin, vrexp2 and vnasin set the S negate bit themselves, so the user's changes nothing.
+    # The prefix rule is INFERRED for vnsin and vnasin.
     sprefix = "s->vfpuCtrl[0]&~0x10000u" if optype in (24, 26, 28, 31) else "s->vfpuCtrl[0]"
     body = (f"float _s[4],_d[4]; sr_vfpu_last_lane_read(_s,s,{_arr(si)},{n},{sprefix}); "
             f"for(int _i=0;_i<{n};_i++) _d[_i]={trans[optype]}; "
@@ -4116,7 +4117,7 @@ def _vfpu_matrix_control_effect(addr, w, options, delay_branch_pc):
     return handler(addr, w, options, delay_branch_pc)
 
 
-# vmmov, vmidt, vmzero and vmone take no T prefix.
+# Only the constant matrices can ignore T at every width.
 _VFPU_MATRIX_PREFIX = "s->vfpuCtrl[0]!=0xe4u || s->vfpuCtrl[2]!=0u"
 
 
@@ -4155,7 +4156,7 @@ def _vfpu_matrix_move(addr, w, options, delay_branch_pc):
     last_row_vd = [mreg_index(vd, side, col, side - 1) for col in range(side)]
     writes.append(f"float _s[4]; sr_vread(_s, s, {_arr(last_row_vs)}, {side}, 0xe4u);")
     writes.append(f"sr_vwrite(s, {_arr(last_row_vd)}, _s, {side}, 0u);")
-    return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT, _VFPU_MATRIX_PREFIX), None, 0
+    return _vfpu_prefix_route(addr, w, " ".join(writes) + _EAT), None, 0
 
 
 def _vfpu_matrix_scale(addr, w, options, delay_branch_pc):
@@ -4335,7 +4336,8 @@ def _vfpu_horizontal_dot_effect(addr, w, options, delay_branch_pc):
     si = vreg_indices(vs, n)
     ti = vreg_indices(vt, n)
     dst = vreg_indices(vd, 1)[0]
-    # The last lane of S is the constant 1 under the user's abs and negate (PSP-VFPU-PREFIX-002).
+    # The last lane of S is the constant 1 under the user's abs and negate
+    # (PSP-VFPU-PREFIX-002, .q. INFERRED for .s, .p and .t).
     body = (f"float _s[4],_t[4]; float _dd[1]={{sr_vfpu_dot4(_s,_t,s,{_arr(si)},"
             f"sr_vfpu_one_lane(s->vfpuCtrl[0],{n - 1}),{_arr(ti)},s->vfpuCtrl[1],{n})}};"
             + _nanv(addr, "vhdp.s", vd, "_dd", 1, "_s", n, "_t", n, options=options)
@@ -5068,6 +5070,7 @@ def reset_unverified_vfpu_uses():
     """Start collecting for one translation. Outside one (the VFPU census classifies words
     through normal_line while it generates the table this reads) nothing is collected."""
     _UNVERIFIED_VFPU_USES.clear()
+    _PATTERNS_CACHE.clear()
     _UNVERIFIED_VFPU_COLLECTING[0] = True
 
 

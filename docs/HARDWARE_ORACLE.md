@@ -5405,6 +5405,89 @@ under `vabs`, which keeps its own abs bit; the D write mask on `vsat1`. Unchange
 width on `vmin`, `vmax`, the compares, `vmov` and the dot forms, a swizzle in a lane past the width, `vzero` under a
 negate, and `vmmul`, `vmidt`, `vmzero` and `vmone` under a prefix past the first column.
 
+### VFPU prefix forms
+
+`PSP-VFPU-PREFIX-002` (PSP-3000, 2026-12-27, probe case `vfpu-prefix-forms`, issues #326 and #5706) measured
+69 forms, each without a prefix over three operand sets (row `n`) and under eight `vpfxs`, eight
+`vpfxt` and eight `vpfxd` or combined words over two of them (rows `s0` to `d1`).
+`check_vfpu_prefix_forms_measured` in `tests/native/vfpu_interp_selftest.c` lists the exact words and row digests.
+The digests omit the `stop_s` and `stop_d` cells where a swizzle outside the width replays an earlier prefix-unit
+word. Both execution paths refuse those cells. Case 293 supplies no measurement for `vfpu-prefix-widths` (298).
+
+```text
+prefixes-st prefixes-d operands-float operands-compare operands-word
+vsgn-q-n vsgn-q-s0 vsgn-q-s1 vsgn-q-t0 vsgn-q-t1 vsgn-q-d0 vsgn-q-d1
+vbfy1-p-n vbfy1-p-s0 vbfy1-p-s1 vbfy1-p-t0 vbfy1-p-t1 vbfy1-p-d0 vbfy1-p-d1
+vbfy1-q-n vbfy1-q-s0 vbfy1-q-s1 vbfy1-q-t0 vbfy1-q-t1 vbfy1-q-d0 vbfy1-q-d1
+vbfy2-q-n vbfy2-q-s0 vbfy2-q-s1 vbfy2-q-t0 vbfy2-q-t1 vbfy2-q-d0 vbfy2-q-d1
+vsrt1-q-n vsrt1-q-s0 vsrt1-q-s1 vsrt1-q-t0 vsrt1-q-t1 vsrt1-q-d0 vsrt1-q-d1
+vsrt2-q-n vsrt2-q-s0 vsrt2-q-s1 vsrt2-q-t0 vsrt2-q-t1 vsrt2-q-d0 vsrt2-q-d1
+vsrt3-q-n vsrt3-q-s0 vsrt3-q-s1 vsrt3-q-t0 vsrt3-q-t1 vsrt3-q-d0 vsrt3-q-d1
+vsrt4-q-n vsrt4-q-s0 vsrt4-q-s1 vsrt4-q-t0 vsrt4-q-t1 vsrt4-q-d0 vsrt4-q-d1
+vfad-p-n vfad-p-s0 vfad-p-s1 vfad-p-t0 vfad-p-t1 vfad-p-d0 vfad-p-d1
+vfad-t-n vfad-t-s0 vfad-t-s1 vfad-t-t0 vfad-t-t1 vfad-t-d0 vfad-t-d1
+vfad-q-n vfad-q-s0 vfad-q-s1 vfad-q-t0 vfad-q-t1 vfad-q-d0 vfad-q-d1
+vavg-p-n vavg-p-s0 vavg-p-s1 vavg-p-t0 vavg-p-t1 vavg-p-d0 vavg-p-d1
+vavg-t-n vavg-t-s0 vavg-t-s1 vavg-t-t0 vavg-t-t1 vavg-t-d0 vavg-t-d1
+vavg-q-n vavg-q-s0 vavg-q-s1 vavg-q-t0 vavg-q-t1 vavg-q-d0 vavg-q-d1
+vocp-p-n vocp-p-s0 vocp-p-s1 vocp-p-t0 vocp-p-t1 vocp-p-d0 vocp-p-d1
+vocp-q-n vocp-q-s0 vocp-q-s1 vocp-q-t0 vocp-q-t1 vocp-q-d0 vocp-q-d1
+vsocp-s-n vsocp-s-s0 vsocp-s-s1 vsocp-s-t0 vsocp-s-t1 vsocp-s-d0 vsocp-s-d1
+vsocp-p-n vsocp-p-s0 vsocp-p-s1 vsocp-p-t0 vsocp-p-t1 vsocp-p-d0 vsocp-p-d1
+vwbn-s-n vwbn-s-s0 vwbn-s-s1 vwbn-s-t0 vwbn-s-t1 vwbn-s-d0 vwbn-s-d1
+vrcp-q-n vrcp-q-s0 vrcp-q-s1 vrcp-q-t0 vrcp-q-t1 vrcp-q-d0 vrcp-q-d1
+vnrcp-q-n vnrcp-q-s0 vnrcp-q-s1 vnrcp-q-t0 vnrcp-q-t1 vnrcp-q-d0 vnrcp-q-d1
+vrexp2-q-n vrexp2-q-s0 vrexp2-q-s1 vrexp2-q-t0 vrexp2-q-t1 vrexp2-q-d0 vrexp2-q-d1
+vf2h-p-n vf2h-p-s0 vf2h-p-s1 vf2h-p-t0 vf2h-p-t1 vf2h-p-d0 vf2h-p-d1
+vf2h-q-n vf2h-q-s0 vf2h-q-s1 vf2h-q-t0 vf2h-q-t1 vf2h-q-d0 vf2h-q-d1
+vf2iz-q-n vf2iz-q-s0 vf2iz-q-s1 vf2iz-q-t0 vf2iz-q-t1 vf2iz-q-d0 vf2iz-q-d1
+vdet-p-n vdet-p-s0 vdet-p-s1 vdet-p-t0 vdet-p-t1 vdet-p-d0 vdet-p-d1
+vsbn-s-n vsbn-s-s0 vsbn-s-s1 vsbn-s-t0 vsbn-s-t1 vsbn-s-d0 vsbn-s-d1
+vcrs-t-n vcrs-t-s0 vcrs-t-s1 vcrs-t-t0 vcrs-t-t1 vcrs-t-d0 vcrs-t-d1
+vhdp-q-n vhdp-q-s0 vhdp-q-s1 vhdp-q-t0 vhdp-q-t1 vhdp-q-d0 vhdp-q-d1
+vscl-q-n vscl-q-s0 vscl-q-s1 vscl-q-t0 vscl-q-t1 vscl-q-d0 vscl-q-d1
+vdiv-q-n vdiv-q-s0 vdiv-q-s1 vdiv-q-t0 vdiv-q-t1 vdiv-q-d0 vdiv-q-d1
+vcmovt-q-1-n vcmovt-q-1-s0 vcmovt-q-1-s1 vcmovt-q-1-t0 vcmovt-q-1-t1 vcmovt-q-1-d0 vcmovt-q-1-d1
+vcmovt-q-6-n vcmovt-q-6-s0 vcmovt-q-6-s1 vcmovt-q-6-t0 vcmovt-q-6-t1 vcmovt-q-6-d0 vcmovt-q-6-d1
+vqmul-q-n vqmul-q-s0 vqmul-q-s1 vqmul-q-t0 vqmul-q-t1 vqmul-q-d0 vqmul-q-d1
+vcrsp-t-n vcrsp-t-s0 vcrsp-t-s1 vcrsp-t-t0 vcrsp-t-t1 vcrsp-t-d0 vcrsp-t-d1
+vrot-q-n vrot-q-s0 vrot-q-s1 vrot-q-t0 vrot-q-t1 vrot-q-d0 vrot-q-d1
+vtfm4-q-n vtfm4-q-s0 vtfm4-q-s1 vtfm4-q-t0 vtfm4-q-t1 vtfm4-q-d0 vtfm4-q-d1
+vhtfm4-q-n vhtfm4-q-s0 vhtfm4-q-s1 vhtfm4-q-t0 vhtfm4-q-t1 vhtfm4-q-d0 vhtfm4-q-d1
+vsge-q-n vsge-q-s0 vsge-q-s1 vsge-q-t0 vsge-q-t1 vsge-q-d0 vsge-q-d1
+vslt-q-n vslt-q-s0 vslt-q-s1 vslt-q-t0 vslt-q-t1 vslt-q-d0 vslt-q-d1
+vscmp-q-n vscmp-q-s0 vscmp-q-s1 vscmp-q-t0 vscmp-q-t1 vscmp-q-d0 vscmp-q-d1
+vt4444-q-n vt4444-q-s0 vt4444-q-s1 vt4444-q-t0 vt4444-q-t1 vt4444-q-d0 vt4444-q-d1
+vt5551-q-n vt5551-q-s0 vt5551-q-s1 vt5551-q-t0 vt5551-q-t1 vt5551-q-d0 vt5551-q-d1
+vt5650-q-n vt5650-q-s0 vt5650-q-s1 vt5650-q-t0 vt5650-q-t1 vt5650-q-d0 vt5650-q-d1
+vh2f-s-n vh2f-s-s0 vh2f-s-s1 vh2f-s-t0 vh2f-s-t1 vh2f-s-d0 vh2f-s-d1
+vh2f-p-n vh2f-p-s0 vh2f-p-s1 vh2f-p-t0 vh2f-p-t1 vh2f-p-d0 vh2f-p-d1
+vc2i-s-n vc2i-s-s0 vc2i-s-s1 vc2i-s-t0 vc2i-s-t1 vc2i-s-d0 vc2i-s-d1
+vuc2i-s-n vuc2i-s-s0 vuc2i-s-s1 vuc2i-s-t0 vuc2i-s-t1 vuc2i-s-d0 vuc2i-s-d1
+vus2i-s-n vus2i-s-s0 vus2i-s-s1 vus2i-s-t0 vus2i-s-t1 vus2i-s-d0 vus2i-s-d1
+vus2i-p-n vus2i-p-s0 vus2i-p-s1 vus2i-p-t0 vus2i-p-t1 vus2i-p-d0 vus2i-p-d1
+vs2i-s-n vs2i-s-s0 vs2i-s-s1 vs2i-s-t0 vs2i-s-t1 vs2i-s-d0 vs2i-s-d1
+vs2i-p-n vs2i-p-s0 vs2i-p-s1 vs2i-p-t0 vs2i-p-t1 vs2i-p-d0 vs2i-p-d1
+vi2uc-q-n vi2uc-q-s0 vi2uc-q-s1 vi2uc-q-t0 vi2uc-q-t1 vi2uc-q-d0 vi2uc-q-d1
+vi2c-q-n vi2c-q-s0 vi2c-q-s1 vi2c-q-t0 vi2c-q-t1 vi2c-q-d0 vi2c-q-d1
+vi2us-p-n vi2us-p-s0 vi2us-p-s1 vi2us-p-t0 vi2us-p-t1 vi2us-p-d0 vi2us-p-d1
+vi2us-q-n vi2us-q-s0 vi2us-q-s1 vi2us-q-t0 vi2us-q-t1 vi2us-q-d0 vi2us-q-d1
+vi2s-p-n vi2s-p-s0 vi2s-p-s1 vi2s-p-t0 vi2s-p-t1 vi2s-p-d0 vi2s-p-d1
+vi2s-q-n vi2s-q-s0 vi2s-q-s1 vi2s-q-t0 vi2s-q-t1 vi2s-q-d0 vi2s-q-d1
+vi2f-q-n vi2f-q-s0 vi2f-q-s1 vi2f-q-t0 vi2f-q-t1 vi2f-q-d0 vi2f-q-d1
+vrndi-s-n vrndi-s-s0 vrndi-s-s1 vrndi-s-t0 vrndi-s-t1 vrndi-s-d0 vrndi-s-d1
+vrndi-q-n vrndi-q-s0 vrndi-q-s1 vrndi-q-t0 vrndi-q-t1 vrndi-q-d0 vrndi-q-d1
+vrndf1-s-n vrndf1-s-s0 vrndf1-s-s1 vrndf1-s-t0 vrndf1-s-t1 vrndf1-s-d0 vrndf1-s-d1
+vrndf1-q-n vrndf1-q-s0 vrndf1-q-s1 vrndf1-q-t0 vrndf1-q-t1 vrndf1-q-d0 vrndf1-q-d1
+vrndf2-q-n vrndf2-q-s0 vrndf2-q-s1 vrndf2-q-t0 vrndf2-q-t1 vrndf2-q-d0 vrndf2-q-d1
+vrnds-s-n vrnds-s-s0 vrnds-s-s1 vrnds-s-t0 vrnds-s-t1 vrnds-s-d0 vrnds-s-d1
+vmmov-q-n vmmov-q-s0 vmmov-q-s1 vmmov-q-t0 vmmov-q-t1 vmmov-q-d0 vmmov-q-d1
+vmidt-q-n vmidt-q-s0 vmidt-q-s1 vmidt-q-t0 vmidt-q-t1 vmidt-q-d0 vmidt-q-d1
+vmscl-q-n vmscl-q-s0 vmscl-q-s1 vmscl-q-t0 vmscl-q-t1 vmscl-q-d0 vmscl-q-d1
+vmmul-q-n vmmul-q-s0 vmmul-q-s1 vmmul-q-t0 vmmul-q-t1 vmmul-q-d0 vmmul-q-d1
+vfpu-prefix-forms-done
+```
+
 ## Pending PSP-3000 measurement campaign
 
 The following fifty source-owned cases are in the PSP-3000 / 6.61 measurement
@@ -5577,7 +5660,7 @@ not expected PSP values.
 | `vfpu-prefix-state` | `PSP-VFPU-PREFIX-001` | `MEASURED` (2026-11-10, PSP-3000, boot 175, `48cea955`; 199 records) | #326: non-identity vpfxs/vpfxt/vpfxd on vadd/vmul/vdot/vmin/vmov/vneg/vzero/vidt .q over NaN, inf, denormal and -0 lanes; prefix lifetime across vnop, vsync, vflush, a branch, add.s, mtv, mfv, lv.q, vpfxt and mfvc with the raw prefix control words; vfim.s/viim.s under a pending vpfxd. |
 | `vfpu-wider-ops` | `PSP-VFPU-WIDEROPS-001` | `MEASURED` (2026-11-10, PSP-3000, boot 176, `9426722a`; 223 records) | #326: vdiv.p/.t/.q, vsin/vcos/vrcp .p/.t/.q, vrsq.q, vsqrt.q, vocp.s/.q, the .p/.t dot and matrix forms over finite order-sensitive, NaN, inf and denormal cells, and vidt.q/.p into every column and row register of one matrix. |
 | `vfpu-reserved-widths` | `PSP-VFPU-RESERVED-001` | `MEASURED` (2026-11-10, PSP-3000, boot 182, `c6abab53`; 9 records; POWER RISK: reserved encodings; owner present) | #326: hand-encoded vus2i.t/.q and vs2i.t/.q words (refused by psp-as) over a sentinel image, M200 and C000 recorded. No word raised an exception; at .t and .q each form wrote what its .p form writes, four lanes from two source words. |
-| `vfpu-prefix-forms` | `PSP-VFPU-PREFIX-002` | `NOT_RUN` | #326: 69 VFPU forms that `vfpu-prefix-state` left out (sorts, butterflies, averages, conversions, colour packing, the random unit, cross and matrix products, conditional moves), each under eight `vpfxs`, eight `vpfxt` and eight `vpfxd` or combined cells. Case 293, 488 records and the done record. |
+| `vfpu-prefix-forms` | `PSP-VFPU-PREFIX-002` | `MEASURED` (2026-12-27, PSP-3000) | #326: 69 VFPU forms that `vfpu-prefix-state` left out (sorts, butterflies, averages, conversions, colour packing, the random unit, cross and matrix products, conditional moves), each under eight `vpfxs`, eight `vpfxt` and eight `vpfxd` or combined cells. Case 293, 488 records and the done record. |
 | `vfpu-prefix-widths` | `PSP-VFPU-PREFIX-003` | `NOT_RUN` | #326: the cells of `vfpu-prefix-forms` for 66 more words: the pair, triple and matrix widths of the forms of `vfpu-prefix-forms`, the forms that no record had with a prefix (`vsbz.s`, `vlgb.s`, `vdet.t`, `vdet.q`, `vcst`), and `vcrsp.t` and `vqmul.q` written over an operand. Case 298, 467 records and the done record. |
 | `mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `NOT_RUN` (not registered; captured three times, PSP-3000, firmware 6.6.1: 2026-11-07 boot 145, 2026-11-08 boot 152 and 2026-11-12 boot 202 in the game context; rerun required; the probe prints `test_id=PSP-MPEG-001` and the cell is registered here as `PSP-MPEG-YCBCR-001`) | Each mode begins from a fresh stream, ringbuffer and MPEG context. The capture measured mode 2 (query 128, a 128-byte header after a decode, a CSC of zero pixels), the CSC y and h refusals and the 16-bit CSC output (#302). Mode 3's second decode never returned on boot 145 and again on boot 152 (the first returned 0 and left a 16-byte header over a black 4:2:0 frame); the probe now bounds each mode 2 and 3 decode with a 3 s helper thread and stops making MPEG calls after a block. On boot 202, at `3872796c` with that bound, mode 3's first decode returned 0 and the second again did not return: the bound recorded `0x800201a8`, and the CSC and decode-stop cells were not called. That envelope is not acceptance-eligible either: the probe still prints the earlier `RC` status, its completion contract is unregistered and its module was not proven unloaded. The console powered off during the Nakagawa Link reset that followed it. |
 
