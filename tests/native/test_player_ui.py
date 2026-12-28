@@ -5195,15 +5195,33 @@ class NativePlayerUiTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "this host has no named pipes")
     def test_next_ui_saves_on_the_stick_that_cannot_be_read_are_not_missing(self) -> None:
-        """#5971: the same on a ready shared stick. Mutant: the stick's answer not passed to the page."""
+        """#5971: the same on a ready shared stick: the save is listed, and no size is told for it as if
+        all of it had been read. The same save without the pipe has its size. Mutant: the stick's
+        part_unread not passed to the page."""
+        unit = "PSP/SAVEDATA/TEST00005_SLOT"
+        for pipe in (f"Memory Stick/{unit}/PIPE.BIN", None):
+            with self.subTest(pipe=pipe):
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_SAVES, "WAIT_MS=300"), dedicated_data_root=True,
+                    save_fixture={**self.moved_stick_fixture(), f"Memory Stick/{unit}/EMPTY.BIN": b""},
+                    save_pipe=pipe, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                texts = self.page_texts(run, "8")
+                self.assertIn(unit, texts[-1])
+                self.assertEqual(self.UNREAD_SAVES in texts[-1], pipe is not None, texts[-1])
+                self.assertEqual("Saves and game data use" in texts[-1], pipe is None, texts[-1])
+                self.assertNotIn(self.NO_SAVES, " ".join(texts))
+
+    def test_next_ui_a_stick_whose_saves_nobody_can_tell_is_not_empty(self) -> None:
+        """#5971: a ready shared stick without the plan of its first move, so the page can't tell which
+        saves are the game's. Mutant: the stick's problem not passed to the page."""
         run = self.next_ui_run(
             "library", (*self.OPEN_SAVES, "WAIT_MS=300"), dedicated_data_root=True,
             save_fixture={"nakagawa-saves.json": self.ready_stick_bring_in_fixture()["nakagawa-saves.json"],
                           "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/EMPTY.BIN": b""},
-            save_pipe="Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/PIPE.BIN",
             env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
         texts = self.page_texts(run, "8")
         self.assertIn(self.UNREAD_SAVES, texts[-1])
+        self.assertIn("could not tell which saves", texts[-1])
         self.assertNotIn(self.NO_SAVES, " ".join(texts))
 
     def test_next_ui_a_refused_saves_folder_is_not_empty(self) -> None:
