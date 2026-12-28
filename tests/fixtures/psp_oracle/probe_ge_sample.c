@@ -9119,7 +9119,7 @@ static void gt2_at_tiny(const uint32_t *a, uint32_t i, float *p)
 
 #if GT2_PART(GE_CASE_TIME_VERTEX)
 /* a[0]: vertex type; a[1]: 0; a[2]: lights; a[3]: the lights' type register; a[4]: index pattern, 0 rising, 1 every
- * vertex once in 255, 2 four vertices over and over; a[5]: primitive */
+ * vertex once in 255, 2 three vertices over and over; a[5]: primitive */
 static uint32_t gt2_vertices(const uint32_t *a, uint32_t passes)
 {
     const uint32_t vtype = a[0], idx = vtype >> 11 & 3u;

@@ -16481,8 +16481,8 @@ static void run_audio_chan(int emulated) {
    sas-voice (226): no effect; a voice at pitches between two samples, volumes that round, envelopes of every curve, and
    what is heard around a pause, a key-off, a second key-on, a sound's end and a change of pitch, volume or sound.
 
-   The case ends in time: no cell starts more than SAS_REV_TIME_US after the first one (it is then recorded with
-   0xfffffffd in out1), a cell runs at most 640 grains, and there is no wait.
+   After SAS_REV_TIME_US from setup, a late cell records 0xfffffffd in out1. An effect cell runs at most
+   256 grains, a noise cell 640 and a voice cell 1024 (curve-p1).
 
    Records (test_id PSP-SAS-009 for sas-rev, PSP-SAS-010 for sas-rev-set, PSP-SAS-012 for sas-voice), the fixed sequence parse_golden registers:
    - <case>-load (4 words: AVCODEC load, SASCORE load, init, grain).

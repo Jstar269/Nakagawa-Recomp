@@ -4290,7 +4290,7 @@ class AndroidPackageExportTests(unittest.TestCase):
                 seen.append(os.environ.get("CC"))
                 return []
 
-            args = self._command_args(disc_id=disc, target=target, iso_path=image)
+            args = self._command_args(disc_id=disc, target=target, iso_path=image, no_decrypt=False)
             output = io.StringIO()
             with self.subTest(target=target), \
                     mock.patch.dict(os.environ, {"CC": "the-users-own-cc"}), \
@@ -7502,45 +7502,32 @@ class AndroidBundleWriterTests(unittest.TestCase):
                     self.nk_cli._is_valid_android_file_entry_name(name, GOLDEN_DISC_ID), allowed)
 
     def test_a_long_module_name_is_named_before_the_build(self) -> None:
-        """#5581: a title manifest allows a 128-character module name and the exported file 64. An
-        Android build names such a module before it compiles; a PC build has no such file."""
+        """#5581: an Android export must fit even when the package is already cached."""
         import title_manifest  # noqa: PLC0415
 
-        fits, long_name, longest = "a" * 60 + ".prx", "b" * 61 + ".prx", "c" * 124 + ".prx"
-        for name in (fits, long_name, longest):
-            self.assertIsNotNone(title_manifest.FILENAME_RE.fullmatch(name))
-        modules = self.root / "modules"
-        modules.mkdir()
-        for name in (longest, fits, long_name):
-            (modules / name).write_bytes(b"x")
-        disc = GOLDEN_DISC_ID
-        export = self.nk_cli.android_export_root(self.root, disc) / "packages" / disc
-        for target_dir, module_dir, json_stdout, named in (
-            (export, modules, False, [long_name, longest]),
-            (export, modules, True, [long_name, longest]),
-            (export, None, False, []),
-            (self.root / "packages" / disc, modules, False, []),
-        ):
-            with self.subTest(target=target_dir, modules=module_dir, json=json_stdout):
-                entry_root = self.root / "entry"
-                reporter = mock.Mock(is_json_stdout=json_stdout, log_file=None)
+        for target, length in (("android", 65), ("android", 128), ("android", 64),
+                               ("android", 0), ("host", 128)):
+            with self.subTest(target=target, length=length):
+                modules = self.root / f"{target}-{length}"
+                name = "a" * (length - 4) + ".prx"
+                if length:
+                    self.assertIsNotNone(title_manifest.FILENAME_RE.fullmatch(name))
+                    modules.mkdir()
+                    (modules / name).write_bytes(b"x")
                 st = self.nk_cli._PackageBuild(
-                    args=object(), stage_observer=None, reporter=reporter, entry={},
-                    entry_root=entry_root, entry_package=entry_root / "package",
-                    user_root=self.root, target_dir=target_dir, module_dir=module_dir)
-                stdout = io.StringIO()
-                with mock.patch("sys.stdout", stdout):
-                    self.nk_cli._package_codegen(st)
-                expected = [
-                    f"ANDROID_FILE_SKIPPED: the module name {name} has {len(name)} characters, and "
-                    f"the exported file allows 64. This build makes the two folders, but not "
-                    f"{disc}.nkandroid." for name in named]
-                logged = [call.args[0] for call in reporter.log.call_args_list
-                          if call.args[0].startswith("ANDROID_")]
-                self.assertEqual(logged, expected)
-                printed = [line for line in stdout.getvalue().splitlines()
-                           if line.startswith("ANDROID_")]
-                self.assertEqual(printed, [] if json_stdout else expected)
+                    args=mock.Mock(target=target), stage_observer=None, reporter=mock.Mock(),
+                    entry={}, module_dir=modules if length else None)
+                with mock.patch.object(self.nk_cli, "_package_cache_check", return_value=0) as cache:
+                    if target == "android" and length > 64:
+                        with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
+                            self.nk_cli._run_package_build_stages(st)
+                        self.assertIn("ANDROID_MODULE_NAME_TOO_LONG", str(caught.exception))
+                        self.assertIn(name, str(caught.exception))
+                        self.assertIn("64", str(caught.exception))
+                        cache.assert_not_called()
+                    else:
+                        self.assertEqual(self.nk_cli._run_package_build_stages(st), 0)
+                        cache.assert_called_once_with(st)
 
     def test_refuses_missing_required_entries(self) -> None:
         disc = GOLDEN_DISC_ID

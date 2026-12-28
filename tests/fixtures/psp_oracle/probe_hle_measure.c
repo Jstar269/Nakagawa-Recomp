@@ -48,6 +48,11 @@
 // host0 round trip that probe.c's teardown runs (hle_host0_roundtrip). COMPLETE
 // reports FAIL when that round trip fails, and the runner verifies the file it leaves.
 
+#define HLE_CASE_FONT_FAULTS 251
+#if PSP_ORACLE_CASE == HLE_CASE_FONT_FAULTS
+#error "Never build hle-font-faults (251). It hung a PSP-3000 until a power cycle."
+#endif
+
 #include <pspkernel.h>
 #include <pspthreadman.h>
 #include <pspiofilemgr.h>
@@ -121,7 +126,6 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_LIBC_POINTERS 236
 #define HLE_CASE_ASYNC_POOLS 291
 #define HLE_CASE_FONT_CALLS 250
-#define HLE_CASE_FONT_FAULTS 251
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -8390,8 +8394,8 @@ static int hle_run(void)
    private input). hle-font-calls (250) asks for return values, error codes, what the library
    allocates and frees, which bytes the outputs change, the characters a font lacks and images whose
    buffer is too small. hle-font-faults (251) passed handles and buffers the library may use unchecked.
-   IT HUNG A PSP-3000 UNTIL A POWER CYCLE (2026-12-26) AND NEVER RUNS AGAIN: the Makefile refuses to build it,
-   and its source is here for the record only.
+   IT HUNG A PSP-3000 UNTIL A POWER CYCLE (2026-12-26) AND NEVER RUNS AGAIN.
+   The compiler rejects this case. Its source is here for the record only.
 
    Every group of rows runs in a thread of its own with a fresh arena. A group that makes no progress
    for FNT_STALL_US (a fault under PSPLink parks its thread) is recorded: the row it was in as HANG, or
@@ -10476,7 +10480,8 @@ static uint8_t s_yc_ring_data[YC_RING_CAP] __attribute__((aligned(64)));
 static uint8_t s_yc_mpeg_data[YC_MPEG_CAP] __attribute__((aligned(64)));
 static uint8_t s_yc_buffer[YC_BUFFER_CAP] __attribute__((aligned(64)));
 static uint8_t s_yc_copy[256u << 10] __attribute__((aligned(64)));
-static uint32_t s_yc_to[YC_PIXELS] __attribute__((aligned(64)));
+/* Allow every row of yc-csc-tall. Keep the recorded window at 272 rows. */
+static uint32_t s_yc_to[YC_STRIDE * 288] __attribute__((aligned(64)));
 static uint32_t s_yc_ring[32] __attribute__((aligned(64)));
 static uint32_t s_yc_au[16] __attribute__((aligned(64)));
 static uint32_t s_yc_detail[32] __attribute__((aligned(64)));
@@ -10735,7 +10740,7 @@ static void yc_convert(const char *case_id, int made, int x, int y, int w, int h
                 out[2] = i;
             }
         }
-        out[3] = yc_hash(s_yc_to, sizeof(s_yc_to));
+        out[3] = yc_hash(s_yc_to, YC_PIXELS * sizeof(s_yc_to[0]));
         out[4] = s_yc_to[0];
         out[5] = s_yc_to[16 * YC_STRIDE + 16];
         out[6] = s_yc_to[20 * YC_STRIDE + 20];
@@ -10895,7 +10900,7 @@ static void yc_mode_one(void)
     direct = yc_decode("yc-direct-2", yc_decode_direct) && direct;
     uint32_t seen[5] = {0, 0, 0, 0, 0};
     if (direct) {
-        seen[0] = yc_hash(s_yc_to, sizeof(s_yc_to));
+        seen[0] = yc_hash(s_yc_to, YC_PIXELS * sizeof(s_yc_to[0]));
         seen[1] = s_yc_to[0];
         seen[2] = s_yc_to[16 * YC_STRIDE + 16];
         seen[3] = s_yc_to[20 * YC_STRIDE + 20];
@@ -11904,7 +11909,9 @@ static void hle_misc_rename(void)
     w[8] = hle_misc_stat("misc-rename-stat-old", HLE_MISC_C);
     hle_arg_row(k_misc_rows, w[3], w);
     hle_step("misc-rename-cleanup");
-    if ((int)w[7] >= 0) {
+    if ((int)w[3] < 0) {
+        w[0] = (uint32_t)sceIoRemove(HLE_MISC_A);
+    } else if ((int)w[7] >= 0) {
         w[0] = (uint32_t)sceIoRemove(HLE_MISC_D);
     } else {
         w[0] = (uint32_t)sceIoRemove(HLE_MISC_C);

@@ -318,7 +318,6 @@ else ifeq ($(CASE),hle-font-calls)
 CASE_ID = 250
 else ifeq ($(CASE),hle-font-faults)
 CASE_ID = 251
-$(error CASE=hle-font-faults is never built or run again: on 2026-12-26 it hung a PSP-3000 until a power cycle)
 # 164: W-NET-1's nickname limit: owner_name key info and the system-parameter string length
 # refusals, read-only (probe_hle_measure.c, PSP-HLE-NICKNAME-001).
 else ifeq ($(CASE),hle-nickname-limit)
