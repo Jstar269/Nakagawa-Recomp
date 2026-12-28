@@ -209,7 +209,8 @@ class LaterGateTests(unittest.TestCase):
     """What Clang and lld met at the later veto gates and in the measured builds (#317)."""
 
     @unittest.skipIf(os.name == "nt", "sr_coro.c uses no feature macro on Windows")
-    @unittest.skipUnless(MAKE and shutil.which("gcc"), "needs make and gcc")
+    @unittest.skipUnless(MAKE, "make is not installed")
+    @unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: gcc is required")
     def test_the_mutated_prelude_leaves_the_coroutine_unit_its_declarations(self) -> None:
         # Clang and GCC 14 refuse an undeclared function; GCC 13 only warns, so ask it to refuse.
         prelude = "src/rt/fp_convert.h"
@@ -226,7 +227,8 @@ class LaterGateTests(unittest.TestCase):
             cwd=compiler_compare.ROOT, capture_output=True, text=True, timeout=300, check=False)
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
-    @unittest.skipUnless(MAKE and shutil.which("gcc"), "needs make and gcc")
+    @unittest.skipUnless(MAKE, "make is not installed")
+    @unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: gcc is required")
     def test_the_stand_in_encoder_links_with_the_chosen_linker(self) -> None:
         # The tool refuses a row in which any link leaves out the row's linker.
         for ldflags, wanted in (("-fuse-ld=lld", True), ("", False)):

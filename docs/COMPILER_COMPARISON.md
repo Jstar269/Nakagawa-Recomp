@@ -171,18 +171,29 @@ linker before it measures anything, then builds and runs a small synthetic corpu
 measures the corpus at `-O0`, the level of a direct Make build, so its times say nothing about a
 package.
 
-All ten gates pass for GCC 13.3 and for Clang 18.1, each with GNU ld 2.42 and with lld 18.1.3: the
-production and display smokes, the cosimulation and its 52 mutants, the native tests, and the VFPU,
-float-conversion, exception and stale-code tests (the same Linux machine, 2026-12-28).
+GCC 13.3 and Clang 18.1, each with GNU ld 2.42 and with lld 18.1.3, pass all ten gates and all nine
+runtime workloads on the same Linux machine (2026-12-28). The gates are the production and display
+smokes, the cosimulation and its 52 mutants, the native tests, and the VFPU, float-conversion,
+exception and stale-code tests. All twelve repeats print the same: one semantic hash
+(`5d652b06…6d888b86`) for both compilers and both linkers.
 
 ```bash
-SDL_AUDIO_DRIVER=dummy python tools/compiler_compare.py --compilers gcc --linkers default \
-  --repeats 3 --veto-jobs 4 --output build/c317-gcc-default
+SDL_AUDIO_DRIVER=dummy python tools/compiler_compare.py --compilers gcc,clang --linkers default,lld \
+  --repeats 3 --veto-jobs 4 --output build/c317
 ```
 
-The report's semantic hash covers what the programs print. Build paths, host addresses, host times
-and the counts that follow the host's clock are taken out first, and a compiler's own warnings are kept
-apart, so the hashes of two compilers can be compared.
+| Compiler and linker | Generated C, compile | Link | Compiler memory | Objects | Executables |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GCC, GNU ld | 7.5 s | 3.7 s | 49 MiB | 70.9 MB | 70.5 MB |
+| GCC, lld | varies by 18% | varies by 14% | 49 MiB | 70.9 MB | 71.6 MB |
+| Clang, GNU ld | varies by 7% | varies by 16% | 93 MiB | 70.6 MB | 67.1 MB |
+| Clang, lld | varies by 10% | varies by 6% | 93 MiB | 70.6 MB | 67.4 MB |
+
+The tool gives a time only when its three repeats lie within 5% of each other. This machine was quiet
+enough for that in the first row alone. Each row was a run of its own, about 55 minutes long, and the
+table joins the four reports. Their hashes were taken again, from each repeat's stored output, with the
+rule the tool has now: it covers what the programs print and leaves out build paths, host addresses,
+host times, counts that follow the host's clock, and a compiler's own warnings.
 
 ## Not measured
 
