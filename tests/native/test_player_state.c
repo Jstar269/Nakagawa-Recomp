@@ -14561,10 +14561,7 @@ static void test_queue_case_not_built_twice(const char *root) {
     char disc[MAX_DISC_ID_LEN] = "";
     uint64_t taken = 0;
     int card = -1;
-    write_tree_file(root, "tools/analyze.py", "analyzer\n");
-    write_tree_file(root, "tools/analyze_cfg.py", "analyzer cfg\n");
-    write_tree_file(root, "tools/codegen.py", "codegen\n");
-    write_tree_file(root, "tools/title_codegen_plan.py", "planner\n");
+    write_translator_files(root, "\n");
     write_tree_file(root, "src/rt/runtime.c", "int runtime_fixture;\n");
     assert(nk_title_manifest_source_build_identity(root, &current));
     older = current;
