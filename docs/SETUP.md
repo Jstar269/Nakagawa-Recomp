@@ -405,12 +405,6 @@ Keep a backup for older players. Nakagawa checks the moved folders and their cop
 or in `Kept copies` against the first move. A change can block removal. Skipped folders stay.
 If cleanup stops partway, keep any `set-aside-` folders under `.nakagawa-migration`.
 
-**PSP follow-ups ([#3511](https://github.com/Jstar269/Nakagawa-Recomp/issues/3511)).**
-Copying saves to a PSP remains separate from [import](https://github.com/Jstar269/Nakagawa-Recomp/issues/2577).
-Export needs a destination check and a test that an existing PSP save survives. A PSP test still
-needs to record the names returned by savedata LIST for two game names where one starts with
-the other. Nakagawa currently compares the prefix.
-
 **Start without these saves.** If the first copy stops because old folders cannot be read or have changed,
 the game does not start. If Nakagawa knows which folders to skip, it lists them or shows a count.
 Choose **Copy details** for the list. If you need those saves now, choose **Back to library** and leave the
