@@ -2451,7 +2451,7 @@ static bool curl_request_configure(PackageCurlRequest *request, const char *url,
            loopback and ignore proxy settings. curl_url_sendable already checked HTTPS. */
         enum { NK_CURLOPT_PROXY = 10004, NK_CURLOPT_CONNECT_TO = 10243 };
         char local[2048];
-        int n = snprintf(local, sizeof local, "http://%s", url + strlen("https://"));
+        int n = snprintf(local, sizeof local, "%.4s%s", url, url + strlen("https"));
         snprintf(request->destination, sizeof request->destination, "::127.0.0.1:%u",
                  (unsigned)s_http_test_port);
         request->connect_to.data = request->destination;
