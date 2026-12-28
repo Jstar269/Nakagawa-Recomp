@@ -46616,6 +46616,16 @@ static void authentic_expect(const char *env, const char *name, const char *valu
     assert(same);
 }
 
+/* Whether `env` has this whole line. A variable of the host may hold several lines, as a CI script does. */
+static bool authentic_has_line(const char *env, const char *line, size_t length) {
+    while (env && *env) {
+        const char *end = strchr(env, '\n');
+        if ((end ? (size_t)(end - env) : strlen(env)) == length && memcmp(env, line, length) == 0) return true;
+        env = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
 /* Every variable of `env` that differs from `fresh`, or is only in one of them, is on the list. */
 static unsigned authentic_unlisted(const char *env, const char *fresh, bool *used) {
     unsigned unlisted = 0u;
@@ -46625,14 +46635,11 @@ static unsigned authentic_unlisted(const char *env, const char *fresh, bool *use
             const char *end = strchr(line, '\n'), *equals = strchr(line, '=');
             const size_t all = end ? (size_t)(end - line) : strlen(line);
             char name[128];
-            size_t length = 0u, k = 0u;
-            const char *other;
+            size_t k = 0u;
             if (equals && (size_t)(equals - line) < sizeof(name) && equals > line && equals < line + all) {
                 snprintf(name, sizeof(name), "%.*s", (int)(equals - line), line);
-                other = authentic_env_line(there, name, &length);
-                /* A new file for each start. */
-                if (strcmp(name, "SR_BOOT_EVENT_FILE") == 0) other = NULL;
-                else if (!other || length != all - (size_t)(equals - line) - 1u || strncmp(other, equals + 1, length) != 0) {
+                /* The file of the boot events is a new one for each start. */
+                if (strcmp(name, "SR_BOOT_EVENT_FILE") != 0 && !authentic_has_line(there, line, all)) {
                     while (k < sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0]) &&
                            strcmp(k_authentic_settings[k].name, name) != 0) k++;
                     if (k < sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0])) {
