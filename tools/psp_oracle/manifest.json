@@ -208,6 +208,48 @@
       "reset": "one PRX launch; PSPLink soft reset before the next queue entry"
     },
     {
+      "id": "PSP-GE-SIGNAL-002",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 296: the cells of PSP-GE-SIGNAL-001 that ended, list calls inside a GE signal handler, and the driver's path for a program compiled for SDK 2.00. No hardware run is cited.",
+      "group": "ge",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": [
+        "sceGeSetCallback",
+        "sceGeUnsetCallback",
+        "sceGeListEnQueue",
+        "sceGeListEnQueueHead",
+        "sceGeListDeQueue",
+        "sceGeListUpdateStallAddr",
+        "sceGeListSync",
+        "sceGeDrawSync",
+        "sceGeContinue",
+        "sceGeBreak",
+        "sceGeGetCmd",
+        "sceKernelGetCompiledSdkVersion",
+        "sceKernelSetCompiledSdkVersion"
+      ],
+      "diagnostic_case_ids": [
+        "ge-signal-handlers"
+      ],
+      "case_ids": [
+        "gsg-setup",
+        "gsg-*-cb",
+        "gsg-*-run",
+        "gsg-*-end",
+        "gsg-*-act",
+        "gsg-teardown",
+        "ge-signal-handlers-done"
+      ],
+      "invariant": "The records of PSP-GE-SIGNAL-001 per cell, and a fourth with the handler's own list call, the finish handler's last call, the handler counts around the resume of a masked cell and the compiled SDK version; every wait is bounded, a reset is a recorded outcome, and no value is asserted as a PSP result.",
+      "issues": [
+        2397
+      ],
+      "risk": "medium; as PSP-GE-SIGNAL-001 without its two unaligned jumps: handlers of the probe's own, project-written lists in probe RAM, two undefined behaviours last that need the bounded reset; interrupts are suspended for 2 ms at a time, and the compiled SDK version is set back after each cell that changes it",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-GE-SIGNAL-001",
       "status": "implemented",
       "hardware_evidence": "CAPTURED",

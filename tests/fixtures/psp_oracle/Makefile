@@ -167,6 +167,9 @@ CASE_ID = 78
 # offset alignment, bounded per cell (probe.c, PSP-GE-SIGNAL-001).
 else ifeq ($(CASE),ge-signal)
 CASE_ID = 181
+# 296: #2397, the cells of 181 that end, list calls inside a signal handler, SDK 2.00 programs (probe.c, run_ge_signal).
+else ifeq ($(CASE),ge-signal-handlers)
+CASE_ID = 296
 else ifeq ($(CASE),refer-status-size)
 CASE_ID = 65
 else ifeq ($(CASE),registry-readonly)
