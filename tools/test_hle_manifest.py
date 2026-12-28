@@ -2139,6 +2139,19 @@ class LiveManifestTests(unittest.TestCase):
             ],
         )
 
+    def test_mp3_low_level_comparisons_name_the_decoder_and_window(self) -> None:
+        # PPSSPP v2.0 sceMp3.cpp and SimpleAudioDec.cpp, JPCSP 00ac4d6daedd sceMp3.java.
+        for handler in ("h_Mp3LowLevelInit", "h_Mp3LowLevelDecode"):
+            with self.subTest(handler=handler):
+                evidence = " ".join(meta.HANDLER_EVIDENCE[handler])
+                self.assertIn("PPSSPP 0028f30d", evidence)
+                self.assertIn("JPCSP 00ac4d6daedd", evidence)
+                self.assertIn("not PSP-measured", meta.HANDLER_LIMITATIONS[handler])
+        decode = meta.HANDLER_LIMITATIONS["h_Mp3LowLevelDecode"]
+        self.assertIn("10000", decode)
+        self.assertIn("57.48.101", decode)
+        self.assertIn("0x80672001", decode)
+
     def test_panned_blocking_output_graduates_on_derived_evidence(self) -> None:
         """#341: sceAudioOutputPannedBlocking leaves the profile-zero list as partial, PPSSPP-derived."""
         nid = 0x13F592BC

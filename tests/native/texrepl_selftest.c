@@ -819,7 +819,7 @@ static void test_index_forms(void) {
         "0880a00000000202000000a2 = m0.png\n"                /* a gap: _1 then _3, no _2 */
         "0880a00000000202000000a2_1 = m1.png\n"
         "0880a00000000202000000a2_3 = m2.png\n"
-        "0880a00000000202000000a3 = bar0.png|bar1.png\n"     /* '|' makes two levels, as PPSSPP's alias string */
+        "0880a00000000202000000a3 = bar0.png|bar1.png\n"     /* Two levels here. PPSSPP 2.0 skips this line. */
         "0880a00000000202000000a4 = m0.png\n"
         "0880a00000000202000000a4_-1 = m1.png\n"             /* a negative level sorts first: left alone */
         "0880a00000000202000000a5 = a" "\\#" "b.png\n"       /* an escaped '#' */

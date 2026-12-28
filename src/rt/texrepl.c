@@ -779,7 +779,8 @@ typedef enum { SEC_NONE, SEC_OPTIONS, SEC_HASHES, SEC_HASHRANGES, SEC_REDUCE, SE
                SEC_INDEXED, SEC_GAMES, SEC_UNKNOWN, SEC_REPEATED, SEC_COUNT } Section;
 
 /* [hashranges] and [reducehashranges] lines are kept in file order, then sorted once (ranges_finish)
- * with the last line for each texture kept, as PPSSPP's map keeps it, and looked up by binary search:
+ * with the last valid line for each texture kept. PPSSPP 2.0's Section::ToMap keeps the first identical
+ * key instead. We look up ranges by binary search:
  * reading them costs O(n log n) and each texture hash O(log n), with n bounded by the 4 MiB ini. */
 static int range_push(NkTexRepl *p, HashRange r) {
     if (p->range_n == p->range_cap) {

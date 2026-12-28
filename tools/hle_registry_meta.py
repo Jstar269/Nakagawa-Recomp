@@ -171,6 +171,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelInit, a context under any caller-chosen handle number, replacing one already held there",
+            "JPCSP 00ac4d6daedd src/jpcsp/HLE/modules/sceMp3.java checkInitId: both low-level calls require a reserved handle",
             "tests/native/hle_thread_selftest.c:test_mp3_low_level",
         ],
         "limitation": "PPSSPP-derived, not PSP-measured. Takes any handle number without sceMp3InitResource and ignores its second argument, as the #2640 checklist asks; JPCSP instead requires a reserved handle 0 or 1. A low-level context does not count against the two reserved handles, and the stream and format calls answer its number as an unused one.",
@@ -179,10 +180,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelDecode, one frame from at most 4096 source bytes into stereo s16, the bytes used and PCM bytes written, result 0",
-            "PPSSPP bundled FFmpeg b87f7c6d522d (libavcodec 57.24.102) libavcodec/mpegaudiodec_template.c decode_frame: leading zero bytes plus one frame are the bytes used; JPCSP 00ac4d6daedd Mp3Decoder.java agrees",
+            "PPSSPP v2.0 (30ac244e) Core/HLE/sceMp3.cpp and Core/HW/SimpleAudioDec.cpp: up to 4096 readable bytes, with the count depending on the decoder",
+            "PPSSPP bundled FFmpeg b87f7c6d522d (libavcodec 57.24.102) libavcodec/mpegaudiodec_template.c decode_frame: leading zero bytes plus one complete frame",
+            "JPCSP 00ac4d6daedd src/jpcsp/HLE/modules/sceMp3.java and src/jpcsp/media/codec/mp3/Mp3Decoder.java: input length, frame byte count and error handling",
             "tests/native/hle_thread_selftest.c:test_mp3_low_level",
         ],
-        "limitation": "PPSSPP-derived, not PSP-measured. Bytes used are the leading zero bytes plus the frame, as PPSSPP's bundled FFmpeg and JPCSP both report (a PPSSPP build on libavcodec 57.48.101 or later reports the whole window). A non-header start, too few bytes or an ID3v1 tag returns 0 with no PCM as in PPSSPP, where JPCSP returns 0x80672001. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).",
+        "limitation": "PPSSPP-derived, not PSP-measured. For a complete frame, the count includes leading zeros and the frame, as in PPSSPP's bundled FFmpeg and JPCSP. With libavcodec 57.48.101 or later, PPSSPP counts the whole input packet when it receives a frame. A bad header, fewer than four bytes after leading zeros or an ID3v1 tag gives 0 with no PCM here. JPCSP passes 10000 bytes to its decoder and returns 0x80672001 on decoder error. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).",
     },
     "h_Mp3InitResource": {
         "status": "partial",

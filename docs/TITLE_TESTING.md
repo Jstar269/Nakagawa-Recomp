@@ -307,11 +307,12 @@ References and diff images are game pixels: the tool refuses an output folder in
   early or up to the next vblank's margin late. A stop outside that window is a `FAIL`, and each
   run prints how far its stops strayed.
 - **Input.** Only the legacy `<frame> <mask> <width> [<lx> <ly>]` table is accepted, with the same
-  rules for overlapping rows as the runtime. The driver refuses route programs because it
-  cannot evaluate their conditions. Nakagawa's scripted input waits for the guest to read each press
+  rules for overlapping rows as the runtime. PPSSPP 2.0's debugger can read guest memory, but the
+  driver cannot evaluate route conditions and refuses route programs. Nakagawa's scripted input
+  waits for the guest to read each press
   ([Scripted input is delivered in guest time](DEBUGGING.md#scripted-input-is-delivered-in-guest-time)),
-  and PPSSPP does not. A route whose presses land only because of that wait therefore disagrees,
-  and the disagreement is a `FAIL`.
+  while the driver sends presses by time alone. A difference in the resulting frames beyond the
+  scene's tolerance is a `FAIL`.
 - **Determinism.** `capture` runs PPSSPP twice by default (`--runs N`) and stores a scene only when
   every run produced the same pixels. The settings it pins (software renderer, no frame skipping, no
   update check, no cheats, no state loading) and the PPSSPP version go into each reference's
