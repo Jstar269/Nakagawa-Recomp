@@ -6201,8 +6201,28 @@ static void append_test_text_file(const char *path, const char *text) {
     assert(fclose(file) == 0);
 }
 
+/* The disc check before a rebuild waits for a worker that main.c owns (#6154). The tests that are
+   not about it take its answer in the same call, through these names; the ones that are call
+   (player_app_rebuild_queue_step)(app) and the others in parentheses. */
+static bool with_disc_check(PlayerApp *app, bool started) {
+    if (!app || !app->build_session.checking_disc) return started;
+    player_app_build_disc_check_run(app);
+    return started && (app->build_session.is_building || app->active_view != VIEW_ERROR);
+}
+#define player_app_rebuild_queue_step(app) \
+    ((player_app_rebuild_queue_step)(app), (void)with_disc_check((app), true))
+#define player_app_start_package_build(app, index) \
+    with_disc_check((app), (player_app_start_package_build)((app), (index)))
+#define player_app_rebuild_package(app, index) \
+    with_disc_check((app), (player_app_rebuild_package)((app), (index)))
+#define player_app_prereq_resume_build(app) \
+    with_disc_check((app), (player_app_prereq_resume_build)(app))
+#define player_app_play_online(app, index) \
+    with_disc_check((app), (player_app_play_online)((app), (index)))
+
 static void poll_player_package_build_to_terminal(PlayerApp *app) {
     assert(app != NULL);
+    (void)with_disc_check(app, true);
     for (unsigned i = 0; i < 1000 && app->build_session.is_building; i++) {
         player_app_poll_package_build(app, UINT64_C(2000) + i);
         if (app->build_session.is_building &&
@@ -14828,6 +14848,28 @@ static void test_rebuild_now_keeps_its_image(PlayerApp *app, const char *user_ro
     assert(nk_remove_utf8(second_iso) == 0);
 }
 
+/* The image the queue's first entry takes at its turn when several share its disc ID: the disc
+   check's answer, as an index, -1 for none. Its session ends there, and the queue is emptied:
+   nothing is built. */
+static int queued_disc_choice(PlayerApp *app, PlayerBuildDiscResult *result) {
+    PlayerBuildDiscRequest request;
+    PlayerBuildDiscAnswer answer;
+    (player_app_rebuild_queue_step)(app);
+    assert(app->build_session.checking_disc && app->build_disc_check.choose);
+    assert(app->rebuild_queue.entries[0].state == PLAYER_REBUILD_ACTIVE);
+    assert(player_app_build_disc_check_take(app, &request) && request.choose);
+    char request_disc[MAX_DISC_ID_LEN];
+    memcpy(request_disc, request.disc_id, sizeof(request_disc));
+    player_build_disc_read(&request, NULL, NULL, &answer);
+    player_build_disc_request_free(&request);
+    if (result) *result = answer.result;
+    player_app_cancel_package_build(app);
+    package_builder_init_session(&app->build_session, "", "");
+    memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
+    return answer.iso_path[0]
+        ? player_app_find_built_game(app, request_disc, answer.iso_path) : -1;
+}
+
 /* #5911: Rebuild all old versions, for two images that share ULUS99998. From the second card's
    page it builds from the second image, though the first card's file is gone, and each card
    says only of its own disc that it is missing. From the library each package is queued once,
@@ -14886,8 +14928,10 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
 #endif
     /* The library, with both discs there and both the package's: the first card's, once. */
     scan_outdated(app, "9.9.9-test");
+    PlayerBuildDiscResult result;
     assert(player_app_rebuild_packages(app, NULL, NULL));
-    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == 0);
+    assert(queue->count == 1 && queued_disc_choice(app, &result) == 0 &&
+           result == PLAYER_BUILD_DISC_MATCHES);
     /* A page's own request that waits keeps its image. */
     memset(queue, 0, sizeof(*queue));
     assert(player_app_build_queue_add(app, second));
@@ -14918,10 +14962,9 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     memset(queue, 0, sizeof(*queue));
     write_player_package_preflight_iso(isos[0], disc, "Rebuild fixture", false);
     assert(player_app_rebuild_packages(app, NULL, NULL));
-    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
-    memset(queue, 0, sizeof(*queue));
+    assert(queue->count == 1 && queued_disc_choice(app, NULL) == second);
     assert(player_app_rebuild_all(app));
-    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
+    assert(queue->count == 1 && queued_disc_choice(app, NULL) == second);
     printf("[PLAYER_STATE_TEST] Rebuild all takes the image the package was built from, once PASS\n");
 
     /* Review 2026-12-27, finding 1: both discs are there, and the package says of each that it
@@ -14933,8 +14976,9 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", false);
     for (int all = 0; all < 2; all++) {
         memset(queue, 0, sizeof(*queue));
-        bool started = all ? player_app_rebuild_all(app)
-                           : player_app_rebuild_packages(app, NULL, NULL);
+        assert(all ? player_app_rebuild_all(app) : player_app_rebuild_packages(app, NULL, NULL));
+        player_app_rebuild_queue_step(app);
+        const bool started = app->build_session.is_building;
         int waiting = 0;
         for (int i = 0; i < queue->count; i++) {
             if (queue->entries[i].state == PLAYER_REBUILD_PENDING ||
@@ -14964,8 +15008,8 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
             scan_outdated(app, "9.9.9-test");
             bool started = all ? player_app_rebuild_all(app)
                                : player_app_rebuild_packages(app, NULL, NULL);
+            assert(started);
             if (swap) {
-                assert(started && player_app_build_queue_entry_game(app, 0) == second);
                 assert(player_app_build_queue_pause(app));
                 write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", false);
                 assert(player_app_build_queue_resume(app));
@@ -14984,9 +15028,9 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     /* The second card's file is the package's disc again: asked again, it is taken. */
     write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", true);
     assert(player_app_rebuild_all(app));
-    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
     assert(player_app_rebuild_card(app, &app->games[0], &card) &&
            strcmp(card.word, "Queued") == 0);
+    assert(queue->count == 1 && queued_disc_choice(app, NULL) == second);
     printf("[PLAYER_STATE_TEST] Rebuild all leaves a package alone when no disc here is its own "
            "PASS\n");
 
@@ -15001,6 +15045,8 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     assert(player_app_rebuild_card(app, &app->games[second], &card) &&
            strcmp(card.word, "Older build") == 0 && card.can_rebuild);
     assert(player_app_rebuild_packages(app, NULL, NULL));
+    player_app_rebuild_queue_step(app);     /* the check: built from the image that is gone */
+    assert(!app->build_session.is_building && queue->entries[0].state == PLAYER_REBUILD_PENDING);
     assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == 0);
     player_app_rebuild_queue_step(app);
     assert(!app->build_session.is_building && queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
@@ -15021,6 +15067,7 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     memcpy(app->games[second].content_sha1, app->games[0].content_sha1,
            sizeof(app->games[0].content_sha1));
     assert(player_app_rebuild_packages(app, NULL, NULL));
+    player_app_rebuild_queue_step(app);
     printf("[PLAYER_STATE_TEST] equal checksums beside a disc the package rejects: image index "
            "%d, expected 0\n", player_app_build_queue_entry_game(app, 0));
     assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == 0);
@@ -15035,7 +15082,8 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
         FIXTURE_SHA256, NULL, NULL);
     player_app_runtime_package_cache_invalidate(app);
     assert(player_app_rebuild_packages(app, NULL, NULL));
-    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
+    assert(queue->count == 1 && queued_disc_choice(app, &result) == second &&
+           result == PLAYER_BUILD_DISC_UNRECORDED);
     write_runtime_package_fixture_with_source_media(
         user_root, disc, saved.title_id, SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe",
         FIXTURE_SHA256, NULL, source_media_json);
@@ -15081,6 +15129,256 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     player_app_runtime_package_cache_invalidate(app);
     assert(nk_remove_utf8(isos[1]) == 0);
 }
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+/* #6154: what the launcher does while the disc reader waits for its drive. The reader calls it
+   from its first read, in the middle of a check, and has its answer only after it returns. */
+static struct {
+    PlayerApp *app;
+    void (*meanwhile)(PlayerApp *app);
+    bool cancel;                    /* the worker's own flag, as main.c sets it */
+    int reads;
+} s_blocked_disc;
+
+static void blocked_disc_read(void) {
+    if (s_blocked_disc.reads++ == 0 && s_blocked_disc.meanwhile)
+        s_blocked_disc.meanwhile(s_blocked_disc.app);
+}
+
+static bool blocked_disc_cancelled(void *user) {
+    (void)user;
+    return s_blocked_disc.cancel;
+}
+
+/* The worker's part for the check that waits, blocked in its first read while `meanwhile` runs. */
+static PlayerBuildDiscAnswer read_blocked_disc(PlayerApp *app, void (*meanwhile)(PlayerApp *app)) {
+    PlayerBuildDiscRequest request;
+    PlayerBuildDiscAnswer answer;
+    memset(&s_blocked_disc, 0, sizeof(s_blocked_disc));
+    s_blocked_disc.app = app;
+    s_blocked_disc.meanwhile = meanwhile;
+    PlayerBuildDiscRequest second;
+    assert(player_app_build_disc_check_take(app, &request));
+    assert(!player_app_build_disc_check_take(app, &second));    /* one worker for one check */
+    nk_title_manifest_test_media_read = blocked_disc_read;
+    player_build_disc_read(&request, blocked_disc_cancelled, NULL, &answer);
+    nk_title_manifest_test_media_read = NULL;
+    player_build_disc_request_free(&request);
+    assert(s_blocked_disc.reads > 0);
+    return answer;
+}
+
+/* The launcher's frames go on, and nothing is built from the disc that is being read. */
+static void frames_while_disc_is_read(PlayerApp *app) {
+    const uint64_t session = app->build_session.session_generation;
+    for (uint64_t frame = 0; frame < 20; frame++) {
+        player_app_poll_package_build(app, UINT64_C(5000) + frame * 100u);
+        (void)player_app_apply_build_outcome(app);
+        (player_app_rebuild_queue_step)(app);
+        assert(player_app_build_disc_check_waits(app, session));
+        assert(app->build_session.is_building && !app->build_session.process.is_active &&
+               !app->build_session.process.native_handle);
+    }
+    assert(app->build_session.elapsed_ms >= 1900u);
+}
+
+static void cancel_and_start_again_while_disc_is_read(PlayerApp *app) {
+    const uint64_t cancelled = app->build_session.session_generation;
+    frames_while_disc_is_read(app);
+    /* Another game's build is refused, as while any build runs. */
+    assert(!(player_app_start_package_build)(app, 1) && app->active_view == VIEW_ERROR &&
+           strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0);
+    player_app_error_back(app);
+    assert(app->active_view == VIEW_BUILDING_PACKAGE);
+    /* Cancel build, and its question. */
+    player_app_back_from_build(app);
+    assert(app->asking_cancel);
+    player_app_answer_cancel_job(app, true);
+    assert(!app->build_session.is_building && app->build_session.is_cancelled &&
+           app->active_view == VIEW_LIBRARY);
+    assert(!player_app_build_disc_check_waits(app, cancelled));
+    (void)player_app_apply_build_outcome(app);
+    /* The game is built again while the first reader still waits for its drive. */
+    assert((player_app_start_package_build)(app, 0) && app->build_session.checking_disc);
+    assert(app->build_session.session_generation != cancelled);
+}
+
+static void cancel_disc_worker(PlayerApp *app) {
+    (void)app;
+    s_blocked_disc.cancel = true;
+}
+
+static void pause_queue_while_disc_is_read(PlayerApp *app) {
+    PlayerRebuildCard card;
+    assert(player_app_rebuild_queue_owns_build(app));
+    frames_while_disc_is_read(app);
+    assert(app->rebuild_queue.entries[0].state == PLAYER_REBUILD_ACTIVE);
+    assert(player_app_rebuild_card(app, &app->games[0], &card) && card.rebuilding &&
+           strcmp(card.word, "Checking the disc") == 0 && card.fraction < 0.0f);
+    assert(player_app_build_queue_pause(app));
+    assert(!player_app_build_queue_edit(app, 0, 1) && !player_app_build_queue_edit(app, 0, -1));
+}
+
+static void remove_from_queue_while_disc_is_read(PlayerApp *app) {
+    assert(player_app_build_queue_edit(app, 0, 0));
+    assert(app->rebuild_queue.count == 0 && !app->rebuild_queue.active &&
+           !app->build_session.is_building);
+}
+
+/* #6154: the disc check before a rebuild reads the whole program from the disc. The press only
+   opens the build session; until the reader has its answer the launcher goes on and takes Cancel,
+   and then exactly one build starts, for the session, the package and the image that were asked
+   about. Failing before: the press itself read the disc. */
+static void test_disc_check_before_a_rebuild(PlayerApp *app, const char *user_root,
+                                             const char *source_media_json,
+                                             const NkPackageBuildIdentity *older) {
+    static const char disc[] = "ULUS99998";
+    char queue_path[MAX_PATH_LEN], iso[NATIVE_TEST_PATH_MAX + 128];
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    const GameRecord saved = app->games[0];
+    GameRecord *game = &app->games[0];
+    assert(!queue->active && !app->build_session.is_building && app->game_count > 1);
+    assert(player_app_rebuild_queue_path(app, queue_path, sizeof(queue_path)));
+    int n = snprintf(iso, sizeof(iso), "%s%cdisc-check.iso", user_root,
+                     nk_platform_path_separator());
+    assert(n > 0 && (size_t)n < sizeof(game->iso_path));
+    write_player_package_preflight_iso(iso, disc, "Rebuild fixture", true);
+    memcpy(game->iso_path, iso, (size_t)n + 1u);
+    game->iso_size_bytes = (uint64_t)nk_platform_get_file_size(iso);
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(
+        user_root, disc, saved.title_id, SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe",
+        FIXTURE_SHA256, NULL, source_media_json);
+    g_fixture_build_identity = NULL;
+    player_app_runtime_package_cache_invalidate(app);
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    app->active_view = VIEW_LIBRARY;
+    app->last_error.error_code[0] = '\0';
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ISO_PATH", iso);
+
+    /* The press checks nothing itself and starts no build. */
+    memset(&s_blocked_disc, 0, sizeof(s_blocked_disc));
+    nk_title_manifest_test_media_read = blocked_disc_read;
+    assert((player_app_start_package_build)(app, 0) && s_blocked_disc.reads == 0);
+    /* So does the page's Rebuild, once the background check knows the package. */
+    player_app_cancel_package_build(app);
+    (void)player_app_apply_build_outcome(app);
+    app->active_view = VIEW_LIBRARY;
+    scan_outdated(app, "9.9.9-test");
+    s_blocked_disc.reads = 0;       /* the scan is a worker's too */
+    player_app_runtime_package_cache_store(app, 0, game, true, "disc-check", NK_RUNTIME_PACKAGE_OK,
+                                           true, 1u);
+    assert((player_app_rebuild_package)(app, 0));
+    nk_title_manifest_test_media_read = NULL;
+    printf("[PLAYER_STATE_TEST] Rebuild read the package's program from the disc %d times, "
+           "expected 0\n", s_blocked_disc.reads);
+    assert(s_blocked_disc.reads == 0);
+    assert(app->build_session.checking_disc && !app->build_session.process.is_active &&
+           app->active_view == VIEW_BUILDING_PACKAGE);
+
+    /* Cancelled and pressed again meanwhile: the first reader's answer comes too late, though
+       it is for the same package and image, and says that the disc is right. */
+    PlayerBuildDiscAnswer late = read_blocked_disc(app, cancel_and_start_again_while_disc_is_read);
+    assert(late.result == PLAYER_BUILD_DISC_MATCHES && strcmp(late.iso_path, iso) == 0);
+    const uint64_t session = app->build_session.session_generation;
+    bool taken = player_app_build_disc_check_finish(app, &late);
+    printf("[PLAYER_STATE_TEST] a late disc check answer started a build: %d, expected 0\n",
+           taken || !app->build_session.checking_disc);
+    assert(!taken && app->build_session.checking_disc &&
+           app->build_session.session_generation == session &&
+           !app->build_session.process.is_active);
+
+    /* The second reader's answer starts the build, once; one about another image or package
+       starts nothing. */
+    PlayerBuildDiscAnswer answer = read_blocked_disc(app, frames_while_disc_is_read);
+    assert(answer.result == PLAYER_BUILD_DISC_MATCHES && answer.session_generation == session);
+    PlayerBuildDiscAnswer other = answer;
+    snprintf(other.iso_path, sizeof(other.iso_path), "%s", app->games[1].iso_path);
+    assert(!player_app_build_disc_check_finish(app, &other) && app->build_session.checking_disc);
+    other = answer;
+    snprintf(other.variant, sizeof(other.variant), "display-smoke-v1");
+    assert(!player_app_build_disc_check_finish(app, &other) && app->build_session.checking_disc);
+    assert(player_app_build_disc_check_finish(app, &answer));
+    assert(app->build_session.is_building && !app->build_session.checking_disc &&
+           app->build_session.session_generation == session &&
+           strcmp(app->build_session.iso_path, iso) == 0);
+    const int child = app->build_session.process.process_id;
+    assert(child != 0);
+    assert(!player_app_build_disc_check_finish(app, &answer) &&
+           app->build_session.process.process_id == child);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    assert(!player_app_build_disc_check_finish(app, &answer) && !app->build_session.is_building);
+    printf("[PLAYER_STATE_TEST] one build starts, once its disc was checked PASS\n");
+
+    /* The disc holds another program: no build, and the card says so. */
+    package_builder_init_session(&app->build_session, "", "");
+    app->active_view = VIEW_LIBRARY;
+    write_player_package_preflight_iso(iso, disc, "Rebuild fixture", false);
+    assert((player_app_start_package_build)(app, 0) && app->build_session.checking_disc);
+    answer = read_blocked_disc(app, frames_while_disc_is_read);
+    assert(answer.result == PLAYER_BUILD_DISC_DIFFERS);
+    assert(player_app_build_disc_check_finish(app, &answer));
+    assert(!app->build_session.is_building && !app->build_session.process.is_active &&
+           app->active_view == VIEW_ERROR &&
+           strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+
+    /* A stopped read says nothing about the disc: the build ends as cancelled. */
+    app->active_view = VIEW_LIBRARY;
+    app->last_error.error_code[0] = '\0';
+    assert((player_app_start_package_build)(app, 0));
+    answer = read_blocked_disc(app, cancel_disc_worker);
+    assert(answer.result == PLAYER_BUILD_DISC_CANCELLED);
+    assert(!player_app_build_disc_check_finish(app, &answer));
+    assert(!app->build_session.is_building && app->build_session.is_cancelled &&
+           !app->last_error.error_code[0]);
+    (void)player_app_apply_build_outcome(app);
+    write_player_package_preflight_iso(iso, disc, "Rebuild fixture", true);
+
+    /* The queue: its game is the active one while its disc is checked. Pause lets it build and
+       starts no other; Remove ends the check. */
+    app->active_view = VIEW_LIBRARY;
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(
+        user_root, disc, saved.title_id, SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe",
+        FIXTURE_SHA256, NULL, source_media_json);
+    g_fixture_build_identity = NULL;
+    player_app_runtime_package_cache_invalidate(app);
+    scan_outdated(app, "9.9.9-test");
+    for (int removed = 1; removed >= 0; removed--) {
+        reset_build_queue(app, queue_path);
+        assert(player_app_build_queue_add(app, 0));
+        (player_app_rebuild_queue_step)(app);
+        assert(app->build_session.checking_disc);
+        answer = read_blocked_disc(app, removed ? remove_from_queue_while_disc_is_read
+                                                : pause_queue_while_disc_is_read);
+        assert(answer.result == PLAYER_BUILD_DISC_MATCHES);
+        assert(player_app_build_disc_check_finish(app, &answer) == !removed);
+        assert(app->build_session.is_building == !removed);
+    }
+    assert(player_app_rebuild_queue_owns_build(app) && player_app_build_queue_held(app));
+    poll_player_package_build_to_terminal(app);
+    player_app_rebuild_queue_build_checked(app, app->build_session.is_complete);
+    assert(queue->entries[0].state == PLAYER_REBUILD_DONE);
+
+    /* The queue's disc is another one by the time it was read: skipped, nothing built. */
+    reset_build_queue(app, queue_path);
+    assert(player_app_build_queue_add(app, 0));
+    (player_app_rebuild_queue_step)(app);
+    write_player_package_preflight_iso(iso, disc, "Rebuild fixture", false);
+    answer = read_blocked_disc(app, frames_while_disc_is_read);
+    assert(player_app_build_disc_check_finish(app, &answer));
+    assert(!app->build_session.is_building && queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
+    printf("[PLAYER_STATE_TEST] the build queue waits for its game's disc check PASS\n");
+
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ISO_PATH", NULL);
+    reset_build_queue(app, queue_path);
+    app->games[0] = saved;
+    player_app_runtime_package_cache_invalidate(app);
+    assert(nk_remove_utf8(iso) == 0);
+}
+#endif
 
 static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *user_root) {
     /* #5054: Settings has no Queue button, so the card names the library's and goes back
@@ -16019,6 +16317,11 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
 #endif
     test_rebuild_now_keeps_its_image(app, user_root, source_media_json, &older);
     test_rebuild_packages_keeps_its_image(app, user_root, source_media_json, &older);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    test_disc_check_before_a_rebuild(app, user_root, source_media_json, &older);
+#else
+    note_case_left_out("the disc check before a rebuild", "NK_TITLE_MANIFEST_TEST_SEAMS");
+#endif
 
     app->game_count = 1;
     memset(&app->outdated, 0, sizeof(app->outdated));
@@ -46609,8 +46912,8 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"launcher_music_volume", "30"}, {"save_backup_keep", "2"}, {"launcher_game_music", "false"},
     {"launcher_theme", "\"walk-theme\""}, {"theme_unlocks", "[\"walk-theme\"]"},
     {"library_sort", "\"name\""}, {"share_system_libraries", "false"}, {"build_speed", "\"fastest\""},
-    {"welcome_done", "true"},
     {"build_when_added", "false"},
+    {"welcome_done", "true"},
     {"check_updates_at_start", "true"}, {"update_question_asked", "true"}, {"discord_presence", "true"},
     {"achievements_enabled", "true"}, {"download_cover_art", "true"}, {"cheats", "true"},
     {"rebuild_prompt_version", "\"0.1.0\""}, {"game_language", "7"}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},

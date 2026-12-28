@@ -2563,7 +2563,7 @@ PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *mo
 #define PLAYER_UI_QUEUE_ROW_CAP 4u
 typedef struct {
     const char *title;          /* the game's name */
-    const char *status;         /* "Building 40%", "Next", "Waiting" */
+    const char *status;         /* "Building 40%", "Checking the disc", "Next", "Waiting" */
     size_t title_index;         /* its library index, for the row's actions */
     bool building;              /* the one building: no Up, Down or Remove */
     bool can_move_up;

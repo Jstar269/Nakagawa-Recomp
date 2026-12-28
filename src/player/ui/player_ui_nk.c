@@ -3143,8 +3143,14 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
         }
         /* Within the screen each row identifies a package, not just a game. */
         row->title_index = at;
-        row->building = entry->state == PLAYER_REBUILD_ACTIVE;
-        if (row->building) {
+        /* While its disc is checked nothing is built yet: it can still be removed, not moved. */
+        const bool checking_disc = entry->state == PLAYER_REBUILD_ACTIVE &&
+                                   player_app_build_checks_disc(app, &app->games[game]);
+        row->building = entry->state == PLAYER_REBUILD_ACTIVE && !checking_disc;
+        if (checking_disc) {
+            snprintf(player->queue_status[r], sizeof(player->queue_status[r]), "%s",
+                     NK_UI_STR(DISC_CHECKING_BADGE));
+        } else if (row->building) {
             float fraction = app->build_session.is_building &&
                 strcmp(app->build_session.disc_id, entry->disc_id) == 0
                 ? package_builder_compile_fraction(&app->build_session) : -1.0f;
@@ -3162,9 +3168,9 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
                                        : NK_UI_STR(ADAPTER_QUEUE_WAITING));
         }
         row->status = player->queue_status[r];
-        row->can_move_up = !row->building && at > 0u &&
+        row->can_move_up = !row->building && !checking_disc && at > 0u &&
             queue->entries[list[at - 1u]].state == PLAYER_REBUILD_PENDING;
-        row->can_move_down = !row->building && at + 1u < total;
+        row->can_move_down = !row->building && !checking_disc && at + 1u < total;
     }
     if (follow < total && follow >= player->queue_first &&
         follow < player->queue_first + shown) {
@@ -3296,7 +3302,8 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         model.fraction = package_builder_compile_fraction(build);
         model.notice = package_builder_compile_notice(build);
         model.speed_line = package_builder_speed_line(build);
-        model.message = build->current_message;
+        model.message = build->checking_disc ? NK_UI_STR(DISC_CHECKING_BADGE)
+                                             : build->current_message;
         model.elapsed_ms = build->elapsed_ms;
         for (int i = first; i < count && model.line_count < 4u; ++i) {
             const char *sentence = NULL;
@@ -7242,7 +7249,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         /* While another version of the game builds, this one can still wait its turn. */
         out->queue_add_offered = queue_place == 0 && primary == PLAYER_UI_PRIMARY_BUILD &&
                                  (!building_this || (older && rebuild.other_building));
-        out->queue_remove_offered = queue_place > 0 && !(older && rebuild.rebuilding);
+        out->queue_remove_offered = queue_place > 0 &&
+            (!(older && rebuild.rebuilding) || player_app_build_checks_disc(app, game));
     }
     out->primary_action = primary;
     return primary;

@@ -1696,6 +1696,7 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         main = _c_code("src/player/main.c")
         self.assert_has(_c_function_body(main, "player_frame_requests"),
                         r"player_app_rebuild_queue_step\(app\);\s*"
+                        r"player_build_disc_tick\(app, &run->build_disc_job\);\s*"
                         r"player_app_update_build_awake\(app\);",
                         "the launcher's loop no longer follows the build after the queue's step")
         self.assert_has(_c_function_body(main, "player_shutdown"),
@@ -17600,6 +17601,76 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(frames, list)
                 self.assertEqual(frames[-1]["error"], error)
                 self.assertEqual(frames[-1]["drop_pending"], "0")
+
+    # #6154: the disc check before a build. Its reader is held in its first read, as on a drive
+    # that does not answer, until the script's RELEASE_BUILD_DISC.
+    HOLD_BUILD_DISC = {**CLI_INSTALL_ROOT, "NK_UI_TEST_BUILD_DISC_HOLD": "1"}
+    CLICK = ("WAIT_ONLY_MS=60", "MOUSE_DOWN", "WAIT_ONLY_MS=60", "MOUSE_UP", "WAIT_ONLY_MS=300")
+
+    def disc_check_frames(self, run: dict[str, object]) -> tuple[list[dict[str, str]],
+                                                                 list[dict[str, str]]]:
+        """The frames while the disc was checked, and those after."""
+        self.assert_next_ui_active(run["stdout"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        held = [index for index, frame in enumerate(frames) if frame["build_disc_check"] == "1"]
+        self.assertTrue(held, run["stdout"])
+        self.assertIn("build_disc_check held main_thread=0", str(run["stdout"]))
+        self.assertEqual(held, list(range(held[0], held[-1] + 1)), "one check, never started again")
+        return frames[held[0]:held[-1] + 1], frames[held[-1] + 1:]
+
+    def test_rebuild_all_keeps_drawing_while_the_disc_is_checked(self) -> None:
+        """#6154: the rebuild's disc check runs on a worker. While its reader waits for the drive
+        the launcher draws, and the game's card says what goes on; the build starts after it.
+        Failing before: the disc was read by the thread that draws."""
+        run = self.next_ui_run(
+            "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                      "KEY_RETURN", "WAIT_ONLY_MS=700", "RELEASE_BUILD_DISC", "WAIT_ONLY_MS=700"),
+            rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
+            env_extra=self.HOLD_BUILD_DISC)
+        held, after = self.disc_check_frames(run)
+        self.assertGreater(int(held[-1]["ticks_ms"]) - int(held[0]["ticks_ms"]), 400)
+        self.assertGreater(len(held), 5, "frames were drawn while the reader waited")
+        self.assertEqual({frame["package_building"] for frame in held}, {"1"})
+        self.assertIn("next_ui_library_status index=0 status=Checking the disc", str(run["stdout"]))
+        self.assertTrue(after, "the reader's answer ended the check")
+        # The build itself, or the card or question about the tools this host does not have.
+        self.assertTrue(after[0]["package_building"] == "1" or
+                        after[0]["view"] in ("error", "prereq_consent"), after[0])
+
+    def test_cancel_works_while_the_disc_is_checked(self) -> None:
+        """#6154: Cancel build ends the check at once, though its reader still waits; the answer
+        that comes later starts nothing."""
+        run = self.next_ui_run(
+            "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                      "KEY_ESCAPE", "WAIT_MS=300", "KEY_RETURN", "WAIT_LAID_OUT=5000",
+                      f"MOUSE_ON={0x2021}", *self.CLICK,                    # the page's Rebuild
+                      "KEY_ESCAPE", "KEY_RIGHT", "KEY_RETURN", "WAIT_ONLY_MS=300",
+                      "RELEASE_BUILD_DISC", "WAIT_ONLY_MS=700"),
+            rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
+            env_extra=self.HOLD_BUILD_DISC)
+        held, after = self.disc_check_frames(run)
+        self.assertEqual({frame["view"] for frame in held}, {"building_package"})
+        self.assertTrue(after, "Cancel ended the check")
+        self.assertIn("build_disc_check released", str(run["stdout"]))
+        self.assertEqual({(frame["view"], frame["package_building"], frame["package_cancelled"])
+                          for frame in after}, {("library", "0", "1")})
+
+    def test_queue_page_removes_a_game_whose_disc_is_checked(self) -> None:
+        """#6154: nothing is built yet while the disc is checked, so the queue page still offers
+        Remove for that game, and says what it waits for."""
+        run = self.next_ui_run(
+            "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                      "KEY_RETURN", "WAIT_ONLY_MS=300", f"MOUSE_ON={0x4A01}", *self.CLICK,
+                      f"MOUSE_ON={0x4A30}", *self.CLICK, "RELEASE_BUILD_DISC", "WAIT_ONLY_MS=700"),
+            rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
+            env_extra=self.HOLD_BUILD_DISC)
+        _, after = self.disc_check_frames(run)
+        texts = [text.upper() for _, _, text in self.queue_texts(run)]
+        self.assertTrue(texts and "CHECKING THE DISC" in texts[0], run["stdout"])
+        self.assertTrue(after, "Remove ended the check")
+        self.assertEqual({(frame["package_building"], frame["rebuild_queue"]) for frame in after},
+                         {("0", "0")})
 
     def test_wizard_controls_east_button_selects_east(self) -> None:
         """The pad's physical east button chooses East even when South currently confirms."""
