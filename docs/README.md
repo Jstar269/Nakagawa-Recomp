@@ -37,7 +37,7 @@ Each row is something you are about to do. Find yours and read what it points to
 | Check title and subsystem compatibility | [`COMPATIBILITY.md`](COMPATIBILITY.md) |
 | Audit user-supplied parser limits and hostile-input evidence | [`PARSER_SAFETY_INVENTORY.json`](PARSER_SAFETY_INVENTORY.json) — per-boundary evidence for #319; an inventory is not issue completion |
 | Run the release smoke test on a build | [`SMOKE_TEST.md`](SMOKE_TEST.md) |
-| Compare GCC and Clang on the synthetic generated-C corpus | [`COMPILER_COMPARISON.md`](COMPILER_COMPARISON.md) |
+| Which compiler and options generated code is built with, and why | [`COMPILER_COMPARISON.md`](COMPILER_COMPARISON.md) |
 | Qualify a public title through the native player | [`TITLE_TESTING.md`](TITLE_TESTING.md) |
 | Find out what a failure code means, or add one | [`FAILURE_CODES.md`](FAILURE_CODES.md) — every code a report, tool or the player emits, by pipeline stage |
 | Change what the launcher or the in-game overlay draws (a colour, size, screen or message) | [`PLAYER_UI_DESIGN.md`](PLAYER_UI_DESIGN.md) — the tokens with their source symbols, the contrast pairs and the checklist; `tests/native/test_player_ui.py` keeps its token record and the source in step |
@@ -91,8 +91,8 @@ Each row is something you are about to do. Find yours and read what it points to
   external-input gates.
 - [`LLVM_BACKEND.md`](LLVM_BACKEND.md) — the opt-in LLVM IR code generation backend (#330):
   structured IR, explicit MIPS semantics, verification, and the in-process stage.
-- [`COMPILER_COMPARISON.md`](COMPILER_COMPARISON.md) — GCC and Clang comparison
-  results on source-owned synthetic fixtures, with the correctness veto and measured build costs.
+- [`COMPILER_COMPARISON.md`](COMPILER_COMPARISON.md) — why generated code stays with GCC at
+  `-O1`: speed, compile time, size and equal bytes against Clang and other options.
 - [`HARDWARE_ORACLE.md`](HARDWARE_ORACLE.md) — bounded proposal and limits;
   source-owned probes are not hardware acceptance without measured provenance.
 - [`research/PSP_THREADING_SEMANTICS.md`](research/PSP_THREADING_SEMANTICS.md) —
@@ -261,7 +261,7 @@ Every substantial document carries one status.
 | `ENHANCEMENT_CONTRACT.md` | CURRENT | Enhancement contract, package validator, and declarative 60 Hz frame-rate rescale AOT epoch; the three play modes |
 | `STATIC_VERIFY.md` | CURRENT | Oracle-free verification and blocked external-input gates |
 | `LLVM_BACKEND.md` | CURRENT | Opt-in LLVM IR backend (#330): design, first-stage scope, verification and the in-process stage |
-| `COMPILER_COMPARISON.md` | CURRENT | GCC/Clang and default/lld experiment results; correctness veto governs performance reporting (#317) |
+| `COMPILER_COMPARISON.md` | CURRENT | GCC and Clang for generated code: speed, compile time, size, equal bytes and the correctness gates (#317) |
 | `HARDWARE_ORACLE.md` | CURRENT | Bounded proposal + measured-cells index; trace oracle unbuilt |
 | `HARDWARE_RUNNER_AUTONOMY.md` | CURRENT | Runner autonomy design; simulated-transport conformance suite and the one-command matrix; PSP-side framed runner unbuilt |
 | `PROVENANCE_MERGE_GATE.md` | CURRENT | Merge-path provenance control, judged by the Trusted CI verdict |

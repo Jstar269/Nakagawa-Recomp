@@ -1,147 +1,194 @@
 # GCC and Clang comparison
 
-This snapshot records issue #317 on Windows 11 with MSYS2 UCRT64. The experiment used only
-public synthetic fixtures. No game, private input, hardware or title route was used.
+Nakagawa writes C from a game's code, and a host compiler turns that C into the game's program. A
+package build compiles it with GCC at `-O1` (`PACKAGE_RECOMP_OPT` in
+[`tools/nk_core/package_cache.py`](../tools/nk_core/package_cache.py)). Issue
+[#317](https://github.com/Jstar269/nakagawa-recomp/issues/317) asks whether another compiler or
+another set of options would be worth a change.
 
-BASE_SHA: `a39f7a14ce223eaa899967b3458c926e0350227a`
-EXPERIMENT_SHA: `a39f7a14ce223eaa899967b3458c926e0350227a`
+## The answer
 
-The matrix was re-run on 2026-11-11 from a clean `origin/main` checkout, after #2381 fixed the
-lld link of the executable HLE harness. The veto and measurement tables are what
-`tools/compiler_compare.py` printed for that run (`build/c317-r3/compiler_compare.json`); nothing
-was changed to make a row pass. The wall time, load figures and the notes under each failing row
-are the operator's observations, marked as such.
+**No. Generated code stays with GCC at `-O1`, on Windows and on Linux.**
 
-## Command
+The fastest setting on Linux was GCC `-O3`: 9% faster, for 2.9 times the compile time and a program
+31% larger. The fastest Windows code came from Clang 23.1 at `-O2`: 6% faster, with 32% more generated
+code. Changing only the compiler, to Clang at `-O1`, gains 2 to 3%. It makes the program 35 to 41%
+larger on Linux and the generated code 30% larger on Windows, and takes 1.5 to 1.8 times the compile
+time on Linux and the same time on Windows.
 
-The matrix ran through the machine RAM lock (`ramlock.py run`, one slot). Make built serially at
-`-j1`. `PATH` began with UCRT64's `bin` directory, then Git for Windows' `usr\bin` for the POSIX
-`sh` the Makefile recipes need ([PATH order](SETUP.md#path-order)). A first attempt without
-that `sh` stopped in `native-core-objects-core` (`'true' is not recognized`) for the GCC rows; it was
-an environment error and its result is discarded.
+The rule was fixed before the timed runs below, after one quick look: change the default only for a
+setting that
 
-```powershell
-python tools/compiler_compare.py --make C:/msys64/ucrt64/bin/mingw32-make.exe --compilers gcc,clang --linkers default,lld --repeats 3 --output build/c317-r3
+- gives the same result for every program and passes the correctness gates,
+- runs the eight programs at least 10% faster than GCC `-O1` (geometric mean),
+- and takes at most 1.5 times the compile time and 1.25 times the program size.
+
+No setting meets it on either system. [#1730](https://github.com/Jstar269/nakagawa-recomp/issues/1730)
+chose `-O1` over `-O2` on three games, and this comparison gives the same order on public code.
+
+Clang stays a supported choice for someone who builds with it (`make CC=clang`). A package's key and
+every cached object already name the compiler that built them ("What a package is keyed on after an
+update" in [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md)), so objects from
+two compilers never mix.
+
+## How it was measured
+
+One PSP program, built from public libraries only, went through the whole translator once. Each
+setting then compiled the same C.
+
+- **The program** runs eight jobs of about the same length, each with a checksum: a falling stack of
+  100 boxes in Bullet 3.25, a pyramid in Box2D 3.1, a Lua 5.4.6 script, SQLite 3.7.4 on an in-memory
+  database, zlib 1.3.1, libjpeg-turbo 3.1.3, and two project-written loops that transform vertices,
+  one on the FPU and one on the VFPU. The libraries are the ones PSPDEV ships for the PSP, so their
+  MIPS code is what a real toolchain gives (GCC 15.2.0, PSPSDK `c3da4314d783`; an earlier build than
+  the release `assets/upstream/pspdev.lock.json` pins).
+- **Its size** is that of a game: 605,362 instructions in 8,199 functions, 112 MB of C in 30 units of
+  4 MB, cut as a package build cuts them. Hot Shots Tennis has 165 MB (#1730).
+- **Linux:** the production runtime, built once with GCC 13.3 at `-O2`, linked with each setting's
+  generated code. The time is the CPU time of the whole process less its start.
+- **Windows:** the Windows compilers themselves, run under Wine 9.0: GCC 16.2.0-7, which
+  `assets/prereq_manifest.json` pins for the player, and MSYS2's Clang 23.1.3. The generated code ran in
+  a small runner without a window, scheduler or HLE. This is Windows code on a Linux machine. It
+  has not run on Windows.
+- **The machine** did nothing else during the timed runs: a cloud VM with 4 logical CPUs of an Intel Xeon
+  at 2.10 GHz and 15 GB of memory, Ubuntu 24.04.5. Its processor is shared with other
+  users, though: a single run took up to 2.2 times as long as the fastest run of the same program, and
+  compile times differed by up to 40% between repeats, so no single time here is a clean one. The work
+  is the same every time and other users only ever add time, so the fastest run counts. Each program
+  ran 11 times per setting on Linux and 13 times as Windows code, in two sessions with the settings
+  taking turns. The averages of the two sessions agree within 3%. The compile time is that of eight of
+  the 30 units, four at a time, fastest of four repeats, and is given to one decimal.
+
+Speed is relative to GCC `-O1` on the same system; higher is faster. Every setting used the flags of
+a package build, `-ffp-contract=off` and `-fno-strict-aliasing` included.
+
+### Linux
+
+| Generated code built with | Speed | Compile time | Program |
+| --- | ---: | ---: | ---: |
+| GCC 13.3 `-O1`, as packages are built today | 1.00 | 1.0 | 36.1 MB |
+| GCC 13.3 `-Os` | 0.76 | 1.1 | 26.1 MB (-28%) |
+| GCC 13.3 `-O2` | 1.06 | 1.9 | 38.5 MB (+6%) |
+| GCC 13.3 `-O3` | 1.09 | 2.9 | 47.4 MB (+31%) |
+| GCC 13.3 `-O1`, larger inlining budget | 1.04 | 1.5 | 46.2 MB (+28%) |
+| Clang 18.1 `-O1` | 1.03 | 1.8 | 50.9 MB (+41%) |
+| Clang 18.1 `-O2` | 1.05 | 2.2 | 50.2 MB (+39%) |
+| Clang 20.1 `-O1` | 1.02 | 1.5 | 48.8 MB (+35%) |
+| Clang 20.1 `-O2` | 1.07 | 2.0 | 49.1 MB (+36%) |
+
+| Speed of each program | Bullet | Box2D | Lua | SQLite | zlib | JPEG | FPU loop | VFPU loop |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GCC 13.3 `-Os` | 0.86 | 0.93 | 0.65 | 0.66 | 0.62 | 0.67 | 0.69 | 1.09 |
+| GCC 13.3 `-O2` | 1.04 | 0.98 | 1.00 | 1.08 | 1.17 | 1.11 | 0.86 | 1.31 |
+| GCC 13.3 `-O3` | 1.06 | 1.01 | 1.05 | 1.13 | 1.22 | 1.19 | 0.83 | 1.33 |
+| GCC 13.3 `-O1`, larger inlining budget | 1.13 | 1.03 | 1.00 | 1.07 | 1.04 | 1.04 | 1.01 | 0.98 |
+| Clang 18.1 `-O1` | 1.06 | 1.01 | 0.97 | 1.02 | 1.00 | 0.94 | 0.97 | 1.31 |
+| Clang 18.1 `-O2` | 1.08 | 1.03 | 1.00 | 1.10 | 1.09 | 1.08 | 0.79 | 1.31 |
+| Clang 20.1 `-O1` | 1.09 | 1.04 | 0.98 | 1.06 | 1.02 | 0.95 | 0.79 | 1.30 |
+| Clang 20.1 `-O2` | 1.26 | 1.02 | 1.03 | 1.08 | 1.09 | 1.03 | 0.83 | 1.33 |
+
+### Windows code
+
+| Generated code built with | Speed | Compile time | Generated code |
+| --- | ---: | ---: | ---: |
+| GCC 16.2 `-O1`, as packages are built today | 1.00 | 1.0 | 32.0 MB |
+| GCC 16.2 `-Os` | 0.71 | 1.1 | 18.9 MB (-41%) |
+| GCC 16.2 `-O2` | 1.04 | 1.9 | 33.6 MB (+5%) |
+| Clang 23.1 `-O1` | 1.02 | 1.0 | 41.7 MB (+30%) |
+| Clang 23.1 `-O2` | 1.06 | 1.2 | 42.3 MB (+32%) |
+
+| Speed of each program | Bullet | Box2D | Lua | SQLite | zlib | JPEG | FPU loop | VFPU loop |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GCC 16.2 `-Os` | 0.82 | 0.78 | 0.68 | 0.67 | 0.64 | 0.61 | 0.75 | 0.80 |
+| GCC 16.2 `-O2` | 1.00 | 1.00 | 1.04 | 1.07 | 1.14 | 1.09 | 1.00 | 0.99 |
+| Clang 23.1 `-O1` | 1.07 | 1.03 | 1.00 | 1.04 | 1.06 | 0.99 | 0.97 | 1.01 |
+| Clang 23.1 `-O2` | 1.16 | 1.02 | 1.02 | 1.05 | 1.14 | 1.08 | 1.02 | 1.02 |
+
+### What the numbers say
+
+- **Why Clang's code is larger.** Clang puts the memory helpers of `src/rt/recomp.h` into every guest
+  load and store. GCC stops when its inlining budget for the unit is spent and calls them instead.
+  With a larger budget (`--param inline-unit-growth=400 --param large-unit-insns=100000000`) GCC's
+  code grows by a similar amount and gains 3 to 4%, so the copies buy little.
+- **`-O2` and `-O3`** help zlib, JPEG and SQLite and slow the FPU loop on Linux by 14 to 21%, with
+  both compilers. Turning vectorising off does not bring that loop back.
+- **`-Os`** gives up a quarter of the speed for 28% less program on Linux.
+- **The VFPU loop on Linux** pays for the stack protector that Ubuntu's GCC adds on its own. Without
+  that hardening (`-fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE`) GCC `-O1` gains 25%
+  there, about what Clang and `-O2` gain, and 3% overall. The Windows GCC adds none, and that column
+  does not move there.
+- **`-march=x86-64-v3`** is slower, not faster: 0.94 overall and 0.63 for the FPU loop with GCC. Such a
+  package would also need a CPU with AVX2.
+- **`-O0`**, what a direct Make build uses, runs at 0.35 of a package's speed. Judge a game's speed in
+  a package build.
+- **Compiler memory** for the largest unit was 396 MB with GCC 13.3 `-O1`, 652 MB with Clang 18.1 and
+  406 MB with Clang 20.1.
+
+### Repeat it
+
+The program that calls the libraries is not in the repository. Any PSP program can take its place:
+
+```bash
+make GAME_NAME=demo GAME_ELF=demo.elf GAME_BASE=0x08804000 GAME_ENTRY=<entry address> \
+  BUILD_DIR=build/demo-clang CHUNK_TARGET_BYTES=4000000 PUBLIC_SAFE=1 \
+  RUNTIME_OPT=-O2 RECOMP_OPT=-O1 CC=clang all
+SR_HLELOG=1 build/demo-clang/demo --image build/demo-clang/demo_image.bin \
+  0x08804000 <entry address> none none --sched
 ```
 
-Operator observations, not tool output: the run took 3 h 6 min of wall time while other agent
-sessions built and tested on the same machine. Host CPU load sampled once at the start was 80% and
-at the end 56%, and other sessions held other RAM-lock slots at the start, so the compile and link
-times below may carry that contention and are not clean timings.
+`SR_HLELOG=1` shows what the program prints, so a checksum it prints can be compared between two
+builds. The run ends with the number of instructions it interpreted (`EXEC_SHARE`).
 
-## Toolchains and flags
+## The results are the same
 
-| Component | Version and target |
+Every setting gave the same eight checksums in all 2,368 timed runs: 18 settings on Linux and 8 as
+Windows code. Each Linux setting interpreted the same 33 instructions per round of the eight programs,
+and everything else ran as generated code. The cosimulation corpus, built at `-O1` with the
+undefined-behaviour sanitizer of GCC 13.3 and of Clang 18.1, reported nothing.
+
+## Builds that give equal bytes
+
+Tested on one unit of 2.6 MB and on the whole program's link.
+
+| What changes | Same bytes? |
 | --- | --- |
-| Python | 3.14.8 |
-| GNU Make | 4.4.1, x86_64-w64-mingw32 |
-| GCC | 16.2.0, x86_64-w64-mingw32 |
-| Clang | 23.1.3, x86_64-w64-windows-gnu |
-| Default linker | GNU ld 2.47.20260726 |
-| lld | 23.1.3 |
+| Nothing; the same compile twice | Yes, with all four compilers |
+| Another checkout and another build folder, given as full paths | Yes, with all four compilers |
+| Nothing; the same link twice, with GNU ld or lld | Yes, on both systems |
+| Windows, without the two timestamp flags | No. Clang needs `-mno-incremental-linker-compatible` and both linkers need `--no-insert-timestamp`. The Makefile sets both. |
+| The compiler's version (GCC 13.3 or 14.2, Clang 18.1 or 20.1) | No |
+| GNU ld or lld | No |
+| `-march=native` | No, and the result depends on the CPU that compiled it, so a package could not move to another machine |
 
-Each row used `-O0`, `-fno-fast-math`, `-fno-associative-math` and
-`-ffp-contract=off`. The lld rows added `-fuse-ld=lld`. GCC-only
-`-ftrack-macro-expansion=0` was omitted from both compiler rows. The default Makefile compiler
-remains GCC.
+So Clang would not break equal builds by itself. A change of compiler, compiler version, linker or
+options breaks them once: every user's packages and cached objects are built again, and a build from
+before the change can no longer be checked byte for byte against one from after it.
 
-## Veto results
+## The correctness gates
 
-| Compiler/linker | Result | Gates passed before the failure | First failure |
-| --- | --- | --- | --- |
-| GCC/default | MEASURED_HASH_UNSTABLE (printed as MEASURED at this commit) | All ten veto gates | None; the semantic hash is `UNSTABLE` (see Measurements) |
-| GCC/lld | FAILED_VETO | production-smoke, production-smoke-gap, display-smoke, cosim-selftest, cosim-mutants | `native-core-tests`: `ld.lld: error: undefined symbol: sr_ge_vram_read_prepare` |
-| Clang/default | FAILED_VETO | production-smoke, production-smoke-gap | `display-smoke`: `src/rt/videorec.c:83:17: error: variable 's_cur' set but not used [-Werror,-Wunused-but-set-global]` |
-| Clang/lld | FAILED_VETO | production-smoke, production-smoke-gap | `display-smoke`: `src/rt/videorec.c:83:17: error: variable 's_cur' set but not used [-Werror,-Wunused-but-set-global]` |
+[`tools/compiler_compare.py`](../tools/compiler_compare.py) runs ten gates for each compiler and
+linker before it measures anything, then builds and runs a small synthetic corpus three times. It
+measures the corpus at `-O0`, the level of a direct Make build, so its times say nothing about a
+package.
 
-**GCC/lld.** The tool's own `first_error` field for this gate reads `Clay error 1`: its pattern
-matched an unrelated line of the gate output (#2633 later fixed the extractor; this snapshot
-predates that fix). The first failing
-reason below is taken from the gate output itself. The failing recipe is `profiler-selftest`
-(`mk/selftests.mk:72`), reached by `native-core-tests`. The HLE harness link that #2381 fixed now
-passes. Besides the test driver, the profiler selftest links an explicit source list (`recomp.c`,
-`sr_coro.c`, `flight_recorder.c`, `guest_interp.c`, `cpu_lle.c`, `domain_mode.c`, `stale_code.c`,
-`title_config.c`, `perf.c`) with `-Wl,--gc-sections`. GCC/default passed the same
-`native-core-tests` gate, which includes this recipe, so GNU ld linked it. lld's first 20 errors name `sr_ge_vram_read_prepare`,
-`sr_ge_vram_write_prepare`, `sr_ge_vram_write_commit`, `sr_get_ge_status`, `sr_note_mem_write`,
-`sched_current_uid`, `sr_vfpu_load`, `sr_vfpu_interp`, `sr_yield`, `sr_hle_resolve_late_import`,
-`sr_syscall`, `sr_timeslice`, `sr_sched_on` and the `sr_*_lut*` tables, then stops at lld's default
-error limit. `sr_ge_vram_read_prepare` is defined in `src/rt/ge.c`, which this recipe does not
-link. The cause is recorded here without changing the build to make lld pass.
+All ten gates pass for GCC 13.3 and for Clang 18.1, each with GNU ld 2.42 and with lld 18.1.3: the
+production and display smokes, the cosimulation and its 52 mutants, the native tests, and the VFPU,
+float-conversion, exception and stale-code tests (the same Linux machine, 2026-12-28).
 
-**Clang.** In both Clang rows the display-smoke fixture itself printed `PASS` lines (60 frames,
-`DISPLAY_SMOKE_VRAMDUMP` `present_bytes=IDENTICAL png_pixels=IDENTICAL`, the flight-recorder
-smoke), then the `-Werror` compile of `src/rt/videorec.c` inside the `display-smoke-run` recipe
-(`mk/smoke_gates.mk:93`) failed on Clang's `-Wunused-but-set-global`: `s_cur` (line 83) and
-`s_clock_deterministic` (line 718). This is a project and toolchain
-incompatibility; no compiler-specific guest-semantics workaround was added. The gates after
-display-smoke did not run for either Clang row.
+```bash
+SDL_AUDIO_DRIVER=dummy python tools/compiler_compare.py --compilers gcc --linkers default \
+  --repeats 3 --veto-jobs 4 --output build/c317-gcc-default
+```
 
-## Measurements
+The report's semantic hash covers what the programs print. Build paths, host addresses, host times
+and the counts that follow the host's clock are taken out first, and a compiler's own warnings are kept
+apart, so the hashes of two compilers can be compared.
 
-Only GCC/default passed the correctness veto, so only it has measurements. The other rows have
-none.
+## Not measured
 
-| GCC/default measurement | Minimum | Median | Maximum |
-| --- | ---: | ---: | ---: |
-| Generated-C compile wall time (s) | 20.263 | 21.427 | 23.187 |
-| Peak working set (bytes) | 53,178,368 | 56,434,688 | 63,303,680 |
-| Link wall time (s) | 11.723 | 11.885 | 12.621 |
-| Object bytes | 17,472,005 | 17,472,005 | 17,472,005 |
-| Executable bytes | 15,785,996 | 15,785,996 | 15,785,996 |
-
-**The semantic hash is `UNSTABLE`.** The three repeats of GCC/default produced three different
-hashes: `48115df0…0f7c`, `401da44f…dea0` and `071b6204…8b7b`. The tool therefore reports no
-`semantic_sha256` for the row and the comparison across all four rows is `INCOMPLETE`. The earlier
-snapshot (2026-11-07) matched across its three repeats. The tool does not
-keep the raw per-repeat output, so which normalised field differs is not yet known.
-
-At this snapshot's commit the tool still recorded such a row as `MEASURED` and exited 0. Since
-2026-11-20 (audit finding F-cb9cb21f) a row whose semantic hash changes between repeats is
-`MEASURED_HASH_UNSTABLE`, and the run exits 1 for it, and also when stable rows' hashes are
-`DIFFERENT` across toolchains: output that changes between runs or between compilers is a
-correctness signal, not a clean row. The veto table above gives the GCC/default row the status
-the current tool gives these measurements.
-
-All nine GCC/default runtime workloads passed. Elapsed times are above the earlier snapshot's; the
-machine load noted above may account for it, and they are not comparable with it (different
-commit, larger executable). The `SR_PERF` summary paths for the six workloads that write one are in
-`build/c317-r3/compiler_compare.json`; the three platform-ladder rows are timed only. The
-generated `perf.json` files are local build artifacts and are not committed. No cross-compiler runtime comparison is available because neither
-Clang row passed the veto.
-
-| Runtime workload | Status | Elapsed wall time (s) |
-| --- | --- | ---: |
-| production-smoke-gap | PASS | 360.028 |
-| cosim | PASS | 67.656 |
-| psmf-media | PASS | 126.055 |
-| audio | PASS | 16.792 |
-| audio-resampler | PASS | 14.479 |
-| atrac3p | PASS | 16.805 |
-| platform-ladder-gap | PASS | 178.338 |
-| platform-ladder-sched | PASS | 183.477 |
-| platform-ladder-fs | PASS | 157.353 |
-
-The three platform-ladder workloads use fixed trees under `build/platform-ladder` and do not
-honor the row's `BUILD_ROOT`. `run_perf_benchmarks.py` runs all workload rows sequentially, so
-these fixed trees are shared across toolchain rows but are not built concurrently. Make does not
-track `LDFLAGS`, so a later row's platform-ladder timings may come from an earlier row's binaries;
-they are not per-toolchain evidence until those trees are isolated. (This paragraph is unchanged
-from the earlier snapshot and was not re-verified in this run.)
-
-## What remains for #317
-
-1. GCC/default: the harness now names the field that differs between repeats (#2633). Work out why
-   it differs and whether it can be normalised or fixed at its source. Until the hash is stable no
-   cross-toolchain semantic comparison is possible.
-2. GCC/lld: `profiler-selftest` links under lld since #2633; re-run to reach the gates after
-   `native-core-tests`. The extractor's `first_error` no longer reads `Clay error 1` (fixed by
-   #2633).
-3. Clang: #2633 removed the unused `s_cur` and made `s_clock_deterministic` read; re-run to reach
-   the later gates.
-4. Repeat on a quiet machine for clean compile and link times.
-
-This table does not establish a compiler winner or behavior equivalence. A default-toolchain change
-still needs repeatable results for both compilers and linkers, plus the runtime and residency
-evidence requested by #317. AOT/interpreter residency, sanitizer comparison, hosted CI,
-private-title acceptance and hardware acceptance are `NOT_RUN`.
+- Real Windows. The Windows numbers are Windows code under Wine; the build times there are only
+  ratios. The run of 2026-11-11 on Windows 11 is no longer listed here: its compile times differed by
+  14% between repeats, on a machine that did other work.
+- A private game with Clang. #1730's game measurements are GCC only.
+- arm64, where Android builds use the NDK's Clang already.
+- Link-time and profile-guided optimization. #317 leaves them out until a plain comparison exists.
