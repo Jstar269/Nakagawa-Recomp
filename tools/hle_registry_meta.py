@@ -2589,8 +2589,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): 17 to 4111 samples answer 0, others 0x80260006, an unreserved channel 0x80260008, and an unreserved one with a bad length 0x80260006",
             "PSPAutotests tests/audio/output2/changelength.expected (e37443a6, recorded on a PSP): the change while a block plays and the rest it leaves",
             "tests/native/hle_thread_selftest.c:test_audio_output2_change_length",
+            "tests/native/hle_thread_selftest.c:test_audio_length_with_sound_queued",
         ],
-        "limitation": "the recorded range and codes are reproduced, a bad length on an unreserved channel among them; the rest after a change while a block plays is not pinned",
+        "limitation": "the recorded range, refusals and rest count after a length change agree. Counting two outstanding blocks at the new length is inferred",
     },
     "h_SasInit": {
         "status": "partial",
@@ -2610,7 +2611,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/audio/sascore/noise.expected (e37443a6, recorded on a PSP): -1 answers 0x80420011, 0 and up 0, voices -1 and 32 0x80420010",
             "tests/native/hle_thread_selftest.c:test_sas_state_contracts",
         ],
-        "limitation": "the noise changes when a PSP's does at all 64 clock values, and is a PSP's sample for sample at the ten PSP-SAS-008 records; a noise voice beside another and one keyed on again agree with sas-voice (PSP-SAS-012)",
+        "limitation": "PSP-SAS-008 checks statistics for ten clocks and sample runs for five. Change timing agrees at all 64 clocks (PSP-SAS-010). Two voices and a repeated key-on agree with PSP-SAS-012",
     },
     "h_SasSetKeyOff": {
         "status": "partial",
@@ -3282,7 +3283,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # accepted and refused reserve shapes listed in docs/HARDWARE_ORACLE.md.
     "h_AudioSRCChReserve": {
         "status": "partial",
-        "limitation": "PSP-HLE-AUDIO-SRC-001 measured the slot checks, sample counts 0, 65 and 4096, 48000 Hz and channel counts 1 and 4. PSPAutotests tests/audio/output2/reserve.expected and frequency.expected (49ed32cd, corroboration only) show 17..4111 samples ignoring bit 31, nine rates from 8000 to 48000 Hz, 0 as 44100 Hz and 0x8026000a for other rates. This runtime still rejects counts with bit 31 set and uses the four-channel error for channel counts other than 1 and 2 (#5800).",
+        "limitation": "PSP-HLE-AUDIO-SRC-001 measured slot checks, counts 0, 65 and 4096, 48000 Hz and formats 1 and 4. PSPAutotests tests/audio/output2/{reserve,frequency}.expected (59f23c04) shows 17..4111 ignoring bit 31, nine rates, 0 as 44100 Hz, 0x8026000a for bad rates and 0x80000104 for invalid formats except 4. Error precedence is unmeasured (#5800)",
     },
     "h_AudioSRCChRelease": {
         "status": "partial",
@@ -3353,7 +3354,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cells: audio-out2-query-before, audio-out2-query-after",
         ],
-        "limitation": "the cells query rest samples on one valid 1024-sample Output2 reservation before and after one blocking output; it answers on an SRC or Vaudio reservation too, and returns 0x80260008 with nothing reserved, as PSPAutotests tests/audio/output2/rest.expected and tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) record (#5652); other queue states are unmeasured, and a console counts whole blocks of the current length where this counts the queue (#341)",
+        "limitation": "the 1024-sample Output2 queries agree. PSPAutotests tests/audio/output2/{rest,changelength}.expected and tests/audio/blocking/vaudio.expected (59f23c04) cover SRC and Vaudio queries, 0x80260008 without a reservation and one block at the new length. Counts for multiple blocks are inferred (#341)",
     },
     "h_AudioOutput2Blocking": {
         "status": "partial",
@@ -3381,7 +3382,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cell: audio-out2-reserve",
         ],
-        "limitation": "audio-out2-reserve measures a valid 1024-sample reservation; duplicate Output2 reservation behavior and invalid size bounds are unmeasured (#341)",
+        "limitation": "audio-out2-reserve measures a valid 1024-sample reservation. PSPAutotests tests/audio/output2/reserve.expected (59f23c04) records the duplicate refusal and 17..4111 samples ignoring bit 31. Error precedence is unmeasured (#341)",
     },
     "h_AudioOutputBlocking": {
         "status": "partial",

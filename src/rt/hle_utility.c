@@ -210,6 +210,16 @@ static uint32_t utility_module_load(const char *api, uint32_t module, int av_api
     return 0;
 }
 
+static void reset_atrac_slots(void) {
+    for (unsigned i = 0; i < sizeof(s_atrac) / sizeof(s_atrac[0]); i++) {
+        atrac_release_decoder(&s_atrac[i]);
+        atrac_stream_window_free(&s_atrac[i]);
+        memset(&s_atrac[i], 0, sizeof(s_atrac[i]));
+    }
+    s_atrac_caps_configured = 0;
+    memset(s_atrac_slot_codec, 0, sizeof(s_atrac_slot_codec));
+}
+
 static uint32_t utility_module_unload(const char *api, uint32_t module, int av_api) {
     int index = utility_module_index(module);
     if (index < 0)
@@ -219,6 +229,9 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
     if ((module == UTILITY_NET_COMMON || module == UTILITY_NET_INET) && hle_net_inet_initialized())
         return hle_unmodelled_stop(api, "while sceNetInet is initialized (UNMEASURED teardown order)");
     s_utility_module_loaded[index] = 0u;
+    /* Inferred: a reloaded library starts empty. The user partition survives. */
+    if (module == PSP_AV_MODULE_ATRAC3PLUS) reset_atrac_slots();
+    if (module == PSP_AV_MODULE_SASCORE) hle_sas_guest_reset();
     hle_net_module_unloaded(module);
     fprintf(stderr, "%s: recognized %s (utility module state unloaded)\n", api,
             s_utility_modules[index].name);
@@ -1881,13 +1894,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
         psmf_player_release(&s_psmf_players[i]);
     }
     (void)mpeg_finish();
-    for (unsigned i = 0; i < sizeof(s_atrac) / sizeof(s_atrac[0]); i++) {
-        atrac_release_decoder(&s_atrac[i]);
-        atrac_stream_window_free(&s_atrac[i]);
-        memset(&s_atrac[i], 0, sizeof(s_atrac[i]));
-    }
-    s_atrac_caps_configured = 0;
-    memset(s_atrac_slot_codec, 0, sizeof(s_atrac_slot_codec));
+    reset_atrac_slots();
     hle_atrac_context_reset();        /* the ATRAC context table's block went with the partition */
     hle_audio_guest_reset();
     hle_mp3_guest_reset();            /* sceMp3 handles, their decoders and the resource flag */

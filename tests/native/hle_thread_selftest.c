@@ -29576,6 +29576,8 @@ static void test_audio_output_is_free_after_its_waiting_thread_ends(void) {
  * MUTANT: clear the waiter whoever holds it in audio_block_until_one_period -- the old owner's
  *   return frees the channel while the new owner waits. */
 enum { AUDIO_REOWN_MAIN = 0x089904c0u, AUDIO_REOWN_OLD = 0x08990500u, AUDIO_REOWN_NEW = 0x08990540u };
+extern uint32_t sr_hle_test_audio_late_frames(int reset);
+extern void sr_hle_test_audio_wait_was_late(uint64_t us);
 static uint32_t s_audio_reown_first, s_audio_reown_third, s_audio_reown_last;
 static unsigned s_audio_reown_first_pushes;
 static int s_audio_reown_parked, s_audio_reown_old_back, s_audio_reown_new_back, s_audio_reown_overlap;
@@ -29615,7 +29617,11 @@ static void audio_reown_main_fn(CpuState *cpu) {
     const uint32_t new_owner = sched_create_thread(AUDIO_REOWN_NEW, priority, 0x2000u);
     expect(new_owner != 0u && sched_start_thread(new_owner, 0u, 0u) == 0u, "vaudio reown: the new owner starts");
     sched_delay_current(1000u);
+    const uint32_t margin = sr_hle_test_audio_late_frames(1);
+    sr_hle_test_audio_wait_was_late(40000u);   /* the old owner wakes first */
     sched_delay_current(100000u);
+    expect(sr_hle_test_audio_late_frames(0) == margin, "vaudio reown: a displaced wake cannot grow the margin");
+    (void)sr_hle_test_audio_late_frames(1);
     s_audio_reown_overlap = s_audio_reown_old_back && !s_audio_reown_new_back;
     s_audio_queue_result = 0;
     s_audio_reown_third = audio_dispatch(&call, NID_SCE_VAUDIO_OUTPUT_BLOCKING, 0x8000u, AUDIO_CONTEND_BUF, 0u);
@@ -30420,6 +30426,21 @@ static void test_audio_output2_reserve_codes(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 4111u, 0u, 0u) == 0u &&
                audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
            "Output2Reserve accepts 4111 samples");
+    /* PSPAutotests audio/output2/reserve.expected (59f23c04), including bit 31. */
+    static const uint32_t formats[] = {0u, 3u, 5u, 8u, 0xffffffffu, 0x80000002u};
+    for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 64u, 44100u, formats[i]) == 0x80000104u,
+               "SRC rejects the recorded invalid formats with the size error");
+    for (int src = 0; src <= 1; src++) {
+        const uint32_t reserve = src ? NID_SCE_AUDIO_SRC_CH_RESERVE : NID_SCE_AUDIO_OUTPUT2_RESERVE;
+        const uint32_t release = src ? NID_SCE_AUDIO_SRC_CH_RELEASE : NID_SCE_AUDIO_OUTPUT2_RELEASE;
+        expect(audio_dispatch(&cpu, reserve, 0x80000010u, 44100u, 2u) == 0x80000104u &&
+                   audio_dispatch(&cpu, reserve, 0x4000100fu, 44100u, 2u) == 0x80000104u,
+               "only bit 31 is ignored and 16 is still too short");
+        expect(audio_dispatch(&cpu, reserve, 0x80000011u, 44100u, 2u) == 0u &&
+                   audio_dispatch(&cpu, release, 0u, 0u, 0u) == 0u,
+               src ? "SRC accepts 17 with bit 31 set" : "Output2 accepts 17 with bit 31 set");
+    }
 }
 
 /* sceAudioOutput2ChangeLength (HLE test-gap audit 2026-11-30). PSPAutotests
@@ -31650,8 +31671,6 @@ static void test_audio_output_returns_with_one_block_left(void) {
  * MUTANT: the margin has no upper bound -- a 600 ms halt makes it 600 ms.
  * MUTANT: s_audio_second_block is never set -- 2048 frames lose sound at each wake 60 ms late.
  * MUTANT: s_audio_owed stays 0 -- each gap is up to a block longer. */
-extern uint32_t sr_hle_test_audio_late_frames(int reset);
-extern void sr_hle_test_audio_wait_was_late(uint64_t us);
 static uint32_t s_reserve_late_us;
 static void audio_reserve_wait(uint32_t us) {
     audio_sim_advance(us);
@@ -31667,6 +31686,61 @@ static void audio_reserve_tenth_wait(uint32_t us) {
 /* The frames the device has played without a sound of the guest's: silence and short pulls. */
 static long audio_reserve_gap(const AudioSimRun *r) {
     return (long)r->pulls * s_audio_sim_pull - ((long)r->pushed_frames - s_audio_sim_q[0]);
+}
+
+/* PSPAutotests audio/output2/{changelength,rest}.expected and audio/blocking/contend.expected
+ * (59f23c04). Two buffers during a wait are inferred to count twice. */
+static void audio_change_during_wait(uint32_t us) {
+    CpuState cpu;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, 64u, 0u, 0u) == 0u &&
+               audio_sim_rest() == 128u, "Output2 counts both buffers at the new length");
+    audio_sim_advance(us / 2u);
+    expect(audio_sim_rest() == 128u, "the partly played buffer still counts");
+    audio_sim_advance(us - us / 2u);
+}
+
+static void test_audio_length_with_sound_queued(void) {
+    CpuState cpu;
+    AudioSimRun r;
+    audio_sim_begin(AUDIO_SIM_OUTPUT2, 4096u, 1024, -1, 0u, &r);
+    audio_sim_outputs(1u, &r);
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, 64u, 0u, 0u) == 0u &&
+               audio_sim_rest() == 64u && s_audio_sim_q[8] == 4096, "Output2 changes the count without playing sound");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, 2048u, 0u, 0u) == 0u, "queue a shorter block");
+    s_audio_sim_frames = 2048u;
+    sr_hle_test_audio_wait_hook(audio_change_during_wait);
+    audio_sim_outputs(1u, &r);
+    expect(audio_sim_rest() == 64u && s_audio_sim_q[8] == 2048, "one Output2 buffer remains after the wait");
+    audio_sim_end();
+
+    audio_sim_begin(AUDIO_SIM_REGULAR, 4096u, 1024, -1, 0u, &r);
+    audio_sim_outputs(1u, &r);
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SET_DATA_LEN, 0u, 1024u, 0u) == 0u && audio_sim_rest() == 4032u,
+           "PSP-HLE-AUDIO-CHAN-001 keeps the submitted block's rest length");
+    s_ff_speed = SCHED_FAST_FORWARD_SPEED;
+    s_ff_epoch++;
+    expect(audio_sim_rest() == 4032u, "fast forward starts with the same rest length");
+    s_ff_speed = 1u;
+    audio_sim_end();
+}
+
+static void test_audio_reset_after_late_wake(void) {
+    AudioSimRun r, fresh;
+    const uint32_t start = sr_hle_test_audio_late_frames(1);
+    audio_sim_begin(AUDIO_SIM_REGULAR, 256u, 441, -1, 40000u, &r);
+    s_reserve_late_us = 40000u;
+    sr_hle_test_audio_wait_hook(audio_reserve_wait);
+    audio_sim_outputs(2u, &r);
+    sr_hle_loadexec_reset_guest_state();
+    expect(sr_hle_test_audio_late_frames(0) == 3u * start, "LoadExec keeps the learned device margin");
+    audio_sim_begin(AUDIO_SIM_REGULAR, 256u, 441, -1, 0u, &r);
+    audio_sim_outputs(2u, &r);
+    audio_sim_begin(AUDIO_SIM_REGULAR, 256u, 441, -1, 0u, &fresh);
+    audio_sim_outputs(2u, &fresh);
+    expect(r.at_once == 1u && r.silence_frames == fresh.silence_frames && r.wait_us == fresh.wait_us,
+           "LoadExec leaves no hitch for the next program");
+    audio_sim_end();
+    (void)sr_hle_test_audio_late_frames(1);
 }
 
 static void test_audio_reserve_grows_with_a_late_wake(void) {
@@ -62920,6 +62994,22 @@ static void test_atrac_second_buffer_5686(void) {
                MEM_R32(info + 0x3cu) == 0u && MEM_R32(info + 0x44u) == 0u,
            "#5686: an accepted second buffer is written to the context, and a null one clears it");
     tk_close(id);
+    /* PSP-AT3-004 s-loop. Inferred: a replacement track needs its own second buffer. */
+    const uint32_t ring = TD1096_HEADER + 68u + 8u * TD_MONO_FRAME;
+    (void)tk_add_loop(tk_build_at3(1024u, 22000u), TD1096_HEADER - 8u, 5120u, 20479u);
+    id = tk_open(ring);
+    expect(id == 2u && tk_call(TK_SECOND_SET, id, SECOND, 0x1000u, 0u) == 0u &&
+               tk_call(NID_SCE_ATRAC_SET_DATA, id, SECOND, ring, 0u) != 0u &&
+               sr_hle_test_atrac_second_buffer(id, &at, &bytes) && at == SECOND && bytes == 0x1000u,
+           "a refused track leaves the second buffer alone");
+    expect(tk_call(NID_SCE_ATRAC_SET_DATA, id, TK_FILE, ring, 0u) == 0u &&
+               tk_call(TK_SET_LOOP, id, 1u, 0u, 0u) == 0u, "replace a looping stream on the same ID");
+    expect(td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0x80630012u &&
+               MEM_R32(TK_OUT) == 0xdeadbeefu && MEM_R32(TK_OUT + 4u) == 0xdeadbeefu &&
+               MEM_R32(TK_OUT + 8u) == 0xdeadbeefu &&
+               sr_hle_test_atrac_second_buffer(id, &at, &bytes) && !at && !bytes,
+           "the replacement cannot borrow the previous stream's second buffer");
+    tk_close(id);
     id = tk_call(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3PLUS, 0u, 0u, 0u);
     expect(id < 8u && tk_call(NEEDED, id, 0u, 0u, 0u) == NO_TRACK &&
                tk_call(TK_SECOND_INFO, id, TK_OUT, TK_OUT + 4u, 0u) == NO_TRACK &&
@@ -63813,6 +63903,14 @@ static void test_atrac_riff_size_too_small_5930(void) {
     reset_fixture();
     sr_hle_init();
     sr_hle_test_atrac_caps_reset();
+    /* PSPAutotests audio/atrac/headerfields.cpp and .expected (59f23c04). */
+    const uint32_t whole = tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES);
+    td24c_wr32(TK_FILE + 4u, 1u);
+    const uint32_t short_id = tk_open(whole);
+    expect(short_id == 2u, "RIFF size 1 is accepted with the complete ATRAC3 file");
+    tk_close(short_id);
+    td24c_wr32(TK_FILE + 4u, 0xffffffffu);
+    expect(tk_open(whole) == 0x80630006u, "an overflowing RIFF extent is still refused");
     for (unsigned d = 0; d < sizeof(delays) / sizeof(delays[0]); d++) {
         const uint32_t samples = TK_AT3_FRAMES * 1024u - delays[d] - 69u;
         char what[160];
@@ -66560,6 +66658,39 @@ static void test_sas_end_flags_refresh_per_cycle(void) {
  * is still refused with the address error after an init. */
 #define NID_SAS_GET_GRAIN      0xbd11b7c2u
 #define NID_SAS_GET_OUTPUTMODE 0xe175ef66u
+/* Inferred: a sound library loaded anew starts empty. No PSP unload trace. */
+static void test_sound_module_reload(void) {
+    extern int sr_hle_test_sas_voice_on(uint32_t voice);
+    const uint32_t load = NID_SCE_UTILITY_LOAD_AV_MODULE, unload = NID_SCE_UTILITY_UNLOAD_AV_MODULE;
+    const uint32_t core = 0x08030000u;
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_loadexec_reset_guest_state();
+    expect(utility_module_call(&cpu, load, 0u) == 0u && utility_module_call(&cpu, load, 2u) == 0u &&
+               tk_call(NID_SCE_ATRAC_REINIT, 0u, 0u, 0u, 0u) == 0u &&
+               utility_module_call(&cpu, unload, 2u) == 0u && utility_module_call(&cpu, load, 2u) == 0u,
+           "reload ATRAC after disabling every slot");
+    const uint32_t id = tk_call(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+    expect(id == 2u, "reloaded ATRAC has its default slots");
+    tk_close(id);
+    expect(utility_module_call(&cpu, load, 1u) == 0u, "load SAS");
+    sas_test_init(&cpu, core, 0u);
+    expect(tk_call(NID_SAS_SET_NOISE, core, 2u, 61u, 0u) == 0u &&
+               tk_call(NID_SAS_SET_KEY_ON, core, 2u, 0u, 0u) == 0u && sr_hle_test_sas_voice_on(2u),
+           "SAS has a live voice before unload");
+    expect(utility_module_call(&cpu, unload, 1u) == 0u && utility_module_call(&cpu, load, 1u) == 0u &&
+               tk_call(NID_SAS_GET_GRAIN, core, 0u, 0u, 0u) == 0x80420100u, "reloaded SAS needs initialization");
+    /* Inspect before SasInit clears the voices a second time. */
+    expect(!sr_hle_test_sas_voice_on(2u), "guest reset clears the live SAS voice");
+    sas_test_init(&cpu, core, 0u);
+    expect(tk_call(NID_SAS_SET_NOISE, core, 2u, 61u, 0u) == 0u &&
+               tk_call(NID_SAS_SET_KEY_ON, core, 2u, 0u, 0u) == 0u && sr_hle_test_sas_voice_on(2u),
+           "SAS has a live voice before LoadExec");
+    sr_hle_loadexec_reset_guest_state();
+    expect(!sr_hle_test_sas_voice_on(2u), "LoadExec clears the voice before the next SasInit");
+}
+
 /* SAS envelopes (#1296). __sceSasSetSimpleADSR packs rates, curves and the sustain level into
  * two 16-bit words, and __sceSasSetADSRmode picks each phase's curve. The handler stored the
  * low 16 bits of the words as raw per-sample steps and the envelope ignored every curve, so a
@@ -68653,8 +68784,7 @@ static void test_sas_off_psp_sas_007_cells(void) {
 /* The regular channel's three setters against a PSP's (#6094): the records of audio-chan (run_audio_chan in
  * tests/fixtures/psp_oracle/probe.c), PSP-HLE-AUDIO-CHAN-001, PSP-measured on 2026-12-26 (UTC) on one PSP-3000 in
  * the game context. In "busy" a block of 4096 frames plays and no thread waits: a new format is refused with
- * 0x80260002, and so is a second output, while a new length and a new volume are taken. Its rest lengths are not
- * compared here (#6095).
+ * 0x80260002, and so is a second output, while a new length and a new volume are taken. Only elapsed time is skipped.
  *
  * MUTANT: h_AudioChangeChannelConfig asks only whether a thread waits -- the busy row's format calls answer 0. */
 static uint32_t s_small_wrong;
@@ -68710,15 +68840,19 @@ static void test_audio_chan_psp_hle_audio_chan_001(void) {
     small_check("audio-chan-len", w, len_row, 0u);
 
     small_fill(w);
+    s_audio_sim_pull = 1024;
     w[0] = ACH(OUTPUT, ch, 0x8000u, SILENCE);
-    s_audio_queue_result = 4096;   /* the block plays */
+    w[1] = ACH(REST, ch, 0u, 0u);
     w[2] = ACH(CONFIG, ch, 0x10u, 0u); w[3] = ACH(VOLUME, ch, 0x8000u, 0x8000u); w[4] = ACH(LEN, ch, 1024u, 0u);
+    w[5] = ACH(REST, ch, 0u, 0u);
     w[6] = ACH(OUTPUT, ch, 0x8000u, SILENCE);
+    w[7] = ACH(REST, ch, 0u, 0u);
     w[8] = ACH(CONFIG, ch, 0u, 0u); w[9] = ACH(VOLUME, ch, 0x8000u, 0x8000u); w[10] = ACH(LEN, ch, 4096u, 0u);
     w[11] = ACH(OUTPUT, ch, 0x8000u, SILENCE);
-    s_audio_queue_result = 0;
+    w[12] = ACH(REST, ch, 0u, 0u);
+    s_audio_sim_q[ch] = 0;
     w[14] = ACH(REST, ch, 0u, 0u);
-    small_check("audio-chan-busy", w, busy_row, 1u << 1 | 1u << 5 | 1u << 7 | 1u << 12 | 1u << 13);
+    small_check("audio-chan-busy", w, busy_row, 1u << 13);
     int format = -1;
     expect(sr_hle_test_audio_state(ch, NULL, NULL, &format) && format == 0 && ACH(CONFIG, ch, 0x10u, 0u) == 0u &&
                ACH(CONFIG, ch, 0u, 0u) == 0u,
@@ -68896,7 +69030,7 @@ static void test_sas_noise_psp_sas_008(void) {
             for (int l = 0; l < LEVELS; l++)
                 for (int n = 0; n < levels[r].levels[l].length; n++) ok = ok && (uint16_t)psp[at++] == levels[r].levels[l].level;
         }
-        snprintf(what, sizeof(what), "PSP-SAS-008 sas-rest-noise-%02u: the noise is a PSP's, sample for sample", (unsigned)value);
+        snprintf(what, sizeof(what), "PSP-SAS-008 sas-rest-noise-%02u: recorded statistics and sample runs agree", (unsigned)value);
         expect(ok, what);
     }
     /* A second key-on starts the noise from its beginning, after the fade of the old one (PSP-SAS-012 has it too).
@@ -102761,6 +102895,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_host_hold_is_off_under_the_deterministic_clock();
     test_audio_output_returns_with_one_block_left();
     test_audio_reserve_grows_with_a_late_wake();
+    test_audio_length_with_sound_queued();
+    test_audio_reset_after_late_wake();
     test_audio_host_hold_stays_out_of_fast_forward();
     test_audio_host_hold_is_in_the_psmf_lead();
     test_audio_output_telemetry_counts_guest_frames();
@@ -103098,6 +103234,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_set_volume_accepts_negative();
     test_sas_voice_volume_defaults();
     test_sas_noise_restarts_on_guest_reset();
+    test_sound_module_reload();
     test_sas_core_with_mix_scales_caller_pcm();
     test_sas_core_with_mix_reports_each_refusal_once();
     test_sas_reverb_first_active_request();

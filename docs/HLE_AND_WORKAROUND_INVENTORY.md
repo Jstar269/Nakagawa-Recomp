@@ -346,10 +346,11 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-out2-output-blocking
 - **`h_AudioOutput2ChangeLength`** (`sceAudio`): `sceAudioOutput2ChangeLength` (0x63f2889c)
-  - Limitation: the recorded range and codes are reproduced, a bad length on an unreserved channel among them; the rest after a change while a block plays is not pinned
+  - Limitation: the recorded range, refusals and rest count after a length change agree. Counting two outstanding blocks at the new length is inferred
   - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): 17 to 4111 samples answer 0, others 0x80260006, an unreserved channel 0x80260008, and an unreserved one with a bad length 0x80260006
   - Evidence: PSPAutotests tests/audio/output2/changelength.expected (e37443a6, recorded on a PSP): the change while a block plays and the rest it leaves
   - Evidence: tests/native/hle_thread_selftest.c:test_audio_output2_change_length
+  - Evidence: tests/native/hle_thread_selftest.c:test_audio_length_with_sound_queued
 - **`h_AudioOutput2Release`** (`sceAudio`): `sceAudioOutput2Release` (0x43196845)
   - Limitation: audio-out2-release measures success after the queue drains; the documented #311 cell measures 0x80268002 while samples remain queued and preserves the reservation; releasing when not reserved is not measured (#341)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
@@ -357,12 +358,12 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: PSP-AUDIO-001 cell: audio-out2-release
   - Evidence: docs/HARDWARE_ORACLE.md
 - **`h_AudioOutput2Reserve`** (`sceAudio`): `sceAudioOutput2Reserve` (0x01562ba3)
-  - Limitation: audio-out2-reserve measures a valid 1024-sample reservation; duplicate Output2 reservation behavior and invalid size bounds are unmeasured (#341)
+  - Limitation: audio-out2-reserve measures a valid 1024-sample reservation. PSPAutotests tests/audio/output2/reserve.expected (59f23c04) records the duplicate refusal and 17..4111 samples ignoring bit 31. Error precedence is unmeasured (#341)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-out2-reserve
 - **`h_AudioOutput2Rest`** (`sceAudio`): `sceAudioOutput2GetRestSample` (0x647cef33)
-  - Limitation: the cells query rest samples on one valid 1024-sample Output2 reservation before and after one blocking output; it answers on an SRC or Vaudio reservation too, and returns 0x80260008 with nothing reserved, as PSPAutotests tests/audio/output2/rest.expected and tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) record (#5652); other queue states are unmeasured, and a console counts whole blocks of the current length where this counts the queue (#341)
+  - Limitation: the 1024-sample Output2 queries agree. PSPAutotests tests/audio/output2/{rest,changelength}.expected and tests/audio/blocking/vaudio.expected (59f23c04) cover SRC and Vaudio queries, 0x80260008 without a reservation and one block at the new length. Counts for multiple blocks are inferred (#341)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cells: audio-out2-query-before, audio-out2-query-after
@@ -390,7 +391,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 - **`h_AudioSRCChRelease`** (`sceAudio`): `sceAudioSRCChRelease` (0x5c37c0ae)
   - Limitation: PSP-HLE-AUDIO-SRC-001 measured 0 after output and 0x80260008 without a reservation. It did not check the queue. With samples queued, release returns 0x80268002 and keeps the slot (PSPAutotests tests/audio/output2/release.expected, 49ed32cd, corroboration only, #5799). Refusing another API's reservation is unmeasured.
 - **`h_AudioSRCChReserve`** (`sceAudio`): `sceAudioSRCChReserve` (0x38553111)
-  - Limitation: PSP-HLE-AUDIO-SRC-001 measured the slot checks, sample counts 0, 65 and 4096, 48000 Hz and channel counts 1 and 4. PSPAutotests tests/audio/output2/reserve.expected and frequency.expected (49ed32cd, corroboration only) show 17..4111 samples ignoring bit 31, nine rates from 8000 to 48000 Hz, 0 as 44100 Hz and 0x8026000a for other rates. This runtime still rejects counts with bit 31 set and uses the four-channel error for channel counts other than 1 and 2 (#5800).
+  - Limitation: PSP-HLE-AUDIO-SRC-001 measured slot checks, counts 0, 65 and 4096, 48000 Hz and formats 1 and 4. PSPAutotests tests/audio/output2/{reserve,frequency}.expected (59f23c04) shows 17..4111 ignoring bit 31, nine rates, 0 as 44100 Hz, 0x8026000a for bad rates and 0x80000104 for invalid formats except 4. Error precedence is unmeasured (#5800)
 - **`h_AudioSRCOutputBlocking`** (`sceAudio`): `sceAudioSRCOutputBlocking` (0xe0727056)
   - Limitation: PSP-HLE-AUDIO-SRC-001 measured 0x80260008 without a reservation and the sample count for a played block. A NULL buffer drains the queue and returns 0 (PSPAutotests tests/audio/sceaudio/output.expected, 49ed32cd, corroboration only, #5800). The volume bound 0xFFFFF (PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the unreadable buffer result are unmeasured. Other rates use a band-limited converter to the 44100 Hz mixer (#339).
 - **`h_AudioSetChannelDataLen`** (`sceAudio`): `sceAudioSetChannelDataLen` (0xcb2e439e)
@@ -2960,7 +2961,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/audio/sascore/keyon.expected (59f23c04)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_key_on_refused_while_the_key_is_down
 - **`h_SasSetNoise`** (`sceSas`): `__sceSasSetNoise` (0xb7660a23)
-  - Limitation: the noise changes when a PSP's does at all 64 clock values, and is a PSP's sample for sample at the ten PSP-SAS-008 records; a noise voice beside another and one keyed on again agree with sas-voice (PSP-SAS-012)
+  - Limitation: PSP-SAS-008 checks statistics for ten clocks and sample runs for five. Change timing agrees at all 64 clocks (PSP-SAS-010). Two voices and a repeated key-on agree with PSP-SAS-012
   - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-008
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_noise_psp_sas_008
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_noise_all_64_clocks

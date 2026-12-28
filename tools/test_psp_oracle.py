@@ -5208,6 +5208,17 @@ class PspDmacProbeTests(unittest.TestCase):
         self.assertIn("Runtime boundary (`PSP-CACHE-001`)", doc)
         self.assertIn("coherent", doc[doc.index("Runtime boundary (`PSP-CACHE-001`)"):][:600])
 
+    def test_sas_mixer_capture_register(self) -> None:
+        doc = (self.root / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
+        entries = {row["id"]: row for row in self._oracle_manifest()["tests"]}
+        for test_id, boot in (("PSP-SAS-009", 428), ("PSP-SAS-010", 430), ("PSP-SAS-012", 432)):
+            entry = entries[test_id]
+            self.assertEqual(entry["hardware_evidence"], "MEASURED")
+            self.assertIn(f"boot {boot},", entry["measurement_note"])
+            row = next(line for line in doc.splitlines() if f"| `{test_id}` | `MEASURED`" in line)
+            self.assertIn(f"boot {boot},", row)
+        self.assertNotIn("The runtime plays no effect yet", doc)
+
     def test_manifest_hardware_evidence_uses_closed_vocabulary(self) -> None:
         manifest = self._oracle_manifest()
         vocabulary = {"NOT_RUN", "CAPTURED", "MEASURED"}

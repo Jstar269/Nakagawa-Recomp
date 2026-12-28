@@ -269,12 +269,12 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t cap
 
     uint32_t riff_end;
     uint32_t riff_size = MEM_R32(buf + 4u);
-    if (!sr_size_add_ok(8u, riff_size, &riff_end) || riff_end < 44u)
+    if (!sr_size_add_ok(8u, riff_size, &riff_end))
         return 0;
     /* sceAtracSetData may receive only the currently filled prefix of a streamed
      * track.  The RIFF extent describes the eventual file, not necessarily this
      * call's buffer, so scan only the checked bytes that are available now. */
-    uint32_t scan_end = size < riff_end ? size : riff_end;
+    uint32_t scan_end = size;
     if (scan_end > ATRAC_RIFF_SCAN_MAX) scan_end = ATRAC_RIFF_SCAN_MAX;
 
     uint32_t fileSize = riff_end;
@@ -403,7 +403,7 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t cap
      *
      * The data chunk's own size counts, not what the RIFF or the buffer holds: headerfields and
      * c0mono.expected accept an ATRAC3 track that claims more data than its file has, and one whose
-     * RIFF size says 1.  (A RIFF size below the header is still refused above.)
+     * RIFF size says 1.
      *
      * Not recorded, so the fit check skips them: 4-byte ATRAC3+ and 12-byte fact chunks.  A partial last
      * frame counts as a frame, INFERRED: a 52964-byte track (173.97 frames of 304 bytes) was accepted at
@@ -429,6 +429,8 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t cap
      * data chunk one frame too large settles that.  A piece that ends before the RIFF does keeps the RIFF
      * size. */
     const uint64_t dataEnd = (uint64_t)dataByteOffset + dataChunkSize;
+    /* Recover a header outside the declared RIFF only with the complete data chunk. */
+    if (dataByteOffset > riff_end && dataEnd > size) return 0;
     if (size > fileSize && dataEnd > fileSize) fileSize = dataEnd < size ? (uint32_t)dataEnd : size;
     /* A buffer that holds neither the whole file nor three of its frames is refused with 0x80630011.  MEASURED
      * for ATRAC3 through sceAtracSetData (PSP-AT3-004, 304-byte frames): the header and 0, 303, 304 or 608 bytes
@@ -656,6 +658,8 @@ static int atrac_set_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t bufSi
         a->streamWindowQueued = oldStreamWindowQueued;
         return 0;
     }
+    a->secondBuf = 0u;
+    a->secondBufSize = 0u;
     (void)atrac_reset_decoder(a);
     a->decodeFailureReported = 0;
     a->sasToken = 0;

@@ -42,6 +42,8 @@ extern void sr_audio_push_wide(int ch, const int16_t *lr, const int32_t *wide, i
 #define AUDIO_OUTPUT2_CHANNEL 8u
 static int s_audio_ch[9], s_audio_fmt[9];   /* regular fmt: 0=stereo, 0x10=mono */
 static uint32_t s_audio_len[9];
+static uint32_t s_pushed_period[9];   /* mixer frames in the last submission */
+static uint32_t s_output2_previous_period;
 static uint32_t s_audio_volL[8], s_audio_volR[8];   /* a regular channel's volumes; 0 when reserved */
 /* sceAudioSRC* shares slot 8 with Output2: the PSP-3000 refused either API's reserve with
  * 0x80268002 while the other held it, in both orders (PSP-HLE-AUDIO-SRC-001). sceVaudio plays
@@ -163,6 +165,7 @@ static uint32_t h_AudioChRelease(CpuState *s) {
     if (audio_waiting(A0)) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
     s_audio_ch[A0] = 0;
     s_audio_len[A0] = 0u;
+    s_pushed_period[A0] = 0u;
     s_audio_fmt[A0] = 0;
     s_audio_volL[A0] = 0u;
     s_audio_volR[A0] = 0u;
@@ -368,20 +371,27 @@ static uint32_t audio_host_hold_frames(int ch, uint32_t n) {
     return need > kept ? (uint32_t)(need - kept) : 0u;
 }
 
-/* The part of the hold that is in the queue. */
-static uint32_t audio_host_held(int ch, uint32_t n) {
-    const uint32_t hold = audio_host_hold_frames(ch, n);
+/* A length change applies to the next push. The host still holds the previous block. */
+static uint32_t audio_queue_period(int ch) {
+    return s_pushed_period[ch] ? s_pushed_period[ch] : audio_mixer_period((uint32_t)ch);
+}
+
+static uint32_t audio_host_held(int ch) {
+    const uint32_t hold = audio_host_hold_frames(ch, audio_queue_period(ch));
     return hold > s_audio_owed[ch] ? hold - s_audio_owed[ch] : 0u;
 }
 
 /* Before a push: a channel the device has played dry gets its hold as silence, so the frames about
  * to be pushed are the first the guest sees queued. After a hitch it gets a block's length less. */
 static void audio_host_hold_prime(int ch, uint32_t n) {
+    const int virtual_queue = audio_vq_on(ch);   /* seed from the preceding submission */
+    if (ch == AUDIO_OUTPUT2_CHANNEL) s_output2_previous_period = s_pushed_period[ch];
+    s_pushed_period[ch] = n;
     const int hitch = s_audio_hitch[ch];
     s_audio_hitch[ch] = 0;
-    if (audio_vq_on(ch) || !sr_audio_played_dry(ch)) return;
+    if (virtual_queue || !sr_audio_played_dry(ch)) return;
     s_audio_owed[ch] = hitch ? n : 0u;
-    const uint32_t held = audio_host_held(ch, n);
+    const uint32_t held = audio_host_held(ch);
     if (held) sr_audio_push_silence(ch, (int)held);
 }
 
@@ -413,7 +423,7 @@ int hle_audio_play_lead(int ch) {
 static int audio_unplayed(int ch) {   /* the same, the taken frames included */
     const int lead = hle_audio_play_lead(ch);
     if (ch < 0 || ch > 8 || lead <= 0) return lead;
-    const uint32_t hold = audio_vq_on(ch) ? 0u : audio_host_held(ch, audio_mixer_period((uint32_t)ch));
+    const uint32_t hold = audio_vq_on(ch) ? 0u : audio_host_held(ch);
     return (uint32_t)lead > hold ? (int)((uint32_t)lead - hold) : 0;
 }
 int hle_audio_queued(int ch) {
@@ -436,7 +446,7 @@ static int audio_vq_on(int ch) {
          * of the run waits as it would have. Not through hle_audio_queued(): the epoch is
          * recorded, so that would read this model before it is seeded. */
         const int q = sr_audio_queued(ch);
-        const uint32_t hold = audio_host_held(ch, audio_mixer_period((uint32_t)ch));
+        const uint32_t hold = audio_host_held(ch);
         s_vq_frames[ch] = q > 0 && (uint32_t)q > hold ? (uint32_t)q - hold : 0u;
         s_vq_carry[ch] = 0u;
         s_vq_last_us[ch] = now_usec();
@@ -460,7 +470,7 @@ static void audio_auto_load_transition(int active) {
         audio_vq_drain((uint32_t)ch);
         const uint32_t frames = s_vq_frames[ch];
         s_audio_owed[ch] = 0u;
-        const uint32_t hold = frames ? audio_host_hold_frames(ch, audio_mixer_period((uint32_t)ch)) : 0u;
+        const uint32_t hold = frames ? audio_host_hold_frames(ch, audio_queue_period(ch)) : 0u;
         const uint64_t lead = (uint64_t)frames + hold;
         sr_audio_replace_silent_queue(ch, lead > INT_MAX ? INT_MAX : (int)lead, (int)hold);
     }
@@ -590,6 +600,10 @@ void hle_audio_guest_reset(void) {
     memset(s_audio_ch, 0, sizeof(s_audio_ch));
     memset(s_audio_fmt, 0, sizeof(s_audio_fmt));
     memset(s_audio_len, 0, sizeof(s_audio_len));
+    s_output2_previous_period = 0u;
+    memset(s_pushed_period, 0, sizeof(s_pushed_period));
+    memset(s_audio_hitch, 0, sizeof(s_audio_hitch));
+    memset(s_audio_owed, 0, sizeof(s_audio_owed));
     memset(s_audio_volL, 0, sizeof(s_audio_volL));
     memset(s_audio_volR, 0, sizeof(s_audio_volR));
     memset(s_audio_waiter, 0, sizeof(s_audio_waiter));
@@ -658,7 +672,7 @@ static uint64_t s_audio_wait_late_us;
 /* How late the fixture ended the wait it was just given. */
 void sr_hle_test_audio_wait_was_late(uint64_t us) { s_audio_wait_late_us = us; }
 #endif
-static void audio_wait(uint32_t ch, uint32_t us) {
+static int audio_wait(uint32_t ch, uint32_t us) {
     const uint64_t due = now_usec() + us;
 #ifdef SR_HLE_THREAD_SELFTEST
     s_audio_wait_total_us += us;
@@ -670,7 +684,14 @@ static void audio_wait(uint32_t ch, uint32_t us) {
     if (s_audio_wait_late_us) now = due + s_audio_wait_late_us;
     s_audio_wait_late_us = 0u;
 #endif
+    /* A Vaudio release can give the slot away before an output wakes. The release
+     * itself waits to drain the channel without taking the output's waiter slot. */
+    const uint32_t self = sched_current_uid();
+    const int releasing = ch == AUDIO_OUTPUT2_CHANNEL && s_audio_src_owned == AUDIO_VAUDIO_RELEASING &&
+                          s_vaudio_releaser == self;
+    if (!releasing && (!audio_waiting(ch) || s_audio_waiter[ch].thread != self)) return 0;
     if (now > due && !sched_clock_deterministic() && !sched_fast_forward_on()) audio_note_late_wake(ch, now - due);
+    return 1;
 }
 
 static int s_audio_wait_unmoved_noted;
@@ -724,9 +745,7 @@ static void audio_wait_for_one_period(uint32_t ch, uint32_t period, uint32_t pus
     while (q >= 0 && (uint32_t)q > period) {
         const uint64_t before_us = now_usec();
         const int before = q;
-        audio_wait(ch, audio_frames_to_us(ch, (uint32_t)q - period));
-        /* Vaudio can drain and be reserved again before this thread runs. */
-        if (!audio_waiting(ch) || s_audio_waiter[ch].thread != sched_current_uid()) return;
+        if (!audio_wait(ch, audio_frames_to_us(ch, (uint32_t)q - period))) return;
         q = hle_audio_queued((int)ch);
         if (audio_wait_moved_nothing(ch, before_us, before, q)) break;   /* the block is queued: the caller gets its count */
     }
@@ -1029,7 +1048,7 @@ static int audio_output2_reserved(void) {
 }
 
 static uint32_t h_AudioOutput2Reserve(CpuState *s) {
-    uint32_t samples = A0;
+    const uint32_t samples = A0 & 0x7fffffffu;
     /* A slot held through sceAudioSRCChReserve refuses this with 0x80268002 (measured,
      * PSP-HLE-AUDIO-SRC-001). A second Output2 reserve over an Output2 one returns the same
      * code, and a sample count outside 17..4111 returns 0x80000104 (SCE_KERNEL_ERROR_INVALID_SIZE),
@@ -1056,6 +1075,7 @@ static uint32_t h_AudioOutput2Release(CpuState *s) {
     if (audio_waiting(AUDIO_OUTPUT2_CHANNEL) || hle_audio_queued(AUDIO_OUTPUT2_CHANNEL) > 0) return SCE_AUDIO_ERROR_OUTPUT2_BUSY;
     s_audio_ch[AUDIO_OUTPUT2_CHANNEL] = 0;
     s_audio_len[AUDIO_OUTPUT2_CHANNEL] = 0;
+    s_pushed_period[AUDIO_OUTPUT2_CHANNEL] = s_output2_previous_period = 0u;
     return 0;
 }
 /* sceAudioOutput2ChangeLength(samples): the reserved channel takes a new block length of 17..4111
@@ -1077,14 +1097,20 @@ static uint32_t h_AudioOutput2Blocking(CpuState *s) {
     const uint32_t r = audio_output(s, AUDIO_OUTPUT2_CHANNEL, A1, (int)A0, (int)A0);
     return A1 || r >= 0x80000000u ? r : 0u;
 }
-/* The queue in the reservation's own samples: a guest that reserved another rate than the mixer's
- * counts its blocks, not the frames they became. Rounded up, so it reads 0 only when nothing is
- * queued. */
+/* PSPAutotests audio/output2/{rest,changelength}.expected (59f23c04): a partly played
+ * block counts at the current length. Inferred for two blocks: while an output waits,
+ * frames beyond its block belong to the preceding one, which can have a different length. */
 static uint32_t h_AudioOutput2Rest(CpuState *s) {
     (void)s;
     if (!s_audio_ch[AUDIO_OUTPUT2_CHANNEL]) return SCE_AUDIO_ERROR_NOT_RESERVED;
     const int queued = hle_audio_queued(AUDIO_OUTPUT2_CHANNEL);
     if (queued <= 0) return 0u;
+    const uint32_t last = s_pushed_period[AUDIO_OUTPUT2_CHANNEL];
+    if (last && (audio_output2_reserved() || s_audio_src_owned == AUDIO_SRC_BY_SRC)) {
+        const uint32_t prior = s_output2_previous_period ? s_output2_previous_period : last;
+        const uint32_t older = (uint32_t)queued > last ? (uint32_t)queued - last : 0u;
+        return (1u + (older + prior - 1u) / prior) * s_audio_len[AUDIO_OUTPUT2_CHANNEL];
+    }
     if (!s_audio_src_owned || s_audio_src_freq == 44100u) return (uint32_t)queued;
     return (uint32_t)(((uint64_t)(uint32_t)queued * s_audio_src_freq + 44099u) / 44100u);
 }
@@ -1106,9 +1132,9 @@ static uint32_t h_AudioOutput2Rest(CpuState *s) {
  * (recorded on a PSP; corroborative, not measured by this project) records these words, and 2048
  * samples at rate 0 taking 46 ms right after a 48000 Hz reservation was released.
  *
- * The same reserve recording shows 17..4111 samples, ignoring bit 31. This runtime
- * still rejects counts with that bit set (#5800). Unmeasured here: channel counts other than 1, 2
- * and 4 (refused with the code measured for 4), the volume bound (SCE_AUDIO_OUTPUT2_VOLUME_MAX,
+ * The same recording shows 17..4111 samples ignoring bit 31 for SRC and Output2. Only format
+ * 4 gets 0x80000003. Other invalid formats get 0x80000104 (#5800).
+ * Unmeasured here: the volume bound (SCE_AUDIO_OUTPUT2_VOLUME_MAX,
  * shared with Output2), and which refusal a call that fails several checks gets. The host mixer
  * runs at 44100 Hz; blocks at any other rate pass through a streaming band-limited converter, and
  * their blocking output paces against the mixer queue as audio_output does, a period counted in
@@ -1131,8 +1157,8 @@ static int audio_src_rate_valid(uint32_t freq) {
 static uint32_t audio_src_reserve(int owner, uint32_t samples, uint32_t freq, uint32_t channels) {
     if (s_audio_ch[AUDIO_OUTPUT2_CHANNEL]) return SCE_AUDIO_ERROR_OUTPUT2_BUSY;
     if (samples < 17u || samples > AUDIO_SRC_SAMPLES_MAX) return SCE_AUDIO_ERROR_SRC_INVALID_SIZE;
-    if (channels == 1u) return SCE_AUDIO_ERROR_SRC_INVALID_SIZE;
-    if (channels != 2u) return SCE_AUDIO_ERROR_SRC_INVALID_CHANNELS;
+    if (channels == 4u) return SCE_AUDIO_ERROR_SRC_INVALID_CHANNELS;
+    if (channels != 2u) return SCE_AUDIO_ERROR_SRC_INVALID_SIZE;
     if (freq == 0u) freq = 44100u;
     if (!audio_src_rate_valid(freq)) {
         fprintf(stderr, "AUDIOSRC+ %u Hz is not a sample rate of the PSP's SRC channel: the "
@@ -1184,6 +1210,7 @@ static uint32_t audio_src_release(int owner) {
     }
     s_audio_ch[AUDIO_OUTPUT2_CHANNEL] = 0;
     s_audio_len[AUDIO_OUTPUT2_CHANNEL] = 0;
+    s_pushed_period[AUDIO_OUTPUT2_CHANNEL] = s_output2_previous_period = 0u;
     s_audio_src_owned = AUDIO_SRC_FREE;
     s_audio_src_freq = 0;
     s_audio_waiter[AUDIO_OUTPUT2_CHANNEL].active = 0;
@@ -1256,7 +1283,7 @@ static uint32_t audio_src_output(CpuState *s, int owner, uint32_t vol, uint32_t 
 }
 
 static uint32_t h_AudioSRCChReserve(CpuState *s) {
-    return audio_src_reserve(AUDIO_SRC_BY_SRC, A0, A1, A2);
+    return audio_src_reserve(AUDIO_SRC_BY_SRC, A0 & 0x7fffffffu, A1, A2);
 }
 static uint32_t h_AudioSRCChRelease(CpuState *s) {
     (void)s;
@@ -1543,6 +1570,7 @@ void sr_hle_test_sas_reset(void) {
 }
 /* The envelope cells count a curve's steps from the start of a grain: no key-on delay in front of them. */
 void sr_hle_test_sas_skip_key_on_delay(uint32_t voice) { s_sasv[voice].delay = 0; }
+int sr_hle_test_sas_voice_on(uint32_t voice) { return s_sasv[voice].on; }
 #endif
 
 /* SR_SASLOG: decay-gated trace of KeyOn events and SAS mixer active-voice counts, to determine
@@ -1741,8 +1769,8 @@ typedef struct { int32_t base, next; int first, played, decoded; } SasRsGrain;
  * (k_sas_noise_steps, bit n for tick n of the eight). With a = 15 every second sample is a step, whatever r is.
  *
  * PSP-measured on 2026-12-26 on one PSP-3000: every change of the first 11 and the number of them over up to 163840
- * samples, at all 64 clock values (case sas-rev-set, boot 430; test_sas_noise_all_64_clocks), and every sample and
- * sum over 66 grains at ten (PSP-SAS-008, sas-rest-noise-*; test_sas_noise_psp_sas_008). Each voice has a register
+ * samples, at all 64 clock values (case sas-rev-set, boot 430; test_sas_noise_all_64_clocks), statistics at ten
+ * and sample runs at five (PSP-SAS-008, test_sas_noise_psp_sas_008). Each voice has a register
  * of its own, which a key-on starts anew (PSP-SAS-012, sas-voice-two-noise). */
 static const uint8_t k_sas_noise_steps[5] = {0xaa, 0xea, 0xee, 0xfe, 0x55};
 
