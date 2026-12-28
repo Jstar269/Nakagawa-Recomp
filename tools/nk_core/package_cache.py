@@ -2870,53 +2870,94 @@ def shared_build_root(user_data_root: Path | str, repository_root: Path | str) -
     return root.joinpath(*SHARED_BUILD_ROOT_PARTS, f"fonts-{digest.hexdigest()[:32]}")
 
 
+def _helper_is_whole(tool: Path) -> bool | None:
+    """None means absent. Only a copy we found can be damaged."""
+    try:
+        info = tool.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    if stat.S_ISDIR(info.st_mode):
+        raise IsADirectoryError(str(tool))
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        return False
+    try:
+        with (tool.parent / _FOLDER_RECORD).open("rb") as record:
+            size, _, digest = record.read(96).partition(b" ")
+        return (size == str(info.st_size).encode("ascii") and len(digest) == 64
+                and digest == sha256_file(tool).encode("ascii"))
+    except OSError:
+        return False
+
+
 def find_or_build_helper_tool(name: str, key: str, repository_root: Path | str,
                               user_data_root: Path | str | None,
-                              build: Callable[[Path, Path], None]) -> Path:
-    """A small C program the Python tools run, ``nk_decrypt`` or ``nk_disc_expand``, built once.
-
-    It is built in the player's data folder, as the user may not be able to write to the program's
-    own (#5697). One already in the program's ``build`` folder is used from there; without a data
-    folder, as in the tests, it is built there. ``key`` is a digest of what the tool is made from
-    and names its folder, so a tool found there is the finished one. ``build`` gets an empty
-    folder for its own files and the path to write the tool to. Only the finished tool is renamed
-    into place, so two commands that build it at once never start half of one.
-    """
+                              build: Callable[[Path, Path], None], *, failed: Path | None = None) -> Path:
+    """Check a helper built from these sources, or build it in the writable cache (#6023)."""
     place = Path(f"{name}-{key[:32]}", name + (".exe" if os.name == "nt" else ""))
-    tool = Path(repository_root) / "build" / place
-    if tool.is_file():
-        return tool
+    packaged = Path(repository_root) / "build" / place
+    tool = packaged
     if user_data_root is not None:
         root = Path(user_data_root).expanduser().resolve(strict=False)
         tool = root.joinpath(*SHARED_BUILD_ROOT_PARTS, "tools", place)
-        if tool.is_file():
-            return tool
-    tool.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="making-", dir=tool.parent,
+    whole = _helper_is_whole(tool) if tool != failed else False
+    if whole:
+        return tool
+    if whole is None and packaged != tool and failed is None:
+        whole = _helper_is_whole(packaged)
+        if whole:
+            return packaged
+    if failed is not None:
+        print(f"Rebuilding {name} because it could not start.", file=sys.stderr)
+    elif whole is False:
+        print(f"Rebuilding {name} because its saved copy could not be verified.", file=sys.stderr)
+    tool.parent.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="making-", dir=tool.parent.parent,
                                      ignore_cleanup_errors=True) as staging:
         # The compiler's linker can't read every folder name on Windows (#5618).
         work = plain_names.NAMES.name(Path(staging))
-        built = work / tool.name
+        ready = work / "ready"
+        ready.mkdir()
+        built = ready / tool.name
         build(work, built)
+        size = built.stat().st_size
+        if not size:
+            raise RuntimeError(f"The compiler made an empty {name}.")
+        record = ready / _FOLDER_RECORD
+        record.write_bytes(f"{size} {sha256_file(built)}".encode("ascii"))
         for attempts_left in range(20, -1, -1):
             try:
-                # Not os.replace: on Windows a process that opens the tool while it is replaced is
-                # refused. A tool that is there already is the finished one, and rename keeps it.
-                # Elsewhere rename replaces it, which is fine: both were made from the same sources,
-                # and whoever has the old one open keeps it.
-                os.rename(built, tool)
-                break
-            except FileExistsError:
+                # Publish the tool and its record together. Keep a verified winner.
+                try:
+                    os.rename(ready, tool.parent)
+                except OSError:
+                    if not tool.parent.is_dir():
+                        raise
+                    if tool != failed and _helper_is_whole(tool):
+                        return tool
+                    # Replace only these two files. An interrupted repair fails verification.
+                    if built.exists():
+                        os.replace(built, tool)
+                    os.replace(record, tool.parent / _FOLDER_RECORD)
                 break
             except PermissionError:
-                # Windows: another command put the same tool there and runs it, or a scanner
-                # still holds the new file.
-                if tool.is_file():
-                    break
+                # Windows: a scanner may still hold the new file.
                 if not attempts_left:
                     raise
                 time.sleep(0.1)
+    if not _helper_is_whole(tool):
+        raise RuntimeError(f"The rebuilt {name} could not be verified.")
     return tool
+
+
+def run_helper_tool(tool: Path, arguments: list[str], rebuild: Callable[[], Path],
+                    **options: Any) -> subprocess.CompletedProcess[str]:
+    """Only a failed start gets a second try. An exit status belongs to the caller."""
+    try:
+        return subprocess.run([str(tool), *arguments], capture_output=True, text=True, **options)
+    except OSError:
+        return subprocess.run([str(rebuild()), *arguments], capture_output=True, text=True, **options)
 
 
 def object_cache_root(user_data_root: Path | str) -> Path:

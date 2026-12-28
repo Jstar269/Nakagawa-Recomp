@@ -536,8 +536,10 @@ folder is neither used nor pruned.
 * `<user data>/cache/build-shared/tools/` holds `nk_decrypt` and `nk_disc_expand`, which the Python
   tools build when a disc's program is still encrypted or its image is compressed
   (`package_cache.find_or_build_helper_tool`). Each has a folder named by a digest of its sources,
-  and a tool is renamed into place once it is whole. One already in the program's `build` folder,
-  as in a source checkout, is used from there.
+  with a `.complete` file giving the finished program's size and SHA-256. The tools check both
+  before reuse, including a copy in the program's `build` folder. A damaged copy or one that
+  cannot start gets one rebuild in the writable cache. A helper that reports an error keeps
+  its usual result.
 
 With these two folders a build needs no write access to the program's own folder. Only Python's
 `__pycache__` folders appear there, where it can write.
