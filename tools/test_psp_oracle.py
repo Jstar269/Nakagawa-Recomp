@@ -4063,7 +4063,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
                          | {204, 206, 207, 208, 209, 213, 280}
-                         | {270, 271, 272, 273, 274, 290, 1272}
+                         | {270, 271, 272, 273, 274, 290, 294, 1272}
                          | {285, 286, 287, 288, 293}
                          | {260, 261, 262}
                          | {240, 241, 242, 243, 244, 245, 292}
@@ -16971,6 +16971,33 @@ class GeExactPrimsProbeTests(unittest.TestCase):
         run = _c_function_bodies(self.section)["gp_run"]
         self.assertLess(run.index("s_gp_save[i] = fb[i];"), run.index("gp_run_next()"))
         self.assertGreater(run.index("fb[i] = s_gp_save[i];"), run.index("gp_run_clear()"))
+        self.assertLess(run.index("s_gp_save[i] = fb[i];"), run.index("dv_run()"))
+
+    def test_the_depth_view_cells_are_the_probes_and_stay_in_the_block(self) -> None:
+        run = _c_function_bodies(self.section)["dv_run"]
+        depth = re.findall(r'\{"(dz-[a-z0-9-]+)", (\d)u, (\d+)u, (\d+)u, (0x[0-9a-f]+)u\}', run)
+        cells = [f"cpu-v{view}" for view in (2, 4, 6)] + [cell[0] for cell in depth[:7]]
+        formats = {0: "565", 3: "8888"}
+        cells += [f"tx-{formats[psm]}{order}-v{view}" for psm in (0, 3) for order in ("", "-s") for view in (0, 2, 4, 6)]
+        cells += [cell[0] for cell in depth[7:]]
+        cells += [f"fb-{formats[3 if i & 1 else 0]}-v{2 if i < 5 else 6}" for i in range(3, 7)]
+        self.assertEqual(tuple(cells), parse_golden.GE_DEPTH_VIEW_CELLS)
+        for name, psm, width, rows, zbp in depth:
+            with self.subTest(cell=name):
+                start, pixels = int(zbp, 16) & 0x1FFFFF, int(width) * int(rows)
+                self.assertIn(pixels, (4096, 8192))
+                picture = 0x100000 + pixels * (4 if psm == "3" else 2)
+                # Depth lies past the picture and inside the 48 KiB block in both orders, which stay inside 16 KiB.
+                self.assertGreaterEqual(start & ~0x3FFF, picture)
+                self.assertLessEqual(start + 2 * pixels, 0x10C000)
+                # Only the cells named so carry an address in a view, and they come after the check of the views.
+                self.assertEqual(int(zbp, 16) >> 20 & 6, int(name[-1]) if "-v" in name else 0)
+        self.assertIn("if (mirror >> view & 1u) {", run)
+        self.assertLess(run.index("dv_cpu(name, view)"), run.index("mirror >> view"))
+        stream = parse_campaign_probe_output(_campaign_stream("ge-depth-views"), "ge-depth-views")
+        self.assertTrue(stream.complete)
+        self.assertEqual(len(CAMPAIGN_PROBE_CASES["ge-depth-views"][0].semantic_cases), 68)
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-depth-views"], 300)
 
 
 class GeTimeProbeTests(unittest.TestCase):
@@ -24735,6 +24762,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-texfunc", "PSP-GE-EXACT-002", "MEASURED"),
             ("ge-exact-rest", "PSP-GE-EXACT-006", "MEASURED"),
             ("ge-exact-prims", "PSP-GE-EXACT-008", "NOT_RUN"),
+            ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "NOT_RUN"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),

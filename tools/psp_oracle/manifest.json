@@ -3975,6 +3975,45 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-DEPTHMAP-001",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 294: 33 numbered pictures that show where the GE keeps depth beside each picture format and what it reaches through the VRAM views. No hardware run is cited.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_depth_views.prx",
+        "apis": [
+          "sceGeEdramGetAddr",
+          "sceGeEdramGetSize",
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow"
+        ],
+        "diagnostic_case_ids": [
+          "ge-depth-views"
+        ],
+        "case_ids": [
+          "vram",
+          "cpu-v*",
+          "dz-*",
+          "tx-*",
+          "fb-*",
+          "vram-restore",
+          "ge-depth-views-done"
+        ],
+        "invariant": "#2279 and the clear-mode cells of PSP-GE-EXACT-008: project-written numbers, one for each pixel or texel of a 16 KiB block. The places where they are found give the order in which the GE keeps depth beside each picture format, the bytes its texture unit reads through each VRAM view, plain and swizzled, and whether a picture or depth address in a view changes the order. The same reads by the CPU are the control.",
+        "issues": [
+          2279,
+          3249
+        ],
+        "risk": "low; VRAM is written at 0x100000 to 0x10cfff only, rows of the menu's second frame buffer, which are saved and put back; the cells that write through a view run only when the CPU found the same bytes there; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-EXACT-003",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",

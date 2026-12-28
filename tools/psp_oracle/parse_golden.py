@@ -4987,6 +4987,21 @@ _register_campaign_probe(
 )
 
 
+# ge-depth-views (294, the same file, PSP-GE-DEPTHMAP-001): each cell numbers the pixels or texels of 16 KiB of VRAM and
+# records where the numbers lie: 25 words, then the places of 128 of them.
+GE_DEPTH_VIEW_CELLS: tuple[str, ...] = (
+    "cpu-v2", "cpu-v4", "cpu-v6",
+    "dz-565", "dz-5551", "dz-4444", "dz-8888", "dz-565-w256", "dz-8888-w256", "dz-8888-b13",
+    *(f"tx-{texel}{order}-v{view}" for texel in ("565", "8888") for order in ("", "-s") for view in (0, 2, 4, 6)),
+    "dz-565-v2", "dz-8888-v2", "dz-8888-v6", "fb-8888-v2", "fb-565-v2", "fb-8888-v6", "fb-565-v6",
+)
+_register_campaign_probe(
+    "ge-depth-views", "PSP-GE-DEPTHMAP-001",
+    {"vram": 2, **{name: count for cell in GE_DEPTH_VIEW_CELLS for name, count in ((cell, 25), (f"{cell}-at", 64))},
+     "vram-restore": 2},
+)
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},
