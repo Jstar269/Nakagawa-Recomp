@@ -82,10 +82,16 @@ SrHostStackWindow sr_host_stack_window;
 /* The TAIL transfer slot and its drain (#855; see recomp.h). They live here because every
  * build that links generated code or the dispatcher links this file. */
 SrTailTransfer sr_tail_transfer;
-/* Tail drains running a body on the running fiber. A drain keeps its chain's restore and
- * release on the host stack, which a direct save state cannot hold, so a thread inside one is
- * not described (sr_resume_describe, #2172). Swapped with the fiber's return-boundary stack. */
+/* Tail drains on the running fiber that run a body no call record describes. A drain keeps its
+ * chain's restore and release on the host stack. For a body run right under a call of a
+ * state-resumable body or under the host entry's own, the call's record names both (#2172). For any
+ * other, a computed step or a call of the runtime or the interpreter, a thread inside is not
+ * described (sr_resume_describe). Swapped with the fiber's return-boundary stack. */
 size_t sr_tail_drains_live;
+uint32_t sr_tail_drain_body;
+int sr_resume_build;
+/* The innermost call record of the running fiber (recomp.c keeps it): the drain writes to it. */
+SrAotReturnBoundary *sr_aot_return_boundary_top;
 
 void sr_tail_fatal(const char *what, uint32_t target) {
     fprintf(stderr, "TAIL_TRANSFER_FAULT: %s target=0x%08" PRIx32 "\n", what, target);
@@ -115,10 +121,72 @@ static inline __attribute__((always_inline)) void sr_tail_chain_release(SrTailCh
     chain->released = 1;
 }
 
+static inline __attribute__((always_inline)) uint32_t sr_tail_chain_bits(const SrTailChain *chain) {
+    return SR_RESUME_TAIL | (chain->restores ? SR_TAIL_OWES : 0u) | (chain->released ? SR_TAIL_RELEASES : 0u);
+}
+
+/* The record of the call this drain completes names the body about to run and the chain (`target` 0: a
+ * computed one, which the dispatcher names when it enters it). 0 when that record's caller is not
+ * generated code that a restored thread can enter again. `segment`: the drain of a computed step,
+ * whose outer drain has marked the record. */
+static int sr_tail_describe(CpuState *s, uint32_t target, const SrTailChain *chain, int segment) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (call == NULL || call->state != s) return 0;
+    if (segment) {
+        if (target == 0u || (call->flags & SR_BOUNDARY_COMPUTED) == 0u) return 0;
+        call->tail_step = sr_tail_chain_bits(chain);
+        call->tail_step_restore_sp = chain->restores ? chain->restore_sp : 0u;
+        call->tail_step_release_sp = chain->released ? chain->release_sp : 0u;
+    } else {
+        if ((call->flags & (SR_BOUNDARY_SITE | SR_BOUNDARY_HOST_ENTRY)) == 0u) return 0;
+        call->tail_chain = sr_tail_chain_bits(chain) | (target == 0u ? SR_RESUME_TAIL_COMPUTED : 0u);
+        call->tail_restore_sp = chain->restores ? chain->restore_sp : 0u;
+        call->tail_release_sp = chain->released ? chain->release_sp : 0u;
+        call->tail_step = call->tail_step_restore_sp = call->tail_step_release_sp = 0u;
+        call->flags |= SR_BOUNDARY_TAIL | (target == 0u ? SR_BOUNDARY_COMPUTED : 0u);
+        call->flags &= ~SR_BOUNDARY_CALLEE;
+    }
+    if (target != 0u) {
+        call->callee = target;
+        call->tail_sp = s->r[29];
+        call->flags |= SR_BOUNDARY_CALLEE;
+    }
+    return 1;
+}
+
+static void sr_tail_undescribe(CpuState *s, int segment) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (call == NULL || call->state != s) return;
+    call->flags &= ~(segment ? SR_BOUNDARY_CALLEE
+                             : SR_BOUNDARY_CALLEE | SR_BOUNDARY_TAIL | SR_BOUNDARY_COMPUTED);
+}
+
+static inline __attribute__((always_inline)) void sr_tail_after_body(CpuState *s, SrTailChain *chain) {
+    /* A body leaves either through a transfer or through exception flow, never both. */
+    if (s->flow_kind != SR_FLOW_NONE && sr_tail_transfer.pending)
+        sr_tail_fatal("tail-transfer-with-pending-flow", sr_tail_transfer.target);
+    /* The body returned out of its frame, or the computed step's segment ended so. */
+    if (sr_tail_transfer.released) {
+        sr_tail_transfer.released = 0u;
+        sr_tail_chain_release(chain, sr_tail_transfer.release_sp);
+    }
+}
+
 /* Inlined into both drains so a drain is one native frame at every CALL site (#855). */
-static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s, int segment) {
-    SrTailChain chain = { 0u, 0u, 0, 0 };
-    while (sr_tail_transfer.pending) {
+static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s, int segment,
+                                                                    SrTailChain chain,
+                                                                    void (*enter)(CpuState *s)) {
+    while (enter != NULL || sr_tail_transfer.pending) {
+        if (enter != NULL) {
+            /* A restored thread: the body is entered at its resume point, and the call's record,
+             * rebuilt before, names it. What follows the body is as after any other. */
+            void (*const resume)(CpuState *) = enter;
+            enter = NULL;
+            resume(s);
+            sr_tail_undescribe(s, segment);
+            sr_tail_after_body(s, &chain);
+            continue;
+        }
         if (segment && !sr_tail_transfer.fn) {
             /* The next computed transfer belongs to the enclosing drain. Its target runs at
              * the live SP, as it did nested; the segment's part of the chain, the record's own
@@ -148,7 +216,13 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
             chain.restore_sp = next.restore_sp;
             chain.restores = 1;
         }
-        sr_tail_drains_live++;
+        const uint32_t outer_body = sr_tail_drain_body;
+        const int described = __builtin_expect(sr_resume_build, 0) &&
+                              sr_tail_describe(s, next.fn ? next.target : 0u, &chain, segment);
+        if (!described) {
+            sr_tail_drains_live++;
+            if (__builtin_expect(sr_resume_build, 0)) sr_tail_drain_body = next.target;
+        }
         if (next.fn) {
             const SrModuleEntry image = sr_module_enter(next.target);
             next.fn(s);
@@ -156,15 +230,13 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
         } else {
             dispatch_tail_step(s, next.target);
         }
-        sr_tail_drains_live--;
-        /* A body leaves either through a transfer or through exception flow, never both. */
-        if (s->flow_kind != SR_FLOW_NONE && sr_tail_transfer.pending)
-            sr_tail_fatal("tail-transfer-with-pending-flow", sr_tail_transfer.target);
-        /* The body returned out of its frame, or the computed step's segment ended so. */
-        if (sr_tail_transfer.released) {
-            sr_tail_transfer.released = 0u;
-            sr_tail_chain_release(&chain, sr_tail_transfer.release_sp);
+        if (described) {
+            sr_tail_undescribe(s, segment);
+        } else {
+            sr_tail_drains_live--;
+            if (__builtin_expect(sr_resume_build, 0)) sr_tail_drain_body = outer_body;
         }
+        sr_tail_after_body(s, &chain);
     }
     /* The native pieces of a frame handed on live were entered below the outermost body's
      * entry SP and returned there; the restore gives that frame back. A chain that ends
@@ -183,11 +255,25 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
 }
 
 void sr_tail_drain(CpuState *s) {
-    sr_tail_drain_run(s, 0);
+    sr_tail_drain_run(s, 0, (SrTailChain){ 0u, 0u, 0, 0 }, NULL);
+}
+
+void sr_tail_drain_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uint32_t release_sp,
+                           void (*enter)(CpuState *s)) {
+    const SrTailChain owed = { restore_sp, release_sp, (chain & SR_TAIL_OWES) != 0u,
+                               (chain & SR_TAIL_RELEASES) != 0u };
+    sr_tail_drain_run(s, 0, owed, enter);
+}
+
+void sr_tail_segment_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uint32_t release_sp,
+                             void (*enter)(CpuState *s)) {
+    const SrTailChain owed = { restore_sp, release_sp, (chain & SR_TAIL_OWES) != 0u,
+                               (chain & SR_TAIL_RELEASES) != 0u };
+    sr_tail_drain_run(s, 1, owed, enter);
 }
 
 void sr_tail_drain_segment(CpuState *s) {
-    sr_tail_drain_run(s, 1);
+    sr_tail_drain_run(s, 1, (SrTailChain){ 0u, 0u, 0, 0 }, NULL);
 }
 
 /* recomp.h: advanced by every change sr_lookup's answer depends on (#3986). Starts at 1, so
@@ -494,6 +580,8 @@ typedef struct SrModuleShared {
 } SrModuleShared;
 static SrModuleShared s_module_shared[SR_MODULE_SHARED_MAX];
 uint32_t sr_module_shared_count;
+
+const SrModuleCode *sr_module_shared_first(void) { return sr_module_shared_count ? s_module_shared[0].code : NULL; }
 
 static int module_is_shared(const SrModuleCode *code) {
     for (uint32_t i = 0; i < sr_module_shared_count; i++)
@@ -838,6 +926,45 @@ int sr_module_code_non_code(uint32_t pc, const char **name_out, uint32_t *link_o
     return 0;
 }
 
+static const SrModuleResume **s_module_resume;
+static size_t s_module_resume_count;
+
+void sr_module_code_resume_register(const SrModuleResume *record) {
+    if (!record || !record->code || (record->count && !record->offsets)) {
+        fprintf(stderr, "sr_module_code_resume_register: malformed generated record\n");
+        abort();
+    }
+    for (size_t i = 0; i < s_module_resume_count; i++)
+        if (s_module_resume[i] == record) return;
+    if (record->count) sr_resume_build = 1;
+    const SrModuleResume **grown =
+        realloc((void *)s_module_resume, (s_module_resume_count + 1u) * sizeof(*grown));
+    if (!grown) {
+        fprintf(stderr, "sr_module_code_resume_register: out of memory\n");
+        abort();
+    }
+    s_module_resume = grown;
+    s_module_resume[s_module_resume_count++] = record;
+}
+
+int sr_module_code_resumable(uint32_t body) {
+    const SrModuleBinding *binding = module_binding_for(body);
+    if (!binding) return 0;
+    const uint32_t link = body - binding->base;
+    for (size_t r = 0; r < s_module_resume_count; r++) {
+        const SrModuleResume *record = s_module_resume[r];
+        if (record->code != binding->code) continue;
+        uint32_t lo = 0, hi = record->count;
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2u;
+            if (record->offsets[mid] < link) lo = mid + 1u;
+            else hi = mid;
+        }
+        return lo < record->count && record->offsets[lo] == link;
+    }
+    return 0;
+}
+
 void sr_module_code_reset(void) {
     for (unsigned i = 0; i < SR_MODULE_CODE_MAX_BOUND; i++) {
         if (atomic_load_explicit(&s_module_binding_live[i], memory_order_acquire)) {
@@ -859,6 +986,9 @@ void sr_module_code_reset(void) {
     s_module_non_code = NULL;
     s_module_non_code_count = 0;
     s_module_non_code_capacity = 0;
+    free((void *)s_module_resume);
+    s_module_resume = NULL;
+    s_module_resume_count = 0;
 }
 
 static void set_fault(

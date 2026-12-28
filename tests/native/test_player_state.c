@@ -46424,6 +46424,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_RECORD", "a recorded run"}, {"SR_REPLAY*", "a recorded run"},
     {"SR_RECORD_PLAYED", "a recorded run that somebody plays; it does nothing without SR_RECORD"},
     {"SR_LOADSTATE", "a recorded run"}, {"SR_SAVESTATE_*", "a recorded run"},
+    {"SR_DIRECT_STATE*", "a developer's save state, from which the game goes on as if nothing had happened"},
     {"SR_DETERMINISTIC_*", "the clock a recorded run needs"}, {"SR_IDENTITY_SEED", "a recorded run's PSP"},
     {"SR_VBLANK_Q_US", "a log's limit; the clock doesn't use it"},
     {"SR_GE_THREAD", "a paced run can draw display lists on a separate host thread (#4276)"},

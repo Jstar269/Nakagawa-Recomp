@@ -188,7 +188,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "pspautotests 59f23c04 tests/jpeg csc.expected and mjpegcsc.expected",
-            "xerpi, sceJpegMJpegCscWithColorOption, https://pastebin.com/u846zvbK (signature and formats)",
+            "xerpi, sceJpegMJpegCscWithColorOption, <https://pastebin.com/u846zvbK> (signature and formats)",
         ],
         "limitation": "Planar full-range conversion. MJpeg edge writes and rounding are approximate. ColorOption formats 0 through 3 are unmeasured. Other options stop by name.",
     },

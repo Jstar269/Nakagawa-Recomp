@@ -18,6 +18,7 @@
 #include <string.h>
 
 #if defined(_WIN32) || defined(_WIN64)
+#include <io.h>      /* _get_osfhandle */
 #include <windows.h>
 #else
 #include <signal.h>
@@ -1169,6 +1170,39 @@ bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
 #endif
     if (out_dev) *out_dev = (uint64_t)data.st_dev;
     if (out_ino) *out_ino = (uint64_t)data.st_ino;
+    return true;
+#endif
+}
+
+bool nk_shared_file_stamp(FILE *file, char out[65]) {
+#if defined(_WIN32) || defined(_WIN64)
+    HANDLE handle = (HANDLE)_get_osfhandle(_fileno(file));
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_BASIC_INFO times;
+    if (!GetFileInformationByHandle(handle, &info) ||
+        !GetFileInformationByHandleEx(handle, FileBasicInfo, &times, sizeof(times)))
+        return false;
+    const uint64_t fields[] = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+                               info.nFileSizeHigh, info.nFileSizeLow, (uint64_t)times.LastWriteTime.QuadPart,
+                               (uint64_t)times.ChangeTime.QuadPart};
+#elif defined(__linux__)
+    struct stat data;
+    if (fstat(fileno(file), &data) != 0 || !S_ISREG(data.st_mode)) return false;
+    const uint64_t fields[] = {(uint64_t)data.st_dev, (uint64_t)data.st_ino, (uint64_t)data.st_size,
+                               (uint64_t)data.st_mtim.tv_sec, (uint64_t)data.st_mtim.tv_nsec,
+                               (uint64_t)data.st_ctim.tv_sec, (uint64_t)data.st_ctim.tv_nsec};
+#else
+    (void)file;
+    (void)out;
+    return false;
+#endif
+#if defined(_WIN32) || defined(_WIN64) || defined(__linux__)
+    NkSha256 hash;
+    uint8_t bytes[32];
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, (const uint8_t *)fields, sizeof(fields));
+    nk_sha256_finish(&hash, bytes);
+    for (unsigned i = 0; i < 32u; i++) snprintf(out + 2u * i, 3u, "%02x", bytes[i]);
     return true;
 #endif
 }

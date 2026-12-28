@@ -109,6 +109,18 @@ int atrac3p_flush(Atrac3pHandle *h);
 void atrac3p_flush_context(AVCodecContext *avctx);
 
 /*
+ * A decoder's history, all of it, for a save state: `move` is called for each piece in a fixed
+ * order and copies it out, or in for a load. It returns 0, or a negative code that stops the walk.
+ * The pieces are host memory of this build: only the same build may load them, into an instance
+ * created with the same configuration. Returns 0, move's code, or AVERROR_INVALIDDATA for a value
+ * the next frame would use as an index and a decoded frame does not leave; after a failed load the
+ * instance is only fit to be destroyed.
+ */
+typedef int (*atrac3p_state_move)(void *opaque, void *bytes, size_t size);
+int atrac3p_state(Atrac3pHandle *h, atrac3p_state_move move, void *opaque);
+int atrac3p_context_state(AVCodecContext *avctx, atrac3p_state_move move, void *opaque);
+
+/*
  * Release the instance and all decoder resources. Safe to call with NULL.
  */
 void atrac3p_destroy(Atrac3pHandle *h);
@@ -161,6 +173,8 @@ int atrac3_decode_frame(AVCodecContext *avctx,
                         float *out[ATRAC3_MAX_CHANNELS],
                         int *nb_samples, const uint8_t *buf, int buf_size);
 void atrac3_close(AVCodecContext *avctx);
+/* As atrac3p_context_state(). */
+int atrac3_context_state(AVCodecContext *avctx, atrac3p_state_move move, void *opaque);
 
 typedef struct Atrac3Handle Atrac3Handle;
 int atrac3_config_valid(int format_tag, int channels, int block_align,
@@ -170,6 +184,8 @@ int atrac3_create(int channels, int block_align, const uint8_t *extradata,
 int atrac3_decode(Atrac3Handle *h, const uint8_t *frame, int frame_size,
                   int16_t *pcm_out, int *samples_out);
 int atrac3_reset(Atrac3Handle *h);
+/* As atrac3p_state(). */
+int atrac3_state(Atrac3Handle *h, atrac3p_state_move move, void *opaque);
 /* One output sample from the AT3 core's float, in the PSP decoder's polarity. */
 int16_t atrac3_pcm_sample(float v);
 void atrac3_destroy(Atrac3Handle *h);

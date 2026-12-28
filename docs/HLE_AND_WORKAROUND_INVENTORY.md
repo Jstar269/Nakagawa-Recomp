@@ -1076,7 +1076,7 @@ Semantic handler census: **779** handlers across **34** API families, covering *
 - **`h_JpegCsc`** (`sceJpeg`): `sceJpegMJpegCsc` (0x04b5ae02), `sceJpegCsc` (0x67f0ed84), `sceJpegMJpegCscWithColorOption` (0xa06a75c4)
   - Limitation: Planar full-range conversion. MJpeg edge writes and rounding are approximate. ColorOption formats 0 through 3 are unmeasured. Other options stop by name.
   - Evidence: pspautotests 59f23c04 tests/jpeg csc.expected and mjpegcsc.expected
-  - Evidence: xerpi, sceJpegMJpegCscWithColorOption, https://pastebin.com/u846zvbK (signature and formats)
+  - Evidence: xerpi, sceJpegMJpegCscWithColorOption, <https://pastebin.com/u846zvbK> (signature and formats)
 - **`h_JpegDecode`** (`sceJpeg`): `sceJpegDecodeMJpeg` (0x04b93cef), `sceJpegDecodeMJpegYCbCrSuccessively` (0x227662d7), `sceJpegDecodeMJpegSuccessively` (0x64b6f978), `sceJpegGetOutputInfo` (0x8f2bb012), `sceJpegDecodeMJpegYCbCr` (0x91eed83c)
   - Limitation: One interleaved 8-bit baseline 4:2:0 scan with tables. Odd edges, damaged streams and exact RGB rounding are unmeasured. Null YCbCr output does not reproduce stray writes.
   - Evidence: pspautotests 59f23c04 tests/jpeg getoutputinfo, decode, decodes, decodeycbcr and decodeycbcrs
