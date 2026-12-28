@@ -2749,9 +2749,9 @@ def _tool_readers(paths: list[str], root: Path | None = None) -> dict[str, ToolR
     run: set[str] = set()
     budget = float(TOOL_READER_SECONDS)
     found_by_any = set().union(*users.values())
-    first: set[str] = set()
-    if sum(_module_weight(module, data) for module in found_by_any) > budget:
-        first.update(*(_tool_users(path, active_root, lines=True) for path in tools))
+    if sum(_module_weight(module, data) for module in found_by_any) <= budget:
+        return {path: ToolReaders(tuple(sorted(found)), ()) for path, found in users.items()}
+    first = set().union(*(_tool_users(path, active_root, lines=True) for path in tools))
     for module in sorted(found_by_any, key=lambda module: (
             module not in first, not module.startswith(named), _module_weight(module, data), module)):
         weight = _module_weight(module, data)
