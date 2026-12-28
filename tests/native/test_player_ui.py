@@ -9217,10 +9217,8 @@ class NativePlayerUiTests(unittest.TestCase):
         deletes that copy and not the picked file. A file that isn't a pack is refused on a card.
         The controls are reached with the d-pad at 1280x720, and at Larger text in a 960x540
         window. Failing before: there was no such row."""
-        # A data folder of its own holds no fonts, so the font note's two buttons come first.
-        title_open = (*self.OPEN_FIRST, *(("KEY_TAB", "WAIT_MS=80") * 2),
-                      *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80", "KEY_RETURN",
-                      "WAIT_MS=250")
+        title_open = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+                      "KEY_RETURN", "WAIT_MS=250")
         rows = self.enhanced_tab_rows(0, own_page=True)
         walk = ("PAD_DPAD_DOWN", "WAIT_MS=50") * (2 + len(rows)) + ("WAIT_MS=150",)
         with tempfile.TemporaryDirectory(prefix=".player-ui-pack-zip-", dir=ROOT) as tmp:
