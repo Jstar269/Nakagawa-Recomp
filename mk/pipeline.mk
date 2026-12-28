@@ -34,14 +34,16 @@ ENHANCEMENT_PACKAGE_PATH := $(subst \,/,$(strip $(ENHANCEMENT_PACKAGE)))
 ENHANCEMENT_PACKAGE_PREREQ := $(ENHANCEMENT_PACKAGE_PATH) $(subst \,/,$(strip $(ENHANCEMENT_CODE_HOOK_PACKAGE))) \
 	$(if $(ENHANCEMENT_PACKAGE_PATH),$(wildcard $(basename $(ENHANCEMENT_PACKAGE_PATH)).symbols.json))
 
-# Every tools/ file codegen imports, so editing one regenerates (#5696): package_cache.ANALYZER_SOURCES
-# but for title_manifest.py, which only the package planner reads (test_package_cache compares them).
+# Editing an import regenerates the code (#5696). Only the package planner needs title_manifest.py.
+# Codegen reads the VFPU table and uses the NID corpus for import names and timing packages.
+# test_package_cache checks the imports below (#5696).
 CODEGEN_SOURCES := $(addprefix tools/,codegen.py \
 	analyze.py analyze_cfg.py build_profile.py code_capture.py codegen_hst_stubs.py \
 	compat_overrides.py elf_bounds.py enhancement_package.py entry_frame_balance.py \
 	gen_nidnames.py host_stubs.py imports.py lowering_plan.py miss_seeds.py \
 	nid_name_proof.py prx_reloc_model.py prxload.py psp_import_table.py \
 	timing_package.py)
+CODEGEN_SOURCES += src/rt/hle_evidence.h tools/nid_corpus.json
 
 ifeq ($(NK_AOT_PREGENERATED),1)
 $(BUILD_DIR)/$(GAME_NAME)_recomp.c $(BUILD_DIR)/$(GAME_NAME)_recomp_funcs.h:
@@ -340,7 +342,7 @@ $(LIBCHDR_LIB): $(LIBCHDR_OBJS)
 
 PLAYER_EXE ?= $(BUILD_ROOT)/nakagawa_player$(EXE_EXT)
 PLAYER_UI_TEST_EXE ?= $(BUILD_ROOT)/nakagawa_player_ui_test$(EXE_EXT)
-PLAYER_CORE_SOURCES := src/core/nk_shared_helpers.c src/core/nk_font.c src/rt/pgf_public.c src/rt/texrepl.c src/core/nk_pgf_host.c src/core/nk_iso.c src/core/nk_library.c src/core/nk_launch.c src/core/nk_title_manifest.c src/core/nk_xb.c src/core/nk_input_profile.c src/core/nk_json.c src/core/nk_adhoc_relay.c src/core/nk_cheats.c src/core/nk_psp_crypto.c src/core/nk_psp_keystore.c src/core/nk_psp_builtin_keys.c src/core/nk_psp_aes.c src/core/nk_psp_sha1.c src/core/nk_psp_ec.c src/core/nk_psp_kirk.c src/core/nk_psp_prx.c src/core/nk_psp_kle.c src/core/nk_psp_inflate.c src/core/nk_psp_container.c src/core/nk_psp_amctrl.c src/core/nk_psp_lzrc.c src/core/nk_psp_npumdimg.c src/core/nk_psp_psar_fonts.c src/core/nk_pbp_homebrew.c src/core/nk_disc_expand.c src/core/nk_disc_verify.c src/core/nk_zip.c src/core/nk_steam_shortcuts.c src/core/nk_data_migrate.c src/core/nk_memstick_layout.c src/core/generated/nk_title_catalog.c
+PLAYER_CORE_SOURCES := src/core/nk_shared_helpers.c src/core/nk_font.c src/rt/pgf_public.c src/rt/texrepl.c src/rt/texrepl_dds.c src/core/nk_pgf_host.c src/core/nk_iso.c src/core/nk_library.c src/core/nk_launch.c src/core/nk_title_manifest.c src/core/nk_xb.c src/core/nk_input_profile.c src/core/nk_json.c src/core/nk_adhoc_relay.c src/core/nk_cheats.c src/core/nk_psp_crypto.c src/core/nk_psp_keystore.c src/core/nk_psp_builtin_keys.c src/core/nk_psp_aes.c src/core/nk_psp_sha1.c src/core/nk_psp_ec.c src/core/nk_psp_kirk.c src/core/nk_psp_prx.c src/core/nk_psp_kle.c src/core/nk_psp_inflate.c src/core/nk_psp_container.c src/core/nk_psp_amctrl.c src/core/nk_psp_lzrc.c src/core/nk_psp_npumdimg.c src/core/nk_psp_psar_fonts.c src/core/nk_pbp_homebrew.c src/core/nk_disc_expand.c src/core/nk_disc_verify.c src/core/nk_zip.c src/core/nk_steam_shortcuts.c src/core/nk_data_migrate.c src/core/nk_memstick_layout.c src/core/generated/nk_title_catalog.c
 PLAYER_RCHEEVOS_SOURCES := $(wildcard third_party/rcheevos/src/*.c) \
 	$(wildcard third_party/rcheevos/src/rapi/*.c) \
 	$(wildcard third_party/rcheevos/src/rcheevos/*.c) \

@@ -1357,9 +1357,11 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;", source)
         self.assertNotIn("sci.preTransform     = caps.currentTransform;", source)
         self.assertIn("sdl3vk_swap_extent((int)caps.supportedTransforms", source)
-        events = re.search(r"#if defined\(__ANDROID__\)\n\s*case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:"
-                           r".*?case SDL_EVENT_DISPLAY_ORIENTATION:.*?#endif", source, re.S)
-        self.assertIsNotNone(events, "the presenter does not follow SDL's window size events on Android")
+        # The size event is every platform's (#5667), the turn of the display is Android's.
+        events = re.search(r"(?<!#if defined\(__ANDROID__\))\n\s*case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:\n[^\n]*"
+                           r"s_swapchain_resize_pending = 1;\n\s*break;\n#if defined\(__ANDROID__\)\n"
+                           r"\s*case SDL_EVENT_DISPLAY_ORIENTATION:.*?#endif", source, re.S)
+        self.assertIsNotNone(events, "the presenter does not follow SDL's window size events")
         # The call each present makes, in present_common itself (the overlay query has its own,
         # which must not stand in for it). The decisions are the pure functions the host selftest
         # drives (tests/native/gpu_capture_selftest.c and the lifecycle legs in sdl3vk_selftest.inc).
@@ -3636,9 +3638,9 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
         self.assertIn("target_compile_options(${nk_target} PRIVATE -UNDEBUG)", cmake)
         for test in ("sr_coro_test", "fp_convert_test", "ge_float24_test", "ge_raster_ref_test"):
             self.assertIn(f"add_test(NAME {test} ", cmake)
-        # src/rt/sr_coro.c does not build on macOS (ELF-only assembly, no _XOPEN_SOURCE for
-        # Apple's ucontext), so neither coroutine target may be defined there.
-        self.assertRegex(cmake, r"if\(NOT APPLE\)\n\s*add_executable\(test_sr_coro ")
+        # macOS uses the stack-switch backend by default, so its coroutine test is defined
+        # everywhere. The separate assembly test stays off macOS.
+        self.assertRegex(cmake, r"(?m)^add_executable\(test_sr_coro ")
         self.assertRegex(cmake, r"if\(NOT WIN32 AND NOT ANDROID AND NOT APPLE\n"
                                 r"\s*AND CMAKE_SYSTEM_PROCESSOR [^\n]*\n"
                                 r"(?:\s*#.*\n)*\s*add_executable\(test_sr_coro_asm ")
@@ -4381,7 +4383,7 @@ class AndroidPackageExportTests(unittest.TestCase):
                 seen.append(os.environ.get("CC"))
                 return []
 
-            args = self._command_args(disc_id=disc, target=target, iso_path=image)
+            args = self._command_args(disc_id=disc, target=target, iso_path=image, no_decrypt=False)
             output = io.StringIO()
             with self.subTest(target=target), \
                     mock.patch.dict(os.environ, {"CC": "the-users-own-cc"}), \
@@ -7599,7 +7601,7 @@ class AndroidBundleWriterTests(unittest.TestCase):
                 self.assertEqual(
                     self.nk_cli._is_valid_android_file_entry_name(name, GOLDEN_DISC_ID), allowed)
 
-    def test_a_long_module_name_is_named_before_the_build(self) -> None:
+    def test_all_long_module_names_are_logged_before_the_build(self) -> None:
         """#5581: a title manifest allows a 128-character module name and the exported file 64. An
         Android build names such a module before it compiles; a PC build has no such file."""
         import title_manifest  # noqa: PLC0415
@@ -7623,22 +7625,57 @@ class AndroidBundleWriterTests(unittest.TestCase):
                 entry_root = self.root / "entry"
                 reporter = mock.Mock(is_json_stdout=json_stdout, log_file=None)
                 st = self.nk_cli._PackageBuild(
-                    args=object(), stage_observer=None, reporter=reporter, entry={},
+                    args=types.SimpleNamespace(target="android" if target_dir == export else "host"),
+                    stage_observer=None, reporter=reporter, entry={},
                     entry_root=entry_root, entry_package=entry_root / "package",
                     user_root=self.root, target_dir=target_dir, module_dir=module_dir)
                 stdout = io.StringIO()
-                with mock.patch("sys.stdout", stdout):
-                    self.nk_cli._package_codegen(st)
+                with mock.patch("sys.stdout", stdout), \
+                     mock.patch.object(self.nk_cli, "_package_cache_check", return_value=0) as cache:
+                    if named:
+                        with self.assertRaises(self.nk_cli.PackageBuildError):
+                            self.nk_cli._run_package_build_stages(st)
+                        cache.assert_not_called()
+                    else:
+                        self.assertEqual(self.nk_cli._run_package_build_stages(st), 0)
+                        cache.assert_called_once_with(st)
                 expected = [
-                    f"ANDROID_FILE_SKIPPED: the module name {name} has {len(name)} characters, and "
-                    f"the exported file allows 64. This build makes the two folders, but not "
-                    f"{disc}.nkandroid." for name in named]
+                    f"ANDROID_MODULE_NAME_TOO_LONG: the module name {name} has {len(name)} characters. "
+                    "The exported file allows 64." for name in named]
                 logged = [call.args[0] for call in reporter.log.call_args_list
                           if call.args[0].startswith("ANDROID_")]
                 self.assertEqual(logged, expected)
                 printed = [line for line in stdout.getvalue().splitlines()
                            if line.startswith("ANDROID_")]
                 self.assertEqual(printed, [] if json_stdout else expected)
+
+    def test_a_long_module_name_is_named_before_the_build(self) -> None:
+        """#5581: an Android export must fit even when the package is already cached."""
+        import title_manifest  # noqa: PLC0415
+
+        for target, length in (("android", 65), ("android", 128), ("android", 64),
+                               ("android", 0), ("host", 128)):
+            with self.subTest(target=target, length=length):
+                modules = self.root / f"{target}-{length}"
+                name = "a" * (length - 4) + ".prx"
+                if length:
+                    self.assertIsNotNone(title_manifest.FILENAME_RE.fullmatch(name))
+                    modules.mkdir()
+                    (modules / name).write_bytes(b"x")
+                st = self.nk_cli._PackageBuild(
+                    args=mock.Mock(target=target), stage_observer=None, reporter=mock.Mock(),
+                    entry={}, module_dir=modules if length else None)
+                with mock.patch.object(self.nk_cli, "_package_cache_check", return_value=0) as cache:
+                    if target == "android" and length > 64:
+                        with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
+                            self.nk_cli._run_package_build_stages(st)
+                        self.assertIn("ANDROID_MODULE_NAME_TOO_LONG", str(caught.exception))
+                        self.assertIn(name, str(caught.exception))
+                        self.assertIn("64", str(caught.exception))
+                        cache.assert_not_called()
+                    else:
+                        self.assertEqual(self.nk_cli._run_package_build_stages(st), 0)
+                        cache.assert_called_once_with(st)
 
     def test_refuses_missing_required_entries(self) -> None:
         disc = GOLDEN_DISC_ID

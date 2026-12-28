@@ -2806,7 +2806,7 @@ def _current_package_cache_key(
         input_hashes=input_hashes,
         title_input_identity=title_input_identity,
         codegen_options=options,
-        analyzer_sha256=package_cache.analyzer_sources_sha256(ROOT / "tools"),
+        analyzer_sha256=package_cache.analyzer_sources_sha256(ROOT),
         codegen_sha256=package_cache.sha256_file(ROOT / "tools" / "codegen.py"),
         compiler=package_cache.compiler_identity(
             environment.get("CC", "gcc"), repository_root=ROOT, environment=environment
@@ -3309,13 +3309,15 @@ def lower_build_priority() -> bool:
         return False
 
 
-def build_speed_log_line(speed: str, override: str | None) -> str:
+def build_speed_log_line(speed: str, override: str | None, *, first_build: bool = False) -> str:
     """The build log's line naming the build speed, and NK_PACKAGE_JOBS when it overrides."""
     what = {
         "background": "at most 2 jobs, below normal priority",
         "balanced": "jobs sized to the free memory and the CPUs, at most 8",
         "fastest": "a job for every logical CPU the free memory allows",
     }[speed]
+    if first_build:
+        what = f"first build with the player idle, {what}"
     line = f"BUILD_SPEED: {speed} ({what})"
     if override is not None and override.strip():
         line += (f"; {_PACKAGE_JOBS_ENV}={override.strip()} overrides its job count "
@@ -4552,6 +4554,17 @@ def _raise_planner_disk_full(completed: subprocess.CompletedProcess[str]) -> Non
         raise PackageDiskFullError(last_line, status=completed.returncode)
 
 
+def _first_host_package(packages: Path, disc_id: str) -> bool:
+    """Check all variants after the cache check has restored any interrupted swap."""
+    try:
+        return not any(path.name.upper() == disc_id or path.name.upper().startswith(disc_id + "-")
+                       for path in packages.iterdir())
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def _package_codegen(st):
     """Plan the build command and, for a codegen stage, generate the AOT code."""
     (args, decision, entry_package, entry_root, reporter, stage_observer, target_dir, target_valid) = (
@@ -4564,8 +4577,6 @@ def _package_codegen(st):
         st.target_dir,
         st.target_valid,
     )
-    if st.module_dir is not None and _is_android_export_package(target_dir):
-        _report_long_module_names(st.module_dir, target_dir.name, reporter)
     aot_stage_dir = getattr(args, "aot_stage_dir", None)
     reuse_source = None
     native_only = False
@@ -4589,8 +4600,14 @@ def _package_codegen(st):
     )
     _name_shared_build_root(build_environment, st.user_root)
     speed = getattr(args, "build_speed", None) or _BUILD_SPEED_DEFAULT
+    override = build_environment.get(_PACKAGE_JOBS_ENV)
+    first_build = (speed == "balanced" and getattr(args, "idle_player", False)
+                   and not (override or "").strip() and _package_target(args) == "host"
+                   and _first_host_package(target_dir.parent, st.disc_id))
+    if first_build:
+        speed = "fastest"
     build_environment[_BUILD_SPEED_ENV] = speed
-    reporter.log(build_speed_log_line(speed, build_environment.get(_PACKAGE_JOBS_ENV)))
+    reporter.log(build_speed_log_line(speed, override, first_build=first_build))
     command = _package_planner_command(st, build_dir)
     if reuse_source is not None:
         command.extend(("--reuse-aot-from", str(reuse_source)))
@@ -5074,8 +5091,8 @@ def _is_valid_android_file_entry_name(name: str, disc_id: str) -> bool:
     packages/<DISC>/<rel> or title-input-identities/<DISC>/<rel>: 1 to 8 components of
     1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The C reader
     (nk_title_manifest_unpack_android_file) applies the same rule. A guest module name may
-    be longer (title_manifest.FILENAME_RE): _report_long_module_names says so before the
-    build. The limit stays, because an older app would call such a file damaged.
+    be longer (title_manifest.FILENAME_RE). Check it before reusing or building a package.
+    The limit stays because an older app would call such a file damaged.
     """
     if not name.isascii() or not 1 <= len(name) <= ANDROID_FILE_MAX_NAME:
         return False
@@ -5089,17 +5106,20 @@ def _is_valid_android_file_entry_name(name: str, disc_id: str) -> bool:
                for part in relative)
 
 
-def _report_long_module_names(module_dir: Path, disc_id: str, reporter: Any) -> None:
-    """Name each guest module whose name is too long for the exported file (#5581)."""
+def _check_android_module_names(module_dir: Path, reporter: _BuildProgressReporter) -> None:
+    """Name every module the app cannot unpack and refuse the export (#5581)."""
+    first_error = None
     for name in sorted(path.name for path in module_dir.iterdir() if path.is_file()):
         if len(name) <= ANDROID_FILE_MAX_COMPONENT:
             continue
-        line = (f"ANDROID_FILE_SKIPPED: the module name {name} has {len(name)} characters, and the "
-                f"exported file allows {ANDROID_FILE_MAX_COMPONENT}. This build makes the two folders, "
-                f"but not {disc_id}{ANDROID_FILE_SUFFIX}.")
+        line = (f"ANDROID_MODULE_NAME_TOO_LONG: the module name {name} has {len(name)} characters. "
+                f"The exported file allows {ANDROID_FILE_MAX_COMPONENT}.")
         if not reporter.is_json_stdout:
             print(line)
         reporter.log(line)
+        first_error = first_error or line
+    if first_error:
+        raise PackageBuildError(first_error)
 
 
 def write_android_file(export_root: Path, disc_id: str) -> Path:
@@ -5609,6 +5629,8 @@ def _run_package_build_stages(st: Any) -> int:
             return _run_n3ds_export(st)
         except title_codegen_plan.PackageRouteError as exc:
             raise PackageBuildError(f"{exc.code}: {exc}") from exc
+    if st.module_dir is not None and _android_export_build(st.args):
+        _check_android_module_names(st.module_dir, st.reporter)
     rc: int | None = _package_cache_check(st)
     if rc is not None:
         return rc
@@ -5703,7 +5725,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         inputs = report_bundle.ReportInputs(
             user_data_root=user_root, logs_dir=logs_dir, config_dir=config_dir,
             title_id=args.title or "", title_name=args.title_name or "", region=args.region or "",
-            flight_recorder=args.flight_recorder, build_commit=args.build_commit or "")
+            flight_recorder=args.flight_recorder, build_commit=args.build_commit or "",
+            include_power_and_refresh=args.include_power_and_refresh)
         doctor = (
             (lambda _root: "nk_doctor was skipped (--no-doctor).")
             if args.no_doctor else report_bundle.run_doctor
@@ -9055,6 +9078,8 @@ def main() -> int:
     p_report.add_argument("--flight-recorder", type=Path, help="A flight-recorder bundle to summarise")
     p_report.add_argument("--output-dir", type=Path, help="Where the ZIP goes (default <user data>/reports)")
     p_report.add_argument("--no-doctor", action="store_true", help="Leave out the toolchain check (faster)")
+    p_report.add_argument("--include-power-and-refresh", action="store_true",
+                          help="Add the power state and display refresh rates to about.txt")
     p_report.add_argument("--preview", action="store_true", help="List the files without writing the ZIP")
     p_report.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_report.set_defaults(func=cmd_report)
@@ -9164,6 +9189,7 @@ def main() -> int:
     p_build.add_argument("--no-shared-libraries", action="store_true",
                          help="compile the disc's system libraries for this game only, "
                               "without the shared library cache")
+    p_build.add_argument("--idle-player", action="store_true", help=argparse.SUPPRESS)
     p_build.add_argument("--build-speed", choices=_BUILD_SPEEDS, default=_BUILD_SPEED_DEFAULT,
                          help="background: at most 2 jobs at low priority; balanced (default): "
                               "jobs sized to the free memory and the CPUs, at most 8; fastest: "

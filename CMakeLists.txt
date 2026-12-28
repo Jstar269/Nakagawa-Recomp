@@ -15,6 +15,13 @@ else()
     add_compile_options(-Wall -Wextra -Werror)
 endif()
 
+if(APPLE)
+    # Files define _POSIX_C_SOURCE / _XOPEN_SOURCE for Linux; on macOS those macros
+    # hide BSD/Darwin declarations (flock, O_NOFOLLOW, st_mtimespec, MAP_ANONYMOUS,
+    # pthread_get_stackaddr_np, etc.) unless _DARWIN_C_SOURCE is also defined.
+    add_compile_definitions(_DARWIN_C_SOURCE)
+endif()
+
 # Application identity (#3395; docs/FORKING.md, "Give your build its own name"), as in the
 # Makefile: APP_NAME (the display name) and APP_ID (the application ID, such as Example.Port)
 # rename the build, so it installs and runs beside a Nakagawa Recomp install. With neither set
@@ -68,6 +75,7 @@ set(CORE_SOURCES
     src/core/nk_pgf_host.c
     src/rt/pgf_public.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_iso.c
     src/core/nk_library.c
     src/core/nk_launch.c
@@ -1040,20 +1048,16 @@ endif()
 # runs them on its target too: on Android the coroutine test exercises the stack-switch backend
 # bionic needs and the FP test the AArch64 FPCR window, on the device's own CPU.
 set(NK_RUNTIME_SELFTEST_C_OPTIONS $<$<NOT:$<C_COMPILER_ID:MSVC>>:-fno-strict-aliasing>)
-# src/rt/sr_coro.c builds on Windows (fibers), Linux (ucontext) and Android (stack switch), not
-# on macOS: its stack-switch assembly is ELF-only, and its ucontext route lacks the
-# _XOPEN_SOURCE that Apple's <ucontext.h> requires. The macOS port is #329.
-if(NOT APPLE)
-    add_executable(test_sr_coro tests/native/sr_coro_selftest.c src/rt/sr_coro.c)
-    target_include_directories(test_sr_coro PRIVATE src/rt src/core)
-    target_compile_options(test_sr_coro PRIVATE ${NK_RUNTIME_SELFTEST_C_OPTIONS})
-    if(WIN32)
-        target_link_libraries(test_sr_coro PRIVATE psapi)
-    else()
-        target_link_libraries(test_sr_coro PRIVATE m)
-    endif()
-    add_test(NAME sr_coro_test COMMAND test_sr_coro)
+# src/rt/sr_coro.c builds on Windows (fibers), Linux (ucontext), Android and macOS (stack switch).
+add_executable(test_sr_coro tests/native/sr_coro_selftest.c src/rt/sr_coro.c)
+target_include_directories(test_sr_coro PRIVATE src/rt src/core)
+target_compile_options(test_sr_coro PRIVATE ${NK_RUNTIME_SELFTEST_C_OPTIONS})
+if(WIN32)
+    target_link_libraries(test_sr_coro PRIVATE psapi)
+else()
+    target_link_libraries(test_sr_coro PRIVATE m)
 endif()
+add_test(NAME sr_coro_test COMMAND test_sr_coro)
 if(NOT WIN32 AND NOT ANDROID AND NOT APPLE
         AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
     # x86-64 and AArch64 System V (ELF) hosts, as in mk/selftests.mk. Android builds the
@@ -1418,6 +1422,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/cheats.c
     src/core/nk_cheats.c
     src/rt/ge_capture.c
+    src/rt/ge_thread.c
     src/rt/vfpu_interp.c
     src/rt/hle.c
     src/rt/hle_audio.c
@@ -1491,6 +1496,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/gpu_sdl3vk/tex_scale.c
     src/rt/gpu_sdl3vk/glyph_recon.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_zip.c
     src/core/nk_psp_inflate.c
     third_party/xbrz/xbrz.c
@@ -1498,6 +1504,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/gpu_sdl3vk/ace_smooth.c
     src/rt/gpu_sdl3vk/ace_hud.c
     src/rt/gpu_sdl3vk/fsr1_pass.c
+    src/rt/gpu_sdl3vk/hdr_pass.c
     src/rt/gpu_sdl3vk/anime4k_pass.c
     src/core/nk_input_profile.c
     src/core/nk_font.c

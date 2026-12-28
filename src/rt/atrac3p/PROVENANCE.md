@@ -337,15 +337,15 @@ contract:
   negation is project-authored and MEASURED on a PSP-3000 (firmware 6.61,
   #1096, probe `at3-decode`): the PSP decoder's waveform is FFmpeg's negated.
   It never routes AT3 data through the ATRAC3+ context.
-- HLE's first-frame trimming from an 8-byte RIFF `fact` chunk's delay `d` is
-  MEASURED on a PSP-3000 (firmware 6.61, #1096, PSP-AT3-002
-  `at3-delay-sweep`) and lives in `src/rt/hle_audio_codec.c`
-  (`atrac3_first_frame_skip()`, `atrac3_first_frame_rule()`): for `d == 0`
-  or `955 <= d <= 1797` the first decode drops the leading
-  `(d + 69) mod 1024` samples of the first frame; for `1 <= d <= 954`
-  `sceAtracDecodeData` returns `0x80630002` with no samples.
-- `sceAtracSetData`'s fit rule lives in `atrac_parse_track()`: a track with an
-  8-byte `fact` chunk is accepted exactly when its fact samples + `d` + the
+- PSP `at3-starts` (2026-12-27, menu, boot 458, #5685, #5634, #3703) matched
+  ATRAC3 output to decoded file sample `d + 69`, including after seeks and
+  loops. The offset `d` is word three of a 12- or 16-byte `fact` chunk or word
+  two of an 8-byte one. Zero, a 4-byte chunk and no chunk mean 1024. Without
+  the chunk the remaining samples fill the data frames. The refusals at
+  offsets 1 to 954 in #1096 were on one stream. Their cause is unknown.
+  ATRAC3+ was skipped in the menu.
+- `atrac_parse_track()` checks the fit for ATRAC3 and for ATRAC3+ with an
+  8-byte `fact` chunk. The track fits when its fact samples + `d` + the
   decoder delay (69 for ATRAC3, 368 for ATRAC3+) fit its data frames × the
   samples per frame, where `d == 0` counts as one whole frame. One sample over
   is refused with `0x80630008`, keeping no data. Evidence: hrydgard/pspautotests
@@ -358,19 +358,23 @@ contract:
   for ATRAC3 through `sceAtracSetData` at `1387 .. 3072`, with no upper delay
   bound. The data chunk's own size counts, also past the RIFF size or the
   file's end (`headerfields.expected` and `c0mono.expected`, ATRAC3).
-  `NOT_MEASURED`: the MOut calls, which share the check, and 4-byte and
-  12-byte `fact` chunks, which are not checked. Counting a partial last frame
+  `INFERRED` (#5930): a track whose RIFF size is too small for its data chunk
+  plays all the data the buffer holds, and so does one whose data chunk claims
+  too much, up to the end of the buffer; a first piece of 44 bytes or more that
+  ends before the data chunk's header is refused with `0x80630011`, which
+  `setdata.expected` has for no bytes at all (a shorter one gets that code from
+  the calls that take an ID, and `0x80630006` from those that give one); a whole file without a data chunk is refused with
+  `0x80630006`, which it has for zeroed data. No PSP run covers the three.
+  `NOT_MEASURED` for the MOut calls and for ATRAC3+ with 4-byte and 12-byte
+  `fact` chunks. Counting a partial last frame
   (the data bytes rounded up to frames) stays `INFERRED`, because those tracks
   held whole frames. The HLE matches every call of the sweep's fitting tracks
   from 1387 to 3072, with the end flag, the position between the calls and
-  `0x80630024` after the end (#3776). Which decoded samples the calls carry is
-  not measured (the frames are silent). Delays `1798 .. 1854` (the length
-  rule is applied) and a 12-byte `fact` chunk (the full decoder frame is
-  kept) stay `NOT_MEASURED`, and the HLE reports `ATRAC3_NOT_MEASURED` once.
-  A sweep with sound (PSP-AT3-003, 2026-12-23, #3703) measured which frames
-  are heard. Its frame numbers are relative; the comment above
-  `atrac_decoder_delay()` places them in the file. A 12-byte `fact` chunk
-  whose two offsets are equal follows the pspautotests `sas` record.
+  `0x80630024` after the end (#3776).
+- PSP-AT3-003 (2026-12-23, #3703) measured which samples the calls returned
+  on whole ATRAC3 tracks with sound at delays up to 3072. The comment above
+  `atrac_decoder_delay()` maps the probe's relative frame numbers to the file.
+  A game's own use was not measured.
 
 ## Licensing notes
 

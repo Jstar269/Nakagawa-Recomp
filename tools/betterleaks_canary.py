@@ -52,6 +52,8 @@ LIMIT_SKIP = "skipped Git content over a limit"
 # file holds no scanner-shaped literal.
 PLAYER_STATE_TEST = "tests/native/test_player_state.c"
 PLAYER_STATE_ALLOWED = "libadler." + "1951" + "c218" + ".prx"
+# The file that holds the exceptions, at the root of a scanned repository.
+CONFIG_NAME = CONFIG.name
 # The scanner's default allow markers, built here so that no tracked line carries one.
 ALLOW_MARKERS = ("betterleaks" + ":allow", "gitleaks" + ":allow")
 
@@ -152,6 +154,16 @@ def _write_synthetic_fixture(path: Path, content: str) -> None:
         stderr=subprocess.DEVNULL,
         check=True,
     )
+
+
+def _config_with_exceptions(*exceptions: tuple[str, str]) -> str:
+    """The scanner's own rules with exact (path, value) exceptions, in .betterleaks.toml's form."""
+    clauses = " ||\n".join(
+        f'(attributes["path"] == "{path}" &&\n finding["rule_id"] == "generic-api-key" &&\n'
+        f' finding["secret"] == "{value}")'
+        for path, value in exceptions
+    )
+    return f"minVersion = \"2.0.0\"\nfilter = '''\n{clauses}\n'''\n\n[extend]\nuseDefault = true\n"
 
 
 def _build_canaries(directory: Path) -> list[tuple[str, str]]:
@@ -397,6 +409,51 @@ keywords = ["ghp_"]
             ),
             leaks=True,
         )
+
+        # The hosted history scan also reads the exceptions of a pull request's base commit
+        # (ci.yml, "Scan reachable sanitized Git history with Betterleaks"): one that is there
+        # takes effect, one that the pull request adds beside its own value does not (#5382).
+        origin = temp_root / "exception-origin-repo"
+        origin.mkdir()
+        run_git(["init", "-q"], cwd=origin, check=True, capture_output=True)
+        by_base = ("by-base.txt", _material("excepted-by-the-base", 48))
+        by_head = ("by-head.txt", _material("excepted-by-the-head", 48))
+        commits: dict[str, str] = {}
+        for name, path, content in (
+            ("base", CONFIG_NAME, _config_with_exceptions(by_base)),
+            ("value-the-base-allows", by_base[0], f'api_key = "{by_base[1]}"\n'),
+            ("own-exception", CONFIG_NAME, _config_with_exceptions(by_base, by_head)),
+            ("value-it-allows-itself", by_head[0], f'api_key = "{by_head[1]}"\n'),
+        ):
+            (origin / path).write_text(content, encoding="utf-8")
+            run_git(["add", path], cwd=origin, check=True, capture_output=True)
+            run_git(["commit", "-qm", name], cwd=origin, check=True)
+            commits[name] = run_git(
+                ["rev-parse", "HEAD"], cwd=origin, check=True, capture_output=True, text=True
+            ).stdout.strip()
+        base_config = temp_root / "exception-origin-base.toml"
+        base_config.write_bytes(run_git(
+            ["show", f"{commits['base']}:{CONFIG_NAME}"], cwd=origin, check=True, capture_output=True
+        ).stdout)
+        for label, config, head, leaks in (
+            ("exception-from-the-base", base_config, "value-the-base-allows", False),
+            # Adding an exception is no finding of its own, or none could ever land.
+            ("exception-added-without-a-value", base_config, "own-exception", False),
+            ("exception-added-by-the-head", base_config, "value-it-allows-itself", True),
+            # The same exception counts once its own file is read: only its origin decided above.
+            ("exception-read-from-the-head", origin / CONFIG_NAME, "value-it-allows-itself", False),
+        ):
+            _require(
+                label,
+                _scan(
+                    binary,
+                    "git",
+                    str(origin),
+                    config=config,
+                    extra=(*HISTORY_OPTIONS, f"--revision={commits['base']}..{commits[head]}"),
+                ),
+                leaks=leaks,
+            )
 
         # A blob over the limit is skipped with only a warning, even with a secret in it.
         # Make the pinned scanner print that warning, so a reworded one fails here and

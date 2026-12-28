@@ -8353,11 +8353,12 @@ class TestTwoUpdateTransforms(unittest.TestCase):
     CAPABILITIES = ("two_update_motion", "launch_velocity_write")
 
     def _world(self) -> list[int]:
-        return [_lui(V0, 0), _lvs(self.G_VREG, self.DATA, V0), _lui(V0, 0), _lwc1(self.F0, self.DATA + 4, V0),
+        hi = self.DATA >> 16
+        return [_lui(V0, hi), _lvs(self.G_VREG, self.DATA, V0), _lui(V0, hi), _lwc1(self.F0, self.DATA + 4, V0),
                 JR_RA, NOP]
 
     def _integrate(self) -> list[int]:
-        return [_lui(V0, 0), _lwc1(self.F13, self.DATA + 0xC, V0), _lvq(self.GRAVITY_VREG, 0x40, A0),
+        return [_lui(V0, self.DATA >> 16), _lwc1(self.F13, self.DATA + 0xC, V0), _lvq(self.GRAVITY_VREG, 0x40, A0),
                 _lwc1(self.F2, 0x50, A0), _lwc1(self.F4, self.DATA + 8, V0), _fpu_s(0x02, self.F2, self.F2, self.F4),
                 _lwc1(self.F0, self.DATA + 0x10, V0), _fpu_s(0x01, self.F3, self.F0, self.F2), JR_RA, NOP]
 
@@ -9147,6 +9148,38 @@ class TestTwoUpdateTransforms(unittest.TestCase):
                     self.assertIn("enhancement package refused (fail-closed)", output)
                     self.assertIn(why, output)
                     self.assertEqual(text, "")
+
+    def test_a_reference_resolves_in_a_program_loaded_at_the_usual_address(self) -> None:
+        """analyze.Elf moves the sections of a relocatable program to its load address, so the constant
+        reader takes them as they are (#5704): the same references resolve at 0 and at 0x08804000."""
+        from analyze import Elf
+
+        expected = {name: self._resolve()[name] for name in ("GRAVITY", "LAUNCH", "BOOST")}
+        for base in (0, 0x08804000):
+            with self.subTest(base=hex(base)), tempfile.TemporaryDirectory() as tmp_dir:
+                loaded = type(self)()   # the same guest, its words as the loader leaves them at base
+                for name in ("ENTRY", "WORLD", "INTEGRATE", "STATE", "IMPULSE", "LAUNCH", "TUNE", "SURGE",
+                             "END", "DATA"):
+                    setattr(loaded, name, getattr(self, name) + base)
+                words = loaded._words()
+                image = {addr - base: word for addr, word in words.items()}
+                image.update({self.DATA + 4 * i: w for i, w in enumerate(struct.unpack("<5I", self._data()))})
+                elf_bytes = _write_synthetic_mips_elf(
+                    Path(tmp_dir) / "loaded.prx", image, self.ENTRY,
+                    sections=((".text", self.ENTRY, self.END - self.ENTRY, 6), (".rodata", self.DATA, 20, 2)),
+                    elf_type=0xFFA0)
+                elf = Elf(elf_bytes, base=base)
+                read_const = enhancement_package.elf_constant_reader(elf)
+                self.assertEqual(read_const(loaded.DATA, 20), self._data())
+                self.assertIsNone(read_const(loaded.DATA + 20, 4))       # past the section
+                self.assertIsNone(read_const(loaded.ENTRY, 4))           # code is no constant
+                sha256 = hashlib.sha256(elf_bytes).hexdigest()
+                resolved = verify_and_resolve_sites(
+                    loaded._package(words, sha256), executable_sha256=sha256, symbol_to_addr=loaded._symbols(),
+                    read_words_fn=enhancement_package.elf_readers(elf)[0], read_const_fn=read_const,
+                    known_functions=loaded._known())
+                rewrites = {entry["id"]: entry["rewrite"] for entry in resolved.values()}
+                self.assertEqual({name: rewrites[name] for name in expected}, expected)
 
     def test_phase_follows_the_states_float32_time_for_hours(self) -> None:
         """The phase is the parity of the number of updates since the state's time was zero, read
@@ -10738,6 +10771,7 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 "}\n"
                 f"static void {callee.group(1)}(CpuState *s) {{ s->r[2] = 7u; waits++; advance(next_vblank); }}\n"
                 "int sched_wait_permitted(void) { return wait_permitted; }\n"
+                "int sched_is_intr_context(void) { return 0; }\n"
                 "/* Late pad sampling's wait hook; this harness runs no pad plan. */\n"
                 "void sr_enhancement_update_waits(void) {}\n"
                 "void sched_delay_current_dispatching(uint64_t usec) {\n"
@@ -10884,7 +10918,7 @@ SrGuestLaneHold sr_guest_lane_hold;
 SrTailTransfer sr_tail_transfer;
 int nk_enhancement_on(void) { return 1; }
 uint32_t nk_enhancement_updates;
-static uint32_t s_pad_update_uid, s_pad_update_speed, counter, s_vcount;
+static uint32_t s_pad_update_uid, s_pad_update_speed, s_pad_update_epoch, counter, s_vcount;
 static uint64_t s_pad_update_pauses, now, next_vblank = PERIOD_NS, last_hold;
 static unsigned calls, blocks, skips;
 static int s_dispatch_enabled = 1, s_interrupts_enabled = 1;
@@ -10893,16 +10927,19 @@ static uint32_t guest_word(uint32_t a) { if (a != COUNTER_ADDR) abort(); return 
 static int ge_log_on(void) { return 0; }
 uint32_t sched_current_uid(void) { return 0x101u; }
 int sched_is_intr_context(void) { return 0; }
+int sched_servicing_interrupts(void) { return 0; }
 int sched_pause_pending(void) { return 0; }
 uint64_t sched_pause_count(void) { return 0; }
 int sched_fast_forward_on(void) { return 0; }
 uint32_t sched_fast_forward_speed(void) { return 1; }
+uint32_t sched_fast_forward_epoch(void) { return 0; }
 uint64_t sched_host_now_ns(void) { return now; }
 uint64_t sched_vblank_deadline_ns(void) { return next_vblank; }
 uint64_t sched_vblank_period_ns(void) { return PERIOD_NS; }
 static int pad_refresh_possible(void) { return 1; }
 static int pad_refresh_live(void) { return 1; }
 static void vtime_refresh(void) {}
+static void sched_vblank_wait_ended(void) {}  /* only the multi-period wait reads its record */
 static uint64_t s_vblank_episodes_served;
 int sr_perf_enabled;
 void sr_perf_vblank_wait(uint32_t uid, uint32_t owed) { (void)uid; (void)owed; }
@@ -10927,6 +10964,7 @@ void sched_delay_current_dispatching(uint64_t us) {
             f"{wait_source}\n"
             f"{hle_sources.function_text('void sr_enhancement_update_begin(void)')}\n"
             f"{hle_sources.function_text('void sr_enhancement_update_waits(void)')}\n"
+            f"{hle_sources.function_text('uint32_t hle_wait_refused(void)')}\n"
             f"{hle_sources.function_text('static uint32_t h_DisplayWaitVblankStart(')}\n"
             f"{self._skip_helper_source()}\n"
             f"{hle_sources.function_text('int nk_ace_load_skip_wait(')}\n"
@@ -13115,17 +13153,17 @@ class TestFormatVersion2(unittest.TestCase):
             site.update(transform=transform, **fields)
             return pkg
 
-        tick = {"alternates": ["syn_unit_move"]}
-        for pkg in (gated("gate", runs_on_press=True), gated("gate", runs_on_press=True, press_flag_offset=12),
-                    gated("gate_alt", follows_gate=True, runs_on_press=True, **tick)):
+        keys = ("runs_on_press", "press_flag_offset", "follows_gate")
+        for options in ({"runs_on_press": True}, {"runs_on_press": True, "press_flag_offset": 12},
+                        {"follows_gate": True, "runs_on_press": True}):
+            pkg = (gated("gate_alt", alternates=["syn_unit_move"], **options) if "follows_gate" in options
+                   else gated("gate", **options))
             validate_package(copy.deepcopy(pkg))
             published = self._publish(pkg)
             resolved, _ = enhancement_package.resolve_published_package(
                 published, executable=self.EXECUTABLE, read_words_fn=self._read_words, read_data_fn=self._read_data)
-            kept = {k: v for k, v in resolved["sites"][-1].items() if k in ("runs_on_press", "press_flag_offset",
-                                                                            "follows_gate")}
-            self.assertEqual(kept, {k: v for k, v in pkg["sites"][-1].items() if k in kept})
-            self.assertTrue(kept)
+            site = next(s for s in resolved["sites"] if s["id"] == "A1")
+            self.assertEqual({key: site[key] for key in keys if key in site}, options)
         for pkg, message in (
             (gated("gate_hold", runs_on_press=True), r"runs_on_press belongs only to gate, gate_alt"),
             (gated("gate", follows_gate=True), r"follows_gate belongs only to gate_alt"),

@@ -221,6 +221,10 @@ static uint64_t s_ctrl_cycle_next_us;
 uint64_t s_ctrl_live_poll_ns;
 uint32_t s_ctrl_live_taps;
 int s_ctrl_live_keyboard;
+/* The stick in s_ctrl_live came through Ace's remap, and no guest sample has taken it yet. The
+ * remap is counted when one does, once per host sample (ace_note_stick_sample). */
+int s_ctrl_live_remapped;
+static int s_ctrl_newest_remapped;   /* the newest sample's stick was counted */
 /* The buttons that were down when a system dialog (the keyboard, the message or savedata dialog)
  * took the pad's last sample, each until it is released (#5246, sr_ctrl_sample). The title sees
  * none of them, in a VBLANK sample or a late refresh. */
@@ -234,6 +238,35 @@ static uint64_t s_ctrl_read_seq;   /* guest calls handed the newest sample; neve
 static uint64_t s_ctrl_last_read_poll_ns;
 static uint32_t s_ctrl_handed_btn; /* the buttons of the newest sample a buffer call handed over */
 
+/* The window's presses (the pulses VBLANK samples took) that no guest call has been handed, by
+ * age, the newest first (#5637). The VBLANKs a stutter missed are delivered one after another,
+ * each with its own sample, before any guest thread runs, and most titles read only the newest
+ * sample: a press and release that arrived together must be in all of them. After those it stays
+ * for CTRL_TAP_SAMPLES samples in all, about as long as a person's tap (100 ms), so a title that
+ * reads once in a few VBLANKs gets it too. Not without end: a button tapped while a title loads
+ * and reads nothing for seconds must not act when it reads again, and on a PSP it would not. */
+#define CTRL_TAP_SAMPLES 6
+static uint32_t s_ctrl_taps[CTRL_TAP_SAMPLES];
+
+/* What a VBLANK sample must still carry of the presses before it. */
+uint32_t ctrl_unread_taps(void) {
+    uint32_t taps = 0u;
+    for (int i = 0; i < CTRL_TAP_SAMPLES; i++) taps |= s_ctrl_taps[i];
+    return taps;
+}
+
+/* A system dialog took the pad: it was handed what was pressed before it opened. */
+void ctrl_taps_drop(void) { memset(s_ctrl_taps, 0, sizeof s_ctrl_taps); }
+
+/* A VBLANK sample was latched with these new presses. They age by one sample, except between the
+ * VBLANKs of one catch-up (more_owed), where no guest thread could have read any. */
+void ctrl_taps_latched(uint32_t taps, int more_owed) {
+    s_ctrl_taps[0] |= taps;
+    if (more_owed) return;
+    memmove(s_ctrl_taps + 1, s_ctrl_taps, sizeof s_ctrl_taps - sizeof s_ctrl_taps[0]);
+    s_ctrl_taps[0] = 0u;
+}
+
 uint64_t ctrl_last_read_poll_ns(void) { return s_ctrl_last_read_poll_ns; }
 uint64_t ctrl_read_seq(void) { return s_ctrl_read_seq; }
 
@@ -242,7 +275,9 @@ uint64_t ctrl_read_seq(void) { return s_ctrl_read_seq; }
 static void ctrl_newest_handed(void) {
     s_ctrl_newest_delivered = 1;
     s_ctrl_read_seq++;
-    s_ctrl_last_read_poll_ns = s_ctrl_ring_poll_ns[(s_ctrl_w - 1 + CTRL_RING) % CTRL_RING];
+    const int newest = (s_ctrl_w - 1 + CTRL_RING) % CTRL_RING;
+    s_ctrl_last_read_poll_ns = s_ctrl_ring_poll_ns[newest];
+    for (int i = 0; i < CTRL_TAP_SAMPLES; i++) s_ctrl_taps[i] &= ~s_ctrl_ring[newest].btn;
 }
 
 /* Whether the newest sample may still take the host's input in place: the controller is sampled
@@ -280,6 +315,12 @@ int ctrl_refresh_newest(uint32_t buttons, uint8_t lx, uint8_t ly, uint64_t poll_
     return 1;
 }
 
+void ctrl_refresh_note_remap(void) {
+    if (s_ctrl_newest_remapped) return;
+    s_ctrl_newest_remapped = 1;
+    ace_note_stick_sample();
+}
+
 /* A pulse is a press, or a press and release, that the next sample must show. A refresh that
  * consumed one put it in the newest sample only; while no guest call has been handed that sample,
  * a reader of one buffer would never see it, where without the part the pulse would still be
@@ -305,6 +346,9 @@ void ctrl_push(const CtrlSample *smp, uint32_t ts) {
     s_ctrl_newest_refreshable = !s_ctrl_sampling_cycle && !s_ctrl_live_keyboard;
     s_ctrl_newest_delivered = 0;
     s_ctrl_newest_refresh_taps = 0u;
+    s_ctrl_newest_remapped = s_ctrl_live_remapped;
+    if (s_ctrl_live_remapped) ace_note_stick_sample();
+    s_ctrl_live_remapped = 0;
     s_ctrl_w = (s_ctrl_w + 1) % CTRL_RING;
     if (s_ctrl_w == s_ctrl_r) s_ctrl_r = (s_ctrl_r + 1) % CTRL_RING;  /* drop oldest on overflow */
     s_ctrl_sample_count++;
@@ -568,7 +612,10 @@ void sr_hle_test_ctrl_ring_reset(void) {
     s_ctrl_live_poll_ns = 0u;
     s_ctrl_live_taps = 0u;
     s_ctrl_live_keyboard = 0;
+    s_ctrl_live_remapped = 0;
+    s_ctrl_newest_remapped = 0;
     s_ctrl_dialog_held = 0u;
+    ctrl_taps_drop();
     s_ctrl_live = (CtrlSample){ 0, 0, 128, 128, 0 };
     s_ctrl_cycle_next_us = s_ctrl_sampling_cycle ? sched_vtime_us() + s_ctrl_sampling_cycle : 0u;
 }

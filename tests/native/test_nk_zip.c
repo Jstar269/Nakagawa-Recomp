@@ -396,13 +396,19 @@ static void test_write_times(const char *root) {
     /* Setting the time flushes the file, and a flush that fails (a full disk) drops the bytes. The
        extraction must still fail, not leave a cut-off save. */
     {
-        struct rlimit before, none;
-        void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+        struct rlimit before = {0}, none;
         NkZipStatus status;
         path_join(path, sizeof(path), root, "times-full");
-        CHECK(nk_platform_mkdir_p(path) &&
-                  nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
-                  getrlimit(RLIMIT_FSIZE, &before) == 0, "the archive opens again");
+        reader = NULL;
+        const bool ready = nk_platform_mkdir_p(path) &&
+            nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
+            getrlimit(RLIMIT_FSIZE, &before) == 0;
+        CHECK(ready, "the archive opens again and the file size limit is read");
+        if (!ready) {   /* without the old limit, setting one would cut every later write for good */
+            nk_zip_reader_close(reader);
+            return;
+        }
+        void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
         none = before;
         none.rlim_cur = 0;
         (void)setrlimit(RLIMIT_FSIZE, &none);

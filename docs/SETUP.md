@@ -79,8 +79,11 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   slower. Keep the player's data folder on an SSD if you can.
 - **Processor.** Settings > Build tools and cache > Build speed helps size the compile job count. With known
   memory and CPU counts and no job override, Balanced, the default, caps the plan at eight jobs, Background at two,
-  and Fastest uses the CPU and memory limits alone. Background also requests low priority. The planner selects at least one
-  job even if none fit beside the memory reserve. Without a memory reading it selects two jobs, or one if
+  and Fastest uses the CPU and memory limits alone. For a game's first build, the player uses Fastest
+  in place of Balanced if no game is running or starting in that window and no build holds a lock
+  in the same data folder. Your setting stays the same. Background also requests low priority.
+  The planner selects at least one job even if none fit beside the memory reserve.
+  Without a memory reading it selects two jobs, or one if
   the logical CPU count is one or unknown. An unknown CPU count gives one job even when memory is known.
   Set `NK_PACKAGE_JOBS` before starting the player to override those job limits. The planner clamps an integer
   override to 1–8. `nk_cli.py build-package` accepts the same speeds with `--build-speed`.
@@ -201,14 +204,15 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1016-smooth-far-textures-host-mip-chains).
 - **Texture packs (Texture pack).** Experimental. A part of Enhanced and Ace, off by default and in no graphics preset. On a
   game's Enhanced page, **Texture pack folder** picks the folder of a pack you made or downloaded for that game (a folder
-  that holds a `textures.zip` is read from that ZIP), and turns **Texture pack** on for it; the row shows the folder's name and how many textures it lists.
+  that holds a `textures.zip` is read from that ZIP, and a pack in a memory stick's `PSP/TEXTURES/<disc ID>` is found from
+  the stick's folder), and turns **Texture pack** on for it; the row shows the folder's name and how many textures it lists.
   **Add a texture pack (.zip)** takes a pack's ZIP instead and keeps a checked copy under
   `texture-packs/<disc ID>` in the data folder ([how it works](YOUR_OWN_GAMES.md#texture-packs)). Packs use the
-  layout PSP emulators read (a `textures.ini` and hash-named PNG files), and Nakagawa ships none. A pack whose folder,
+  layout PSP emulators read (a `textures.ini` and hash-named PNG or DDS files), and Nakagawa ships none. A pack whose folder,
   ZIP or `textures.ini` cannot be read, or whose `[games]` section lists other games only, is refused with the reason,
   before it is stored and again before each launch, where **Play without the pack** starts that run without it. An image the pack lists that is missing or does not decode is
   skipped on its own, and that texture is drawn as the game made it.
-  The launch line carries `texpack=on` and the folder travels as `SR_TEX_REPLACE`. It changes the frames the game
+  The launch line carries `texpack=on` and `SR_TEX_REPLACE` names the folder or ZIP. It changes the frames the game
   can read back ([section 11.3.4](ENHANCEMENT_CONTRACT.md#1134-texture-replacement-texpackon)); the rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1012-texture-replacement), and how to use one is in
   [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md#texture-packs).
@@ -224,7 +228,7 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   one straight strip, one PSP pixel wide, instead of a stair of squares; horizontal and vertical lines stay as they are.
   The launch line carries `lines=smooth`. It changes the frames the game can read back
   ([section 11.3.14](ENHANCEMENT_CONTRACT.md#11314-smooth-lines-linessmooth)); the rules are in
-  [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1027-smooth-lines-linessmooth).
+  [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1029-smooth-lines-linessmooth).
 - **Unclipped sound.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
   offers it as **Unclipped sound** (On or Off), for the library or for one game, and the launch line carries it as
   `peak=limit`. Some games add up more sound than the PSP's 16-bit mix can hold, and the PSP cuts the peaks off;
@@ -1234,11 +1238,11 @@ ENCRYPTED_EXECUTABLE: EBOOT.BIN is encrypted and built-in decryption stopped: KE
 
 The results are `KEY_REQUIRED` (a tag the built-in tables don't carry), `UNSUPPORTED_SCHEME` (an encryption form Nakagawa does not cover), `MALFORMED_INPUT`, `INTEGRITY_FAILURE`, `DECOMPRESS_FAILURE`, `VALIDATION_FAILURE`, `FIRMWARE_OUT_OF_SCOPE`, `OUTPUT_EXISTS` (a file is already where the decrypted copy would go), `IO_FAILURE`, `RESOURCE_LIMIT` and `INTERNAL_ERROR` ([all codes](FAILURE_CODES.md)). An encrypted guest module stops the same way with `ENCRYPTED_MODULE: <name> is encrypted and built-in decryption stopped: ...`, naming the module. A plain copy you place there is always used and never overwritten. Nothing is written next to the ISO or into this repository.
 
-A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG disc image) is picked like a disc. The player converts it once, on a background worker with progress and cancel, into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`: the image is written beside that name, checked (an ISO9660 volume descriptor and a `PARAM.SFO` `DISC_ID` equal to the package's), then renamed into place, and it is then added exactly as a picked ISO. A cancelled or failed conversion removes the partial file. Each time the package is added, the worker reads all of it for its SHA-256 and reuses the image in place only when the image's record names that SHA-256; its size, write time, change time and file identity are noted before it is read and checked again before the record is written, and it is read a second time then, so a package that changed meanwhile is refused as `DISC_IMAGE_READ_FAILED` and its image removed. On Windows the package is also held during the conversion so that no other program can write to it (on a local drive, or a server that enforces this); a package another program already has open for writing, such as a download or sync tool, is read shared and relies on those checks, and the log says so (what the checks catch on each system: [Compressed disc images](#compressed-disc-images)). `--iso=<EBOOT.PBP>` is taken the same way once the player's window is open (with `--stage`, `--stage-only`, `--launch-now` or `--headless-launch` it is converted before inspection, with progress on the console), and `nk_decrypt npumdimg --in EBOOT.PBP --out game.iso` runs the conversion from the command line. A PSOne Classic stops as `PSONE_CLASSIC_UNSUPPORTED` and an updater as `FIRMWARE_OUT_OF_SCOPE` before any key is read. The conversion uses only the key the package itself carries and never asks for a value bound to a console. EDAT data files and a package whose program is encrypted are covered in the paragraphs below. Content bound to a console isn't decrypted in play yet ([what is missing](#console-bound-content-your-psps-fuse-id)).
+A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG disc image) is picked like a disc. The player converts it once, on a background worker with progress and cancel, into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`: the image is written beside that name, checked (an ISO9660 volume descriptor and a `PARAM.SFO` `DISC_ID` equal to the package's), then renamed into place, and it is then added exactly as a picked ISO. A cancelled or failed conversion removes the partial file. Each time the package is added, the worker reads all of it for its SHA-256 and reuses the image in place only when the image's record names that SHA-256; its size, write time, change time and file identity are noted before it is read and checked again before the record is written, and it is read a second time then, so a package that changed meanwhile is refused as `DISC_IMAGE_READ_FAILED` and its image removed. On Windows the package is also held during the conversion so that no other program can write to it (on a local drive, or a server that enforces this); a package another program already has open for writing, such as a download or sync tool, is read shared and relies on those checks, and the log says so (what the checks catch on each system: [Compressed disc images](#compressed-disc-images)). `--iso=<EBOOT.PBP>` is taken the same way once the player's window is open (with `--stage`, `--stage-only`, `--launch-now` or `--headless-launch` it is converted before inspection, with progress on the console), and `nk_decrypt npumdimg --in EBOOT.PBP --out game.iso` runs the conversion from the command line. A PSOne Classic stops as `PSONE_CLASSIC_UNSUPPORTED` and an updater as `FIRMWARE_OUT_OF_SCOPE` before any key is read. The conversion uses only the key the package itself carries and never asks for a value bound to a console. EDAT data files and a package whose program is encrypted are covered in the paragraphs below.
 
-For PGD-protected files on the disc image you added, the game supplies a 16-byte key at run time. Nakagawa checks both header MACs and decrypts the requested blocks in memory, on your device. It writes no decrypted file. The reader (`src/rt/pgd.c`) is in every runtime build and runs by itself whenever a game asks for PGD data: there is no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)). It follows PPSSPP and has not been compared with a PSP. A file it can't open stops by name, and console-bound PGD is unsupported.
+For PGD-protected files on the disc image you added, the game supplies a 16-byte key at run time. Nakagawa checks both header MACs and decrypts the requested blocks in memory, on your device. It writes no decrypted file. The reader (`src/rt/pgd.c`) is in every runtime build and runs by itself whenever a game asks for PGD data: there is no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)). It follows PPSSPP and has not been compared with a PSP. A file it can't open stops by name. A console-bound file also needs [your PSP's Fuse ID](#console-bound-content-your-psps-fuse-id).
 
-PSP-EDAT data files (`.EDAT`, a file that starts with `\0PSPEDAT`) are decrypted the same way: in memory, on your device, when the game asks with `sceNpDrmEdataSetupKey`, and with no setting ([#5124](https://github.com/Jstar269/Nakagawa-Recomp/issues/5124)). PSN add-on content and some PSN releases keep their data in this form. The file can be on the disc image you added or in the game's Memory Stick folder, opened read-only. The EDAT header is followed by a PGD, and its key comes from the file itself, so no key file and no setting are involved and no new key value was added to the built-in tables. Nakagawa writes no decrypted file. These stop by name instead: an EDAT that wraps no PGD data, such as an NPDRM module (`EDATA_NOT_DATA`); one bound to the console that bought it (`EDATA_CONTEXT_REQUIRED`, [#5126](https://github.com/Jstar269/Nakagawa-Recomp/issues/5126)); a damaged or cut-short header (`EDATA_MAC_MISMATCH`, `EDATA_HEADER_INVALID`, `EDATA_TRUNCATED`); and a file from anywhere else, or a Memory Stick file open for writing (`EDATA_SOURCE_UNSUPPORTED`). A file without the EDAT header is left as it is. This follows PPSSPP and has not been compared with a PSP.
+PSP-EDAT data files (`.EDAT`, a file that starts with `\0PSPEDAT`) are decrypted the same way: in memory, on your device, when the game asks with `sceNpDrmEdataSetupKey`, and with no setting ([#5124](https://github.com/Jstar269/Nakagawa-Recomp/issues/5124)). PSN add-on content and some PSN releases keep their data in this form. The file can be on the disc image you added or in the game's Memory Stick folder, opened read-only. The EDAT header is followed by a PGD, and its version key comes from the file itself. A console-bound PGD also needs [your PSP's Fuse ID](#console-bound-content-your-psps-fuse-id). Nakagawa writes no decrypted file. These stop by name instead: an EDAT that wraps no PGD data, such as an NPDRM module (`EDATA_NOT_DATA`); one missing its console ID (`EDATA_CONTEXT_REQUIRED`, [#5126](https://github.com/Jstar269/Nakagawa-Recomp/issues/5126)); a damaged or cut-short header (`EDATA_MAC_MISMATCH`, `EDATA_HEADER_INVALID`, `EDATA_TRUNCATED`); and a file from anywhere else, or a Memory Stick file open for writing (`EDATA_SOURCE_UNSUPPORTED`). A file without the EDAT header is left as it is. This follows PPSSPP and has not been compared with a PSP.
 
 A homebrew `EBOOT.PBP` whose program (`DATA.PSP`) is encrypted, as signed homebrew's is, goes through the same boundary ([#5125](https://github.com/Jstar269/nakagawa-recomp/issues/5125)). When you pick it, the player hands the program to the boundary as a package's bytes, with the built-in game tables, so the refusals above for a loose file or a package (by form, by tag and by the VSH attribute) come before any key is read. The program that comes out must be a user-mode PSP ELF32/MIPS program that passes the layout check a decrypted `EBOOT.BIN` passes; that copy is checked and dropped, never written. The private disc image keeps the package's own encrypted program as its `EBOOT.BIN`, and the disc check decrypts it from there into `<user data>/titles/<key>/decrypted/`, as it does a disc's. A program that can't be decrypted stops with the result's code (`KEY_REQUIRED`, `MALFORMED_INPUT`, `INTEGRITY_FAILURE`, `FIRMWARE_OUT_OF_SCOPE`, `VALIDATION_FAILURE` and the others above), a kernel-mode one as `HOMEBREW_KERNEL_MODE_UNSUPPORTED`, and nothing is written. A package whose program is encrypted and whose `DATA.PSAR` holds data that is not an NPUMDIMG image stops as `PBP_PACKAGE_UNSUPPORTED` before any key is read: the image would hold the program without that data. Signed homebrew has an empty `DATA.PSAR`.
 
@@ -1298,9 +1302,8 @@ Some protected game data is tied to the PSP that bought or installed it
 uses a key the PSP derives from its own Fuse ID, a value each console carries. Nakagawa never uses a default Fuse ID
 and never guesses one. It decrypts such data only with the Fuse ID of your own PSP, which only you can supply.
 
-**Not used in play yet.** In this version the decryption engine can use your Fuse ID, and its tests run with made-up
-values only. The readers that open console-bound files while a game runs, PGD and PSP-EDAT, don't read it yet, so
-console-bound PGD is still unsupported in play. A later change connects them.
+When a game opens a DRM type 2 PGD file, including one inside a PSP-EDAT file, the runtime reads your Fuse ID
+to check the header and decrypt the data in memory. Other PGD files need no console file.
 
 Your Fuse ID goes in one file, `<user data>/keys/console_fuse_id.json`, which you write yourself:
 
@@ -1311,14 +1314,14 @@ Your Fuse ID goes in one file, `<user data>/keys/console_fuse_id.json`, which yo
 Write the Fuse ID as 16 hexadecimal digits, without `0x`, the way a system-information program on your PSP shows
 it. The file holds this one entry. If it holds any other entry, a value of another length, or anything that is not a
 hexadecimal digit, the whole file is refused and nothing in it is used. The refusal never repeats what the file
-holds. Without the file, console-bound data stops as `CONTEXT_REQUIRED`, and the message says that this file is what
-it needs.
+holds. A missing or invalid file stops the operation with `PGD_CONTEXT_REQUIRED` or `EDATA_CONTEXT_REQUIRED`.
+An ID from a different console fails the header check with `PGD_MAC_MISMATCH` or `EDATA_MAC_MISMATCH`.
 
 What happens to the value:
 
 - It stays on your device, in that file. Nakagawa never writes it anywhere else and never commits, packages,
   exports, uploads or sends it.
-- Logs, messages and **Copy details** text never show it. They say only whether one is there.
+- Logs, messages and **Copy details** text show neither the ID nor the path to its file.
 - Problem reports skip the `keys` folder and every file whose name mentions a Fuse ID.
 - Delete the file to remove it. Keep it private to your user account, like the rest of the data folder.
 
@@ -1928,6 +1931,36 @@ run with it on is stamped as enhanced (`ACE_MODE: present upscale movie-anime4k`
 flight evidence never takes it as authentic; an Authentic session from the launcher, the picture
 gate and the library sweep run with it `off`. A 480x272 movie frame costs 0.31 ms through two
 Anime4K stages and 0.75 ms with FSR 1 to 3811x2160 on an RTX 3080 (`anime4k-selftest`).
+
+### Low latency (`SR_LOW_LATENCY`)
+
+**Experimental.** In the player this is **Low latency** on Settings > Enhanced > Motion and on each game's page, off for a
+new library. With VSync on, a moment's hitch can leave finished frames waiting in line for the display, and every later frame is
+then shown a frame or more late. `SR_LOW_LATENCY=on` finds such a line and skips one frame for each that stays in it.
+It acts only in an Enhanced or Ace run, needs a graphics driver with `VK_KHR_present_id` and `VK_KHR_present_wait`,
+and changes nothing the game sees. Without them the log and the setting's row say that it has no effect. `off` is the
+default.
+
+To see what it does on your own display, play the same scene once with `SR_LOW_LATENCY=measure`, which only counts, and
+once with `on`. From the player, set the variable to `measure` before you start the player, and play the game in
+Enhanced or Ace: it then only counts, with **Low latency** on or off. For the second run, start the player without the
+variable and turn **Low latency** on. The performance HUD (F3) shows the mean number of queued frames in its Queue row, and the log ends with
+`sdl3vk: low latency: <mean> frame(s) queued on average over <n> present(s), <n> skipped`. One queued frame is about
+17 ms ([contract](ENHANCEMENT_CONTRACT.md#1026-low-latency)).
+
+### HDR output (`SR_HDR`)
+
+**Experimental.** In the player this is **HDR output** on Settings > Enhanced > Picture and on each game's page, off for a
+new library. It shows the game's normal picture on an HDR display with white at a fixed brightness: **200 nits**, **300 nits** or
+**400 nits**. Nothing in the picture is brighter than that, and the pause menu and the in-game UI have the same white.
+`SR_HDR` takes any whole number from 80 to 500, or `off`, the default, and acts only in an Enhanced or Ace run.
+
+It needs HDR turned on for the display in the system's settings and a graphics driver that offers HDR10. Without them
+the window is SDR as before, and the log and the setting's row say so.
+
+With it on, your graphics driver's own HDR effects, such as NVIDIA RTX HDR, are unnecessary: turn them off for the game.
+Such an effect guesses how bright an SDR picture should be, and on top of this one it would change the colours twice.
+Screenshots and recordings stay SDR ([contract](ENHANCEMENT_CONTRACT.md#1027-hdr-output)).
 
 Runtime logs are written under `logs/`. The developer-only `SR_DEBUG=0xFF` enables every category.
 See [targeted runtime logging](DEBUGGING.md) for individual categories.
@@ -2946,7 +2979,8 @@ data root. For the profile the player is actually using, open **Settings > Probl
 with `--user-data-root` and specify `--logs-dir` and `--config-dir` if those folders are separate. The CLI writes to
 `reports/` under the selected data root unless you give `--output-dir`. The filename includes a UTC timestamp and a
 title or launcher label. `--preview` lists the entries without writing a ZIP; `--json` prints the result as JSON;
-`--no-doctor` skips the toolchain check. The command does not upload the report.
+`--no-doctor` skips the toolchain check. Only `--include-power-and-refresh` reads the power state and display
+refresh rates for `about.txt`. The command does not upload the report.
 
 | File in the ZIP | What it is |
 | --- | --- |
@@ -2967,13 +3001,21 @@ credentials in free text, and game-derived details can remain. Keep the ZIP and 
 relevant lines after reviewing them and removing private details.
 
 In the launcher, **Settings > Problem report** previews the entries and their sizes, with a count for entries
-that do not fit on the card. **Create the report** writes the ZIP; **Open folder** opens its containing folder. The launcher runs the command above with the
+that do not fit on the card. The page names the game the report is about. Opened for another game while a report
+runs, it lets that one finish: a file list then gives way to the new game's, and a written ZIP stays on the page with
+**Start next report** beside it. **Create the report** writes the ZIP; **Open folder** opens its containing folder. The launcher runs the command above with the
 Python of its build tools: the release ZIP's own, or the one the player downloaded. A copy from the release ZIP uses no
 other Python, even one on `PATH`; a player built from source also tries `PYTHON` and `PATH`. With none it shows the
 command to run yourself instead of failing quietly. Creating
 the report runs the toolchain check, which can take a minute.
 
 ### Windows host pitfalls
+
+The player and games built with the Windows resource generator can use paths of 260 characters
+or more when Windows has **Enable Win32 long paths** turned on. With it off, the usual Windows
+limits still apply. Leave room for save names and temporary files. Many paths in the player
+must fit in 511 UTF-8 bytes, and build tools may have shorter limits. If a path is too long,
+choose a folder closer to the drive root.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |

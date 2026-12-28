@@ -800,10 +800,7 @@ static bool file_modified_time(const char *path, uint64_t *out) {
            data.ftLastWriteTime.dwLowDateTime;
     return true;
 #else
-    struct stat data;
-    if (stat(path, &data) != 0) return false;
-    *out = (uint64_t)data.st_mtim.tv_sec * 1000000000ull + (uint64_t)data.st_mtim.tv_nsec;
-    return true;
+    return nk_shared_posix_stat_times_ns(path, false, NULL, out, NULL, NULL, NULL);
 #endif
 }
 
@@ -1358,11 +1355,15 @@ static bool placement_begin(const char *data_root, const NkDiscImportPaths *path
                          "by another Nakagawa window or tool. Wait for that to finish, then add "
                          "this one again.");
     }
-    if (title_name_taken(out->iso_path, image, out) &&
-        !title_iso_path(data_root, out->disc_id, out->identity, NK_DISC_IDENTITY_CHARS,
-                        out->format, dir, sizeof(dir), out->iso_path, sizeof(out->iso_path))) {
-        ok = disc_fail(status, NK_DISC_WRITE_FAILED,
-                       NK_DATA_FOLDER_PATH_LONG_TEXT);
+    if (title_name_taken(out->iso_path, image, out)) {
+        if (!title_iso_path(data_root, out->disc_id, out->identity, NK_DISC_IDENTITY_CHARS,
+                            out->format, dir, sizeof(dir), out->iso_path, sizeof(out->iso_path))) {
+            ok = disc_fail(status, NK_DISC_WRITE_FAILED,
+                           NK_DATA_FOLDER_PATH_LONG_TEXT);
+        } else if (title_name_taken(out->iso_path, image, out)) {
+            ok = disc_fail(status, NK_DISC_WRITE_FAILED,
+                           "Both names for the expanded disc image are in use. Neither was replaced.");
+        }
     }
     if (ok && (!path_suffix(sidecar, sidecar_size, out->iso_path, ".source") ||
                !nk_platform_mkdir_p_private(dir))) {

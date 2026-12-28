@@ -527,7 +527,7 @@ def current_build_identity() -> dict[str, str]:
     (NkPackageBuildIdentity in src/core/nk_title_manifest.h)."""
     return {
         "runtime_source_digest": package_cache.source_tree_digest(ROOT),
-        "analyzer_sha256": package_cache.analyzer_sources_sha256(ROOT / "tools"),
+        "analyzer_sha256": package_cache.analyzer_sources_sha256(ROOT),
         "codegen_sha256": package_cache.sha256_file(ROOT / "tools" / "codegen.py"),
         "planner_sha256": package_cache.sha256_file(ROOT / "tools" / "title_codegen_plan.py"),
     }
@@ -1290,6 +1290,269 @@ class PlayerRunGuardTests(unittest.TestCase):
         self.assertIn("err \\x81", completed.stderr)
 
 
+class PlayerUiIdSourceTests(unittest.TestCase):
+    """Two controls with one PLAYER_UI_ID value share a layout element, and the second
+    one's screen lays out empty (the title page's Report a problem and Rebuild once did)."""
+
+    @staticmethod
+    def scripted_steps(header: str) -> list[tuple[str, int]]:
+        """The UI test script's steps with their numbers, counted as C does: a name without a
+        number is one more than the name before it."""
+        lists = re.findall(r"enum \{([^}]*\bPLAYER_UI_TEST_ACTION_[^}]*)\}", header)
+        if len(lists) != 1:
+            raise AssertionError(f"{len(lists)} lists of steps in player_ui_test.h, not one")
+        steps: list[tuple[str, int]] = []
+        for entry in re.sub(r"/\*.*?\*/", "", lists[0], flags=re.S).split(","):
+            if not entry.strip():
+                continue
+            found = re.fullmatch(r"\s*(PLAYER_UI_TEST_ACTION_\w+)(?:\s*=\s*(-?\d+))?\s*", entry)
+            if found is None:
+                raise AssertionError(f"this test cannot read the step {entry.strip()}")
+            number = int(found[2]) if found[2] else steps[-1][1] + 1 if steps else 0
+            steps.append((found[1], number))
+        return steps
+
+    def test_no_scripted_step_picks_a_number(self) -> None:
+        """Only the first step has a number and the rest count on, so two branches that each add a
+        step cannot take the same one. Failing before: every step had a number, and six branches
+        chose -20261230."""
+        header = (ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
+        first = self.scripted_steps(header)[0]
+        self.assertLess(first[1], -1000000, "the steps stay far below the player's own event codes")
+        picked = re.findall(r"^\s*(PLAYER_UI_TEST_ACTION_\w+)\s*=", header, re.M)
+        self.assertEqual(picked, [first[0]], "leave the number of a new step out: it counts on")
+
+    @staticmethod
+    def shared_step_numbers(steps: list[tuple[str, int]]) -> list[str]:
+        first: dict[int, str] = {}
+        return [f"{name} and {first[number]} are both {number}" for name, number in steps
+                if first.setdefault(number, name) != name]
+
+    def test_every_scripted_step_has_a_number_of_its_own(self) -> None:
+        """Two steps of the UI test script with one number run the first one's action for both.
+        Failing before: "Add this game build?" and "Build already running" shared one."""
+        header = (ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
+        steps = self.scripted_steps(header)
+        self.assertGreater(len(steps), 30)
+        self.assertEqual(self.shared_step_numbers(steps), [])
+
+    def test_a_step_number_used_twice_is_named_with_the_step_it_hits(self) -> None:
+        for planted in ("A = -5, PLAYER_UI_TEST_ACTION_B = -3, PLAYER_UI_TEST_ACTION_C = -5",
+                        "A = -5, /* one more, */ PLAYER_UI_TEST_ACTION_B, PLAYER_UI_TEST_ACTION_C = -5",
+                        "A = -5, PLAYER_UI_TEST_ACTION_B = -6, PLAYER_UI_TEST_ACTION_C"):
+            with self.subTest(planted=planted):
+                steps = self.scripted_steps(f"enum {{\n    PLAYER_UI_TEST_ACTION_{planted},\n}};\n")
+                self.assertEqual(self.shared_step_numbers(steps),
+                                 ["PLAYER_UI_TEST_ACTION_C and PLAYER_UI_TEST_ACTION_A are both -5"])
+
+    # nk_ui.h's id scheme: the files that allocate element ids, each through its
+    # screen's macro.
+    ID_FILES = ("src/player/ui/*.c", "src/player/ui/scr_*.h", "src/rt/overlay/*.c",
+                "src/rt/overlay/*.h")
+
+    @staticmethod
+    def check_families(owner: str, ids: dict[str, int], spans: dict[str, int]) -> list[str]:
+        """Problems with one screen's ids: a value used twice, an id inside a family
+        that is not its own, or two families that overlap."""
+        problems = []
+        by_value: dict[int, str] = {}
+        for name, value in sorted(ids.items()):
+            if value in by_value:
+                problems.append(f"{owner}: {name} and {by_value[value]} are both {value:#x}")
+            by_value[value] = name
+        ranges = sorted((ids[name], ids[name] + span, name) for name, span in spans.items())
+        for (_, end, name), (next_start, _, next_name) in zip(ranges, ranges[1:], strict=False):
+            if next_start < end:
+                problems.append(f"{owner}: families {name} and {next_name} overlap")
+        for start, end, family in ranges:
+            for name, value in ids.items():
+                if name != family and start <= value < end:
+                    problems.append(f"{owner}: {name} ({value:#x}) is inside family {family}")
+        return problems
+
+    # player_ui_nk.h's ids, in the forms it writes them: `NAME = 0x4501u` and `NAME = NK_UI_ID(...)`
+    # in its enum, and `#define NAME NK_UI_ID(...)`, `#define NAME ((NkUiId)(BASE + 0x01u))`.
+    SHARED_ID = re.compile(
+        r"\b(PLAYER_UI_ID_\w+)(?:\s*=\s*|\s+)(?:(0x[0-9A-Fa-f]+)u"
+        r"|NK_UI_ID\(NK_UI_ID_SCREEN_(\w+), (0x[0-9A-Fa-f]+)u\)"
+        r"|\(\(NkUiId\)\((PLAYER_UI_ID_\w+) \+ (0x[0-9A-Fa-f]+)u\)\))")
+
+    @classmethod
+    def add_shared_ids(cls, header: str, table: dict[str, int], ids: dict[str, dict[str, int]],
+                       spans: dict[str, dict[str, int]]) -> list[str]:
+        """Puts player_ui_nk.h's ids beside the screens' own, each under the screen its number
+        belongs to, and gives the problems with its families: a name ending in _BASE, or one the
+        header adds to, that declares no _SPAN; an id made from a family that is past its end or
+        that another one made from it has already. An enum name in a form this cannot read is one
+        too, so no id goes unchecked."""
+        problems = []
+        shared: dict[str, int] = {}
+        made: dict[str, dict[int, str]] = {}
+        for name, value, screen, offset, base, step in cls.SHARED_ID.findall(header):
+            if name.endswith("_SPAN"):
+                continue
+            if value:
+                shared[name] = int(value, 16)
+            elif screen:
+                ids.setdefault(screen, {})[name] = (table[screen] << 24) + int(offset, 16)
+            else:
+                taken = made.setdefault(base, {}).setdefault(int(step, 16), name)
+                if taken != name:
+                    problems.append(f"shared: {name} and {taken} are both {base} + {step}")
+        read = {found[0] for found in cls.SHARED_ID.findall(header)}
+        for name in re.findall(r"^\s+(PLAYER_UI_ID_\w+)\s*(?:=|,|$)", header, re.M):
+            if name not in read:
+                problems.append(f"shared: the number of {name} is in a form this test cannot read")
+        numbers = dict(re.findall(r"^#define (\w+) (0x[0-9A-Fa-f]+|\d+)u\b", header, re.M))
+        shared_spans: dict[str, int] = {}
+        for name, span in re.findall(r"^#define (PLAYER_UI_ID_\w+)_SPAN (\w+)\b", header, re.M):
+            shared_spans[name] = int(numbers.get(span, span).rstrip("u"), 0)
+            if name not in shared:
+                problems.append(f"shared: {name}_SPAN has no id {name}")
+        added = set(re.findall(r"\b(PLAYER_UI_ID_\w+)\s*\+", header))
+        for name in sorted(shared):
+            if (name.endswith("_BASE") or name in added) and name not in shared_spans:
+                problems.append(f"shared: ids are made by adding to {name}, which declares no "
+                                f"{name}_SPAN")
+        for base, steps in made.items():
+            for step, name in steps.items():
+                if step >= shared_spans.get(base, step + 1):
+                    problems.append(f"shared: {name} is past the span of {base}")
+        ids["shared"] = shared
+        spans["shared"] = shared_spans
+        return problems
+
+    def test_every_screen_id_comes_from_the_central_table(self) -> None:
+        """One allocation scheme for every element id (nk_ui.h): a screen's ids are
+        NK_UI_ID(screen, offset) through one macro per screen, with the screen's
+        byte from the table; each id family made by adding to a base declares a
+        _SPAN that holds every id made from it, literal offsets included; no id
+        falls inside another's family, and no screen uses one value twice. The ids
+        player_ui_nk.h names, screen 0x00's and the screens', are held to the same."""
+        header = (ROOT / "src" / "ui" / "nk_ui.h").read_text(encoding="utf-8")
+        table = {name: int(value, 16) for name, value in
+                 re.findall(r"^#define NK_UI_ID_SCREEN_(\w+) (0x[0-9A-Fa-f]+)u", header, re.M)}
+        self.assertEqual(table.pop("SHARED"), 0, "screen 0x00 is the shared ids'")
+        self.assertEqual(len(set(table.values())), len(table), "two screens share a byte")
+        self.assertTrue(all(0 < byte < 0x80 for byte in table.values()),
+                        "0x80 and up belong to nk_ui_child_id")
+        ids: dict[str, dict[str, int]] = {}
+        spans: dict[str, dict[str, int]] = {}
+        problems: list[str] = []
+        sources: list[tuple[Path, str]] = []
+        for pattern in self.ID_FILES:
+            for path in sorted(ROOT.glob(pattern)):
+                text = path.read_text(encoding="utf-8")
+                sources.append((path, text))
+                where = path.relative_to(ROOT).as_posix()
+                macros = {}
+                for prefix, screen in re.findall(
+                        r"^#define (\w+)_ID\(offset\) NK_UI_ID\(NK_UI_ID_SCREEN_(\w+), \(offset\)\)",
+                        text, re.M):
+                    self.assertIn(screen, table, f"{where}: {prefix}_ID names screen {screen}, "
+                                  "which nk_ui.h's table does not have")
+                    macros[prefix] = screen
+                for name in re.findall(r"^#define (\w+_ID_\w+)\s+0x[0-9A-Fa-f]+u?\b", text, re.M):
+                    if not name.endswith("_SPAN"):
+                        problems.append(f"{where}: {name} is a raw value; make it with its "
+                                        "screen's _ID(offset) macro")
+                for name, prefix, offset in re.findall(
+                        r"^#define (\w+_ID_\w+)\s+(\w+)_ID\(0x([0-9A-Fa-f]{6})u\)", text, re.M):
+                    self.assertIn(prefix, macros, f"{where}: {name} uses {prefix}_ID, which "
+                                  "this file does not define")
+                    screen = macros[prefix]
+                    ids.setdefault(screen, {})[name] = (table[screen] << 24) + int(offset, 16)
+                for name, span in re.findall(r"^#define (\w+_ID_\w+)_SPAN (0x[0-9A-Fa-f]+|\d+)u",
+                                             text, re.M):
+                    owner = next((s for s, named in ids.items() if name in named), None)
+                    self.assertIsNotNone(owner, f"{where}: {name}_SPAN has no id {name}")
+                    spans.setdefault(str(owner), {})[name] = int(span, 0)
+        self.assertGreater(sum(len(named) for named in ids.values()), 200)
+        shared_header = ROOT / "src" / "player" / "ui" / "player_ui_nk.h"
+        problems += self.add_shared_ids(shared_header.read_text(encoding="utf-8"), table, ids, spans)
+        self.assertGreater(len(ids["shared"]), 200)
+        self.assertTrue(all(value < 0x01000000 for value in ids["shared"].values()),
+                        "the shared ids are screen 0x00's")
+        every = {name: screen for screen, named in ids.items() for name in named}
+        for path, text in sources:
+            where = path.relative_to(ROOT).as_posix()
+            for name, literal in re.findall(r"\b(\w+_ID_\w+)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)?", text):
+                if name not in every or name.endswith("_SPAN"):
+                    continue
+                span = spans.get(every[name], {}).get(name)
+                if span is None:
+                    problems.append(f"{where}: ids are made by adding to {name}, "
+                                    f"which declares no {name}_SPAN")
+                elif literal and int(literal, 0) >= span:
+                    problems.append(f"{where}: {name} + {literal} is past its span {span:#x}")
+        for screen, named in ids.items():
+            problems += self.check_families(screen, named, spans.get(screen, {}))
+        self.assertEqual(problems, [])
+
+    def test_an_id_used_twice_is_named_with_the_one_it_hits(self) -> None:
+        """Two branches that take the same free number merge without a conflict. Each planted
+        double must name both ids. Failing before: only the first two were seen."""
+        header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
+        table = {"CONTROLS": 0x64, "SETTINGS": 0x63}
+        last = "    PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE = 0x4B00u "
+        span = "#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x10u"
+        self.assertEqual((header.count(last), header.count(span)), (1, 1))
+
+        def problems(changed: str) -> list[str]:
+            ids: dict[str, dict[str, int]] = {"CONTROLS": {"PAD_ID_DEVICE": 0x64000032}}
+            spans: dict[str, dict[str, int]] = {}
+            found = self.add_shared_ids(changed, table, ids, spans)
+            for screen, named in ids.items():
+                found += self.check_families(screen, named, spans.get(screen, {}))
+            return found
+
+        self.assertEqual(problems(header), [])
+        for planted, hit in (
+                ("PLAYER_UI_ID_PLANTED = 0x45C1u,", "PLAYER_UI_ID_SETTINGS_DOC_CREDITS"),
+                ("PLAYER_UI_ID_PLANTED = 0x4B05u,", "PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE"),
+                ("PLAYER_UI_ID_PLANTED = 0x4475u,", "PLAYER_UI_ID_CHEATS_ROW_BASE"),
+                ("PLAYER_UI_ID_PLANTED = 0x3007u,", "PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE"),
+                ("PLAYER_UI_ID_PLANTED = 0x4690u,", "PLAYER_UI_ID_SETTINGS_ENHANCED_PART_MORE"),
+                ("PLAYER_UI_ID_PLANTED = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x32u),",
+                 "PAD_ID_DEVICE")):
+            with self.subTest(planted=planted):
+                found = problems(header.replace(last, f"    {planted}\n{last}"))
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("PLAYER_UI_ID_PLANTED", found[0])
+                self.assertIn(hit, found[0])
+        verify = "#define PLAYER_UI_ID_PLANTED ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x02u))\n"
+        (problem,) = problems(header.replace(span, verify + span))
+        self.assertIn("PLAYER_UI_ID_PLANTED", problem)
+        self.assertIn("PLAYER_UI_ID_DISC_VERIFY_HIDE", problem)
+        (problem,) = problems(header.replace(last, "    PLAYER_UI_ID_PLANTED,\n" + last))
+        self.assertIn("PLAYER_UI_ID_PLANTED", problem)
+        (problem,) = problems(header.replace(span, ""))
+        self.assertIn("PLAYER_UI_ID_CHEATS_ROW_BASE", problem)
+
+    def test_segmented_rows_declare_the_span_their_options_use(self) -> None:
+        """overlay_quick.c's segmented_row makes one id per option by adding to the id
+        it is given (id + 1 + option), which the literal `NAME + n` scan above cannot
+        see; so each base it is given declares a _SPAN that holds 1 + its option count."""
+        header = (ROOT / "src" / "rt" / "overlay" / "nk_overlay.h").read_text(encoding="utf-8")
+        quick = (ROOT / "src" / "rt" / "overlay" / "overlay_quick.c").read_text(encoding="utf-8")
+        spans = {name: int(span, 0) for name, span in
+                 re.findall(r"^#define (NK_OVERLAY_ID_\w+)_SPAN (0x[0-9A-Fa-f]+|\d+)u", header, re.M)}
+        counts: dict[str, int] = {}
+        for body in re.findall(r"enum \{([^}]*)\}", header):
+            members = re.findall(r"^\s*(NK_OVERLAY_\w+)", body, re.M)
+            for index, member in enumerate(members):
+                if member.endswith("_COUNT"):
+                    counts[member] = index
+        calls = re.findall(r"segmented_row\(ui, (NK_OVERLAY_ID_\w+),.*?,\s*(NK_OVERLAY_\w+_COUNT),",
+                           quick, re.S)
+        self.assertGreaterEqual(len(calls), 2, "the scan found no segmented rows")
+        for base, count in calls:
+            self.assertIn(count, counts, f"{count} is not an enum count in nk_overlay.h")
+            self.assertIn(base, spans, f"segmented_row adds to {base}, which declares no {base}_SPAN")
+            self.assertGreaterEqual(spans[base], 1 + counts[count],
+                                    f"{base}_SPAN {spans[base]:#x} cannot hold 1 + {count}")
+
+
 class ErrorCodeSourceTests(unittest.TestCase):
     """#2007: every code the player raises as a card has a badge, so none falls through to a
     bare "Problem". The codes are read from the source, so a new one fails here until
@@ -1402,8 +1665,10 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         enter = _c_function_body(gui, "gui_pause_enter")
         self.assert_has(enter, r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
                         "opening the pause menu no longer lets the display sleep")
-        # The setter only runs if the entry guard lets a closed menu through.
+        # The setter only runs if the entry guard lets a closed menu through. Only the wait for the GE thread's
+        # list stands between them.
         self.assert_has(enter, r"if \(!s_sdl3 \|\| s_pause_open\) return;\s*"
+                               r"#ifndef SR_GUI_PRESENT_SELFTEST\s*ge_thread_gate\(GE_THREAD_WAIT_PRESENT\);\s*#endif\s*"
                                r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
                         "opening a closed pause menu no longer reaches the play-paused setter")
         leave = _c_function_body(gui, "gui_pause_leave")
@@ -1425,21 +1690,6 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
 
 class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
     """main.c holds a package check's result while a game is removed (review of #5531)."""
-
-    def test_a_check_that_ends_during_a_removal_is_taken_after_it(self) -> None:
-        """The result can write the library, whose older copy the removal's end puts back. The
-        frame's recovery of a lost completion takes the held result. Failing-before: the result
-        was applied while the removal ran."""
-        source = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
-        finish = source.split("static void player_package_status_finish(", 1)[1].split("\n}", 1)[0]
-        held = ("if (player_app_removal_running(app) ||\n"
-                "        (app->active_view == VIEW_ERROR && job->build_session_generation &&\n"
-                "         !player_app_rebuild_queue_owns_build(app))) {\n"
-                "        SDL_SetAtomicInt(&job->handoff_failed, 1);\n        return;")
-        self.assertIn(held, finish)
-        self.assertLess(finish.index(held), finish.index("SDL_WaitThread("))
-        recover = source.split("static void player_package_status_recover_lost_handoff(", 1)[1]
-        self.assertIn("handoff_failed)) return;", recover.split("\n}", 1)[0])
 
     def test_a_factory_reset_does_not_wait_for_a_removal_or_a_declined_copy(self) -> None:
         """Both can take minutes, so a pressed Reset gives the card at once (#5921 and #5531
@@ -3634,8 +3884,11 @@ class NativePlayerUiTests(unittest.TestCase):
         check (a full check reads the disc, and every title was checked in turn);
         Page Down turns pages, focus keeps its place, and the page shown gets its
         disc icons (the art cache was filled by the first 64 titles)."""
-        events = (("WAIT_MS=4000", "KEY_RIGHT", "WAIT_MS=300")
-                  + ("KEY_PAGEDOWN", "WAIT_MS=100") * 9 + ("WAIT_MS=3000",))
+        # Checks on a full page can overlap the next round. Wait for the selected title.
+        events = (("WAIT_ONLY_MS=4000", "WAIT_PACKAGE_STATUS=MISSING,30000",
+                   "KEY_RIGHT", "WAIT_ONLY_MS=300")
+                  + ("KEY_PAGEDOWN", "WAIT_ONLY_MS=100") * 9
+                  + ("WAIT_ONLY_MS=3000", "WAIT_PACKAGE_STATUS=MISSING,30000"))
         run = self.run_player("library", events, library_titles=300, timeout=180.0)
         stdout = run["stdout"]
         assert isinstance(stdout, str)
@@ -3971,21 +4224,27 @@ class NativePlayerUiTests(unittest.TestCase):
         states = re.compile(r"^\[PLAYER_UI_TEST\] system_keyboard frame=\d+ shown=(\w+)\r?$", re.M)
         box = str(0x60000300)  # FLOW_ID_NICKNAME_FIELD
         find = str(0x10000191)  # LIBRARY_ID_FIND_BOX
-        tap = ("TOUCH_DOWN", "WAIT_MS=50", "TOUCH_UP", "WAIT_MS=100")
-        away = ("KEY_X", "TEXT=x", "WAIT_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}", *tap,
-                f"MOUSE_ON={box}", "TOUCH_DOWN", "WAIT_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}",
-                "TOUCH_UP", "WAIT_MS=100")
+        laid_out = "WAIT_LAID_OUT=10000"
+        open_find = ("KEY_SLASH", laid_out, f"MOUSE_ON={find}")
+        tap = ("TOUCH_DOWN", "WAIT_ONLY_MS=50", "TOUCH_UP", "WAIT_ONLY_MS=100")
+        away = ("KEY_X", "TEXT=x", "WAIT_ONLY_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}", *tap,
+                f"MOUSE_ON={box}", "TOUCH_DOWN", "WAIT_ONLY_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}",
+                "TOUCH_UP", "WAIT_ONLY_MS=100")
         android = {"NK_UI_TEST_ANDROID_HOST": "1"}
         for name, view, events, env, expected in (
             ("page", "nickname-prompt", away, android, ["0"]),
             ("box", "nickname-prompt", (f"MOUSE_ON={box}", *tap), android, ["0", "1"]),
-            ("find", "library", ("KEY_SLASH", "WAIT_MS=200", f"MOUSE_ON={find}", *tap,
-                                 "KEY_ESCAPE", "WAIT_MS=200"), android, ["0", "1", "auto"]),
+            ("find", "library", (*open_find, *tap, "KEY_ESCAPE", laid_out), android, ["0", "1", "auto"]),
+            ("reopened", "library", (*open_find, "TOUCH_DOWN", "WAIT_ONLY_MS=50", "KEY_ESCAPE",
+                                     laid_out, *open_find, "TOUCH_UP", "WAIT_ONLY_MS=100"),
+             android, ["0", "auto", "0"]),
             ("computer", "nickname-prompt", (f"MOUSE_ON={box}", *tap), {}, []),
         ):
             with self.subTest(name):
-                run = self.next_ui_run(view, ("WAIT_MS=1000", *events), env_extra=env, library_titles=4)
+                run = self.next_ui_run(view, (laid_out, *events), env_extra=env, library_titles=4)
                 self.assertEqual(states.findall(str(run["stdout"])), expected)
+                self.assertEqual(str(run["stdout"]).count("[PLAYER_UI_TEST] screen_keyboard_start"),
+                                 expected.count("1"))
 
     def test_next_ui_find_stops_at_its_cap(self) -> None:
         """#2206: what a hardware keyboard types into the find box goes through the shared
@@ -4401,7 +4660,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assert_next_ui_active(run["stdout"])
         self.assertEqual(
             self.library_notices(run["stdout"]),
-            ["Your library could not be read, so your games are not shown. Start Nakagawa again. "
+            ["Your library couldn't be read, so your games aren't shown. Start Nakagawa again. "
              "If this message comes back, the library file may be damaged: add your games again."],
             run["stdout"])
         self.assertEqual(run["library"], {"games": []})
@@ -8040,9 +8299,8 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_next_ui_settings_say_when_they_could_not_be_saved(self) -> None:
         """#5585: a change that could not be saved looked saved. Settings says so once the
         change fails, and after Done the library does too."""
-        warning = ("Your settings could not be saved, so your changes will be lost when Nakagawa "
-                   "closes. Free some disk space and check that your user data folder can be "
-                   "written to. Then choose Done in Settings to save them.")
+        warning = ("Your settings couldn't be saved, so your changes will be lost when Nakagawa "
+                   "closes. Free up some space, then choose Done in Settings to try again.")
         run = self.next_ui_run(
             "settings",
             ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100") + self.TO_SETTINGS_BUTTONS
@@ -8062,7 +8320,7 @@ class NativePlayerUiTests(unittest.TestCase):
             + ("KEY_LEFT", "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_MS=100"),
             settings_unwritable=True,
         )
-        self.assertIn("[PLAYER_UI_TEST] next_ui_settings_notice Your settings could not be saved",
+        self.assertIn("[PLAYER_UI_TEST] next_ui_settings_notice Your settings couldn't be saved",
                       str(run["stdout"]))
         self.assertEqual(self.library_notices(run["stdout"]), [], run["stdout"])
 
@@ -9061,12 +9319,12 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_motion_tab_changes_frame_pacing(self) -> None:
         """Frame pacing keeps its fps_cap values under Enhanced > Motion: E moves from Picture
-        to the Motion tab, Down from the tab is Smooth motion and then Frame pacing, and the
-        select button, Right or Left switches it between PSP timing and no extra cap."""
+        to the Motion tab, Down from the tab is Smooth motion, Low latency and then Frame pacing,
+        and the select button, Right or Left switches it between PSP timing and no extra cap."""
         focus = self.SETTINGS_FOCUS
         to_pacing = (("WAIT_MS=100",) + ("KEY_DOWN",) * 4 +
                      ("KEY_RETURN", "WAIT_MS=120", "KEY_E", "WAIT_MS=100") +
-                     ("KEY_DOWN", "WAIT_MS=50") * 2)
+                     ("KEY_DOWN", "WAIT_MS=50") * 3)
         for name, keys, saved_cap in (("select", ("KEY_RETURN",), 0), ("right", ("KEY_RIGHT",), 0),
                                       ("left twice", ("KEY_LEFT", "WAIT_MS=80", "KEY_LEFT"), -1)):
             with self.subTest(keys=name):
@@ -9074,9 +9332,10 @@ class NativePlayerUiTests(unittest.TestCase):
                     "settings", to_pacing + keys + ("WAIT_MS=120", "KEY_ESCAPE", "WAIT_MS=120"),
                     settings={"fps_cap": -1, "enhanced": {"default": "enhanced"}},
                 )
-                self.assertEqual(self.focus_trail(run)[-5:],
+                self.assertEqual(self.focus_trail(run)[-6:],
                                  [focus["preset"], focus["enhanced_motion"],
-                                  self.enhanced_row_focus(5), focus["pacing"], focus["ace_open"]],
+                                  self.enhanced_row_focus(5), self.enhanced_row_focus(23),
+                                  focus["pacing"], focus["ace_open"]],
                                  "the shoulder key focuses Motion; its rows are under it")
                 settings = run["settings"]
                 assert isinstance(settings, dict)
@@ -9583,19 +9842,19 @@ class NativePlayerUiTests(unittest.TestCase):
     # Settings > Enhanced as the page shows it: each tab's name on the strip and the parts on
     # it from the top (PlayerEnhancedPart numbers), with each part's settings key.
     ENHANCED_GROUPS = (
-        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1)),
-        ("Motion", (5,)),
+        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1, 24)),
+        ("Motion", (5, 23)),
         ("Sound", (6, 18)),
         ("Controls", (10,)),
         ("On-screen", (2, 3)),
-        ("Advanced", (7, 8, 11, 16, 17, 23, 24)),
+        ("Advanced", (7, 8, 11, 16, 17, 25, 26)),
     )
     ENHANCED_TABS = ("enhanced_picture", "enhanced_motion", "enhanced_sound",
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
-                          "pad", "shadow", "peak", "texscale", "smart2d", "depth",
-                          "wideshape", "ffspeed", "lines")
+                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape",
+                          "latency", "hdr", "ffspeed", "lines")
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
     def test_next_ui_enhanced_preset_edit_uses_the_displayed_value(self) -> None:
@@ -9645,6 +9904,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(same["settings_json"], untouched["settings_json"],
                          "and writes nothing")
 
+    def test_next_ui_enhanced_rows_say_when_a_session_found_no_support(self) -> None:
+        """#2298, #2299: once a session reported that this display or driver cannot do HDR output or
+        Low latency, that part's row on the page says that it has no effect, and the other
+        part's row keeps its own sentence."""
+        own = {"latency": "Less delay between your button press and the picture. Needs VSync.",
+               "hdr": "Shows the game on an HDR display. The number sets how bright white is."}
+        no_effect = {"latency": "Has no effect with this graphics driver.",
+                     "hdr": "Has no effect: HDR is off or your display doesn't have it."}
+        for option, part in (("low_latency", "latency"), ("hdr", "hdr")):
+            for state in ("unavailable", "on"):
+                with self.subTest(option=option, state=state):
+                    run = self.next_ui_run(
+                        "settings", self.OPEN_ENHANCED, settings={"enhanced": {"default": "enhanced"}},
+                        env_extra={"NK_UI_TEST_SESSION_EVENT":
+                                   f"BOOT_EVENT phase=display_option option={option} state={state}"})
+                    page = self.enhanced_pages(run)[-1]
+                    other = "hdr" if part == "latency" else "latency"
+                    self.assertEqual(page[f"{other}_sentence"], own[other])
+                    if state == "on":
+                        self.assertEqual(page[f"{part}_sentence"], own[part])
+                    else:
+                        self.assertEqual(page[f"{part}_sentence"], no_effect[part])
+
     def test_next_ui_enhanced_options_group_every_part_in_visual_order(self) -> None:
         """Every part is on one of the six tabs, once. ENHANCED_GROUPS is the order as a person
         sees it, written out here by hand: the page reports the name each tab draws on the strip
@@ -9661,8 +9943,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(
             layouts[-1]["groups"].split(";"),
             [
-                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text",
-                "Motion:smooth",
+                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text,hdr",
+                "Motion:smooth,latency",
                 "Sound:sas,peak",
                 "Controls:stick",
                 "On-screen:readout,notice",
@@ -9677,7 +9959,10 @@ class NativePlayerUiTests(unittest.TestCase):
             "the table the walks use is that order")
         flattened = [part for _, parts in self.ENHANCED_GROUPS for part in parts]
         self.assertEqual(len(flattened), len(set(flattened)), "a part is assigned once")
-        # Picture shape is on the page only while Widescreen is on (the test below).
+        # Picture shape is a row only while Widescreen is on (its own test, below).
+        self.assertEqual(set(flattened), set(range(len(self.ENHANCED_PART_KEYS))) -
+                         {self.ENHANCED_PART_KEYS.index("wideshape")},
+                         "the table covers every part")
         self.assertEqual(set(flattened) | {self.ENHANCED_PART_KEYS.index("wideshape")},
                          set(range(len(self.ENHANCED_PART_KEYS))), "the table covers every part")
         pages = self.enhanced_pages(run)
@@ -9771,8 +10056,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "enhanced": {
                 "default": "enhanced", "af": "16", "wide": "off", "wideshape": "adaptive", "upscale": "off",
                 "texpack": "off", "twin": "off", "ssaa": "off", "mips": "off",
-                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
-                "smooth": "off",
+                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off", "hdr": "off",
+                "smooth": "off", "latency": "off",
                 "sas": "off", "peak": "off", "stick": "off", "tess": "off",
                 "cull": "off", "load": "off", "pad": "off", "shadow": "off", "ffspeed": "3", "lines": "off",
                 "readout": "off", "notice": "off",
@@ -10099,6 +10384,8 @@ class NativePlayerUiTests(unittest.TestCase):
         (no space to wrap at) is shown whole in the detail panel when the d-pad reaches the
         Texture pack folder row, broken across lines inside the panel: no run of its text is
         drawn past the panel's edge. At 1280x720 and at Larger text in a 960x540 window.
+        At 1280x720 the panel also says how many of the pack's images are missing, one or
+        more (#2580).
         Failing before: the name was one run, drawn far past the panel's right edge."""
         name = ("ULUS10000_Remastered_HD_Texture_Pack_v2.1_final_with_widescreen_HUD_"
                 "and_supersampled_fonts")
@@ -10111,12 +10398,20 @@ class NativePlayerUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix=".player-ui-pack-", dir=ROOT) as tmp:
             pack = Path(tmp) / name
             pack.mkdir()
-            (pack / "textures.ini").write_text(
-                "[options]\nversion = 1\nhash = quick\n[hashes]\n"
-                "0880000004040000deadbeef = a.png\n0880100004040000cafef00d =\n",
-                encoding="utf-8")
-            for width, height, text_size in ((1280, 720, 100), (960, 540, 150)):
-                with self.subTest(window=f"{width}x{height}", text=text_size):
+            for width, height, text_size, missing, sentence in (
+                    (1280, 720, 100, 1, "1 image is missing from this pack, so you'll see the "
+                                        "game's own texture there."),
+                    (1280, 720, 100, 12, "12 images are missing from this pack, so you'll see the "
+                                         "game's own textures there."),
+                    # The name alone fills the panel here.
+                    (960, 540, 150, 1, "")):
+                (pack / "textures.ini").write_text(
+                    "[options]\nversion = 1\nhash = quick\n[hashes]\n"
+                    + "".join(f"0880000004040000dead{image:04x} = {image}.png\n"
+                              for image in range(missing))
+                    + "0880100004040000cafef00d =\n",
+                    encoding="utf-8")
+                with self.subTest(window=f"{width}x{height}", text=text_size, missing=missing):
                     settings: dict[str, object] = {
                         **self.LIBRARY_ENHANCED,
                         "title_play": {"TEST00005": {"mode": "enhanced"}},
@@ -10137,6 +10432,11 @@ class NativePlayerUiTests(unittest.TestCase):
                                      f"no run of the panel's text is drawn past it: {shown[-1]}")
                     self.assertIn(name, shown[-1]["text"].replace("^", ""),
                                   f"the folder's name is shown whole: {shown[-1]}")
+                    words = re.sub(r"[\s^]", "", shown[-1]["text"])
+                    self.assertIn(re.sub(r"\s", "", sentence), words,
+                                  f"the panel says how many images are missing: {shown[-1]}")
+                    self.assertNotIn("Usedwhile", words,
+                                     f"the missing images' sentence stands alone: {shown[-1]}")
 
     def test_next_ui_adds_and_removes_a_texture_pack_zip(self) -> None:
         """#4081: on a game's Enhanced page, Add a texture pack (.zip) opens the file picker, and
@@ -11289,7 +11589,7 @@ class NativePlayerUiTests(unittest.TestCase):
         log = {"developer_mode": True}
         start = (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
                  "WAIT_VIEW=cheat_db_busy,5000", "KEY_F12", "WAIT_VIEW=developer_log,5000",
-                 "WAIT_MS=300", "KEY_F12")
+                 "WAIT_ONLY_MS=300", "KEY_F12")
         with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
             folder = Path(tmp)
             env = self.cheat_db_env(folder, self.CHEAT_DB_CONTENTS)
@@ -13348,6 +13648,30 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertNotIn(5, phases, stdout)
             self.assertEqual(phases[-1], 2, stdout)
             self.assertIn("about.txt", names)
+
+    def test_problem_report_names_its_game_and_writes_that_games_report(self) -> None:
+        """#5913: the page names the game its report is about in every step, and Create writes
+        the report of that game, not one about no game."""
+        with tempfile.TemporaryDirectory(prefix="nk-report-test-") as tmp:
+            env = {**self.CLI_INSTALL_ROOT, "NK_UI_TEST_REPORT_DATA_ROOT": tmp}
+            run = self.next_ui_run(
+                "problem-report",
+                ("WAIT_REPORT=2|5|6,60000", "KEY_RETURN", "WAIT_REPORT=4|5|6,150000", "WAIT_MS=200"),
+                env_extra=env, library_titles=1, library_first_title_name="Synthetic Report Game")
+            stdout = run["stdout"]
+            assert isinstance(stdout, str)
+            steps, _ = self.problem_report_steps(stdout)
+            phases = [int(step["problem_report"]) for step in steps]
+            if 6 in phases:
+                self.skipTest("no Python interpreter on this host, so the page shows the command")
+            self.assertEqual(phases[-1], 4, stdout)
+            with zipfile.ZipFile(steps[-1]["path"]) as bundle:
+                about = bundle.read("about.txt").decode("utf-8").splitlines()
+            self.assertIn("Title name: Synthetic Report Game", about)
+        named = re.findall(r"^\[PLAYER_UI_TEST\] next_ui_report_game step=(\d) game=(.*?)\r?$",
+                           stdout, re.M)
+        self.assertEqual(named[-1], ("4", "Synthetic Report Game"), stdout)
+        self.assertEqual({game for _, game in named}, {"Synthetic Report Game"}, stdout)
 
     JAPANESE_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
 
@@ -16416,6 +16740,20 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["games"], frames[0]["games"])
         self.assertEqual(frames[-1]["error"], "REMOVE_FAILED")
 
+    def test_a_check_that_ends_during_a_removal_is_taken_after_it(self) -> None:
+        """The removal releases the package worker. Only a deferred handoff releases removal."""
+        steps = (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                 "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")
+        run = self.next_ui_run(
+            "library", tuple(step.replace("WAIT_MS=", "WAIT_ONLY_MS=") for step in steps)
+            + ("WAIT_MS=300",), wait_background=True,
+            env_extra={"NK_UI_TEST_PACKAGE_GATE_DISC": "TEST00005", "NK_UI_TEST_REMOVE_HOLD_MS": "60000"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(int(frames[-1]["games"]), int(frames[0]["games"]) - 1)
+        handoffs = re.findall(r"package_handoff disc=TEST00005 removing=(\d) joined=(\d)", str(run["stdout"]))
+        self.assertEqual(handoffs, [("1", "0"), ("0", "1")], "held before the join and taken once after removal")
+
     def test_remove_keeps_drawing_and_drops_presses_made_meanwhile(self) -> None:
         """#5531: while a game is removed the card says so and frames go on, and presses made
         then do nothing on the library that follows. Failing-before: the removal ran on the
@@ -16426,9 +16764,9 @@ class NativePlayerUiTests(unittest.TestCase):
                         "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_ONLY_MS=300",
                         "KEY_RETURN", "KEY_ESCAPE", "KEY_S", "KEY_O", "PAD_SOUTH", "PAD_EAST",
                         self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN",
-                        "PLAYER_UI_TEST_RELEASE_REMOVAL", "WAIT_MS=1800"),
+                        "RELEASE_REMOVAL", "WAIT_MS=1800"),
             wait_background=True,
-            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "60000", "NK_UI_TEST_PAGE_TEXT": "1"})
+            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "until-release", "NK_UI_TEST_PAGE_TEXT": "1"})
         frames = run["frames"]
         assert isinstance(frames, list)
         lines = str(run["stdout"]).splitlines()
@@ -16468,15 +16806,19 @@ class NativePlayerUiTests(unittest.TestCase):
         saves that were to go are untouched here, and the removal is not finished behind it."""
         saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"kept"}
         started = time.monotonic()
+        # The script does not wait for background work: a package check that is running when the
+        # removal starts ends only after it, and the closing would come after the removal too.
         run = self.next_ui_run(
             "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
                         "KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=120", "KEY_DOWN",
                         "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
                         "KEY_RETURN", "WAIT_ONLY_MS=300"),
-            wait_background=True, dedicated_data_root=True, save_fixture=saves,
+            dedicated_data_root=True, save_fixture=saves,
             env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "60000", "NK_UI_TEST_PAGE_TEXT": "1"})
         self.assertIn("Keep Nakagawa open", str(run["stdout"]), "the removal was running")
         self.assertLess(time.monotonic() - started, 50.0, "closing does not wait for its end")
+        self.assertIn("[PLAYER_UI_TEST] removal_ended stopped=1", str(run["stdout"]),
+                      "its worker stopped at a safe point before the launcher closed")
         self.assertNotIn("Closing without waiting for the removal", str(run["stderr"]),
                          "the removal was told to stop, not left behind at the bound")
         self.assertEqual({name: data for name, data in run["save_fixture"].items()
@@ -18970,7 +19312,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_play_line_names_texture_scaling_and_smart_2d(self) -> None:
         """The game page's play line names Texture scaling with its factor and the Smart 2D filter
-        (with its capital D) when the settings file turns them on, at the library's level and at
+        (with its capital D), and Low latency and HDR output (with its capitals), when the settings file turns them on, at the library's level and at
         the title's own, and names neither while they are off."""
         def play_line(enhanced: dict[str, str], title: dict[str, str]) -> str:
             settings = {"enhanced": {"default": "enhanced", **enhanced},
@@ -18994,6 +19336,8 @@ class NativePlayerUiTests(unittest.TestCase):
                         {"mode": "enhanced", "texscale": "6", "smart2d": "off"})
         self.assertTrue(own.endswith("6x texture scaling."), own)
         self.assertNotIn("smart 2", own)
+        display = play_line({"latency": "on", "hdr": "300"}, {"mode": "enhanced"})
+        self.assertTrue(display.endswith("low latency, 300 nits HDR output."), display)
 
     def culling_play_line(self, steps: int, culling: dict[str, object]) -> str:
         """The packaged TEST00006's play line with every part on in the library (Wider culling

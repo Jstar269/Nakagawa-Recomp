@@ -80,6 +80,9 @@ static void focus_init(void) {
     hle_register_media_selftest_handlers();
 }
 
+/* No guest module is loaded here, so none serves an import. */
+int hle_import_is_guest_code(uint32_t nid) { (void)nid; return 0; }
+
 uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     focus_init();
     for (int i = 0; i < s_focus_n; i++) {
@@ -189,12 +192,24 @@ uint32_t block_addr(uint32_t uid) {
 uint32_t sr_hle_resolve_late_import(uint32_t nid) {
     (void)nid; focus_fail("sr_hle_resolve_late_import", "hle.c late imports"); return 0;
 }
+int sr_hle_register_late_import(uint32_t nid, uint32_t target) {
+    (void)nid; (void)target; focus_fail("sr_hle_register_late_import", "hle_kernel_module.c"); return 0;
+}
+/* The guest player module test asks for the loader first; -1 is neither of the loader's own
+ * answers and says that this build has none, so the test runs its host-player half alone. */
+int load_prx_image(const char *host_path, uint32_t base, const char *name) {
+    (void)host_path; (void)base; (void)name; return -1;
+}
+void mark_module_started(uint32_t entry) {
+    (void)entry; focus_fail("mark_module_started", "hle_kernel_module.c");
+}
+void unload_prx_image(uint32_t base) { (void)base; focus_fail("unload_prx_image", "hle.c module images"); }
 void sr_dump_calls(void) { focus_fail("sr_dump_calls", "hle.c"); }
 int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn, const char *owner, uint32_t *fatal_target) {
     (void)s; (void)fn; (void)owner; (void)fatal_target;
     focus_fail("hle_dispatch_guest_scoped", "hle.c guest callbacks"); return 0;
 }
-uint64_t sr_savedata_guest_rtc_tick(void) { focus_fail("sr_savedata_guest_rtc_tick", "hle_rtc.c"); return 0; }
+uint64_t sr_savedata_stamp_tick(void) { focus_fail("sr_savedata_stamp_tick", "hle_rtc.c"); return 0; }
 int32_t sr_savedata_console_offset_minutes(void) {
     focus_fail("sr_savedata_console_offset_minutes", "hle_rtc.c"); return 0;
 }
@@ -215,6 +230,9 @@ void flash0_user_data_root(char *dst, size_t capacity) {
     if (capacity) dst[0] = '\0';
     focus_fail("flash0_user_data_root", "hle_host.c (the screenshot key's folder)");
 }
+/* hle.c: whether a call may wait here (hle_display.c's vblank waits); no media test waits for one. The Windows linker
+ * asks for the name even where the function that calls it is left out of the link. */
+uint32_t hle_wait_refused(void) { focus_fail("hle_wait_refused", "hle.c"); return 0; }
 /* recomp.h's sr_window_title_from_env, which gui.c's pause menu reads the game's title with. */
 int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {
     (void)name;

@@ -37,7 +37,7 @@
  * are left out; KeyOn enters the attack state directly, without PPSSPP's
  * STATE_KEYON / STATE_KEYON_STEP delay, because that delay belongs with the
  * mixer's key-on sample delay (the first 32 output samples after a key-on,
- * SasAudio.cpp MixVoice), which this runtime does not model yet; a voice that
+ * SasAudio.cpp MixVoice), which hle_audio.c keeps (SAS_KEY_ON_DELAY); a voice that
  * no envelope call has configured keeps this runtime's previous default curve
  * (sas_envelope_reset). That default departs from both references: PPSSPP
  * (SasAudio.h) and jpcsp (SoundVoice.java) start every rate and the sustain
@@ -50,8 +50,12 @@
  * PPSSPP ends it only below the level. That is what PSP-SAS-002 measures: from
  * the top, in linear steps of 0x00100000, a sustain level of 0x30000000 and one
  * of 0x30080000 both stop the decay at 0x30000000 (docs/HARDWARE_ORACLE.md).
- * The exponential and DIRECT decays keep PPSSPP's rule (only below the level),
- * because no PSP row measures them at the level.
+ * Modified for this project (2026-12-26, #1296): an exponential decay ends at
+ * the level too, and a rate of 0x7FFFFFFF counts as 0x80000000 in the
+ * exponential decrease; both from PSP-SAS-002, pair p4 (0xb800/0x5fdf), which
+ * holds 0x04000000. The DIRECT decay keeps PPSSPP's rule (only below the
+ * level), because no PSP row measures it at the level. An exponential release
+ * ends below 0x4000 (SAS_ENVELOPE_RELEASED).
  * The rate formulas and curves are PPSSPP's model, not PSP measurements.
  */
 #ifndef NK_RT_SAS_ENVELOPE_H
@@ -60,6 +64,9 @@
 #include <stdint.h>
 
 #define SAS_ENVELOPE_HEIGHT_MAX 0x40000000
+/* An exponential release ends below this height, where PPSSPP's goes on to 0. PSP-measured between 0x35fa and
+ * 0x40cc (PSP-SAS-012, three curves); the value itself is inferred. */
+#define SAS_ENVELOPE_RELEASED 0x4000
 
 /* Curve modes, as __sceSasSetADSRmode numbers them. */
 enum {
@@ -185,7 +192,7 @@ static inline void sas_envelope_set_sustain_level(SasEnvelope *e, int level) {
 }
 
 static inline void sas_envelope_walk(SasEnvelope *e, int type, int rate) {
-    int64_t exp_delta;
+    int64_t exp_delta, fall;
     switch (type) {
     case SAS_CURVE_LINEAR_INCREASE:
         e->height += rate;
@@ -198,9 +205,10 @@ static inline void sas_envelope_walk(SasEnvelope *e, int type, int rate) {
         else e->height += rate / 4;
         break;
     case SAS_CURVE_EXPONENT_DECREASE:
+        fall = rate == 0x7FFFFFFF ? 0x80000000ll : rate;   /* PSP-SAS-002, pair p4 */
         exp_delta = e->height - SAS_ENVELOPE_HEIGHT_MAX;
-        exp_delta += (-exp_delta * rate) >> 32;
-        e->height = exp_delta + SAS_ENVELOPE_HEIGHT_MAX - ((int64_t)(uint32_t)rate + 3) / 4;
+        exp_delta += (-exp_delta * fall) >> 32;
+        e->height = exp_delta + SAS_ENVELOPE_HEIGHT_MAX - (fall + 3) / 4;
         break;
     case SAS_CURVE_EXPONENT_INCREASE:
         exp_delta = e->height - SAS_ENVELOPE_HEIGHT_MAX;
@@ -229,10 +237,10 @@ static inline void sas_envelope_step(SasEnvelope *e) {
         break;
     case SAS_ENV_DECAY:
         sas_envelope_walk(e, e->decay_type, e->decay_rate);
-        /* A linear decay ends at or below the level, keeping its height (PSP-SAS-002); the
-         * other decay curves end only below it, as in PPSSPP (unmeasured at the level). */
-        if (e->decay_type == SAS_CURVE_LINEAR_DECREASE ? e->height <= e->sustain_level
-                                                       : e->height < e->sustain_level)
+        /* A linear or an exponential decay ends at or below the level, keeping its height (PSP-SAS-002; for the
+         * exponential one that rests on pair p4 alone). DIRECT ends only below it, as in PPSSPP (unmeasured at
+         * the level). */
+        if (e->decay_type == SAS_CURVE_DIRECT ? e->height < e->sustain_level : e->height <= e->sustain_level)
             sas_envelope_set_state(e, SAS_ENV_SUSTAIN);
         break;
     case SAS_ENV_SUSTAIN:
@@ -241,6 +249,7 @@ static inline void sas_envelope_step(SasEnvelope *e) {
         break;
     case SAS_ENV_RELEASE:
         sas_envelope_walk(e, e->release_type, e->release_rate);
+        if (e->release_type == SAS_CURVE_EXPONENT_DECREASE && e->height < SAS_ENVELOPE_RELEASED) e->height = 0;
         if (e->height <= 0) { e->height = 0; sas_envelope_set_state(e, SAS_ENV_OFF); }
         break;
     default:

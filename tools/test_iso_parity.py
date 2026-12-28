@@ -3967,6 +3967,7 @@ int main(int argc, char **argv) {
         decrypted_modules: dict[str, bytes] | None = None,
         extra_args: dict[str, object] | None = None,
         planner_environments: list[dict[str, str]] | None = None,
+        installed_package: str | None = None,
     ) -> tuple[int, Path, list[str], str]:
         """Press BUILD PACKAGE for an uncatalogued disc whose USRDIR ships modules.
 
@@ -3980,6 +3981,8 @@ int main(int argc, char **argv) {
         iso_file = self.temp_dir / f"{disc_id}-experimental-modules.iso"
         user_root = self.temp_dir / f"{disc_id}-user-data"
         user_root.mkdir()
+        if installed_package:
+            (user_root / "packages" / installed_package).mkdir(parents=True)
         create_test_iso_with_modules(
             iso_file, build_plain_mips_elf(e_type=2, memsz=0x40000),
             sysdir_modules={}, usrdir_modules=usrdir_modules, disc_id=disc_id,
@@ -4067,6 +4070,36 @@ int main(int argc, char **argv) {
                             str(extra["aot_stage_dir"]),
                         )
                     self.assertEqual(environments[0].get(speed_env), speed or "balanced")
+
+    def test_idle_player_first_build_jobs(self) -> None:
+        # #4265: use the real planner with the environment the player build gives it.
+        import title_codegen_plan as planner
+
+        for disc, speed, installed, override, expected in (
+            ("TEST00081", "balanced", None, "", "fastest"),
+            ("TEST00082", "balanced", "TEST00082", "", "balanced"),
+            ("TEST00083", "balanced", "TEST00083-enhanced-demo", "", "balanced"),
+            ("TEST00084", "background", None, "", "background"),
+            ("TEST00085", "balanced", None, "3", "balanced"),
+        ):
+            with self.subTest(disc=disc), patch.dict(os.environ, NK_PACKAGE_JOBS=override):
+                log = self.temp_dir / f"{disc}.log"
+                environments: list[dict[str, str]] = []
+                _, _, _, stderr = self._experimental_module_build(
+                    disc, {}, installed_package=installed, planner_environments=environments,
+                    extra_args={"build_speed": speed, "idle_player": True, "log_file": log},
+                )
+                self.assertIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
+                self.assertEqual(environments[0]["NK_PACKAGE_BUILD_SPEED"], expected)
+                self.assertEqual("first build with the player idle" in log.read_text(encoding="utf-8"),
+                                 expected == "fastest")
+                if expected == "fastest":
+                    with patch.dict(os.environ, environments[0], clear=True), \
+                         patch.object(os, "process_cpu_count", return_value=24), \
+                         patch.object(planner, "available_physical_memory", return_value=12 * 1024**3):
+                        plan = planner._host_package_build_plan("4000000")
+                        self.assertEqual((plan.jobs, plan.limit), (13, "memory"))
+                        self.assertEqual(planner._host_package_build_plan("4000000", 8000000).jobs, 5)
 
     def test_build_package_shares_its_build_files_in_the_data_folder(self) -> None:
         # #5697: Make's BUILD_ROOT defaulted to build/ in the program's own folder, so a

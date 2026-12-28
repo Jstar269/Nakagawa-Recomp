@@ -59,7 +59,7 @@ typedef struct {
     float notice_alpha;                  /* 0 to 1 */
     const char *readout;                 /* "100%  30 FPS", or NULL */
     int readout_warning;                 /* PC LIMITED or GPU LIMITED: in warning */
-    /* The slowed 60 FPS logic warning ("60 FPS logic: 52/s - SLOWED", sdl3vk_logic_notice_text),
+    /* The slowed 60 FPS logic warning ("60 FPS logic: 52/60 - SLOWED", sdl3vk_logic_notice_text),
      * or NULL: a chip in the error colour at the top left, under the readout when it shows. The
      * presenter hands it to the pass with the HUD off, instead of copying its own box to the
      * same corner. */
@@ -84,7 +84,7 @@ typedef struct {
     int dialog_top;                      /* the message's first line to show, once it scrolls */
     DialogHitMap *dialog_hits;           /* optional output of ace_ui_record, in target pixels:
                                           * empty unless the dialog drew; the caller names the question */
-    /* A movie caption (ace.h ace_captions_words, contract section 10.26), its lines split by '\n',
+    /* A movie caption (ace.h ace_captions_words, contract section 10.28), its lines split by '\n',
      * or NULL: one chip at the bottom centre, above the render notice, and with the touch pad shown at
      * the free place nearest to that. It steps aside while the keyboard or a dialog is open. */
     const char *caption;

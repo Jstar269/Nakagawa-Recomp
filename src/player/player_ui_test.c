@@ -241,9 +241,9 @@ static SDL_AtomicInt s_ui_test_enhancement_arrived;
 static SDL_AtomicInt s_ui_test_start_frames;
 /* The library frames that showed a disc check running, which NK_UI_TEST_DISC_CHECK_HOLD_MS=shown
    waits for, and whether that wait ran out. */
-static SDL_AtomicInt s_ui_test_release_removal;
 static SDL_AtomicInt s_ui_test_disc_check_frames;
 static SDL_AtomicInt s_ui_test_disc_check_unseen;
+static SDL_AtomicInt s_ui_test_removal_released;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -591,6 +591,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
         return 1;
     }
+    if (strcmp(token, "RELEASE_REMOVAL") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL;
+        return 1;
+    }
     /* WAIT_MS=<ms>: at least that long, and until the launcher's work that started by itself has
        caught up (player_ui_test_wait_ms_late). WAIT_ONLY_MS=<ms>: that long and no longer. It is
        for a step that must come while such work runs, or before something that time ends. */
@@ -639,11 +644,6 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_KEY_DOWN_TO;
         event->user.windowID = (Uint32)id;
         event->user.timestamp = most;
-        return 1;
-    }
-    if (strcmp(token, "PLAYER_UI_TEST_RELEASE_REMOVAL") == 0) {
-        event->type = SDL_EVENT_USER;
-        event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL;
         return 1;
     }
     /* WAIT_DISC_CHECK=<timeout ms>: until no disc check runs or waits, and a frame drawn after
@@ -2345,6 +2345,9 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
         snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
                  "Sign in to connect.");
     }
+    /* One line of a session's event file, as if a game had just written it. */
+    const char *event_line = getenv("NK_UI_TEST_SESSION_EVENT");
+    if (t->mode && event_line) player_app_consume_render_path_line(app, event_line);
     const char *tools = getenv("NK_UI_TEST_TOOLS");
     if (t->mode && tools && strcmp(tools, "progress-after-library") != 0 &&
         player_app_prereq_begin(app, 0, false, true) &&
@@ -3190,7 +3193,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 *running = false;
             }
         } else if (scripted_event.type == SDL_EVENT_USER &&
-            scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MS) {
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MS) {
             t->wait_deadline = ui_test_now + scripted_event.user.windowID;
             t->waiting_for_time = true;
             t->waiting_for_time_only = scripted_event.user.timestamp != 0;
@@ -3209,7 +3212,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 t->failed = true;
                 *running = false;
             }
-            SDL_SetAtomicInt(&s_ui_test_release_removal, 1);
+            SDL_SetAtomicInt(&s_ui_test_removal_released, 1);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK) {
             t->wait_layout_frame = t->frame;
@@ -3768,6 +3771,13 @@ void player_ui_test_package_gate_wait(const GameRecord *game) {
     }
 }
 
+void player_ui_test_package_handoff(const GameRecord *game, bool removing, bool joined) {
+    if (!s_ui_test_package_gate || strcmp(s_ui_test_package_gate_disc, game->disc_id) != 0) return;
+    printf("[PLAYER_UI_TEST] package_handoff disc=%s removing=%d joined=%d\n",
+           game->disc_id, removing, joined);
+    if (removing) SDL_SetAtomicInt(&s_ui_test_removal_released, 1);
+}
+
 void player_ui_test_package_gate_release(void) {
     if (s_ui_test_package_gate) SDL_SignalSemaphore(s_ui_test_package_gate);
 }
@@ -4059,13 +4069,24 @@ void player_ui_test_hold_disc_check(void) {
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
 }
 
+/* A package can hand off after the removal before this one was let go: that release is not this one's. */
+void player_ui_test_begin_removal(void) {
+    SDL_SetAtomicInt(&s_ui_test_removal_released, 0);
+}
+
+void player_ui_test_removal_ended(bool stopped) {
+    printf("[PLAYER_UI_TEST] removal_ended stopped=%d\n", stopped);
+}
+
 void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
     const char *hold = getenv("NK_UI_TEST_REMOVE_HOLD_MS");
     if (!hold || !hold[0]) return;
+    const bool scripted = strcmp(hold, "until-release") == 0;
+    player_ui_test_package_gate_release();
     const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(stop) &&
-           !SDL_GetAtomicInt(&s_ui_test_release_removal)) SDL_Delay(1u);
-    SDL_SetAtomicInt(&s_ui_test_release_removal, 0);
+    while (!SDL_GetAtomicInt(stop) && !SDL_GetAtomicInt(&s_ui_test_removal_released) &&
+           (scripted || SDL_GetTicks() < end))
+        SDL_Delay(1u);
 }
 
 /* NK_UI_TEST_SCREENSHOT_DELAY_MS waits before --screenshot draws its frame, so a test can

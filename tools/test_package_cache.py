@@ -2174,22 +2174,27 @@ class PackageCacheTests(unittest.TestCase):
 
     def test_a_change_to_any_generator_file_refuses_the_old_generated_code(self) -> None:
         """An update that changes one file the generator uses translates the game again (#5696)."""
-        tools = self.root / "tools-copy"
-        tools.mkdir()
+        root = self.root / "source"
         for name in package_cache.ANALYZER_SOURCES:
-            shutil.copyfile(ROOT / "tools" / name, tools / name)
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, root / name)
+        unrelated = root / "src/rt/hle.c"
+        unrelated.write_bytes(b"before")
 
         def current():
-            return self.key(analyzer_sha256=package_cache.analyzer_sources_sha256(tools))
+            return self.key(analyzer_sha256=package_cache.analyzer_sources_sha256(root),
+                            runtime_source_digest=package_cache.source_tree_digest(root))
 
         stage, _key = self._aot_stage("before-the-update", current())
         self.assertTrue(self._stage_decision(stage, current()).accepted)
+        unrelated.write_bytes(b"after")
+        self.assertTrue(self._stage_decision(stage, current()).accepted)
         for name in package_cache.ANALYZER_SOURCES:
             with self.subTest(name=name):
-                original = (tools / name).read_bytes()
-                (tools / name).write_bytes(original + b"# fixed\n")
+                original = (root / name).read_bytes()
+                (root / name).write_bytes(original + b"# fixed\n")
                 decision = self._stage_decision(stage, current())
-                (tools / name).write_bytes(original)
+                (root / name).write_bytes(original)
                 self.assertFalse(decision.accepted)
                 self.assertEqual(decision.code, package_cache.AOT_STAGE_GENERATOR_CHANGED)
                 self.assertEqual(decision.reasons, ("aot:analyzer_sha256",))
@@ -4788,10 +4793,39 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
                 pending.extend(_tools_imports(self.TOOLS / name, self.TOOLS))
         return found, left_out
 
+    def translation_inputs(self) -> set[str]:
+        """Record project files read by open() and pathlib during a synthetic translation."""
+        import codegen
+        from test_analyzer_span_scope import write_elf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            elf = work / "main.elf"
+            # lv.s, jr ra, nop from test_codegen_vfpu_fallback.UnverifiedVfpuFormReportTests.
+            write_elf(elf, words=(0x32 << 26, 0x03E00008, 0))
+            # A previous translation in this process may have read a different table.
+            with (mock.patch.object(codegen, "_PATTERNS_CACHE", [[]]),
+                  mock.patch("builtins.open", wraps=open) as direct,
+                  mock.patch("io.open", wraps=io.open) as via_path,
+                  contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(io.StringIO()) as err):
+                status = codegen.main(["codegen.py", str(elf), str(work / "game_recomp.c"),
+                                       "--base=0", "--name-imports"])
+            self.assertEqual(status, 0, err.getvalue())
+            reads = set()
+            for call in direct.call_args_list + via_path.call_args_list:
+                path = Path(call.args[0]).resolve()
+                if path.is_relative_to(ROOT) and not path.is_relative_to(work):
+                    reads.add(path.relative_to(ROOT).as_posix())
+            self.assertIn("src/rt/hle_evidence.h", reads)
+            self.assertIn("tools/nid_corpus.json", reads)
+            return reads
+
     def test_the_key_names_every_file_the_generator_imports(self) -> None:
         found, left_out = self.generator_files("analyze.py", *self.OWN_DIGEST)
         self.assertEqual(
-            found, {*package_cache.ANALYZER_SOURCES, *self.OWN_DIGEST},
+            {"tools/" + name for name in found} | self.translation_inputs(),
+            set(package_cache.ANALYZER_SOURCES) | {"tools/" + name for name in self.OWN_DIGEST},
             "add a missing file to package_cache.ANALYZER_SOURCES and to PACKAGE_ANALYZER_SOURCES in "
             "src/core/nk_title_manifest.c, or to LEFT_OUT here with the reason it cannot change the code")
         self.assertEqual(len(set(package_cache.ANALYZER_SOURCES)), len(package_cache.ANALYZER_SOURCES))
@@ -4822,17 +4856,21 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
         sources = re.search(r"^CODEGEN_SOURCES := \$\(addprefix tools/,([^)]*)\)$", text, re.M)
         assert sources is not None
         self.assertEqual(set(sources.group(1).split()), self.generator_files("codegen.py")[0])
+        data = re.findall(r"^CODEGEN_SOURCES \+= (.*)$", text, re.M)
+        self.assertLessEqual(self.translation_inputs() - {"tools/" + name for name in sources.group(1).split()},
+                             set(" ".join(data).split()))
         self.assertRegex(text, r"(?m)^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c: .*\$\(CODEGEN_SOURCES\)")
 
     def digest_after(self, edit_name: str | None) -> str:
         with tempfile.TemporaryDirectory() as tmp:
-            tools = Path(tmp)
+            root = Path(tmp)
             for name in package_cache.ANALYZER_SOURCES:
-                (tools / name).write_text("# " + name + "\n", encoding="utf-8")
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("# " + name + "\n", encoding="utf-8")
             if edit_name is not None:
-                with (tools / edit_name).open("a", encoding="utf-8") as handle:
+                with (root / edit_name).open("a", encoding="utf-8") as handle:
                     handle.write("# edited\n")
-            return str(package_cache.analyzer_sources_sha256(tools))
+            return str(package_cache.analyzer_sources_sha256(root))
 
     def test_a_change_to_any_analyzer_source_changes_the_key(self) -> None:
         base = self.digest_after(None)
@@ -5113,7 +5151,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
             environment = {"CODEGEN_USER_ARGS": f"--omit-aot=0x08804200 {capture_arg}"}
             with (
                 mock.patch.dict(os.environ, environment),
-                mock.patch.object(nk_cli, "_runtime_build_environment", return_value=environment),
+                mock.patch.object(nk_cli, "_runtime_build_environment", return_value=dict(os.environ)),
                 mock.patch.object(package_cache, "compiler_identity", return_value="synthetic-compiler"),
                 mock.patch.object(package_cache, "compiler_target", return_value="synthetic-target"),
             ):

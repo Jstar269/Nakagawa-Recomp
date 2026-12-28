@@ -875,6 +875,7 @@ observations.
 | `HLE unimplemented summary: <name> (NID 0x<nid>) -> 0x<code>; in the works (#341)` or `HLE unimplemented summary: <name> (NID 0x<nid>) kept compatibility result 0; in the works (<issue>)` | `hle_unsupported_summary()` (`src/rt/hle.c`), registered by `hle_register_unsupported_summary()` | Printed once at process exit (registered with `atexit`), one line for each NID that earlier printed a controlled refusal or a compatibility exception. It is the same information gathered at the end of the log. A run that ends with `_Exit`, such as the stop below, does not print it. |
 | `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#<issue>)` | `hle_unmodelled_stop()` (`src/rt/hle.c`) | A handler met an argument shape the runtime does not model. `<issue>` is 1139 for a `sceNetAdhoc` import, 4323 for another `sceNet`, `sceHttp` or `sceSsl` import, and 308 for any other (`hle_import_stop_issue()`). Under the scheduler the run exits with code 7 and the player shows an `unsupported-import-<name>` stop card. See `UNSUPPORTED_IMPORT` in [`FAILURE_CODES.md`](FAILURE_CODES.md). Fix or model the case; do not work around the stop. |
 | `HLE: unimplemented nid 0x<nid> (<name>) (thread uid 0x<uid>)`, then an indented line `-> add a handler in its subsystem's src/rt/hle_<subsystem>.c: sr_hle_register(0x<nid>u, "<regname>", h_...);` | `sr_syscall()` (`src/rt/hle.c`) | The game called an import with no handler at all. Both names come from the NID name table; for a NID not in it, `<name>` is `unknown` and `<regname>` is `sceUnknown`. The run stops: exit code 7 under the scheduler, an HLE-miss stop otherwise. Add a handler, or an unsupported registration, for that NID. |
+| `PRX_IMPORT_UNLINKED: <name> (0x<nid>) answers 0x8002013a: ...` | `unlinked_import_answers()` (`src/rt/hle.c`) | The game called into a module that was unloaded because its `module_start` returned something other than 0. The call answers as an unlinked import does on a PSP, and the run goes on. Said once for each import. |
 
 Two more lines come from registration and mean a build problem, not a game problem:
 `HLE: duplicate NID 0x<nid> (<name>) rejected; first was <name>` (`sr_hle_register_entry()` in
@@ -2073,12 +2074,17 @@ names only the kinds of fatal marker, not the raw line, which can carry a host p
 reads the queue depth the blocking output paces against in `src/rt/hle_audio.c`
 (`hle_audio_queued()`), in the same place it computes the delay from it, and prints one reading per
 300 delivered vblanks (about five seconds) behind `SR_AUDIOSTAT`. That depth is the host mixer's
-queue less what the mixer holds for its output device: one device pull and one display period (736
-frames), so far as the channel's own two periods do not already cover them. Against the 441-frame
-pulls of WASAPI and the 1024-frame pulls of DirectSound on the reference PC, a 1024-frame or
-2048-frame channel holds nothing back, and a 256-frame one holds 665 or 1248 frames. A channel
+queue less what the mixer holds for its output device: one device pull and a reserve for late wakes,
+at first one display period (736 frames), so far as the channel's own period does not already cover
+them. Against the 441-frame pulls of WASAPI and the 1024-frame pulls of DirectSound on the reference
+PC, a 2048-frame channel holds nothing back, a 1024-frame one holds 89 or 672 frames, and a 256-frame
+one 857 or 1440 (64 more on Output2 and SRC, whose rest leaves nothing out). When a blocking output's wait ends later than the reserve covers, the reserve grows by
+whole display periods, up to three, for the rest of the run, and stderr says so in one
+`AUDIO_RESERVE:` line. A wake later than that gives every channel a second block instead, with another
+`AUDIO_RESERVE:` line. A channel
 the device has played dry (a pull came while its stream had nothing to give) gets the hold as
-silence ahead of its next push; when that push is a counted dropout, `starved_ms` includes the
+silence ahead of its next push; after a late wake that emptied it, the guest's next output returns at
+once and its block takes the place of up to that much of the silence. When that push is a counted dropout, `starved_ms` includes the
 silence. The time the device stood stopped while a window move or resize held the game is not
 silence and is left out, a refused restart and its retry included. The start-up line
 `audio: the host device takes N frames at R Hz per pull (T ms, M mixer frames)` gives SDL's chunk
@@ -2207,6 +2213,7 @@ capture.
 | ---------- | ------------- |
 | `SR_VBLANK_Q_US=N` | Host-clock vblank quantum in microseconds. In the default paced profile it does **not** produce vblanks -- the scheduler's rational 60000/1001 source is the only producer -- and only sets the threshold at which a yield is counted as late vblank *service* (reported as `vbl_late_service_yields` by the spin watchdog). It is not a vblank source in any mode: turbo and the deterministic clock take theirs from guest time (#2037) |
 | `SR_WATCHDOG_EXIT=N` | Abort after N vblanks with no new frame; a firing is a NO-NEW-FLIP observation, not a hang verdict -- classify it with the display counters, thread dump, and MPEG/PSMF activity the watchdog prints |
+| `SR_GE_THREAD=1` | Developer switch (issue [#4276](https://github.com/Jstar269/nakagawa-recomp/issues/4276)), off by default: in a paced run, display lists run on a host thread of their own beside the guest ([The GE thread](ARCHITECTURE.md#the-ge-thread)). The turbo and deterministic clocks, a verify build, a GE capture, a draw observer, a store watch, the GE flight-recorder events, the enqueue and transition traces, a scene consumer, a motion tap and the movie texture measurement keep the synchronous path and say so. Startup prints `GE_THREAD: on, ...`; the run ends with one `GE_THREAD: lists= runs= run_ms= waits ...` line that names, for each reason, how often and for how long the guest's thread waited for the GE. `SR_PERF` counts nothing the GE thread does: its `run_ms` is that line's |
 | `SR_GE_TIMING=1` | Opt-in GE completion timing (issue #1296), off by default. A display list that reached its END completes -- finish callback, `sceGeDrawSync`, `sceGeListSync` -- only once guest time passes its cost on one serial GE timeline; the callback is delivered as an interrupt, and the peeks read 2 until it is handled. The cost model in `src/rt/ge.c` is in GE clocks (the bus clock, converted at the emulated bus clock) and every coefficient was measured on a PSP-3000 with `CASE=ge-timing` (PR #1321): per list, command word and PRIM, per vertex by format, per span by width and fill state, texel fetch, CLUT loads and block transfers. Classes the measurement did not cover are charged as the nearest measured class and tagged `UNMEASURED_NEAREST` in the source. Startup prints `GE_TIMING: on, GE time model measured on PSP-3000 ...` |
 | `SR_AUDIO_DISABLED=1` | Disable audio output (null backend). `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`) does the same; `SR_AUDIO_BACKEND=dummy` keeps the device open on SDL's dummy driver. `SR_HEADLESS=1` also selects the null backend unless `SR_AUDIO_BACKEND` is set |
 | `SR_AUDIODUMP=PATH` | Debug only, off by default. Write the device mix (every channel's stream after the master gain, as SDL is about to submit it) to a 16-bit PCM WAV at the device's own rate and channel count. The header is patched once per second of audio data and at close, and a stats line (`AUDIODUMP: ... frames= silent_frames= clipped_samples= peak= dropped_frames=`) is printed there. `dropped_frames` counts the frames the dump was offered but did not write, whether past its size limit, after a changed device format, or after a failed write; the first refusal prints one line. The file is closed at a normal exit and at `SR_EXIT_AT_VBLANK`, with or without `SR_AUDIOSTAT`; a runtime that is killed, crashes, or ends on another path that skips `atexit` (`sceKernelExitGame`, the watchdog, a route failure) keeps the last once-a-second patch, so up to a second at the end lies past the header's length. It runs on SDL's audio thread and does file I/O there, so it changes host pacing; never compare timing with it on. Audit the file for silence, clipping, gaps and sample rate |
@@ -2508,7 +2515,7 @@ the storing pc (`arg0`), the store address (`arg1`), the width and a known bit (
 (`arg3`). `watch` fires at the first change, which may be the first write seen. Use
 `checkpoint:31:N:0` to stop at a later one. The `SR_WATCH:` stderr line is unchanged.
 
-A movie caption that starts (kind 37, `media` class; [movie captions](ENHANCEMENT_CONTRACT.md#1026-movie-captions-captionson))
+A movie caption that starts (kind 37, `media` class; [movie captions](ENHANCEMENT_CONTRACT.md#1028-movie-captions-captionson))
 carries the cue's number in the caption file, from 1 (`arg0`), the decoded picture it starts at (`arg1`) and the
 decoder's guest address (`arg2`), never the words.
 
@@ -2994,6 +3001,9 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
     the game's frame rate. It used to be the overlay's "FPS" line.
   - **VBlank Rate**: Cadence of the scheduler's VBlank ticks in Hertz.
   - **Audio Status**: Whether the host audio stream is actively producing output (`Active` vs. `Inactive`).
+  - **Queue** (`SR_LOW_LATENCY` set, or the Low latency option on): the mean number of finished frames waiting for the
+    display over the last 60 presents, each about 17 ms of delay. `Unavailable` means the graphics driver cannot tell
+    when a frame is shown, and `VSync off` means frames never wait in line.
   - **Updates begun** (active Ace timing package): `Updates begun 1234  20.567 s` pairs the cumulative number of
     logic updates started at the package's update boundary with elapsed host seconds since the run began. The line
     appears only after the first observed update start. Data-only packages without an update boundary never show it.
@@ -3003,8 +3013,8 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
     measure updates per real second in a clip, subtract the first count from the second and divide by the difference
     in seconds. Use two samples from the same run without a counter reset between them. A load alone does not reset
     the displayed count.
-  - **60 FPS logic** (enhancement builds only): when a 60 Hz logic package runs below 57 updates per second for
-    three seconds, a red `60 FPS logic: <n>/s - SLOWED` line appears, also with the HUD off: then as a chip under
+  - **60 FPS logic** (enhancement builds only): when a 60 Hz logic package runs below 57 updates per 60 guest
+    VBLANKs for three such windows in a row, a red `60 FPS logic: <n>/60 - SLOWED` line appears, also with the HUD off: then as a chip under
     Ace Mode's speed readout when the in-game UI is up, or in a box of its own at the top left without it
     ([ENHANCEMENT_CONTRACT.md section 9.5](ENHANCEMENT_CONTRACT.md#95-update-boundary-gating-counts-logic-updates)).
 - **Timing and Performance Guarantees**:
@@ -3097,6 +3107,11 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   The selftest also replays the `stall` capture with the software GE, which needs no Vulkan device: a
   list that stops at a stall address, goes on when the address moves and is left stalled in front of
   stale words must replay as the same two runs and the frame the live GE drew.
+- **Replay a capture through the GE thread.** `ge_replay <capture.ngef> --ge-thread` (either backend) hands
+  each list to the thread `SR_GE_THREAD=1` uses ([The GE thread](ARCHITECTURE.md#the-ge-thread)), and `--vram
+  <file>` writes the 2 MiB of VRAM after the replay. The frame, the VRAM and the `--runs` lines must be those of the
+  same replay without `--ge-thread`. `mingw32-make ge-thread-replay-selftest` checks that on every generated
+  capture, through the software GE and the Vulkan backend.
 - **Check the Vulkan renderer under the validation layer.** With the Khronos validation layer installed (the Vulkan
   SDK on Windows, `vulkan-validationlayers` on Ubuntu), set `SR_VULKAN_VALIDATION=1` and
   `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` (the layer's synchronization validation) and run
@@ -3129,6 +3144,10 @@ hand-off is mixed into one 44100 Hz stereo track at the guest time it was made, 
 continuing where its last buffer ended, as the PSP plays it. Frame *k* and audio sample
 `k * 44100 * 1001 / 60000` are the same guest instant, so picture and sound cannot drift apart. The
 recorder writes no guest memory.
+
+While recording, the presenter takes the first flip or changed scanout of each guest VBLANK.
+The host frame cap (`SR_FPS_CAP`) does not drop a picture just because two VBLANKs reach the
+host close together. Without a recording the cap still follows host time.
 
 A recording needs `SR_DETERMINISTIC_CLOCK=1`. Reading the picture back, copying it and writing it to
 the encoder take host time on the thread that runs the guest. On the default paced clock that time

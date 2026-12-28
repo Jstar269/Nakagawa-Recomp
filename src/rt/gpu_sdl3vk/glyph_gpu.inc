@@ -371,7 +371,10 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
     /* Nearest: each device pixel centre is a tile texel centre, so nearest takes that texel exactly at any
      * factor, where linear snaps its weight down to 1/16 and a factor that is not a power of two (1/3 of a texel
      * is not on the shader's 1/4096 coordinate lattice) would leave a pixel up to 1/16 of a neighbour off. */
-    b->pc.cfg[0] = (int32_t)((((uint32_t)b->pc.cfg[0] & ~((uint32_t)7u << (F_TSCALE_SHIFT + 8))) |
+    /* The tile replaces a pack image bound so far, with the levels and the part of the page it stood for. */
+    b->pc.texsize[0] = (float)e->w;
+    b->pc.texsize[1] = (float)e->h;
+    b->pc.cfg[0] = (int32_t)((((uint32_t)b->pc.cfg[0] & ~(((uint32_t)7u << (F_TSCALE_SHIFT + 8)) | (uint32_t)F_HOSTMIP << 8)) |
                               ((uint32_t)(f - 1) << (F_TSCALE_SHIFT + 8))) | ((uint32_t)F_NEAREST << 8));
     s_cnt_gl_bound++;
     return 1;

@@ -29,8 +29,8 @@
  * texscale (off, or the xBRZ factor 2 to 6) and smart2d (on or off) may be left out as well (10.10,
  * 11.3.3): a missing one, or texscale=off or smart2d=off, is off; neither needs tier=ace, and any
  * other value (texscale=1, texscale=7, smart2d=yes) refuses the line. files (patch or off, 11.3.15)
- * and captions (on or off, 10.26) may be left out too, and are off then; files=patch needs tier=ace.
- * lines (smooth or off, 10.27, 11.3.14) may be left out too: a missing lines or lines=off is off, and
+ * and captions (on or off, 10.28) may be left out too, and are off then; files=patch needs tier=ace.
+ * lines (smooth or off, 10.29, 11.3.14) may be left out too: a missing lines or lines=off is off, and
  * lines=smooth needs tier=ace.
  *
  * Off is authentic: every Ace branch in the runtime sits behind g_ace_on, which stays 0, so the
@@ -90,9 +90,9 @@
 #define ACE_HAS_TEXSCALE 1      /* texscale=2..6: xBRZ copies of the textures a game draws (10.10, 11.3.3) */
 #define ACE_TEXSCALE_MAX 6      /* texscale's largest factor (tex_scale.h NK_TEX_SCALE_MAX) */
 #define ACE_HAS_SMART2D 1       /* smart2d=on: nearest sampling for 1:1 2D draws above 1x (10.10, 11.3.3) */
-#define ACE_HAS_LINES 1         /* lines=smooth: a sloped line is one strip above 1x (10.27, 11.3.14) */
+#define ACE_HAS_LINES 1         /* lines=smooth: a sloped line is one strip above 1x (10.29, 11.3.14) */
 #define ACE_HAS_FILES 1         /* files=patch: a package's byte ranges over disc files (11.3.15) */
-#define ACE_HAS_CAPTIONS 1      /* captions=on: the user's own captions over a game's movies (10.26) */
+#define ACE_HAS_CAPTIONS 1      /* captions=on: the user's own captions over a game's movies (10.28) */
 
 typedef enum { ACE_WIDE_OFF = 0, ACE_WIDE_FILL = 1 } AceWide;
 /* Widescreen Fill picture shape (#4966, contract 10.8): 0 adaptive (follow the window),
@@ -151,10 +151,10 @@ typedef struct {
                         render scale above 1x (guest-visible, 10.10 and 11.3.3) */
     int files;       /* files=patch: the build's package patches the disc files it names (guest-visible,
                         11.3.15) */
-    int captions;    /* captions=on: the file SR_MOVIE_CAPTIONS names is shown over movies (host-only, 10.26) */
+    int captions;    /* captions=on: the file SR_MOVIE_CAPTIONS names is shown over movies (host-only, 10.28) */
     int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
     int lines;       /* lines=smooth: a sloped line is one strip, one PSP pixel wide, at a render scale
-                        above 1x (guest-visible, 10.27 and 11.3.14) */
+                        above 1x (guest-visible, 10.29 and 11.3.14) */
 } AceConfig;
 
 typedef enum {
@@ -277,7 +277,7 @@ void ace_confirm(AceFeature feature);
     "partial: more than 4096 widened matrices were in guest memory at once, later matrices were left alone"
 /* Matrix uses the culling hook left alone (its table was full): the report's cull_untracked. */
 void ace_set_cull_untracked(unsigned long n);
-/* ---- movie captions (captions=on, contract section 10.26) ------------------------------------
+/* ---- movie captions (captions=on, contract section 10.28) ------------------------------------
  *
  * The user's own caption file, read once at start, gives cues for movies. A movie is known by the
  * SHA-256 of the 2048-byte PSMF header the game hands the decoder, and a cue by the numbers of the
@@ -377,9 +377,13 @@ int ace_stick_host_counts(int deadzone_inner_x, int deadzone_inner_y);
  * zone either way. Pure: no state, no I/O. */
 void ace_stick_remap(uint8_t *lx, uint8_t *ly, int game_counts, int host_counts);
 /* The run's remap of one live host sample: does nothing unless Ace is on with stick=<counts>.
- * Counts the samples off rest it passed through the curve (the report's samples_remapped),
- * confirms the feature at the first one, and keeps host_counts for the report. */
-void ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts);
+ * Returns 1 when the sample was off rest and went through the curve, and keeps host_counts for
+ * the report. */
+int ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts);
+/* A guest sample took a stick ace_stick_sample returned 1 for. Counts it (the report's
+ * samples_remapped) and confirms the feature. A route or a replay that replaces the live stick
+ * leaves nothing to count, so such a run reports the remap unavailable. */
+void ace_note_stick_sample(void);
 
 /* A vblank_wait_skip site of the title's Ace load part (contract 9.8 and 11.3.10), asked by
  * nk_ace_load_skip_wait() (recomp.h, src/rt/hle_display.c) once that call would block: nonzero
@@ -427,7 +431,7 @@ void ace_set_af_effective(int af, const char *reason);
  * change of render scale, #3391), ends that record. Does nothing unless ssaa was asked for. */
 void ace_set_ssaa_effective(int factor, const char *reason);
 /* The render scale the renderer draws at, for lines=smooth, which smooths only above 1x
- * (ENHANCEMENT_CONTRACT.md 10.27): at 1x the part is unavailable, above it on. The scale can change in
+ * (ENHANCEMENT_CONTRACT.md 10.29): at 1x the part is unavailable, above it on. The scale can change in
  * a run (#3391), so this may be called again. Does nothing unless lines=smooth was asked for. */
 void ace_set_lines_scale(int render_scale);
 /* The active features in words, joined by " \xC2\xB7 " ("16x filtering \xC2\xB7 crisp keyboard"),
@@ -777,6 +781,9 @@ void ace_smooth_shown_owed(uint64_t now_ns);
 void ace_smooth_owed_failed(void);
 /* ace_pace_untake for the run. */
 void ace_smooth_untake(void);
+/* 1 when the held frame is the newest one flipped, so smooth motion itself brings the newest
+ * picture to the screen: at the next VBLANK, or, while the display is busy, at a later one. */
+int ace_smooth_holds_newest(void);
 /* One VBLANK: 1 when the held frame should be presented now. Off, it reads nothing. */
 int ace_smooth_vblank(uint32_t vcount);
 /* The held frame's present did not show it (ace_pace_held_missed). */
@@ -962,9 +969,10 @@ AcePadPlan *ace_pad_plan(void);
 /* Input latency, the runtime's own measure: for each presented new guest frame the guest set
  * after a pad read (any read path, peeks and latches included) that no earlier measured frame was
  * charged with, the host time from the input poll behind the newest sample read to the runtime's
- * present of the frame. Every other present, a repeat of the frame already shown or a new frame
- * set with no such read, is counted in without_read and not measured: the age of an older read is
- * not the latency of that frame. Half-millisecond bins; the last bin holds everything above. */
+ * present of the frame. Every other present, a repeat of the frame already shown, pixels the CPU
+ * changed in it or a new frame set with no such read, is counted in without_read and not measured:
+ * the age of an older read is not the latency of that frame. A present the presenter refused is in
+ * neither. Half-millisecond bins; the last bin holds everything above. */
 #define ACE_LAT_BIN_NS 500000ull
 #define ACE_LAT_BINS 160u
 typedef struct {

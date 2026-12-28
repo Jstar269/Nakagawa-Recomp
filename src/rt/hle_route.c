@@ -231,6 +231,7 @@ void hle_exit_close_audio_dump(void) {
  * PSMF_AV_PRESENT_FINAL and MPEG_PICTURES lines. reason is the sentence the recording's
  * run_end="..." field quotes. */
 _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
     nk_lite_exit_reason(label, status != 0);
 #endif
@@ -1593,12 +1594,14 @@ static uint32_t h_CtrlButtons(void) {
 
 /* The live host part of a pad sample: the buttons (the window's, OR'd with a route's keys or
  * the headless START pulse, h_CtrlButtons) and, in analog mode, the window's stick as the guest
- * gets it. Digital mode reads the stick centred whatever holds it (measured, see hle.c). The
+ * gets it. *remapped says whether Ace's stick remap shaped that stick. Digital mode reads the
+ * stick centred whatever holds it (measured, see hle.c). The
  * VBLANK latch and late pad sampling's refresh both build their sample from this, so a refreshed
  * sample holds what a latch of the same host input would. */
-static int ctrl_host_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly) {
+static int ctrl_host_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly, int *remapped) {
     const int analog = s_ctrl_sampling_mode == 1u;
     int stick_active = 0;
+    *remapped = 0;
     *lx = 128u;
     *ly = 128u;
     if (analog || sched_auto_load_enabled()) {
@@ -1609,12 +1612,13 @@ static int ctrl_host_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly) {
              * stick only. It does nothing unless the run's line asked for it, so every other run
              * latches the bytes the window gave. A route's stick and a replay's recorded sample
              * are already the guest's bytes and pass through unchanged (sr_ctrl_sample). */
-            if (analog && g_ace_on) ace_stick_sample(lx, ly, gui_stick_dead_zone());
+            if (analog && g_ace_on) *remapped = ace_stick_sample(lx, ly, gui_stick_dead_zone());
         }
 #ifdef SR_HLE_THREAD_SELFTEST
         if (s_ctrl_test_stick) {
             *lx = s_ctrl_test_lx;
             *ly = s_ctrl_test_ly;
+            *remapped = 0;
             stick_active = *lx != 128u || *ly != 128u;
         }
 #endif
@@ -1643,9 +1647,10 @@ void sr_ctrl_sample(void) {
     uint32_t buttons = 0u;
     uint8_t route_lx = 128u, route_ly = 128u;
     int route_stick = s_route_state != ROUTE_OFF && sr_input_stick(&s_input, &route_lx, &route_ly);
-    const int live_input = ctrl_host_sample(&buttons, &lx, &ly);
+    int remapped = 0;   /* the sample's stick is the live one, through Ace's remap */
+    const int live_input = ctrl_host_sample(&buttons, &lx, &ly, &remapped);
     if (s_ctrl_sampling_mode == 1u) {
-        if (route_stick) { lx = route_lx; ly = route_ly; }
+        if (route_stick) { lx = route_lx; ly = route_ly; remapped = 0; }
     } else if (route_stick && !s_route_stick_digital_noted) {
         s_route_stick_digital_noted = 1;
         fprintf(stderr, "ROUTE: vblank %u: a step holds the left stick at %u,%u, but the guest samples "
@@ -1700,9 +1705,13 @@ void sr_ctrl_sample(void) {
         refresh_taps = ctrl_unread_refresh_taps();
     }
     buttons |= refresh_taps;
+    /* So does a tap no guest call was handed yet: every sample of a catch-up has it (#5637). */
+    if (keyboard_took_sample) ctrl_taps_drop();
+    const uint32_t unread_taps = ctrl_unread_taps();
+    buttons |= unread_taps;
     /* The sample is final here: SR_RECORD writes it down and SR_REPLAY hands back the recorded
      * one, before anything below reads it (replay_checkpoint.h). */
-    sr_replay_pad_sample(&buttons, &lx, &ly, &keyboard_took_sample);
+    if (sr_replay_pad_sample(&buttons, &lx, &ly, &keyboard_took_sample)) remapped = 0;
     sched_auto_load_input(live_input || buttons || lx != 128u || ly != 128u ||
                           (route_stick && (route_lx != 128u || route_ly != 128u)) ||
                           keyboard_took_sample || pulses);
@@ -1729,12 +1738,15 @@ void sr_ctrl_sample(void) {
      * the VBLANK itself latches none. */
     if (s_ctrl_sampling_cycle) ctrl_cycle_catch_up();
     s_ctrl_live = (CtrlSample){ buttons, 0u, lx, ly, input_id };
+    s_ctrl_live_remapped = remapped;   /* counted when a guest sample takes it (hle_input.c) */
     /* Host-side only (late pad sampling, ace.h): when the host input behind this sample was
      * polled, whether the keyboard took it, and the buttons it carries from the pulses consumed
      * here, which a refresh of this sample must keep. */
     s_ctrl_live_poll_ns = gui_on() ? gui_input_poll_ns() : sched_host_now_ns();
     s_ctrl_live_keyboard = keyboard_took_sample;
-    s_ctrl_live_taps = (gui_on() ? buttons & gui_consume_button_pulses() : 0u) | refresh_taps;
+    const uint32_t new_taps = (gui_on() ? buttons & gui_consume_button_pulses() : 0u) | refresh_taps;
+    s_ctrl_live_taps = new_taps | unread_taps;
+    ctrl_taps_latched(new_taps, sched_vblank_more_owed());
     if (s_ctrl_sampling_cycle) return;
     /* Stamped with the low 32 bits of the guest microsecond clock at latch. */
     ctrl_push(&s_ctrl_live, (uint32_t)sched_vtime_us());
@@ -2341,12 +2353,14 @@ void hle_debug_commands_vblank(uint32_t vcount) {
 }
 
 /* 60 FPS logic speed (docs/ENHANCEMENT_CONTRACT.md section 9.5). An enhancement build with
- * the toggle on registers its logic-update counter. Once a second the runtime compares it with
- * the previous second: logic that runs but stays under 57 updates for three seconds in a row
- * plays slower than the original game (its per-update steps were halved), so it is reported
- * on stderr and through sr_enhancement_logic_slowed() for the presenter to show. A second with
- * no update at all (a load, a pause) is not a slowdown and clears the state. */
-enum { HLE_ENH_SLOW_BELOW = 57, HLE_ENH_SLOW_SECONDS = 3 };
+ * the toggle on registers its logic-update counter. Every 60 guest VBLANKs (about a second at normal
+ * speed, a third of one in fast forward) the runtime counts the updates of that window: logic that
+ * runs but stays under 57 for three windows in a row plays slower than the original game (its
+ * per-update steps were halved), so it is reported on stderr and through
+ * sr_enhancement_logic_slowed() for the presenter to show. The game falls behind its own VBLANKs,
+ * not the host's clock, so this is no rate per real second (#4293). A window with no update at all
+ * (a load, a pause) is not a slowdown and clears the state. */
+enum { HLE_ENH_WINDOW = 60, HLE_ENH_SLOW_BELOW = 57, HLE_ENH_SLOW_WINDOWS = 3 };
 static const volatile uint32_t *s_enh_updates;
 #ifdef SR_SDL3VK
 /* Guest thread only. Data-only timing packages register a counter too, but never begin
@@ -2360,8 +2374,8 @@ static uint32_t s_enh_hud_last;
 #endif
 static uint32_t s_enh_updates_last;
 static uint32_t s_enh_vblank_mark;
-static uint32_t s_enh_slow_seconds;
-static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed, else 0 */
+static uint32_t s_enh_slow_windows;
+static atomic_uint s_enh_slow_rate;   /* updates per 60 VBLANKs while slowed, else 0 */
 
 /* Late pad sampling (docs/ENHANCEMENT_CONTRACT.md section 11.3.9, ace.h). The generated update
  * boundary calls sr_enhancement_update_begin() once per logic update while 60 FPS game logic is
@@ -2381,6 +2395,7 @@ static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed
 static uint32_t s_pad_update_uid;   /* the thread that passed the boundary; 0: no update open */
 static uint64_t s_pad_update_pauses;   /* sched_pause_count() at that boundary */
 static uint32_t s_pad_update_speed;    /* sched_fast_forward_speed() at that boundary */
+static uint32_t s_pad_update_epoch;    /* sched_fast_forward_epoch() at that boundary */
 
 /* Whether a refresh could take live input now: a window a person is at (gui_interactive: not
  * the offscreen sink or a headless presenter). ctrl_pulse_would_be_suppressed is the evidence
@@ -2413,13 +2428,15 @@ static int pad_refresh_live(void) {
      * Ace's dead-zone remap (stick=<counts>) applied as the latch applies it. */
     uint32_t buttons = 0u;
     uint8_t lx = 128u, ly = 128u;
-    const int live_input = ctrl_host_sample(&buttons, &lx, &ly);
+    int remapped = 0;
+    const int live_input = ctrl_host_sample(&buttons, &lx, &ly, &remapped);
     const uint64_t poll_ns = gui_input_poll_ns();
     /* The pulses in these buttons go to this sample, as they would to the next one without the
      * part, and it keeps them if it is refreshed again. */
     const uint32_t taps = buttons & gui_consume_button_pulses();
     if (live_input || taps) sched_auto_load_input(1);
     if (!ctrl_refresh_newest(buttons, lx, ly, poll_ns, taps)) return 0;
+    if (remapped) ctrl_refresh_note_remap();
     if (hle_inlog_on())
         fprintf(stderr, "ctrl_refresh: vcount=%u buttons 0x%04x lx=%u ly=%u\n", s_vcount_fwd,
                 s_ctrl_live.btn, lx, ly);
@@ -2463,6 +2480,7 @@ void sr_enhancement_update_begin(void) {
                                                   * may overwrite s_pad_update_pauses during the hold */
     s_pad_update_pauses = pauses;
     s_pad_update_speed = sched_fast_forward_speed();
+    s_pad_update_epoch = sched_fast_forward_epoch();
     if (hold >= 1000u) {
         sched_delay_current(hold / 1000u);
         /* A pause that opened and closed during the hold leaves the sample as latched: its input
@@ -2478,11 +2496,13 @@ void sr_enhancement_update_waits(void) {
     const uint32_t uid = sched_current_uid();
     if ((uid ? uid : UINT32_MAX) != s_pad_update_uid) return;
     s_pad_update_uid = 0u;
-    /* A pause, or a change of speed (fast forward on or off), between the boundary and this wait
-     * moved the VBLANK schedule under the update: its host time is neither its cost nor a miss of
+    /* A pause, or a change of speed (fast forward on or off, or both in turn: a return to a fast
+     * speed is a new epoch), between the boundary and this wait moved the VBLANK schedule under
+     * the update: its host time is neither its cost nor a miss of
      * the deadline it had, so the plan drops it (ace_pad_plan_interrupt) and keeps its costs,
      * back-off and margin as they were. */
-    if (sched_pause_count() != s_pad_update_pauses || sched_fast_forward_speed() != s_pad_update_speed) {
+    if (sched_pause_count() != s_pad_update_pauses || sched_fast_forward_speed() != s_pad_update_speed ||
+        sched_fast_forward_epoch() != s_pad_update_epoch) {
         ace_pad_plan_interrupt(ace_pad_plan());
         return;
     }
@@ -2522,7 +2542,7 @@ void sr_enhancement_register_updates(const volatile uint32_t *counter) {
     sr_perf_hud_publish_updates(s_enh_boundary_seen, s_enh_boundary_seen ? s_enh_hud_total : 0u);
 #endif
     s_enh_vblank_mark = s_vcount;
-    s_enh_slow_seconds = 0u;
+    s_enh_slow_windows = 0u;
     atomic_store(&s_enh_slow_rate, 0u);
 }
 
@@ -2550,23 +2570,28 @@ int sr_enhancement_logic_slowed(unsigned *rate) {
 }
 
 void hle_enhancement_speed_vblank(uint32_t vcount) {
-    if (!s_enh_updates || vcount - s_enh_vblank_mark < 60u) return;
+    const uint32_t vblanks = vcount - s_enh_vblank_mark;
+    if (!s_enh_updates || vblanks < HLE_ENH_WINDOW) return;
     s_enh_vblank_mark = vcount;
     uint32_t now = *s_enh_updates;
-    uint32_t delta = now - s_enh_updates_last;
+    const uint32_t delta = now - s_enh_updates_last;
     s_enh_updates_last = now;
+    /* A tick after a stall credits several VBLANKs at once, so the window can be longer than 60:
+     * its count is scaled to 60, and stays above 0 when there was an update at all. */
+    unsigned rate = (unsigned)(((uint64_t)delta * HLE_ENH_WINDOW + vblanks / 2u) / vblanks);
+    if (delta && !rate) rate = 1u;
     unsigned was = atomic_load(&s_enh_slow_rate);
-    if (delta > 0u && delta < HLE_ENH_SLOW_BELOW) {
-        if (++s_enh_slow_seconds >= HLE_ENH_SLOW_SECONDS) {
+    if (rate > 0u && rate < HLE_ENH_SLOW_BELOW) {
+        if (++s_enh_slow_windows >= HLE_ENH_SLOW_WINDOWS) {
             if (!was)
-                fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: 60 FPS logic is running at %u updates/s; "
-                                "the game plays slower than the original\n", (unsigned)delta);
-            atomic_store(&s_enh_slow_rate, (unsigned)delta);
+                fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: 60 FPS logic is running at %u updates per 60 VBLANKs; "
+                                "the game plays slower than the original\n", rate);
+            atomic_store(&s_enh_slow_rate, rate);
         }
         return;
     }
-    if (was) fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: cleared (%u updates/s)\n", (unsigned)delta);
-    s_enh_slow_seconds = 0u;
+    if (was) fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: cleared (%u updates per 60 VBLANKs)\n", rate);
+    s_enh_slow_windows = 0u;
     atomic_store(&s_enh_slow_rate, 0u);
 }
 
@@ -2777,6 +2802,10 @@ static GeFinishRun *ge_finish_run_of(uint32_t owner) {
  *     UNMEASURED: this runtime runs the waiting completions after each owed VBLANK episode, so
  *     between owed VBLANKs, then as a GE interrupt ahead of any due alarm or VTimer, and again
  *     after an alarm or VTimer episode whose handler raised one (scheduler_service_pending()).
+ *     When the masked window itself owes a VBLANK and none was owed before it, the alarms and
+ *     VTimers due at the resume run first, one call each, as a PSP runs an alarm before that
+ *     VBLANK (PSP-HLE-INTR-002); the completions still follow the VBLANK, so they come after
+ *     those timers (scheduler_service_window_timers()).
  * Here the list runs at once inside sceGeListEnQueue, so without this a guest that keeps
  * interrupts off around its own GE queue bookkeeping (enqueue a list, then advance its queue) had
  * the callback run inside that bookkeeping: a callback that runs the same queue again found the
@@ -3019,8 +3048,15 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
  *     record holds the list base). Under a version set to 0x02000010 or lower, 0: uofw f7b06231
  *     src/kd/ge/ge.c _sceGeListInterrupt (MIT, reference only), UNMEASURED; the caller chooses
  *     (hle_ge.c ge_list_run).
- * The PSP runs the handler in the GE interrupt; here it runs on the thread that ran the list, as
- * the finish callback does. So this runtime takes one only where an interrupt could be taken and
+ * The PSP runs the handler in the GE interrupt, and a thread it readies runs only after the
+ * interrupt: uofw f7b06231 (MIT, reference only, UNMEASURED) calls the signal function from the GE
+ * interrupt (src/kd/ge/ge.c _sceGeListInterrupt, sceKernelCallSubIntrHandler), and its interrupt
+ * manager asks for another thread's context only where the outermost interrupt returns
+ * (src/kd/interruptman/start.S, the hook at mod_0400). The finish callback of the same interrupt
+ * gets the interrupt-context code from a GE wait on a PSP (pspautotests tests/gpu/ge/intrsuspend).
+ * Here it runs on the host stack of the thread that ran the list, but as an interrupt episode
+ * (sched_interrupt_handler_enter): no thread switch and no other interrupt before it returns, and a
+ * call that would wait is refused as in any interrupt handler (hle.c hle_wait_refused). This runtime takes one only where an interrupt could be taken and
  * no GE interrupt handler is running: with the CPU's interrupts enabled, outside an interrupt
  * handler, outside a finish callback and its waiting completions, and outside another signal
  * handler (one at a time, so a handler is never entered from inside one and the host never
@@ -3030,7 +3066,25 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
  * completion that would be delivered then. */
 int ge_signal_handler_running(void) { return s_ge_signal_depth != 0; }
 
+/* 1 when the caller is inside an interrupt handler as a PSP counts one: an interrupt episode, or a
+ * GE finish or signal handler, which a PSP runs in the GE interrupt and this runtime runs on the
+ * thread that ran the list. The records: a finish handler waits for the CPU's interrupts
+ * (display-ge-mask, docs/ARCHITECTURE.md) and gets the interrupt-context code 0x80020064 from both
+ * GE waits (pspautotests tests/gpu/ge/intrsuspend, as read in the review of issue #5681). That a
+ * signal handler counts too is inferred: the GE driver calls it from the same interrupt. Another
+ * thread that runs while such a handler blocks is not inside it. */
+int hle_in_interrupt_handler(void) {
+    const uint32_t uid = sched_current_uid();
+    return sched_servicing_interrupts() || ge_finish_run_of(uid) != NULL ||
+           (s_ge_signal_depth && s_ge_signal_owner == uid);
+}
+
+static int s_ge_signal_from_ge_interrupt;
+void ge_signal_from_ge_interrupt(void) { s_ge_signal_from_ge_interrupt = 1; }
+
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2) {
+    const int ge_interrupt = s_ge_signal_from_ge_interrupt;
+    s_ge_signal_from_ge_interrupt = 0;
     const char *name = behaviour == 0x01u ? "GE SIGNAL HANDLER_SUSPEND" : "GE SIGNAL HANDLER_CONTINUE";
     const size_t cb_max = sizeof(s_ge_cb) / sizeof(s_ge_cb[0]);
     const uint32_t owner = sched_current_uid();
@@ -3041,7 +3095,7 @@ int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint3
         why = "while another GE signal handler runs";
     else if (!sched_interrupts_enabled())
         why = "while the CPU's interrupts are suspended";
-    else if (sched_servicing_interrupts())
+    else if (sched_servicing_interrupts() && !ge_interrupt)
         why = "inside an interrupt handler";
     else if (ge_finish_run_of(owner) || s_ge_finish_masked_count)
         why = "inside a GE finish callback or with finish completions waiting";
@@ -3056,7 +3110,9 @@ int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint3
                 cbid, behaviour, id, fn, arg, a2);
     s_ge_signal_depth = 1;
     s_ge_signal_owner = owner;
+    const SrSchedHandlerFrame frame = sched_interrupt_handler_enter();
     ge_call_guest(s, fn, id, arg, a2);
+    sched_interrupt_handler_leave(frame);
     s_ge_signal_depth = 0;
     return s->flow_kind != SR_FLOW_FATAL;
 }

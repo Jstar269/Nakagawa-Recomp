@@ -2173,6 +2173,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
             self.skipTest(
                 "WINDOWS_ONLY: the player package route requires " + ", ".join(missing) + " on PATH"
             )
+        self.build_route_binaries()
+
+    def build_route_binaries(self) -> None:
+        """The player, the package harness and the validator, built once for the class."""
         # The package route links SDL3; a host without the supported toolchain
         # is a SKIP carrying the Makefile's own remedy, not a failed route.
         make_name = "mingw32-make" if os.name == "nt" else "make"
@@ -3801,15 +3805,33 @@ class TestPlayerPackageRoute(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("NK_DISPLAY_SMOKE_PLAYER_CHEATS") == "1",
                          "the windowed display-smoke-player-cheats gate runs this case")
     def test_player_cheats_file_choice_reaches_windowed_guest(self):
+        """#4321: a cheat file placed for the game, the Cheats panel's choices, the game the player starts.
+
+        The file's _C lines say the opposite of what the panel saves: the first cheat is off in the
+        file and turned on, the second is on in the file and turned off. Choices that do not reach
+        the runtime leave the _C lines to decide, so either run fails without them. The guest's
+        words are read from the run the player started, once a VBLANK (SR_SAMPLE_SPEC). With the
+        choice on, the first cheat's word holds its value and the marker is in a presented frame;
+        with it turned off again, every word is the guest's own, with no marker.
+        """
         try:
-            self.skip_if_toolchain_unavailable()
+            if sys.platform.startswith("linux"):
+                environment = patch.dict(os.environ, self.linux_route_environment(), clear=True)
+                environment.start()
+                self.addCleanup(environment.stop)
+                self.build_route_binaries()
+            else:
+                self.skip_if_toolchain_unavailable()
         except unittest.SkipTest as reason:
             print(f"DISPLAY_SMOKE_PLAYER_CHEATS status=SKIP: {reason}")
             raise
+        import flight_diff
+
         # Let the guest run several seconds so the normal PLAY route keeps its run log.
+        frames = 180
         generated = subprocess.run(
             [sys.executable, str(ROOT / "tests/fixtures/display_smoke/generate.py"),
-             "generate", "--out-dir", str(self.fixture_dir), "--frames", "180"],
+             "generate", "--out-dir", str(self.fixture_dir), "--frames", str(frames)],
             cwd=ROOT, capture_output=True, text=True, check=False,
         )
         self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
@@ -3836,72 +3858,105 @@ class TestPlayerPackageRoute(unittest.TestCase):
             json.dumps({"schema_version": 2, "nickname_asked": True, "cheats": False}), encoding="utf-8")
         cheats = self.user_root / "cheats"
         cheats.mkdir()
-        # A direct byte write to the end of the guest's data segment, initially off.
+        # The cheats' two words are in the guest's .bss, which it never touches. The third word
+        # sampled is the start of its module name: not zero, so it shows whose memory is read.
         _, high = self._load_span(self.executable_bytes)
-        code = (f"_S {DISC_ID[:4]}-{DISC_ID[4:]}\n_C0 Display fixture data byte\n"
-                f"_L 0x{high - 1 - 0x08800000:08X} 0x000000A5\n")
+        addresses = (high - 4, high - 8, LOW_FIXED_ADDRESS_BASE + display_smoke_generator.DATA_VADDR + 4)
+        image = prxload.Prx(self.executable_bytes, LOW_FIXED_ADDRESS_BASE)
+        own = tuple(struct.unpack_from("<I", image.mem, address - image.lo)[0] for address in addresses)
+        self.assertNotEqual(own[2], 0)
+        applied = (0x5A5AA5A5, *own[1:])
+        offsets = [address - display_smoke_generator.CWCHEAT_ADDRESS_BASE for address in addresses]
+        code = (f"_S {DISC_ID[:4]}-{DISC_ID[4:]}\n"
+                f"_C0 Off in the file\n_L 0x2{offsets[0]:07X} 0x{applied[0]:08X}\n"
+                f"_C1 On in the file\n_L 0x2{offsets[1]:07X} 0xC3C33C3C\n")
         placed = cheats / f"{DISC_ID}.ini"
         placed.write_text(code, encoding="ascii")
-        choices = cheats / f"{DISC_ID}.choices"
-        self.assertFalse(choices.exists())
+        choices = cheats / f"{DISC_ID}.own.choices"
+        spec = self.sandbox / "cheats-words.txt"
+        spec.write_text("".join(f"{label} u32 0x{address:08x}\n" for label, address in
+                                zip(("turned_on", "turned_off", "module_name"), addresses, strict=True)),
+                        encoding="ascii")
 
-        def click(control: int) -> tuple[str, ...]:
-            return ("WAIT_LAID_OUT=10000", f"MOUSE_ON={control}", "WAIT_MS=60",
-                    "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP")
+        def choose(label: str, *controls: int) -> list[str]:
+            """Click these controls of the game's Cheats panel; the cheats its saved choices turn on."""
+            # The title's page is laid out again when its package check ends, so a click before that
+            # can miss its Cheats button (0x2023).
+            events = ["WAIT_LAID_OUT=10000", "KEY_RETURN", "WAIT_PACKAGE_STATUS=OK,10000"]
+            for control in (0x2023, *controls):
+                events += ["WAIT_LAID_OUT=10000", f"MOUSE_ON={control}", "WAIT_MS=60",
+                           "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP"]
+            env = os.environ.copy()
+            env.pop("NK_UI_TEST_GAME_RUNNING", None)
+            env.pop("NK_UI_TEST_BIND_EBOOT", None)
+            panel = subprocess.run(
+                [str(ui_player), "--empty", "--view=library", "--width=1280", "--height=720",
+                 "--ui-test-wait-background", f"--ui-test-events={';'.join(events)}",
+                 f"--ui-test-screenshot={self.sandbox / f'cheats-panel-{label}.bmp'}",
+                 f"--user-data-root={self.user_root}", f"--runtime-root={self.user_root}"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False,
+            )
+            report = panel.stdout[-8000:] + panel.stderr[-8000:]
+            self.assertEqual(panel.returncode, 0, report)
+            self.assertIn("UI_NEXT_ACTIVE", panel.stdout, report)
+            self.assertEqual(sorted(path.name for path in cheats.iterdir()), [placed.name, choices.name], report)
+            self.assertEqual(placed.read_text(encoding="ascii"), code)
+            return re.findall(r"(?m)^on [0-9a-f]{16} (.+)$", choices.read_text(encoding="utf-8"))
 
-        # The title's Cheats button, then the panel's switch and its first row. The title's page is
-        # laid out again when its package check ends, so a click before that can miss the button.
-        events = (("WAIT_LAID_OUT=10000", "KEY_RETURN", "WAIT_PACKAGE_STATUS=OK,10000")
-                  + click(0x2023) + click(0x4461) + click(0x4470))
-        env = os.environ.copy()
-        env.pop("NK_UI_TEST_GAME_RUNNING", None)
-        env.pop("NK_UI_TEST_BIND_EBOOT", None)
-        panel = subprocess.run(
-            [str(ui_player), "--empty", "--view=library", "--width=1280", "--height=720",
-             "--ui-test-wait-background", f"--ui-test-events={';'.join(events)}",
-             f"--ui-test-screenshot={self.sandbox / 'cheats-panel.bmp'}",
-             f"--user-data-root={self.user_root}", f"--runtime-root={self.user_root}"],
-            cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False,
-        )
-        report = panel.stdout[-8000:] + panel.stderr[-8000:]
-        self.assertEqual(panel.returncode, 0, report)
-        self.assertIn("UI_NEXT_ACTIVE", panel.stdout, report)
-        self.assertTrue(choices.is_file(), report)
-        self.assertRegex(choices.read_text(encoding="utf-8"),
-                         r"(?m)^on [0-9a-f]{16} Display fixture data byte$")
-        self.assertEqual(placed.read_text(encoding="ascii"), code)
+        def play(label: str) -> SimpleNamespace:
+            """Start the game through the player: its words at each VBLANK, log, boot events and stamp."""
+            samples = self.sandbox / f"cheats-{label}-words.csv"
+            flight = self.sandbox / f"cheats-{label}-flight.json"
+            launched = self.run_launch(
+                self.sandbox / f"cheats-{label}-perf.csv", user_data_root=self.user_root, headless=False,
+                extra_environment={"SR_FLIGHT": "ge,present;128", "SR_FLIGHT_OUTPUT": str(flight),
+                                   "SR_SAMPLE_SPEC": str(spec), "SR_SAMPLE_OUT": str(samples)},
+            )
+            self.assertEqual(launched.returncode, 0, launched.stdout + launched.stderr)
+            self.assertIn("Launch argv contains --gui: yes", launched.stdout)
+            log = self.kept_run_log(self.user_root)
+            self.assertIn("BOOT_EVENT phase=window_ready backend=vulkan", log)
+            self.assertIn("CHEATS: the Cheats panel's saved choices say which cheats are on", log)
+            # The player combines the child's stderr and the explicit event channel.
+            # Both copies of one emission have the same timestamp and contents.
+            lines = set(log.splitlines())
+            events = {phase: sum(line.startswith(f"BOOT_EVENT phase={phase} ") for line in lines)
+                      for phase in ("first_frame", "cheats_applied", "cheats_marker_drawn")}
+            bundle = json.loads(flight.read_text(encoding="utf-8"))
+            flight_diff.validate_bundle(bundle)
+            words = [tuple(map(int, row.split(",")[1:])) for row in
+                     samples.read_text(encoding="ascii").splitlines()[1:]]
+            self.assertGreaterEqual(len(words), frames, log)  # The guest waits for one VBLANK a frame.
+            return SimpleNamespace(words=words, log=log, events=events,
+                                   stamp=bundle["runtime"].get("enhancements"))
+
+        # The panel's own switch, then a click on each of its two rows.
+        self.assertEqual(choose("on", 0x4461, 0x4470, 0x4471), ["Off in the file"])
         self.assertTrue(json.loads((config / "settings.json").read_text(encoding="utf-8"))["cheats"])
+        on = play("on")
+        self.assertIn(f"CHEATS: {placed.name}: 1 on, 0 refused, 1 off, 0 for other discs", on.log)
+        self.assertEqual(on.events, {"first_frame": 1, "cheats_applied": 1, "cheats_marker_drawn": 1}, on.log)
+        self.assertEqual(on.stamp, {"cheats_applied": True})
+        self.assertEqual(on.words[-1], applied)
+        self.assertLessEqual(set(on.words), {own, applied})
 
-        flight = self.sandbox / "cheats-flight.json"
-        launched = self.run_launch(
-            self.sandbox / "cheats-perf.csv", user_data_root=self.user_root, headless=False,
-            extra_environment={"SR_FLIGHT": "ge,present;128", "SR_FLIGHT_OUTPUT": str(flight)},
-        )
-        self.assertEqual(launched.returncode, 0, launched.stdout + launched.stderr)
-        self.assertIn("Launch argv contains --gui: yes", launched.stdout)
-        log = self.kept_run_log(self.user_root)
-        self.assertIn("BOOT_EVENT phase=window_ready backend=vulkan", log)
-        # The player combines the child's stderr and the explicit event channel.
-        # Both copies of one emission have the same timestamp and contents.
-        lines = set(log.splitlines())
-        for phase in ("first_frame", "cheats_applied", "cheats_marker_drawn"):
-            self.assertEqual(sum(line.startswith(f"BOOT_EVENT phase={phase} ") for line in lines),
-                             1, log)
-        import flight_diff
-        bundle = json.loads(flight.read_text(encoding="utf-8"))
-        flight_diff.validate_bundle(bundle)
-        self.assertTrue(bundle["runtime"]["enhancements"]["cheats_applied"])
-        print("DISPLAY_SMOKE_PLAYER_CHEATS status=PASS listed=1 saved=1 applied=1 marker_drawn=1")
+        self.assertEqual(choose("off", 0x4470), [])
+        off = play("off")
+        self.assertIn(f"CHEATS: {placed.name}: 0 on, 0 refused, 2 off, 0 for other discs", off.log)
+        self.assertEqual(off.events, {"first_frame": 1, "cheats_applied": 0, "cheats_marker_drawn": 0}, off.log)
+        self.assertIsNone(off.stamp)
+        self.assertEqual(set(off.words), {own})
+        print(f"DISPLAY_SMOKE_PLAYER_CHEATS status=PASS on_word=0x{on.words[-1][0]:08x} on_marker=1 "
+              f"off_word=0x{off.words[-1][0]:08x} off_marker=0")
 
-    def _assert_linux_scripted_package_route(self) -> None:
+    def linux_route_environment(self) -> dict[str, str]:
+        """The environment of a windowed route on Linux; a SKIP without a display or a build tool."""
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
             self.skipTest("NOT_RUN: the Linux player route needs a Vulkan display (Xvfb works)")
         python = os.environ.get("PYTHON") or sys.executable
         missing = [name for name in ("make", "gcc", "git", python) if not shutil.which(name)]
         if missing:
             self.skipTest("NOT_RUN: the Linux player route requires " + ", ".join(missing) + " on PATH")
-        before = tracked_status()
-        player = self.binary_dir / "nakagawa_player_ui_test"
         # As in the gu-cube smoke: no runtime, player or Make setting of the caller's reaches the route.
         environment = {name: value for name, value in os.environ.items()
                        if not name.startswith(("NK_", "NAKAGAWA_", "SR_"))
@@ -3915,6 +3970,12 @@ class TestPlayerPackageRoute(unittest.TestCase):
         )
         for kind in ("CACHE", "CONFIG", "DATA", "STATE"):
             environment[f"XDG_{kind}_HOME"] = str(self.root / f"xdg-{kind.lower()}")
+        return environment
+
+    def _assert_linux_scripted_package_route(self) -> None:
+        environment = self.linux_route_environment()
+        before = tracked_status()
+        player = self.binary_dir / "nakagawa_player_ui_test"
         built = subprocess.run(
             ["make", "--no-print-directory", f"-j{route_make_jobs()}", "CC=gcc",
              f"BUILD_ROOT={self.binary_dir}", str(player)],

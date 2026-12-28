@@ -458,11 +458,17 @@ typedef enum {
                                   (follow the window), 1 = 16:9, 2 = 21:9, 3 = 32:9. Shown only when
                                   Widescreen is on; the line carries wideshape=<shape> after smart2d,
                                   before cull, only when Widescreen is on and a fixed shape is chosen */
+    PLAYER_PART_LATENCY,       /* low latency (#2299, section 10.26): 0 off, 1 on. Host presentation only;
+                                  off in a fresh file and in every preset. It reaches the runtime as
+                                  SR_LOW_LATENCY (NkRuntimeConfig.low_latency), not in the SR_ACE line */
+    PLAYER_PART_HDR,           /* HDR output (#2298, section 10.27): 0 off, or the luminance of white in
+                                  cd/m2 (200, 300 or 400). Host presentation only; off in a fresh file and in
+                                  every preset. It reaches the runtime as SR_HDR (NkRuntimeConfig.hdr_nits) */
     PLAYER_PART_FF_SPEED,      /* fast forward's speed (#2579, contract 10.15): 0 the default 3x, else
                                   2, 4, 5, 6 or 8. Host presentation speed only; it reaches the runtime
                                   as SR_FAST_FORWARD_SPEED (NkRuntimeConfig.fast_forward_speed), not in
                                   the SR_ACE line */
-    PLAYER_PART_LINES,         /* smooth lines (sections 10.27 and 11.3.14): 0 off, 1 smooth. Guest-visible;
+    PLAYER_PART_LINES,         /* smooth lines (sections 10.29 and 11.3.14): 0 off, 1 smooth. Guest-visible;
                                   Ace only; off in a fresh file and in every preset. Appended; the Ace line
                                   writes lines after wideshape, before cull */
     PLAYER_PART_COUNT
@@ -523,6 +529,7 @@ typedef struct {
     char name[128];        /* the folder's own name */
     size_t textures;       /* the textures it lists, replacements and "leave alone" lines alike */
     size_t notes;          /* what it holds that this build reads and does not apply */
+    size_t missing;        /* the images it names that are not in it; counted for a title's page only */
     char error[256];       /* why it was refused, when !ok */
     char other_game[16];   /* refused as made for another game: the first disc ID its [games] lists */
 } PlayerTexturePackInfo;
@@ -757,8 +764,15 @@ typedef enum {
 #define PLAYER_REPORT_MAX_FILES 24
 #define PLAYER_REPORT_FILE_NAME 72
 
+/* The game a problem report is about: empty strings for a report about no game. */
+typedef struct {
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char title_name[NK_MAX_TITLE_LEN];
+} PlayerReportGame;
+
 typedef struct {
     PlayerReportPhase phase;
+    PlayerReportGame game;      /* the page names it, and Create writes its report */
     char path[NK_MAX_PATH];     /* the written ZIP */
     char message[480];          /* why it failed */
     char command[160];          /* what to run by hand */
@@ -973,7 +987,8 @@ typedef struct {
     /* Copy details has put this card's report on the clipboard. */
     bool details_copied;
     /* A game that ended on its own (player_app_set_game_stop_error): the named
-       stop boundary, [a-z0-9-] only, "" for none, and the child's exit code.
+       stop boundary, a letter and then [A-Za-z0-9_-] only, "" for none, and the
+       child's exit code.
        Report this game names them; they never hold a path. */
     char stop_boundary[96];
     int stop_exit_code;
@@ -1563,6 +1578,9 @@ struct PlayerApp {
     char news_error[128];
     struct PlayerNewsJob *news_job;
     PlayerReportState report;
+    /* The game whose page was opened while another game's report ran (#5913). */
+    PlayerReportGame report_next;
+    bool report_next_waiting;
     /* Live RetroAchievements status; credentials and the rc_client stay in PlayerRun, never in
        settings.json or PlayerApp's persisted state. */
     bool achievements_store_available;
@@ -1660,6 +1678,8 @@ struct PlayerApp {
     bool local_network_ask;
     bool local_network_refused;
     uint64_t launch_time_ms;
+    bool exit_pending;
+    uint64_t exit_time_ms;
     uint64_t boot_event_read_offset;
     /* A named boundary before first_frame, while the title process can still be alive. */
     char startup_stop[sizeof(((GameRecord *)0)->last_startup_stop)];
@@ -1669,7 +1689,7 @@ struct PlayerApp {
     char startup_reason[sizeof(((GameRecord *)0)->last_startup_stop)];
     /* What a relayed run's lines said (#3750), read as the relay hands them on rather than
        from the file, whose middle may be left out: a line that starts "BOOT_EVENT ", and the
-       last named stop. Cleared by each launch. */
+       first named stop. Cleared by each launch. */
     bool relay_boot_event_seen;
     bool relay_semantic_stop;
     char relay_stop_boundary[96];
@@ -2062,6 +2082,9 @@ struct PlayerApp {
     NkFsr1Refusal fsr1_session_refusal;
     int twin_session_preset;         /* only a preset that requested full colour for this launch */
     NkTwinRefusal twin_session_refusal;
+    /* What the last session that asked said of each optional display part: 1 it runs here, -1 this
+       display or graphics driver cannot (the part's row says so), 0 not asked in this player session. */
+    int8_t display_option[NK_DISPLAY_OPTION_COUNT];
     int scale_session_preset;        /* only a preset that asked for more than 1x for this launch */
     int scale_session_asked;         /* the render scale it asked for */
     bool performance_page;           /* VIEW_SETTINGS shows its Performance mode page (#5339) */
@@ -3114,7 +3137,20 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                                     int exit_code, uint64_t elapsed_ms,
                                     const char *disc_id, const char *log_file_path);
 void player_app_populate_sample_games(PlayerApp *app);
+/* Reads the library into games[]. A game keeps last_startup_stop, which only games[]
+   holds, as long as its image is the same. */
 void player_app_sync_library(PlayerApp *app);
+/* Settings > Problem report (#5913). One report runs at a time, and the caller runs it.
+   Open shows the page for the selected game. It is true when that game's file list is to be
+   started now; a job of the same game goes on, and one of another game makes this game next.
+   Begin marks start's job as running. Finish takes a job's result and is true when the next
+   game's list is to be started: a list gives way to it, while a written report stays on the
+   page and the next game is offered (player_app_next_problem_report takes the offer). */
+bool player_app_open_problem_report(PlayerApp *app, bool job_running, PlayerReportGame *start);
+void player_app_begin_problem_report(PlayerApp *app, const PlayerReportGame *start, bool create);
+bool player_app_finish_problem_report(PlayerApp *app, const PlayerReportState *result,
+                                      bool created, PlayerReportGame *start);
+bool player_app_next_problem_report(PlayerApp *app, PlayerReportGame *start);
 bool player_app_discover_showcase(PlayerApp *app, const char *executable_directory);
 
 /* True when a disc directory entry name is safe to write under the private
@@ -3589,6 +3625,9 @@ int player_ssaa_factor(int value, int render_scale);
  * part's own sentence, or at PLAYER_SSAA_GUARD_SCALE and above the warning for 4x
  * (PLAYER_SSAA_WARNING) or the cost line for 4x anyway (PLAYER_SSAA_ANYWAY_SENTENCE). */
 const char *player_ssaa_sentence(int value, int render_scale);
+/* An optional display part's sentence: the part's own, or, once a session found that this display
+ * or graphics driver cannot do it, one that says so. NULL for any other part. */
+const char *player_display_part_sentence(const PlayerApp *app, int part);
 #define PLAYER_SSAA_WARNING \
     "About 16 times the graphics work at this resolution; may stutter. Runs at 2x; pick 4x anyway."
 #define PLAYER_SSAA_ANYWAY_SENTENCE \
@@ -3648,8 +3687,10 @@ const char *player_settings_title_pack(const PlayerSettings *settings, const cha
  * image: an image that is missing or does not decode is skipped when the game draws it. */
 bool player_texture_pack_inspect(const char *path, const char *disc_id,
                                  PlayerTexturePackInfo *out);
-/* A title's texture pack (its Enhanced page). Choosing reads the pack first: one that fails is
- * refused with a TEXTURE_PACK_REFUSED message and nothing changes; one that reads is stored and
+/* A title's texture pack (its Enhanced page). Choosing takes the pack in `path`, or the one in the
+ * places nk_texrepl_find_pack looks below it (a memory stick's PSP/TEXTURES/<disc ID>, a folder it was
+ * unpacked in), kept where it is, and reads it first: one that fails is refused with a
+ * TEXTURE_PACK_REFUSED message and nothing changes; one that reads is stored and
  * the title's Texture pack part is set On. Returns whether it was stored. Removing forgets the
  * folder (the folder itself is untouched) and returns the part to the library's. A pack added from a
  * .zip (below) is Nakagawa's own copy: Remove deletes it, and so does choosing another pack, once
@@ -4097,6 +4138,7 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
                                  const NkAndroidInboxReport *report, bool disc_id_shared,
                                  PlayerAndroidInboxNotice *out);
 void player_launch_work_run(PlayerLaunchWork *work);
+bool player_app_can_finish_launch(const PlayerApp *app, const PlayerLaunchWork *work);
 bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work);
 /* Frees what player_app_launch_begin gave the work, for a work that never reaches
    player_app_launch_finish (a launch dropped at shutdown). Safe to call twice. */
@@ -4162,6 +4204,9 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
 #define PLAYER_GAME_START_NOTE_MS 5000u
 #define PLAYER_GAME_START_TIMEOUT_MS 15000u
 bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms);
+/* Frame poll: defer the monitor's end card while another error is open,
+ * preserving the time the child first reported its exit. */
+bool player_app_poll_game_session(PlayerApp *app, uint64_t now_ms);
 
 /* For a caller that waited for the game itself (the command line's launches): finish reading
  * the ended game's output, so its run file is complete and every boot event read (#3750).

@@ -1,6 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+/* struct stat's st_mtim and st_ctim (nk_shared_posix_stat_times_ns): a strict -std=c99 build has
+   them only with POSIX.1-2008 asked for. */
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "nk_shared_helpers.h"
 #include "nk_platform.h"
 
@@ -12,6 +21,7 @@
 #include <windows.h>
 #else
 #include <signal.h>
+#include <sys/stat.h>
 #endif
 
 typedef struct NkSharedPathJoinPlan {
@@ -749,15 +759,40 @@ static bool event_line_ends(const char *rest) {
     return digits > 0u && !rest[digits];
 }
 
-static bool local_play_room_event_is(const char *line, const char *event) {
+/* Whether line is this fixed event, with or without nk_shared_boot_event_vwrite's time suffix. */
+static bool fixed_event_is(const char *line, const char *event) {
     const size_t n = strlen(event);
     return strncmp(line, event, n) == 0 && event_line_ends(line + n);
 }
 
 int nk_local_play_room_event_parse(const char *line) {
     if (!line) return -1;
-    if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_OPEN_EVENT)) return 1;
-    if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT)) return 0;
+    if (fixed_event_is(line, NK_LOCAL_PLAY_ROOM_OPEN_EVENT)) return 1;
+    if (fixed_event_is(line, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT)) return 0;
+    return -1;
+}
+
+const char *nk_display_option_event(NkDisplayOption option, bool available) {
+    static const char *const events[NK_DISPLAY_OPTION_COUNT][2] = {
+        [NK_DISPLAY_OPTION_LOW_LATENCY] = {
+            "BOOT_EVENT phase=display_option option=low_latency state=unavailable",
+            "BOOT_EVENT phase=display_option option=low_latency state=on"},
+        [NK_DISPLAY_OPTION_HDR] = {
+            "BOOT_EVENT phase=display_option option=hdr state=unavailable",
+            "BOOT_EVENT phase=display_option option=hdr state=on"},
+    };
+    return (unsigned)option < NK_DISPLAY_OPTION_COUNT ? events[option][available ? 1 : 0] : NULL;
+}
+
+int nk_display_option_event_parse(const char *line, NkDisplayOption *option) {
+    if (!line || !option) return -1;
+    for (int i = 0; i < NK_DISPLAY_OPTION_COUNT; ++i) {
+        for (int on = 0; on < 2; ++on) {
+            if (!fixed_event_is(line, nk_display_option_event((NkDisplayOption)i, on != 0))) continue;
+            *option = (NkDisplayOption)i;
+            return on;
+        }
+    }
     return -1;
 }
 
@@ -1069,4 +1104,47 @@ int nk_shared_boot_event_format_path(char *out, size_t out_capacity,
         return 0;
     }
     return written;
+}
+
+bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
+                                   uint64_t *out_size, uint64_t *out_mtime_ns,
+                                   uint64_t *out_ctime_ns, uint64_t *out_dev,
+                                   uint64_t *out_ino) {
+#if defined(_WIN32) || defined(_WIN64)
+    (void)path;
+    (void)require_regular;
+    (void)out_size;
+    (void)out_mtime_ns;
+    (void)out_ctime_ns;
+    (void)out_dev;
+    (void)out_ino;
+    return false;
+#else
+    struct stat data;
+    if (!path || !*path || stat(path, &data) != 0) return false;
+    if (require_regular && !S_ISREG(data.st_mode)) return false;
+    if (out_size) *out_size = (uint64_t)data.st_size;
+#if defined(__APPLE__)
+    if (out_mtime_ns) {
+        *out_mtime_ns = (uint64_t)data.st_mtimespec.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_mtimespec.tv_nsec;
+    }
+    if (out_ctime_ns) {
+        *out_ctime_ns = (uint64_t)data.st_ctimespec.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_ctimespec.tv_nsec;
+    }
+#else
+    if (out_mtime_ns) {
+        *out_mtime_ns = (uint64_t)data.st_mtim.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_mtim.tv_nsec;
+    }
+    if (out_ctime_ns) {
+        *out_ctime_ns = (uint64_t)data.st_ctim.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_ctim.tv_nsec;
+    }
+#endif
+    if (out_dev) *out_dev = (uint64_t)data.st_dev;
+    if (out_ino) *out_ino = (uint64_t)data.st_ino;
+    return true;
+#endif
 }

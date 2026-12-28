@@ -3231,7 +3231,6 @@ static void media_memo_unlock(void) { (void)pthread_mutex_unlock(&s_media_memo_l
    epoch == digest epoch) is not observable, because the epoch field alone
    already makes a mixed entry unservable. */
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
-typedef void (*NkPackageValidationCheckpointFn)(void *ctx);
 static NkPackageValidationCheckpointFn s_package_validation_checkpoint = NULL;
 static void *s_package_validation_checkpoint_ctx = NULL;
 
@@ -3315,15 +3314,10 @@ static bool package_file_identity(const char *path, PackageFileIdentity *identit
     identity->now = ((uint64_t)clock_now.dwHighDateTime << 32) | clock_now.dwLowDateTime;
     identity->units_per_second = 10000000ull;
 #else
-    struct stat data;
-    if (stat(path, &data) != 0 || !S_ISREG(data.st_mode)) return false;
-    identity->size = (uint64_t)data.st_size;
-    identity->modified = (uint64_t)data.st_mtime * 1000000000ull +
-                         (uint64_t)data.st_mtim.tv_nsec;
-    identity->changed = (uint64_t)data.st_ctim.tv_sec * 1000000000ull +
-                        (uint64_t)data.st_ctim.tv_nsec;
-    identity->volume = (uint64_t)data.st_dev;
-    identity->file = (uint64_t)data.st_ino;
+    if (!nk_shared_posix_stat_times_ns(path, true, &identity->size, &identity->modified,
+                                       &identity->changed, &identity->volume, &identity->file)) {
+        return false;
+    }
     identity->units_per_second = 1000000000ull;
     struct timespec clock_now;
     if (clock_gettime(CLOCK_REALTIME, &clock_now) == 0 && clock_now.tv_sec >= 0) {
@@ -3344,6 +3338,9 @@ typedef PackageFileIdentity MediaFileId;
    this many seconds old: a write within the file system's timestamp granularity (2 s on FAT)
    can leave the times as they were. */
 #define MEDIA_SETTLED_SECONDS 3u
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+unsigned nk_title_manifest_test_media_age_seconds;
+#endif
 
 /* The image's identity (package_file_identity), and in `settled` whether its times are old
    enough to store a digest under. False when any field cannot be read: such an image is never
@@ -3352,6 +3349,9 @@ static bool media_file_id(const char *path, MediaFileId *id, bool *settled) {
     if (!path || !*path || !id || !settled) return false;
     *settled = false;
     if (!package_file_identity(path, id) || !id->complete) return false;
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    id->now += (uint64_t)nk_title_manifest_test_media_age_seconds * id->units_per_second;
+#endif
     uint64_t margin = (uint64_t)MEDIA_SETTLED_SECONDS * id->units_per_second;
     *settled = id->now >= margin && id->modified <= id->now - margin &&
                id->changed <= id->now - margin;
@@ -8107,15 +8107,15 @@ static bool package_runtime_source_digest(const char *source_root, char out_hex[
     return true;
 }
 
-/* The files under tools/ that analyzer_sha256 covers: package_cache.ANALYZER_SOURCES, in its
- * order (tools/test_title_manifest_parity.py fails when the two lists differ). */
+/* Repository paths in package_cache.ANALYZER_SOURCES order, checked by test_title_manifest_parity. */
 static const char * const PACKAGE_ANALYZER_SOURCES[] = {
-    "analyze.py", "analyze_cfg.py", "build_profile.py", "code_capture.py",
-    "codegen_hst_stubs.py", "compat_overrides.py", "elf_bounds.py",
-    "enhancement_package.py", "entry_frame_balance.py", "gen_nidnames.py", "host_stubs.py",
-    "imports.py", "lowering_plan.py", "miss_seeds.py", "nid_name_proof.py",
-    "prx_reloc_model.py", "prxload.py", "psp_import_table.py", "timing_package.py",
-    "title_manifest.py",
+    "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py", "tools/code_capture.py",
+    "tools/codegen_hst_stubs.py", "tools/compat_overrides.py", "tools/elf_bounds.py",
+    "tools/enhancement_package.py", "tools/entry_frame_balance.py", "tools/gen_nidnames.py",
+    "tools/host_stubs.py", "tools/imports.py", "tools/lowering_plan.py", "tools/miss_seeds.py",
+    "tools/nid_name_proof.py", "tools/prx_reloc_model.py", "tools/prxload.py",
+    "tools/psp_import_table.py", "tools/timing_package.py", "tools/title_manifest.py",
+    "tools/nid_corpus.json", "src/rt/hle_evidence.h",
 };
 
 /* The digest package_cache.analyzer_sources_sha256 gives: SHA-256 over each source's name, NUL,
@@ -8127,12 +8127,9 @@ static bool package_analyzer_sources_digest(const char *source_root, char out_he
     for (size_t i = 0;
          i < sizeof(PACKAGE_ANALYZER_SOURCES) / sizeof(PACKAGE_ANALYZER_SOURCES[0]); i++) {
         const char *name = PACKAGE_ANALYZER_SOURCES[i];
-        char relative[64];
         char absolute[NK_MAX_PATH * 2];
         char file_hex[65];
-        int written = snprintf(relative, sizeof(relative), "tools/%s", name);
-        if (written <= 0 || (size_t)written >= sizeof(relative) ||
-            !package_source_absolute(source_root, relative, absolute, sizeof(absolute)) ||
+        if (!package_source_absolute(source_root, name, absolute, sizeof(absolute)) ||
             !nk_platform_file_exists(absolute) || !package_hash_file(absolute, file_hex)) {
             return false;
         }

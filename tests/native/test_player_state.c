@@ -797,8 +797,13 @@ static uint64_t fixture_change_value(const char *path) {
 #else
     struct stat info;
     if (stat(path, &info) != 0) return 0;
+#if defined(__APPLE__)
+    return (uint64_t)info.st_ctimespec.tv_sec * 1000000000ull +
+           (uint64_t)info.st_ctimespec.tv_nsec;
+#else
     return (uint64_t)info.st_ctim.tv_sec * 1000000000ull +
            (uint64_t)info.st_ctim.tv_nsec;
+#endif
 #endif
 }
 
@@ -875,6 +880,15 @@ static bool rewrite_preserving_size_and_mtime(const char *path, const char *byte
     write_text_file(path, bytes);
     fixture_sync_file(path);
     struct timespec times[2];
+#if defined(__APPLE__)
+    times[0] = before.st_atimespec;
+    times[1] = before.st_mtimespec;
+    if (utimensat(AT_FDCWD, path, times, 0) != 0) return false;
+    struct stat after;
+    if (stat(path, &after) != 0) return false;
+    return after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec &&
+           after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec;
+#else
     times[0] = before.st_atim;
     times[1] = before.st_mtim;
     if (utimensat(AT_FDCWD, path, times, 0) != 0) return false;
@@ -882,6 +896,7 @@ static bool rewrite_preserving_size_and_mtime(const char *path, const char *byte
     if (stat(path, &after) != 0) return false;
     return after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
            after.st_mtim.tv_nsec == before.st_mtim.tv_nsec;
+#endif
 #endif
 }
 
@@ -3565,6 +3580,38 @@ static void test_report_this_game(void) {
         assert(strstr(url, "player_state_report_link") == NULL);
         assert(player_app_report_url(app, 0, &app->last_error, "v0.0.2-dev", url, sizeof(url)));
         assert(strstr(url, "player_state_report_link") == NULL && strstr(url, "%5C") == NULL);
+        /* #5913: the reason reaches the link however the runtime spells it. */
+        const ErrorState card = app->last_error;
+        static const char *const codes[] = {
+            "PGD_SETUP_UNAVAILABLE", "VRAM_DEPTH_BIT6_UNRESOLVED", "aot-return-target-mismatch"
+        };
+        for (size_t c = 0; c < sizeof(codes) / sizeof(codes[0]); ++c) {
+            char stopped[128];
+            snprintf(stopped, sizeof(stopped), "stopped at %s", codes[c]);
+            player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", codes[c], 0u, 9,
+                                           9000u, "TEST00042", run_log);
+            assert(player_app_report_url(app, 0, &app->last_error, "v0.0.2-dev", url, sizeof(url)));
+            assert(report_query_value(url, "title", value, sizeof(value)));
+            assert(strstr(value, stopped) != NULL);
+        }
+        /* A path, a name, an address or a text without an end is no code: none of it is taken. */
+        char endless[200];
+        memset(endless, 'A', sizeof(endless) - 1u);
+        endless[sizeof(endless) - 1u] = '\0';
+        const char *const refused[] = {
+            RP_HOME RP_SEP "PGD_SETUP", "PGD_SETUP_UNAVAILABLE at " RP_HOME, "PGD_SETUP/x",
+            "C:", "Synthetic Example", "someone@example.invalid", "192.0.2.7", "0x08801234",
+            "08801234", "_PGD", "PGD_SETUP\n", "PGD\xC3\x89", "", endless
+        };
+        for (size_t c = 0; c < sizeof(refused) / sizeof(refused[0]); ++c) {
+            player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", refused[c], 0u, 9,
+                                           9000u, "TEST00042", run_log);
+            assert(app->last_error.stop_boundary[0] == '\0');
+            assert(player_app_report_url(app, 0, &app->last_error, "v0.0.2-dev", url, sizeof(url)));
+            assert(report_query_value(url, "title", value, sizeof(value)));
+            assert(strcmp(value, "Report Fixture (TEST00042): RUNTIME_SEMANTIC_BOUNDARY") == 0);
+        }
+        app->last_error = card;
         /* A user name that is also part of the game's own title is still redacted. */
         PlayerReportFacts named = from_card;
         named.title_name = "Synthetic Example Tennis";
@@ -5199,6 +5246,13 @@ static int player_state_package_builder_child(int argc, char **argv) {
     }
 
     const char *mode = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE");
+    if (mode && (strcmp(mode, "idle") == 0 || strcmp(mode, "busy") == 0)) {
+        bool idle = false;
+        for (int i = 4; i < argc; i++)
+            if (strcmp(argv[i], "--idle-player") == 0) idle = true;
+        assert(idle == (strcmp(mode, "idle") == 0));
+        mode = "reuse";
+    }
     if (mode && strcmp(mode, "success") == 0) {
         const char *title_id = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_TITLE_ID");
         const char *source_media = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_SOURCE_MEDIA");
@@ -6713,6 +6767,9 @@ static void test_platform_cards_name_this_platform(void) {
     assert(strstr(app->last_error.message, "XDG_DATA_HOME") == NULL);
     restore_environment_value("NK_ANDROID_DATA_DIR", saved_android_data, had_android_data);
     free(saved_android_data);
+#elif defined(__APPLE__)
+    assert(strstr(app->last_error.message, "Set HOME") != NULL);
+    assert(strstr(app->last_error.message, "XDG_DATA_HOME") == NULL);
 #else
     assert(strstr(app->last_error.message, "XDG_DATA_HOME or HOME") != NULL);
 #endif
@@ -6738,7 +6795,7 @@ static void test_platform_cards_name_this_platform(void) {
         /* #4647: the path and the system's reason are kept apart. */
         assert(strcmp(folder_app->last_error.details, "/synthetic/saves/TEST00001") == 0);
         assert(strcmp(folder_app->last_error.boundary_text, "xdg-open failed") == 0);
-#if !defined(_WIN32) && !defined(_WIN64)
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__APPLE__)
         assert(strstr(folder_app->last_error.message, "xdg-utils") != NULL);
 #endif
         /* Copy details masks a folder outside the profile and keeps the reason: a path's
@@ -7010,8 +7067,8 @@ static void test_error_cards_are_plain(void) {
     app->build_session.disk_nearly_full = false;
     static const char *const kDiskWordReasons[] = {
         "[Errno 28] No space left on device: 'package.staging'",
-        "PACKAGE_BUILD_FAILED: ../buffer.c:1:2: error: #error No space left in buffer "
-        "(exit code 2)",
+        ("PACKAGE_BUILD_FAILED: ../buffer.c:1:2: error: #error No space left in buffer "
+         "(exit code 2)"),
         "OSError: [WinError 112] There is not enough space on the disk",
     };
     for (size_t i = 0u; i < sizeof(kDiskWordReasons) / sizeof(kDiskWordReasons[0]); ++i) {
@@ -10318,7 +10375,7 @@ static void write_tree_file(const char *root, const char *relative, const char *
     write_text_file(path, text);
 }
 
-/* The translator's files under tools/ (package_cache.ANALYZER_SOURCES, codegen.py and the
+/* The translator's files (package_cache.ANALYZER_SOURCES, codegen.py and the
  * planner). A tree without one of them has no build identity. */
 static const char *const k_translator_files[] = {
     "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py",
@@ -10328,7 +10385,7 @@ static const char *const k_translator_files[] = {
     "tools/lowering_plan.py", "tools/miss_seeds.py", "tools/nid_name_proof.py",
     "tools/prx_reloc_model.py", "tools/prxload.py", "tools/psp_import_table.py",
     "tools/timing_package.py", "tools/title_manifest.py", "tools/codegen.py",
-    "tools/title_codegen_plan.py",
+    "tools/title_codegen_plan.py", "tools/nid_corpus.json", "src/rt/hle_evidence.h",
 };
 #define TRANSLATOR_FILE_COUNT (sizeof(k_translator_files) / sizeof(k_translator_files[0]))
 
@@ -10379,9 +10436,9 @@ static void test_build_identity_matches_the_python_digest(void) {
     NkPackageBuildIdentity identity;
     assert(nk_title_manifest_source_build_identity(root, &identity));
     assert(strcmp(identity.runtime_source_digest,
-                  "61aa969c1ec9460b856e36b5f4703a2f809bbd6d385d640f1ec930ade70da478") == 0);
+                  "4507e032e56f97cf9728b07d6dfeeb7cca01cc78d0bb31768b0772aabe9e49cd") == 0);
     assert(strcmp(identity.analyzer_sha256,
-                  "34cedb5477e2ba6830d73a0471f41c2c10fd3d0cd422645174dd918251b492b4") == 0);
+                  "fa1127aaed74a9f16f6e0c122acb90e13c24608f81a53176dc04da9e7bf31b60") == 0);
     assert(strcmp(identity.codegen_sha256,
                   "e11c8fd1740ed0f4d16e62bf2780b8385ae7541a86b12ad89f3574ef47453bad") == 0);
     assert(strcmp(identity.planner_sha256,
@@ -10456,7 +10513,8 @@ static void test_build_identity_opens_sources_side_by_side(void) {
     nk_title_manifest_test_source_opens(4, source_open_hook);
     assert(nk_title_manifest_source_build_identity(root, &opened_ahead));
     nk_title_manifest_test_source_opens(0, NULL);
-    assert(s_source_opens == SOURCES && "every source is opened once ahead of the digest");
+    /* hle_evidence.h is also a runtime source. */
+    assert(s_source_opens == SOURCES + 1 && "every source is opened once ahead of the digest");
 #if defined(_WIN32) || defined(_WIN64)
     assert(s_source_opens_peak >= 2 && "the opens overlap");
 #else
@@ -12760,6 +12818,23 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* A display check could reuse the first hash once the image has settled.
+       Rebuild must read the program again even when the file identity is unchanged. */
+    nk_title_manifest_test_media_age_seconds = 4;
+    bool matches = false;
+    assert(nk_title_manifest_aot_package_source_disc(user_root, disc, NULL, isos[0], &matches) && matches);
+    uint64_t before = nk_title_manifest_source_media_hash_count();
+    char identity[1024], error[320];
+    int size = snprintf(identity, sizeof(identity), "{\"source_media\":%s}", source_media_json);
+    assert(size > 0 && (size_t)size < sizeof(identity));
+    assert(nk_title_manifest_check_source_media(isos[0], identity, (size_t)size,
+                                               NK_SOURCE_MEDIA_DISPLAY, error, sizeof(error)));
+    assert(nk_title_manifest_source_media_hash_count() == before);
+    assert(nk_title_manifest_aot_package_source_disc(user_root, disc, NULL, isos[0], &matches) && matches);
+    assert(nk_title_manifest_source_media_hash_count() > before);
+    nk_title_manifest_test_media_age_seconds = 0;
+#endif
     /* The library, with both discs there and both the package's: the first card's, once. */
     scan_outdated(app, "9.9.9-test");
     assert(player_app_rebuild_packages(app, NULL, NULL));
@@ -14259,6 +14334,37 @@ static void test_queue_case_old_notes_go(const char *root) {
          "PASS");
 }
 
+/* #4265: only an idle player offers the first build more jobs. */
+static void test_idle_player_build(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 3);
+    char path[NK_MAX_PATH];
+    const char *lock = "locks/build-package-TEST00099.lock";
+    assert(nk_shared_path_join(path, sizeof(path), root, lock, nk_platform_path_separator(),
+                               NK_SHARED_PATH_JOIN_ALWAYS, NK_SHARED_PATH_REQUIRE_FIT));
+    write_tree_file(root, lock, "");
+    NkFileLock other;
+    assert(nk_platform_file_lock_acquire(&other, path, 0u));
+    for (int i = 0; i < 3; ++i)
+        assert(player_app_build_queue_add(app, queue_case_game(app, i)));
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "busy");
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    queue_case_finish_build(app, true);
+    nk_platform_file_lock_release(&other);
+    app->is_game_running = true;
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 1));
+    queue_case_finish_build(app, true);
+    app->is_game_running = false;
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "idle");
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 2));
+    queue_case_finish_build(app, true);
+    assert(app->settings.build_speed == PACKAGE_BUILD_SPEED_BALANCED);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    queue_case_end(app);
+}
+
 /* The whole queue waited while its next game was played. It goes on with the one behind it,
    comes back when the game ends, and starts and writes nothing while only that game is left. */
 static void test_queue_case_next_game_is_played(const char *root) {
@@ -15027,6 +15133,7 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_build_during_check(root);
     test_queue_case_not_built_twice(root);
     test_queue_case_old_notes_go(root);
+    test_idle_player_build(root);
     test_queue_case_next_game_is_played(root);
     test_queue_case_tools_try_again(root);
     test_queue_case_tools_question_in_setup(root);
@@ -28769,9 +28876,15 @@ static void psn_test_meddle_progress(uint64_t done, uint64_t total, void *userda
         fixture_sync_file(m->path);
         fixture_set_write_time(m->path, FIXTURE_WRITE_SECONDS);
         assert(stat(m->path, &after) == 0);
+#if defined(__APPLE__)
+        assert(after.st_size == before.st_size &&
+               after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec &&
+               after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec);
+#else
         assert(after.st_size == before.st_size &&
                after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
                after.st_mtim.tv_nsec == before.st_mtim.tv_nsec);
+#endif
     }
 #endif
 }
@@ -29258,13 +29371,28 @@ static void test_versioned_library(PlayerApp *app) {
     /* Refuse an oversized primary and refuse rotating over an oversized backup. */
     for (int backup = 0; backup < 2; ++backup) {
         const char *large = backup ? bak : path;
-        if (backup) write_text_file(path, "{\"schema_version\":1,\"games\":[]}");
+        static const char primary[] = "{\"schema_version\":1,\"games\":[]}";
+        if (backup) write_text_file(path, primary);
         FILE *f = fopen(large, "wb");
         assert(f && fseek(f, NK_LIBRARY_MAX_BYTES, SEEK_SET) == 0);
         assert(fputc('X', f) == 'X' && fclose(f) == 0);
         assert(nk_library_save(&library, path) == NK_ERROR_IO);
         assert(nk_platform_get_file_size(large) == NK_LIBRARY_MAX_BYTES + 1);
         if (!backup) assert(!nk_platform_file_exists(bak));
+        if (backup) {
+#if !defined(_WIN32)
+            if (geteuid() != 0) {
+                /* The directory still allows rotation over a file we cannot read. */
+                assert(chmod(bak, 0) == 0 && access(bak, R_OK) != 0);
+                NkResult result = nk_library_save(&library, path);
+                assert(chmod(bak, 0600) == 0);
+                assert(result == NK_ERROR_IO);
+                assert(nk_platform_get_file_size(bak) == NK_LIBRARY_MAX_BYTES + 1);
+                assert(versioned_bytes_equal(path, primary, sizeof(primary) - 1u));
+            } else
+#endif
+                note_case_not_run("unreadable library backup needs an unprivileged POSIX user");
+        }
         versioned_remove(path);
         versioned_remove(bak);
     }
@@ -33299,10 +33427,11 @@ static void test_play_mode_settings(void) {
         assert(info->ace_only == (strncmp(info->sentence, "Ace only", 8) == 0));
         /* #5067 (owner decision): an Experimental part says so by the tag beside its row's name
            (player_enhanced_part_experimental), not in its name or at the start of its sentence.
-           Loading speed and the library's Texture pack switch are the Experimental parts; the
-           screen test's fixture tags the same two. */
+           Loading speed, the library's Texture pack switch, Low latency and HDR output are the
+           Experimental parts; the screen test's fixture tags the same four. */
         assert(player_enhanced_part_experimental(p) ==
-               (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK));
+               (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK || p == PLAYER_PART_LATENCY ||
+                p == PLAYER_PART_HDR));
         assert(strstr(info->name, "Experimental") == NULL &&
                strncmp(info->sentence, "Experimental", 12) != 0);
     }
@@ -33868,7 +33997,7 @@ static void test_play_mode_settings(void) {
                                       "\"smooth\": \"off\", \"sas\": \"off\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"},") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"},") != NULL);
         assert(strstr(saved, "\"TEST90001\": {\"mode\": \"library\", \"af\": \"8\", "
                              "\"notice\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST90002\": {\"mode\": \"library\", \"logic_60\": \"off\"}")
@@ -34233,7 +34362,7 @@ static void test_play_mode_sas_settings(void) {
         assert(saved && strstr(saved, "\"smooth\": \"off\", \"sas\": \"sinc\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"sas\": \"off\"}") != NULL);
         free(saved);
     }
@@ -34261,7 +34390,7 @@ static void test_play_mode_sas_settings(void) {
         assert(saved && strstr(saved, "\"smooth\": \"off\", \"sas\": \"off\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"sas\": \"sinc\"}") != NULL);
         free(saved);
     }
@@ -34329,7 +34458,7 @@ static void test_play_mode_cull_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"on\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         free(saved);
     }
     memset(back, 0, sizeof(*back));
@@ -34471,7 +34600,7 @@ static void test_play_mode_shadow_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"soft\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"soft\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST93001\": {\"mode\": \"ace\", \"shadow\": \"off\"}") != NULL);
         free(saved);
     }
@@ -34600,7 +34729,7 @@ static void test_play_mode_peak_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"limit\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"limit\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST97001\": {\"mode\": \"library\", \"peak\": \"off\"}") != NULL);
         free(saved);
     }
@@ -34697,7 +34826,7 @@ static void test_play_mode_stick_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"on\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         free(saved);
     }
 
@@ -34861,7 +34990,7 @@ static void test_play_mode_load_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"fast\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST95001\": {\"mode\": \"ace\", \"load\": \"off\"}") != NULL);
         free(saved);
     }
@@ -35214,7 +35343,7 @@ static void test_play_mode_ssaa_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"2\", \"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"2\", \"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"ssaa\": \"4\"}") != NULL && strstr(saved, "\"ssaa\": \"off\"}") != NULL);
         free(saved);
     }
@@ -35438,7 +35567,7 @@ static void test_play_mode_mips_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", \"mips\": \"on\", "
-                                      "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+                                      "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST95001\": {\"mode\": \"enhanced\", \"mips\": \"off\"}") != NULL);
         free(saved);
     }
@@ -35606,7 +35735,7 @@ static void test_play_mode_texscale_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"4\", \"smart2d\": \"on\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"4\", \"smart2d\": \"on\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"texscale\": \"6\", \"smart2d\": \"off\"}") != NULL &&
                strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL &&
                strstr(saved, "\"TEST97006\": {\"mode\": \"library\", \"texscale\": \"off\"}") != NULL);
@@ -35803,7 +35932,7 @@ static void test_play_mode_depth_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"32\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"32\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST98001\": {\"mode\": \"library\", \"depth\": \"off\"}") != NULL);
         free(saved);
     }
@@ -36416,7 +36545,7 @@ static void test_play_mode_pad_settings(void) {
     {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"late\", "
-                                      "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+                                      "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"ace\", \"pad\": \"off\"}") != NULL);
         free(saved);
     }
@@ -36497,7 +36626,7 @@ static void test_play_mode_tess_settings(void) {
         assert(saved && strstr(saved, "\"sas\": \"off\", \"tess\": \"4\", \"cull\": \"off\", "
                                       "\"upscale\": \"off\", \"stick\": \"off\", \"load\": \"off\", "
                                       "\"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST93001\": {\"mode\": \"library\", \"tess\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST93002\": {\"mode\": \"ace\", \"tess\": \"2\"}") != NULL);
         free(saved);
@@ -37911,7 +38040,7 @@ static void test_play_mode_twin_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"on\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"twin\": \"off\"}") != NULL);
         free(saved);
     }
@@ -37938,7 +38067,7 @@ static void test_play_mode_twin_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"twin\": \"on\"}") != NULL);
         free(saved);
     }
@@ -38257,6 +38386,146 @@ static void test_play_mode_line_parses_in_runtime(void) {
     printf("[PLAYER_STATE_TEST] play mode lines parse in the runtime PASSED\n");
 }
 
+/* Low latency (#2299): an Enhanced part that reaches the runtime as SR_LOW_LATENCY
+ * (NkRuntimeConfig.low_latency, test_launch_resolution). Off in a fresh file and left alone by every
+ * preset; a title's own choice wins; never in the SR_ACE line. Its row says when a session found
+ * that this graphics driver cannot do it, until a session finds that it can. */
+static void test_play_mode_latency_settings(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], path[800], line[192];
+    NkRuntimeConfig config;
+    PlayerPlayResolved r;
+    const PlayerEnhancedPartInfo *info = player_enhanced_part(PLAYER_PART_LATENCY);
+    assert(info && strcmp(info->key, "latency") == 0 && info->fresh == 0 && info->value_count == 2 &&
+           !info->ace_only);
+    for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++)
+        assert(player_graphics_preset_row(preset)->part[PLAYER_PART_LATENCY] == -1);
+
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%cplay_mode_latency_probe", cache_root, sep);
+    assert(nk_platform_mkdir_p(root));
+    snprintf(path, sizeof(path), "%s%csettings.json", root, sep);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerApp *back = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app && back);
+    player_app_settings_init_default(&app->settings);
+    app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+    player_play_config_session(&app->settings, "TEST94003", false, false, &config, NULL);
+    assert(!config.low_latency);                                   /* off until it is chosen */
+
+    write_text_file(path,
+        "{\"schema_version\": 2,"
+        " \"enhanced\": {\"default\": \"enhanced\", \"latency\": \"on\"},"
+        " \"title_play\": {\"TEST94001\": {\"latency\": \"off\", \"hdr\": \"off\"},"
+        " \"TEST94002\": {\"mode\": \"authentic\"},"
+        " \"TEST94004\": {\"mode\": \"ace\", \"latency\": \"reflex\"}}}");
+    assert(player_app_load_settings(app, path) == NK_OK);
+    player_play_config_session(&app->settings, "TEST94003", false, false, &config, &r);
+    assert(r.on && config.low_latency);                            /* follows the library */
+    assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "latency") == NULL);
+    expect_line_parses_in_runtime(&r);
+    player_play_config_session(&app->settings, "TEST94003", false, true, &config, NULL);
+    assert(!config.low_latency);                                   /* the acceptance checkpoint */
+    player_play_config_session(&app->settings, "TEST94001", false, false, &config, NULL);
+    assert(!config.low_latency);                                   /* the title's own Off */
+    player_play_config_session(&app->settings, "TEST94002", false, false, &config, NULL);
+    assert(!config.low_latency && strcmp(config.ace_spec, "off") == 0);   /* Authentic */
+    player_play_config_session(&app->settings, "TEST94004", false, false, &config, &r);
+    assert(r.on && !config.low_latency);                           /* a word it does not know */
+
+    assert(player_app_save_settings(app, path) == NK_OK);
+    assert(player_app_load_settings(back, path) == NK_OK);
+    assert(back->settings.enhanced.part[PLAYER_PART_LATENCY] == 1);
+    player_play_resolve(&back->settings, "TEST94001", &r);
+    assert(r.on && r.part[PLAYER_PART_LATENCY] == 0);
+
+    /* The row's sentence follows the runtime's answer; other parts and other lines leave it. */
+    assert(player_display_part_sentence(app, PLAYER_PART_DEPTH) == NULL);
+    assert(strcmp(player_display_part_sentence(app, PLAYER_PART_LATENCY), info->sentence) == 0);
+    player_app_consume_render_path_line(
+        app, "BOOT_EVENT phase=display_option option=low_latency state=unavailable t_ns=9");
+    assert(strcmp(player_display_part_sentence(app, PLAYER_PART_LATENCY),
+                  NK_UI_STR(ADAPTER_LATENCY_UNAVAILABLE)) == 0);
+    player_app_consume_render_path_line(app, "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none");
+    assert(strcmp(player_display_part_sentence(app, PLAYER_PART_LATENCY),
+                  NK_UI_STR(ADAPTER_LATENCY_UNAVAILABLE)) == 0);
+    player_app_consume_render_path_line(
+        app, "BOOT_EVENT phase=display_option option=low_latency state=on t_ns=9");
+    assert(strcmp(player_display_part_sentence(app, PLAYER_PART_LATENCY), info->sentence) == 0);
+
+    remove(path);
+    (void)test_rmdir(root);
+    free(back);
+    free(app);
+    printf("[PLAYER_STATE_TEST] Low latency settings, launch and row sentence PASSED\n");
+}
+
+/* HDR output (#2298): the brightness of white as an Enhanced part, which reaches the runtime as SR_HDR
+ * (NkRuntimeConfig.hdr_nits, test_launch_resolution). Every value is one the runtime takes; off in a
+ * fresh file, in every preset, in Authentic and for a word it does not know; never in the SR_ACE line.
+ * Its row says when a session found no HDR display, apart from Low latency's own answer. */
+static void test_play_mode_hdr_settings(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], path[800], line[192];
+    NkRuntimeConfig config;
+    PlayerPlayResolved r;
+    const PlayerEnhancedPartInfo *info = player_enhanced_part(PLAYER_PART_HDR);
+    assert(info && strcmp(info->key, "hdr") == 0 && info->fresh == 0 && !info->ace_only);
+    assert(info->values[0] == 200 && info->values[info->value_count - 1] == 0);
+    for (int i = 0; i < info->value_count - 1; i++) {
+        char word[16];
+        snprintf(word, sizeof(word), "%d", info->values[i]);
+        assert(strcmp(info->words[i], word) == 0);
+        assert(info->values[i] >= 80 && info->values[i] <= 500);   /* sdl3vk.h SDL3VK_HDR_NITS_* */
+    }
+    for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++)
+        assert(player_graphics_preset_row(preset)->part[PLAYER_PART_HDR] == -1);
+
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%cplay_mode_hdr_probe", cache_root, sep);
+    assert(nk_platform_mkdir_p(root));
+    snprintf(path, sizeof(path), "%s%csettings.json", root, sep);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerApp *back = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app && back);
+    write_text_file(path,
+        "{\"schema_version\": 2,"
+        " \"enhanced\": {\"default\": \"enhanced\", \"hdr\": \"300\"},"
+        " \"title_play\": {\"TEST94001\": {\"hdr\": \"off\"},"
+        " \"TEST94002\": {\"mode\": \"authentic\"},"
+        " \"TEST94004\": {\"mode\": \"ace\", \"hdr\": \"1000\"}}}");
+    assert(player_app_load_settings(app, path) == NK_OK);
+    player_play_config_session(&app->settings, "TEST94003", false, false, &config, &r);
+    assert(r.on && config.hdr_nits == 300 && !config.low_latency);
+    assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "hdr") == NULL);
+    expect_line_parses_in_runtime(&r);
+    player_play_config_session(&app->settings, "TEST94003", false, true, &config, NULL);
+    assert(config.hdr_nits == 0);                                  /* the acceptance checkpoint */
+    player_play_config_session(&app->settings, "TEST94001", false, false, &config, NULL);
+    assert(config.hdr_nits == 0);                                  /* the title's own Off */
+    player_play_config_session(&app->settings, "TEST94002", false, false, &config, NULL);
+    assert(config.hdr_nits == 0);                                  /* Authentic */
+    player_play_config_session(&app->settings, "TEST94004", false, false, &config, &r);
+    assert(r.on && config.hdr_nits == 0);                          /* a word it does not know */
+    assert(player_app_save_settings(app, path) == NK_OK);
+    assert(player_app_load_settings(back, path) == NK_OK);
+    assert(back->settings.enhanced.part[PLAYER_PART_HDR] == 300);
+
+    player_app_consume_render_path_line(app, "BOOT_EVENT phase=display_option option=hdr state=unavailable");
+    assert(strcmp(player_display_part_sentence(app, PLAYER_PART_HDR),
+                  NK_UI_STR(ADAPTER_HDR_UNAVAILABLE)) == 0);
+    assert(strcmp(player_display_part_sentence(app, PLAYER_PART_LATENCY),
+                  player_enhanced_part(PLAYER_PART_LATENCY)->sentence) == 0);
+    player_app_consume_render_path_line(app, "BOOT_EVENT phase=display_option option=hdr state=on");
+    assert(strcmp(player_display_part_sentence(app, PLAYER_PART_HDR), info->sentence) == 0);
+
+    remove(path);
+    (void)test_rmdir(root);
+    free(back);
+    free(app);
+    printf("[PLAYER_STATE_TEST] HDR output settings, launch and row sentence PASSED\n");
+}
+
 /* Sharper enlarging (#2122): the FSR 1 presentation upscaler as an Enhanced part. Off in a fresh
  * settings file; read, resolved and saved at both levels; it sets NkRuntimeConfig.present_upscale
  * (exported as SR_PRESENT_UPSCALE, test_launch_resolution) for Enhanced and Ace only, and never
@@ -38351,7 +38620,7 @@ static void test_play_mode_upscale_settings(void) {
         assert(saved && strstr(saved, "\"sas\": \"off\", \"tess\": \"off\", \"cull\": \"off\", "
                                       "\"upscale\": \"fsr1\", \"stick\": \"off\", \"load\": \"off\", "
                                       "\"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"latency\": \"off\", \"hdr\": \"off\", \"ffspeed\": \"3\", \"lines\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST94001\": {\"mode\": \"library\", \"upscale\": \"off\", \"twin\": \"off\"}") != NULL);
         free(saved);
     }
@@ -38555,6 +38824,8 @@ static void test_play_mode_texpack_settings(void) {
     assert(!player_app_set_title_pack(app, 0, bad));
     assert(strcmp(app->last_error.error_code, "TEXTURE_PACK_REFUSED") == 0);
     assert(strstr(app->last_error.message, pack.error) != NULL);
+    assert(strstr(app->last_error.message, " Nothing was changed. Choose the folder with the pack's "
+                                           "textures.ini or its images.") != NULL);
     assert(player_settings_title_pack(&app->settings, "TEST95001") == NULL);
     assert(player_app_title_part(app, 0, PLAYER_PART_TEXPACK) == -1);
     app->last_error.error_code[0] = '\0';
@@ -38813,6 +39084,39 @@ static void test_play_mode_texpack_settings(void) {
         FILE *still = fopen(file, "rb");
         assert(still != NULL);
         fclose(still);
+    }
+    /* A memory stick's folder is as good a choice as the pack in it (#2580): the pack under
+       PSP/TEXTURES/<disc ID> is the one kept, where it lies, never another game's beside it, and the
+       page says how many images it names are missing. A folder with neither is kept as it was chosen. */
+    {
+        char stick[720], mine[800], theirs[800], png[900];
+        snprintf(stick, sizeof(stick), "%s%cstick", root, sep);
+        snprintf(mine, sizeof(mine), "%s/PSP/TEXTURES/TEST-95001", stick);
+        snprintf(theirs, sizeof(theirs), "%s/PSP/TEXTURES/TEST95002", stick);
+        assert(nk_platform_mkdir_p(mine) && nk_platform_mkdir_p(theirs));
+        snprintf(file, sizeof(file), "%s/textures.ini", mine);
+        write_text_file(file, "[options]\nhash = quick\n[hashes]\n0880000004040000deadbeef = here.png\n"
+                              "0880000004040000deadbee0 = gone.png\n0880000004040000deadbee1 = gone.png\n"
+                              "0880000004040000deadbee2 = sub/also gone.dds\n");
+        snprintf(png, sizeof(png), "%s/here.png", mine);
+        write_text_file(png, "an image is not read");
+        snprintf(file, sizeof(file), "%s/textures.ini", theirs);
+        write_text_file(file, "[options]\nhash = quick\n");
+        assert(player_app_set_enhanced_page_pack(app, stick));
+        const char *kept = player_settings_title_pack(&app->settings, "TEST95001");
+        assert(kept && strcmp(kept, mine) == 0);
+        const PlayerTexturePackInfo *shown = player_app_title_pack_info(app, 0);
+        assert(shown && shown->ok && shown->textures == 4u && shown->missing == 2u &&
+               strcmp(shown->name, "TEST-95001") == 0);
+        assert(player_app_set_title_pack(app, 2, stick));
+        kept = player_settings_title_pack(&app->settings, "TEST95003");
+        assert(kept && strcmp(kept, stick) == 0);
+        player_app_clear_title_pack(app, 2);
+        remove(file);
+        remove(png);
+        snprintf(file, sizeof(file), "%s/textures.ini", mine);
+        remove(file);
+        snprintf(file, sizeof(file), "%s%ctextures.ini", good, sep);
     }
     /* The page sets the pack of its own title. */
     write_text_file(file, "[options]\nhash = xxh64\n");
@@ -40637,6 +40941,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_LOADSTATE", "a recorded run"}, {"SR_SAVESTATE_*", "a recorded run"},
     {"SR_DETERMINISTIC_*", "the clock a recorded run needs"}, {"SR_IDENTITY_SEED", "a recorded run's PSP"},
     {"SR_VBLANK_Q_US", "a log's limit; the clock doesn't use it"},
+    {"SR_GE_THREAD", "a paced run can draw display lists on a separate host thread (#4276)"},
     {"SR_GE_TIMING", "the PSP's measured drawing time, closer to the PSP than without"},
     /* The PC. */
     {"SR_AUDIO_*", "the PC's sound output"}, {"SR_HEADLESS", "no window and no sound"},
@@ -41170,6 +41475,10 @@ static void test_package_case_sibling_is_outside(void) {
 #if defined(_WIN32) || defined(_WIN64)
     printf("[PLAYER_STATE_TEST] SKIP package case-sibling containment: NTFS names fold case\n");
 #else
+    if (nk_platform_paths_fold_case()) {
+        printf("[PLAYER_STATE_TEST] SKIP package case-sibling containment: host names fold case\n");
+        return;
+    }
     char sep = nk_platform_path_separator();
     char cache_root[512], root[700], package_dir[900], sibling[900], link[960];
     char disc_id[MAX_DISC_ID_LEN], lower_disc_id[MAX_DISC_ID_LEN];
@@ -41531,6 +41840,134 @@ static void test_pending_play_follows_its_image(void) {
     player_app_sync_library(app);
     assert(player_app_take_launch_request(app, false) == -1);
     free(app);
+}
+
+/* #5913: a sync of the library kept nothing of why a game's last start stopped, so its page looked
+   ready again as soon as a disc check ended. The reason stays with its own image: a translation
+   that shares the disc ID never takes it, and another image in the same file's place starts clean. */
+static void test_last_stop_survives_a_library_sync(void) {
+    PlayerApp *app = steam_test_app();
+    strcpy(app->games[1].iso_path, "retail.iso");
+    strcpy(app->games[2].iso_path, "translation.iso");
+    assert(strcmp(app->games[1].disc_id, app->games[2].disc_id) == 0);
+    strcpy(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE");
+    /* The two records change places, and the first is a copy made before its stop. */
+    app->library.entries[0] = app->games[2];
+    app->library.entries[1] = app->games[1];
+    app->library.entries[1].last_startup_stop[0] = '\0';
+    app->library.count = 2;
+    player_app_sync_library(app);
+    assert(app->games[0].last_startup_stop[0] == '\0');
+    assert(strcmp(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE") == 0);
+
+    /* The disc check fills in the hash of a file that had none. Until then the file decides, so
+       the translation still does not take the reason. */
+    app->games[1].content_sha1[0] = '\0';
+    player_app_sync_library(app);
+    assert(app->games[0].last_startup_stop[0] == '\0');
+    assert(app->games[1].content_sha1[0] != '\0');
+    assert(strcmp(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE") == 0);
+    /* The same image from another folder is still that game. */
+    strcpy(app->library.entries[1].iso_path, "moved.iso");
+    player_app_sync_library(app);
+    assert(strcmp(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE") == 0);
+
+    /* A new start cleared the reason: an old copy in the library does not bring it back. */
+    strcpy(app->library.entries[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE");
+    app->games[1].last_startup_stop[0] = '\0';
+    player_app_sync_library(app);
+    assert(app->games[1].last_startup_stop[0] == '\0');
+
+    /* Another image under the same name is another game. */
+    strcpy(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE");
+    memset(app->library.entries[1].content_sha1, 'e', 40u);
+    player_app_sync_library(app);
+    assert(app->games[1].last_startup_stop[0] == '\0');
+    free(app);
+    printf("[PLAYER_STATE_TEST] a game's last stop survives a library sync, for its own image PASS\n");
+}
+
+/* #5913: the Problem report page belongs to one game and names it. Opened for another game while a
+   job runs, it neither shows the first game's report as the new one's nor drops the job. */
+static void test_problem_report_page_belongs_to_its_game(void) {
+    PlayerApp *app = steam_test_app();
+    PlayerReportGame start;
+    PlayerReportState result;
+    strcpy(app->games[0].title_name, "Synthetic Game A");
+    strcpy(app->games[1].title_name, "Synthetic Game B");
+
+    /* A's page starts A's listing. */
+    app->selected_game_index = 0;
+    assert(player_app_open_problem_report(app, false, &start));
+    assert(app->active_view == VIEW_PROBLEM_REPORT);
+    assert(strcmp(start.title_name, "Synthetic Game A") == 0 &&
+           strcmp(start.disc_id, app->games[0].disc_id) == 0);
+    player_app_begin_problem_report(app, &start, false);
+    assert(app->report.phase == PLAYER_REPORT_PREVIEWING);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game A") == 0);
+
+    /* B's page while A's listing runs: the job goes on under A's name, and B is next. */
+    app->selected_game_index = 1;
+    assert(!player_app_open_problem_report(app, true, &start));
+    assert(app->report.phase == PLAYER_REPORT_PREVIEWING);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game A") == 0);
+    assert(app->report_next_waiting &&
+           strcmp(app->report_next.title_name, "Synthetic Game B") == 0);
+    /* Back on A's page nothing waits; B's page again makes B next. */
+    app->selected_game_index = 0;
+    assert(!player_app_open_problem_report(app, true, &start) && !app->report_next_waiting);
+    app->selected_game_index = 1;
+    assert(!player_app_open_problem_report(app, true, &start) && app->report_next_waiting);
+    /* A's listing ends: B's starts at once, whatever is selected by then. */
+    memset(&result, 0, sizeof(result));
+    result.phase = PLAYER_REPORT_PREVIEWED;
+    result.file_count = 1;
+    app->selected_game_index = 2;
+    assert(player_app_finish_problem_report(app, &result, false, &start));
+    assert(strcmp(start.title_name, "Synthetic Game B") == 0 && !app->report_next_waiting);
+    player_app_begin_problem_report(app, &start, false);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game B") == 0 &&
+           app->report.file_count == 0);
+
+    /* The ZIP is written for the game the page names. */
+    assert(!player_app_finish_problem_report(app, &result, false, &start));
+    assert(app->report.phase == PLAYER_REPORT_PREVIEWED &&
+           strcmp(app->report.game.title_name, "Synthetic Game B") == 0);
+    start = app->report.game;
+    player_app_begin_problem_report(app, &start, true);
+    assert(app->report.phase == PLAYER_REPORT_CREATING && app->report.file_count == 1);
+
+    /* A ZIP that was asked for ends with a word: its result stays, and the next game is offered. */
+    app->selected_game_index = 0;
+    assert(!player_app_open_problem_report(app, true, &start));
+    result.phase = PLAYER_REPORT_DONE;
+    strcpy(result.path, "report.zip");
+    assert(!player_app_finish_problem_report(app, &result, true, &start));
+    assert(app->report.phase == PLAYER_REPORT_DONE && strcmp(app->report.path, "report.zip") == 0);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game B") == 0);
+    assert(app->report_next_waiting &&
+           strcmp(app->report_next.title_name, "Synthetic Game A") == 0);
+    /* The offer is taken: the page starts for the game it named, not for the selection. */
+    app->selected_game_index = 2;
+    assert(player_app_next_problem_report(app, &start));
+    assert(strcmp(start.title_name, "Synthetic Game A") == 0 && !app->report_next_waiting);
+    assert(!player_app_next_problem_report(app, &start));
+
+    /* A page that was left starts nothing. */
+    player_app_begin_problem_report(app, &start, false);
+    app->selected_game_index = 1;
+    assert(!player_app_open_problem_report(app, true, &start));
+    player_app_set_view(app, VIEW_SETTINGS);
+    result.phase = PLAYER_REPORT_PREVIEWED;
+    assert(!player_app_finish_problem_report(app, &result, false, &start));
+    assert(!app->report_next_waiting);
+    /* With no game at all the report is a general one and names none. */
+    app->selected_game_index = -1;
+    assert(player_app_open_problem_report(app, false, &start) && start.disc_id[0] == '\0' &&
+           start.title_name[0] == '\0');
+    free(app);
+    printf("[PLAYER_STATE_TEST] the problem report page names its game, and a running report is "
+           "never dropped PASS\n");
 }
 
 static void test_launch_title_names_one_game(void) {
@@ -49642,6 +50079,8 @@ static int run_player_state_test(int argc, char **argv) {
     test_automatic_launch_save_backups(self_executable);
     test_automatic_launch_save_backups_shared_stick(self_executable);
     test_pending_play_follows_its_image();
+    test_last_stop_survives_a_library_sync();
+    test_problem_report_page_belongs_to_its_game();
     test_launch_title_names_one_game();
     test_android_export_follows_its_host_and_image();
     test_add_to_steam_outcomes();
@@ -49864,6 +50303,8 @@ static int run_player_state_test(int argc, char **argv) {
     test_play_mode_line_parses_in_runtime();
     test_play_mode_line_room();
     test_play_mode_upscale_settings();
+    test_play_mode_latency_settings();
+    test_play_mode_hdr_settings();
     test_play_mode_texpack_settings();
     test_texture_pack_zip();
     test_texture_pack_portable();
@@ -58046,7 +58487,7 @@ static int run_player_state_test(int argc, char **argv) {
 
         /* #4442: an older package's network stop said issue=308. The card's reason and the
            copied report's known issue both name the issue the boundary maps to; an unmapped
-           stop keeps its own number, the last stop event is the one shown, and the run log and
+           stop keeps its own number, the first stop event is the one shown, and the run log and
            the report's event lines keep the event's bytes. */
 #define NK4442_STOP "BOOT_EVENT phase=stop reason=semantic-boundary boundary="
         static const struct {
@@ -58062,9 +58503,13 @@ static int run_player_state_test(int argc, char **argv) {
             {NK4442_STOP "unsupported-import-scenetinetinit issue=4323",
              "unsupported-import-scenetinetinit", 4323u, 4323u},
             {NK4442_STOP "synthetic-new-boundary issue=9001", "synthetic-new-boundary", 0u, 9001u},
+            /* The first stop is the reason (#5913); the report lists the later one too. */
             {NK4442_STOP "synthetic-new-boundary issue=9001|"
              NK4442_STOP "unsupported-import-scenetadhocinit issue=308",
-             "unsupported-import-scenetadhocinit", 1139u, 1139u},
+             "synthetic-new-boundary", 0u, 9001u},
+            {NK4442_STOP "aot-return-target-mismatch issue=1034|"
+             NK4442_STOP "invalid-control-flow issue=308",
+             "aot-return-target-mismatch", 0u, 1034u},
         };
 #undef NK4442_STOP
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");
@@ -58190,6 +58635,21 @@ static int run_player_state_test(int argc, char **argv) {
         assert(!player_app_monitor_game_session(rep, 100000));
         assert(rep->is_game_running);
         assert(dev_log_contains(rep, "first boot event seen after 60000 ms"));
+        /* Once window_ready has been seen, only the frame poll drains the relay.
+           Each 510-byte line occupies 512 bytes with its length prefix. */
+        assert(append_runtime_event(hold_event_path, "BOOT_EVENT phase=window_ready t_ns=1\n"));
+        assert(player_app_child_window_ready(rep));
+        assert(player_app_refuse_missing_file(rep, "missing-disc.iso"));
+        char line[512];
+        int len = snprintf(line, sizeof(line), "%-510s\n", "BOOT_EVENT phase=probe");
+        assert(len == 511);
+        for (size_t i = 0; i < NK_LAUNCH_OUTPUT_QUEUE_BYTES / 512u; ++i)
+            assert(nk_launch_test_feed_output(hold_event_path, line, (size_t)len));
+        assert(!player_app_poll_game_session(rep, 100001));
+        assert(nk_launch_take_output_lines(&rep->launch_session, NULL, NULL) == 0u);
+        assert(rep->active_view == VIEW_ERROR && nk_launch_is_running(&rep->launch_session));
+        assert(strcmp(rep->last_error.error_code, "SOURCE_NOT_FOUND") == 0);
+        player_app_set_view(rep, VIEW_LIBRARY);
         player_app_stop_game(rep);
         assert(!rep->is_game_running);
         assert_session_released(&rep->launch_session);
@@ -58256,6 +58716,39 @@ static int run_player_state_test(int argc, char **argv) {
         }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        /* The first observed exit fixes play time. The end card and the
+           game's save notice wait for dismissal and are published once. */
+        {
+            set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "9");
+            PlayerLaunchWork *work = calloc(1, sizeof(*work));
+            assert(work && player_app_launch_begin(rep, 0, work));
+            assert(player_app_refuse_missing_file(rep, "missing-disc.iso"));
+            assert(!player_app_can_finish_launch(rep, work));
+            player_launch_work_run(work);
+            assert(player_app_can_finish_launch(rep, work));
+            assert(player_app_launch_finish(rep, work));
+            free(work);
+            rep->launch_time_ms = 50000;
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
+            assert(!player_app_poll_game_session(rep, 50700));
+            assert(rep->active_view == VIEW_ERROR && rep->is_game_running);
+            assert(strcmp(rep->last_error.error_code, "SOURCE_NOT_FOUND") == 0);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=savedata_recovery_refused save=TEST00001DATA00 refused=1\n"));
+            assert(!player_app_poll_game_session(rep, 56000));
+            assert(rep->save_refused_count == 1 && rep->active_view == VIEW_ERROR);
+            player_app_set_view(rep, VIEW_LIBRARY);
+            assert(player_app_poll_game_session(rep, 60000));
+            assert(!rep->is_game_running && rep->active_view == VIEW_ERROR);
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_ERROR_EXIT") == 0);
+            assert(strstr(rep->last_error.details, "Exit code 9 after 700 ms."));
+            assert_session_released(&rep->launch_session);
+            player_app_set_view(rep, VIEW_LIBRARY);
+            assert(!player_app_poll_game_session(rep, 61000) && rep->active_view == VIEW_LIBRARY);
+            assert(dev_log_count(rep, "game exited with code 9 after 700 ms") == 1u);
+            assert(dev_log_count(rep, "SAVEDATA_RECOVERY_REFUSED: TEST00001: TEST00001DATA00") == 1u);
+        }
+
         /* Audit 2026-11-17: the stop reader took any 511-byte chunk of the session file
            for a line, so a long output line whose later part reads like a stop event
            was shown as a semantic stop. Only a line's start is an event. */
@@ -58400,6 +58893,39 @@ static int run_player_state_test(int argc, char **argv) {
         /* Final recovery launch: the session is never stuck. */
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         repeat_launch_and_settle(rep, first_index, 11000, 12000, memstick1);
+
+        /* One stop has one name: the log spells it in capitals and the event does not. With both,
+           and with the log line alone, the card has the title of a stop while starting and the
+           event's name. */
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");
+        set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "9");
+        static const struct { const char *log, *event; } spelled_stops[] = {
+            {"AOT_RETURN_TARGET_MISMATCH", "aot-return-target-mismatch"},
+            {"AOT_RETURN_TRACKING_CORRUPT", "aot-return-tracking-corrupt"},
+            {"AOT_RETURN_TRACKING_UNAVAILABLE", "aot-return-tracking-unavailable"},
+            {"AOT_RETURN_SCOPE_CORRUPT", "aot-return-scope-corrupt"},
+            {"AOT_RETURN_SCOPE_POP", "aot-return-scope-pop"},
+            {"RESUME_FAULT", "resume-fault"},
+        };
+        for (size_t i = 0; i < 2u * (sizeof(spelled_stops) / sizeof(spelled_stops[0])); ++i) {
+            const char *log = spelled_stops[i / 2u].log;
+            const char *event = spelled_stops[i / 2u].event;
+            char lines[256];
+            snprintf(lines, sizeof(lines), "SEMANTIC_BOUNDARY: %s: synthetic detail%s%s", log,
+                     i % 2u ? "" : "|BOOT_EVENT phase=stop reason=semantic-boundary boundary=",
+                     i % 2u ? "" : event);
+            set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", lines);
+            assert(player_app_launch_game(rep, first_index));
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
+            assert(player_app_monitor_game_session(rep, 12000));
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
+            assert(strcmp(rep->last_error.title, "This game needs something Nakagawa can't do yet") == 0);
+            assert(strcmp(rep->last_error.stop_boundary, event) == 0);
+            assert(strstr(rep->last_error.boundary_text, event) != NULL);
+            assert(strstr(rep->last_error.message, "a processor feature") != NULL);
+            assert(strcmp(rep->games[first_index].last_startup_stop, event) == 0);
+        }
+        set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
 
         /* Events reach a running game's player only through the relay; a build without the
            test seam cannot feed it, so these legs run in the seam build. */
