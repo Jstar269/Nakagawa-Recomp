@@ -1873,6 +1873,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
     for (size_t i = 0; i < sizeof(s_psmf_players) / sizeof(s_psmf_players[0]); i++) {
         psmf_player_release(&s_psmf_players[i]);
     }
+    (void)mpeg_finish();
     for (unsigned i = 0; i < sizeof(s_atrac) / sizeof(s_atrac[0]); i++) {
         atrac_release_decoder(&s_atrac[i]);
         atrac_stream_window_free(&s_atrac[i]);

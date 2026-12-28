@@ -425,6 +425,7 @@ static void psmf_media_reset(SrPsmfPlayer *p) {
         }
     }
     p->h264Unavailable = 0;
+    p->videoState = PSMF_VIDEO_OK;
     atrac3p_bridge_destroy(p->atrac);
     p->atrac = NULL;
     p->atracChannels = p->atracAlign = 0;
@@ -506,7 +507,6 @@ static uint32_t psmf_video_submit_limit(int producer_eof) {
  * before a getter call pops it, and a guest that stops pulling throttles normal demux.  The
  * time the guest is handed is the decoder's own time for the picture when the backend reports
  * one, and the ring head only when it does not (psmf_video_take). */
-static void psmf_name_decoder_failure(SrPsmfPlayer *p);
 static void psmf_video_pump(SrPsmfPlayer *p) {
     if (!p) return;
     SrPsmfQueue *q = &p->q[PSMF_TRACK_VIDEO][PSMF_Q_AU];
@@ -534,8 +534,8 @@ static void psmf_video_pump(SrPsmfPlayer *p) {
                 if (sr_h264_submit_au_timed(p->h264, (const uint8_t *)slot->hostData,
                                             slot->bytes, value >= 0 ? value : slot->pts,
                                             value >= 0) < 0) {
-                    p->videoErrors++;
-                    psmf_name_decoder_failure(p);
+                    if (p->videoErrors++ == 0)
+                        fprintf(stderr, "PSMF_PLAYER: the video decoder rejected an access unit\n");
                     p->videoClock = clock_before;
                     p->videoClockValid = valid_before;
                 } else {
@@ -621,20 +621,32 @@ static int psmf_counts_updates(const SrPsmfPlayer *p) {
     return !p->audioStreams && p->playMode == PSMF_PLAY_MODE_PLAY;
 }
 
-/* Names a decoder that fails in a movie without sound, once for each movie opened: the player goes on with its
- * last picture and answers 0, so nothing else would tell. */
+/* Host policy, unmeasured on PSP. A failed pull leaves the picture pending for the next
+ * request. If that fails too, release the decoder and let the producer finish any audio. */
 #ifdef SR_MPEG_MEDIA_SELFTEST
 static unsigned s_psmf_decoder_failures_named;
 unsigned sr_hle_test_psmf_decoder_failures_named(void) { return s_psmf_decoder_failures_named; }
 #endif
-static void psmf_name_decoder_failure(SrPsmfPlayer *p) {
-    if (p->audioStreams || p->decoderFailureNamed) return;
-    p->decoderFailureNamed = 1;
-    fprintf(stderr, "PSMF_PLAYER: the video decoder failed after %" PRIu32 " pictures of a movie without sound; "
-                    "while it gives no new one, the player stays on the last\n", p->videoFramesOut);
+static int psmf_video_failure(SrPsmfPlayer *p) {
+    p->videoErrors++;
+    if (p->videoState == PSMF_VIDEO_OK) {
+        p->videoState = PSMF_VIDEO_RETRY;
+        return -1;
+    }
+    sr_h264_destroy(p->h264);
+    p->h264 = -1;
+    p->videoState = PSMF_VIDEO_FAILED;
+    p->h264Unavailable = p->videoDrained = 1;
+    p->auPtsCount = 0;
+    if (!p->decoderFailureNamed) {
+        p->decoderFailureNamed = 1;
+        fprintf(stderr, "PSMF_PLAYER: the video decoder failed after %" PRIu32
+                        " pictures. The retry failed and video ended.\n", p->videoFramesOut);
 #ifdef SR_MPEG_MEDIA_SELFTEST
-    s_psmf_decoder_failures_named++;
+        s_psmf_decoder_failures_named++;
 #endif
+    }
+    return -1;
 }
 
 /* The last new picture and its time once more.  1 = written, 0 = the copy does not fit this call:
@@ -764,7 +776,7 @@ static int psmf_video_take(SrPsmfPlayer *p, uint32_t displaybuf, int bufw,
     target.pixel_mode = pixelMode;
     int r = eos ? sr_h264_drain(p->h264, &target, &info) :
                   sr_h264_frame_ex(p->h264, 0, &target, &info);
-    if (r < 0) { p->videoErrors++; psmf_name_decoder_failure(p); return -1; }
+    if (r < 0) return psmf_video_failure(p);
     if (r == 0) { if (eos) p->videoDrained = 1; return 0; }
     sr_psmf_producer_media_stage(p->producer, SR_PSMF_AU_VIDEO,
                                  SR_PSMF_MEDIA_DECODED);
@@ -773,9 +785,9 @@ static int psmf_video_take(SrPsmfPlayer *p, uint32_t displaybuf, int bufw,
         info.delivered_format > SR_H264_PIXEL_8888) {
         sr_psmf_producer_media_stage(p->producer, SR_PSMF_AU_VIDEO,
                                      SR_PSMF_MEDIA_REJECTED);
-        p->videoErrors++;
-        return -1;
+        return psmf_video_failure(p);
     }
+    p->videoState = PSMF_VIDEO_OK;
     int64_t value = -1;
     if (p->auPtsCount) {
         value = p->auPts[p->auPtsHead];
@@ -916,11 +928,12 @@ static void psmf_note_last_picture(SrPsmfPlayer *p) {
         p->pictureUpdates < PSMF_UPDATES_PER_PICTURE || !psmf_video_eos_ready(p)) return;
     SrPsmfProducerStats st;
     sr_psmf_producer_stats(p->producer, &st);
-    if ((uint64_t)p->videoFramesOut + p->videoErrors >= st.video_aus) p->videoDrained = 1;
+    if (p->videoFramesOut >= st.video_aus) p->videoDrained = 1;
 }
 
 /* The stream has given everything it has and nothing decoded is left pending. */
 static int psmf_reached_end(SrPsmfPlayer *p) {
+    if (p && p->videoState == PSMF_VIDEO_FAILED && !p->audioStreams) return 1;
     if (!p || !p->producer || !sr_psmf_producer_eof(p->producer)) return 0;
     if (!psmf_video_eos_ready(p) || p->q[PSMF_TRACK_AUDIO][PSMF_Q_AU].count) return 0;
     SrPsmfProducerStats st;
@@ -993,7 +1006,11 @@ static uint32_t h_PsmfCreate(CpuState *s) {
      * which does not count as evidence by itself). */
     s_psmf_calls++;
     SrPsmfPlayer *p = psmf_slot(A0, 0);
-    if (!A0 || !A1 || !sr_guest_span_readable(A1, 12u)) return PSMF_ERR_PARAM;
+    if (!A0 || !sr_guest_span_writable(A0, 4u)) {
+        fprintf(stderr, "scePsmfPlayerCreate: unwritable handle. PARAM is unmeasured.\n");
+        return PSMF_ERR_PARAM;
+    }
+    if (!A1 || !sr_guest_span_readable(A1, 12u)) return PSMF_ERR_PARAM;
     uint32_t b = MEM_R32(A1), sz = MEM_R32(A1 + 4), pri = MEM_R32(A1 + 8);
     if (!b || sz < PSMF_PLAYER_BUFFER_MIN_BYTES) {
         psmf_player_release(p);
@@ -1274,7 +1291,7 @@ static uint32_t h_PsmfUpdate(CpuState *s) {
     psmf_video_pump(p);
     psmf_note_last_picture(p);
     if (p->status == PSMF_STATUS_PLAYING && psmf_reached_end(p)) {
-        if (p->loopStatus == 0u) {  /* loop: start the stream again */
+        if (p->loopStatus == 0u && p->videoState != PSMF_VIDEO_FAILED) {
             psmf_flush(p);
             if (p->producer) sr_psmf_producer_reset(p->producer);
             psmf_media_reset(p);
@@ -1317,8 +1334,12 @@ static uint32_t h_PsmfGetVideo(CpuState *s) {
     const uint32_t stride = bufw == 0 ? 512u : (uint32_t)bufw & ~1u;
     int64_t pts = 0;
     const int counts = psmf_counts_updates(p) && p->displayPtsValid;
-    if (counts && (p->status == PSMF_STATUS_FINISHED || p->pictureUpdates == 0u) &&
-        psmf_picture_again(p, displaybuf, stride, (int)p->pixelMode)) {
+    if (counts && (p->status == PSMF_STATUS_FINISHED || p->pictureUpdates == 0u ||
+                   p->videoState == PSMF_VIDEO_FAILED)) {
+        if (!psmf_picture_again(p, displaybuf, stride, (int)p->pixelMode)) {
+            fprintf(stderr, "scePsmfPlayerGetVideoData: cannot repeat the picture. NO_DATA is unmeasured.\n");
+            return PSMF_ERR_NO_DATA;
+        }
         pts = p->displayPts;
     } else if (counts && p->pictureUpdates > 0u && p->pictureUpdates < PSMF_UPDATES_PER_PICTURE) {
         pts = p->displayPts;   /* an update that brought no new picture: the buffer stays as it is */
@@ -1328,7 +1349,9 @@ static uint32_t h_PsmfGetVideo(CpuState *s) {
     } else {
         psmf_produce(p);
         psmf_video_pump(p);
-        if (psmf_video_take(p, displaybuf, (int)stride, (int)p->pixelMode, &pts) > 0) {
+        const int taken = psmf_video_take(p, displaybuf, (int)stride, (int)p->pixelMode, &pts);
+        if (taken < 0) return PSMF_ERR_NO_DATA;
+        if (taken > 0) {
             p->pictureUpdates = 0;
         } else {
             /* Nothing new yet, or no more: a movie that runs by its updates stays on the last one. */
@@ -1395,7 +1418,6 @@ static uint32_t h_PsmfAudioOutSize(CpuState *s) {
  * the wrappers over those four, so it never refers to a function it does not link; the
  * rest of the family, and the registrations that use it, are left out of it. */
 uint32_t mpeg_init(void);
-uint32_t mpeg_finish(void);
 uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_t ringAddr, uint32_t frameWidth, uint32_t mode, uint32_t ddrTop);
 uint32_t mpeg_delete(uint32_t mpegAddr);
 #ifndef SR_HLE_THREAD_SELFTEST

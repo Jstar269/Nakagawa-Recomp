@@ -3903,7 +3903,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_late_prx_unload_reload_lifecycle",
             "tests/native/hle_thread_selftest.c:test_player_library_unload_closes_its_players",
         ],
-        "limitation": "unloading the title's copy of the scePsmfPlayer library closes the players it left, which is not measured; a started module is refused with 0x80020138 and stays loaded, a successful unload answers the module's UID, and an unload waits for a module_start or module_stop that another thread is running, as measured; a sleeping thread of the module stays behind, as measured, while one that is ready to run stops the unload by name, which is not measured",
+        "limitation": "As measured, a successful unload returns the module's UID. A started module stays loaded and returns 0x80020138. Unload waits for another thread's module_start or module_stop and leaves sleeping threads alone. Two cases are unmeasured. A ready thread blocks unload with a named error. Closing the last handle to the scePsmfPlayer image releases its player.",
     },
     "h_QueryModuleInfo": {
         "status": "partial",

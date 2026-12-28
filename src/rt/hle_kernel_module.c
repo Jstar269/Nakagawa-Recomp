@@ -2237,6 +2237,26 @@ static void close_psmf_players_with_module(const LoadedModule *mod) {
         psmf_player_release(&s_psmf_players[i]);
 }
 
+/* Ordinary unload and deferred self-unload both retire the image on its last handle.
+ * A ready or running thread keeps the image and its player alive (#1106). */
+int hle_module_release(LoadedModule *mod) {
+    if (mod->image_base && mod->image_end > mod->image_base &&
+        sched_module_range_busy(mod->image_base, mod->image_end, 0u))
+        return 0;
+    if (mod->code) {
+        fprintf(stderr, "GUEST_MODULE_UNLOADED: %s uid=0x%x image=[0x%08x,0x%08x)\n",
+                mod->code->name, mod->uid, mod->image_base,
+                mod->image_base + (mod->code->link_high - mod->code->link_low));
+    }
+    mod->state = MODULE_STATE_UNLOADED;
+    if (!mod->image_base || !another_record_references_image(mod)) {
+        close_psmf_players_with_module(mod);   /* before the exports go */
+        if (mod->image_base) unload_prx_image(mod->image_base);
+    }
+    retire_loaded_module(mod);
+    return 1;
+}
+
 static uint32_t h_UnloadModule_Trace(CpuState *s) {
     uint32_t modid = A0;
     fprintf(stderr, "sceKernelUnloadModule(modid=0x%x)\n", modid);
@@ -2271,29 +2291,13 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
     default:
         return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
-    if (mod->image_base && mod->image_end > mod->image_base &&
-        sched_module_range_busy(mod->image_base, mod->image_end, 0u)) {
+    if (!hle_module_release(mod)) {
         fprintf(stderr, "PRX_MODULE_UNLOAD_ACTIVE_THREAD_SYNTHETIC: uid=0x%x image="
                         "[0x%08x,0x%08x) has a ready/running continuation; refusing "
                         "with NOT_IMPLEMENTED (active-thread unload result unmeasured)\n",
                 modid, mod->image_base, mod->image_end);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
-    close_psmf_players_with_module(mod);   /* while the module's exports are still known */
-    mod->state = MODULE_STATE_UNLOADED;
-    if (mod->code) {
-        fprintf(stderr, "GUEST_MODULE_UNLOADED: %s uid=0x%x image=[0x%08x,0x%08x)\n",
-                mod->code->name, modid, mod->image_base,
-                mod->image_base + (mod->code->link_high - mod->code->link_low));
-    }
-    /* The kernel unlinks a module's exports and releases its memory here, and this is
-     * the only point at which a stopped module's export authority is retired. Stop
-     * deliberately leaves the image resident: a stopped module is still loaded and can
-     * be started again, so retiring its exports at stop would be an invented semantic. */
-    if (mod->image_base && !another_record_references_image(mod)) {
-        unload_prx_image(mod->image_base);
-    }
-    retire_loaded_module(mod);
     /* The UID, not 0 (PSP-HLE-MODULE-NOSTART-001, PSP-3000 6.61: modules with no module_start, after a
      * stop and never started; PSP-HLE-MODULE-CALLS-002 me-live-thread and me-busy-stop: one that has a
      * module_start and a module_stop, with a sleeping thread of its own left behind). */

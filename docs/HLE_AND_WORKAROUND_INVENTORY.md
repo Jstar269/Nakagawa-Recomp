@@ -1805,7 +1805,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 - **`h_USec2SysClockWide`** (`sceKernel`): `sceKernelUSec2SysClockWide` (0xc8cd158c)
   - Limitation: returns the unsigned microsecond duration in $v0 with a zero $v1 high word under the runtime's microsecond SceKernelSysClock representation; hardware conversion is not measured
 - **`h_UnloadModule_Trace`** (`sceKernel`): `sceKernelUnloadModule` (0x2e0911aa)
-  - Limitation: unloading the title's copy of the scePsmfPlayer library closes the players it left, which is not measured; a started module is refused with 0x80020138 and stays loaded, a successful unload answers the module's UID, and an unload waits for a module_start or module_stop that another thread is running, as measured; a sleeping thread of the module stays behind, as measured, while one that is ready to run stops the unload by name, which is not measured
+  - Limitation: As measured, a successful unload returns the module's UID. A started module stays loaded and returns 0x80020138. Unload waits for another thread's module_start or module_stop and leaves sleeping threads alone. Two cases are unmeasured. A ready thread blocks unload with a named error. Closing the last handle to the scePsmfPlayer image releases its player.
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-unload-started, nostart-stop-unload, nostart-lib-unload-started, stoponly-unload-started, stoponly-stop-unload)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-busy-start, me-busy-stop, me-unload-own, me-live-thread)
   - Evidence: tests/native/hle_thread_selftest.c:test_module_unload_waits_for_a_running_entry

@@ -2898,7 +2898,10 @@ static uint32_t started_module_export(uint32_t nid) {
 }
 
 /* Whether calls of `nid` run a started module's own guest code, so its host handler sees none of them. */
-int hle_import_is_guest_code(uint32_t nid) { return started_module_export(nid) != 0u; }
+int hle_import_is_guest_code(uint32_t nid) {
+    const uint32_t target = started_module_export(nid);
+    return target && sr_lookup(target);
+}
 
 SrVarExport s_var_exports[SR_VAR_EXPORT_MAX];
 unsigned s_var_export_count;
@@ -3044,20 +3047,6 @@ int hle_module_release_failed_start(LoadedModule *mod) {
     if (hle_module_release(mod)) return 1;
     s_unlinked_import_n = noted;   /* it stays in memory: nothing was unlinked */
     return 0;
-}
-
-/* Unload a module that is stopped, as sceKernelUnloadModule does: its code, exports, imports and
- * memory go, and its UID stops resolving. Waiting threads and kernel objects its code created stay
- * (#1106). Returns 0, changing nothing, while a ready or running thread continues in the image. */
-int hle_module_release(LoadedModule *mod) {
-    if (mod->image_base && mod->image_end > mod->image_base &&
-        sched_module_range_busy(mod->image_base, mod->image_end, 0u))
-        return 0;
-    mod->state = MODULE_STATE_UNLOADED;
-    if (mod->image_base && !another_record_references_image(mod))
-        unload_prx_image(mod->image_base);
-    retire_loaded_module(mod);
-    return 1;
 }
 
 static void hle_module_thread_exit(uint32_t uid) {

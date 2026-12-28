@@ -2233,6 +2233,12 @@ class LiveManifestTests(unittest.TestCase):
                     r"no PSP measurement|no recorded cell|nothing here is measured|not PSP-measured|[Uu]nmeasured|not (hardware[- ])?measured",
                 )
 
+    def test_unload_returns_uid(self) -> None:
+        """PSP-HLE-MODULE-NOSTART-001 and PSP-HLE-MODULE-CALLS-002 both record the UID."""
+        limitation = meta.HANDLER_LIMITATIONS["h_UnloadModule_Trace"]
+        self.assertIn("a successful unload returns the module's UID", limitation)
+        self.assertIn("last handle", limitation)
+
     def test_recorded_differences_stay_named(self) -> None:
         """#2807: where a PSP recording and the handler differ, the limitation gives both answers."""
         differences = {

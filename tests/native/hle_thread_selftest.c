@@ -988,14 +988,14 @@ unsigned long g_mpeg_avcdec;
 unsigned long g_mpeg_nodata;
 /* mpeg.c is not linked here. The sceMpeg handlers the interrupt-context check
  * registers (test_mpeg_create_refused_in_interrupt) reach these spies, which
- * record only whether a context was asked for and how many are live. */
-static unsigned s_mpi_create_calls, s_mpi_live;
+ * record requests for contexts, live contexts and calls to sceMpegFinish. */
+static unsigned s_mpi_create_calls, s_mpi_live, s_mpi_finish_calls;
 uint32_t mpeg_init(void) { return 0; }
 /* As after sceMpegInit, which scePsmfPlayerCreate needs; psmf_media_selftest covers the refusal. */
 static int s_mpi_init = 1;
 int mpeg_is_init(void) { return s_mpi_init; }
 int hle_import_is_guest_code(uint32_t nid);   /* hle_internal.h */
-uint32_t mpeg_finish(void) { s_mpi_live = 0; return 0; }
+uint32_t mpeg_finish(void) { s_mpi_finish_calls++; s_mpi_live = 0; return 0; }
 uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_t ringAddr,
                      uint32_t frameWidth, uint32_t mode, uint32_t ddrTop) {
     (void)mpegAddr; (void)dataPtr; (void)size; (void)ringAddr;
@@ -3525,16 +3525,17 @@ static uint32_t rt_shadow_import(void) {
  * file is recognised, and unloading any other module leaves it alone.
  * MUTANT: leave out close_psmf_players_with_module -- the next create answers 0x80618005 for good.
  * MUTANT: close the players with every module -- the player beside another module is gone. */
-static uint32_t player_library_create(void) {
+static uint32_t player_library_create_at(uint32_t handle) {
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
     MEM_W32(0x08906110u, 0x08a00000u);
     MEM_W32(0x08906114u, 0x00285800u);
     MEM_W32(0x08906118u, 0x20u);
-    cpu.r[4] = 0x08906100u;
+    cpu.r[4] = handle;
     cpu.r[5] = 0x08906110u;
     return sr_syscall(&cpu, 0x235d8787u);
 }
+static uint32_t player_library_create(void) { return player_library_create_at(0x08906100u); }
 static void player_library_head(uint32_t at, const char *name) {
     memset(s_disc_module_head, 0, sizeof(s_disc_module_head));
     if (!name) {                /* a plain ELF: no name in its first bytes */
@@ -3560,6 +3561,15 @@ static void test_player_library_unload_closes_its_players(void) {
     };
     sr_hle_test_module_reset();
     expect(sr_hle_test_psmf_players_used() == 0u, "psmf unload: no player at the start");
+    /* Host safety, unmeasured on PSP. A failed handle write must not claim the only player. */
+    const unsigned long before = s_oor_calls;
+    expect(player_library_create_at(SR_GUEST_RAM_END - 2u) == 0x80616008u && s_oor_calls == before &&
+               sr_hle_test_psmf_players_used() == 0u, "psmf create: refuse a partial handle without writing");
+    expect(player_library_create() == 0u, "psmf create: the next valid create succeeds");
+    const unsigned finishes = s_mpi_finish_calls;
+    sr_hle_loadexec_reset_guest_state();
+    expect(sr_hle_test_psmf_players_used() == 0u && s_mpi_finish_calls == finishes + 1u,
+           "psmf unload: LoadExec releases the player and finishes MPEG for the old program");
     for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
         s_disc_module_path = CASES[i].path;
         player_library_head(CASES[i].at, CASES[i].name);
@@ -10197,6 +10207,7 @@ static void main_export_fn(CpuState *s) { s_main_export_calls++; s->r[2] = 0x5au
 static void test_main_function_exports_link_from_boot(void) {
     enum { EXPORT_ADDR = 0x08804000u };
     static const SrMainFuncExport exports[] = {
+        {0x682a619bu, 0x08804a00u},
         {0x7a000010u, 0x08804100u}, {0x7a000020u, EXPORT_ADDR}, {0x7a000030u, 0x08804200u},
     };
     CpuState cpu;
@@ -10204,7 +10215,7 @@ static void test_main_function_exports_link_from_boot(void) {
     sr_hle_init();
     sr_test_guest_fn_reset();
     sr_hle_test_module_reset();
-    sr_main_func_exports_register(exports, 3u);
+    sr_main_func_exports_register(exports, 4u);
     sr_test_register_guest_fn(EXPORT_ADDR, main_export_fn);
 
     expect(sr_hle_test_started_image_count() == 0 &&
@@ -10216,6 +10227,12 @@ static void test_main_function_exports_link_from_boot(void) {
     s_main_export_calls = 0u;
     expect(sr_syscall(&cpu, 0x7a000020u) == 0x5au && s_main_export_calls == 1u,
            "main export: an import of it runs the executable's translated code");
+    /* Probe 261, boot 406. A bodyless sceMpegInit export still leaves the host serving it. */
+    s_mpi_init = 0;
+    expect(sr_hle_test_started_export(0x682a619bu) == 0x08804a00u && !sr_lookup(0x08804a00u) &&
+               player_library_create() == 0x80618009u, "main export: no body means MPEG init is still required");
+    s_mpi_init = 1;
+    sr_hle_loadexec_reset_guest_state();
     sr_hle_test_module_reset();
     sr_test_guest_fn_reset();
 }
@@ -86859,6 +86876,9 @@ static void test_late_prx_unload_reload_lifecycle(void) {
                                                    LIFECYCLE_EXPORT_B,
                                                    LIFECYCLE_PATCH_OFF_A_1);
     expect(self_uid != 0u, "self-stop: module image loads");
+    expect(player_library_create() == 0u &&
+               sr_hle_register_late_import(0x235d8787u, LIFECYCLE_MOD_B_BASE + LIFECYCLE_PATCH_OFF_A_1),
+           "self-stop: the module exports the player library");
     const uint32_t self_gp = 0x0aabbccdu;
     expect(sr_hle_test_set_module_image(self_uid, LIFECYCLE_MOD_B_BASE,
                                         LIFECYCLE_MOD_B_BASE + LIFECYCLE_IMAGE_SIZE,
@@ -86898,6 +86918,11 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     expect(sr_hle_test_module_count() == 0u && sr_hle_test_image_count() == 0u &&
                sr_hle_resolve_late_import(LIFECYCLE_EXPORT_B) == 0u,
            "self-stop: caller exit retires the module record, image and exports");
+    expect(sr_hle_test_psmf_players_used() == 0u, "self-stop: caller exit releases the player");
+    expect(player_library_create() == 0u, "self-stop: another player can start");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0x08906100u;
+    expect(sr_syscall(&cpu, 0x9b71a274u) == 0u, "self-stop: delete the new player");
 
     remove(path_a);
     remove(path_b);
@@ -87113,6 +87138,9 @@ static void test_late_prx_duplicate_base_last_reference(void) {
            "duplicate-base: a second handle names the resident image");
     expect(sr_hle_test_image_count() == 1u,
            "duplicate-base: both handles share one image record");
+    expect(player_library_create() == 0u &&
+               sr_hle_register_late_import(0x235d8787u, LIFECYCLE_MOD_A_BASE + LIFECYCLE_PATCH_OFF_A_1),
+           "duplicate-base: the shared module exports the player library");
 
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = owner;
@@ -87130,6 +87158,7 @@ static void test_late_prx_duplicate_base_last_reference(void) {
            "duplicate-base: the image survives while another handle still references it");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) != 0,
            "duplicate-base: the shared image's export is still authorized");
+    expect(sr_hle_test_psmf_players_used() == 1u, "duplicate-base: the survivor keeps its player");
 
     /* The last reference retires it. */
     memset(&cpu, 0, sizeof(cpu));
@@ -87144,6 +87173,7 @@ static void test_late_prx_duplicate_base_last_reference(void) {
            "duplicate-base: unloading the last handle returns its UID");
     expect(sr_hle_test_image_count() == 0u,
            "duplicate-base: the image is retired with its last reference");
+    expect(sr_hle_test_psmf_players_used() == 0u, "duplicate-base: the last unload releases the player");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) == 0,
            "duplicate-base: the shared export is no longer authorized");
     expect(sr_hle_test_module_count() == 0u,

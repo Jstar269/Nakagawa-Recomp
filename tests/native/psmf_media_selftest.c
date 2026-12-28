@@ -50,6 +50,11 @@ static uint64_t media_vtime_us(void) { return s_media_vtime_us; }
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 static int checks, failures;
 #define CHECK(x, text) do { checks++; if (!(x)) { failures++; fprintf(stderr, "FAIL: %s\n", text); } } while (0)
@@ -3974,6 +3979,12 @@ static void test_mpeg_avc_decode_picture_held_back(void) {
     /* The stream ends with the second unit's picture held.  A destination that cannot take the
      * whole picture is refused before the decoder is asked, so the picture is not lost. */
     ctx->streamEnded = 1;
+    /* Synthetic EOS. A unit without a picture cannot drain the held picture for DecodeStop. */
+    ctx->h264Pictureless++;
+    const int before = s_hb.asked;
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == SCE_MPEG_ERROR_NO_DATA &&
+              MEM_R32(HB_INIT) == 0u && s_hb.asked == before && ctx->h264Units == 2 && !ctx->unitsNoPicture,
+          "held-back: a pictureless last unit leaves the second picture pending");
     const uint32_t small = SR_GUEST_RAM_END - HB_BYTES / 2u;   /* past the arena: a write would crash */
     CHECK(sr_guest_span_writable(small, HB_BYTES / 2u) && !sr_guest_span_writable(small, HB_BYTES),
           "held-back: a buffer with room for half a picture");
@@ -10819,17 +10830,30 @@ static void test_silent_player_counts_updates(void) {
     memset(SR_HOST(PAUSE_BUF_B), 0xa5, BYTES);
     CHECK(silent_picture(PAUSE_BUF_B, &again) == 0u && again == pts && memcmp(SR_HOST(PAUSE_BUF_B), first, BYTES) == 0,
           "psmf-silent: without an Update the same picture is written again");
+    /* The pace above is recorded. Refusing a repeat that cannot fit is host policy. */
+    CHECK(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 1, 0, 0, 0) == 0 &&
+              silent_picture(PAUSE_BUF_B, &again) == AV_ERR_NO_DATA && again == 0xdeadbeefu,
+          "psmf-silent: a change of pixel mode cannot take a new picture");
+    MEM_W32(AV_VIDEO, 0x40000000u);
+    CHECK(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 1, 3, 0, 0) == 0 &&
+              guest_mpeg_import(AV_NID_GET_VIDEO, AV_PLAYER, AV_VIDEO, 0, 0, 0) == AV_ERR_NO_DATA,
+          "psmf-silent: a repeat with an overflowing stride fails");
     (void)silent_update();
     memset(SR_HOST(PAUSE_BUF_B), 0xa5, BYTES);
     CHECK(silent_picture(PAUSE_BUF_B, &again) == 0u && again == pts && guest_bytes_are(PAUSE_BUF_B, BYTES, 0xa5u),
           "psmf-silent: after one Update the answer is 0 with the same time, and the buffer is left alone");
+    CHECK(silent_update() == 0u && silent_picture(GUEST_BUF, &again) == 0u && again == pts + PSMF_VIDEO_PTS_STEP,
+          "psmf-silent: neither failed repeat consumed the next picture");
     silent_close(image);
 }
 
-/* A decoder that fails for good in the middle of a movie. */
-static int s_bd_left;
+/* Fail a picture request once or for good. Neither case is measured on PSP. */
+static int s_bd_left, s_bd_once;
 static int bd_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
-    if (s_bd_left == 0) return -1;
+    if (s_bd_left == 0) {
+        if (s_bd_once) s_bd_left = -1;
+        return -1;
+    }
     const int r = s_sp_platform->frame(id, eos, target, info);
     s_bd_left -= r > 0;
     return r;
@@ -10837,8 +10861,7 @@ static int bd_frame(int id, int eos, const SrH264FrameTarget *target, SrH264Fram
 static const SrH264Backend s_bd_backend = {"breaks-down", sp_create, sp_destroy, sp_reset, sp_submit, bd_frame};
 unsigned sr_hle_test_psmf_decoder_failures_named(void);
 
-/* The player of a movie without sound answers 0 with its last picture then, so one line in the log names it, once
- * for each movie opened. */
+/* Check the actual diagnostic on two movies opened by the same player. */
 static void test_silent_player_names_a_decoder_that_fails(void) {
     if (!s_sp_platform || !sr_h264_backend_available()) {
         media_skip("a decoder that fails in the middle needs a real H.264 backend\n");
@@ -10846,23 +10869,73 @@ static void test_silent_player_names_a_decoder_that_fails(void) {
     }
     const char *before = sr_h264_selected_backend();
     uint32_t size = 0, pts = 0;
-    uint8_t *image = build_psmf_silent(&size, 20, 0);
+    uint8_t *image = build_psmf_silent(&size, 4, 0);
     if (!image) { CHECK(0, "psmf-fail: the stream builds"); return; }
     CHECK(sr_h264_select_backend_object(&s_bd_backend), "psmf-fail: the test decoder is selected");
+    s_bd_once = 1;
+    s_bd_left = 2;
+    silent_open(image, size);
+    CHECK(guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) == 0, "psmf-fail: short movie starts");
+    /* Two warm-up calls, four pictures and one failed request. */
+    for (int i = 0; i < 7; i++) {
+        (void)silent_update(); (void)silent_update();
+        const uint32_t r = silent_picture(GUEST_BUF, &pts);
+        if (i < 2 || i == 4) CHECK(r == AV_ERR_NO_DATA, "psmf-fail: warm-up and the failed decode report no data");
+        else CHECK(r == 0u && pts == av_video_pts(i < 4 ? i - 2 : i - 3), "psmf-fail: all four pictures in order");
+    }
+    CHECK(pts == av_video_pts(3) && silent_update() == 0 && silent_update() == 0 &&
+              silent_status() == AV_STATUS_FINISHED, "psmf-fail: a retry preserves the final picture");
+    silent_close(image);
+
+    image = build_psmf_silent(&size, 120, 0);
+    if (!image) { CHECK(0, "psmf-fail: the long stream builds"); sp_backend_restore(before); return; }
+    silent_open(image, size);
+    s_bd_once = 0;
     for (int movie = 0; movie < 2; movie++) {
         const unsigned named = sr_hle_test_psmf_decoder_failures_named();
         s_bd_left = 5;
-        silent_open(image, size);
+        if (movie) {
+            CHECK(guest_mpeg_import(AV_NID_RELEASE, AV_PLAYER, 0, 0, 0, 0) == 0 &&
+                      guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, AV_PATH, 0, 0, 0) == 0,
+                  "psmf-fail: reopen on the same player");
+        }
         CHECK(guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) == 0, "psmf-fail: the movie starts");
+        if (movie) CHECK(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-fail: request looping");
+        for (int i = 0; i < 7; i++) {
+            (void)silent_update(); (void)silent_update();
+            CHECK(silent_picture(GUEST_BUF, &pts) == (i < 2 ? AV_ERR_NO_DATA : 0u), "psmf-fail: warm-up and five pictures");
+        }
+        CHECK(sr_hle_test_psmf_decoder_failures_named() == named, "psmf-fail: no line while it decodes");
+        FILE *log = tmpfile();
+        const int saved = dup(fileno(stderr));
+        fflush(stderr);
+        if (!log || saved < 0 || dup2(fileno(log), fileno(stderr)) < 0) {
+            if (log) fclose(log);
+            if (saved >= 0) close(saved);
+            CHECK(0, "psmf-fail: capture stderr");
+            break;
+        }
         int refused = 0;
         for (int i = 0; i < 30; i++) {
-            if (i == 6) CHECK(sr_hle_test_psmf_decoder_failures_named() == named, "psmf-fail: no line while it decodes");
             (void)silent_update(); (void)silent_update();
-            refused += silent_picture(GUEST_BUF, &pts) != 0u;
+            refused += silent_picture(GUEST_BUF, &pts) == AV_ERR_NO_DATA;
         }
-        CHECK(refused == 2 && (int64_t)pts == av_video_pts(4), "psmf-fail: the player stays on its last picture");
+        fflush(stderr);
+        CHECK(dup2(saved, fileno(stderr)) >= 0, "psmf-fail: restore stderr");
+        close(saved);
+        rewind(log);
+        char line[512];
+        int lines = 0;
+        while (fgets(line, sizeof(line), log)) {
+            fputs(line, stderr);
+            if (strstr(line, "PSMF_PLAYER: the video decoder failed after 5 pictures") &&
+                strstr(line, "video ended")) lines++;
+        }
+        fclose(log);
+        CHECK(lines == 1, "psmf-fail: stderr names the end of video once");
+        CHECK(refused == 2 && silent_status() == AV_STATUS_FINISHED && pts == av_video_pts(4),
+              "psmf-fail: after a failed retry the movie finishes on the last picture");
         CHECK(sr_hle_test_psmf_decoder_failures_named() == named + 1u, "psmf-fail: the failure is named once for the movie");
-        (void)guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0);
     }
     silent_close(image);
     sp_backend_restore(before);

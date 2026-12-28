@@ -1733,14 +1733,17 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
         target.pixel_mode = ctx->pixelMode;
         memset(&info, 0, sizeof(info));
         if (ctx->h264Again) ctx->h264Again--;
-        if (ctx->h264Pictureless) ctx->h264Pictureless--;
-        else gotFrame = sr_h264_frame_ex(ctx->h264, eos, &target, &info);
+        if (ctx->h264Pictureless) {
+            ctx->h264Pictureless--;
+        } else {
+            gotFrame = sr_h264_frame_ex(ctx->h264, eos, &target, &info);
+            if (eos && gotFrame <= 0) mpeg_units_write_off(ctx);
+        }
         if (gotFrame > 0) {
             picPts = mpeg_unit_time_take(ctx, &info);
             ctx->h264Frames++;
             ctx->picDelivered++;
         }
-        else if (eos) mpeg_units_write_off(ctx);
         /* Movie provenance (#2111, ge_shared.h): the picture now in the buffer, for the movie
          * upscaler. A no-op unless SR_MOVIE_UPSCALE is on. */
         if (gotFrame > 0 && info.width > 0 && info.height > 0 &&
