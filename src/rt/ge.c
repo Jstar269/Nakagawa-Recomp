@@ -1095,11 +1095,11 @@ uint64_t sr_movie_clock(void) { return s_movie_clock; }
 
 void sr_movie_note_picture(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
                            uint32_t width, uint32_t height) {
-    sr_movie_note_strip(owner, addr, stride, fmt, width, height, NULL);
+    sr_movie_note_strip(owner, addr, stride, fmt, width, height, NULL, ace_captions_current(owner));
 }
 
 void sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
-                         uint32_t width, uint32_t height, const SrMovieRows *rows) {
+                         uint32_t width, uint32_t height, const SrMovieRows *rows, uint64_t caption) {
     if (!s_movie_tracking) return;
     ge_thread_gate(GE_THREAD_WAIT_STATE);
     uint32_t canon, bytes;
@@ -1125,6 +1125,8 @@ void sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_
         slot->hash = movie_hash_rows(canon, stride, fmt, width, height, slot->hash);
         slot->height += height;
         slot->below = rows->below;
+        /* The first strip's caption is the picture's. A strip that names another cue leaves none. */
+        if (caption && caption != slot->caption) slot->caption = 0;
         slot->seq = ++s_movie_clock;
         return;
     }
@@ -1146,6 +1148,7 @@ void sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_
     slot->one_colour = movie_one_colour(canon, stride, fmt, width, height, canon);
     slot->hash = movie_hash_rows(canon, stride, fmt, width, height, 0u);
     slot->seq = slot->first = ++s_movie_clock;
+    slot->caption = caption;
 }
 
 void sr_movie_forget_owner(uint32_t owner) {
@@ -1217,6 +1220,7 @@ static uint64_t movie_mutant_fold(uint32_t addr, uint32_t stride, uint32_t fmt, 
 int sr_movie_find_copy(uint32_t addr, uint32_t stride, uint32_t fmt, uint32_t max_w, uint32_t max_h,
                        SrMoviePicture *out) {
     if (!s_movie_tracking) return 0;
+    int ambiguous = 0;
     SrMoviePicture *best = NULL;
     for (int i = 0; i < SR_MOVIE_NOTES; i++) {
         SrMoviePicture *n = &s_movie_notes[i];
@@ -1225,7 +1229,7 @@ int sr_movie_find_copy(uint32_t addr, uint32_t stride, uint32_t fmt, uint32_t ma
 #ifndef NK_MOVIE_MUTANT_ONE_COLOUR   /* the selftest's mutant: a black picture is found in any black texture */
         if (n->one_colour) continue;
 #endif
-        if (best && best->seq > n->seq) continue;
+        if (best && best->seq > n->seq && !ace_captions_on()) continue;
         uint32_t canon, bytes;
         if (!movie_span(addr, stride, fmt, n->width, n->height, &canon, &bytes) || canon == n->addr) continue;
         /* Both spans are checked (not prepared, as movie_row says), then the rows compared byte for
@@ -1245,11 +1249,27 @@ int sr_movie_find_copy(uint32_t addr, uint32_t stride, uint32_t fmt, uint32_t ma
         if (y != n->height) continue;
 #endif
         if (!movie_note_unchanged(n)) continue;
-        best = n;
+        /* Identical copies with different cues cannot be told apart. */
+        if (best && best->caption != n->caption) ambiguous = 1;
+        if (!best || best->seq < n->seq) best = n;
     }
     if (!best) return 0;
     if (out) *out = *best;
+    if (out && ambiguous) out->caption = 0;
     return 1;
+}
+
+/* CPU scanout, including a picture letterboxed inside the framebuffer. */
+uint64_t sr_movie_frame_caption(uint32_t addr, uint32_t stride, uint32_t fmt) {
+    SrMoviePicture pic;
+    if (!ace_captions_on() || !stride || stride > 1024u || fmt > 3u ||
+        sr_guest_span_hits_swizzled_vram_mirror(addr, 1u)) return 0;
+    const uint32_t lo = sr_vram_cpu_address(addr);
+    if (sr_movie_find_pixel(lo, stride, fmt, &pic, NULL, NULL) ||
+        sr_movie_find_in(lo, lo + stride * movie_bpp(fmt) * 272u, stride, fmt, 0, &pic) ||
+        sr_movie_find_copy(lo, stride, fmt, 480u, 272u, &pic))
+        return pic.caption;
+    return 0;
 }
 
 int sr_movie_find_in(uint32_t lo, uint32_t hi, uint32_t stride, uint32_t fmt, uint64_t after,

@@ -3094,36 +3094,38 @@ static void cell_captions(void) {
     static const char *const want[14] = {NULL, NULL, "One line", "One line", "One line", "Two\nlines \\ \xc3\xa9",
                                          NULL, NULL, NULL, "Last", "Last", "Last", "Last", NULL};
     static const uint32_t starts[14] = {0, 0, 1, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0};
-    uint64_t now = 1000u;
+    uint64_t held = 0;
     for (int run = 0; run < 2; run++) {
         ace_captions_movie(0x100u, a);
         for (uint32_t i = 0; i < 14u; i++) {
             const uint32_t started = ace_captions_picture(0x100u, &picture);
-            const char *words = ace_captions_words(now += 33000000u);
+            const char *words = ace_captions_words(ace_captions_current(0x100u));
             CHECK(started == starts[i] && picture == i, "picture %u starts cue %u, want %u", (unsigned)picture,
                   (unsigned)started, (unsigned)starts[i]);
             CHECK(want[i] ? words && strcmp(words, want[i]) == 0 : !words, "picture %u shows \"%s\"", (unsigned)i,
                   words ? words : "nothing");
-            if (i == 3u) {
-                /* The game stops the movie here for a while: the words go, and come back with it. */
-                CHECK(ace_captions_words(now + ACE_CAPTION_STALE_NS) &&
-                          !ace_captions_words(now + ACE_CAPTION_STALE_NS + 1u), "a stopped movie loses its caption");
-            }
+            if (i == 3u) held = ace_captions_current(0x100u);
         }
+        const char *paused = ace_captions_words(held);
+        CHECK(paused && !strcmp(paused, "One line"), "a paused movie keeps its caption");
     }
     /* Its decoder starts over: the pictures are counted from 0 again. */
     ace_captions_rewind(0x100u);
+    CHECK(!ace_captions_words(held), "rewind clears the held picture");
     CHECK(ace_captions_picture(0x100u, &picture) == 0u && picture == 0u, "a rewound movie counts from 0");
     /* Another decoder, another movie; a movie the file does not name; a decoder that is gone. */
     ace_captions_movie(0x200u, b);
-    CHECK(ace_captions_picture(0x200u, NULL) == 4u && ace_captions_words(now), "the second movie has its own cues");
+    CHECK(ace_captions_picture(0x200u, NULL) == 4u, "the second movie has its own cues");
+    held = ace_captions_current(0x200u);
+    CHECK(ace_captions_words(held), "the second movie shows its cue");
     ace_captions_forget(0x200u);
-    CHECK(!ace_captions_words(now) && ace_captions_picture(0x200u, NULL) == 0u, "a closed decoder shows nothing");
+    CHECK(!ace_captions_words(held) && ace_captions_picture(0x200u, NULL) == 0u, "a closed decoder shows nothing");
     ace_captions_movie(0x100u, other);
-    CHECK(ace_captions_picture(0x100u, NULL) == 0u && !ace_captions_words(now), "an unnamed movie shows nothing");
+    CHECK(ace_captions_picture(0x100u, NULL) == 0u && !ace_captions_current(0x100u), "an unnamed movie shows nothing");
     CHECK(ace_captions_load(NULL, 0u, NULL, 0u) == 0 && !ace_captions_on(), "no file, no captions");
 
     /* The run's side: read only with captions=on, and a missing file turns the part off by name. */
+    CHECK(ace_captions_load(good, sizeof(good) - 1u, why, sizeof(why)), "previous run had captions");
     CHECK(ace_init_spec("off", NULL) == 0, "off");
     ace_captions_init("no-such-caption-file.txt");
     CHECK(!ace_captions_on(), "an authentic run reads no caption file");

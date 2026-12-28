@@ -3561,6 +3561,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_disc_id[NK_MAX_DISC_ID_LEN + 16];
     char env_ace[sizeof(session->config.ace_spec) + 8];
     char env_ace_report[NK_MAX_PATH + 16];
+    char env_captions[NK_MAX_PATH + 40];
     char env_ff_speed[32];
     char env_texpack[NK_MAX_PATH + 24];
     char env_ui_root[NK_MAX_PATH + 16];
@@ -3877,6 +3878,14 @@ static NkResult launch_start_child(NkLaunchSession *session) {
             snprintf(env_ace, sizeof(env_ace), "SR_ACE=%s", ace);
         }
         envp[env_count++] = env_ace;
+        /* One file can name every movie. Never inherit a different file from the parent. */
+        if (ace_on && strstr(ace, ";captions=on") && session->user_data_root[0]) {
+            snprintf(env_captions, sizeof(env_captions), "SR_MOVIE_CAPTIONS=%s%ccaptions.txt",
+                     session->user_data_root, nk_platform_path_separator());
+            envp[env_count++] = env_captions;
+        } else {
+            envp[env_count++] = "SR_MOVIE_CAPTIONS=";
+        }
         envp[env_count++] = load_auto ? "SR_ACE_LOAD_AUTO=1" : "SR_ACE_LOAD_AUTO=0";
         const int ff_speed = session->config.fast_forward_speed;
         snprintf(env_ff_speed, sizeof(env_ff_speed), "SR_FAST_FORWARD_SPEED=%d",

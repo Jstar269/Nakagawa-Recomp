@@ -85,8 +85,8 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   read and never written, and guest timing does not depend on them. The decision does not widen the
   boundary for any other part.
 
-  *What it reads.* Only while `SR_MOVIE_UPSCALE` is on and the Vulkan GE draws (none of it runs
-  under the software GE or with the upscaler off):
+  *What it reads.* The upscaler uses these notes only with `SR_MOVIE_UPSCALE` on and the Vulkan GE
+  active. Movie captions also use the notes, including for CPU presentation (section 10.28).
   - the media HLE's own arguments when it writes a decoded picture (`sceMpegAvcDecode`, an 8888
     `sceMpegAvcCsc`, the PSMF player's video output): the picture's guest address, stride, format,
     size and decoder handle, kept as a host-side note (`src/rt/ge_shared.h`), at most eight at a
@@ -117,8 +117,8 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   when an upload's first texel lies in the picture, when a cached texture is checked again after a
   newer note, and when a GE present looks for a picture written into its target. All of it is host
   work, so no guest-visible timing depends on it under `SR_DETERMINISTIC_CLOCK=1`
-  (`display-smoke-movie`, below). Under the wall clock it takes host time as any host work does. It
-  chooses only which upscaler enlarges the shown picture.
+  (`display-smoke-movie`, below). Under the wall clock it takes host time as any host work does. The
+  upscaler uses the match only to choose how to enlarge the picture.
 
   *When a frame is a movie frame.* The movie covers at least half of the shown 480 x 272 under
   the rule for its route into the GE:
@@ -153,7 +153,7 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   GPU's image is not seen, which the target rule covers with its write order and the texture rule by
   never matching a texture served from a target), when a later picture is written over it, when its
   decoder is deleted or released, when eight newer pictures were noted (counted as dropped), and
-  when the upscaler is off.
+  when tracking is off.
 
   *Settled forms.* Each form a picture can reach the screen in is decided one way. When a form cannot
   be told from ordinary graphics by what is read above, it stays a GE frame: a miss leaves today's
@@ -1188,7 +1188,7 @@ What each mode may change (#6091):
 | --- | --- | --- | --- |
 | The resolution the game is drawn at | Always 1x, 480x272 | 1x to 4x | 1x to 4x |
 | How the finished picture reaches the window: Scaling, VSync, Game fullscreen, Frame pacing | The player's choice | The player's choice, or the preset's | As Enhanced |
-| Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit colour, Supersampling, Sharper enlarging, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions (on a launch line written by hand) | No | Each can be on | As Enhanced |
+| Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit colour, Supersampling, Sharper enlarging, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions | No | Each can be on | As Enhanced |
 | Parts the game itself can notice (the list below) | No | Each can be on | As Enhanced, and this game's own |
 | The game's own program and files | No | No | Its 60 FPS game logic, Wider culling and patched files, from its package |
 | Cheats | Allowed, but the run isn't called Authentic | Allowed | Allowed |
@@ -1242,8 +1242,8 @@ guard), `;peak=limit` for an Enhanced or Ace
 launch with the Unclipped sound part on, `;glyphs=on` for an Enhanced or Ace launch with the Sharp game text part on
 (section 11.3.5), `;texpack=on` for an Enhanced or Ace
 launch with the Texture pack part on for a title that has a pack, and `;texscale=<factor>` and `;smart2d=on` for an
-Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on. No launcher writes
-`files` or `captions` yet: a line that carries one is written by hand. A line writes
+Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on. The Movie captions switch
+adds `;captions=on` in either tier. No launcher writes `files` yet: a line that carries it is written by hand. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
 `texscale`, `smart2d`, `files` and then `captions` after `shadow`, `lines` just before `cull`, and `cull` last, so a line with
 them off is the line without them, byte for byte. No environment variable switches a part the line carries:
@@ -3612,10 +3612,11 @@ translated, or subtitles for one that has none. The idea was reported from Lord 
 (GPL-3.0-or-later), which writes captions into the decoded picture; this is the project's own implementation, and it
 draws at presentation. The project ships no caption text.
 
-- **Key and off switch.** `captions=on` or `captions=off` on the launch line (section 10.1), an optional key in an
-  Enhanced or an Ace line: a line without it is off, and any other value refuses the line. `SR_MOVIE_CAPTIONS` names
-  the file and is read only with `captions=on`. No launcher writes the key yet: a line that carries it is written by
-  hand. **Status: Experimental.**
+- **Movie captions (Experimental)** is off by default. Put `captions.txt` in your user data folder.
+  Turn it on under Settings > Enhanced > On-screen or on a game's Enhanced options page.
+  Enhanced and Ace use the same file. Authentic shows no captions. The launcher passes the path in
+  `SR_MOVIE_CAPTIONS` only with `captions=on` and clears it otherwise. On a hand-written launch line
+  the key accepts `on` or `off` and defaults to off.
 - **The file** is UTF-8 text of at most 1 MiB. Its first line is `nakagawa-captions 1`; a line that begins with `#`
   and an empty line say nothing.
 
@@ -3637,20 +3638,24 @@ draws at presentation. The project ships no caption text.
   ([`src/rt/gpu_sdl3vk/ace_ui.h`](../src/rt/gpu_sdl3vk/ace_ui.h)), over the swapchain image. An open keyboard or
   system dialog takes its place, and the render notice stays under it. With the touch pad shown, the chip stands
   at the free place nearest to that, beside the pad's zones. A long line wraps, up to six lines in all.
-- **When.** The decoders count the pictures they deliver, through `scePsmfPlayer`, `sceMpegAvcDecode` and the YCbCr
-  calls. A cue shows from the delivery of its first picture to the delivery of the first picture after its last, so it
-  can lead the picture on the screen by the frames the game holds back. It also goes when the movie's decoder is
-  closed or starts again, and two seconds after the last delivered picture, so a paused movie loses its caption until
-  it goes on.
+- **When.** Each decoded picture carries its cue through buffering, pause and resume. The first and last
+  pictures both count. The cue stays with a paused picture until the picture changes or the decoder closes
+  or restarts. Smooth motion keeps the earlier cue on an in-between frame.
+- **Matching.** Captions turn on the eight picture notes described under Movie frames the GE presents,
+  even without upscaling. The GE uses the same texture and target rules. CPU presentation checks the
+  displayed buffer for a noted picture or an exact copy. These checks read guest rows without preparing
+  or writing them. A copy that matches different cues gets none. An unrecognised picture gets none.
+  YCbCr buffers keep the cue with a hash of the decoded planes for conversion to 8888.
 - **What never changes.** The decoded picture, guest memory, the guest's frame, captures and recordings, and every
   guest-visible result: a run with captions differs from the same run without them on the swapchain image alone.
-- **Evidence.** The flight recorder's media class records each cue as it starts (kind 37: the cue's number in the
+- **Evidence.** The flight recorder's media class records each cue at decode (kind 37: the cue's number in the
   file, the picture and the decoder), never its words.
 - **Limits.** Words are drawn with the fonts of the in-game UI, so a character they lack has no picture. A game that runs its own PSMF player module and never gives `sceMpeg` the movie's header has no digest
   to match, so it gets no captions. A movie that loops without its decoder being flushed keeps counting, so its
   captions show the first time only. The captions need the Vulkan presenter; the GDI window shows none and says so.
 - **Tests.** `ace-selftest` checks the file format, each refusal and that a cue shows for its pictures alone.
-  `psmf-media-selftest` plays its synthetic movie with and without captions and compares guest memory.
+  `psmf-media-selftest` buffers, pauses, resumes and restarts its synthetic movie and compares guest memory
+  with and without captions. The GPU coherence tests check the cue on a texture and a target.
   `ace-ui-selftest` lays the chip out at every window size and checks that no pixel outside it changes.
 
 ### 10.29. Smooth Lines (`lines=smooth`)

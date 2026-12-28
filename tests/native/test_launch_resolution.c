@@ -378,6 +378,7 @@ static int write_launch_environment_probe(void) {
     const char *scale_not_kept = getenv("SR_RENDER_SCALE_NOT_KEPT");
     const char *confirm_button = getenv("SR_CONFIRM_BUTTON");
     const char *ace = getenv("SR_ACE");
+    const char *captions = getenv("SR_MOVIE_CAPTIONS");
     const char *ace_load_auto = getenv("SR_ACE_LOAD_AUTO");
     const char *ff_speed = getenv("SR_FAST_FORWARD_SPEED");
     const char *ace_report = getenv("SR_ACE_REPORT");
@@ -434,6 +435,7 @@ static int write_launch_environment_probe(void) {
                      "SR_RENDER_SCALE_NOT_KEPT=%s\n"
                      "SR_CONFIRM_BUTTON=%s\n"
                      "SR_ACE=%s\n"
+                     "SR_MOVIE_CAPTIONS=%s\n"
                      "SR_ACE_LOAD_AUTO=%s\n"
                      "SR_FAST_FORWARD_SPEED=%s\n"
                      "SR_ACE_REPORT=%s\n"
@@ -486,6 +488,7 @@ static int write_launch_environment_probe(void) {
                      scale_not_kept ? scale_not_kept : "<unset>",
                      confirm_button ? confirm_button : "<unset>",
                      ace ? ace : "<unset>",
+                     captions ? captions : "<unset>",
                      ace_load_auto ? ace_load_auto : "<unset>",
                      ff_speed ? ff_speed : "<unset>",
                      ace_report ? ace_report : "<unset>",
@@ -781,6 +784,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     char *old_ace = capture_environment_value("SR_ACE", &had_ace);
     set_environment_value("SR_ACE", "v1;af=16;text=on;readout=on;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off");
     bool had_ace_load_auto;
+    bool had_captions;
+    char *old_captions = capture_environment_value("SR_MOVIE_CAPTIONS", &had_captions);
+    set_environment_value("SR_MOVIE_CAPTIONS", "parent.txt");
     char *old_ace_load_auto = capture_environment_value("SR_ACE_LOAD_AUTO", &had_ace_load_auto);
     set_environment_value("SR_ACE_LOAD_AUTO", "1");
     bool had_ace_report;
@@ -1088,6 +1094,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "poisoned-parent-choices") == NULL);
     assert(strcmp(session.config.ace_spec, "off") == 0);   /* prepare_session's default */
     assert(strstr(observed, "SR_ACE=off\n") != NULL);
+    assert(strstr(observed, "SR_MOVIE_CAPTIONS=\n"));
     assert(strstr(observed, "SR_ACE_REPORT=\n") != NULL);   /* the parent's path is masked */
     assert(strstr(observed, "poisoned-parent-report") == NULL);
     assert(strstr(observed, "SR_TEX_REPLACE=\n") != NULL);  /* and the parent's pack */
@@ -1737,6 +1744,13 @@ static void test_no_iso_child_environment(const char *test_executable,
             snprintf(expected, sizeof(expected), "SR_ACE=v1;tier=%s;%s;texscale=4;smart2d=on\n", tiers[i], rest);
             assert(strstr(observed, expected) != NULL);
             assert(strstr(observed, "SR_ACE_LOAD_AUTO=1\n") != NULL);
+            assert(strstr(observed, "SR_MOVIE_CAPTIONS=\n"));
+            snprintf(session.config.ace_spec, sizeof(session.config.ace_spec),
+                     "v1;tier=%s;%s;captions=on", tiers[i], rest);
+            run_probe(&session, report_path, observed, sizeof(observed));
+            char path[NK_MAX_PATH + 64];
+            snprintf(path, sizeof(path), "SR_MOVIE_CAPTIONS=%s%ccaptions.txt\n", per_user_root, sep);
+            assert(strstr(observed, path));
         }
         set_environment_value("SR_ACE_LOAD_AUTO", "1");
         static const char *const loads[] = { "fast", "off", "auto;load=off", "automatic" };
@@ -2279,6 +2293,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_ace);
     restore_environment_value("SR_ACE_LOAD_AUTO", old_ace_load_auto, had_ace_load_auto);
     free(old_ace_load_auto);
+    restore_environment_value("SR_MOVIE_CAPTIONS", old_captions, had_captions);
+    free(old_captions);
     restore_environment_value("SR_TEX_REPLACE", old_texpack, had_texpack);
     free(old_texpack);
     restore_environment_value("SR_TEX_DUMP", old_texdump, had_texdump);

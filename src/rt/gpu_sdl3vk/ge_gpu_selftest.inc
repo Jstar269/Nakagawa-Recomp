@@ -26230,12 +26230,17 @@ static int coherence_run_movie_texture(void) {
 
     /* The decoder writes frame 1 and notes it; the GE draws it with subtitles over it. */
     mvc_write_picture(MVC_PIC, 512u, 480u, 272u, 1u);
-    sr_movie_note_picture(MVC_OWNER, MVC_PIC, 512u, 3u, 480u, 272u);
+    sr_movie_note_strip(MVC_OWNER, MVC_PIC, 512u, 3u, 480u, 272u, NULL, 17u);
     ok = ok && mvc_tex_frame(480.0f, 272.0f, 1, 0) && mvc_present(cell, "drawn with subtitles", SDL3VK_FRAME_MOVIE);
+    ok = ok && g_ace_frame_caption == 17u;
     ok = ok && mvc_guest_frame(frame_on);
+    /* The decoder has moved on, but the displayed target still holds the first picture. */
+    sr_movie_note_strip(MVC_OWNER, MVC_PIC, 512u, 3u, 480u, 272u, NULL, 18u);
     ok = ok && mvc_present(cell, "presented again, nothing drawn", SDL3VK_FRAME_MOVIE);
+    ok = ok && g_ace_frame_caption == 17u;
     /* The next frame: the same picture, drawn over whole by a later draw (a menu over the movie). */
     ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 1) && mvc_present(cell, "hidden by a later draw", SDL3VK_FRAME_GE);
+    ok = ok && !g_ace_frame_caption;
     /* Less than half of the shown picture: a thumbnail. */
     ok = ok && mvc_tex_frame(200.0f, 136.0f, 0, 0) && mvc_present(cell, "a thumbnail", SDL3VK_FRAME_GE);
     /* Frame 2 decoded into the same buffer: a new note, a new upload. */
@@ -26344,7 +26349,7 @@ static int coherence_run_movie_texture(void) {
 static void mvc_note_rows(uint32_t owner, uint32_t addr, uint32_t width, uint32_t height, uint32_t first) {
     enum { MVC_LUMA = MVC_PIC + 0x200000u };   /* a key: nothing reads it */
     const SrMovieRows rows = { MVC_LUMA + first * 8u, MVC_LUMA + (first + height) * 8u, FB_H };
-    sr_movie_note_strip(owner, addr, 512u, 3u, width, height, &rows);
+    sr_movie_note_strip(owner, addr, 512u, 3u, width, height, &rows, 0u);
 }
 
 /* A decoded picture converted in 17 strips of 16 rows, top to bottom: strips `first` to `end` - 1,
@@ -26544,8 +26549,9 @@ static int coherence_run_movie_target(void) {
     ok = ok && mvc_target_frame() && mvc_present(cell, "a GE frame", SDL3VK_FRAME_GE);
     /* The decoder writes a picture into the displayed buffer and notes it. */
     mvc_write_picture(MVC_BASE, 512u, 480u, 272u, 1u);
-    sr_movie_note_picture(MVC_OWNER, MVC_BASE, 512u, 3u, 480u, 272u);
+    sr_movie_note_strip(MVC_OWNER, MVC_BASE, 512u, 3u, 480u, 272u, NULL, 19u);
     ok = ok && mvc_present(cell, "decoded into the target", SDL3VK_FRAME_MOVIE);
+    ok = ok && g_ace_frame_caption == 19u;
     ok = ok && mvc_guest_frame(frame_on);
     ok = ok && mvc_present(cell, "presented again", SDL3VK_FRAME_MOVIE);
     /* A GE write after it, however small: a prompt over the movie. */

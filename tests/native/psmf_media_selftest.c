@@ -5243,6 +5243,11 @@ static void test_movie_provenance_psmf_player(void) {
 /* Movie captions (contract section 10.28) on the same output: with a file that names this movie by
  * its header's digest the first picture shows its words, and guest memory holds byte for byte what
  * it holds without the file. Deleting the player takes the words away. */
+static int caption_at(uint32_t addr, const char *want) {
+    const char *words = ace_captions_words(sr_movie_frame_caption(addr, 64u, 3u));
+    return want ? words && strcmp(words, want) == 0 : !words;
+}
+
 static void test_movie_captions_psmf_player(void) {
     if (!sr_h264_backend_available()) {
         media_skip("PSMF movie captions need an H.264 backend\n");
@@ -5258,7 +5263,7 @@ static void test_movie_captions_psmf_player(void) {
     char hex[65], file[256], why[128];
     sr_vfpu_sha256(image, 2048u, digest);
     for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
-    const int length = snprintf(file, sizeof(file), "nakagawa-captions 1\nmovie %s\n0 0 Synthetic words\n", hex);
+    const int length = snprintf(file, sizeof(file), "nakagawa-captions 1\nmovie %s\n0 0 Synthetic words\n1 2 Next\n", hex);
     av_latch_mpeglog();
     s_player_image = image;
     s_player_image_size = size;
@@ -5266,23 +5271,42 @@ static void test_movie_captions_psmf_player(void) {
         lc_prepare_guest();
         CHECK(ace_captions_load(pass ? file : NULL, (size_t)length, why, sizeof(why)) == pass,
               "movie-captions: the synthetic file loads");
+        sr_movie_set_tracking(ace_captions_on());
         vram_fill_sentinel();
         MEM_W32(AV_VIDEO + 0, 64u);
         MEM_W32(AV_VIDEO + 4, k_vram_dests[0].base);
         CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 &&
                   lc_play_first_picture(AV_PLAYER) && vram_changed_bytes() == 64u * 64u * 4u,
               "movie-captions: the first picture plays");
-        const char *words = ace_captions_words(1u);
-        CHECK(pass ? words && strcmp(words, "Synthetic words") == 0 : !words,
+        const uint32_t first = k_vram_dests[0].base;
+        CHECK(caption_at(first, pass ? "Synthetic words" : NULL),
               "movie-captions: the first picture shows its words, and only with the file");
+        /* #3401. Pause behaviour from pspautotests playmode.expected, as in
+         * test_paused_player_holds_its_picture. Captions are host presentation only. */
+        uint32_t pts;
+        const char *next = pass ? "Next" : NULL;
+        CHECK(pause_step(GUEST_BUF, 64u, &pts) && pts == av_video_pts(1) &&
+                  caption_at(first, pass ? "Synthetic words" : NULL) && caption_at(GUEST_BUF, next),
+              "movie-captions: decoding ahead leaves the displayed picture alone");
+        CHECK(guest_mpeg_import(AV_NID_CHANGE_PLAY_MODE, AV_PLAYER, 3u, 1u, 0, 0) == 0 &&
+                  pause_step(PAUSE_BUF_B, 64u, &pts) && pts == av_video_pts(1) && caption_at(PAUSE_BUF_B, next),
+              "movie-captions: a paused picture keeps its cue in another buffer");
+        CHECK(guest_mpeg_import(AV_NID_CHANGE_PLAY_MODE, AV_PLAYER, 0u, 1u, 0, 0, 0) == 0 &&
+                  pause_step(GUEST_BUF, 64u, &pts) && pts == av_video_pts(2) && caption_at(GUEST_BUF, next) &&
+                  pause_step(first, 64u, &pts) && pts == av_video_pts(3) && caption_at(first, NULL) &&
+                  caption_at(GUEST_BUF, next), "movie-captions: resume ends the cue on picture 3 only");
+        CHECK(guest_mpeg_import(AV_NID_RELEASE, AV_PLAYER, 0, 0, 0, 0) == 0 &&
+                  lc_play_first_picture(AV_PLAYER) && caption_at(first, pass ? "Synthetic words" : NULL) &&
+                  caption_at(GUEST_BUF, NULL), "movie-captions: restart forgets old buffers");
         /* The whole fixture arena, VRAM and RAM, as the first pass left it. */
         if (pass) same = memcmp(plain, g_mem - GUEST_VRAM_PREFIX_BYTES, arena_bytes) == 0;
         else memcpy(plain, g_mem - GUEST_VRAM_PREFIX_BYTES, arena_bytes);
-        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0 && !ace_captions_words(1u),
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0 && caption_at(first, NULL),
               "movie-captions: a deleted player shows nothing");
     }
     free(plain);
     CHECK(same, "movie-captions: guest memory is the same with and without captions");
+    sr_movie_set_tracking(0);
     (void)ace_captions_load(NULL, 0u, NULL, 0u);
     s_player_image = NULL;
     s_player_image_size = 0;
@@ -5315,6 +5339,11 @@ static void test_movie_provenance_mpeg_csc(void) {
     CHECK(mpeg_create(MC_DESC, MC_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "movie-csc: the context is created");
     Mpeg *ctx = mpeg_find(MC_DESC);
     if (!ctx) { CHECK(0, "movie-csc: the context is found"); sr_movie_set_tracking(0); return; }
+    static const char track[] = "nakagawa-captions 1\nmovie "
+        "0000000000000000000000000000000000000000000000000000000000000000\n0 0 First\n";
+    const uint8_t digest[32] = {0};
+    CHECK(ace_captions_load(track, sizeof(track) - 1u, NULL, 0), "movie-csc: the track loads");
+    ace_captions_movie(MC_DESC, digest);
     ctx->streamWidth = width;
     ctx->streamHeight = height;
     ctx->h264 = sr_h264_create();
@@ -5336,6 +5365,8 @@ static void test_movie_provenance_mpeg_csc(void) {
     MEM_W32(MC_INIT, 0u);
     CHECK(guest_mpeg_import(0xf0eb1125u, MC_DESC, MC_AU, MC_PTR, MC_INIT, 0u) == 0 && MEM_R32(MC_INIT) == 1u,
           "movie-csc: a picture decodes");
+    /* Advance the decoder's cue before converting the buffered planes (#3401). */
+    sr_movie_caption_picture(MC_DESC);
     MEM_W32(MC_RANGE, 0u); MEM_W32(MC_RANGE + 4u, 0u);
     MEM_W32(MC_RANGE + 8u, width); MEM_W32(MC_RANGE + 12u, height);
     const uint64_t clock = sr_movie_clock();
@@ -5345,6 +5376,9 @@ static void test_movie_provenance_mpeg_csc(void) {
     CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.width == width &&
               pic.height == height && pic.owner == MC_DESC && pic.seq > clock,
           "movie-csc: the 8888 picture is noted at the destination with the context's handle");
+    const char *words = ace_captions_words(sr_movie_frame_caption(MC_DEST, 128u, 3u));
+    CHECK(words && !strcmp(words, "First"), "movie-csc: the buffered picture keeps its own cue");
+    (void)ace_captions_load(NULL, 0u, NULL, 0u);
     MEM_W32(MC_DEST + (10u * 128u + 20u) * 4u, MEM_R32(MC_DEST + (10u * 128u + 20u) * 4u) ^ 1u);
     CHECK(!sr_movie_find_pixel(MC_DEST, 128u, 3u, NULL, NULL, NULL),
           "movie-csc: a picture with one pixel overwritten is no longer a movie frame");

@@ -707,6 +707,7 @@ static void selftest_frame_keep(void);
 /* Software keys are part of a real picture. The next upload reuses its
  * map, so keep a copy with the frame that smooth motion holds. */
 static const OskHitMap *s_ace_held_keyboard, *s_ace_recorded_keyboard;
+static uint64_t s_ace_held_caption, s_ace_recorded_caption;
 /* A measurement is read at the first show pass after its submission was seen finished. That pass
  * waited for its own frame slot, so fewer than SDL3VK_PRESENT_FRAMES later submissions can still
  * be in flight then, and fewer in-betweens than the ring keeps were measured over its record. */
@@ -743,6 +744,7 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
         ace_smooth_size(s_ace_smooth, w, h);
         s_ace_present_kind = ACE_PRESENT_HELD;
         *keyboard = s_ace_held_keyboard;
+        g_ace_frame_caption = s_ace_held_caption;
         return (void *)held;
     }
     /* What the GPU GE published for this image (its HUD boxes and depth), taken on every real
@@ -764,6 +766,7 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
     VkImage between = VK_NULL_HANDLE;
     if (show != ACE_SHOW_REAL) {
         s_ace_recorded_keyboard = *keyboard;
+        s_ace_recorded_caption = g_ace_frame_caption;
         s_ace_show_pending = ACE_SHOW_KEEP;
         between = ace_smooth_record_aux(s_ace_smooth, vk_cmd, (VkImage)src, *w, *h,
                                         show == ACE_SHOW_BETWEEN && !s_ace_held_keyboard, aux);
@@ -788,9 +791,11 @@ static void *gui_ace_show_pass(void *cmd, void *src, int *w, int *h, const OskHi
         s_ace_show_pending = ACE_SHOW_OWED;
         s_ace_present_kind = ACE_PRESENT_HELD;
         *keyboard = s_ace_held_keyboard;
+        g_ace_frame_caption = s_ace_held_caption;
         return (void *)owed;
     }
     if (!between) return NULL;
+    g_ace_frame_caption = s_ace_held_caption;
     s_ace_show_pending = ACE_SHOW_BETWEEN;
     s_ace_between_serial = ace_smooth_between_serial(s_ace_smooth);
     s_ace_present_kind = ACE_PRESENT_BETWEEN;
@@ -825,6 +830,7 @@ static void gui_ace_show_done(int result, uint64_t submission) {
         static OskHitMap kept;
         if (s_ace_recorded_keyboard) kept = *s_ace_recorded_keyboard;
         s_ace_held_keyboard = s_ace_recorded_keyboard ? &kept : NULL;
+        s_ace_held_caption = s_ace_recorded_caption;
     }
     s_ace_recorded_keyboard = NULL;
     if (shown == ACE_SHOW_OWED) {
@@ -834,6 +840,7 @@ static void gui_ace_show_done(int result, uint64_t submission) {
             ace_smooth_unrecord(s_ace_smooth);
             ace_smooth_owed_failed();
         } else {
+            if (submission) s_ace_held_caption = s_ace_recorded_caption;
             ace_smooth_held_missed(0);
         }
     } else if (shown == ACE_SHOW_BETWEEN && result == 1) {
@@ -2550,7 +2557,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         }
     }
     /* The user's movie captions (contract 10.28): words over the frame, never in it. */
-    f.caption = ace_captions_words(now);
+    f.caption = ace_captions_words(g_ace_frame_caption);
     if (s_ace_keyboard_now && p->keyboard_hits) {
         f.keyboard = sr_osk_overlay_view();
         f.keyboard_hits = p->keyboard_hits;
@@ -2860,6 +2867,7 @@ static void gui_ace_smooth_init(void) {
     }
     ace_motion_queue_reset(&s_ace_motion_queue);
     s_ace_held_keyboard = NULL;
+    s_ace_held_caption = 0;
     sdl3vk_set_show_pass(gui_ace_show_pass);
     sdl3vk_set_show_done(gui_ace_show_done);
     /* The HUD mask and depth: on with smooth motion; SR_ACE_SMOOTH_HUD=0 and SR_ACE_SMOOTH_DEPTH=0
@@ -3112,8 +3120,6 @@ static void gui_upscale_init(void) {
     }
     if (s_movie_mode != MOVIE_UPSCALE_OFF && !gui_movie_make(&s_movie, "the window"))
         s_movie_mode = MOVIE_UPSCALE_OFF;
-    /* The media HLE notes the pictures it decodes only while a movie upscaler can use them. */
-    sr_movie_set_tracking(s_movie_mode != MOVIE_UPSCALE_OFF);
     if (!s_fsr1 && s_movie_mode == MOVIE_UPSCALE_OFF) return;
     sdl3vk_set_upscale_pass(gui_upscale_pass);
     /* A recording (SR_VIDEOREC_DIR) is enlarged the same way, at its own size (#2138). */
@@ -3430,9 +3436,8 @@ void gui_init(const char *title) {
                         if (!gpu_ge_started)
                             fprintf(stderr, "gui_init: GPU GE init failed; software GE active\n");
                     }
-                    /* #2111: only the Vulkan GE reads movie notes; the software GE presents from the
-                     * CPU, which the movie upscaler takes without them. */
-                    if (!gpu_ge_started) sr_movie_set_tracking(0);
+                    /* Captions need the picture on both paths, even without upscaling. */
+                    sr_movie_set_tracking(ace_captions_on() || (gpu_ge_started && s_movie_mode != MOVIE_UPSCALE_OFF));
                     gui_report_render_path(true, true, gpu_ge_asked, gpu_ge_started,
                                            sdl3vk_uses_cpu(),
                                            sdl3vk_missing_features(gpu_ge_asked,
@@ -4117,6 +4122,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
          * frame capture receive, and guest VRAM is untouched. */
 #ifndef SR_GUI_PRESENT_SELFTEST
         static OskHitMap keyboard;
+        g_ace_frame_caption = sr_movie_frame_caption(fbaddr, stride, (uint32_t)fmt);
         const int painted = osk_cpu && sr_osk_overlay_active();
         if (painted)
             osk_overlay_paint_with_hits(sr_osk_overlay_view(), s_px, PSP_W, PSP_H, &keyboard);
@@ -5705,7 +5711,8 @@ static int gui_graphics_make(void) {
         fprintf(stderr, "GRAPHICS_RESTART: the GE's renderer could not be made again\n");
         return 0;
     }
-    if (!s_gpu_ge_up) sr_movie_set_tracking(0);   /* as gui_init: only the Vulkan GE reads the notes */
+    /* As gui_init: captions need the picture on both paths, the upscaler only on the Vulkan GE's. */
+    sr_movie_set_tracking(ace_captions_on() || (s_gpu_ge_up && s_movie_mode != MOVIE_UPSCALE_OFF));
     return 1;
 }
 
@@ -7863,11 +7870,13 @@ int ace_smooth_motion(const AceBetween *s, uint64_t serial, AceSmoothMotion *out
 static void busy_run_shown(BusyRun *r, VkImage image, const OskHitMap *keyboard) {
     const int name = (int)(uintptr_t)image;
     if (name >= BUSY_IMG_BETWEEN) {
+        assert(g_ace_frame_caption == (uint64_t)(BUSY_IMG_FRAME + s_stub_smooth.older));
         assert(!keyboard);
         r->between[name - BUSY_IMG_BETWEEN]++;
         return;
     }
     const int frame = name - BUSY_IMG_FRAME;
+    assert(g_ace_frame_caption == (uintptr_t)image);
     if (frame < r->last_real) r->order_ok = 0;
     r->last_real = frame;
     if (!r->real[frame]) r->real_at[frame] = r->vcount;
@@ -7902,6 +7911,7 @@ static int busy_present(VkImage src) {
         upload.cell[10][3] = 1;
         keyboard = &upload;
     }
+    g_ace_frame_caption = (uintptr_t)src;   /* distinct tag for each real picture */
     VkImage alt = (VkImage)gui_ace_show_pass((void *)&s_stub_held, (void *)src, &w, &h, &keyboard);
     VkImage shown = alt ? alt : src;
     uint64_t submission = 0;
@@ -9891,6 +9901,10 @@ const char *sdl3vk_logic_notice_text(char *buf, size_t cap, unsigned rate) {
 bool nk_platform_high_contrast(void) { return true; }
 bool nk_platform_prefers_reduced_motion(void) { return s_pt.reduce_motion; }
 bool nk_overlay_system_choice(const char *choice, bool system) { (void)choice; return system; }
+bool nk_overlay_confirm_east(void) {
+    const char *button = getenv("SR_CONFIRM_BUTTON");
+    return button && !strcmp(button, "east");
+}
 int ace_ui_frame_wants(const AceUiFrame *frame) {
     return frame && (frame->dialog != NULL || frame->save_list != NULL ||
                      frame->host_notice != NULL || frame->cheats_marker != NULL ||

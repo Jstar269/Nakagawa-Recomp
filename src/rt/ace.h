@@ -296,9 +296,6 @@ void ace_set_cull_untracked(unsigned long n);
 #define ACE_CAPTIONS_CUES_MAX 8192u
 #define ACE_CAPTION_WORDS_MAX 240u        /* bytes of one cue's words */
 #define ACE_CAPTION_LINES_MAX 3u
-/* A caption goes this long after the last decoded picture, so a movie the game dropped without a
- * word leaves none behind. */
-#define ACE_CAPTION_STALE_NS 2000000000ull
 
 /* Reads a caption file's text. Returns 1, or 0 with nothing loaded and the line and the reason in
  * `why` (never the file's words). A later call replaces the file; NULL drops it. */
@@ -316,8 +313,11 @@ uint32_t ace_captions_picture(uint32_t owner, uint32_t *picture);
 /* `owner` is gone, or plays its movie again from the start (the next picture is number 0). */
 void ace_captions_forget(uint32_t owner);
 void ace_captions_rewind(uint32_t owner);
-/* The words to show at now_ns, or NULL. They stay valid until the next load. */
-const char *ace_captions_words(uint64_t now_ns);
+/* Save this tag with the decoded picture. A pause repeats it. A rewind invalidates it. */
+uint64_t ace_captions_current(uint32_t owner);
+/* The CPU or GE presenter sets the tag for this frame before the UI pass. */
+extern uint64_t g_ace_frame_caption;
+const char *ace_captions_words(uint64_t caption);
 
 /* ---- soft shadows: the package's declaration (contract sections 10.23 and 11.3.13) ----------- */
 

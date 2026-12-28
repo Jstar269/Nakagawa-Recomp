@@ -1214,7 +1214,7 @@ PICTURE contains TEXTURE FILTERING; WIDESCREEN; SHARPER ENLARGING; TEXTURE PACK;
 SMOOTH FAR TEXTURES; TEXTURE SCALING; SMART 2D FILTER; 32-BIT DEPTH; CRISP SYSTEM TEXT; HDR OUTPUT.
 MOTION contains SMOOTH MOTION, LOW LATENCY and the existing global FRAME PACING control.
 SOUND contains CLEAN PITCHED SOUND and UNCLIPPED SOUND. CONTROLS contains
-STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT and GAME BADGE. ADVANCED contains FINER PATCHES, WIDER CULLING,
+STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT, GAME BADGE and MOVIE CAPTIONS. ADVANCED contains FINER PATCHES, WIDER CULLING,
 LOADING SPEED, LATE PAD SAMPLING, SOFT SHADOWS, FAST FORWARD SPEED (2X, 3X, 4X, 5X, 6X and 8X; 3X in a new file, so
 it has no Off) and SMOOTH LINES. Loading speed offers Automatic, Short waits (Ace) and Off.
 Automatic works in Enhanced or Ace without an Ace package. Older game packages need rebuilding to use Automatic.
@@ -1226,7 +1226,7 @@ one reads None. Only one folder picker opens at a time. The folder goes to the g
 a page change, unless the game left the library. Leaving the page discards a late .zip choice.
 While a .zip is added its row shows the progress, and its button is CANCEL, on every game's page.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
-option (LOADING SPEED and TEXTURE PACK, #5067; SHARP GAME TEXT, SHARPER MOVIES, LOW LATENCY and HDR OUTPUT) carries an
+option (LOADING SPEED and TEXTURE PACK, #5067; SHARP GAME TEXT, SHARPER MOVIES, MOVIE CAPTIONS, LOW LATENCY and HDR OUTPUT) carries an
 EXPERIMENTAL tag the same way, and the panel repeats it. A library row with just On and Off uses the shared switch. A game
 also offers Library, so it keeps the value boxes.
 Other choices, including FSR 1 and Off, keep their 34 px boxes. The current choice uses the accent with

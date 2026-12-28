@@ -1945,6 +1945,9 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"movie", "Sharper movies",
      "Uses Anime4K or FSR 1 to make movies sharper.",
      3, k_part_movie_values, k_part_movie_labels, k_part_movie_words, NK_MOVIE_UPSCALE_OFF, false},
+    {"captions", "Movie captions",
+     "Shows captions from captions.txt in your data folder.",
+     2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -1955,7 +1958,7 @@ const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
    Experimental part is added here, not named in its row's name or sentence. */
 bool player_enhanced_part_experimental(int part) {
     return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
-           part == PLAYER_PART_GLYPHS || part == PLAYER_PART_MOVIE ||
+           part == PLAYER_PART_GLYPHS || part == PLAYER_PART_MOVIE || part == PLAYER_PART_CAPTIONS ||
            part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR;
 }
 
@@ -2692,6 +2695,8 @@ static void play_settings_write(FILE *f, const PlayerSettings *settings) {
     fprintf(f, "  \"enhanced\": {\"default\": \"%s\"",
             settings->enhanced.library == PLAYER_PLAY_ENHANCED ? "enhanced" : "authentic");
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+        /* Keep existing settings files unchanged until the library opts in. */
+        if (p == PLAYER_PART_CAPTIONS && !settings->enhanced.part[p]) continue;
         fprintf(f, ", \"%s\": \"%s\"", k_enhanced_parts[p].key,
                 enhanced_part_word(p, settings->enhanced.part[p]));
     }
@@ -3855,7 +3860,8 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
-    X(WIDE_SHAPE, -1) X(LATENCY, -1) X(HDR, -1) X(FF_SPEED, -1) X(LINES, -1) X(GLYPHS, -1) X(MOVIE, -1)
+    X(WIDE_SHAPE, -1) X(LATENCY, -1) X(HDR, -1) X(FF_SPEED, -1) X(LINES, -1) X(GLYPHS, -1) X(MOVIE, -1) \
+    X(CAPTIONS, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -5549,7 +5555,7 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
         if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_MOVIE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
-            p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_GLYPHS || p == PLAYER_PART_LINES || p == PLAYER_PART_CULL) continue;
+            p == PLAYER_PART_CAPTIONS || p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_GLYPHS || p == PLAYER_PART_LINES || p == PLAYER_PART_CULL) continue;
         /* Low latency and HDR output travel as SR_LOW_LATENCY and SR_HDR, as the upscaler does. */
         if (p == PLAYER_PART_LATENCY || p == PLAYER_PART_HDR) continue;
         /* The fast-forward speed travels as SR_FAST_FORWARD_SPEED (player_play_fast_forward_speed). */
@@ -5634,6 +5640,9 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
     }
     if (play->part[PLAYER_PART_SMART2D] == 1) {
         if (!launch_line_append_on(out, cap, &used, PLAYER_PART_SMART2D)) return false;
+    }
+    if (play->part[PLAYER_PART_CAPTIONS] == 1) {
+        if (!launch_line_append_on(out, cap, &used, PLAYER_PART_CAPTIONS)) return false;
     }
     /* Picture shape for Widescreen Fill (#4966, contract 10.8): carried only when Widescreen is on
        and a fixed shape is chosen, so Adaptive and Widescreen off keep the line byte-identical. */

@@ -11032,7 +11032,7 @@ class NativePlayerUiTests(unittest.TestCase):
         ("Motion", (5, 23)),
         ("Sound", (6, 18)),
         ("Controls", (10,)),
-        ("On-screen", (2, 3)),
+        ("On-screen", (2, 3, 29)),
         ("Advanced", (7, 8, 11, 16, 17, 25, 26)),
     )
     ENHANCED_TABS = ("enhanced_picture", "enhanced_motion", "enhanced_sound",
@@ -11040,7 +11040,7 @@ class NativePlayerUiTests(unittest.TestCase):
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
                            "pad", "shadow", "peak", "texscale", "smart2d", "depth",
-                           "wideshape", "latency", "hdr", "ffspeed", "lines", "glyphs", "movie")
+                           "wideshape", "latency", "hdr", "ffspeed", "lines", "glyphs", "movie", "captions")
     ENHANCED_HIDDEN_PARTS = (22,)
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
@@ -11134,7 +11134,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "Motion:smooth,latency",
                 "Sound:sas,peak",
                 "Controls:stick",
-                "On-screen:readout,notice",
+                "On-screen:readout,notice,captions",
                 "Advanced:tess,cull,load,pad,shadow,ffspeed,lines",
             ],
             "every part is under the tab that names it on the strip, in the order shown",

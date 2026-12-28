@@ -38246,12 +38246,11 @@ static void test_play_mode_settings(void) {
         assert(info->ace_only == (strncmp(info->sentence, "Ace only", 8) == 0));
         /* #5067 (owner decision): an Experimental part says so by the tag beside its row's name
            (player_enhanced_part_experimental), not in its name or at the start of its sentence.
-           Loading speed, the library's Texture pack switch, Sharp game text, Sharper movies, Low
-           latency and HDR output are the Experimental parts; the screen test's fixture tags the
-           same six. */
+           The screen test's fixture tags the same Experimental parts. */
         assert(player_enhanced_part_experimental(p) ==
                (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK || p == PLAYER_PART_GLYPHS ||
-                p == PLAYER_PART_MOVIE || p == PLAYER_PART_LATENCY || p == PLAYER_PART_HDR));
+                p == PLAYER_PART_MOVIE || p == PLAYER_PART_CAPTIONS || p == PLAYER_PART_LATENCY ||
+                p == PLAYER_PART_HDR));
         assert(strstr(info->name, "Experimental") == NULL &&
                strncmp(info->sentence, "Experimental", 12) != 0);
     }
@@ -39325,13 +39324,14 @@ static void test_play_mode_lines_settings(void) {
            strstr(info->sentence, "Save pictures show it too.") != NULL);
     player_app_settings_init_default(&app->settings);
     assert(app->settings.enhanced.part[PLAYER_PART_LINES] == 0);
+    assert(app->settings.enhanced.part[PLAYER_PART_CAPTIONS] == 0);
     for (int preset = PLAYER_PRESET_CUSTOM + 1; preset < PLAYER_PRESET_COUNT; preset++)
         assert(player_graphics_preset_row(preset)->part[PLAYER_PART_LINES] == -1);
 
     write_text_file(path,
         "{\"schema_version\": 2,"
-        " \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"smooth\"},"
-        " \"title_play\": {\"TEST93001\": {\"mode\": \"ace\", \"lines\": \"off\"},"
+        " \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"smooth\", \"captions\": \"on\"},"
+        " \"title_play\": {\"TEST93001\": {\"mode\": \"ace\", \"lines\": \"off\", \"captions\": \"off\"},"
         " \"TEST93002\": {\"mode\": \"ace\", \"cull\": \"on\"}}}");
     for (int round = 0; round < 2; round++) {                    /* as written, then as saved */
         memset(app, 0, sizeof(*app));
@@ -39340,12 +39340,15 @@ static void test_play_mode_lines_settings(void) {
         player_play_resolve(&app->settings, "TEST93001", &r);
         assert(r.on && r.part[PLAYER_PART_LINES] == 0);
         assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "lines") == NULL);
+        assert(!strstr(line, "captions"));
         player_play_resolve(&app->settings, "TEST93002", &r);   /* follows the library */
         assert(player_play_launch_line(&r, line, sizeof(line)) &&
                strcmp(line + strlen(line) - 21, ";lines=smooth;cull=on") == 0);
+        assert(strstr(line, ";captions=on"));
         player_play_resolve(&app->settings, "TEST93003", &r);   /* Enhanced: read, never launched */
         assert(r.on && r.mode == PLAYER_PLAY_ENHANCED && r.part[PLAYER_PART_LINES] == 1);
         assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "lines") == NULL);
+        assert(strstr(line, ";captions=on"));
         assert(player_app_save_settings(app, path) == NK_OK);
     }
     write_text_file(path, "{\"schema_version\": 2, \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"on\"}}");
@@ -43220,6 +43223,7 @@ static void expect_line_parses_in_runtime(const PlayerPlayResolved *r) {
        either tier: the factor the player chose is the factor the renderer is handed. */
     assert(c.texscale == r->part[PLAYER_PART_TEXSCALE]);
     assert(c.smart2d == r->part[PLAYER_PART_SMART2D]);
+    assert(c.captions == r->part[PLAYER_PART_CAPTIONS]);
     /* 32-bit depth (11.3.12) is an Enhanced part: depth=32 in either tier when the part is on. */
     assert(c.depth == (r->part[PLAYER_PART_DEPTH] == 1 ? 32 : 0));
     /* So is sharp game text (11.3.5): glyphs=on in either tier when the part is on. */
@@ -43307,10 +43311,10 @@ static void test_play_mode_line_parses_in_runtime(void) {
             assert(player_play_launch_line(&r, line, sizeof(line)));
             const size_t n = strlen(line);
             static const char ace_tail[] =
-                ";ssaa=4;peak=limit;glyphs=on;texpack=on;pad=late;shadow=soft;texscale=6;smart2d=on;wideshape=32:9;lines=smooth;"
-                "cull=on";
+                ";ssaa=4;peak=limit;glyphs=on;texpack=on;pad=late;shadow=soft;texscale=6;smart2d=on;captions=on;"
+                "wideshape=32:9;lines=smooth;cull=on";
             static const char enhanced_tail[] =
-                ";ssaa=4;peak=limit;glyphs=on;texpack=on;texscale=6;smart2d=on;wideshape=32:9";
+                ";ssaa=4;peak=limit;glyphs=on;texpack=on;texscale=6;smart2d=on;captions=on;wideshape=32:9";
             const size_t ace_n = sizeof(ace_tail) - 1u;
             const size_t enhanced_n = sizeof(enhanced_tail) - 1u;
             if (modes[m] == PLAYER_PLAY_ACE)

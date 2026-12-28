@@ -760,8 +760,7 @@ static void psmf_picture_hold(SrPsmfPlayer *p, uint32_t displaybuf, uint32_t buf
     p->heldValid = 1;
 }
 
-/* The movie upscaler (#2111, ge_shared.h; a no-op unless SR_MOVIE_UPSCALE is on) and the texture
- * dump learn that a movie picture sits at [span.first, +total_bytes). */
+/* Tell the movie upscaler, captions and texture dump where this picture landed. */
 static void psmf_picture_note(const SrPsmfPlayer *p, uint32_t displaybuf, uint32_t bufw,
                               uint32_t width, uint32_t height, uint32_t format, const SrGuestRectSpan *span) {
     if (span) sr_video_frame_note(span->first, span->total_bytes);
@@ -830,6 +829,7 @@ static int psmf_video_take(SrPsmfPlayer *p, uint32_t displaybuf, int bufw,
     p->displayPts = value;
     p->displayPtsValid = 1;
     *pts_out = value;
+    sr_movie_caption_picture(p->guest);
     sr_psmf_producer_media_stage(p->producer, SR_PSMF_AU_VIDEO,
                                  eos ? SR_PSMF_MEDIA_EOS_DRAINED :
                                        SR_PSMF_MEDIA_DELIVERED);
@@ -855,7 +855,6 @@ static int psmf_video_take(SrPsmfPlayer *p, uint32_t displaybuf, int bufw,
     }
     p->videoFramesOut++;
     psmf_mode_picture_advanced(p, displaybuf, bufw, pixelMode, &info);
-    sr_movie_caption_picture(p->guest);
     return 1;
 }
 

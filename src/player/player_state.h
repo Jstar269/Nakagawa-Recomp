@@ -577,6 +577,7 @@ typedef enum {
                                   presentation only; off in a fresh file and in every preset. It reaches
                                   the runtime as SR_MOVIE_UPSCALE (NkRuntimeConfig.movie_upscale), not in
                                   the SR_ACE line */
+    PLAYER_PART_CAPTIONS,      /* movie captions (section 10.28), off by default */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 
