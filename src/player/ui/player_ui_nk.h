@@ -780,6 +780,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, /* VIEW_CONFIRM_FACTORY_RESET */
     PLAYER_UI_SETTINGS_PAGE_FACTORY_DELETE, /* the same view, asking the second question */
     PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY, /* VIEW_ACCESSIBILITY_SETTINGS */
+    PLAYER_UI_SETTINGS_PAGE_SAVES,
     PLAYER_UI_SETTINGS_PAGE_PERFORMANCE,   /* VIEW_SETTINGS with PlayerApp.performance_page */
     PLAYER_UI_SETTINGS_PAGE_ACE,           /* VIEW_ACE_SETTINGS */
     PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT, /* VIEW_PROBLEM_REPORT */
@@ -874,6 +875,12 @@ typedef enum {
     PLAYER_UI_SETTINGS_PSP_FONTS,          /* find a connected PSP's fonts and import them */
     PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY,
     PLAYER_UI_SETTINGS_OPEN_PERFORMANCE,     /* Settings > Performance mode (#5339) */
+    PLAYER_UI_SETTINGS_MOVE_SHOW,
+    PLAYER_UI_SETTINGS_MOVE_NEXT,
+    PLAYER_UI_SETTINGS_MOVE_USE,
+    PLAYER_UI_SETTINGS_MOVE_REMOVE,
+    PLAYER_UI_SETTINGS_MOVE_RESTART,
+    PLAYER_UI_SETTINGS_MOVE_CONFIRM,
     PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE,
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
     PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST,  /* Automatic, On, Off */
@@ -1084,6 +1091,8 @@ typedef struct {
     const char *launcher_music_value;
     int music_volume;
     int save_backup_keep;
+    const char *move_summary, *move_question, *move_confirm;
+    bool move_restart, move_use, move_next, move_remove;
     bool game_music;          /* Game page music: the open page's own clip */
     bool launcher_fullscreen;
     /* Performance mode (#5339): whether it is on, so a row whose choice it holds says so, and
@@ -2013,6 +2022,12 @@ enum {
     PLAYER_UI_ID_ONLINE_CHECK_START = 0x45C3u,        /* its page: CHECK NOW, or CANCEL */
     PLAYER_UI_ID_SETTINGS_CROSS_PLAY = 0x45C4u,       /* Settings > Online: Play with PSP and PPSSPP players */
     PLAYER_UI_ID_SETTINGS_GO_OFFLINE = 0x45E4u,       /* Settings > Online: Go offline (#4959) */
+    PLAYER_UI_ID_SETTINGS_MOVE_SHOW = 0x45F0u,
+    PLAYER_UI_ID_SETTINGS_MOVE_NEXT = 0x45F1u,
+    PLAYER_UI_ID_SETTINGS_MOVE_USE = 0x45F2u,
+    PLAYER_UI_ID_SETTINGS_MOVE_REMOVE = 0x45F3u,
+    PLAYER_UI_ID_SETTINGS_MOVE_RESTART = 0x45F4u,
+    PLAYER_UI_ID_SETTINGS_MOVE_CONFIRM = 0x45F5u,
     PLAYER_UI_ID_SETTINGS_PERFORMANCE = 0x45E2u,      /* Settings: opens Performance mode */
     PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE = 0x45E3u, /* that page's switch */
     PLAYER_UI_ID_REPORT_COPY = 0x45D8u,               /* Problem report on Android: Copy details */

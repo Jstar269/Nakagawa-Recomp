@@ -9238,6 +9238,8 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!player_view_is_online_card(view) || !player_view_is_online_card(app->active_view))
         app->online_play_card_starts_game = false;
     app->performance_page = false;
+    app->move.open = false;
+    app->move.question = PLAYER_MOVE_SHOW;
     /* The Online play card a launch opened keeps the launch; leaving that card for anything but
        the library ends it, and so does any view over the check or its question. */
     const bool launch_card = app->online_start.phase == PLAYER_ONLINE_START_CARD &&
@@ -21197,6 +21199,100 @@ failed:
     if (summary) snprintf(summary->recovery_path, sizeof(summary->recovery_path), "%s", where);
     player_saves_error(error, error_size, "Couldn't recover your save. Check %s", where);
     return false;
+}
+
+/* The same recovery record as Add a save. Keep even progress made since the move. */
+static bool player_use_move_copy(const NkMemstickPaths *paths, NkMemstickMoveReview *review) {
+    NkMemstickReplacement swap;
+    if (!nk_memstick_review_move(paths, review, false, &swap)) return false;
+    char stamp[16], base[NK_MAX_PATH + 64], folder[NK_MAX_PATH], aside[NK_MAX_PATH];
+    char parent[NK_MAX_PATH], live_parent[NK_MAX_PATH], marker[NK_MAX_PATH];
+    player_app_save_stamp_now(stamp, sizeof(stamp));
+    snprintf(base, sizeof(base), "%s%cMove-add-%s", paths->kept_copies,
+             nk_platform_path_separator(), stamp);
+    bool moved = player_saves_free_path(folder, sizeof(folder), base, "", 1u, 99u) &&
+                 player_stick_join(folder, swap.live + strlen(paths->stick) + 1u, aside, sizeof(aside)) &&
+                 player_path_parent_folder(aside, parent, sizeof(parent)) &&
+                 player_path_parent_folder(swap.live, live_parent, sizeof(live_parent)) &&
+                 nk_platform_mkdir_p(parent) &&
+                 player_swap_begin(paths->saves, true, swap.live, aside, marker, sizeof(marker));
+    if (!moved || !player_saves_sync_dir(parent) || player_saves_rename(swap.copy, swap.live) != 0) {
+        if (moved && player_saves_rename(aside, swap.live) == 0) player_swap_finish(marker);
+        (void)nk_platform_remove_tree(swap.scratch, NULL);
+        return false;
+    }
+    (void)nk_platform_remove_empty_dir(swap.scratch);
+    if (!player_saves_sync_dir(live_parent)) return false;
+    player_swap_finish(marker);
+    return nk_platform_path_missing(marker);
+}
+
+bool player_review_move(PlayerMovePage *page, PlayerMoveAction action) {
+    NkMemstickMoveReview *move = &page->review;
+    char *summary = page->summary;
+    const size_t size = sizeof(page->summary);
+    if (action == PLAYER_MOVE_SHOW) {
+        memset(move, 0, sizeof(*move));
+        page->open = true;
+        page->question = PLAYER_MOVE_SHOW;
+    } else if (!page->open) {
+        return false;
+    } else if (action == PLAYER_MOVE_NEXT && move->choices) {
+        move->index = (move->index + 1u) % move->choices;
+    } else if (action == PLAYER_MOVE_CONFIRM && page->question != PLAYER_MOVE_SHOW) {
+        action = page->question;
+        page->question = PLAYER_MOVE_SHOW;
+    } else {
+        if (!((action == PLAYER_MOVE_RESTART && page->restart) ||
+              (action == PLAYER_MOVE_USE && move->choices) ||
+              (action == PLAYER_MOVE_REMOVE && move->folders))) return false;
+        page->question = action;
+        return true;
+    }
+
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    bool io, ok = false;
+    page->restart = false;
+    const char *message = NK_UI_STR(SETTINGS_MOVE_FAILED);
+    if (!nk_memstick_layout_resolve_paths(&paths) || nk_platform_path_missing(paths.record)) {
+        message = NK_UI_STR(ERROR_SAVES_NOT_READY_TITLE);
+    } else if (!player_stick_take_lock(&paths, &lock, &io)) {
+        if (!io) message = NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY);
+    } else {
+        if (action == PLAYER_MOVE_RESTART) {
+            char name[NK_MAX_PATH];
+            ok = nk_memstick_savedata_move_set_aside(paths.saves, name, sizeof(name), NULL, 0u) ==
+                     NK_MEMSTICK_LAYOUT_OK && name[0];
+            if (ok) message = NK_UI_STR(ADAPTER_SAVES_MOVE_STOPPED);
+        } else if (action == PLAYER_MOVE_SHOW && player_app_saves_place(NULL) == PLAYER_SAVES_MOVING) {
+            ok = true;
+            page->restart = nk_platform_path_missing(paths.stick);
+            message = NK_UI_STR(ADAPTER_SAVES_MOVE_STOPPED);
+        } else if (action == PLAYER_MOVE_SHOW || action == PLAYER_MOVE_NEXT) {
+            ok = nk_memstick_review_move(&paths, move, false, NULL);
+            if (ok) {
+                int n = snprintf(summary, size, NK_UI_STR(SETTINGS_MOVE_SUMMARY),
+                                 (unsigned long)move->groups, (unsigned long)move->kept,
+                                 (unsigned long)move->folders, (unsigned long)move->skipped);
+                if (n > 0 && (size_t)n < size && move->name[0])
+                    snprintf(summary + n, size - (size_t)n, NK_UI_STR(SETTINGS_MOVE_CHOICE),
+                             move->name, move->slot);
+                message = NULL;
+            }
+        } else if (player_swap_recover_locked(paths.saves, NULL, 0u, NULL, NULL)) {
+            ok = action == PLAYER_MOVE_USE ? player_use_move_copy(&paths, move)
+                                            : nk_memstick_review_move(&paths, move, true, NULL);
+            if (ok) message = action == PLAYER_MOVE_USE ? NK_UI_STR(SETTINGS_MOVE_USED)
+                                                        : NK_UI_STR(SETTINGS_MOVE_REMOVED);
+        }
+        nk_platform_file_lock_release(&lock);
+    }
+    if (message) {
+        memset(move, 0, sizeof(*move));
+        snprintf(summary, size, "%s", message);
+    }
+    return ok;
 }
 
 static bool player_saves_recover_detail(char *error, size_t error_size, const char *disc_id,

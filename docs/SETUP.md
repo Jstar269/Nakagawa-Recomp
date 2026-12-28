@@ -374,7 +374,7 @@ folder the file belongs in.
 
 **The first start copies your saves.** The first time a built game starts, Nakagawa copies the saves
 from the old per-game folders onto the shared stick before the game starts. The start screen shows
-"Moving your saves to the shared Memory Stick" and how many saves are copied. **Cancel** stops
+"Copying your saves" and the count while copies remain. **Cancel** stops
 after the save being copied and goes back to the library; the next start carries on from there,
 and so does the next start after a crash. The old folders are only read, and they stay your saves
 until the copy finishes, so when one changed in between (an older player saved into it, say), the
@@ -387,6 +387,29 @@ move finishes, the game starts, and from then on each game's Saves page works on
 shared stick. When two old folders held different versions of one save, the library says once which
 copy is on the stick and where the other is kept, and the game's Saves page lists its kept copies.
 Two old folders with the same version share one kept copy, which each game's Saves page lists.
+
+**Settings > Saves.** If the move stopped because Nakagawa could not check its record or a copy,
+back up the whole `saves` folder first. Choose **Restart the copy** if offered and confirm. This sets
+the unfinished stick, kept copies and move record aside together under `.nakagawa-migration`.
+The next start copies from the old folders. An existing `Memory Stick` stays in place. If the
+restart fails, leave everything intact and use **Copy details** on the launch error.
+
+After the move, this page shows counts from the first copy and how many old folders remain.
+Use **Next** to browse different versions by path and source folder. **Use the other copy**
+checks the selected version against the move record. Confirming changes the whole save for all
+games. The previous version stays in `Kept copies/Move-add-<date>`. A file that conflicts with
+a folder cannot replace it.
+
+After checking your saves in the game, you can confirm **Remove the old per-game save folders**.
+Keep a backup for older players. Nakagawa checks the moved folders and their copies on the stick
+or in `Kept copies` against the first move. A change can block removal. Skipped folders stay.
+If cleanup stops partway, keep any `set-aside-` folders under `.nakagawa-migration`.
+
+**PSP follow-ups ([#3511](https://github.com/Jstar269/Nakagawa-Recomp/issues/3511)).**
+Copying saves to a PSP remains separate from [import](https://github.com/Jstar269/Nakagawa-Recomp/issues/2577).
+Export needs a destination check and a test that an existing PSP save survives. A PSP test still
+needs to record the names returned by savedata LIST for two game names where one starts with
+the other. Nakagawa currently compares the prefix.
 
 **Start without these saves.** If the first copy stops because old folders cannot be read or have changed,
 the game does not start. If Nakagawa knows which folders to skip, it lists them or shows a count.

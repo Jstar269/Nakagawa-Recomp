@@ -387,6 +387,7 @@ struct PlayerUiNk {
     /* Bundled project licence documents present on disk, cached while on VIEW_PREREQ_ABOUT. */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
     bool bundled_license_docs_ready;
+    bool last_move_page;
     bool last_performance_page;      /* the last frame drew Settings > Performance mode */
     bool last_license_doc_open;
     char update_folder[NK_MAX_PATH];
@@ -2133,7 +2134,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         }
         case VIEW_SETTINGS:
         default:
-            model.page = app->performance_page ? PLAYER_UI_SETTINGS_PAGE_PERFORMANCE
+            model.page = app->move.open ? PLAYER_UI_SETTINGS_PAGE_SAVES
+                       : app->performance_page ? PLAYER_UI_SETTINGS_PAGE_PERFORMANCE
                                                : PLAYER_UI_SETTINGS_PAGE_MAIN;
             break;
     }
@@ -2186,6 +2188,21 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                                            player_ui_music_state(player->music));
     model.music_volume = app->settings.launcher_music_volume;
     model.save_backup_keep = app->settings.save_backup_keep;
+    model.move_summary = app->move.summary;
+    model.move_restart = app->move.restart;
+    model.move_use = app->move.review.choices > 0u;
+    model.move_next = app->move.review.choices > 1u;
+    model.move_remove = app->move.review.folders > 0u;
+    if (app->move.question == PLAYER_MOVE_RESTART) {
+        model.move_question = NK_UI_STR(SETTINGS_MOVE_RESTART_ASK);
+        model.move_confirm = NK_UI_STR(SETTINGS_MOVE_RESTART);
+    } else if (app->move.question == PLAYER_MOVE_REMOVE) {
+        model.move_question = NK_UI_STR(SETTINGS_MOVE_REMOVE_ASK);
+        model.move_confirm = NK_UI_STR(SETTINGS_REMOVE);
+    } else if (app->move.question == PLAYER_MOVE_USE) {
+        model.move_question = NK_UI_STR(SETTINGS_MOVE_USE_ASK);
+        model.move_confirm = NK_UI_STR(REMOVE_SAVES_REPLACE);
+    }
     model.game_music = app->settings.launcher_game_music;
     model.launcher_fullscreen = app->settings.launcher_fullscreen;
     model.nickname = app->settings.nickname;
@@ -3430,7 +3447,9 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
         case VIEW_ONLINE_SETTINGS:
             screen += app->achievements_sign_out_asked ? 1u : app->steam_art_settings_open ? 2u : 0u;
             break;
-        case VIEW_SETTINGS: screen += app->performance_page ? 1u : 0u; break;
+        case VIEW_SETTINGS:
+            screen += app->move.open ? (app->move.question ? 3u : 2u) : app->performance_page ? 1u : 0u;
+            break;
         case VIEW_UPDATES: screen += (unsigned)app->update.phase; break;
         /* The second question opens with the focus on Back, never on the button under it. */
         case VIEW_CONFIRM_FACTORY_RESET: screen += app->factory_delete_asked ? 1u : 0u; break;
@@ -3502,7 +3521,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
             case VIEW_UNSUPPORTED_TITLE: focus = PLAYER_UI_ID_DISC_PRIMARY; break;
             case VIEW_SETTINGS:
                 /* Back from one of its pages, focus the button that opened it. */
-                focus = app->performance_page ? PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE
+                focus = app->move.open ? PLAYER_UI_ID_SETTINGS_BACK
+                    : player->last_move_page ? PLAYER_UI_ID_SETTINGS_MOVE_SHOW
+                    : app->performance_page ? PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE
                     : player->last_performance_page ? PLAYER_UI_ID_SETTINGS_PERFORMANCE
                     : player->last_view == VIEW_ONLINE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ONLINE
                     : player->last_view == VIEW_ACCESSIBILITY_SETTINGS
@@ -3663,6 +3684,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         }
     }
     player->last_view = app->active_view;
+    player->last_move_page = app->move.open;
     player->last_performance_page = app->performance_page;
     if (app->active_view != VIEW_CONFIRM_FACTORY_RESET) player->reset_folders_ready = false;
     if (app->active_view != VIEW_PREREQ_ABOUT) {

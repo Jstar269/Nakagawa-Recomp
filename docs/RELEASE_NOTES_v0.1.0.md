@@ -292,6 +292,8 @@ On desktop, games run from a built package share one Memory Stick by default. Th
 per-game saves to `saves/Memory Stick` and leaves the originals in place. Standard saves go in `PSP/SAVEDATA` there.
 When old folders contain different versions of the same save, the library summarizes which versions stayed
 active and which were kept. The game's Saves page lists its kept copies.
+Under **Settings > Saves** you can restart an unfinished copy, review the move and choose a kept version.
+Check your saves in the game and keep a backup before removing old folders there.
 While the saves are being copied, **Cancel** stops the launch and returns to the library; the next launch carries on
 with the copy. If you need the old saves, choose **Back to library** on the error card instead of starting without them.
 If you choose **Start without these saves**, Nakagawa retries the copy without the listed folders where

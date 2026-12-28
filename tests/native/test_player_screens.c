@@ -472,6 +472,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_ACCESSIBILITY,
                /* Performance mode (#5339): its page, and the main page while it is on. */
                FLOW_SETTINGS_PERFORMANCE, FLOW_SETTINGS_HELD,
+               FLOW_SETTINGS_SAVES, FLOW_SETTINGS_SAVE_ASK, FLOW_SETTINGS_RESTART,
                FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
                FLOW_SETTINGS_ACE_TITLE,
                /* A game's page with its own render scale while Performance mode is on. */
@@ -841,6 +842,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE
             ? PLAYER_UI_SETTINGS_PAGE_FONTS
         : which == FLOW_SETTINGS_ACCESSIBILITY ? PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY
+        : which == FLOW_SETTINGS_SAVES || which == FLOW_SETTINGS_SAVE_ASK ||
+                which == FLOW_SETTINGS_RESTART ? PLAYER_UI_SETTINGS_PAGE_SAVES
         : which == FLOW_SETTINGS_PERFORMANCE ? PLAYER_UI_SETTINGS_PAGE_PERFORMANCE
         : which == FLOW_SETTINGS_ACE || which == FLOW_SETTINGS_ACE_OFF ||
                 which == FLOW_SETTINGS_ACE_TITLE || which == FLOW_SETTINGS_ACE_TITLE_HELD
@@ -1005,6 +1008,17 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     }
     settings.performance_mode = g_cover_art_performance || which == FLOW_SETTINGS_PERFORMANCE ||
                                 which == FLOW_SETTINGS_HELD;
+    if (which == FLOW_SETTINGS_RESTART) {
+        settings.move_restart = true;
+        settings.move_summary = NK_UI_STR(ADAPTER_SAVES_MOVE_STOPPED);
+    } else if (which == FLOW_SETTINGS_SAVES || which == FLOW_SETTINGS_SAVE_ASK) {
+        settings.move_summary = "COMMON01 from TEST00001";
+        settings.move_use = settings.move_next = settings.move_remove = true;
+        if (which == FLOW_SETTINGS_SAVE_ASK) {
+            settings.move_question = NK_UI_STR(SETTINGS_MOVE_REMOVE_ASK);
+            settings.move_confirm = NK_UI_STR(SETTINGS_REMOVE);
+        }
+    }
     if (which == FLOW_SETTINGS_HELD) settings.ui_sounds = settings.launcher_music = true;
     settings.performance_gpu = "Texture filtering, Widescreen, Smooth motion, Sharper enlarging, "
                                "Supersampling and Smart 2D filter";
@@ -6374,6 +6388,12 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_CYCLE_REDUCE_MOTION, "the reduce motion button steps its choice"},
         {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
          "Back leaves Accessibility"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_MOVE_SHOW, PLAYER_UI_SETTINGS_MOVE_SHOW, "open Saves"},
+        {FLOW_SETTINGS_RESTART, PLAYER_UI_ID_SETTINGS_MOVE_RESTART, PLAYER_UI_SETTINGS_MOVE_RESTART, "ask to restart"},
+        {FLOW_SETTINGS_SAVES, PLAYER_UI_ID_SETTINGS_MOVE_NEXT, PLAYER_UI_SETTINGS_MOVE_NEXT, "next copy"},
+        {FLOW_SETTINGS_SAVES, PLAYER_UI_ID_SETTINGS_MOVE_USE, PLAYER_UI_SETTINGS_MOVE_USE, "pick a copy"},
+        {FLOW_SETTINGS_SAVES, PLAYER_UI_ID_SETTINGS_MOVE_REMOVE, PLAYER_UI_SETTINGS_MOVE_REMOVE, "ask to remove"},
+        {FLOW_SETTINGS_SAVE_ASK, PLAYER_UI_ID_SETTINGS_MOVE_CONFIRM, PLAYER_UI_SETTINGS_MOVE_CONFIRM, "confirm removal"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_PERFORMANCE,
          PLAYER_UI_SETTINGS_OPEN_PERFORMANCE, "Performance mode opens its page"},
         {FLOW_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE,
@@ -6595,7 +6615,8 @@ static void test_settings_pages(void) {
     /* What can't be undone takes no press as its page opens (NK_UI_BUTTON_FINAL). */
     g_press_early = true;
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        static const NkUiId waits[] = {PLAYER_UI_ID_SETTINGS_CONFIRM_DELETE,
+        static const NkUiId waits[] = {PLAYER_UI_ID_SETTINGS_MOVE_CONFIRM,
+                                       PLAYER_UI_ID_SETTINGS_CONFIRM_DELETE,
                                        PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
                                        PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
                                        PLAYER_UI_ID_SETTINGS_CONFIRM_RESET,
@@ -6622,8 +6643,8 @@ static void test_settings_pages(void) {
               activate_flow_button(PLAYER_UI_ID_PREREQ_CANCEL, FLOW_CONSENT).kind ==
                   PLAYER_UI_ACTION_PREREQ_CANCEL,
           "nor does Download in the build tools' question; Cancel answers at once");
-    CHECK(final_answers == 10u, "both resets, the build tools, the cache, cover art, news, signing out, the artwork "
-                                "key and an update were tried");
+    CHECK(final_answers == 11u, "old saves, both resets, the build tools, the cache, cover art, news, signing out, "
+                                "the artwork key and an update were tried");
     g_press_early = false;
     CHECK(activate_flow_button(PLAYER_UI_ID_PREREQ_ACCEPT, FLOW_CONSENT).kind == PLAYER_UI_ACTION_PREREQ_ACCEPT,
           "after its moment, Download in the build tools' question downloads");
@@ -28986,7 +29007,7 @@ static void test_page_scroll_bar(void) {
                         PLAYER_UI_ID_SETTINGS_NOTICES, PLAYER_UI_ID_SETTINGS_BUILD_CACHE,
                         PLAYER_UI_ID_SETTINGS_FONTS, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT,
                         PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER, PLAYER_UI_ID_SETTINGS_OPEN_LOGS,
-                        PLAYER_UI_ID_SETTINGS_FACTORY_RESET
+                        PLAYER_UI_ID_SETTINGS_FACTORY_RESET, PLAYER_UI_ID_SETTINGS_MOVE_SHOW
                     };
                     bool row_whole = true;
                     for (size_t b = 0u; b < sizeof(k_bottom_row) / sizeof(k_bottom_row[0]); ++b) {

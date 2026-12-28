@@ -893,6 +893,9 @@ stick, so the worker that reads the card's list does it last. The lines appear w
 card waits for them.
 On Android the stick is in app-private storage, so these messages leave out each step that needs its folders.
 
+Settings > Saves shows the first move's counts and lets you step through kept versions.
+Restarting the copy, switching versions and removing old folders each ask first, with Back focused.
+
 With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN for a
 new or changed save found in that title's legacy folder. The question names the whole
 save folder, with the date the older Nakagawa saved it, and focuses CANCEL first. If the

@@ -54307,6 +54307,69 @@ static void test_memstick_stock_restart(const char *self) {
     assert(!aside[0]);
     assert(run_log_contains(file, "damaged"));
 
+    /* #3511, host recovery. The refused attempt and an orphaned stage both survive. */
+    PlayerApp *review = calloc(1u, sizeof(*review));
+    assert(review);
+    for (int orphan = 0; orphan < 2; ++orphan) {
+        if (orphan) {
+            memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);
+            memstick_restart_cancel(&game, root, &paths);
+            memstick_join(file, sizeof(file), paths.migration, "psp-savedata");
+            assert(nk_platform_remove_tree(file, NULL));
+            memstick_join(file, sizeof(file), paths.staging, "LOOSE.BIN");
+            write_text_file(file, "only staged");
+            memstick_stock_prepare(&session, &game, root);
+            assert(nk_launch_start(&session) != NK_OK);
+            assert(strstr(session.last_error, "MIGRATION_DESTINATION_CONFLICT"));
+        }
+        assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+        assert(review->move.restart);
+        NkFileLock busy;
+        assert(nk_platform_file_lock_acquire(&busy, paths.lock, 0u));
+        assert(player_review_move(&review->move, PLAYER_MOVE_RESTART));
+        assert(!player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
+        assert(strstr(review->move.summary, "STICK_IN_USE"));
+        nk_platform_file_lock_release(&busy);
+        assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+        assert(player_review_move(&review->move, PLAYER_MOVE_RESTART));
+        memstick_set_aside_name(&paths, aside);
+        assert(!aside[0]); /* Back before confirmation leaves the attempt alone. */
+        player_app_set_view(review, VIEW_SETTINGS);
+        assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+        assert(player_review_move(&review->move, PLAYER_MOVE_RESTART));
+        assert(player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
+        memstick_set_aside_name(&paths, aside);
+        assert(aside[0] && nk_platform_path_missing(paths.staging));
+        char kept[NK_MAX_PATH];
+        memstick_join(kept, sizeof(kept), paths.migration, aside);
+        memstick_join(file, sizeof(file), kept, "Memory Stick.moving/LOOSE.BIN");
+        assert(run_log_contains(file, orphan ? "only staged" : "retired game's loose save"));
+        if (!orphan) {
+            memstick_join(file, sizeof(file), kept, "psp-savedata/progress.json");
+            assert(run_log_contains(file, "damaged"));
+        }
+        memstick_stock_prepare(&session, &game, root);
+        memstick_stock_steps(0u);
+        assert(nk_launch_start(&session) == NK_OK);
+        memstick_restart_end(&session, &paths);
+        memstick_join(file, sizeof(file), paths.stick, "LOOSE.BIN");
+        assert(run_log_contains(file, "retired game's loose save"));
+        memstick_old_files_unchanged(old, 3u);
+        assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+        assert(!player_review_move(&review->move, PLAYER_MOVE_RESTART));
+        assert(player_review_move(&review->move, PLAYER_MOVE_REMOVE));
+        write_text_file(file, "changed on the stick");
+        assert(!player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
+        memstick_old_files_unchanged(old, 3u);
+        write_text_file(file, "retired game's loose save");
+        assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+        assert(player_review_move(&review->move, PLAYER_MOVE_REMOVE));
+        assert(player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
+        assert(nk_platform_path_missing(own) && nk_platform_path_missing(retired));
+        assert(run_log_contains(file, "retired game's loose save"));
+    }
+    free(review);
+
     /* 5. A set-aside stopped after each of its renames, through the launcher and through the
        layout calls: the next start finishes it and moves the saves, losing and doubling nothing
        (the review of 07b5797aa reproduced a stick that refused every later start). */
@@ -54536,6 +54599,36 @@ static void test_memstick_stock_restart(const char *self) {
     memstick_old_files_unchanged(common, 2u);
     memstick_restart_end(&app->launch_session, &paths);
     app->is_game_running = false;
+
+    /* Settings checks the kept version against the plan before replacing the live one. */
+    assert(player_review_move(&app->move, PLAYER_MOVE_SHOW));
+    assert(app->move.review.groups == 4u && app->move.review.kept == 1u && app->move.review.folders == 3u);
+    assert(strstr(app->move.summary, "COMMON01"));
+    write_text_file(file, "damaged");
+    assert(player_review_move(&app->move, PLAYER_MOVE_USE));
+    assert(!player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
+    memstick_join(expected, sizeof(expected), paths.kept_copies, "TEST05555");
+    assert(nk_platform_path_missing(expected));
+    write_text_file(file, "this game's copy");
+    assert(player_review_move(&app->move, PLAYER_MOVE_SHOW));
+    assert(player_review_move(&app->move, PLAYER_MOVE_USE));
+    assert(player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
+    assert(run_log_contains(file, "this game's copy"));
+    memstick_join(file, sizeof(file), paths.stick, "PSP/SAVEDATA/COMMON01/DATA.BIN");
+    assert(run_log_contains(file, "this game's copy"));
+    assert(player_review_move(&app->move, PLAYER_MOVE_SHOW));
+    assert(app->move.review.choices == 2u && player_review_move(&app->move, PLAYER_MOVE_NEXT));
+    assert(strstr(app->move.summary, "TEST05555"));
+    assert(player_review_move(&app->move, PLAYER_MOVE_USE));
+    assert(player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
+    assert(run_log_contains(file, "the newer copy"));
+    memstick_old_files_unchanged(common, 2u);
+    memstick_old_file(&added, own, "EXTRA.BIN", "not copied");
+    assert(player_review_move(&app->move, PLAYER_MOVE_SHOW));
+    assert(player_review_move(&app->move, PLAYER_MOVE_REMOVE));
+    assert(!player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
+    memstick_old_files_unchanged(common, 2u);
+    memstick_old_files_unchanged(&added, 1u);
 
     /* #5946: a third old folder holds this game's losing version too, and its copy, the later one,
        is the one kept. The notice names both folders, and this game's Saves card lists the copy. */
@@ -55151,6 +55244,8 @@ static void test_memstick_refusal_cards(const char *self) {
         /* Only the conflict card keeps its code and steps off the card; every other stick card
            shows its code in the Details box as before and has no Steps line. */
         const bool conflict = strstr(refusals[i].raw, "MIGRATION_DESTINATION_CONFLICT") != NULL;
+        if (conflict || strstr(refusals[i].raw, "MIGRATION_JOURNAL_DAMAGED"))
+            assert(strstr(app->last_error.message, "Settings > Saves"));
         assert(app->last_error.card_without_details == conflict);
         assert((app->last_error.report_steps[0] != '\0') == conflict);
         assert(strcmp(player_error_card_details(&app->last_error),

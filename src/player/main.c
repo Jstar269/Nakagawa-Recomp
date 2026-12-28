@@ -2376,7 +2376,7 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_close_achievements_sign_out(app);
     } else if (app->active_view == VIEW_PREREQ_ABOUT) {
         player_app_close_notices(app);
-    } else if ((app->active_view == VIEW_SETTINGS && app->performance_page) ||
+    } else if ((app->active_view == VIEW_SETTINGS && (app->performance_page || app->move.open)) ||
                app->active_view == VIEW_BUILD_CACHE ||
                app->active_view == VIEW_UPDATES ||
                app->active_view == VIEW_ONLINE_SETTINGS ||
@@ -4755,6 +4755,35 @@ static void player_report_shutdown(void) {
     s_report_job = NULL;
 }
 
+/* Confirmation can re-read a whole stick. Only the worker touches its copy. */
+static struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    PlayerMovePage page;
+} s_move;
+
+static int SDLCALL player_move_worker(void *unused) {
+    (void)unused;
+    if (!player_review_move(&s_move.page, PLAYER_MOVE_CONFIRM))
+        fprintf(stderr, "[PLAYER] %s\n", s_move.page.summary);
+    SDL_SetAtomicInt(&s_move.done, 1);
+    return 0;
+}
+
+static void player_move_start(PlayerApp *app) {
+    if (s_move.thread || !app->move.question) return;
+    s_move.page = app->move;
+    app->move = (PlayerMovePage){.open = true};
+    const char *message = NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY);
+    if (!app->launch_pending && !app->is_game_running && !player_app_removal_running(app)) {
+        SDL_SetAtomicInt(&s_move.done, 0);
+        s_move.thread = SDL_CreateThread(player_move_worker, "save-move", NULL);
+        message = s_move.thread ? NK_UI_STR(SETTINGS_ONLINE_CHECK_WORKING)
+                                : NK_UI_STR(SETTINGS_MOVE_FAILED);
+    }
+    snprintf(app->move.summary, sizeof(app->move.summary), "%s", message);
+}
+
 /* The Settings controls. Each change is saved as it is made. */
 static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size_t arg,
                                      int choice_index) {
@@ -4904,6 +4933,15 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP:
             player_app_adjust_launcher_music_volume(app, 5);
             break;
+        case PLAYER_UI_SETTINGS_MOVE_SHOW:
+            if (s_move.thread) app->move.open = true;
+            else player_review_move(&app->move, PLAYER_MOVE_SHOW);
+            break;
+        case PLAYER_UI_SETTINGS_MOVE_NEXT: player_review_move(&app->move, PLAYER_MOVE_NEXT); break;
+        case PLAYER_UI_SETTINGS_MOVE_USE: player_review_move(&app->move, PLAYER_MOVE_USE); break;
+        case PLAYER_UI_SETTINGS_MOVE_REMOVE: player_review_move(&app->move, PLAYER_MOVE_REMOVE); break;
+        case PLAYER_UI_SETTINGS_MOVE_RESTART: player_review_move(&app->move, PLAYER_MOVE_RESTART); break;
+        case PLAYER_UI_SETTINGS_MOVE_CONFIRM: player_move_start(app); break;
         case PLAYER_UI_SETTINGS_OPEN_PERFORMANCE: player_app_open_performance_page(app); break;
         case PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE: player_app_toggle_performance_mode(app); break;
         case PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY:
@@ -5335,6 +5373,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         } else {
             /* The page measures the folder this deletes. */
             if (op == PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES) player_run_stop_storage(run);
+            if (op == PLAYER_UI_SETTINGS_MOVE_CONFIRM) player_run_stop_older_saves(run);
             player_ui_settings_apply(app, op, action->title_index, action->choice_index);
         }
         return;
@@ -13113,7 +13152,13 @@ static void player_frame_game_session(PlayerRun *run) {
     player_ui_nk_update_inbox(run->next_ui, app);
     player_ui_nk_update_saves_job(run->next_ui, app);
     player_ui_nk_update_saves_look(run->next_ui, app);
-    player_ui_nk_update_older_saves(run->next_ui, app);
+    if (s_move.thread && SDL_GetAtomicInt(&s_move.done)) {
+        SDL_WaitThread(s_move.thread, NULL);
+        s_move.thread = NULL;
+        if (app->move.open) app->move = s_move.page;
+        player_ui_nk_request_present(run->next_ui);
+    }
+    if (!s_move.thread) player_ui_nk_update_older_saves(run->next_ui, app);
     /* A launch the worker finished becomes the running game, or its card. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, false,
                                              player_ui_nk_launcher_audio_closed(run->next_ui),
@@ -13313,7 +13358,7 @@ static void player_frame_render(PlayerRun *run) {
            then neither reads nor writes one, and the new epoch drops what it wanted to keep. */
         SDL_Mutex *badges = run->ach_badge_cache_lock;
         const bool badges_held = !badges || SDL_TryLockMutex(badges);
-        const bool busy = player_factory_reset_busy(run);
+        const bool busy = s_move.thread || player_factory_reset_busy(run);
         const bool settling = !busy && (player_factory_reset_settling(run) || !badges_held);
         if (player_app_factory_reset_step(app, busy, settling, SDL_GetTicks()) ==
             PLAYER_FACTORY_RESET_GO) {
@@ -13394,6 +13439,10 @@ static int player_shutdown(PlayerRun *run) {
     player_ui_nk_stop_older_saves(run->next_ui);
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
 
+    if (s_move.thread) {
+        SDL_WaitThread(s_move.thread, NULL);
+        s_move.thread = NULL;
+    }
     player_removal_shutdown(run);
     if (!player_ui_nk_close_saves_job(run->next_ui, app, PLAYER_CLOSE_WORKER_WAIT_MS)) {
         fprintf(stderr, "[PLAYER] Closing without waiting for the copy of the saves. The Saves "

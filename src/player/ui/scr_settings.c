@@ -601,7 +601,8 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
              PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER},
             {PLAYER_UI_ID_SETTINGS_OPEN_LOGS, NK_UI_STR(SETTINGS_OPEN_LOGS), 0u, PLAYER_UI_SETTINGS_OPEN_LOGS},
             {PLAYER_UI_ID_SETTINGS_FACTORY_RESET, NK_UI_STR(SETTINGS_FACTORY_RESET), NK_UI_BUTTON_DANGER,
-             PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET}
+             PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET},
+            {PLAYER_UI_ID_SETTINGS_MOVE_SHOW, NK_UI_STR(TITLE_SAVES), 0u, PLAYER_UI_SETTINGS_MOVE_SHOW},
         };
         NkUiFlowRow flow;
         if (nk_ui_flow_begin(ui, &flow, SET_ID_ACTIONS, &layout, column)) {
@@ -4994,6 +4995,43 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     case PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY:
         settings_accessibility(ui, model, inner, result);
         break;
+    case PLAYER_UI_SETTINGS_PAGE_SAVES: {
+        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(TITLE_SAVES), NK_UI_TYPE_TITLE, theme->paper);
+        NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY, theme->paper);
+        nk_ui_text(ui, FLOW_ID_LEAD, nk_ui_text_break(ui, safe_text(model->move_summary, ""),
+                                                      &body, inner), &body);
+        if (model->move_question)
+            nk_ui_text_role(ui, FLOW_ID_NOTICE, model->move_question, NK_UI_TYPE_BODY, theme->warning);
+        const struct {
+            NkUiId id;
+            const char *label;
+            PlayerUiSettingsOp op;
+            bool show;
+        } buttons[] = {
+            {PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), PLAYER_UI_SETTINGS_BACK, true},
+            {PLAYER_UI_ID_SETTINGS_MOVE_CONFIRM, model->move_confirm, PLAYER_UI_SETTINGS_MOVE_CONFIRM, true},
+            {PLAYER_UI_ID_SETTINGS_MOVE_NEXT, NK_UI_STR(LIBRARY_NEXT), PLAYER_UI_SETTINGS_MOVE_NEXT, model->move_next},
+            {PLAYER_UI_ID_SETTINGS_MOVE_USE, NK_UI_STR(SETTINGS_MOVE_USE), PLAYER_UI_SETTINGS_MOVE_USE, model->move_use},
+            {PLAYER_UI_ID_SETTINGS_MOVE_RESTART, NK_UI_STR(SETTINGS_MOVE_RESTART), PLAYER_UI_SETTINGS_MOVE_RESTART, model->move_restart},
+            {PLAYER_UI_ID_SETTINGS_MOVE_REMOVE, NK_UI_STR(SETTINGS_MOVE_REMOVE), PLAYER_UI_SETTINGS_MOVE_REMOVE, model->move_remove}
+        };
+        if (!scr_flow_foot(ui)) break;
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        NkUiFlowRow flow;
+        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+            for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
+                bool confirm = buttons[i].op == PLAYER_UI_SETTINGS_MOVE_CONFIRM;
+                if (!buttons[i].show || (i && confirm != (model->move_question != NULL))) continue;
+                uint32_t flags = confirm ? NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL : 0u;
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, buttons[i].label, flags));
+                if (nk_ui_button(ui, buttons[i].id, buttons[i].label, flags))
+                    *result = settings_op(buttons[i].op);
+            }
+            nk_ui_flow_end(ui, &flow);
+        }
+        nk_ui_end_container(ui);
+        break;
+    }
     case PLAYER_UI_SETTINGS_PAGE_PERFORMANCE:
         settings_performance(ui, model, inner, result);
         break;

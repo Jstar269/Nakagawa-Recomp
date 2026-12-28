@@ -1684,6 +1684,18 @@ typedef enum {
     PLAYER_REMOVAL_CHECKING_DISC     /* reading the disc copy whole before it goes */
 } PlayerRemovalPhase;
 
+typedef enum {
+    PLAYER_MOVE_SHOW, PLAYER_MOVE_NEXT, PLAYER_MOVE_USE, PLAYER_MOVE_REMOVE,
+    PLAYER_MOVE_RESTART, PLAYER_MOVE_CONFIRM
+} PlayerMoveAction;
+
+typedef struct {
+    bool open, restart;
+    PlayerMoveAction question;
+    NkMemstickMoveReview review;
+    char summary[2 * NK_MAX_PATH + 256];
+} PlayerMovePage;
+
 struct PlayerApp {
     PlayerView active_view;
     /* The removal a worker of main.c runs, from player_app_removal_begin to _finish. */
@@ -2375,6 +2387,7 @@ struct PlayerApp {
     int8_t display_option[NK_DISPLAY_OPTION_COUNT];
     int scale_session_preset;        /* only a preset that asked for more than 1x for this launch */
     int scale_session_asked;         /* the render scale it asked for */
+    PlayerMovePage move;
     bool performance_page;           /* VIEW_SETTINGS shows its Performance mode page (#5339) */
     uint16_t render_effects;
     char render_effects_text[384];
@@ -3774,6 +3787,7 @@ int player_settings_render_scale(const PlayerSettings *settings);
 void player_app_toggle_performance_mode(PlayerApp *app);
 /* Settings > Performance mode, a page of VIEW_SETTINGS; any change of view closes it. */
 void player_app_open_performance_page(PlayerApp *app);
+bool player_review_move(PlayerMovePage *page, PlayerMoveAction action);
 /* The launcher's extras as they are in effect: the player's choice, off in Performance mode. */
 bool player_app_ui_sounds_on(const PlayerApp *app);
 bool player_app_launcher_music_on(const PlayerApp *app);
