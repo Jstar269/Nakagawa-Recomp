@@ -2218,8 +2218,9 @@ Each artifact also names its corresponding source in the manifest's `sources` li
 source package (`*.src.tar.zst`) of its pkgbase at the same version, or the CPython source
 release, pinned by URL, size and SHA-256 ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)).
 The CPython entry also names the exact Windows build inputs for the libraries in its runtime
-(`bundled_sources`), and `source_notices` copies licence files out of the pinned sources for the
-packages whose binaries carry none. The player never downloads them. A release publishes them as one archive next to its zip, and
+(`bundled_sources`), `shares` names the package whose copy of a Git repository serves another
+package too, and `source_notices` copies licence files out of the pinned sources for the packages
+whose binaries carry none. The player never downloads them. A release publishes them as one archive next to its zip, and
 the zip's bundled build tools leave out what no game build uses, such as the C++ compiler and the
 GFDL-licensed manuals in `share/doc`, `share/info` and `share/man`, while keeping every licence file; the policy is in
 [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md#bundled-prerequisite-licensing-policy).

@@ -1263,6 +1263,23 @@
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
         "retrieved_utc": "2026-12-21"
+      },
+      "shares": {
+        "source": "mingw-w64-crt",
+        "folder": "mingw-w64",
+        "commit": "38da246f8b5ba7bf4a8c7f01fca63febd2de53a1",
+        "own_files": [
+          {
+            "name": "PKGBUILD",
+            "size_bytes": 2117,
+            "sha256": "705422aaba365dc970cf03ad80edcb93ca8ebf33e36a3783c18c4ba43e5a9e8d"
+          },
+          {
+            "name": ".SRCINFO",
+            "size_bytes": 740,
+            "sha256": "53a72ddfbaf224bf1fab00516cd2792172ea4dd464c546661f5b255c7d051955"
+          }
+        ]
       }
     },
     {
@@ -1515,6 +1532,23 @@
         "method": "detached package signature verified with gpgv against the official MSYS2 keyring; SHA-256 of the verified file",
         "signing_key_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
         "retrieved_utc": "2026-12-21"
+      },
+      "shares": {
+        "source": "mingw-w64-crt",
+        "folder": "mingw-w64",
+        "commit": "38da246f8b5ba7bf4a8c7f01fca63febd2de53a1",
+        "own_files": [
+          {
+            "name": "PKGBUILD",
+            "size_bytes": 3650,
+            "sha256": "3ddf7fd0c008c884a254441d95dc25a8d7b286807976379a4da7dd7d94db7564"
+          },
+          {
+            "name": ".SRCINFO",
+            "size_bytes": 1120,
+            "sha256": "cf2be5f9443e1ae743b76dc0482b5a30c5e973ac397d584fb308c3f75565f0bd"
+          }
+        ]
       }
     },
     {

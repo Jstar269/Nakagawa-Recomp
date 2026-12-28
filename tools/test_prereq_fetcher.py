@@ -19,7 +19,7 @@ import shutil
 import tarfile
 import tempfile
 import threading
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterable, Literal
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -36,6 +36,7 @@ from nk_core.prereq_fetcher import (
     download_verified_item,
     install_items,
     _pinned_sources,
+    _source_notice,
     _data_root_before_324,
     _layout_folders,
     main as fetcher_main,
@@ -1539,6 +1540,148 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             stage_sources(self.bundle_manifest(edit=tampered), self.root / "tampered.zip",
                           self.root / "cache-tampered", allow_http=True)
         self.assertFalse((self.root / "tampered.zip").exists())
+
+    COMMIT = "38da246f8b5ba7bf4a8c7f01fca63febd2de53a1"
+
+    def repository_package(self, name: str, *, objects: Iterable[str] = (COMMIT, "aa" * 20), head: bytes = b"main\n",
+                           pkgbuild: str = f"_commit='{COMMIT}'\n", extra: dict[str, bytes] | None = None) -> bytes:
+        """An MSYS2 source package that holds a whole bare Git repository beside its PKGBUILD."""
+        names = sorted(bytes.fromhex(value) for value in objects)
+        fanout = b"".join(sum(value[0] <= first for value in names).to_bytes(4, "big") for first in range(256))
+        index = b"\xfftOc\0\0\0\2" + fanout + b"".join(names) + bytes(8 * len(names) + 40)
+        return self._tar({f"{name}/PKGBUILD": pkgbuild.encode(), f"{name}/repo/HEAD": head,
+                          f"{name}/repo/objects/pack/pack-1.idx": index,
+                          f"{name}/repo/objects/pack/pack-1.pack": f"packed for {name}".encode(), **(extra or {})}, "w:gz")
+
+    def shared_manifest(self, serving: bytes, sharing: bytes, edit: Callable[[dict], None] | None = None,
+                        own: dict[str, bytes] | None = None) -> Path:
+        """The gcc package serves the repository, and the second package's source shares it."""
+        own = {"PKGBUILD": f"_commit='{self.COMMIT}'\n".encode()} if own is None else own
+
+        def share(data: dict) -> None:
+            data["artifacts"].append({**data["artifacts"][1], "id": "headers", "name": "headers", "source": "headers",
+                                      "status": "ready"})
+            source = next(entry for entry in data["sources"] if entry["id"] == "headers")
+            source["shares"] = {"source": "mingw-w64-gcc", "folder": "repo", "commit": self.COMMIT, "own_files": [
+                {"name": name, "size_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+                for name, body in own.items()]}
+            if edit:
+                edit(data)
+
+        return self.bundle_manifest(source_bodies={"mingw-w64-gcc": serving}, edit=share,
+                                    extra_sources={"headers": ("headers-1.0-test.src.tar.zst", sharing)})
+
+    def test_a_repository_two_packages_are_built_from_is_archived_once(self) -> None:
+        # mingw-w64's crt, headers and winpthreads each carried the same 63 MB repository (#5994).
+        serving, sharing = self.repository_package("gcc"), self.repository_package("headers", objects=(self.COMMIT,))
+        manifest = self.shared_manifest(serving, sharing)
+        archive_path = self.root / "sources.zip"
+        result = stage_sources(manifest, archive_path, self.root / "cache", allow_http=True)
+        gcc, own = "mingw-w64-gcc-1.0-test.src.tar.zst", "headers-1.0-test.src/PKGBUILD"
+        with zipfile.ZipFile(archive_path) as archive:
+            members = {info.filename.removeprefix("sources/"): archive.read(info) for info in archive.infolist()}
+        self.assertEqual(sorted(members), sorted(["SOURCES.txt", "Python-1.0-test.tar.xz", gcc, own]))
+        self.assertEqual(members[gcc], serving)
+        self.assertEqual((result["source_count"], result["source_bytes"]),
+                         (3, sum(len(body) for name, body in members.items() if name != "SOURCES.txt")))
+        entry = members["SOURCES.txt"].decode().split(f"\n{own}\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn(f"Size: {len(members[own])} bytes", entry)
+        self.assertIn(f"The rest of this package, the Git repository repo at commit {self.COMMIT},\n  is in {gcc}\n", entry)
+        self.assertIn("Source of: headers 1.0-test", entry)
+        self.assertEqual(verify_source_archive(manifest, archive_path), result)
+
+        # A package whose own files, or whose serving copy, is missing or changed is still refused.
+        def rewritten(entries: dict[str, bytes]) -> Path:
+            path = self.root / "rewritten.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                for name, body in entries.items():
+                    archive.writestr(f"sources/{name}", body)
+            return path
+
+        for entries, message in (
+            ({name: body for name, body in members.items() if name != own}, f"sources/{own} is missing"),
+            ({name: body for name, body in members.items() if name != gcc}, f"sources/{gcc} is missing"),
+            ({**members, own: members[own].replace(b"_commit", b"_COMMIT")}, f"{own} does not match its pinned"),
+            ({**members, "headers-1.0-test.src/more.patch": b"x"}, "more.patch is not a pinned source"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(PrerequisiteFetchError, re.escape(message)):
+                verify_source_archive(manifest, rewritten(entries))
+
+    def test_a_copy_that_does_not_hold_a_packages_source_is_refused(self) -> None:
+        serving = self.repository_package("gcc")
+        other = "b" * 40
+
+        def other_commit(data: dict) -> None:
+            next(entry for entry in data["sources"] if entry["id"] == "headers")["shares"]["commit"] = other
+
+        patch_file = {"headers/fix.patch": b"a patch\n"}
+        for case, sharing, edit, message in (
+            ("object", self.repository_package("headers", objects=(self.COMMIT, "cc" * 20)), None,
+             "1 of its Git objects are not there"),
+            ("no objects", self.repository_package("headers", objects=()), None, "0 of its Git objects"),
+            ("branch", self.repository_package("headers", head=b"next\n"), None, "its branches or settings differ"),
+            ("commit", self.repository_package("headers"), other_commit, f"{other} is not the commit it is built from"),
+            ("own file", self.repository_package("headers", extra=patch_file), None,
+             "its own files, PKGBUILD, fix.patch, are not the pinned ones"),
+        ):
+            with self.subTest(case=case):
+                archive_path = self.root / f"refused-{case.replace(' ', '-')}.zip"
+                with self.assertRaisesRegex(PrerequisiteFetchError, "SOURCE_SHARED_MISMATCH: "
+                                            f"mingw-w64-gcc-1.0-test.src.tar.zst does not serve .*{re.escape(message)}"):
+                    stage_sources(self.shared_manifest(serving, sharing, edit), archive_path,
+                                  self.root / "cache", allow_http=True)
+                self.assertFalse(archive_path.exists())
+        # The finished archive's check reads the serving copy too.
+        archive_path = self.root / "sources.zip"
+        manifest = self.shared_manifest(serving, self.repository_package("headers"))
+        stage_sources(manifest, archive_path, self.root / "cache", allow_http=True)
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        other_commit(data)
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        with zipfile.ZipFile(archive_path) as archive:
+            members = {info.filename: archive.read(info) for info in archive.infolist()}
+        members["sources/SOURCES.txt"] = _source_notice(manifest.read_bytes(), data, data["sources"]).encode("utf-8")
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            for name, body in members.items():
+                archive.writestr(name, body)
+        with self.assertRaisesRegex(PrerequisiteFetchError, f"does not hold commit {other}, the source of headers"):
+            verify_source_archive(manifest, archive_path)
+
+    def test_a_shared_source_names_a_whole_pinned_package(self) -> None:
+        package = self.repository_package("gcc")
+
+        def change(**values: Any) -> Callable[[dict], None]:
+            def edit(data: dict) -> None:
+                next(entry for entry in data["sources"] if entry["id"] == "headers")["shares"].update(values)
+            return edit
+
+        def chain(data: dict) -> None:
+            headers = next(entry for entry in data["sources"] if entry["id"] == "headers")
+            data["sources"][1]["shares"] = {**headers["shares"], "source": "cpython"}
+
+        def renamed(data: dict) -> None:
+            next(entry for entry in data["sources"] if entry["id"] == "headers")["filename"] = "headers.tar.xz"
+
+        entry = {"name": "PKGBUILD", "size_bytes": 1, "sha256": "0" * 64}
+        for case, edit, message in (
+            ("unknown", change(source="mingw-w64-crt"), "SOURCE_UNPINNED: headers names no pinned source that holds"),
+            ("itself", change(source="headers"), "SOURCE_UNPINNED: headers names no pinned source that holds"),
+            ("chain", chain, "SOURCE_UNPINNED: headers names no pinned source that holds"),
+            ("name", renamed, "MANIFEST_INVALID: source headers has a malformed shares entry"),
+            ("folder", change(folder="../repo"), "MANIFEST_INVALID: source headers"),
+            ("commit", change(commit="main"), "MANIFEST_INVALID: source headers"),
+            ("no files", change(own_files=[]), "MANIFEST_INVALID: source headers"),
+            ("escape", change(own_files=[{**entry, "name": "../PKGBUILD"}]), "MANIFEST_INVALID: source headers"),
+            ("twice", change(own_files=[entry, entry]), "MANIFEST_INVALID: source headers"),
+            ("digest", change(own_files=[{**entry, "sha256": "x"}]), "MANIFEST_INVALID: source headers"),
+        ):
+            with self.subTest(case=case):
+                manifest = self.shared_manifest(package, package, edit)
+                with self.assertRaisesRegex(PrerequisiteFetchError, message):
+                    verify_source_archive(manifest, self.root / "none.zip")
+                with self.assertRaisesRegex(PrerequisiteFetchError, message):
+                    stage_bundle(manifest, self.root / f"bundle-{case.replace(' ', '-')}", self.root / "cache",
+                                 allow_http=True)
 
     def test_source_archive_command_line_reports_json(self) -> None:
         manifest = self.bundle_manifest()

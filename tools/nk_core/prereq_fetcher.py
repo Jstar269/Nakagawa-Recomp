@@ -19,7 +19,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
-from typing import Any, Callable, Collection, Iterable
+from typing import Any, Callable, Collection, Iterable, NamedTuple
 from urllib.parse import urljoin, urlsplit
 import zipfile
 
@@ -1326,8 +1326,16 @@ def verify_bundle(manifest_path: Path, bundle_root: Path, *,
 # sources into notices/ where the binary package carries none. Every entry is
 # pinned by URL, size and SHA-256 like the binaries, and a version bump that
 # leaves a source behind is refused.
+#
+# An MSYS2 source package can hold a whole Git repository that another pinned package
+# holds too (mingw-w64's crt, headers and winpthreads). Such an entry can name that
+# package, the repository's folder, the commit it is built from and its few "own_files"
+# in "shares" (#5994). The archive then has only the own files, pinned as well, and
+# SOURCES.txt names the package with the rest. The signed package is still downloaded and
+# compared with the one that serves it, so an entry that names the wrong copy is refused.
 
 SOURCE_ARCHIVE_NOTICE = "SOURCES.txt"
+SHARED_SOURCE_SUFFIX = ".src.tar.zst"
 # Fixed member metadata, so the archive's bytes depend only on the pinned files.
 _SOURCE_ARCHIVE_TIME = (1980, 1, 1, 0, 0, 0)
 
@@ -1395,6 +1403,98 @@ def _check_artifact_sources(item: dict, by_id: dict[str, dict]) -> set[str]:
     return named
 
 
+def _check_shared_source(source: dict, by_id: dict[str, dict]) -> None:
+    """Check a source entry's "shares": it names a package that is in the archive whole, and pins its own files."""
+    shares = source.get("shares")
+    if shares is None:
+        return
+    serving = by_id.get(shares.get("source")) if isinstance(shares, dict) else None
+    if serving is None or "shares" in serving:
+        raise PrerequisiteFetchError(f"SOURCE_UNPINNED: {source['id']} names no pinned source that holds its copy.")
+    own = shares.get("own_files")
+    if (not source["filename"].endswith(SHARED_SOURCE_SUFFIX) or not _simple_names([shares.get("folder")])
+            or not re.fullmatch(r"[0-9a-f]{40}", str(shares.get("commit")))
+            or not isinstance(own, list) or not all(isinstance(entry, dict) for entry in own)
+            or not _simple_names([entry.get("name") for entry in own]) or len({e["name"] for e in own}) != len(own)
+            or not all(_is_sha256(entry.get("sha256")) and isinstance(entry.get("size_bytes"), int)
+                       and entry["size_bytes"] > 0 for entry in own)):
+        raise PrerequisiteFetchError(f"MANIFEST_INVALID: source {source['id']} has a malformed shares entry.")
+
+
+def _archived_files(source: dict) -> list[tuple[str, int, str]]:
+    """What the source archive holds for one entry: (name in the archive's folder, size, SHA-256)."""
+    if "shares" not in source:
+        return [(source["filename"], source["size_bytes"], source["sha256"].lower())]
+    folder = source["filename"].removesuffix(".tar.zst")
+    return [(f"{folder}/{entry['name']}", entry["size_bytes"], entry["sha256"].lower())
+            for entry in source["shares"]["own_files"]]
+
+
+class _SourceRepository(NamedTuple):
+    own_files: dict[str, bytes]
+    settings: dict[str, bytes]
+    objects: frozenset[bytes]
+
+
+def _read_source_repository(package: Any, folder: str, label: str) -> _SourceRepository:
+    """An MSYS2 source package that holds a bare Git repository in ``folder``: the package's own files, the
+    repository's files besides its packs, and the names of the objects in the packs (their version 2 indexes)."""
+    own: dict[str, bytes] = {}
+    settings: dict[str, bytes] = {}
+    objects: set[bytes] = set()
+    try:
+        archive = (tarfile.open(package, mode="r:*") if isinstance(package, Path)
+                   else tarfile.open(fileobj=package, mode="r:*"))
+        with archive:
+            for member in archive:
+                if member.isdir():
+                    continue
+                stream = archive.extractfile(member) if member.isfile() else None
+                name = member.name.partition("/")[2]
+                if stream is None or not name:
+                    raise PrerequisiteFetchError(f"SOURCE_SHARED_UNREADABLE: {label} holds {member.name}, which is not "
+                                                 "a file in its own folder.")
+                inside = name.removeprefix(f"{folder}/")
+                if inside == name:
+                    own[name] = stream.read()
+                elif not inside.startswith("objects/pack/"):
+                    settings[inside] = stream.read()
+                elif inside.endswith(".idx"):
+                    index = stream.read()
+                    count = int.from_bytes(index[1028:1032], "big")
+                    if index[:8] != b"\xfftOc\0\0\0\2" or len(index) < 1032 + 20 * count:
+                        raise PrerequisiteFetchError(f"SOURCE_SHARED_UNREADABLE: {label} holds a Git index of another "
+                                                     "kind.")
+                    objects.update(index[at:at + 20] for at in range(1032, 1032 + 20 * count, 20))
+    except (tarfile.TarError, OSError, EOFError, ImportError) as exc:
+        raise PrerequisiteFetchError(
+            f"ARCHIVE_UNSUPPORTED: Python 3.14 or 3.15 with zstd support is required for {label}.") from exc
+    return _SourceRepository(own, settings, frozenset(objects))
+
+
+def _shared_own_files(source: dict, package: Path, serving: dict, serving_package: Path) -> list[tuple[str, bytes]]:
+    """The files the archive holds for a source whose repository another package serves, after proving that the
+    other package holds all the rest: the commit, every object and every branch."""
+    shares = source["shares"]
+    here = _read_source_repository(package, shares["folder"], source["filename"])
+    there = _read_source_repository(serving_package, shares["folder"], serving["filename"])
+    problem = None
+    if ({(name, len(body), hashlib.sha256(body).hexdigest()) for name, body in here.own_files.items()}
+            != {(entry["name"], entry["size_bytes"], entry["sha256"].lower()) for entry in shares["own_files"]}):
+        problem = f"its own files, {', '.join(sorted(here.own_files))}, are not the pinned ones"
+    elif not here.objects or not here.objects <= there.objects:
+        problem = f"{len(here.objects - there.objects)} of its Git objects are not there"
+    elif here.settings != there.settings:
+        problem = "its branches or settings differ"
+    elif bytes.fromhex(shares["commit"]) not in there.objects or not any(
+            shares["commit"].encode() in body for body in here.own_files.values()):
+        problem = f"{shares['commit']} is not the commit it is built from"
+    if problem:
+        raise PrerequisiteFetchError(f"SOURCE_SHARED_MISMATCH: {serving['filename']} does not serve "
+                                     f"{source['filename']}: {problem}.")
+    return [(name, here.own_files[PurePosixPath(name).name]) for name, _size, _digest in _archived_files(source)]
+
+
 def _pinned_sources(manifest: dict, *, allow_http: bool) -> list[dict]:
     """Return the manifest's source pins after checking them and their artifact mapping."""
     sources = manifest.get("sources")
@@ -1416,6 +1516,8 @@ def _pinned_sources(manifest: dict, *, allow_http: bool) -> list[dict]:
             raise PrerequisiteFetchError(f"MANIFEST_INVALID: source {source['id']} is listed twice.")
         by_id[source["id"]] = source
         filenames.add(filename)
+    for source in sources:
+        _check_shared_source(source, by_id)
     named: set[str] = set()
     for item in _ready_artifacts(manifest):
         named |= _check_artifact_sources(item, by_id)
@@ -1446,20 +1548,23 @@ def _source_notice(manifest_bytes: bytes, manifest: dict, sources: list[dict]) -
         "nakagawa-recomp-<version>-prerequisite-sources.zip: the MSYS2 source package",
         "(*.src.tar.zst) of each MSYS2 package, the python.org source release of CPython, and",
         "the source releases of the libraries built into the CPython runtime. Each file below",
-        "is pinned by size and SHA-256 in that manifest. prereqs/ holds the files of these",
-        "packages that a game build uses; the licence and copying files of every package are in",
-        "prereqs/notices.",
+        "is pinned by size and SHA-256 in that manifest. A Git repository that several packages",
+        "are built from is in the archive once: their entries name the file that has it. prereqs/",
+        "holds the files of these packages that a game build uses; the licence and copying files",
+        "of every package are in prereqs/notices.",
         "",
         f"Manifest SHA-256: {hashlib.sha256(manifest_bytes).hexdigest()}",
     ]
     for source in sources:
-        lines += [
-            "",
-            source["filename"],
-            f"  SHA-256: {source['sha256'].lower()}",
-            f"  Size: {source['size_bytes']} bytes",
-            f"  From: {source['url']}",
-        ]
+        lines.append("")
+        for name, size, digest in _archived_files(source):
+            lines += [name, f"  SHA-256: {digest}", f"  Size: {size} bytes"]
+        if shares := source.get("shares"):
+            lines += [
+                f"  The rest of this package, the Git repository {shares['folder']} at commit {shares['commit']},",
+                f"  is in {by_id[shares['source']]['filename']}",
+            ]
+        lines.append(f"  From: {source['url']}")
         lines += [f"  {use}" for use in uses[source["id"]]]
     for item in _ready_artifacts(manifest):
         no_source = item.get("no_source")
@@ -1593,8 +1698,10 @@ def stage_sources(
 
     Every pinned source file is downloaded into download_cache/sources (or reused
     from it) and checked against its pinned size and SHA-256, then stored unchanged
-    in one zip under a single folder named after the archive, with SOURCES.txt. The
-    archive is verified again, contents included, before returning.
+    in one zip under a single folder named after the archive, with SOURCES.txt. Of a
+    package that "shares" another's repository only its own files are stored, once the
+    other copy is shown to hold the rest. The archive is verified again, contents
+    included, before returning.
     """
     manifest_path = Path(manifest_path)
     manifest_bytes = manifest_path.read_bytes()
@@ -1615,6 +1722,9 @@ def stage_sources(
         ))
         for source in sources
     ]
+    downloaded = {source["id"]: (source, path) for source, path in files}
+    own_files = {source["id"]: _shared_own_files(source, path, *downloaded[source["shares"]["source"]])
+                 for source, path in files if "shares" in source}
     notice = _source_notice(manifest_bytes, manifest, sources).encode("utf-8")
     root = archive_path.stem
     archive_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1623,6 +1733,10 @@ def stage_sources(
         with zipfile.ZipFile(partial, "w", allowZip64=True) as archive:
             archive.writestr(_source_archive_info(f"{root}/{SOURCE_ARCHIVE_NOTICE}", len(notice)), notice)
             for source, path in files:
+                for name, body in own_files.get(source["id"], ()):
+                    archive.writestr(_source_archive_info(f"{root}/{name}", len(body)), body)
+                if source["id"] in own_files:
+                    continue
                 info = _source_archive_info(f"{root}/{source['filename']}", path.stat().st_size)
                 with path.open("rb") as stream, archive.open(info, "w") as output:
                     shutil.copyfileobj(stream, output, CHUNK_SIZE)
@@ -1636,7 +1750,9 @@ def verify_source_archive(manifest_path: Path, archive_path: Path) -> dict:
     """Check a corresponding-source archive against the manifest's source pins.
 
     The archive must hold one top-level folder with exactly SOURCES.txt, matching the
-    manifest, and every pinned source file with its pinned size and SHA-256.
+    manifest, and every pinned source file with its pinned size and SHA-256. For a package
+    that "shares" another's repository those are its own files, and the other package must
+    hold the commit it is built from.
     """
     manifest_bytes = Path(manifest_path).read_bytes()
     manifest = json.loads(manifest_bytes)
@@ -1652,10 +1768,13 @@ def verify_source_archive(manifest_path: Path, archive_path: Path) -> dict:
     with package:
         names = [info.filename for info in package.infolist()]
         roots = {name.partition("/")[0] for name in names}
-        if len(roots) != 1 or len(set(names)) != len(names) or any(name.count("/") != 1 for name in names):
+        pinned = [entry for source in sources for entry in _archived_files(source)]
+        folders = {name.partition("/")[0] for name, _size, _digest in pinned if "/" in name}
+        if (len(roots) != 1 or len(set(names)) != len(names)
+                or any(name.count("/") != 1 and name.split("/")[1] not in folders for name in names)):
             raise PrerequisiteFetchError("SOURCE_ARCHIVE_INVALID: the archive must hold its files in one folder.")
         root = roots.pop()
-        expected = {f"{root}/{SOURCE_ARCHIVE_NOTICE}"} | {f"{root}/{source['filename']}" for source in sources}
+        expected = {f"{root}/{SOURCE_ARCHIVE_NOTICE}"} | {f"{root}/{name}" for name, _size, _digest in pinned}
         missing = sorted(expected - set(names))
         if missing:
             raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: {missing[0]} is missing.")
@@ -1667,23 +1786,35 @@ def verify_source_archive(manifest_path: Path, archive_path: Path) -> dict:
                     manifest_bytes, manifest, sources).encode("utf-8"):
                 raise PrerequisiteFetchError(
                     f"SOURCE_ARCHIVE_INVALID: {SOURCE_ARCHIVE_NOTICE} does not match the manifest.")
-            for source in sources:
+            for name, pinned_size, pinned_digest in pinned:
                 digest = hashlib.sha256()
                 size = 0
-                with package.open(f"{root}/{source['filename']}") as stream:
+                with package.open(f"{root}/{name}") as stream:
                     while block := stream.read(CHUNK_SIZE):
                         digest.update(block)
                         size += len(block)
-                if size != source["size_bytes"] or digest.hexdigest() != source["sha256"].lower():
+                if size != pinned_size or digest.hexdigest() != pinned_digest:
                     raise PrerequisiteFetchError(
-                        f"SOURCE_ARCHIVE_INVALID: {source['filename']} does not match its pinned size and SHA-256.")
+                        f"SOURCE_ARCHIVE_INVALID: {name} does not match its pinned size and SHA-256.")
+            by_id = {source["id"]: source for source in sources}
+            served: dict[tuple[str, str], frozenset[bytes]] = {}
+            for source in sources:
+                if shares := source.get("shares"):
+                    filename = by_id[shares["source"]]["filename"]
+                    key = (filename, shares["folder"])
+                    if key not in served:
+                        with package.open(f"{root}/{filename}") as stream:
+                            served[key] = _read_source_repository(stream, shares["folder"], filename).objects
+                    if bytes.fromhex(shares["commit"]) not in served[key]:
+                        raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: {filename} does not hold commit "
+                                                     f"{shares['commit']}, the source of {source['id']}.")
         except (OSError, zipfile.BadZipFile) as exc:
             raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: the archive cannot be read: {exc}") from exc
     return {
         "schema_version": 1,
         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
         "source_count": len(sources),
-        "source_bytes": sum(source["size_bytes"] for source in sources),
+        "source_bytes": sum(size for _name, size, _digest in pinned),
         "archive_bytes": archive_path.stat().st_size,
         "archive_sha256": _sha256_file(archive_path),
     }
