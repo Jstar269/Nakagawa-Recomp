@@ -3748,6 +3748,53 @@ static void test_bounded_game_output(const char *test_executable, const char *ba
     assert(nk_platform_can_relay_game_output());
     assert(nk_launch_runtime_relays_output(session.executable_path));
 
+#if defined(NK_RELAY_TEST_SEAMS)
+    /* #4178: one operation on the run file fails and every later one would work again, so an
+       attempt after the failure is seen. The events still arrive and the error is reported. */
+    NkLaunchTestFileFault faults[] = {
+        {NK_RUN_WRITE, 2, ENOSPC, 0, 0, 0},
+        {NK_RUN_SEEK, 2, EIO, 0, 0, 0},
+        {NK_RUN_TRUNCATE, 1, EACCES, 0, 0, 0},
+    };
+    for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
+        NkLaunchTestFileFault *fault = &faults[i];
+        const bool child_writes = fault->operation == NK_RUN_TRUNCATE;
+        (void)remove(run_path);
+        copy_field(session.boot_event_file_path, sizeof(session.boot_event_file_path), run_path);
+        if (child_writes) {
+            set_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", "20971520");
+            set_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS_AT", "19922944");
+            set_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS", "2");
+        }
+        nk_launch_test_file_fault = fault;
+        assert(nk_launch_start(&session) == NK_OK);
+        assert(nk_launch_wait(&session, -1) == 0);
+        if (child_writes) {
+            restore_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", NULL, false);
+            restore_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS_AT", NULL, false);
+            restore_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS", NULL, false);
+        } else {
+            static const char *const parts[] = {"head\n", "lost\n",
+                                                "BOOT_EVENT phase=probe-flood n=1\n",
+                                                RELAY_TEST_STOP_LINE "\n"};
+            nk_launch_test_join_output(&session);
+            for (size_t j = 0; j < sizeof(parts) / sizeof(parts[0]); j++)
+                assert(nk_launch_test_feed_output(run_path, parts[j], strlen(parts[j])));
+        }
+        memset(&run, 0, sizeof(run));
+        nk_launch_output_finish(&session, relay_test_take_line, &run.lines, 10000u, &run.report);
+        nk_launch_stop(&session);
+        nk_launch_test_file_fault = NULL;
+        assert(run.report.write_error == fault->error);
+        assert(run.report.reached_end && !run.report.read_error && !run.report.dropped_lines);
+        assert(run.lines.lines == 2 && run.lines.probe_events == 1 && run.lines.stop_seen);
+        assert(fault->opens == 1 && fault->calls == fault->nth && !fault->after_failure);
+        assert(run.report.file_bytes == relay_test_file_size(run_path));
+        assert(run.report.file_bytes <= NK_LAUNCH_RUN_LOG_MAX_BYTES);
+        assert(child_writes ? run.report.output_bytes > 20971520u : run.report.file_bytes == 5u);
+    }
+#endif
+
     /* Under the bound, and exactly at it: the file is the output, byte for byte. */
     relay_test_run(&session, run_path, 100000u, false, -1, 0u, &run);
     assert(run.file_size == 100000u && run.report.left_out_bytes == 0u);

@@ -767,8 +767,20 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
    empty, when there is no boot event file or the result does not fit. */
 bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out_size);
 
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
-/* Player-state test builds only: bytes the running game writes, given to the relay of the live
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_LAUNCH_TEST_SEAMS)
+#define NK_RELAY_TEST_SEAMS
+/* Test builds only: the nth file operation of this kind that the output relay makes fails once
+   with this error (#4178). Set before one game starts, cleared once its output is finished. */
+typedef struct {
+    enum { NK_RUN_OPEN, NK_RUN_SEEK, NK_RUN_WRITE, NK_RUN_TRUNCATE } operation;
+    unsigned nth;
+    int error;
+    unsigned calls, opens, after_failure;
+} NkLaunchTestFileFault;
+extern NkLaunchTestFileFault *nk_launch_test_file_fault;
+/* Wait until the relay has read everything the ended game wrote. */
+void nk_launch_test_join_output(NkLaunchSession *session);
+/* Test builds only: bytes the running game writes, given to the relay of the live
    run whose file is run_file_path as if read from the game's output, for tests that write a
    runtime's event after the game has started or ended. False when no live run has that file.
    Not while the game itself is writing. */

@@ -65056,6 +65056,34 @@ static int run_player_state_test(int argc, char **argv) {
         /* The pre-existing per-disc slot survives both launches. */
         assert(nk_platform_file_exists(slot_sentinel));
 
+        /* #4178: a run file that cannot be written is named in the developer log and on stderr. */
+        {
+            NkLaunchTestFileFault fault = {NK_RUN_WRITE, 1, ENOSPC, 0, 0, 0};
+            char expected[NK_MAX_PATH + 128], line[NK_MAX_PATH + 256];
+            unsigned count = 0;
+            nk_launch_test_file_fault = &fault;
+            assert(player_app_launch_game(rep, 0));
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 0);
+            snprintf(expected, sizeof(expected), "game output could not all be written to %s "
+                     "(OS error %d)", rep->boot_event_file_path, ENOSPC);
+            FILE *said = tmpfile();
+            const int errors = test_dup(test_fileno(stderr));
+            assert(said && errors >= 0 && fflush(stderr) == 0);
+            assert(test_dup2(test_fileno(said), test_fileno(stderr)) >= 0);
+            rep->launch_time_ms = 3000;
+            const bool changed = player_app_monitor_game_session(rep, 3500);
+            assert(fflush(stderr) == 0 && test_dup2(errors, test_fileno(stderr)) >= 0);
+            assert(test_close(errors) == 0);
+            nk_launch_test_file_fault = NULL;
+            assert(changed);
+            rewind(said);
+            while (fgets(line, sizeof(line), said)) count += strstr(line, expected) != NULL;
+            assert(fclose(said) == 0 && count == 1);
+            snprintf(expected, sizeof(expected), "game output could not all be written to the "
+                     "run file (OS error %d)", ENOSPC);
+            assert(dev_log_count(rep, expected) == 1u);
+        }
+
         /* #4450: a game that ends on its own while its output cannot be kept in the logs
            folder (a folder that is not empty at the -last name here) keeps its cache file,
            the run's only output, and the developer log says so. */

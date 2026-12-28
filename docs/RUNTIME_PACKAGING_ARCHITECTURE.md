@@ -734,8 +734,10 @@ launcher holds a fixed amount of memory for it:
   left out still names the card. Once the player reads them, a game that writes
   more than 256 KiB of such lines faster than the player takes them waits for
   it; none is dropped.
-* A write the file refuses is reported, as before: the developer log and the
-  launcher's stderr name the OS error, and the run's output is not hidden.
+* If a seek, write or truncate of the file fails, the relay stops writing and
+  never opens the file again. It still reads the game's output and passes the
+  events to the player. The developer log and the launcher's stderr name the
+  first OS error.
 * When the game ends, the player reads what is left of its output for up to 3
   seconds, on its UI thread, so its window does not respond while it waits. A
   process the game started that still holds the output does not keep it
