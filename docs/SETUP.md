@@ -551,7 +551,8 @@ same name and size.
 A homebrew program keeps its saves among its own files, in its folder in `PSP/GAME`. Nakagawa knows those
 files from the copy it made when you added the program, so this backup and **Back up saves** hold only what
 the program wrote or changed there; when that is too big for one, the library says that the automatic backup
-failed. **Restore** puts just these files back, each in its place, and leaves the rest of the folder as it
+failed. A save that already was in the folder when you added the program stays one of its own files, in that
+copy, until the program changes it. **Restore** puts just these files back, each in its place, and leaves the rest of the folder as it
 is. If the program was changed or removed after the backup, they are not restored, and the message names
 the folder; add the program again as it was, start it once, and restore then. When Nakagawa can't tell the
 files apart, because its copy is gone or another version is in the folder, the backup holds the whole folder.
