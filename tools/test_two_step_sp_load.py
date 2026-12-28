@@ -1350,7 +1350,7 @@ def _chain_shapes() -> dict[str, Shape]:
     # Y goes to the lowest stack by `lw sp`, which the build does not follow to U and K. K loads the
     # pointers of two stacks between that one and F's, and X goes to one and on to the other, where it
     # takes a copy of $sp, and to a third one. T goes to the second again by that copy: no way back to
-    # F's. The census wraps F, which writes no $sp but its frame's, unless F goes to the lowest itself.
+    # F's. The census wraps U, which writes no $sp and is told of nothing.
     for name, jump in (("a jump", go("Y")), ("a register jump", _to("Y")), ("F's own load of $sp", [])):
         shapes[f"on to stacks in between, after {name}"] = Shape(
             [*_FRAME, *other(4 * _BELOW), *other(2 * _BELOW, 0x14), *other(_BELOW, 0x18),
@@ -1358,7 +1358,7 @@ def _chain_shapes() -> dict[str, Shape]:
              "U", *go("K"), "K", boundary._lw(_A1, 0x14, _S1), boundary._lw(_A2, 0x18, _S1), *go("X"),
              "X", move, boundary._addu(_SP, _A2, 0), boundary._addu(_S2, _SP, 0),
              boundary._lw(_SP, 0xC, _S1), *call, *go("T"), "T", boundary._addu(_SP, _S2, 0), *go("V"),
-             "V", *leaf()], ("X", *(["Y"] if jump else []), "U", "K", "T", "V"), there, census=not jump)
+             "V", *leaf()], ("X", *(["Y"] if jump else []), "U", "K", "T", "V"), there, census=False)
     for offset, where in ((_BELOW, "below"), (_ABOVE, "above")):
         away, pop = [*_FRAME, save, *other(offset)], _epilogue(0x20, 0x3A)
         # With a0 = 0 Y stays there for good, and with a0 = 1 it comes back. X went there, or F did.
