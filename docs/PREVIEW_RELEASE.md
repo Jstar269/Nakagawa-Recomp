@@ -403,9 +403,11 @@ form. This project's own records in the folder are left out: its JSON files, and
 decrypted copy, if it holds two checksums and nothing else and the second one is that copy's.
 
 An input that shares no run with what it holds is refused: a compressed disc image, and an encrypted module
-(`~PSP`, or `~SCE` in front of it) without its decrypted one. In a folder, every encrypted module needs a decrypted
-file beside it that has the size its header gives and holds its module name. The refusal counts the modules that
-lack one and gives their places among the folder's encrypted files, sorted by path.
+(`~PSP`, or `~SCE` in front of it) without its decrypted one. In a folder, every encrypted module needs its decrypted
+file beside it. That file holds the module's name and has a size that the encrypted header gives: the module's, or
+the data's when the data is not compressed, because that is what a decryptor writes. A copy of another size counts
+when its `.source` note names the encrypted file. The refusal counts the modules that lack one and gives their places
+among the folder's encrypted files, sorted by path.
 
 The recipes for the ZIP and the Linux archive stop when no input is given, unless you set the skip they name. The
 tool itself runs without the option, and the printed event then says `"original_bytes_scan": "NOT_RUN"`. The
@@ -419,7 +421,9 @@ The inputs are private, so this runs only on the maintainer's PC and only the pa
 refusal lists every run by package file, offset and length, with the number of the input, never an input's name or
 bytes. The list ends early, and says so, when the package shares megabytes with an input.
 The tool reads every input once for each 256 MB of package. In measurements a 1.3 GB disc took one minute against
-a package of a few files and 13 minutes against 450 MB, so allow up to an hour for a full package.
+a package of a few files and 13 minutes against 450 MB, so allow up to an hour for a full package. Two made-up discs
+of 3.2 GB together took 7 minutes against v0.1.0's APK, 10 against its Linux archive and 38 against its Windows ZIP,
+with up to 3 GB of memory.
 Inputs with much uncompressed simple data take longer: 64 MB of masks against 64 MB of masks took two minutes.
 
 These bytes do not count, because unrelated files share them. A run is reported when 64 bytes in a row are left
@@ -428,7 +432,8 @@ outside them, or when one of the two rules for simple data below reports it:
 - a 32-byte stretch of filler: fewer than 8 different byte values, 24 or more zeros, a pattern that repeats every 16
   bytes or less, or bytes or whole 16-, 32- or 64-bit numbers with one constant step;
 - the public tables that `_public_tables` in `tools/stage_install.py` lists with their sources, such as the CRC-32
-  table and the powers of ten. Add one there only when a public source defines every byte of it.
+  and Deflate tables of zlib, the constants of SHA-256 and the powers of ten. Add one there only when the scan has
+  reported it and a public source defines every byte of it.
 
 Simple data, such as a picture with a few palette entries, a mask or a table of small numbers, can be filler in every
 32-byte stretch. The second rule judges a long shared run as a whole. It leaves out only the patterns of 16 bytes or
@@ -439,10 +444,10 @@ be.
 
 The third rule is for pictures and maps of flat areas, in which nearly everything is left out. It takes all runs of
 512 bytes or more in one package file that the other rules do not report, and judges them together. Each is written
-as an outline: the rest, and the first 16 bytes and the length of every left-out part. Runs with the same outline
-count once. The runs are reported when they have 4,096 bytes or more and their outlines need 400 bytes or more after
-deflate. A left-out part of up to 4,000 bytes stays inside a run of 8 KiB or more, and one of up to 32,000 bytes
-inside a run of 64 KiB or more. A longer one may divide the run.
+as an outline: the rest, and the first 16 bytes and the length of every left-out part that is no public table. Runs
+with the same outline count once. The runs are reported when they have 4,096 bytes or more and their outlines need
+400 bytes or more after deflate. A left-out part of up to 4,000 bytes stays inside a run of 8 KiB or more, and one of
+up to 32,000 bytes inside a run of 64 KiB or more. A longer one may divide the run.
 
 The bytes of a ZIP or APK outside its entries' data are scanned too: anything before the first entry or between two,
 the headers, a signing block and the comment. They are listed as `(archive bytes outside the entries, from <offset>)`.
@@ -456,6 +461,10 @@ What the scan does not show:
 - The bytes of a `.tar.gz` outside its files, such as the headers and the padding, are not scanned.
 - A compressed or encrypted file inside the package is compared as it is stored. What it holds is not seen.
 - Other public code and tables that the game carries too are reported like any other run. Check every listed run.
+  To see what to expect, a made-up PSP program that links zlib, libpng, libjpeg, Lua, Vorbis, Expat, Mbed TLS and the
+  C++ runtime was compared with v0.1.0's files. The APK shares one run with it and the Linux archive three, all
+  tables of Vorbis and libjpeg. The Windows ZIP shares mostly the messages of libpng and of the C++ runtime. The
+  bundled demos share the PSPDEV C library with any program built with PSPDEV.
 
 ### Linux archive
 
