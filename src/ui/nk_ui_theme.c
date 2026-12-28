@@ -6,6 +6,8 @@
 static const NkUiTheme g_n1_theme = {
     0x10151CFFu, /* ink */
     0xF5F7FAFFu, /* paper */
+    0xE3EAF2FFu, /* welcome_intro */
+    0x8A95A5FFu, /* welcome_edge */
     0x0B0F14FFu, /* page / surface */
     0x121821FFu,
     0x18202BFFu,

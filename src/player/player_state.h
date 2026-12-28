@@ -663,6 +663,7 @@ typedef struct {
     /* "Tell me when a newer version is out?" was answered, or the switch above was used
        (#5840), so the question is asked once. Missing in a file reads as not asked. */
     bool update_question_asked;
+    bool welcome_done;
     /* Discord status (#2259): while a game runs, the Discord app on this PC shows its title,
        play mode and elapsed time. Off by default (owner decision 2026-11-08); it cannot be
        turned on while the build has no Discord application ID (nk_discord_available). */
@@ -1900,6 +1901,7 @@ struct PlayerApp {
        or scripted run shows the page it names. Memory only: nickname_asked and settings.json
        are left as they are. */
     bool nickname_prompt_held;
+    bool settings_found;
     /* The same for the question about newer versions (#5840), also where this player cannot
        check for updates. */
     bool update_question_held;

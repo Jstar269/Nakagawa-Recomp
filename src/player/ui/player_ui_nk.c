@@ -204,6 +204,7 @@ typedef struct {
 #define PLAYER_UI_SAVES_STATUS_LEAD_MAX 1024u
 
 struct PlayerUiNk {
+    PlayerOpening opening;
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
     bool clock_held;        /* frames are drawn at held_clock_s, not the time of day (#2124) */
     double held_clock_s;
@@ -5179,6 +5180,10 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
     }
 }
 
+PlayerOpening *player_ui_opening(PlayerUiNk *player) {
+    return &player->opening;
+}
+
 bool player_ui_nk_at_library_root(const PlayerUiNk *player) {
     return player != NULL && player->ready &&
            nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY &&
@@ -5683,6 +5688,8 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
                      translated[i].type == NK_UI_EV_BACK)) {
             continue;
         }
+        if (player->opening.page == PLAYER_OPEN_WELCOME && translated[i].type == NK_UI_EV_BACK)
+            continue;
         if (player_ui_love_all_take(player, &translated[i])) continue;
         if (translated[i].type == NK_UI_EV_BACK && translated[i].down) {
             player->pending_sound = PLAYER_UI_SOUND_BACK;
@@ -7511,6 +7518,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (player->job_screen && !app->asking_cancel &&
         player_ui_flow_screen(app) != player->job_screen)
         nk_ui_drop_input(player->ui);
+    PlayerOpening *opening = &player->opening;
+    bool leaving_intro = opening->page == PLAYER_OPEN_START || opening->page == PLAYER_OPEN_WELCOME;
+    int destination = app->active_view == VIEW_SETUP_WIZARD ? PLAYER_OPEN_SETUP + (int)app->wizard.step :
+        !player_ui_nk_flow_view(app->active_view) && player_ui_nk_at_library_root(player)
+            ? PLAYER_OPEN_LIBRARY : PLAYER_OPEN_OTHER;
+    player_ui_opening_frame(opening, player->ui, scale, now_s, player_app_reduce_motion(app), destination);
+    bool intro = opening->page == PLAYER_OPEN_START || opening->page == PLAYER_OPEN_WELCOME;
     nk_ui_begin(player->ui, now_s);
     player->shown_count = 0u;
     {
@@ -7529,7 +7543,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player->leave_focus_pending = false;
         route = nk_ui_router_current(player->router);
     }
-    if (!player_ui_nk_flow_view(app->active_view)) {
+    if (!intro && !opening->moving && !player_ui_nk_flow_view(app->active_view)) {
         /* Games an older Nakagawa built: player_state says when the prompt or
            a launch's reminder is up, and the route follows it, over the
            library or the title page. Back pops the route; that answers with
@@ -7599,7 +7613,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
     /* The question about newer versions (#5840) follows player_state the same way, over the
        library only. Another view, a game or a build takes it down unanswered. */
-    const bool update_question = player_app_update_question_visible(app);
+    const bool update_question = !intro && !leaving_intro && !opening->moving &&
+                                 player_app_update_question_visible(app);
     if (player->update_question_pushed && route != PLAYER_UI_ROUTE_UPDATE_QUESTION) {
         player->update_question_pushed = false;
         if (update_question) {
@@ -8009,8 +8024,25 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                        &model.verify_offers_cancel)) {
             model.verify_notice = player->verify_notice;
         }
-        player_ui_library_backdrop(player, app, count, now_s, &model);
-        action = player_ui_screen_library(player->ui, &model);
+        if (intro) {
+            action = player_ui_screen_welcome(player->ui, scale.logical_w, scale.logical_h,
+                                              opening->page == PLAYER_OPEN_START);
+            if (action.kind == PLAYER_UI_ACTION_WELCOME) {
+                opening->welcome = false;
+                opening->demo = action.choice_index == 1;
+            }
+        } else {
+            if (opening->demo) {
+                opening->demo = false;
+                for (size_t i = 0; i < count; i++) {
+                    if (!player->titles[i].is_demo) continue;
+                    nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_ITEM(i));
+                    break;
+                }
+            }
+            player_ui_library_backdrop(player, app, count, now_s, &model);
+            action = player_ui_screen_library(player->ui, &model);
+        }
         if (action.kind == PLAYER_UI_ACTION_OPEN_TITLE && action.title_index < count) {
             if (app->request_launch && (size_t)app->request_launch_index != action.title_index)
                 player_app_discard_launch_request(app);

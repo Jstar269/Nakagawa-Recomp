@@ -1992,7 +1992,14 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     bool use_next_ui = player_ui_nk_view_active(next_ui, app);
     if (!app || !running || !event) return false;
     if (player_press_is_dropped(app, event)) return true;
+    /* SDL reports touch and pen presses as mouse presses too. Take only the mouse event. */
+    if (use_next_ui && (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                        event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) &&
+        player_ui_skip_start(player_ui_opening(next_ui))) return true;
     event = player_back_as_escape(app, next_ui, event, &escape);
+    if (use_next_ui && player_ui_opening(next_ui)->page == PLAYER_OPEN_WELCOME &&
+        (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))
+        return player_ui_nk_handle_event(next_ui, event);
     /* Every key and pad press ends touch input, the ones answered below before the UI sees
        them included, so the focus ring shows again (#4629). Keys typed into the find box or
        the nickname editor stay theirs. */
@@ -4474,6 +4481,16 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_ADD_DISC) {
         app->request_file_picker = true;
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_WELCOME) {
+        app->settings.welcome_done = true;
+        (void)player_app_persist_settings(app);
+        if (action->choice_index == 0) {
+            player_app_start_setup_wizard(app);
+            player_app_wizard_next(app);
+            if (app->wizard.step == WIZARD_STEP_ONLINE_OPTIONS) player_app_wizard_next(app);
+        }
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_START_WIZARD) {
@@ -10004,9 +10021,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "nickname-prompt") == 0 ||
                    strcmp(test_view, "first-start") == 0) {
-            /* The library under the first-launch nickname prompt (#2197), which shows
-               while the settings have not answered it; first-start also asks the question
-               about newer versions after it (#5840). */
+            /* Named first-run pages start over the library. */
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "experimental-library") == 0) {
             /* In-memory synthetic card for rendered UI regression; it is never
@@ -11033,6 +11048,7 @@ static void player_loop_start(PlayerRun *run) {
        process-exit monitoring alive while the user is idle; staging progress
        and normal input still wake the loop immediately. */
     player_ui_test_begin_first_frame(&run->ui_test);
+    player_ui_opening(run->next_ui)->loading = run->package_status_job != NULL;
     /* The launcher music (#2207) starts with the first frame, so that frame
        already shows its state; a game the player was started with keeps it
        stopped. */
@@ -11714,6 +11730,7 @@ static void player_frame_requests(PlayerRun *run) {
             run->build_check_session_generation, run->build_check_cache_generation,
             &run->build_check_pending);
     }
+    player_ui_opening(run->next_ui)->loading = run->package_status_job != NULL;
     if (run->package_status_job) {
         player_ui_test_catalog_drive(&run->package_status_job->catalog_test);
     }
@@ -12207,20 +12224,12 @@ int main(int argc, char *argv[]) {
         player_apply_test_view(&run.app, run.test_view);
         player_ui_test_prepare_app(&run.ui_test, &run.app);
         player_ui_test_apply_motion(&run.ui_test, &run.app);
-        /* A --screenshot, --view or scripted run shows the page it names
-           (tools/capture_native_screenshots.py), so the first-launch nickname prompt
-           (#2197) stays down for it, in memory only; --view=nickname-prompt asks for it. So
-           does the question about newer versions (#5840), which --view=first-start asks for
-           after the prompt; a run without a window never asks it, nor does a player that has
-           no way to check (Android). */
+        /* Only the named editor opens by itself. The update question waits for the library. */
         const bool first_start =
             run.test_view != NULL && strcmp(run.test_view, "first-start") == 0;
         const bool named_page = run.screenshot_path != NULL || run.test_view != NULL ||
                                 player_ui_test_active(&run.ui_test);
-        if (named_page && !first_start &&
-            !(run.test_view != NULL && strcmp(run.test_view, "nickname-prompt") == 0)) {
-            run.app.nickname_prompt_held = true;
-        }
+        run.app.nickname_prompt_held = !run.test_view || strcmp(run.test_view, "nickname-prompt") != 0;
         run.app.update_question_held =
             (!first_start && (named_page || run.app.launch_headless ||
                               player_host_dialogs_hidden())) ||
@@ -12232,6 +12241,18 @@ int main(int argc, char *argv[]) {
         code = player_command_line_launch(&run);
     }
     if (code == PLAYER_RUN_CONTINUE) code = player_open_window(&run);
+    if (code == PLAYER_RUN_CONTINUE) {
+        PlayerOpening *opening = player_ui_opening(run.next_ui);
+        *opening = player_ui_start(
+            run.launch_now || run.launch_title || run.launch_index_requested || run.app.is_game_running ||
+                run.initial_iso_path || run.deferred_pick_path[0],
+            run.test_view || run.screenshot_path || player_ui_test_active(&run.ui_test),
+            run.interactive_window && !run.app.launch_headless, run.user_library_count > 0,
+            run.app.settings_found || run.app.settings.welcome_done,
+            run.app.settings.nickname_asked || strcmp(run.app.settings.nickname, NK_NICKNAME_DEFAULT));
+        if (run.test_view && !strcmp(run.test_view, "first-start") && !run.app.settings.nickname_asked)
+            opening->welcome = true;
+    }
     if (code == PLAYER_RUN_CONTINUE) code = player_capture_screenshot(&run);
     if (code != PLAYER_RUN_CONTINUE) {
         nk_platform_single_instance_release(&run.instance);

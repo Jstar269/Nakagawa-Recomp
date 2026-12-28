@@ -40518,6 +40518,7 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"launcher_music_volume", "30"}, {"save_backup_keep", "2"}, {"launcher_game_music", "false"},
     {"launcher_theme", "\"walk-theme\""}, {"theme_unlocks", "[\"walk-theme\"]"},
     {"library_sort", "\"name\""}, {"share_system_libraries", "false"}, {"build_speed", "\"fastest\""},
+    {"welcome_done", "true"},
     {"check_updates_at_start", "true"}, {"update_question_asked", "true"}, {"discord_presence", "true"},
     {"achievements_enabled", "true"}, {"download_cover_art", "true"}, {"cheats", "true"},
     {"rebuild_prompt_version", "\"0.1.0\""}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},
@@ -41254,6 +41255,7 @@ static void test_player_update_question(void) {
     assert(!player_app_update_question_visible(app) && !app->settings.check_updates_at_start);
     saved = read_text_file(path);
     assert(saved && strstr(saved, "\"update_question_asked\": true") != NULL &&
+           strstr(saved, "\"welcome_done\": true") != NULL &&
            strstr(saved, "\"check_updates_at_start\": false") != NULL);
     free(saved);
     player_app_init(app);

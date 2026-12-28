@@ -527,6 +527,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_TITLE_INBOX,
                /* #4212: an Android game's page with Choose exported file, or its working line. */
                FLOW_PAGE_TITLE_ANDROID_FILE,
+               FLOW_START, FLOW_WELCOME,
                /* The end of the pages, those that stand past FLOW_COUNT included. */
                FLOW_END } FlowCase;
 
@@ -2309,6 +2310,8 @@ static const char *error_long_reason(size_t bytes) {
 static FlowCase g_flow_case;
 
 static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
+    if (which == FLOW_START || which == FLOW_WELCOME)
+        return player_ui_screen_welcome(ui, g_flow_width, g_flow_height, which == FLOW_START);
     PlayerUiAction none = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
     if (which == FLOW_FAILED_FRAME) {
         NkUiLayout open;
@@ -11589,6 +11592,99 @@ static void test_library_find_filter_and_cap(void) {
           "and types what follows it");
 }
 
+/* Launcher motion from #6152. Drive the same clock and page layouts as the player. */
+static void test_opening(void) {
+    static const struct {
+        bool direct, named, window, games, saved, nickname, start, welcome;
+    } cases[] = {
+        {0,0,1,0,0,0,1,1}, {1,0,1,0,0,0,0,0}, {0,1,1,0,0,0,0,0}, {0,0,0,0,0,0,0,0},
+        {0,0,1,1,0,0,1,0}, {0,0,1,0,1,0,1,0}, {0,0,1,0,0,1,1,0}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        PlayerOpening o = player_ui_start(cases[i].direct, cases[i].named, cases[i].window,
+                                          cases[i].games, cases[i].saved, cases[i].nickname);
+        CHECK(o.start == cases[i].start && o.welcome == cases[i].welcome, "opening pages");
+    }
+    NkUi *ui;
+    NkUiScale scale = {1, 1280, 800};
+    PlayerOpening o = player_ui_start(false, false, true, false, false, false);
+    const NkUiId mark = NK_UI_ID(NK_UI_ID_SCREEN_WELCOME, 2u);
+    const NkUiId bar = nk_ui_child_id(NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x10u), 2u);
+    const double times[] = {2, 2.99, 3, 4, 4.65, 5, 5.04, 5.2, 5.4, 5.6, 5.64999, 5.65};
+    int last[4] = {0};
+    (void)flow_case_layout(FLOW_START, 1280, 800, &ui);
+    for (size_t i = 0; i < sizeof(times) / sizeof(times[0]); ++i) {
+        o.loading = i == 2;
+        if (i == 5) o.welcome = false;
+        player_ui_opening_frame(&o, ui, scale, times[i], false, PLAYER_OPEN_LIBRARY);
+        CHECK(o.start == (i < 3), "one second, then only as long as loading takes");
+        nk_ui_begin(ui, times[i]);
+        (void)draw_flow_case(ui, o.start ? FLOW_START : o.welcome ? FLOW_WELCOME : FLOW_PAGE_LIBRARY);
+        const NkUiDrawList *list = nk_ui_end(ui);
+        CHECK(list && nk_ui_draw_list_valid(list), "both pages form a valid frame");
+        if (!list) break;
+        size_t marks = 0;
+        for (uint32_t j = 0; j < list->ncmd; ++j) {
+            const NkUiDrawCmd *c = &list->cmd[j];
+            if (c->element_id != mark && c->element_id != bar) continue;
+            if (i == 10 && !marks) memcpy(last, c->bounds, sizeof(last));
+            if (i == 11 && !marks) CHECK(!memcmp(last, c->bounds, sizeof(last)), "lands on the bar");
+            marks++;
+        }
+        CHECK(marks == nk_ui_art_n1_mark()->count, "one mark throughout");
+        if (i == 4) CHECK(nk_ui_focused(ui) == NK_UI_ID(NK_UI_ID_SCREEN_WELCOME, 16u), "Add first");
+        if (i == 6) CHECK(fabsf(o.level - 0.93f) < 1e-5f && nk_ui_in_motion(ui), "one wave step");
+        if (i == 11) CHECK(!o.moving && !nk_ui_in_motion(ui), "glide stops requesting frames");
+    }
+    o = player_ui_start(false, false, true, false, true, false);
+    CHECK(player_ui_skip_start(&o) && !player_ui_skip_start(&o), "only the first press skips");
+    o.start = true;
+    player_ui_opening_frame(&o, ui, scale, 8, true, PLAYER_OPEN_LIBRARY);
+    CHECK(!o.start && !o.moving && o.level == 0, "Reduce motion with a loaded library");
+    o = player_ui_start(false, false, true, false, false, false);
+    o.loading = true;
+    player_ui_opening_frame(&o, ui, scale, 8, true, PLAYER_OPEN_LIBRARY);
+    CHECK(o.start && o.level == 1, "Reduce motion still covers loading");
+    o.loading = false;
+    player_ui_opening_frame(&o, ui, scale, 8.1, true, PLAYER_OPEN_LIBRARY);
+    CHECK(o.page == PLAYER_OPEN_WELCOME && !o.moving, "cut immediately when ready");
+    nk_ui_begin(ui, 8.1);
+    (void)draw_flow_case(ui, FLOW_WELCOME);
+    CHECK(nk_ui_end(ui), "welcome before setup");
+    o.welcome = false;
+    for (int step = 0; step < 3; step++) {
+        int choose = step != 1;
+        int page = PLAYER_OPEN_SETUP + (choose ? WIZARD_STEP_SELECT_GAME : WIZARD_STEP_INSPECT_VERIFY);
+        for (int frame = 0; frame < 3; frame++) {
+            double now = 9 + step + frame * 0.4;
+            player_ui_opening_frame(&o, ui, scale, now, false, page);
+            nk_ui_begin(ui, now);
+            (void)draw_flow_case(ui, choose ? FLOW_WIZ_CHOOSE : FLOW_WIZ_VERIFY);
+            const NkUiDrawList *list = nk_ui_end(ui);
+            CHECK(list && nk_ui_draw_list_valid(list), "setup slide draws");
+            if (!list || frame != 1) continue;
+            NkUiRect card;
+            NkUiId card_id = flow_card_id(ui);
+            CHECK(nk_ui_element_rect(ui, card_id, &card), "incoming card");
+            size_t cards = 0, marks = 0;
+            for (uint32_t j = 0; j < list->ncmd; j++) {
+                const NkUiDrawCmd *c = &list->cmd[j];
+                if (c->element_id == nk_ui_child_id(FLOW_ID_TOP, 2u)) marks++;
+                if (c->element_id != card_id || c->kind != NK_UI_DRAW_RECTANGLE) continue;
+                if (!cards) CHECK((c->bounds[0] - card.x) * (step == 2 ? -1 : 1) > 0, "slide direction");
+                cards++;
+            }
+            CHECK(cards == (step ? 2u : 1u) && marks == nk_ui_art_n1_mark()->count, "one fixed bar");
+        }
+    }
+    for (int i = 0; i < PLAYER_UI_WIZARD_ROUTE_STEPS; i++) {
+        player_ui_opening_frame(&o, ui, scale, 12 + i, true, PLAYER_OPEN_SETUP + i);
+        CHECK(!o.moving && fabsf(o.level - (1 - (float)i / (PLAYER_UI_WIZARD_ROUTE_STEPS - 1))) < 1e-6f,
+              "Reduce motion cuts to each step's level");
+    }
+    nk_ui_destroy(ui);
+}
+
 static void test_every_screen_fits_the_window(void) {
     static char dump[CASE_DUMP_CAP];
     /* The default window, the minimum, a small laptop's maximised window, and
@@ -11619,6 +11715,11 @@ static void test_every_screen_fits_the_window(void) {
     }
     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
         g_flow_text_size_pct = text_sizes[t];
+        for (int which = FLOW_START; which <= FLOW_WELCOME; which++) {
+            CHECK(flow_case_fits((FlowCase)which, 1280, 960, dump, sizeof(dump)) &&
+                  flow_case_fits((FlowCase)which, 1280, 720, dump, sizeof(dump)) &&
+                  flow_case_fits((FlowCase)which, 1600, 720, dump, sizeof(dump)), "opening pages fit");
+        }
         for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
             for (int which = FLOW_BUILD; which < FLOW_COUNT; ++which) {
                 char message[160];
@@ -27361,6 +27462,7 @@ int main(int argc, char **argv) {
     test_error_card_focus_ring_settles();
     test_error_card_hint_shows_whole();
     test_page_key_before_the_first_layout();
+    test_opening();
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
     test_cheats_say_experimental();

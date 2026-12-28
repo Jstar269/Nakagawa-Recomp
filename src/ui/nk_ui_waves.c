@@ -90,13 +90,16 @@ bool nk_ui_waves_palette(unsigned tint_index, NkUiWavePalette *out) {
     }
     /* The waves sit on the N1 page; its theme token is the one surface they are
        solved against, never a second copy of the colour. */
-    out->cap = nk_ui_waves_compute_cap(out, nk_ui_theme_n1()->surface);
+    uint32_t surface = nk_ui_theme_n1()->surface;
+    out->cap = nk_ui_waves_compute_cap(out, surface, NK_UI_WAVES_LUMINANCE_MAX,
+                                       NK_UI_WAVES_ALPHA_CAP_MAX);
+    out->welcome_cap = nk_ui_waves_compute_cap(out, surface, NK_UI_WAVES_WELCOME_MAX, 0.6f);
     return true;
 }
 
-float nk_ui_waves_compute_cap(const NkUiWavePalette *palette, uint32_t surface_rgba) {
+float nk_ui_waves_compute_cap(const NkUiWavePalette *palette, uint32_t surface_rgba,
+                              float limit, float high) {
     float low = 0.0f;
-    float high = NK_UI_WAVES_ALPHA_CAP_MAX;
     unsigned iteration;
     unsigned i;
     if (palette == NULL) {
@@ -106,8 +109,7 @@ float nk_ui_waves_compute_cap(const NkUiWavePalette *palette, uint32_t surface_r
         float middle = (low + high) * 0.5f;
         bool within_limit = true;
         for (i = 0; i < NK_UI_WAVES_RIBBON_COUNT; ++i) {
-            if (nk_ui_composite_luminance(surface_rgba, palette->rgba[i], middle) >
-                NK_UI_WAVES_LUMINANCE_MAX) {
+            if (nk_ui_composite_luminance(surface_rgba, palette->rgba[i], middle) > limit) {
                 within_limit = false;
                 break;
             }
@@ -175,7 +177,8 @@ bool nk_ui_waves_contrast_ok(const NkUiWavePalette *palette, uint32_t surface_rg
     if (palette == NULL || !isfinite(luminance_limit) || luminance_limit <= 0.0f) {
         return false;
     }
-    cap = nk_ui_waves_compute_cap(palette, surface_rgba);
+    cap = nk_ui_waves_compute_cap(palette, surface_rgba, NK_UI_WAVES_LUMINANCE_MAX,
+                                  NK_UI_WAVES_ALPHA_CAP_MAX);
     if (cap < 0.0f || cap > NK_UI_WAVES_ALPHA_CAP_MAX + 1e-6f) {
         return false;
     }
@@ -302,7 +305,7 @@ bool nk_ui_waves_render_command(const NkUiWavesCommand *source, uint32_t width,
                 double distance = (vertical - centers[i]) / half_widths[i];
                 double absolute_distance = fabs(distance);
                 double body = 1.0 - (double)nk_ui_smoothstep((float)absolute_distance);
-                double peak = 0.12 + 0.07 * g_ribbon_depth[i];
+                double peak = (0.12 + 0.07 * g_ribbon_depth[i]) * (1.0 + 2.0 * command.level);
                 float ribbon_alpha = (float)(peak *
                     (0.45 * body * body + 0.55 * exp(-30.0 * distance * distance)));
                 unsigned channel;
