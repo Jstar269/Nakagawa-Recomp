@@ -927,7 +927,6 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_HELP_LAUNCHER_MUSIC "Plays music while you're in the launcher."
 #define NK_UI_EN_SETTINGS_HELP_MENU_SOUNDS "Plays short sounds as you move and choose in the launcher."
 #define NK_UI_EN_SETTINGS_HELP_MUSIC_VOLUME "Sets how loud launcher music and game page music are."
-#define NK_UI_EN_SETTINGS_HELP_PLAY_MODE "Choose Authentic for the original game, or Enhanced for extras such as sharper textures."
 #define NK_UI_EN_SETTINGS_HELP_RESOLUTION "Higher resolutions look sharper but need more graphics power."
 #define NK_UI_EN_SETTINGS_HELP_SAVE_BACKUPS "Backs up changed saves before a game starts, and keeps this many copies for each game."
 #define NK_UI_EN_SETTINGS_HELP_SCALING "How games are enlarged to fit: Sharp is crisp, Bilinear softer, Integer keeps pixels even."
