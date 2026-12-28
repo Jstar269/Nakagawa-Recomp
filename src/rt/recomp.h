@@ -1855,7 +1855,7 @@ typedef struct SrModuleCode {
 typedef enum SrModuleBindResult {
     SR_MODULE_BIND_OK = 0,
     SR_MODULE_BIND_UNSUPPORTED,           /* code->unsupported_reason is set */
-    SR_MODULE_BIND_ALREADY_BOUND,         /* one live instance per translation */
+    SR_MODULE_BIND_ALREADY_BOUND,         /* bound, and it cannot have another image now */
     SR_MODULE_BIND_BAD_BASE,              /* fixed image off its link address, or range overflow */
     SR_MODULE_BIND_OVERLAP,               /* another bound image owns part of the range */
     SR_MODULE_BIND_IMAGE_UNREADABLE,      /* the image range is not guest memory */
@@ -2013,11 +2013,60 @@ void sr_module_code_sha256(const void *bytes, size_t size, char out[65]);
  * present, not whose file it is. */
 uint64_t sr_module_code_fnv1a64(const void *bytes, size_t size);
 const char *sr_module_bind_result_name(SrModuleBindResult result);
-/* Bind `code` with its image already laid out in guest memory at `base`. */
+/* Bind `code` with its image already laid out in guest memory at `base`. A relocatable module
+ * the game loads again while it is loaded binds once for each image. */
 SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
                                        SrModuleBindDetail *detail);
+/* Whether `code` can have another image now: it is not bound, or it is relocatable and
+ * SR_MODULE_SHARED_MAX leaves room for one more module loaded twice. */
+int  sr_module_code_admits_image(const SrModuleCode *code);
+/* Unbind the image bound at `base`; the module's other images stay bound. */
+void sr_module_code_unbind_at(const SrModuleCode *code, uint32_t base);
+/* The same for a module with one image: a code overlay, which never has two. */
 void sr_module_code_unbind(const SrModuleCode *code);
+/* Whether the module has an image, and the base of the one bound in the lowest slot. */
 int  sr_module_code_is_bound(const SrModuleCode *code, uint32_t *base_out);
+
+/* ---- Several images of one translation (#3974) -----------------------------
+ * A PSP loads a module that is loaded already a second time, as a new module with an image of
+ * its own. The bodies of a translation name every address of their image through one variable,
+ * *code->base, so it can name one image at a time. With one image it never changes. From the
+ * second one on it belongs to the running guest thread, as its return records do:
+ *  - whatever enters a body from outside its module names the image that holds the body's
+ *    address, and gives the caller's back when the body returns: the dispatcher's native call,
+ *    a tail drain and an import linked to a module's export. A direct call between two bodies
+ *    stays in one module, so in one image;
+ *  - sr_aot_return_boundary_stack_swap, which the scheduler calls around every switch of guest
+ *    threads, swaps the variable's value too.
+ * A run that never loads a module twice pays a test of sr_module_shared_count for each entry and
+ * thread switch, and a test of the saved pointer for each return. */
+#define SR_MODULE_SHARED_MAX 16u
+/* Modules that have had two images at once in this run. A module stays counted after it is back
+ * to one image or none, because a thread may still hold the base of an image that is gone. */
+extern uint32_t sr_module_shared_count;
+/* The base variables of those modules, for a guest thread that is switched out. `count` is how
+ * many there were then: a thread switched out before a module's second load ran with its first
+ * image's base. */
+typedef struct SrModuleBases {
+    uint32_t count;
+    uint32_t base[SR_MODULE_SHARED_MAX];
+} SrModuleBases;
+void sr_module_bases_swap(SrModuleBases *other);
+/* What sr_module_leave gives back; NULL when the entry changed nothing. */
+typedef struct SrModuleEntry {
+    uint32_t *base;
+    uint32_t outer;
+} SrModuleEntry;
+SrModuleEntry sr_module_enter_shared(uint32_t target);
+/* Inlined at -O0 too, the runtime's default: every dispatch passes through both. */
+static inline __attribute__((always_inline)) SrModuleEntry sr_module_enter(uint32_t target) {
+    SrModuleEntry entry = {NULL, 0u};
+    if (__builtin_expect(sr_module_shared_count != 0u, 0)) entry = sr_module_enter_shared(target);
+    return entry;
+}
+static inline __attribute__((always_inline)) void sr_module_leave(SrModuleEntry entry) {
+    if (__builtin_expect(entry.base != NULL, 0)) *entry.base = entry.outer;
+}
 /* Dispatch: the native body for pc when a bound image owns pc. *in_bound_image is set
  * whenever pc lies in a bound image, so the caller treats that image as the only
  * authority for its range even when no body exists there. */
@@ -2190,6 +2239,7 @@ typedef struct {
     SrAotReturnBoundary *top;
     size_t drains_live;        /* tail drains running a body on this fiber (sr_tail_drain_run) */
     size_t scopes_live;        /* callback or interrupt scopes open on this fiber */
+    SrModuleBases module_bases; /* which image of a module loaded twice its bodies run in (#3974) */
 } SrAotReturnBoundaryStack;
 
 /* A same-fiber callback or interrupt may run while caller frames are suspended.

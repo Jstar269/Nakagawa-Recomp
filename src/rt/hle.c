@@ -2950,7 +2950,8 @@ void var_import_patch(const SrVarImport *imp, uint32_t base, uint32_t delta) {
 }
 
 /* An image leaves: its own imports are dropped, every import linked to one of its exported
- * variables is unlinked (and waits again), and its exports go. */
+ * variables is unlinked, and its exports go. An unlinked import links to the next loaded image
+ * that exports the variable, a second instance of the module for one (#3974), or waits again. */
 void var_owner_remove(uint32_t owner) {
     unsigned kept = 0;
     for (unsigned i = 0; i < s_var_link_count; i++) {
@@ -2968,6 +2969,12 @@ void var_owner_remove(uint32_t owner) {
     for (unsigned i = 0; i < s_var_export_count; i++)
         if (s_var_exports[i].owner != owner) s_var_exports[kept++] = s_var_exports[i];
     s_var_export_count = kept;
+    for (unsigned i = 0; i < s_var_link_count; i++) {
+        SrVarLink *link = &s_var_links[i];
+        const SrVarExport *e =
+            link->linked ? NULL : var_export_find(link->imp->library, link->imp->nid);
+        if (e) var_link_one(link, e);
+    }
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST
@@ -2991,7 +2998,7 @@ void unload_prx_image(uint32_t base) {
         /* Unbinding first retires the translation's dispatch and fetch authority and
          * its stale-code records, so nothing placed here later can reach this module's
          * bodies; then the exports and the memory go. */
-        if (img.code) sr_module_code_unbind(img.code);
+        if (img.code) sr_module_code_unbind_at(img.code, img.base - img.code->link_low);
         sr_hle_unregister_late_imports_in_range(img.base, img.end);
         var_owner_remove(img.base);
         if (img.alloc_uid != 0u && img.alloc_uid != 0xFFFFFFFFu) free_block(img.alloc_uid);
@@ -5131,7 +5138,9 @@ static int link_started_export(CpuState *s, uint32_t nid) {
     }
     if (sr_perf_enabled) sr_perf_aot_begin(target);
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_AOT);
+    const SrModuleEntry image = sr_module_enter(target);
     sr_call_body(gfn, s);   /* completes the export's tail chain inside its span (#855) */
+    sr_module_leave(image);
     sr_exec_leave(exec_previous);
     if (sr_perf_enabled) sr_perf_aot_end();
     return 1;

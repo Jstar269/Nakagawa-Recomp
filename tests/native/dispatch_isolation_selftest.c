@@ -914,9 +914,9 @@ static void test_runtime_module_binding_is_the_authority_for_its_range(void) {
     CHECK(sr_lookup(MODULE_BASE_LOW + MODULE_GAP_OFF) == NULL &&
           !sr_exec_span_owns_fetch(MODULE_BASE_LOW + MODULE_GAP_OFF),
           "a static span over a bound module's gap word must not own that fetch");
-    CHECK(sr_module_code_bind(&k_module_a, MODULE_BASE_ODD, &detail) ==
-              SR_MODULE_BIND_ALREADY_BOUND,
-          "one translation has at most one live binding");
+    CHECK(sr_module_code_bind(&k_module_a, MODULE_BASE_LOW, &detail) ==
+              SR_MODULE_BIND_OVERLAP && detail.address == MODULE_BASE_LOW,
+          "a second image of the same module may not overlap the first");
     CHECK(sr_module_code_bind(&k_module_b, MODULE_BASE_LOW + 0x80u, &detail) ==
               SR_MODULE_BIND_OVERLAP && detail.address == MODULE_BASE_LOW,
           "a second image may not overlap a bound one");
@@ -954,6 +954,9 @@ static void test_runtime_module_binding_is_the_authority_for_its_range(void) {
           "a fixed-address translation binds only at its link addresses");
     CHECK(sr_module_code_bind(&k_module_fixed, 0u, &detail) == SR_MODULE_BIND_OK,
           "a fixed-address translation binds at base 0");
+    CHECK(!sr_module_code_admits_image(&k_module_fixed) &&
+              sr_module_code_bind(&k_module_fixed, 0u, &detail) == SR_MODULE_BIND_ALREADY_BOUND,
+          "a fixed-address translation has one address, so it has at most one image");
     Probe fixed = probe(MODULE_FIXED_LINK, PROBE_PC, PROBE_RA);
     CHECK(fixed.body_ran && fixed.v0 == 0xa0u, "a fixed-address module dispatches at its link address");
     sr_module_code_unbind(&k_module_fixed);
@@ -970,6 +973,197 @@ static void test_runtime_module_binding_is_the_authority_for_its_range(void) {
     CHECK(sr_module_code_fnv1a64("", 0u) == 0xcbf29ce484222325ull &&
           sr_module_code_fnv1a64("a", 1u) == 0xaf63dc4c8601ec8cull,
           "the module identity digest matches the shared FNV-1a/64 vectors");
+    sr_module_code_reset();
+}
+
+/* #3974: a module loaded twice has two images and one translation. Its bodies name every address
+ * of their image through one base variable, so each of these reads that variable, as generated
+ * code does, and reports what it held.
+ * MUTANT: drop sr_module_enter in dispatch_call_aot -- a body of the second image names the first.
+ * MUTANT: drop it in sr_tail_drain_run -- a static tail in the second image does.
+ * MUTANT: drop sr_module_leave in dispatch_call_aot -- a caller names the image it called.
+ * MUTANT: drop sr_module_bases_swap in sr_aot_return_boundary_stack_swap -- a resumed thread names
+ *   the image the thread before it ran in. MUTANT: load 0 instead of first_base there -- a thread
+ *   switched out before the second load does. MUTANT: publish the base in sr_module_code_bind for
+ *   a second image -- the loading body names the image it loaded. */
+#define TWIN_NAME_OFF 0x00u
+#define TWIN_CALL_OFF 0x10u
+#define TWIN_TAIL_OFF 0x20u
+#define TWIN_JUMP_OFF 0x30u
+#define TWIN_GAP_OFF  0x50u    /* in the span, with no translated body: the interpreter runs it */
+#define TWIN_FIRST    MODULE_BASE_LOW
+#define TWIN_SECOND   MODULE_BASE_ODD
+#define TWIN_THIRD    0x08A10000u
+
+static uint32_t g_twin_base;
+static uint32_t g_twin_before_call, g_twin_after_call;
+
+static void twin_name(CpuState *s) { g_body_hits++; s->r[2] = g_twin_base; s->pc = s->r[31]; }
+/* A linked call to $a0, which may lie in the other image. */
+static void twin_call(CpuState *s) {
+    const uint32_t ra = s->r[31];
+    g_body_hits++;
+    g_twin_before_call = g_twin_base;
+    s->r[31] = g_twin_base + TWIN_CALL_OFF + 8u;
+    if (dispatch_call_checked(s, s->r[4], g_twin_base + TWIN_CALL_OFF + 8u)) return;
+    g_twin_after_call = g_twin_base;
+    s->r[31] = ra;
+    s->pc = ra;
+}
+/* A static tail transfer to a body of the same module, and a computed one to $a0. */
+static void twin_tail(CpuState *s) {
+    g_body_hits++;
+    sr_tail_record(s, g_twin_base + TWIN_NAME_OFF, twin_name, 0u, 0u);
+}
+static void twin_jump(CpuState *s) {
+    g_body_hits++;
+    sr_tail_record(s, s->r[4], NULL, 0u, 0u);
+}
+static const SrModuleFunc k_twin_funcs[] = {
+    { TWIN_NAME_OFF, 2u, twin_name }, { TWIN_CALL_OFF, 2u, twin_call },
+    { TWIN_TAIL_OFF, 2u, twin_tail }, { TWIN_JUMP_OFF, 2u, twin_jump },
+};
+static const SrModuleCode k_twin = {
+    "twin.prx", 0x200u, NULL, 0x00u, 0x100u, 0x10u, 1u, NULL, &g_twin_base,
+    k_twin_funcs, 4u, k_module_spans, 1u, 0u, 0u, NULL, 0u, NULL, 0u,
+};
+
+/* Dispatch to `target` with $a0 = `argument`; returns $v0. */
+static uint32_t twin_run(uint32_t target, uint32_t argument) {
+    CpuState s;
+    memset(&s, 0, sizeof s);
+    s.pc = PROBE_PC;
+    s.r[4] = argument;
+    s.r[29] = 0x00400000u;
+    s.r[31] = PROBE_RA;
+    s.r[2] = 0xdeadbeefu;
+    return dispatch_try(&s, target) < 0 ? 0xbadbadbau : s.r[2];
+}
+
+static void test_a_module_loaded_twice_runs_in_both_images(void) {
+    SrModuleBindDetail detail;
+    uint32_t base = 0u;
+    sr_module_code_reset();
+    sr_exec_span_reset();
+    sr_module_code_register(&k_twin);
+    CHECK(sr_module_code_bind(&k_twin, TWIN_FIRST, &detail) == SR_MODULE_BIND_OK &&
+              sr_module_shared_count == 0u,
+          "the first image binds, and one image costs nothing");
+    /* A guest thread is switched out while the module still has one image. */
+    SrAotReturnBoundaryStack early;
+    memset(&early, 0, sizeof early);
+    sr_aot_return_boundary_stack_swap(&early);
+    CHECK(sr_module_code_admits_image(&k_twin) &&
+              sr_module_code_bind(&k_twin, TWIN_SECOND, &detail) == SR_MODULE_BIND_OK &&
+              sr_module_shared_count == 1u,
+          "the second image binds beside it");
+    CHECK(g_twin_base == TWIN_FIRST, "the load leaves the running body in its image (0x%08x)",
+          g_twin_base);
+    CHECK(sr_lookup(TWIN_FIRST) == twin_name && sr_lookup(TWIN_SECOND) == twin_name &&
+              sr_module_code_fetch_authority(TWIN_SECOND + 0x10u) == 1 &&
+              sr_module_code_fetch_authority(TWIN_SECOND + MODULE_GAP_OFF) == 0 &&
+              sr_exec_span_overlaps(TWIN_FIRST, 4u) && sr_exec_span_overlaps(TWIN_SECOND, 4u),
+          "each image dispatches to the module's bodies and owns its own spans");
+
+    static const uint32_t images[2] = { TWIN_FIRST, TWIN_SECOND };
+    for (unsigned i = 0; i < 2u; i++) {
+        const uint32_t here = images[i], there = images[1u - i];
+        CHECK(twin_run(here + TWIN_NAME_OFF, 0u) == here,
+              "a body dispatched in the image at 0x%08x names that image", here);
+        CHECK(twin_run(here + TWIN_TAIL_OFF, 0u) == here,
+              "a static tail in the image at 0x%08x stays in it", here);
+        CHECK(twin_run(here + TWIN_JUMP_OFF, there + TWIN_NAME_OFF) == there,
+              "a computed tail out of the image at 0x%08x names the other one", here);
+        g_twin_before_call = g_twin_after_call = 0u;
+        CHECK(twin_run(here + TWIN_CALL_OFF, there + TWIN_NAME_OFF) == there &&
+                  g_twin_before_call == here && g_twin_after_call == here,
+              "a call from the image at 0x%08x runs in the other one and returns into it "
+              "(before 0x%08x, after 0x%08x)", here, g_twin_before_call, g_twin_after_call);
+        g_twin_before_call = g_twin_after_call = 0u;
+        CHECK(twin_run(here + TWIN_CALL_OFF, there + TWIN_TAIL_OFF) == there &&
+                  g_twin_after_call == here,
+              "so does a call whose callee tail-transfers");
+        /* `j <image>+0`, with its delay slot: the interpreter runs the image's own words. */
+        MEM_W32(here + TWIN_GAP_OFF, 0x08000000u | ((here & 0x0FFFFFFFu) >> 2));
+        MEM_W32(here + TWIN_GAP_OFF + 4u, 0u);
+        CHECK(twin_run(here + TWIN_GAP_OFF, 0u) == here,
+              "an interpreted gap of the image at 0x%08x hands on to a body of that image", here);
+        CHECK(g_twin_base == TWIN_FIRST, "every entry gives the outer image back (0x%08x)",
+              g_twin_base);
+    }
+
+    /* The thread of before the second load resumes while another one is inside the second image,
+     * then the other one goes on. */
+    SrModuleEntry inside = sr_module_enter(TWIN_SECOND + TWIN_CALL_OFF);
+    CHECK(g_twin_base == TWIN_SECOND, "a thread enters the second image");
+    sr_aot_return_boundary_stack_swap(&early);
+    CHECK(g_twin_base == TWIN_FIRST,
+          "a thread switched out before the second load resumes in the first image (0x%08x)",
+          g_twin_base);
+    SrModuleEntry early_inside = sr_module_enter(TWIN_SECOND + TWIN_NAME_OFF);
+    sr_module_leave(early_inside);
+    sr_aot_return_boundary_stack_swap(&early);
+    CHECK(g_twin_base == TWIN_SECOND,
+          "the thread that was inside the second image resumes there (0x%08x)", g_twin_base);
+    sr_module_leave(inside);
+    CHECK(g_twin_base == TWIN_FIRST, "and leaves it for the image it came from");
+    sr_aot_return_boundary_stack_destroy(&early);
+
+    /* Unloading either image leaves the other one working, and a later load binds anew. */
+    sr_module_code_unbind_at(&k_twin, TWIN_FIRST);
+    CHECK(sr_lookup(TWIN_FIRST) == NULL && sr_module_code_is_bound(&k_twin, &base) &&
+              base == TWIN_SECOND && twin_run(TWIN_SECOND + TWIN_NAME_OFF, 0u) == TWIN_SECOND,
+          "unbinding the first image leaves the second one working (0x%08x)", base);
+    CHECK(sr_module_code_bind(&k_twin, TWIN_THIRD, &detail) == SR_MODULE_BIND_OK &&
+              twin_run(TWIN_THIRD + TWIN_TAIL_OFF, 0u) == TWIN_THIRD &&
+              twin_run(TWIN_SECOND + TWIN_CALL_OFF, TWIN_THIRD + TWIN_NAME_OFF) == TWIN_THIRD &&
+              g_twin_after_call == TWIN_SECOND,
+          "a third load binds beside the second image");
+    sr_module_code_unbind_at(&k_twin, TWIN_SECOND);
+    CHECK(sr_lookup(TWIN_SECOND) == NULL && twin_run(TWIN_THIRD + TWIN_NAME_OFF, 0u) == TWIN_THIRD,
+          "unbinding the second image leaves the third one working");
+    sr_module_code_unbind_at(&k_twin, TWIN_FIRST);
+    CHECK(sr_lookup(TWIN_THIRD) == twin_name, "unbinding a base with no image changes nothing");
+    sr_module_code_unbind_at(&k_twin, TWIN_THIRD);
+    CHECK(!sr_module_code_is_bound(&k_twin, NULL) && sr_lookup(TWIN_THIRD) == NULL &&
+              sr_module_code_bind(&k_twin, TWIN_SECOND, &detail) == SR_MODULE_BIND_OK &&
+              twin_run(TWIN_SECOND + TWIN_CALL_OFF, TWIN_SECOND + TWIN_NAME_OFF) == TWIN_SECOND &&
+              g_twin_after_call == TWIN_SECOND,
+          "a module that had two images still names its image when it has one again");
+    sr_module_code_reset();
+    CHECK(sr_module_shared_count == 0u, "a reset forgets the modules loaded twice");
+}
+
+/* The number of modules that can have two images in one run is bounded; the one past it keeps
+ * its first image, and its second is refused. */
+static void test_modules_loaded_twice_are_bounded(void) {
+    static uint32_t bases[SR_MODULE_SHARED_MAX + 1u];
+    static char names[SR_MODULE_SHARED_MAX + 1u][16];
+    static SrModuleCode codes[SR_MODULE_SHARED_MAX + 1u];
+    SrModuleBindDetail detail;
+    unsigned second_images = 0u;
+    sr_module_code_reset();
+    sr_exec_span_reset();
+    for (unsigned i = 0; i <= SR_MODULE_SHARED_MAX; i++) {
+        snprintf(names[i], sizeof names[i], "twin%u.prx", i);
+        codes[i] = k_twin;
+        codes[i].name = names[i];
+        codes[i].base = &bases[i];
+        sr_module_code_register(&codes[i]);
+        CHECK(sr_module_code_bind(&codes[i], TWIN_FIRST + i * 0x200u, &detail) == SR_MODULE_BIND_OK,
+              "module %u binds its first image", i);
+        const SrModuleBindResult second =
+            sr_module_code_bind(&codes[i], TWIN_FIRST + i * 0x200u + 0x100u, &detail);
+        if (second == SR_MODULE_BIND_OK) second_images++;
+        else CHECK(i == SR_MODULE_SHARED_MAX && second == SR_MODULE_BIND_ALREADY_BOUND &&
+                       !sr_module_code_admits_image(&codes[i]) &&
+                       bases[i] == TWIN_FIRST + i * 0x200u,
+                   "only the module past the bound is refused a second image (module %u: %s)", i,
+                   sr_module_bind_result_name(second));
+    }
+    CHECK(second_images == SR_MODULE_SHARED_MAX && sr_module_shared_count == SR_MODULE_SHARED_MAX,
+          "%u modules have two images", second_images);
+    CHECK(sr_module_code_admits_image(&codes[0]), "a module that had two images may have a third");
     sr_module_code_reset();
 }
 
@@ -3719,6 +3913,8 @@ int main(int argc, char **argv) {
     test_lookup_cache_entry_survives_aba();
     test_lookup_cache_concurrent_readers();
     test_runtime_module_binding_is_the_authority_for_its_range();
+    test_a_module_loaded_twice_runs_in_both_images();
+    test_modules_loaded_twice_are_bounded();
     test_runtime_module_non_code_is_named();
     test_runtime_module_spans_are_searched();
     test_executable_spans_are_searched();

@@ -2429,6 +2429,8 @@ class LiveManifestTests(unittest.TestCase):
                             "InitStart on",
         "h_ExtendThreadStack": "PPSSPP-derived, not PSP-measured: the first stack pointer of "
                                "sceKernelExtendThreadStack's function, and the first stack coming back after it",
+        "h_StartModule": "its library is registered by the instance uid=0x%x; %s "
+                         "(uOFW-read, not PSP-measured)",
     }
 
     def test_a_recorded_handler_does_not_report_itself_as_unmeasured(self) -> None:
@@ -2781,7 +2783,6 @@ static uint32_t h_SynthReal(CpuState *s) {
                 # modelled from PSPAutotests net/inet/offline (#4317).
                 "0x438a385a": ("sceGeSaveContext", "0x80020002"),
                 "0x0bf608fb": ("sceGeRestoreContext", "0x80020002"),
-                "0xf9275d98": ("sceKernelLoadModuleBufferUsbWlan", "0x80020002"),
                 "0x72189c48": ("sceImposeSetUMDPopup", "0x80010086"),
                 "0x8c943191": ("sceImposeGetBatteryIconStatus", "0x80010086"),
                 "0xd1f59fdb": ("sceAtracStartEntry", "0x80630004"),

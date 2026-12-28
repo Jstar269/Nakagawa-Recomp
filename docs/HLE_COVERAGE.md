@@ -25,10 +25,10 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 76 |
-| `ppsspp-derived` | 247 | 88 |
+| `ppsspp-derived` | 248 | 88 |
 | `game-route` | 0 | 0 |
 | `synthetic` | 505 | 193 |
-| `unverified` | 16 | 22 |
+| `unverified` | 15 | 22 |
 | total | 832 | 379 |
 
 The VFPU census also lists 297 forms the runtime refuses at the
@@ -705,7 +705,7 @@ a title that translates none has generated code unchanged.
 | `0xb7c18b77` | `sceKernelGetVTimerBaseWide` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0xb7d098c6` | `sceKernelCreateMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xb7e1d8e7` | `sceAudioChangeChannelVolume` | audio | `ppsspp-derived` | registry notes name PPSSPP |
-| `0xb7f46618` | `sceKernelLoadModuleByID` | kernel_module | `unverified` | no recorded evidence |
+| `0xb7f46618` | `sceKernelLoadModuleByID` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0xb8a740f4` | `sceIoChstat` | io | `synthetic` | HLE selftest dispatch |
 | `0xb8d24e78` | `sceKernelUtilsMd5BlockResult` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0xb8d7b3fb` | `scePowerSetBusClockFrequency` | power | `synthetic` | HLE selftest dispatch |
@@ -909,7 +909,7 @@ a title that translates none has generated code unchanged.
 | `0xf8f0752e` | `sceFontPixelToPointV` | font | `synthetic` | HLE selftest dispatch |
 | `0xf8fcd5ba` | `sceKernelUtilsSha1BlockInit` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0xf919f628` | `sceKernelTotalFreeMemSize` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0xf9275d98` | `sceKernelLoadModuleBufferUsbWlan` | kernel_module | `synthetic` | HLE selftest dispatch |
+| `0xf9275d98` | `sceKernelLoadModuleBufferUsbWlan` | kernel_module | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xf983b186` | `__sceSasRevVON` | audio | `synthetic` | HLE selftest dispatch |
 | `0xf9d8eb63` | `sceHttpsEnd` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xfa324b4e` | `sceNetAdhocGameModeUpdateReplica` | network | `synthetic` | HLE selftest dispatch |

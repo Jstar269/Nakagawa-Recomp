@@ -150,7 +150,9 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
         }
         sr_tail_drains_live++;
         if (next.fn) {
+            const SrModuleEntry image = sr_module_enter(next.target);
             next.fn(s);
+            sr_module_leave(image);
         } else {
             dispatch_tail_step(s, next.target);
         }
@@ -483,6 +485,28 @@ static int module_binding_slot(const SrModuleCode *code) {
     return -1;
 }
 
+/* The modules that have had two images at once (recomp.h, #3974), in the order it happened. An
+ * entry stays for the run, so a switched-out thread's SrModuleBases keep their places.
+ * first_base is what the base variable held until then: the first image's base. */
+typedef struct SrModuleShared {
+    const SrModuleCode *code;
+    uint32_t first_base;
+} SrModuleShared;
+static SrModuleShared s_module_shared[SR_MODULE_SHARED_MAX];
+uint32_t sr_module_shared_count;
+
+static int module_is_shared(const SrModuleCode *code) {
+    for (uint32_t i = 0; i < sr_module_shared_count; i++)
+        if (s_module_shared[i].code == code) return 1;
+    return 0;
+}
+
+int sr_module_code_admits_image(const SrModuleCode *code) {
+    if (module_binding_slot(code) < 0) return 1;
+    return code->relocatable &&
+           (module_is_shared(code) || sr_module_shared_count < SR_MODULE_SHARED_MAX);
+}
+
 static uint32_t module_live_word(uint32_t address) {
     return sr_r32(address);
 }
@@ -493,7 +517,8 @@ SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
     if (!detail) detail = &scratch;
     memset(detail, 0, sizeof(*detail));
     if (!code || code->unsupported_reason) return SR_MODULE_BIND_UNSUPPORTED;
-    if (module_binding_slot(code) >= 0) return SR_MODULE_BIND_ALREADY_BOUND;
+    if (!sr_module_code_admits_image(code)) return SR_MODULE_BIND_ALREADY_BOUND;
+    const int first = module_binding_slot(code);
     if (!code->relocatable && base != 0u) {
         detail->address = base;
         return SR_MODULE_BIND_BAD_BASE;
@@ -522,7 +547,15 @@ SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
     }
     if (free_slot < 0) return SR_MODULE_BIND_TABLE_FULL;
 
-    *code->base = base;
+    /* The base variable of a module that has had two images is the running thread's: a body
+     * names its image as it is entered, never the bind. */
+    if (!module_is_shared(code)) {
+        if (first < 0)
+            *code->base = base;
+        else
+            s_module_shared[sr_module_shared_count++] =
+                (SrModuleShared){code, s_module_bindings[first].base};
+    }
     SrModuleBinding *binding = &s_module_bindings[free_slot];
     binding->code = code;
     binding->base = base;
@@ -552,15 +585,28 @@ SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
     return SR_MODULE_BIND_OK;
 }
 
-void sr_module_code_unbind(const SrModuleCode *code) {
-    int slot = module_binding_slot(code);
-    if (slot < 0) return;
+static void module_unbind_slot(int slot) {
     SrModuleBinding binding = s_module_bindings[slot];
     atomic_store_explicit(&s_module_binding_live[slot], 0u, memory_order_release);
     atomic_fetch_sub_explicit(&s_module_bound_count, 1u, memory_order_release);
     sr_code_tables_changed();
     sr_stale_forget_range(binding.start, binding.end - binding.start);
     memset(&s_module_bindings[slot], 0, sizeof(s_module_bindings[slot]));
+}
+
+void sr_module_code_unbind_at(const SrModuleCode *code, uint32_t base) {
+    for (unsigned i = 0; i < SR_MODULE_CODE_MAX_BOUND; i++) {
+        if (atomic_load_explicit(&s_module_binding_live[i], memory_order_acquire) &&
+            s_module_bindings[i].code == code && s_module_bindings[i].base == base) {
+            module_unbind_slot((int)i);
+            return;
+        }
+    }
+}
+
+void sr_module_code_unbind(const SrModuleCode *code) {
+    int slot = module_binding_slot(code);
+    if (slot >= 0) module_unbind_slot(slot);
 }
 
 int sr_module_code_is_bound(const SrModuleCode *code, uint32_t *base_out) {
@@ -578,6 +624,24 @@ static const SrModuleBinding *module_binding_for(uint32_t pc) {
         if (pc >= binding->start && pc < binding->end) return binding;
     }
     return NULL;
+}
+
+SrModuleEntry sr_module_enter_shared(uint32_t target) {
+    const SrModuleBinding *binding = module_binding_for(target);
+    if (!binding || !module_is_shared(binding->code)) return (SrModuleEntry){NULL, 0u};
+    const SrModuleEntry entry = {binding->code->base, *binding->code->base};
+    *entry.base = binding->base;
+    return entry;
+}
+
+void sr_module_bases_swap(SrModuleBases *other) {
+    const SrModuleBases next = *other;
+    other->count = sr_module_shared_count;
+    for (uint32_t i = 0; i < sr_module_shared_count; i++) {
+        uint32_t *base = s_module_shared[i].code->base;
+        other->base[i] = *base;
+        *base = i < next.count ? next.base[i] : s_module_shared[i].first_base;
+    }
 }
 
 /* The spans are in address order and disjoint (sr_module_code_register refuses others), so
@@ -784,6 +848,8 @@ void sr_module_code_reset(void) {
         memset(&s_module_bindings[i], 0, sizeof(s_module_bindings[i]));
     }
     atomic_store_explicit(&s_module_bound_count, 0u, memory_order_release);
+    memset(s_module_shared, 0, sizeof(s_module_shared));
+    sr_module_shared_count = 0;
     sr_code_tables_changed();
     free((void *)s_module_codes);
     s_module_codes = NULL;
