@@ -1199,12 +1199,16 @@ nk_decrypt psar-fonts --iso game.iso
 ```
 
 Both commands accept `--user-data-root DIR`. The importer reads the updater's own version and file
-descriptions. It accepts only PSAR revisions 2 and 3 with direct file paths, a declared version in the
-early direct-path range and self-contained blocks. It refuses short names, archives without a declared version and blocks
-that need bytes from the next record. It reads updaters up to version 3.52 for now. A later disc often
-carries a newer updater, which is refused with its version (`PSAR_FONT_VERSION`): try a disc with
-version 3.52 or older. Reading newer updaters is [#5341](https://github.com/Jstar269/nakagawa-recomp/issues/5341).
-Only synthetic archives have been tested. No real updater is confirmed.
+descriptions. It accepts only PSAR revisions 2 and 3 with a declared version and self-contained blocks, and
+reads updaters up to version 6.61 ([#5341](https://github.com/Jstar269/nakagawa-recomp/issues/5341)). It refuses
+a newer one with its version (`PSAR_FONT_VERSION`). Old updaters, up to about 3.52, give each file's path. Newer ones
+number their files and name them in encrypted file lists: `com:00000` and `01g:00000`, or `00001` in the last form.
+The importer opens only those lists, one per group, and then only the files a list names as one of the fonts.
+Every PSP model gets the same fonts, so it never opens another model's list. A font that both groups have is
+taken once; if the two differ, the later one in the archive counts and the log says so. A list that needs a key Nakagawa
+does not carry stops the import with that key's tag (`PSAR_FONT_DECODE`). Please report the tag: it is not
+private. One real updater is confirmed: 6.20, from a game disc (UCUS98701). Others were tested only with synthetic
+archives.
 
 Only `flash0:/font/jpn0.pgf`, `kr0.pgf` and `ltn0.pgf` through `ltn15.pgf` in that same directory qualify.
 The importer skips other payloads, including the boot loader (IPL), without reading or decrypting them.
@@ -1964,7 +1968,9 @@ The launcher then starts the game with `SR_CHEATS=1`, `SR_CHEATS_FILE=<the file>
 `SR_CHEATS_CHOICES=<the choices file for that list, when it has one>`. It exports all three for every
 game it starts (`SR_CHEATS=0` and empty names while cheats are off), so a value left in your
 environment never turns cheats on. With cheats off the runtime opens no
-cheat file and writes nothing.
+cheat file and writes nothing. A run in which a cheat applied is not evidence of how the game
+runs: the boot gate and the flight bundle comparison refuse it
+([Stamps and Evidence](ENHANCEMENT_CONTRACT.md#104-stamps-and-evidence)).
 
 **The file.**
 

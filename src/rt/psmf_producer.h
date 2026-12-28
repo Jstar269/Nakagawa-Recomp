@@ -116,6 +116,7 @@ typedef struct {
      * packet, so it can be checked against a census of the stream itself. */
     uint64_t pes_with_dts;
     uint64_t audio_resync_bytes;
+    uint64_t video_cut_bytes;  /* video bytes of a unit an end cut off, dropped after it */
     uint64_t fail_offset;      /* source offset of the first unparseable element */
     uint32_t video_depth;
     uint32_t audio_depth;
@@ -154,6 +155,22 @@ uint64_t sr_psmf_producer_unit_offset(SrPsmfProducer *producer, SrPsmfAuKind kin
 int64_t sr_psmf_producer_first_audio_pts(const SrPsmfProducer *producer);
 void sr_psmf_producer_close(SrPsmfProducer *producer);
 void sr_psmf_producer_reset(SrPsmfProducer *producer);
+/* sr_psmf_producer_reset for a stream that goes on after an end: the end can have cut an access unit
+ * off, so the video bytes before the next one's first are that unit's rest and are dropped. */
+void sr_psmf_producer_restart(SrPsmfProducer *producer);
+
+/* The video access unit no delimiter has ended yet, judged by the sizes the stream itself gives for
+ * its units (streaming mode). UNKNOWN: the stream gave no size for it. */
+typedef enum {
+    SR_PSMF_UNIT_NONE = 0,      /* no byte of a further unit is there */
+    SR_PSMF_UNIT_WHOLE,
+    SR_PSMF_UNIT_CUT,           /* its rest is still to come */
+    SR_PSMF_UNIT_UNKNOWN,
+} SrPsmfOpenUnit;
+SrPsmfOpenUnit sr_psmf_producer_open_unit(SrPsmfProducer *producer);
+/* Queue that unit when it is WHOLE; the stream goes on after it. Returns 1, or 0 when nothing was
+ * queued. */
+int sr_psmf_producer_close_whole_unit(SrPsmfProducer *producer);
 
 /* Parse at most max_packets syntactic PS elements. A zero return means no AU was
  * produced; callers use stats.failed/eof to distinguish terminal outcomes. */

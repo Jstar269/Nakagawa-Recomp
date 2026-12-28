@@ -84,6 +84,8 @@ MODULE_ATTR_KERNEL = 0x1000
 # marks the nameless module-lifecycle entry, which no module can import.
 LIB_ATTR_SYSCALL_EXPORT = 0x4000
 LIB_ATTR_SYSLIB = 0x8000
+NID_MODULE_START = 0xD632ACDB
+NID_MODULE_BOOTSTART = 0xD3744BE0
 
 MODULE_INFO_SECTION = b".rodata.sceModuleInfo"
 MODULE_INFO_SIZE = 52
@@ -148,6 +150,7 @@ class ExportedLibrary:
     attributes: int
     function_nids: tuple[int, ...]
     variable_nids: tuple[int, ...]
+    function_addresses: tuple[int, ...] = ()  # as linked, one per function NID
 
 
 @dataclass(frozen=True)
@@ -158,6 +161,17 @@ class ExportTable:
     @property
     def kernel_mode(self) -> bool:
         return bool(self.module_attributes & MODULE_ATTR_KERNEL)
+
+    def start_routine(self) -> int | None:
+        """Where the module starts by its exports, or None: then it starts at the ELF entry.
+
+        The loader's rule (sr_prx_start_entry_from_table in src/rt/prx_loader.h): module_start,
+        else module_bootstart, of the first nameless entry with functions, the last one listed."""
+        for library in self.libraries:
+            if library.name is None and library.function_nids:
+                found = dict(zip(library.function_nids, library.function_addresses, strict=True))
+                return found.get(NID_MODULE_START, found.get(NID_MODULE_BOOTSTART))
+        return None
 
     def user_callable_libraries(self) -> tuple[ExportedLibrary, ...]:
         """Libraries a user-mode importer can link against.
@@ -454,13 +468,17 @@ def parse_export_table(data: bytes) -> ExportTable | None:
             )
         name = _read_guest_cstr(data, gmap, name_ptr, f"{what} library name") if name_ptr else None
         nids: tuple[int, ...] = ()
+        addresses: tuple[int, ...] = ()
         if count:
             if entry_table == 0:
                 raise ImportTableError(f"{what}: {count} exports but null entry table pointer")
             nid_blob = _read_guest(data, gmap, entry_table, count * 4, f"{what} NID table")
-            _read_guest(data, gmap, entry_table + count * 4, count * 4, f"{what} address table")
+            address_blob = _read_guest(
+                data, gmap, entry_table + count * 4, count * 4, f"{what} address table")
             nids = struct.unpack_from(f"<{count}I", nid_blob)
-        libraries.append(ExportedLibrary(name, attributes, nids[:num_funcs], nids[num_funcs:]))
+            addresses = struct.unpack_from(f"<{num_funcs}I", address_blob)
+        libraries.append(ExportedLibrary(
+            name, attributes, nids[:num_funcs], nids[num_funcs:], addresses))
         pos = next_pos
     return ExportTable(module_attributes, tuple(libraries))
 
