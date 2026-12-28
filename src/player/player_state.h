@@ -1380,6 +1380,7 @@ typedef struct {
     bool setup_copy, skip_build, waiting_tools, mapping;
     bool controls, name, updates, notifications;
     bool updates_answered;  /* Back passes that step by; its chip stays */
+    bool copy_left;         /* leaving the setup ended its picked file's copy: the next one says so */
     ErrorState build_error;
     bool iso_selected;
     char status_message[256];

@@ -748,7 +748,7 @@ another card opens. PLAY of an installed build never asks, and no setting turns 
 
 Asked once (#5840; when it opens: [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The setup asks it in its
 UPDATES step: YES enables checks at startup and checks now, NO leaves them off, BACK returns to the previous step.
-A setup started later in the run that showed the welcome page leaves it out.
+A setup started later in the run that showed the welcome page, or while Go offline is on, leaves it out.
 A player whom the setup has not asked gets it over the library, but never in the run that showed the welcome page. There
 it has the Stop game card's shape: the title "Tell me when a newer version is out?", one `BODY_S` line in `paper`
 ("Nakagawa checks GitHub when it starts. You can turn this off in Settings."), then YES (primary, the first focus) and
@@ -1573,6 +1573,8 @@ closes 7% of the gap. Reduce motion sets the level at once. The secondary button
 The chips show GAME, LOOK, CONTROLS, NAME, UPDATES and PLAY. Completed steps have a check.
 GAME chooses and checks the disc. BUILD GAME and SKIP save the game and copy files when needed. Only BUILD GAME queues a build.
 The game's tools question comes before LOOK. BACK never queues the same request again.
+BACK on GAME leaves the setup and ends the copy of a picked file, and GAME says "Import canceled." when the setup
+opens again.
 LOOK sets the library default, the game's Ace switch where available and text size.
 CONTROLS appears with a controller and offers setup for an unknown one. NAME groups the nickname
 and game language. A nickname or update question answered before this setup is left out, chip included. BACK passes

@@ -25194,6 +25194,7 @@ void player_app_start_setup_wizard(PlayerApp *app) {
         app->active_view = VIEW_SETUP_WIZARD;
         return;
     }
+    const bool copy_left = app->wizard.copy_left;
     app->content_flow_serial++;
     memset(&app->wizard, 0, sizeof(app->wizard));
     app->wizard.step = WIZARD_STEP_SELECT_GAME;
@@ -25205,7 +25206,10 @@ void player_app_start_setup_wizard(PlayerApp *app) {
     app->wizard.extraction_result = NK_OK;
     app->wizard.iso_selected = (app->inspecting_game.iso_path[0] != '\0');
     /* The status line stays empty until something happens: the Game step
-       draws it as the reason no disc is chosen. */
+       draws it as the reason no disc is chosen. The disc step is the first one, so Back during a
+       copy left the setup: this one says why that disc is not here (#5923). */
+    if (copy_left && !app->wizard.iso_selected)
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import canceled.");
     app->active_view = VIEW_SETUP_WIZARD;
 }
 
@@ -25753,6 +25757,7 @@ void player_app_content_import_line_end(PlayerApp *app, bool font, bool in_setup
         return;
     }
     app->content_import_notice[0] = '\0';
+    app->wizard.copy_left = in_setup && left && app->active_view != VIEW_SETUP_WIZARD;
     if (in_setup) {
         snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%s", text);
     }

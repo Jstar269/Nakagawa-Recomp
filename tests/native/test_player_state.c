@@ -51152,6 +51152,13 @@ static void test_disc_copy_line_and_place(void) {
         player_app_content_import_line_end(app, false, true, left != 0);
         assert(app->content_import_notice[0] == '\0');
         assert(strcmp(app->wizard.status_message, said) == 0);
+        /* Back from the disc step leaves the setup: the next one says it, once. */
+        app->active_view = VIEW_LIBRARY;
+        player_app_content_import_line_end(app, false, true, left != 0);
+        player_app_start_setup_wizard(app);
+        assert(strcmp(app->wizard.status_message, said) == 0);
+        player_app_start_setup_wizard(app);
+        assert(app->wizard.status_message[0] == '\0');
         app->active_view = VIEW_PSP_FONTS;
         player_app_content_import_progress(app, true, 42);
         assert(strstr(app->wizard.font_message, "42%"));

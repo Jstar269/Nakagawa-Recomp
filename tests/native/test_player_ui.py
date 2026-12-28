@@ -5445,13 +5445,14 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("Copying the picked file", texts[-1])
 
     def test_a_copy_ended_by_leaving_the_setup_step_says_so(self) -> None:
-        """#5923: Back in the setup ends the copy that its disc step started. Next shows the step
-        again: the copy's line is gone and it says that the import was canceled.
+        """#5923: Back in the setup ends the copy that its disc step started, and leaves the setup, as
+        that step is its first. The setup opened again shows the step: the copy's line is gone and it
+        says that the import was canceled.
         Failing before: "Copying the picked file..." stayed on the step."""
         run, texts = self.slow_document_run(
-            "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
-            "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
-            "KEY_ESCAPE", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+            "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+            f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300",
+            "ASSERT_VIEW=library", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
             view="empty", titles=0)
         self.assertEqual(self.last_frame(run)["wizard_step"], "select_game", run["stdout"])
         self.assertTrue(any("Copying the picked file" in text for text in texts))
