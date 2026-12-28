@@ -1940,27 +1940,6 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
         span = [(_WALK_BASE, _WALK_BASE + 4 * len(words))]
         return _WalkElf(words), entries, span, slot
 
-    def test_interleaved_region_preserves_address_order(self):
-        for base, slot in ((0x08900000, 0), (0x08100000, 0x00401082)):
-            with self.subTest(base=base):
-                start = base + 1
-                words = {
-                    start: 0x27BDFFF0,
-                    start + 4: 0x08000000 | ((base + 4) >> 2),
-                    start + 8: slot,
-                    base + 16: 0x03E00008,
-                    base + 20: 0,
-                }
-                elf = analyze.Elf(_synthetic_elf(words, base + 16))
-                spans = analyze.exec_ranges(elf)
-                known = {start, base + 16}
-                opts = codegen.CodegenOptions()
-                args = elf, start, spans, known, opts
-                self.assertEqual(
-                    self._emission(*args, regions=codegen._Regions()),
-                    self._emission(*args),
-                )
-
     def test_shared_region_walks(self):
         """Count words read for the shared refusal in #3462, not elapsed time.
         The slot refusal is the project's rule in _delay_slot_word_lines (spec 3.4).
@@ -2160,6 +2139,89 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
                                          [(_WALK_BASE, _WALK_BASE + 4 * len(words))],
                                          {_WALK_BASE}, codegen.CodegenOptions())
                 self.assertEqual(outcome[:2], (("Unsupported", refusal), False))
+
+    def test_shared_region_before_calling_entries(self):
+        """The #3462 cache must keep the earlier code and check the host stack only for callers."""
+        # The branch also makes the callee a local label in the unsplit walk.
+        words = [_beq_words(0, 4), 0, 0x03E00008, 0, 0x03E00008, 0, 0, 0,
+                 _j_word(0), 0, 0, 0, _j_word(0), 0, 0, 0,
+                 _j_word(4, 3), 0, _j_word(0), 0,
+                 0x0511FFEF, 0, _j_word(0), 0]  # bgezal t0, word 4
+        elf = _WalkElf(words)
+        known = {_WALK_BASE + 4 * i for i in (4, 8, 12, 16, 20)}
+        options = codegen.CodegenOptions(region_split_threshold=None)
+        regions = codegen._Regions()
+        for start in sorted(known):
+            with self.subTest(start=hex(start)):
+                args = elf, start, _walk_span(elf), known, options
+                expected = self._emission(*args)
+                self.assertEqual(expected[0][0], "text")
+                self.assertEqual(self._emission(*args, regions), expected)
+
+    def test_interleaved_region_preserves_address_order(self):
+        """A pseudo-direct jump can land between unaligned head words (#3462 review)."""
+        for base, slot in ((0x08900000, 0), (0x08100000, 0x00401082)):
+            with self.subTest(base=base):
+                start = base + 1
+                words = {
+                    start: 0x27BDFFF0,
+                    start + 4: 0x08000000 | ((base + 4) >> 2),
+                    start + 8: slot,
+                    base + 16: 0x03E00008,
+                    base + 20: 0,
+                }
+                elf = analyze.Elf(_synthetic_elf(words, base + 16))
+                spans = analyze.exec_ranges(elf)
+                known = {start, base + 16}
+                opts = codegen.CodegenOptions()
+                args = elf, start, spans, known, opts
+                self.assertEqual(self._emission(*args, regions=codegen._Regions()), self._emission(*args))
+
+    def test_random_shared_regions(self):
+        """The ordinary #3462 walk is the reference for flow, C and refusals."""
+        rng = random.Random(3462)
+        transfers = (0x01000008, 0x03E00008, 0x00800009, 0x0080F809)  # jr, jr ra, jalr zero, jalr ra
+        stack = (0x8C9D0000, 0x8FBD0008, 0x27BDFFF0, 0x27BD0010, 0x0080E821)
+        for case in range(320):
+            size = rng.randint(22, 36)
+            words = []
+            for i in range(size - 2):
+                target = rng.randrange(size)
+                branch = _beq_words(i, target)
+                words.append(rng.choice((
+                    *_WALK_FILLER, *stack, *transfers, 0x00401082,  # reserved srl
+                    branch, branch | (16 << 26),  # beq, beql
+                    0x05110000 | (size - 3 - i),  # bgezal to the leaf
+                    _j_word(target), _j_word(target, 3),
+                )))
+            words += [0x03E00008, 0]
+
+            # Put matching heads on opposite sides of a common target. Vary one
+            # head too, so a cached frame or refusal can be wrong for its peer.
+            last = size - 5
+            target = rng.randrange(6, last - 2)
+            if case % 2:
+                head = [rng.choice(stack), _j_word(target), 0]
+                words[:3] = words[last:last + 3] = head
+                if case % 4 == 1:
+                    words[last] = rng.choice(stack)
+            elf = _WalkElf(words)
+            spans = _walk_span(elf)
+            if case % 3 == 0:
+                gap = _WALK_BASE + 4 * rng.randrange(3, last)
+                spans = [(_WALK_BASE, gap), (gap + 4, spans[0][1])]
+            known = {_WALK_BASE + 4 * i for i in (0, last, size - 2, *rng.sample(range(size), 3))}
+            options = codegen.CodegenOptions(region_split_threshold=rng.choice((None, 0, 8, 16)))
+            for reverse in (False, True):
+                flows, emissions = codegen._Regions(), codegen._Regions()
+                for start in sorted(known, reverse=reverse):
+                    with self.subTest(case=case, reverse=reverse, start=hex(start)):
+                        args = elf, start, spans, known
+                        insns, labels, edges = codegen.function_flow(*args, options=options, regions=flows)
+                        self.assertEqual((set(insns), labels, edges),
+                                         codegen.function_flow(*args, options=options))
+                        self.assertEqual(self._emission(*args, options, emissions),
+                                         self._emission(*args, options))
 
     def test_every_body_gets_the_emitters_own_answer(self):
         """Random bodies, in the primary image and in a runtime-placed module, with and
