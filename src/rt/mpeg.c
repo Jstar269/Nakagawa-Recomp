@@ -766,6 +766,7 @@ static uint32_t h264_demux_error(Mpeg *ctx, uint32_t auAddr) {
 /* Each returns the v0 value; out-params are written to guest memory directly. */
 
 uint32_t mpeg_init(void) { s_mpegInit = 1; return 0; }
+int mpeg_is_init(void) { return s_mpegInit; }
 static void mpeg_release(Mpeg *ctx, const char *reason);
 uint32_t mpeg_finish(void) {
     for (int i = 0; i < 8; i++) if (s_mpeg[i].used) mpeg_release(&s_mpeg[i], "finish");

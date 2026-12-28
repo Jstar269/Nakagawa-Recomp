@@ -417,6 +417,7 @@ typedef struct {
     /* Since the play mode was set: updates, pictures handed out, and how many of those were new
      * (psmf_mode_picture_due).  againPixels is the last new one, rows packed, to hand out again. */
     uint64_t modeUpdates, modePictures, modeAdvances;
+    uint32_t pictureUpdates;                   /* updates since the last new picture (psmf_counts_updates) */
     uint8_t *againPixels; uint32_t againWidth, againHeight, againBpp; int againPixelMode;
     uint32_t pixelMode, loopStatus, warmup, breakRequested, stoppedAfterStart; int64_t currentPts, durationPts, presentationBase;
     SrPsmfProducer *producer;
@@ -426,6 +427,7 @@ typedef struct {
      * project's ATRAC3+ bridge decoding one compressed frame per guest block. */
     int h264;                                  /* sr_h264 instance, -1 when unavailable */
     int h264Unavailable;                       /* decoder creation already failed once */
+    int decoderFailureNamed;                   /* psmf_name_decoder_failure, for the movie that is open */
     int64_t videoClock; int videoClockValid;   /* running presentation time per picture */
     int64_t auPts[PSMF_OUT_PTS_CAPACITY];     /* one entry per submitted picture */
     int auPtsHead, auPtsCount; uint64_t auPtsLost;
@@ -1270,6 +1272,7 @@ extern uint32_t s_ctrl_sampling_cycle;
 __attribute__((format(printf, 2, 3))) uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...);
 uint32_t hle_wait_refused(void);   /* 0 when a call may wait here, else the PSP's refusal (hle.c) */
 const char *hle_import_name(uint32_t nid);
+int hle_import_is_guest_code(uint32_t nid);
 unsigned hle_import_stop_issue(const char *import_name);
 int guest_cstr(uint32_t addr, char *out, int max);
 uint32_t free_block(uint32_t uid);
@@ -1384,6 +1387,7 @@ void psmf_av_video_presented(uint32_t addr, int32_t stride, int32_t fmt);
 void psmf_av_audio_by_content(PsmfAvStream *st, int ch, uint32_t buf, uint32_t bytes, uint32_t bytes_per_frame, uint32_t rate_hz);
 void psmf_av_audio_submit(int ch, uint32_t buf, uint32_t bytes, uint32_t bytes_per_frame, uint32_t rate_hz);
 void psmf_player_release(SrPsmfPlayer *p);
+unsigned psmf_live_players(void);
 FILE *sr_fopen_utf8(const char *path, const wchar_t *mode);
 extern uint32_t s_main_module_uid;
 extern const SrMainModuleRecord *s_main_module_record;
