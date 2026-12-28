@@ -564,6 +564,8 @@ void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
 extern bool (*nk_title_manifest_test_available_bytes)(const char *path, uint64_t *available);
 /* Fail the writes of Import's staging copy with this errno (0 turns it off). */
 extern int nk_title_manifest_test_import_write_error;
+/* Advance only the display memo's clock, leaving the file identity intact. */
+extern unsigned nk_title_manifest_test_media_age_seconds;
 /* Runs where the inbox comparison has its result and is about to read every input's
    stamp again before giving it. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(

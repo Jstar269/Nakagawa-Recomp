@@ -3344,6 +3344,9 @@ typedef PackageFileIdentity MediaFileId;
    this many seconds old: a write within the file system's timestamp granularity (2 s on FAT)
    can leave the times as they were. */
 #define MEDIA_SETTLED_SECONDS 3u
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+unsigned nk_title_manifest_test_media_age_seconds;
+#endif
 
 /* The image's identity (package_file_identity), and in `settled` whether its times are old
    enough to store a digest under. False when any field cannot be read: such an image is never
@@ -3352,6 +3355,9 @@ static bool media_file_id(const char *path, MediaFileId *id, bool *settled) {
     if (!path || !*path || !id || !settled) return false;
     *settled = false;
     if (!package_file_identity(path, id) || !id->complete) return false;
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    id->now += (uint64_t)nk_title_manifest_test_media_age_seconds * id->units_per_second;
+#endif
     uint64_t margin = (uint64_t)MEDIA_SETTLED_SECONDS * id->units_per_second;
     *settled = id->now >= margin && id->modified <= id->now - margin &&
                id->changed <= id->now - margin;
