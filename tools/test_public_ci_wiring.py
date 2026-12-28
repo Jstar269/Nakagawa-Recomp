@@ -43,6 +43,7 @@ import showcase as showcase_cli  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 from nk_core.git_isolation import isolated_git_env, run_git  # noqa: E402
 from test_ci_test_shards import _bash_path, _posix_sh_env, _step_bash  # noqa: E402
+import test_native_core_build  # noqa: E402
 
 
 _T = TypeVar("_T")
@@ -196,6 +197,13 @@ def _cmake_sources_and_definitions() -> tuple[dict[str, set[str]], dict[str, set
         words = [word for word in body.split() if word not in {"PUBLIC", "PRIVATE", "INTERFACE"}]
         definitions.setdefault(target, set()).update(words)
     return sources, definitions
+
+
+def _pinned_cmake() -> str:
+    """The one exact CMake release in the hash-locked Python requirements."""
+    lock = (ROOT / "tools/requirements-lock.txt").read_text(encoding="utf-8")
+    version, = re.findall(r"(?m)^cmake==(\d+\.\d+\.\d+) \\$", lock)
+    return str(version)
 
 
 class PublicCiWiringTests(unittest.TestCase):
@@ -1182,7 +1190,7 @@ class PublicCiWiringTests(unittest.TestCase):
         commit = "4efb4a0d95e8187a77f2574d197e6843e483c5bf"
         tools = textwrap.dedent("""\
             gcc() { [[ $# == 1 && $1 == -dumpfullversion ]] || return 63; echo 13.3.0; }
-            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo 'cmake version 3.31.6'; }
+            cmake() { [[ $# == 1 && $1 == --version ]] || return 64; echo "cmake version $NK_TEST_CMAKE"; }
         """)
         for job in ("native_tools", "c_coverage"):
             with self.subTest(job=job), tempfile.TemporaryDirectory(prefix="SDL3 cache ") as tmp:
@@ -1198,6 +1206,7 @@ class PublicCiWiringTests(unittest.TestCase):
                 github_output = Path(tmp) / "output"
                 env = dict(os.environ, LC_ALL="C", GITHUB_ENV=_bash_path(github_env),
                            GITHUB_OUTPUT=_bash_path(github_output), NK_APT_PACKAGES="clang cmake",
+                           NK_TEST_CMAKE=_pinned_cmake(),
                            RUNNER_TEMP=_bash_path(tmp))
                 result = subprocess.run(
                     [*shell, script], cwd=ROOT, env=env,
@@ -1209,7 +1218,7 @@ class PublicCiWiringTests(unittest.TestCase):
                 self.assertEqual(len(exported), 3)
                 recipe = (Path(tmp) / "build-sdl3.sh").read_bytes()
                 recipe_hash = hashlib.sha256(b"clang cmake\n" + recipe).hexdigest()[:16]
-                published = f"sdl3-v2-{version}-{commit}-gcc13.3.0-cmake3.31.6-{recipe_hash}"
+                published = f"sdl3-v2-{version}-{commit}-gcc13.3.0-cmake{_pinned_cmake()}-{recipe_hash}"
                 self.assertEqual(exported[2], f"NK_SDL3_KEY={published}")
                 self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(), [f"key={published}"])
 
@@ -1650,7 +1659,7 @@ class JobTimeLimitTests(unittest.TestCase):
     WindowsRuntimePartitionTests."""
 
     #: The jobs' own ``timeout-minutes`` (#4694): about twice the slowest successful hosted run
-    #: of the job, except `quick_checks`, which keeps its 20.
+    #: of the job, except `quick_checks`, which keeps its 20, and `static_analysis`, which has no hosted run yet.
     JOB_LIMITS: ClassVar[dict[str, int]] = {
         "quick_checks": 20,
         "native_tools": 60,
@@ -1658,6 +1667,7 @@ class JobTimeLimitTests(unittest.TestCase):
         "linux_arm64": 35,
         "c_coverage": 105,
         "windows_vulkan": 75,
+        "static_analysis": 60,
     }
 
     def test_each_job_holds_its_own_limit(self) -> None:
@@ -2039,12 +2049,17 @@ _GPU_ACE_MIPS_STEP = "Run GPU Ace and mip chain selftests and their mutants on l
 _GPU_TWIN_MUTANTS_STEP = "Run the GPU coherence host twin mutants on lavapipe (nightly)"
 _DIALOG_RENDER_STEP = "Run the utility dialog renderer selftest on lavapipe"
 _GL_PRESENT_STEP = "Run the OpenGL presenter test on Mesa llvmpipe"
+_CORPUS_SMOKE_STEP = "Run the homebrew corpus smoke on the controller and sound samples"
+#: The parts that build with sanitizers, and the step that first proves those sanitizers (#2575).
+_SANITIZER_PROOFS = {part: f"Prove that the sanitizers end a broken program ({part})" for part in ("core", "translation")}
 #: native_tools steps that run only on the nightly schedule.
 _NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP})
 
 _NATIVE_SERIAL_GATES = {
+    **dict.fromkeys(_SANITIZER_PROOFS.values(),
+                    "run: python -m unittest -v tools.test_native_core_build.SanitizerLivenessTests"),
     "Build and run the vendored FFmpeg H.264 media selftest":
-        'make CC=gcc H264_FFMPEG=1 BUILD_ROOT="$RUNNER_TEMP/ffmpeg-h264-build" psmf-media-selftest',
+        'run: make CC=gcc H264_FFMPEG=1 BUILD_ROOT="$RUNNER_TEMP/ffmpeg-h264-build" psmf-media-selftest',
     "Run import-coverage and fake-success audit gate": "run: python tools/import_audit_gate.py",
     "Run provenance record and disposition gap check": "run: python tools/provenance_record_gap.py --check",
     "Compile host-neutral runtime objects on Linux":
@@ -2102,6 +2117,7 @@ _NATIVE_SERIAL_GATES = {
         'cmake --build "$bootstrap_build" --parallel "$(nproc)" --target SDL3-shared nakagawa_player',
     "Run the pinned gu-cube player smoke":
         "python -m unittest -v tools.test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke",
+    _CORPUS_SMOKE_STEP: "python tools/homebrew_corpus.py smoke controller-basic audio-polyphonic",
     "Run the Linux player package route":
         "test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player",
     "Build and run the Linux showcase headlessly": "make CC=gcc showcase-linux",
@@ -2146,6 +2162,7 @@ _NATIVE_EVERY_PART = (
     "Key the native apt packages",
     "Restore the native apt package cache",
     "Install native test dependencies",
+    "Install the pinned CMake",
     "Key the pinned SDL3 install",
     "Restore the pinned SDL3 install",
     "Install the pinned SDL3 into the Linux prefix",
@@ -2241,6 +2258,108 @@ class NativeToolsPartitionTests(unittest.TestCase):
             self.assertIn(required, step)
         for prerequisite in ("Install PSPDEV from the checked-in lock", "Select the lavapipe Vulkan ICD"):
             self.assertLess(self.names.index(prerequisite), self.names.index(name))
+
+    def test_a_part_proves_its_sanitizers_before_it_builds_with_them(self) -> None:
+        """#2575: the proof is the part's first gate, and it covers every compiler and flag set in use."""
+        # Bind the flags to each output. Two commands can share a step, or the same proof.
+        recover = " -fno-sanitize-recover=all"
+        atrac = "Run ATRAC3+ decoder and bridge selftests (source-owned, no game inputs)"
+        expected = {
+            ("Run selftest (C++ interpreter unit tests under UBSan)", "selftest"):
+                ("g++", "-fsanitize=undefined,float-cast-overflow" + recover),
+            ("Run portable FPU/VFPU conversion selftest under UBSan", "fp_convert_selftest_san"):
+                ("gcc", "-fsanitize=undefined,float-cast-overflow" + recover),
+            ("Run strbuf checked-append formatting selftest under UBSan", "strbuf_selftest_san"):
+                ("gcc", "-fsanitize=undefined" + recover),
+            ("Run VFPU interpreter selftest (source-owned, no game inputs)", "vfpu_interp_selftest_san"):
+                ("gcc", "-fsanitize=address,undefined,float-cast-overflow" + recover),
+            (atrac, "atrac3p_selftest_san"): ("gcc", "-fsanitize=address,undefined" + recover),
+            (atrac, "atrac3p_bridge_selftest_san"): ("gcc", "-fsanitize=address,undefined" + recover),
+        }
+        flags = re.compile(r"-fsanitize=[\w,-]+(?: -f(?:no-)?sanitize[\w=,-]+)*")
+        makefiles = [ROOT / "Makefile", *sorted((ROOT / "mk").glob("*.mk"))]
+        # The job runs make with CC=gcc unless a step also names the flags.
+        used = {("gcc", found) for path in makefiles
+                for found in flags.findall(_uncommented(path.read_text(encoding="utf-8")))}
+        for name in self.names:
+            script = _uncommented("\n".join(_required(self.steps[name], name)))
+            command = _NATIVE_SERIAL_GATES.get(name, "")
+            if command.endswith((" fuzz-parsers", " native-core-tests", " psmf-media-selftest")):
+                self.assertEqual(_inline_runs(script), [command], name)
+            script = re.sub(" +", " ", script.replace("\\\n", " "))
+            for variable, value in re.findall(r'(\w+)="(-fsanitize=[^"]+)"$', script, re.M):
+                self.assertEqual(script.count(f"{variable}="), 1, name)
+                script = script.replace(f"${variable} ", f"{value} ").replace(f'{variable}="{value}"', "")
+            lines = script.splitlines()
+            for index, line in enumerate(lines):
+                output = re.search(r" -o build/(\S+)", line)
+                if output and (name, output[1]) in expected:
+                    actual = " ".join(re.findall(r"-f(?:no-)?sanitize\S*", line))
+                    self.assertEqual((line.split()[0], actual), expected.pop((name, output[1])), name)
+                    self.assertEqual(lines[index + 1].strip(), f"./build/{output[1]}", name)
+                if found := flags.findall(line):
+                    self.assertIn(self.part_of(name), _SANITIZER_PROOFS, f"{name}: its part proves no sanitizer")
+                    compilers = re.findall(r"(?<![\w./-])(gcc|g\+\+|clang)(?= )", line)
+                    self.assertEqual(len(compilers), 1, f"{name}: which compiler gets {found}?")
+                    used.update((compilers[0], entry) for entry in found)
+        self.assertFalse(expected, f"missing sanitizer commands: {list(expected)}")
+        # Also require a liveness proof for any newly introduced flag set.
+        self.assertEqual(used, set(test_native_core_build.SanitizerLivenessTests.BUILDS))
+        for part, proof in _SANITIZER_PROOFS.items():
+            with self.subTest(part=part):
+                gates = [name for name in self.names if name not in _NATIVE_OWN_CONDITION and self.part_of(name) == part]
+                self.assertEqual(gates[0], proof)
+                step = _required(self.steps[proof], proof)
+                self.assertIn('          NK_SANITIZERS_REQUIRED: "1"', step)
+                self.assertNotIn("continue-on-error", "\n".join(step))
+
+    def test_the_corpus_smoke_needs_a_pass_line_for_both_samples(self) -> None:
+        """#2144: a smoke that could not run, or a sample the corpus records as a known failure, is no pass."""
+        corpus = json.loads((ROOT / "tests/fixtures/homebrew_corpus/corpus.json").read_text(encoding="utf-8"))
+        checks = {program["id"]: program["smoke_checks"] for program in corpus["programs"]}
+        self.assertIn("scripted_input", checks["controller-basic"])
+        self.assertIn("audio_output", checks["audio-polyphonic"])
+        step = _required(self.steps[_CORPUS_SMOKE_STEP], "missing the corpus smoke")
+        self.assertEqual(self.part_of(_CORPUS_SMOKE_STEP), "routes")
+        self.assertIn("          SDL_VIDEODRIVER: x11", step)
+        self.assertNotIn("continue-on-error", "\n".join(step))
+        for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
+                             "Install PSPDEV from the checked-in lock", "Select the lavapipe Vulkan ICD"):
+            self.assertLess(self.names.index(prerequisite), self.names.index(_CORPUS_SMOKE_STEP))
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        controller = "HOMEBREW_SMOKE program=controller-basic status=PASS"
+        sound = "HOMEBREW_SMOKE program=audio-polyphonic status="
+        stopped = " stage=audio_output boundary=SILENT issue=1: 0.00 s of the mix has sound (peak 0)"
+        cases = (
+            ("both pass", (controller, sound + "PASS"), 0, 0),
+            ("a host that lacks something", ("HOMEBREW_SMOKE status=BLOCKED needs=a display (Xvfb is enough)",), 2, 2),
+            ("missing sound", (controller,), 0, 1),
+            ("missing controller", (sound + "PASS",), 0, 1),
+            ("controller known failure", (controller.replace("PASS", "KNOWN_FAIL"), sound + "PASS"), 0, 1),
+            ("a known failure", (controller, sound + "KNOWN_FAIL" + stopped), 0, 1),
+            ("a failure", (controller, sound + "FAIL" + stopped), 1, 1),
+        )
+        stub = """
+            xvfb-run() {
+              mkdir -p "$RUNNER_TEMP/homebrew-smoke/logs"
+              echo "end of a stage" > "$RUNNER_TEMP/homebrew-smoke/logs/compile.txt"
+              echo "end of a build" > "$RUNNER_TEMP/homebrew-smoke/logs/build_X.log"
+              printf "%s\\n" "$NK_TEST_RESULT"
+              return "$NK_TEST_STATUS"
+            }
+        """
+        script = textwrap.dedent("\n".join(_run_bodies(step)))
+        for label, lines, status, expected in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory(prefix="corpus smoke ") as tmp:
+                env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_LAVAPIPE_ICD": "icd", "PSPDEV": "pspdev",
+                       "NK_TEST_RESULT": "\n".join(lines), "NK_TEST_STATUS": str(status)}
+                result = subprocess.run([bash, "-c", stub + script], capture_output=True, text=True,
+                                        env=env, timeout=30, check=False)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                for log in ("end of a stage", "end of a build"):
+                    self.assertEqual(log in result.stdout, expected != 0, "a failure, and only one, must show the logs")
 
     def test_the_linux_package_route_runs_in_the_routes_leg_and_a_skip_fails_it(self) -> None:
         """#4975: the route test skips without a display or a tool, so the step needs a bare OK."""
@@ -2427,6 +2546,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
         ]
         routes = [
             "Run the pinned gu-cube player smoke",
+            _CORPUS_SMOKE_STEP,
             "Run the Linux player package route",
             "Build and run the profile-zero production route on Linux",
         ]
@@ -2576,13 +2696,13 @@ class AndroidBuildWiringTests(unittest.TestCase):
         (tools/nk_cli.py ANDROID_TITLE_API, no higher than the app's minSdk), against the SDL3 the
         APK just built, and requires tools/test_android_build.py's library checks to run."""
         block = _ci_job_blocks()["android_build"]
-        names = ["Build the Android launcher APK for arm64-v8a",
-                 "Keep the debug APK for installing on a phone", "Set up Python",
+        names = ["Set up Python", "Install the pinned CMake", "Build the Android launcher APK for arm64-v8a",
+                 "Keep the debug APK for installing on a phone",
                  "Install PSPDEV from the checked-in lock",
                  "Build the showcase packages for arm64 Android",
                  "Check the showcase title libraries"]
         positions = [_ci_step_index(block, name) for name in names]
-        self.assertEqual(positions, sorted(positions), "the showcase steps follow the APK and its upload")
+        self.assertEqual(positions, sorted(positions), "Python installs CMake before Gradle and builds the showcase after")
         # PSPDEV comes from the same checked-in lock, by the same step, as in native_tools. A
         # step's lines run to the next step, so the next step's leading comments are left out.
         def pspdev(job: str) -> list[str]:
@@ -3037,7 +3157,7 @@ class NativeCacheKeyTests(unittest.TestCase):
     TRIM = "Keep only this run's apt archives for the main save"
     SAVE = "Save the native apt packages from a main run"
     RECIPES = {SDL_STEP: "build-sdl3.sh", TTF_STEP: "build-sdl3-ttf.sh"}
-    TOOLS = "gcc() { echo 13.3.0; }\ncmake() { echo 'cmake version 3.31.6'; }\n"
+    TOOLS = "gcc() { echo 13.3.0; }\ncmake() { echo \"cmake version $NK_TEST_CMAKE\"; }\n"
 
     def setUp(self) -> None:
         self.blocks = _ci_job_blocks()
@@ -3071,7 +3191,8 @@ class NativeCacheKeyTests(unittest.TestCase):
                 workdir.mkdir()
                 result = subprocess.run(
                     [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", self.TOOLS + script], cwd=workdir,
-                    env={**os.environ, **exported, "LC_ALL": "C", "GITHUB_ENV": _bash_path(github_env),
+                    env={**os.environ, **exported, "LC_ALL": "C", "NK_TEST_CMAKE": _pinned_cmake(),
+                         "GITHUB_ENV": _bash_path(github_env),
                          "GITHUB_OUTPUT": _bash_path(output), "RUNNER_TEMP": _bash_path(tmp)},
                     capture_output=True, text=True, timeout=30, check=False)
                 self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
@@ -3096,7 +3217,12 @@ class NativeCacheKeyTests(unittest.TestCase):
         self.assertEqual(base, self._keys())
         self.assertEqual(len(set(base.values())), 3)
         for step in self.RECIPES:
-            self.assertIn("-gcc13.3.0-cmake3.31.6-", base[step])
+            self.assertIn(f"-gcc13.3.0-cmake{_pinned_cmake()}-", base[step])
+        with mock.patch.object(sys.modules[__name__], "_pinned_cmake", return_value="99.0.0"):
+            bumped = self._keys()
+        self.assertEqual(bumped[self.APT_STEP], base[self.APT_STEP])
+        for step in self.RECIPES:
+            self.assertIn("-cmake99.0.0-", bumped[step])
         everything = {self.APT_STEP, self.SDL_STEP, self.TTF_STEP}
         libraries = {self.SDL_STEP, self.TTF_STEP}
         for step, old, new, changed in (
@@ -4302,6 +4428,12 @@ def _ci_step_with(block: list[str], needle: str) -> list[str] | None:
     return None
 
 
+def _inline_runs(text: str) -> list[str]:
+    """YAML folds deeper lines into a plain run value, including a later Make override."""
+    folded = re.sub(r"\n(?: *\n)* {9,}", " ", text)
+    return re.findall(r"^        (run: .+)$", folded, re.M)
+
+
 def _folded_run(step: list[str]) -> str:
     """A step's shell text with line continuations folded into single spaces."""
     folded = re.sub(r"\\\s*\n\s*", " ", "\n".join(step))
@@ -4346,6 +4478,7 @@ class CoverageWiringTests(unittest.TestCase):
         "Key the native apt packages",
         "Restore the native apt package cache",
         "Install native test dependencies",
+        "Install the pinned CMake",
         "Key the pinned SDL3 install",
         "Restore the pinned SDL3 install",
         "Build pinned SDL3 for headless Linux runtime",
@@ -4395,6 +4528,7 @@ class CoverageWiringTests(unittest.TestCase):
     )
     #: Gates that are not C self-tests, or that would measure deliberately broken code.
     C_NOT_MEASURED = {
+        **dict.fromkeys(_SANITIZER_PROOFS.values(), "a proof of the compilers, not a self-test"),
         "Run import-coverage and fake-success audit gate": "a Python audit",
         "Run provenance record and disposition gap check": "a Python check",
         "Compile host-neutral runtime objects on Linux": "compiles only",
@@ -4418,6 +4552,7 @@ class CoverageWiringTests(unittest.TestCase):
         "Build the CMake Linux Release configuration": "compiles only",
         "Build the CMake Linux player against the bootstrapped SDL3": "compiles only",
         "Run the pinned gu-cube player smoke": "an end-to-end player route",
+        _CORPUS_SMOKE_STEP: "an end-to-end player route",
         "Run the Linux player package route": "an end-to-end player route",
         "Build and run the Linux showcase headlessly": "an end-to-end player route",
         "Build and run the profile-zero production route on Linux": "an end-to-end route",
@@ -4548,6 +4683,10 @@ class CoverageWiringTests(unittest.TestCase):
         native = self.blocks["native_tools"]
         measured = _uncommented("\n".join("\n".join(_ci_step(self.blocks[self.C_JOB], name) or [])
                                           for name in self._measure_steps()))
+        # These recipes use sanitizers too. A command-line override wins over the Makefile.
+        for command in ("make CC=gcc native-core-tests",
+                        "make CC=gcc H264_FFMPEG=1 BUILD_ROOT=build/ffmpeg-h264 psmf-media-selftest"):
+            self.assertIn(f"run: {command}", _inline_runs(measured))
         for step, targets in self.C_MEASURED_BY_MAKE.items():
             gate = _uncommented("\n".join(_ci_step(native, step) or []))
             for target in targets:
@@ -6419,6 +6558,93 @@ _APT_STUBS = {
 }
 
 
+class CmakePinTests(unittest.TestCase):
+    """#5440: every Linux job of ci.yml that runs CMake installs the one pinned release first."""
+
+    STEP = "Install the pinned CMake"
+    #: Each job that runs cmake, itself or through Gradle or a Python test, and a step the pin must precede.
+    FIRST_USE: ClassVar[dict[str, str]] = {
+        "quick_c_compile": "Key the pinned SDL3 install",
+        "quick_python": "Run the Python tests selected for the change",
+        "quick_player_ui": "Key the pinned SDL3 install",
+        "python_tools": "Enforce tools mypy baseline",
+        "native_tools": "Key the pinned SDL3 install",
+        "c_coverage": "Key the pinned SDL3 install",
+        "android_build": "Build the Android launcher APK for arm64-v8a",
+        "static_analysis": "List how the project's own C sources are compiled",
+    }
+
+    def test_docs_name_the_manual_parts_of_a_pin_update(self) -> None:
+        section = _markdown_section((ROOT / "docs/CI.md").read_text(encoding="utf-8"), "### The pinned CMake")
+        for path in ("assets/pypi_tool_metadata_*.json", "assets/third_party_components.json",
+                     "tools/test_sbom.py", "tools/test_sbom_fail_closed.py"):
+            self.assertIn(path, section)
+
+    def test_dependabot_watches_the_cmake_pin(self) -> None:
+        """Dependabot reads requirement files one folder below its directory: with "/" its own commits in pull
+        requests 1181, 1833 and 3516 changed tools/requirements-lock.txt. A second entry for /tools would only
+        repeat them."""
+        _pinned_cmake()
+        config = (ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
+        pip = config.split("package-ecosystem: pip")[1].split("package-ecosystem:")[0]
+        self.assertIn("\n    directory: /\n", pip)
+        self.assertNotIn("ignore:", pip)
+
+    def test_only_a_verified_cmake_reaches_path(self) -> None:
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        helper = _workflow_env_value("ci.yml", "NK_CMAKE_INSTALL")
+        # Stand in for pip. Require the whole CMake stanza including the hashes.
+        stub = r"""
+            python() {
+              [[ "$*" == *"-m pip install "*"--require-hashes"* ]] || return 1
+              diff -u <(sed -n '/^cmake==/,/^$/p' tools/requirements-lock.txt | sed '/^$/d') "${!#}" || return 1
+              [[ "$CASE" != hash ]] || return 1
+              bin="$RUNNER_TEMP/wheel/cmake/data/bin"
+              mkdir -p "$bin"
+              printf '#!/bin/sh\necho "cmake version %s"\n' "$CASE" > "$bin/cmake"
+              chmod +x "$bin/cmake"
+            }
+        """
+        pinned = _pinned_cmake()
+        for case in (pinned, "3.31.6", "hash"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="CMake pin ") as tmp:
+                path = Path(tmp) / "path"
+                env = os.environ | {"CASE": case, "RUNNER_TEMP": _bash_path(Path(tmp)), "GITHUB_PATH": _bash_path(path)}
+                done = subprocess.run([bash, "-c", stub + helper], env=env, cwd=ROOT, capture_output=True, text=True,
+                                      timeout=60, check=False)
+                if case == pinned:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(path.read_text().strip(), f"{env['RUNNER_TEMP']}/wheel/cmake/data/bin")
+                else:
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertFalse(path.exists())
+
+    def test_every_job_that_runs_cmake_installs_the_pin_first(self) -> None:
+        blocks = _workflow_job_blocks("ci.yml")
+        for job, first_use in self.FIRST_USE.items():
+            with self.subTest(job=job):
+                step = _uncommented("\n".join(_ci_step(blocks[job], self.STEP) or []))
+                installed = job in ("quick_python", "python_tools")
+                suffix = " installed" if installed else ""
+                self.assertEqual(_inline_runs(step), ['run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install' + suffix])
+                if installed:
+                    deps = "Install Python tooling dependencies"
+                    self.assertLess(_ci_step_index(blocks[job], deps), _ci_step_index(blocks[job], self.STEP))
+                    command = "--force-reinstall --only-binary=cmake --require-hashes -r tools/requirements-lock.txt"
+                    self.assertIn(command, "\n".join(_ci_step(blocks[job], deps) or []))
+                self.assertNotIn("if:", step)
+                self.assertNotIn("continue-on-error", step)
+                self.assertLess(_ci_step_index(blocks[job], self.STEP), _ci_step_index(blocks[job], first_use))
+        # A job that starts to run cmake itself needs the step too. This reads the workflow only, so it
+        # cannot see a cmake that make, Gradle or a Python test starts.
+        for job, block in blocks.items():
+            if re.search(r"(?m)(^|[\s(;&|])cmake (-|\\$)", _uncommented("\n".join(block))):
+                with self.subTest(runs_cmake=job):
+                    self.assertIn(job, self.FIRST_USE)
+
+
 class AptInstallHelperTests(unittest.TestCase):
     """The workflow's one apt helper (NK_APT_INSTALL), run as the steps run it, against stubs.
 
@@ -6727,8 +6953,22 @@ class AptInstallHelperTests(unittest.TestCase):
         self.assertIn("timeout-minutes: 30", text)
 
 
+def _assert_nightly_native_job(case: unittest.TestCase, block: list[str]) -> None:
+    """The job runs when the native gates are routed on the nightly schedule or a manual run, and in no other run:
+    not on a pull request or a landing batch, a merge group or a push to main."""
+    condition = _job_if(block)
+    routed = {"allow_substantive": "true", "run_native": "true"}
+    for event in ("schedule", "workflow_dispatch", "pull_request", "merge_group", "push"):
+        for outputs in (routed, routed | {"run_native": "false"}, routed | {"allow_substantive": "false"}):
+            context = {"github": {"event_name": event, "event": {}},
+                       "needs": {"classify": {"result": "success", "outputs": outputs}}}
+            with case.subTest(event=event, **outputs):
+                case.assertEqual(_actions_eval(condition, context),
+                                 event in ("schedule", "workflow_dispatch") and outputs == routed)
+
+
 class Gcc16CanaryWiringTests(unittest.TestCase):
-    """linux_gcc16 runs a released GCC 16 beside native_tools, fully pinned, and blocks nothing.
+    """linux_gcc16 runs a released GCC 16 beside native_tools at night, fully pinned, and blocks nothing.
 
     It stays out of ci_required's needs until it is promoted (docs/CI.md, "GCC 16 canary"), and
     it has no continue-on-error, so a failure is red rather than reported green.
@@ -6767,10 +7007,10 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
         # test_posix_process's process-tree subtest still sees.
         self.assertIn("      options: --init\n    permissions:", self.text)
 
-    def test_runs_when_native_tools_does(self) -> None:
+    def test_runs_only_on_the_nightly_schedule_and_a_manual_run(self) -> None:
+        """It blocks nothing, so on a pull request it only held a runner (owner decision, 2026-12-28)."""
         self.assertIn("    needs: [classify]", self.text)
-        self.assertIn("needs.classify.outputs.allow_substantive == 'true'", self.text)
-        self.assertIn("needs.classify.outputs.run_native == 'true'", self.text)
+        _assert_nightly_native_job(self, self.block)
 
     def test_every_named_package_is_pinned_from_the_ga_repository_only(self) -> None:
         packages = self._install_packages()
@@ -6816,7 +7056,7 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
                 step = _ci_step(self.block, name)
                 self.assertIsNotNone(step)
                 assert step is not None
-                self.assertIn(command, "\n".join(step))
+                self.assertEqual(_inline_runs("\n".join(step)), [command])
 
     def test_is_not_required_and_never_reports_a_failure_green(self) -> None:
         # Until it is promoted, ci_required neither needs nor reads it.
@@ -6833,6 +7073,7 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
         section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
                                     "### GCC 16 canary")
         for fact in ("`linux_gcc16`", "--repo=fedora", "`gcc-16.2.1-2.fc45.1`", "`--init`", "`SR_SOURCE_COMMIT`",
+                     "The nightly run checks the default branch",
                      "system `safe.directory`", "Not required",
                      "no `continue-on-error`", "steps locally against the new digest", "from any event",
                      "conclusion, with none failed by the container", "libavutil/mem.c:272"):
@@ -6841,7 +7082,7 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
 
 
 class LinuxArm64CanaryWiringTests(unittest.TestCase):
-    """linux_arm64 runs the native core suite on a hosted AArch64 runner (#3444 stage 2), in
+    """linux_arm64 runs the native core suite on a hosted AArch64 runner (#3444 stage 2) at night, in
     linux_gcc16's pinned container, and blocks nothing (docs/CI.md, "Linux arm64 canary")."""
 
     INSTALL_STEP = ("Install GCC 16.2 and the native test dependencies for arm64 from Fedora 45's GA "
@@ -6894,10 +7135,10 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
         run = self._step_text(self.INSTALL_STEP).split("run: |", 1)[1].strip().splitlines()
         self.assertEqual(run[0].strip(), 'test "$(uname -m)" = aarch64')
 
-    def test_runs_when_native_tools_does(self) -> None:
+    def test_runs_only_on_the_nightly_schedule_and_a_manual_run(self) -> None:
+        """It blocks nothing, so on a pull request it only held a runner (owner decision, 2026-12-28)."""
         self.assertIn("    needs: [classify]", self.text)
-        self.assertIn("needs.classify.outputs.allow_substantive == 'true'", self.text)
-        self.assertIn("needs.classify.outputs.run_native == 'true'", self.text)
+        _assert_nightly_native_job(self, self.block)
 
     def test_has_the_gcc16_build_identity_and_safe_directory(self) -> None:
         self.assertIn("    env:\n      SR_SOURCE_COMMIT: ${{ github.sha }}\n    steps:", self.text)
@@ -6915,7 +7156,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
             ("Run the headless display smoke on arm64", "run: make -j2 CC=gcc display-smoke-run"),
         ):
             with self.subTest(step=name):
-                self.assertIn(command, self._step_text(name))
+                self.assertEqual(_inline_runs(self._step_text(name)), [command])
 
     def test_the_core_suite_runs_the_asm_coroutine_switch_on_posix(self) -> None:
         # The reason for an arm64 runner: the core suite reaches sr_coro.c's AArch64 switch.
@@ -7091,6 +7332,141 @@ class WindowsVulkanWiringTests(unittest.TestCase):
                                     "### Windows drawing on lavapipe")
         for fact in ("`windows_vulkan`", "`mingw-w64-ucrt-x86_64-mesa`", "`VK_DRIVER_FILES`", "elevated",
                      "`NK_REQUIRE_VULKAN_WINDOW=1`", "Not required", "#5739"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, section)
+
+
+class StaticAnalysisWiringTests(unittest.TestCase):
+    """static_analysis lists what cppcheck and clang-tidy find, on a manual run only, and blocks nothing (#2575)."""
+
+    LIST = "List how the project's own C sources are compiled"
+    RUN = "Run cppcheck and clang-tidy"
+    PLANTED = ("arrayIndexOutOfBounds", "clang-diagnostic-array-bounds", "clang-analyzer-unix.Malloc")
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.block = self.blocks["static_analysis"]
+        self.text = "\n".join(self.block)
+
+    def run_step(self, name: str, stubs: str, tmp: str, **variables: str) -> subprocess.CompletedProcess[str]:
+        """Run a step's own script in bash, with stubs for the tools it calls."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _required(_ci_step(self.block, name), f"static_analysis lost its step {name!r}")
+        python = f'python() {{ "{_bash_path(Path(sys.executable))}" "$@"; }}\n'
+        script = python + stubs + textwrap.dedent("\n".join(_run_bodies(step)))
+        return subprocess.run([bash, "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=60, check=False,
+                              env={**os.environ, "RUNNER_TEMP": _bash_path(Path(tmp)), **variables})
+
+    def test_runs_on_a_manual_run_only_and_no_gate_reads_it(self) -> None:
+        self.assertIn("    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n    needs: [classify]\n", self.text)
+        for event, expected in (("workflow_dispatch", True), ("schedule", False), ("pull_request", False),
+                                ("merge_group", False), ("push", False)):
+            with self.subTest(event=event):
+                context = {"github": {"event_name": event}, "needs": {"classify": {
+                    "result": "success", "outputs": {"allow_substantive": "true"}}}}
+                self.assertEqual(bool(_actions_eval(_job_if(self.block), context)), expected)
+        for name, block in self.blocks.items():
+            if name != "static_analysis":
+                self.assertNotIn("static_analysis", _uncommented("\n".join(block)), name)
+        self.assertNotIn("static_analysis", (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8"))
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_docs_match_the_manual_and_nightly_routes(self) -> None:
+        rows = (ROOT / "docs/CI.md").read_text(encoding="utf-8").splitlines()
+        for event in ("Manual", "Nightly", "Merge-queue"):
+            with self.subTest(event=event):
+                row, = (line for line in rows if line.startswith(f"| {event} "))
+                runs, skips = row.lower().split("|")[2:4]
+                self.assertEqual("static analysis" in runs, event == "Manual")
+                self.assertEqual("static analysis" in skips, event != "Manual")
+                self.assertEqual("two linux canaries" in runs, event != "Merge-queue")
+                self.assertEqual("two linux canaries" in skips, event == "Merge-queue")
+        for path, prefix in (("CONTRIBUTING.md", "| Linux GCC 16 canary"), ("docs/PLATFORMS.md", "| Exists | Linux arm64")):
+            with self.subTest(doc=path):
+                row, = (line for line in (ROOT / path).read_text(encoding="utf-8").splitlines() if line.startswith(prefix))
+                self.assertRegex(row.lower(), "nightly.*manual")
+
+    def test_reads_the_projects_own_sources_and_a_planted_file(self) -> None:
+        stubs = """
+            cmake() {
+              [[ " $* " == *" -DBUILD_PLAYER=ON "* ]] || return 1
+              mkdir -p "$RUNNER_TEMP/analysis/cmake"
+              printf '[%s]' "$LISTED" > "$RUNNER_TEMP/analysis/cmake/compile_commands.json"
+            }
+            make() {
+              echo 'mkdir -p out'
+              echo 'gcc -O0 -DSR_SDL3VK -c src/rt/hle.c -o out/hle.o'
+              echo 'gcc -O0 -c src/core/nk_adhoc_net.c -o out/net.o'
+              echo 'gcc -O0 -c src/ui/backend/nk_ui_vk.c -o out/vk.o'
+              echo 'gcc -O2 -c src/rt/atrac3p/libavcodec/atrac.c -o out/atrac.o'
+            }
+        """
+        files = ["src/core/nk_iso.c", "src/player/main.c", "src/ui/nk_ui.c", "third_party/stb/stb.c", "tests/native/t.c"]
+        listed = [{"directory": str(ROOT), "file": name, "command": f"clang -c {name}"} for name in files]
+        listed[2]["command"] = "clang -DNK_UI_WITH_SDL3 -c src/ui/nk_ui.c"
+        tests = [{"directory": str(ROOT), "file": name, "command": f"clang -DSELFTEST -c {name}",
+                  "output": f"CMakeFiles/{target}.dir/{name}.o"}
+                 for target, name in (("test_nk_ui_core", files[2]), ("test_ui", "src/ui/test_only.c"))]
+        for label, entries, own in (
+            ("every folder", listed, [*files[:3], "src/rt/hle.c", "src/core/nk_adhoc_net.c",
+                                      "src/ui/backend/nk_ui_vk.c", "planted.c"]),
+            ("no launcher source", listed[:1] + listed[2:], None),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory(prefix="static analysis ") as tmp:
+                done = self.run_step(self.LIST, stubs, tmp, LISTED=json.dumps(tests + entries)[1:-1])
+                self.assertEqual(done.returncode == 0, own is not None, done.stdout + done.stderr)
+                if own is None:
+                    self.assertIn("no compile command of src/player was found", done.stderr)
+                    continue
+                database = json.loads((Path(tmp) / "analysis/compile_commands.json").read_text(encoding="utf-8"))
+                names = [Path(entry["file"]).name if "planted" in entry["file"] else entry["file"] for entry in database]
+                self.assertEqual(names, own)
+                self.assertEqual(database[2], listed[2])
+                self.assertIn("-DSR_SDL3VK", database[3]["arguments"])
+                self.assertIn("return cells[4]", (Path(tmp) / "analysis/planted.c").read_text(encoding="utf-8"))
+
+    def test_findings_pass_and_a_missed_planted_defect_or_a_missing_tool_fails(self) -> None:
+        stubs = """
+            clang() { cat; }
+            cppcheck() { [[ "$BROKEN" != cppcheck ]] || return 127; printf '%s\\n' "$CPPCHECK" >&2; return "$CPP_STATUS"; }
+            run-clang-tidy() { [[ "$BROKEN" != clang-tidy ]] || return 127; printf '%s\\n' "$TIDY"; return "$TIDY_STATUS"; }
+        """
+        real = f"{ROOT}/src/core/nk_iso.c:7:3: warning: a finding of the project's own [uninitvar]"
+        planted = {check: f"{ROOT}/planted.c:2:9: warning: planted [{check}]" for check in self.PLANTED}
+        for label, missing, broken, status, passes in (
+            ("findings and the planted defects", None, "", 0, True),
+            ("cppcheck failed after reporting", None, "late", 17, False),
+            ("run-clang-tidy reports a failed worker", None, "", 1, False),
+            ("clang-tidy failed after reporting", None, "", 2, False),
+            ("clang-tidy killed after reporting", None, "", 137, False),
+            *((f"{check} is missed", check, "", 0, False) for check in self.PLANTED),
+            ("no cppcheck", None, "cppcheck", 0, False),
+            ("no clang-tidy", None, "clang-tidy", 0, False),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory(prefix="static analysis ") as tmp:
+                (Path(tmp) / "analysis").mkdir()
+                lines = {check: line for check, line in planted.items() if check != missing}
+                summary = Path(tmp) / "summary.md"
+                done = self.run_step(
+                    self.RUN, stubs, tmp, GITHUB_STEP_SUMMARY=_bash_path(summary), BROKEN=broken,
+                    CPP_STATUS=str(status if broken == "late" else 0), TIDY_STATUS=str(0 if broken == "late" else status),
+                    CPPCHECK="\n".join([real, *(line for check, line in lines.items() if check == self.PLANTED[0])]),
+                    TIDY="\n".join(line for check, line in lines.items() if check != self.PLANTED[0]))
+                self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
+                if status or broken:
+                    self.assertEqual(done.returncode, status or 127)
+                if passes:
+                    self.assertIn("### cppcheck: 1 findings", summary.read_text(encoding="utf-8"))
+                    self.assertIn("| 1 | `uninitvar` |", summary.read_text(encoding="utf-8"))
+                    self.assertIn("### clang-tidy: 0 findings", summary.read_text(encoding="utf-8"))
+                elif missing:
+                    self.assertIn(f"missed a planted defect: {missing}", done.stderr)
+
+    def test_docs_describe_the_job(self) -> None:
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"), "### Static analysis on request")
+        for fact in ("`static_analysis`", "cppcheck", "clang-tidy", "manual run", "planted", "Not required", "#2575"):
             with self.subTest(fact=fact):
                 self.assertIn(fact, section)
 
@@ -7293,16 +7669,18 @@ class CiRunHarness(unittest.TestCase):
     FULL_ONLY = frozenset({"ci_required"})
     #: coverage_upload is routed with the jobs whose reports it uploads (python_tools, c_coverage), and
     #: guest_fixtures with the jobs that download its fixtures (python_tools, windows_runtime).
-    HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "linux_arm64", "android_build",
+    HEAVY = frozenset({"python_tools", "native_tools", "android_build",
                        "windows_runtime", "windows_installer", "coverage_upload", "guest_fixtures"})
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
-    #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage";
-    #: windows_vulkan, "Windows drawing on lavapipe").
-    NIGHTLY = frozenset({"c_coverage", "windows_vulkan"})
+    #: back a pull request's or a landing batch's verdict, nor a runner from it (c_coverage, docs/CI.md
+    #: "Coverage"; windows_vulkan, "Windows drawing on lavapipe"; the two canaries, "GCC 16 canary").
+    NIGHTLY = frozenset({"c_coverage", "windows_vulkan", "linux_gcc16", "linux_arm64"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
+    #: Only a manual run starts it (docs/CI.md, "Static analysis on request").
+    ON_REQUEST = frozenset({"static_analysis"})
     LIGHT = QUICK | LIGHT_ONLY
     FULL = QUICK | FULL_ONLY
-    JOBS = QUICK | LIGHT_ONLY | frozenset(QUICK_ROUTED) | FULL_ONLY | HEAVY | NIGHTLY
+    JOBS = QUICK | LIGHT_ONLY | frozenset(QUICK_ROUTED) | FULL_ONLY | HEAVY | NIGHTLY | ON_REQUEST
     RESULT_KEYS = {
         "hygiene": "HYGIENE_RESULT", "public_export": "PUBLIC_EXPORT_RESULT",
         "guest_fixtures": "GUEST_FIXTURES_RESULT",
@@ -7473,8 +7851,10 @@ class DraftLightCiWiringTests(CiRunHarness):
             for switch in ("", "on"):
                 with self.subTest(event=event_name, switch=switch):
                     ran, outputs, green = self._run(event_name, event, ref="refs/heads/main", switch=switch)
-                    nightly = self.NIGHTLY if event_name in self.NIGHTLY_EVENTS else frozenset()
-                    self.assertEqual(ran, set(self.FULL | self.HEAVY | nightly))
+                    extra = self.NIGHTLY if event_name in self.NIGHTLY_EVENTS else frozenset()
+                    if event_name == "workflow_dispatch":
+                        extra |= self.ON_REQUEST
+                    self.assertEqual(ran, set(self.FULL | self.HEAVY | extra))
                     self.assertEqual(outputs["run_main_smoke"], "true")
                     self.assertTrue(green)
 
@@ -7489,7 +7869,7 @@ class DraftLightCiWiringTests(CiRunHarness):
     def test_heavy_jobs_are_skipped_through_the_classifier_alone(self) -> None:
         """One switch: every heavy job gates on allow_substantive, and none reads the draft flag itself."""
         blocks = _workflow_job_blocks("ci.yml")
-        for job in sorted(self.HEAVY | self.NIGHTLY):
+        for job in sorted(self.HEAVY | self.NIGHTLY | self.ON_REQUEST):
             with self.subTest(job=job):
                 self.assertIn("needs.classify.outputs.allow_substantive == 'true'", _job_if(blocks[job]))
                 self.assertNotIn("draft", _job_if(blocks[job]))
@@ -7802,7 +8182,8 @@ class TwoTierInvariantTests(CiRunHarness):
         block = _workflow_job_blocks("ci.yml")["quick_checks"]
         text = "\n".join(block)
         for command in (
-            "python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt",
+            "sed '/^cmake==/,/^$/d' tools/requirements-lock.txt > \"$RUNNER_TEMP/tools.txt\"",
+            'python -m pip install --disable-pip-version-check --require-hashes -r "$RUNNER_TEMP/tools.txt"',
             "python -m unittest tools.test_lint_docs",
             "python -m unittest tools.test_readme_images",
             "python tools/format_portability_check.py",
@@ -7856,6 +8237,7 @@ class QuickTierJobTests(CiRunHarness):
         "Key the native apt packages",
         "Restore the native apt package cache",
         "Install native test dependencies",
+        "Install the pinned CMake",
         "Key the pinned SDL3 install",
         "Restore the pinned SDL3 install",
         "Build pinned SDL3 for headless Linux runtime",

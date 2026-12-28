@@ -2795,28 +2795,32 @@ class TestOtherGatesOverlapThePythonStep(unittest.TestCase):
     """#3928: the gates that do not depend on the test modules run while they run, but never
     alongside a module that edits tracked files."""
 
-    def run_with(self, modules: list[str], other_seconds: float) -> tuple[list[contrib_check.Gate], str, float]:
+    def run_with(self, modules: list[str], *, overlap: bool) -> str:
         gate = contrib_check.Gate("x", contrib_check.PASS)
         events: list[str] = []
+        # Both gates must start before either finishes. The timeout only bounds a broken test.
+        started = threading.Barrier(2, timeout=10) if overlap else None
 
         def slow_unit(selected: list[str], classes: object = None) -> contrib_check.Gate:
             events.append("unit-start")
-            time.sleep(other_seconds)
+            if started:
+                started.wait()
             events.append("unit-end")
             return contrib_check.Gate("python-unittest", contrib_check.PASS)
 
         def slow_publication() -> tuple[contrib_check.Gate, contrib_check.Gate]:
             events.append("publication-start")
-            time.sleep(other_seconds)
+            if started:
+                started.wait()
             events.append("publication-end")
             return contrib_check.Gate("publication-policy", contrib_check.PASS), \
                 contrib_check.Gate("publication-safety", contrib_check.PASS)
 
         selection = {module: None for module in modules}
         output = io.StringIO()
-        started = time.monotonic()
         with mock.patch.object(contrib_check, "changed_paths", return_value=["tools/demo.py"]), \
                 mock.patch.object(contrib_check, "python_test_selection", return_value=selection), \
+                mock.patch.object(contrib_check, "untested_changes", return_value=[]), \
                 mock.patch.object(contrib_check, "ruff_gate", return_value=gate), \
                 mock.patch.object(contrib_check, "unit_gate", side_effect=slow_unit), \
                 mock.patch.object(contrib_check, "c_gate", return_value=gate), \
@@ -2826,24 +2830,22 @@ class TestOtherGatesOverlapThePythonStep(unittest.TestCase):
                 mock.patch.object(contrib_check, "publication_gate", side_effect=slow_publication), \
                 redirect_stdout(output):
             gates = contrib_check.run("origin/main")
-        elapsed = time.monotonic() - started
         self.assertEqual([g.name for g in gates][1], "python-unittest")
         self.assertEqual([g.name for g in gates][-2:], ["publication-policy", "publication-safety"])
-        return gates, output.getvalue() + " ".join(events), elapsed
+        return output.getvalue() + " ".join(events)
 
     def test_independent_gates_run_alongside_the_python_step(self) -> None:
-        _gates, text, elapsed = self.run_with(["tools.test_ci_paths"], 2.0)
+        text = self.run_with(["tools.test_ci_paths"], overlap=True)
         self.assertIn("the other gates run alongside the Python step", text)
-        self.assertLess(elapsed, 3.5, text)
+        self.assertRegex(text, r"unit-start publication-start|publication-start unit-start")
 
     def test_a_module_that_edits_tracked_files_runs_before_the_other_gates(self) -> None:
         data = contrib_check.ci_test_shards.load_weight_data()
         self.assertTrue(data.separate, "the weights name no module that edits tracked files")
         editor = f"tools.{sorted(data.separate[0])[0]}"
-        _gates, text, elapsed = self.run_with(["tools.test_ci_paths", editor], 1.0)
+        text = self.run_with(["tools.test_ci_paths", editor], overlap=False)
         self.assertIn(f"the other gates run after the Python step: {editor} edit(s) tracked files", text)
         self.assertIn("unit-end publication-start", text)
-        self.assertGreaterEqual(elapsed, 2.0)
 
 
 class TestFixedGatesRunInABoundedPool(unittest.TestCase):

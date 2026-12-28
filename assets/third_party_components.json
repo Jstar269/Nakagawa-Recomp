@@ -1254,6 +1254,11 @@
     "lockfile": "tools/requirements-lock.txt",
     "note": "These are build and generation tools, not shipped runtime code. The license is recorded here so the SBOM and the release evidence do not depend on whichever environment happens to run generation. The recorded value is the installed dist-info License-Expression / License / trove classifier for the exact pinned version; a package with no recorded entry fails the gate and stays NOASSERTION in the SBOM.",
     "packages": {
+      "cmake": {
+        "version": "4.5.2",
+        "spdx_id": "Apache-2.0 AND BSD-3-Clause",
+        "recorded_from": "PyPI release metadata https://pypi.org/pypi/cmake/4.5.2/json (license_expression: Apache-2.0 AND BSD-3-Clause)"
+      },
       "compiledb": {
         "version": "0.10.7",
         "spdx_id": "GPL-3.0-or-later",
