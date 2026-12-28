@@ -1556,15 +1556,16 @@ static void test_a_transfer_hands_its_sp_state_to_its_target_alone(void) {
     sr_register(HANDED_OTHER, handed_other_body);
 
     /* To X by its body and by its address, from a body that owes no restore, from one that does, and
-     * from one that left the frame. In the frame X judges by its own entry $sp and knows how far up
-     * the frame goes. Away from it X goes on for the body that left. */
-    for (unsigned way = 0u; way < 6u; way++) {
+     * from one that left the frame, with a release and through a register that it did not load. In the
+     * frame X judges by its own entry $sp and knows how far up the frame goes. Away from it X goes on
+     * for the body that left. */
+    for (unsigned way = 0u; way < 8u; way++) {
         const RecompFn fn = way % 2u == 0u ? handed_x_body : NULL;
-        const int away = way >= 4u, owed = way >= 2u;
+        const int releases = way / 2u == 2u, away = way >= 4u, owed = way >= 2u;
         const uint32_t judged_by = away ? frame_sp : entry_sp;
         s.r[29] = entry_sp;
         sr_tail_hand_on(words, away ? left_sp : 0u, away ? frame_sp : entry_sp);
-        if (away) sr_tail_record(&s, HANDED_X, fn, SR_TAIL_RELEASES_ALL, SR_TAIL_RELEASES);
+        if (releases) sr_tail_record(&s, HANDED_X, fn, SR_TAIL_RELEASES_ALL, SR_TAIL_RELEASES);
         else sr_tail_record(&s, HANDED_X, fn, owed ? frame_sp : 0u, owed ? SR_TAIL_OWES : 0u);
         SR_TAIL_DRAIN(&s);
         CHECK(g_handed_x.loaded == words && g_handed_x.left == (away ? left_sp : 0u),
@@ -1573,8 +1574,8 @@ static void test_a_transfer_hands_its_sp_state_to_its_target_alone(void) {
         CHECK(g_handed_x.entry == judged_by && g_handed_x.frame == (owed ? frame_sp : entry_sp),
               "after transfer %u X judges by 0x%08x in the frame of 0x%08x", way, g_handed_x.entry,
               g_handed_x.frame);
-        CHECK(g_handed_x.verdict == (away ? SR_TAIL_RELEASES : SR_TAIL_OWES) &&
-                  g_handed_x.named == (away ? SR_TAIL_RELEASES_ALL : entry_sp),
+        CHECK(g_handed_x.verdict == (releases ? SR_TAIL_RELEASES : SR_TAIL_OWES) &&
+                  g_handed_x.named == (releases ? SR_TAIL_RELEASES_ALL : judged_by),
               "after transfer %u X starts with verdict %u for 0x%08x", way, g_handed_x.verdict,
               g_handed_x.named);
         CHECK(g_handed_x.again == 0u, "a second take after transfer %u got 0x%08x", way, g_handed_x.again);
