@@ -40,6 +40,7 @@ TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
 
 import analysis_ir  # noqa: E402
+import decompme_export  # noqa: E402
 
 LADDER = ROOT / "tests" / "fixtures" / "platform_ladder"
 sys.path.insert(0, str(LADDER))
@@ -169,6 +170,7 @@ class AnalysisIrTests(unittest.TestCase):
                 del slot[field]
                 legacy = analysis_ir.load_ir(analysis_ir.canonical_json(ir))
                 self.assertIn("  delay slot of 0x00001010", analysis_ir.explain(legacy, slot_address))
+                self.assertIn("annulment unknown", "\n".join(analysis_ir.pseudocode(legacy, BASE)))
 
     def test_codegen_report_ignores_ambient_title_spans(self):
         baseline = self._report(CALL_LOOP_WORDS, "clean-environment")
@@ -327,6 +329,33 @@ class AnalysisIrTests(unittest.TestCase):
         self.assertIn("unresolved indirect transfer", text)
         self.assertIn("annotation (advisory): indirect-targets from manual", text)
 
+    def test_unknown_imports_do_not_borrow_a_signature(self):
+        # The same NID in another library is not PSPSDK's sceDisplayWaitVblankStart.
+        cfg = self._report(CALL_LOOP_WORDS)
+        cfg["imports"] = [{"address": BASE, "library": "other", "nid": 0x984C27E7},
+                          {"address": BASE + 8, "library": "sceDisplay", "nid": 0xDEADBEEF}]
+        cfg["exports"] = [{"address": BASE, "nid": 42}]
+        ir = analysis_ir.build_ir(cfg)
+        self.assertEqual(ir["exports"], cfg["exports"])
+        for row in ir["imports"]:
+            self.assertIsNone(row["prototype"])
+            self.assertEqual(row["confidence"], "unknown")
+        context = decompme_export.gen_context_c(ir["imports"])
+        self.assertNotIn("sceDisplayWaitVblankStart", context)
+        self.assertEqual(context.count("unknown signature"), 2)
+
+    def test_reviewed_constants_and_stack_variables_stay_advisory(self):
+        ir = analysis_ir.build_ir(self._report((0x27BDFFF0, 0xAFA40004, JR_RA, NOP)))
+        before = analysis_ir.canonical_json(ir)
+        source = {"source": "manual review", "confidence": "medium", "evidence_class": "manual"}
+        rows = [{**source, "address": BASE, "kind": "constant", "value": -16},
+                {**source, "address": BASE + 4, "kind": "stack-variable", "offset": 4, "name": "saved"}]
+        result = analysis_ir.apply_annotations(ir, self._annotations(rows))
+        self.assertEqual([item["annotation"] for item in result["advisories"]], rows)
+        self.assertEqual(analysis_ir.canonical_json(ir), before)
+        with self.assertRaises(analysis_ir.IRError):
+            self._annotations([{**rows[1], "offset": None}])
+
     def test_command_line_build_verify_and_explain(self):
         report = self._report(CALL_LOOP_WORDS)
         report_path = self.root / "report.json"
@@ -342,6 +371,27 @@ class AnalysisIrTests(unittest.TestCase):
         self.assertIn("ANALYSIS_IR_PARITY PASS", verified.stdout)
         explained = run("explain", "--ir", str(ir_path), "0x1020")
         self.assertIn("reached from 0x00001004 by call (jal)", explained.stdout)
+
+        view = run("pseudocode", "--ir", str(ir_path), "0x1000")
+        self.assertEqual(view.returncode, 0, view.stderr)
+        self.assertIn("Advisory", view.stdout)
+        self.assertIn("r29 = r29 - 16", view.stdout)
+        self.assertIn("call 0x00001020", view.stdout)
+        self.assertIn("if r4 != r5", view.stdout)
+        self.assertNotIn("r2 = 5", view.stdout)  # another owner
+        self.assertEqual(run("pseudocode", "--ir", str(ir_path), "0x1004").returncode, 2)
+
+    def test_pseudocode_keeps_delay_slots_and_unknowns(self):
+        # MIPS32 Instruction Set, BEQL, LW and JR. A computed jump has no known target.
+        words = (0x50850002, 0x8FA20004, 0x70000000, 0x03200008, NOP)
+        ir = analysis_ir.build_ir(self._report(words))
+        before = analysis_ir.canonical_json(ir)
+        view = "\n".join(analysis_ir.pseudocode(ir, BASE))
+        self.assertIn("taken only", view)
+        self.assertIn("r2 = load32(r29 + 4)", view)
+        self.assertIn("unknown", view)
+        self.assertIn("unresolved-indirect", view)
+        self.assertEqual(analysis_ir.canonical_json(ir), before)
 
 
 # Single-image ladder workloads. ladder-gap leaves a deliberate hole, ladder-title2-negative is a
@@ -484,6 +534,29 @@ class AnalysisIrModuleGateTests(unittest.TestCase):
         for module in self._showcase():
             with self.subTest(module=module.name), tempfile.TemporaryDirectory() as tmp:
                 self._verify_passes(module, Path(tmp))
+
+    def test_module_imports_match_the_export_bundle(self):
+        # PSPSDK src/user/IoFileMgrForUser.S and pspiofilemgr.h at the project lock.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module = self._ladder_module("ladder-fs", root)
+            _, path = self._chain(module, root)
+            ir = analysis_ir.load_ir(path.read_text())
+            bundle = root / "bundle"
+            meta = decompme_export.export_function(str(module.elf), module.base + ladder.L5_ENTRY_OFF,
+                                                  module.base, bundle, "entry", with_cfg=True)
+            context = (bundle / "context.c").read_text()
+            self.assertIn("int sceIoRead(int, void *, unsigned int);", context)
+            self.assertEqual(meta["imports"], ir["imports"])
+            self.assertEqual(json.loads((bundle / "cfg.json").read_text())["imports"], ir["imports"])
+            self.assertEqual([r["nid"] for r in ir["imports"]], [0x109F50BC, 0x6A638D83, 0x810C4BC3])
+            read = ir["imports"][1]
+            self.assertIn(read["address"], {r["target"] for r in ir["xrefs"]})
+            lock = json.loads((ROOT / "assets/upstream/pspdev.lock.json").read_text())
+            self.assertIn(lock["components"]["pspsdk"]["commit"], read["source"])
+            self.assertEqual(read["confidence"], "high")
+            self.assertIn(read["prototype"], context)
+            self.assertIn(read["prototype"], "\n".join(analysis_ir.explain(ir, read["address"])))
 
     def test_analysis_output_leaves_the_generated_c_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:

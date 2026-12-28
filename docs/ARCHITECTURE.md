@@ -166,6 +166,11 @@ removes or renames an analyzer fact. `export-annotations` writes the analyzer's 
 same format, and importing it back gives only agreements. `explain <address>` prints why a word is
 owned, how control reaches it and what annotations say about it.
 
+The main image's function imports and named library function exports travel with the ownership
+map. The IR joins stub addresses to the [public prototype table](DECOMPME_INTEGRATION.md#the-exporter--toolsdecompme_exportpy)
+by library and NID. Older reports lack these lists. Rebuild them to inspect imports.
+The optional [pseudocode view](GHIDRA_WORKFLOW.md#3-build-the-analysis-ir) reads only the IR.
+
 ### Native title recognition projection
 
 `python tools/title_manifest.py --print-public-catalog` emits an immutable C99

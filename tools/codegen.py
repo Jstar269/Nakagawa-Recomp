@@ -9419,6 +9419,11 @@ def _translate(argv):
     _write_unit_fallbacks(base_name, boundaries, renames, module_translations, options=options)
 
     if cfg_report_path is not None:
+        cfg_report["imports"] = [
+            {"address": address, "library": library, "nid": nid}
+            for address, (library, nid) in sorted(impmap.items())
+        ]
+        cfg_report["exports"] = [{"address": address, "nid": nid} for nid, address in main_func_exports]
         cfg_report["emitted_ownership_map"] = build_emitted_ownership_map(
             cfg_report, catalog, primary_emitted,
         )
