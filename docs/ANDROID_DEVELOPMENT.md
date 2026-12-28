@@ -916,7 +916,8 @@ tags `nakagawa-title` and `nakagawa`, at the info level. The launcher also write
 earlier file aside as `player-output.1.txt` (up to `player-output.4.txt`), and a file that reaches
 1 MiB is set aside the same way. That file has every line even on a device whose firmware keeps
 no info lines in its system log. A title started from the launcher writes to the run log the
-launcher names in the same `logs` folder.
+launcher names in the same `logs` folder. A long run's log takes about 21 MiB of storage at most:
+its middle reads as zeros (#3750).
 
 `adb install --abi arm64-v8a` installs the arm64 libraries instead, which an x86_64 Google APIs
 image runs through its ARM translation layer: a functional check of the arm64 build, not a

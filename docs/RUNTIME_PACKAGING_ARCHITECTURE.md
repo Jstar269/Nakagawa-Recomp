@@ -758,8 +758,16 @@ The game program writes its events to stderr only when the launcher relays its
 output (`SR_OUTPUT_RELAY`), so they are in the stream, in order. A launcher that
 was ended without a stop (a crash, a killed process) leaves its run file behind;
 the next start removes such files from the cache folder, never one a launcher
-that still runs holds open, and never through a link. Android has no relay yet:
-its game writes the run log itself (#3750 tracks it).
+that still runs holds open, and never through a link.
+
+Android has no relay: its game writes the run log itself, and gives the blocks
+between the first 1 MiB and the last 16 MiB back to the file system while it
+runs. Those parts read as zeros and the file's length and offsets stay as they
+were. Blocks with a `BOOT_EVENT` or `SEMANTIC_BOUNDARY` line stay too, up to
+4 MiB of them, so the file takes about 21 MiB at most. The kept log is the last
+16 MiB, as before. Where the file system refuses, the file ends with an
+`OUTPUT_STOPPED` line and the rest is only in the system log
+([#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)).
 
 ### Generated-code stage reuse (bring-up)
 

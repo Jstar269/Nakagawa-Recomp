@@ -7193,6 +7193,146 @@ class AndroidHttpsCancelTests(unittest.TestCase):
                 self.assertEqual(said["disconnected"], "true")
 
 
+_RUN_LOG_C = r"""
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <errno.h>
+static int g_refuse;
+/* Only the call that gives blocks back can be refused; every other one goes through. */
+#define syscall(number, ...) \
+    ((number) == SYS_fallocate && g_refuse ? (errno = EOPNOTSUPP, -1L) : (syscall)(number, __VA_ARGS__))
+#include "nk_platform_posix.c"
+#undef syscall
+
+/* probe <refuse 0|1> <lines> <every n-th line is an event>: a title's output through the pump. */
+int main(int argc, char **argv) {
+    (void)argc;
+    g_refuse = atoi(argv[1]);
+    const long lines = atol(argv[2]), every = atol(argv[3]);
+    if (!nk_platform_host_startup("nakagawa-title")) return 2;
+    for (long i = 0; i < lines; ++i) {
+        if (i % every == 0) printf("BOOT_EVENT phase=probe n=%ld\n", i);
+        else if (i % every == every / 2) printf("[hle] %0600d SEMANTIC_BOUNDARY: n=%ld\n", 0, i);
+        else printf("line %09ld .....................................................\n", i);
+    }
+    printf("the last line");
+    nk_platform_host_shutdown();
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+class AndroidRunLogBoundTests(unittest.TestCase):
+    """A title's run log takes a bounded part of the disk (#3750): the output pump as shipped,
+    in a host process, with a file system that gives blocks back and one that refuses to."""
+
+    probe: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        headers = Path(javac).resolve().parents[1] / "include" if javac else Path()
+        if not (headers / "jni.h").is_file():
+            raise unittest.SkipTest("the JDK's jni.h is required")
+        scratch = tempfile.TemporaryDirectory(prefix="nk-run-log-")
+        cls.addClassCleanup(scratch.cleanup)
+        work = Path(scratch.name)
+        (work / "android").mkdir()
+        # The system log is a file here: the pump holds the process's own streams.
+        (work / "android" / "log.h").write_text(
+            "#pragma once\n#include <stdio.h>\n#include <stdlib.h>\n"
+            "enum { ANDROID_LOG_INFO = 4, ANDROID_LOG_WARN, ANDROID_LOG_ERROR };\n"
+            '#define __android_log_print(level, tag, ...) do { FILE *f_ = fopen(getenv("PROBE_SYSTEM_LOG"), "a"); '
+            "if (f_) { fprintf(f_, __VA_ARGS__); fputc('\\n', f_); fclose(f_); } } while (0)\n"
+            "#define __android_log_write(level, tag, text) ((void)(text))\n", encoding="utf-8")
+        (work / "probe.c").write_text(_RUN_LOG_C, encoding="utf-8")
+        core = ROOT / "src" / "core"
+        cls.probe = work / "probe"
+        subprocess.run(["cc", "-std=gnu11", "-D_GNU_SOURCE", "-D__ANDROID__", "-O1", "-w",
+                        "-Wno-incompatible-pointer-types", "-ffunction-sections", "-fdata-sections",
+                        f"-I{work}", f"-I{headers}", f"-I{headers / 'linux'}", f"-I{core}",
+                        f"-I{core / 'generated'}", f"-I{ROOT / 'src' / 'rt'}", str(work / "probe.c"),
+                        str(core / "nk_shared_helpers.c"), "-Wl,--gc-sections", "-pthread", "-ldl", "-lm",
+                        "-o", str(cls.probe)], check=True, timeout=300)
+
+    def _run(self, *arguments: int) -> tuple[bytes, int, str]:
+        """The run log's bytes, what it takes on the disk, and the system log's warnings."""
+        with tempfile.TemporaryDirectory(prefix="nk-run-log-", dir=self.probe.parent) as folder:
+            log, system = Path(folder) / "player-boot-1-1.events", Path(folder) / "system.log"
+            environment = {**os.environ, "NK_ANDROID_LOG_FILE": str(log), "NK_ANDROID_APP_DIR": folder,
+                           "PROBE_SYSTEM_LOG": str(system)}
+            ran = subprocess.run([str(self.probe), *map(str, arguments)], env=environment, check=False,
+                                 capture_output=True, timeout=120)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            said = system.read_text(encoding="utf-8") if system.exists() else ""
+            if not arguments[0] and "NK_RUN_LOG_STOPPED" in said:
+                self.skipTest("this file system gives no blocks back")
+            return log.read_bytes(), log.stat().st_blocks * 512, said
+
+    @staticmethod
+    def _whole(lines: int, every: int) -> bytes:
+        def line(i: int) -> str:
+            if i % every == 0:
+                return f"BOOT_EVENT phase=probe n={i}\n"
+            if i % every == every // 2:
+                return f"[hle] {0:0600d} SEMANTIC_BOUNDARY: n={i}\n"
+            return f"line {i:09d} " + "." * 53 + "\n"
+        return "".join(map(line, range(lines))).encode() + b"the last line\n"
+
+    @staticmethod
+    def _taken(data: bytes) -> list[bytes]:
+        """The event lines the launcher's reader takes: a line with a zero byte is none."""
+        return [line for line in data.split(b"\n")
+                if b"\0" not in line and (b"BOOT_EVENT" in line or b"SEMANTIC_BOUNDARY: " in line)]
+
+    def test_a_short_run_is_kept_byte_for_byte(self) -> None:
+        data, _, said = self._run(0, 200000, 5000)
+        self.assertEqual(data, self._whole(200000, 5000))
+        self.assertEqual(said, "")
+
+    def test_a_long_run_gives_its_middle_back_but_no_event(self) -> None:
+        whole = self._whole(1000000, 4001)
+        data, on_disk, said = self._run(0, 1000000, 4001)
+        self.assertEqual(said, "")
+        # Offsets stay what they were: the launcher reads this file by offset while it grows.
+        self.assertEqual(len(data), len(whole))
+        kept = 16 << 20
+        self.assertEqual(data[-kept:], whole[-kept:])
+        self.assertEqual(data[:1 << 20], whole[:1 << 20])
+        self.assertEqual(self._taken(data), self._taken(whole))
+        self.assertGreater(len(whole), 60 << 20)
+        self.assertLess(on_disk, 20 << 20)
+        # Nothing is changed, only given back.
+        for at in range(0, len(data), 4096):
+            block = data[at:at + 4096]
+            self.assertTrue(block == whole[at:at + 4096] or not block.strip(b"\0"), at)
+
+    def test_a_flood_of_events_is_bounded_too(self) -> None:
+        data, on_disk, said = self._run(0, 1000000, 20)
+        self.assertEqual(len(data), len(self._whole(1000000, 20)))
+        self.assertLess(on_disk, 23 << 20)
+        self.assertEqual(said.count("NK_RUN_LOG_EVENTS_DROPPED"), 1)
+
+    def test_a_file_system_that_refuses_stops_the_file(self) -> None:
+        data, _, said = self._run(1, 1000000, 4001)
+        whole = self._whole(1000000, 4001)
+        self.assertLess(len(data), 18 << 20)
+        self.assertEqual(said.count("NK_RUN_LOG_STOPPED"), 1)
+        head, _, last = data.rstrip(b"\n").rpartition(b"\n")
+        self.assertTrue(whole.startswith(head))
+        self.assertTrue(last.startswith(b"[nakagawa] OUTPUT_STOPPED: "), last)
+
+    def test_the_tail_is_what_the_launcher_keeps(self) -> None:
+        posix = (ROOT / "src/core/nk_platform_posix.c").read_text(encoding="utf-8")
+        launch = (ROOT / "src/core/nk_launch.h").read_text(encoding="utf-8")
+        tail = re.search(r"#define NK_ANDROID_RUN_LOG_TAIL_BYTES \(\(int64_t\)(\d+) << 20\)", posix)
+        kept = re.search(r"#define NK_LAUNCH_RUN_LOG_MAX_BYTES \((\d+)u \* 1024u \* 1024u\)", launch)
+        assert tail is not None and kept is not None
+        self.assertEqual(tail.group(1), kept.group(1))
+
+
 class AndroidHttpsGetTests(unittest.TestCase):
     """HttpsGet, the Android player's one-request HTTPS client (#5102), run with the host JDK
     against a scripted connection: nothing touches the network."""
