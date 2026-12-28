@@ -18429,7 +18429,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_a_check_that_ends_during_a_removal_is_taken_after_it(self) -> None:
         """The removal releases the package worker. Only a deferred handoff releases removal."""
         steps = (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                 "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")
+                 "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN")
         run = self.next_ui_run(
             "library", tuple(step.replace("WAIT_MS=", "WAIT_ONLY_MS=") for step in steps)
             + ("WAIT_MS=300",), wait_background=True,
