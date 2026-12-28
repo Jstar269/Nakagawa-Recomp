@@ -252,7 +252,7 @@ class DiscExpandToolTests(unittest.TestCase):
     def _short_and_records(self, data_root: Path, image: Path) -> tuple[Path, Path, Path]:
         """The short name image's expansion takes under data_root, its .source and its ref."""
         identity = hashlib.sha256(image.read_bytes()).hexdigest()
-        iso = data_root / "discs" / "TEST00042" / f"TEST00042.{identity[:16]}.cso.iso"
+        iso = data_root / "discs" / "TEST00042" / f"TEST00042.{identity[:16]}{image.suffix}.iso"
         return iso, Path(f"{iso}.source"), data_root / "discs" / "expanded" / f"{identity}.ref"
 
     def _assert_one_recorded_image(self, data_root: Path, image: Path) -> None:
@@ -323,6 +323,24 @@ class DiscExpandToolTests(unittest.TestCase):
                 self.assertFalse(source.exists())
                 self.assertTrue(disc_expand_tool.import_image(image, data_root)["reused"])
                 self.assertEqual(iso.read_bytes(), stranger)
+
+    def test_import_preserves_two_unrecorded_images(self) -> None:
+        for fmt, image in self.images.items():
+            with self.subTest(fmt=fmt):
+                root = self.root / f"both-taken-{fmt}"
+                short, source, ref = self._short_and_records(root, image)
+                full = short.with_name(f"TEST00042.{ref.stem}.{fmt}.iso")
+                short.parent.mkdir(parents=True)
+                short.write_bytes(b"other")
+                stranger = self.iso[:-1] + bytes([self.iso[-1] ^ 1])
+                full.write_bytes(stranger)
+                with self.assertRaises(disc_expand_tool.DiscImageRefused) as caught:
+                    disc_expand_tool.import_image(image, root)
+                self.assertEqual(caught.exception.code, "DISC_IMAGE_WRITE_FAILED")
+                self.assertEqual(short.read_bytes(), b"other")
+                self.assertEqual(full.read_bytes(), stranger)
+                for path in (source, Path(f"{full}.source"), ref):
+                    self.assertFalse(path.exists())
 
     def test_iso_inspect_reads_each_format_as_its_iso(self) -> None:
         plain = inspect_iso(self.iso_path)
@@ -726,6 +744,21 @@ class PrototypeExpansionFollowsItsEntryKeyTests(unittest.TestCase):
                 self.assertEqual(source.read_text("ascii"), f"sha256:{first['identity']}\n")
                 self.assertEqual(ref.read_text("ascii"), f"{self.v1_key} {target.name}\n")
                 self.assertTrue(disc_expand_tool.import_image(self.image, root)["reused"])
+
+    def test_move_preserves_two_unrecorded_images(self) -> None:
+        root, iso, first = self._expanded_under_v2("move-both-taken")
+        short = self._destination(root, iso)
+        full = self._destination(root, iso, str(first["identity"]))
+        short.parent.mkdir(parents=True)
+        short.write_bytes(b"other")
+        full.write_bytes(b"another")
+        self._assert_move_failed_and_left_usable(
+            root, iso, "DISC_IMAGE_WRITE_FAILED",
+            lambda: disc_expand_tool.import_image(self.image, root))
+        self.assertEqual(short.read_bytes(), b"other")
+        self.assertEqual(full.read_bytes(), b"another")
+        for path in (short, full):
+            self.assertFalse(Path(f"{path}.source").exists())
 
     def test_a_move_replaces_an_unrecorded_image_only_when_it_is_the_same(self) -> None:
         """#5809: an image without a record under the name the move takes."""

@@ -12737,7 +12737,7 @@ bool player_app_build_session_is_android_export(const PlayerApp *app) {
 static const char *const k_android_export_codes[] = {
     "ANDROID_NDK_MISSING", "ANDROID_NDK_UNUSABLE", "ANDROID_APK_REQUIRED",
     "ANDROID_APK_UNUSABLE", "ANDROID_APK_UNREADABLE", "ANDROID_SDL3_HEADERS_MISSING",
-    "ANDROID_EXPORT_STOCK_ONLY"
+    "ANDROID_EXPORT_STOCK_ONLY", "ANDROID_MODULE_NAME_TOO_LONG"
 };
 
 const char *player_android_export_code(const char *message, const char **rest) {

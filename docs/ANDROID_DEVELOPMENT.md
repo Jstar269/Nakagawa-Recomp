@@ -585,7 +585,8 @@ was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its conten
 says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
 cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
 folders are still the export. A title manifest allows a guest module name of up to 128 characters, but the exported
-file at most 64: the build names such a module before it compiles. This route is Experimental, like the rest of the Android build route; the picker round
+file at most 64. An Android export stops before the build and names the module with `ANDROID_MODULE_NAME_TOO_LONG`.
+This route is Experimental, like the rest of the Android build route; the picker round
 trip on a device is unverified until a device result is recorded here.
 
 The file is read as untrusted input. All integers are little-endian.

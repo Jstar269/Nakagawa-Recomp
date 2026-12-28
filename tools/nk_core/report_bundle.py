@@ -380,6 +380,7 @@ class ReportInputs:
     flight_recorder: Path | None = None
     #: The source commit the player was built from (its About page shows it); "" when unknown.
     build_commit: str = ""
+    include_power_and_refresh: bool = False
 
 
 def resolve_layout(user_data_root: Path, logs_dir: Path | None = None,
@@ -800,10 +801,13 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
     adapters = [redact(adapter) for adapter in gpu()]
     lines.append("GPU and driver: " + (adapters[0] if adapters else "unknown"))
     lines.extend("                " + extra for extra in adapters[1:])
+    if inputs.include_power_and_refresh:
+        lines += [
+            f"Display refresh rate: {', '.join(refresh()) or 'unknown'}",
+            f"Power: {power()}",
+        ]
     state, package_times = _package_state(inputs)
     lines += [
-        f"Display refresh rate: {', '.join(refresh()) or 'unknown'}",
-        f"Power: {power()}",
         f"Title id: {redact(inputs.title_id) if inputs.title_id else 'none chosen'}",
         f"Title name: {redact(inputs.title_name) if inputs.title_name else 'none chosen'}",
         f"Region: {redact(inputs.region or disc_region(inputs.title_id) or 'unknown')}",

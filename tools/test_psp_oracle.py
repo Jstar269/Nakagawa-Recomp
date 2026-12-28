@@ -5393,6 +5393,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-AUDIO-CHAN-001",
                 # The 2026-12-26 (UTC) hle-user-misc run of 1c031aa9cda5 (#6094, boot 436, game context).
                 "PSP-HLE-USER-MISC-001",
+                # docs/HARDWARE_ORACLE.md, PSP-3000 boots 438, 442, 440, 412 and 450.
+                "PSP-HLE-THREAD-TIME-001", "PSP-HLE-THREAD-TIME-002",
+                "PSP-HLE-MODULE-CALLS-001", "PSP-HLE-MODULE-CALLS-002", "PSP-HLE-MODULE-CALLS-003",
             },
         )
         self.assertEqual(
@@ -5433,6 +5436,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 # 2026-12-26: hle-font-faults (a5d6c0abb, boot 408, game context): 25 records, then the
                 # console hung and needed a power cycle. Never run again.
                 "PSP-HLE-FONT-CALLS-002",
+                "PSP-HLE-PSMF-PLAYER-001",  # Boot 410 left four threads behind.
             },
         )
 
@@ -8927,7 +8931,7 @@ class HleMeasureProbeTests(unittest.TestCase):
                           "PP_MOVIE_PATH",
                           # hle-user-misc: the two files it made in its own ms0:/NKRENAME1, one of them under
                           # the name the last rename left it.
-                          "HLE_MISC_D", "HLE_MISC_C", "HLE_MISC_B"])
+                          "HLE_MISC_A", "HLE_MISC_D", "HLE_MISC_C", "HLE_MISC_B"])
         issues = probe_source(self.fixture / "probe_hle_issues.c")
         self.assertNotRegex(issues, r"\bsceIoRemove\s*\(")
 
@@ -19041,6 +19045,11 @@ class HleMovieProbeTests(unittest.TestCase):
         cls.mpeg = _c_code(cls.probe[mpeg:cls.probe.index("#endif /* HLE_CASE_MPEG_LIFECYCLE */", mpeg)])
         cls.player = _c_code(cls.probe[player:cls.probe.index("#endif /* HLE_CASE_PSMF_PLAYER */", player)])
 
+    def test_tall_conversion_fits_without_changing_the_picture_hash(self) -> None:
+        # docs/HARDWARE_ORACLE.md, case 262, boot 416. The picture is still 480x272.
+        self.assertIn("s_yc_to[YC_STRIDE * 288]", self.ycbcr)
+        self.assertEqual(self.ycbcr.count("yc_hash(s_yc_to, YC_PIXELS * sizeof(s_yc_to[0]))"), 2)
+
     def test_the_streams_are_the_runs_in_order(self) -> None:
         run = _c_function_bodies(self.mpeg)["hle_run"]
         self.assertEqual((*re.findall(r'"(ml-[a-z0-9-]+)"', run), "hle-mpeg-lifecycle-done"),
@@ -19510,8 +19519,10 @@ class FontCallsProbeTests(unittest.TestCase):
         self.assertEqual([value for value in made if not value.startswith(("fnt_newlib(", "sceFontNewLib(")) and value != "0u"], [])
 
     def test_the_case_that_hung_the_console_is_not_built(self) -> None:
-        self.assertIn("else ifeq ($(CASE),hle-font-faults)\nCASE_ID = 251\n$(error CASE=hle-font-faults is never built",
-                      self.makefile)
+        self.assertIn("else ifeq ($(CASE),hle-font-faults)\nCASE_ID = 251\n", self.makefile)
+        before_sdk = self.probe.split("#include", 1)[0]
+        self.assertIn("#define HLE_CASE_FONT_FAULTS 251", before_sdk)
+        self.assertIn('#if PSP_ORACLE_CASE == HLE_CASE_FONT_FAULTS\n#error "Never build hle-font-faults', before_sdk)
         self.assertIn("IT HUNG A PSP-3000 UNTIL A POWER CYCLE (2026-12-26) AND NEVER RUNS AGAIN", self.probe)
 
     def test_the_case_that_hung_the_console_says_so_everywhere(self) -> None:
@@ -20294,6 +20305,10 @@ class HleArgProbeTests(unittest.TestCase):
                 self.assertIn("--exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411\n", gate)
                 if case != "hle-net-args":
                     self.assertIn("--forbid-library sceNet --forbid-library sceNetApctl", gate)
+
+    def test_failed_first_rename_cleans_up_the_original_file(self) -> None:
+        body = _c_function_bodies(self._section("HLE_CASE_USER_MISC"))["hle_misc_rename"]
+        self.assertRegex(body, r"if \(\(int\)w\[3\] < 0\) \{\s*w\[0\] = \(uint32_t\)sceIoRemove\(HLE_MISC_A\)")
 
     def test_no_byte_of_the_console_id_reaches_a_row(self) -> None:
         body = self._section("HLE_CASE_USER_MISC").split("static void hle_misc_psid(void)", 1)[1].split("\n}\n", 1)[0]
@@ -25069,6 +25084,18 @@ class Record20261015Tests(unittest.TestCase):
                 self.assertEqual(row[1], evidence_id)
                 self.assertTrue(all(term in row[2] for term in ("MEASURED", "2026-10-15", commit)))
 
+    def test_media_and_ge_timing_rows_cover_the_registered_streams(self) -> None:
+        for case in ("hle-mpeg-lifecycle", "hle-psmf-player", *parse_golden.GE_TIME_CELLS):
+            with self.subTest(case=case):
+                spec = CAMPAIGN_PROBE_CASES[case][0]
+                row = self.rows[spec.test_id]
+                self.assertEqual(row["diagnostic_case_ids"], [case])
+                self.assertEqual(row["prx"], case.replace("-", "_") + ".prx")
+                self.assertEqual(_manifest_pattern_problems(case, row["case_ids"], spec.ordered_cases), [])
+                status = "CAPTURED" if case == "hle-psmf-player" else "NOT_RUN"
+                self.assertEqual(row["hardware_evidence"], status)
+                self.assertIn(f"| `{case}` | `{spec.test_id}` | `{status}`", self.doc)
+
     def test_wave_case_indexes_keep_measured_and_not_run_cells_distinct(self) -> None:
         expected = (
             ("ge-clut-mip", "PSP-GE-MIP-002", "MEASURED"),
@@ -25151,11 +25178,11 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),
-            ("hle-thread-time-calls", "PSP-HLE-THREAD-TIME-001", "NOT_RUN"),
-            ("hle-module-calls", "PSP-HLE-MODULE-CALLS-001", "NOT_RUN"),
-            ("hle-module-calls-edge", "PSP-HLE-MODULE-CALLS-002", "NOT_RUN"),
-            ("hle-thread-time-calls-sdk6", "PSP-HLE-THREAD-TIME-002", "NOT_RUN"),
-            ("hle-module-calls-sdk6", "PSP-HLE-MODULE-CALLS-003", "NOT_RUN"),
+            ("hle-thread-time-calls", "PSP-HLE-THREAD-TIME-001", "MEASURED"),
+            ("hle-module-calls", "PSP-HLE-MODULE-CALLS-001", "MEASURED"),
+            ("hle-module-calls-edge", "PSP-HLE-MODULE-CALLS-002", "MEASURED"),
+            ("hle-thread-time-calls-sdk6", "PSP-HLE-THREAD-TIME-002", "MEASURED"),
+            ("hle-module-calls-sdk6", "PSP-HLE-MODULE-CALLS-003", "MEASURED"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}
         readme = {row[0]: row for row in self._table_rows(self.readme) if len(row) == 3}
@@ -25339,6 +25366,8 @@ class Record20261015Tests(unittest.TestCase):
             self.assertIn(term, section)
         self.assertIn("(#psp-hle-utility-dialog-001-captures-2026-11-12)", self.doc)
         mpeg = self.rows["PSP-MPEG-YCBCR-001"]
+        count = len(CAMPAIGN_PROBE_CASES["hle-mpeg-ycbcr"][0].semantic_cases)
+        self.assertIn(f"{count} records and the done record", mpeg["measurement_note"])
         # Case 151 never had an eligible run; case 262 asks the same and has one (boot 416).
         self.assertEqual(mpeg["hardware_evidence"], "MEASURED")
         self.assertEqual(mpeg["evidence_ref"], "docs/HARDWARE_ORACLE.md#psp-mpeg-ycbcr-001-capture-2026-12-26")
