@@ -3775,7 +3775,7 @@ void player_ui_test_package_handoff(const GameRecord *game, bool removing, bool 
     if (!s_ui_test_package_gate || strcmp(s_ui_test_package_gate_disc, game->disc_id) != 0) return;
     printf("[PLAYER_UI_TEST] package_handoff disc=%s removing=%d joined=%d\n",
            game->disc_id, removing, joined);
-    if (removing) SDL_SetAtomicInt(&s_ui_test_release_removal, 1);
+    if (removing) SDL_SetAtomicInt(&s_ui_test_removal_released, 1);
 }
 
 void player_ui_test_package_gate_release(void) {
@@ -4075,9 +4075,10 @@ void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
     const bool scripted = strcmp(hold, "until-release") == 0;
     player_ui_test_package_gate_release();
     const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-    while (!SDL_GetAtomicInt(stop) &&
-           (scripted ? !SDL_GetAtomicInt(&s_ui_test_removal_released) : SDL_GetTicks() < end))
+    while (!SDL_GetAtomicInt(stop) && !SDL_GetAtomicInt(&s_ui_test_removal_released) &&
+           (scripted || SDL_GetTicks() < end))
         SDL_Delay(1u);
+    SDL_SetAtomicInt(&s_ui_test_removal_released, 0);
 }
 
 /* NK_UI_TEST_SCREENSHOT_DELAY_MS waits before --screenshot draws its frame, so a test can
