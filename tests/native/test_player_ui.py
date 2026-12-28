@@ -15432,15 +15432,32 @@ class NativePlayerUiTests(unittest.TestCase):
         """#6152: the progress ring opens the build queue over a setup page, and Back closes it.
         Failing before: Back went to the setup's page before, and the queue stayed open."""
         wait = "WAIT_LAID_OUT=5000"
-        for back in ("KEY_ESCAPE", "PAD_EAST"):
-            with self.subTest(back=back):
-                run = self.run_player("wizard-step-name", (
-                    wait, f"MOUSE_ON={0x0F07}", "MOUSE_DOWN", "MOUSE_UP", wait, back, wait), width=960, height=540)
+        queue = (wait, f"MOUSE_ON={0x0F07}", "MOUSE_DOWN", "MOUSE_UP", wait)
+        for step, *back in (("name", "KEY_ESCAPE"), ("name", "PAD_EAST"),
+                            ("look", "MOUSE_X1_DOWN", "MOUSE_X1_UP"), ("name", "MOUSE_X1_DOWN", "MOUSE_X1_UP")):
+            with self.subTest(step=step, back=back):
+                run = self.run_player(f"wizard-step-{step}", (*queue, *back, wait), width=960, height=540)
                 frames = run["frames"]
                 assert isinstance(frames, list)
-                self.assertEqual({frame["wizard_step"] for frame in frames}, {"name"})
+                self.assertEqual({frame["wizard_step"] for frame in frames}, {step})
                 routes = [route for route, _ in itertools.groupby(frame["next_route"] for frame in frames)]
                 self.assertEqual((len(routes), routes[-1]), (3, routes[0]), routes)
+
+    def test_the_build_queue_over_the_nickname_editor_keeps_its_keys(self) -> None:
+        """#6152: the queue can open over the nickname editor. Until it closes, no letter and no Back
+        reaches the editor under it. Failing before: Q joined the name, and Back did not close the queue."""
+        wait = "WAIT_LAID_OUT=5000"
+        for back in (("KEY_ESCAPE",), ("KEY_BACKSPACE",), ("PAD_EAST",), ("MOUSE_X1_DOWN", "MOUSE_X1_UP")):
+            with self.subTest(back=back):
+                run = self.run_player("wizard-step-name", (
+                    wait, f"MOUSE_ON={self.SETTINGS_NICKNAME}", "TOUCH_DOWN", "TOUCH_UP", wait, "TEXT=Kai", wait,
+                    f"MOUSE_ON={0x0F07}", "MOUSE_DOWN", "MOUSE_UP", wait, "TEXT=Q", *back, wait,
+                    "PAD_START", wait), width=960, height=540)
+                frames, settings = run["frames"], run["settings"]
+                assert isinstance(frames, list) and isinstance(settings, dict)
+                routes = [route for route, _ in itertools.groupby(frame["next_route"] for frame in frames)]
+                self.assertEqual((len(routes), routes[-1]), (3, routes[0]), routes)
+                self.assertEqual(settings["nickname"], "Kai")
 
     def test_wizard_skip_build_and_back(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:

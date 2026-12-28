@@ -5482,7 +5482,8 @@ bool player_ui_nk_update_question_open(const PlayerUiNk *player) {
 }
 
 bool player_ui_nk_nickname_open(const PlayerUiNk *player) {
-    return player != NULL && player->ready && player->nickname_open;
+    /* The build queue can lie over the editor: until it closes, the keys are the queue's. */
+    return player != NULL && player->ready && player->nickname_open && !player_ui_nk_queue_open(player);
 }
 
 /* Whether `route` is the page on the screen while `view` shows: a flow view (Settings, an
@@ -5711,7 +5712,7 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
         if (event->key.key == player->typing_key || event->key.key == SDLK_ESCAPE)
             player->typing_key = SDLK_UNKNOWN;
     }
-    if (player->nickname_open) {
+    if (player_ui_nk_nickname_open(player)) {
         /* The nickname editor takes what is typed as the find box does; Esc or the
            pad's B is its Skip or Cancel, below. */
         if (player_ui_take_typing(player, event, player_ui_nickname_type,
@@ -5751,7 +5752,7 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
                    !translated[i].repeat && player->pending_sound < 0) {
             player->pending_sound = PLAYER_UI_SOUND_CONFIRM;
         }
-        if (translated[i].type == NK_UI_EV_BACK && player->nickname_open) {
+        if (translated[i].type == NK_UI_EV_BACK && player_ui_nk_nickname_open(player)) {
             /* The editor answers Back itself (Skip or Cancel); the routes stay. */
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
         } else if (translated[i].type == NK_UI_EV_BACK && player_ui_nk_find_open(player)) {
@@ -7469,7 +7470,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         return false;
     }
     (void)SDL_GetWindowSize(window, &window_w, &window_h);
-    const bool text_input = player_ui_find_shown(player, app->active_view) || player->nickname_open;
+    const bool text_input = player_ui_find_shown(player, app->active_view) || player_ui_nk_nickname_open(player);
     if (text_input != player->find_text_input) {
         /* SDL's text input is on while the find box or the nickname editor is on the
            screen, so typing (and an input method's text) reaches it; off otherwise, or a

@@ -2002,10 +2002,11 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     if (use_next_ui && (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                         event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) &&
         player_ui_skip_start(player_ui_opening(next_ui))) return true;
+    event = player_back_as_escape(app, next_ui, event, &escape);
     /* The build queue opened over a setup page hears keys and buttons before that page does. */
     if (use_next_ui && player_ui_nk_queue_open(next_ui) &&
         (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))
-        return player_ui_nk_handle_event(next_ui, player_back_as_escape(app, next_ui, event, &escape));
+        return player_ui_nk_handle_event(next_ui, event);
     if (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_CONTROLS &&
         event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
         (event->gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH || event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST)) {
@@ -2014,7 +2015,6 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         player_app_wizard_next(app);
         return true;
     }
-    event = player_back_as_escape(app, next_ui, event, &escape);
     if (use_next_ui && player_ui_opening(next_ui)->page == PLAYER_OPEN_WELCOME &&
         (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))
         return player_ui_nk_handle_event(next_ui, event);
