@@ -9376,6 +9376,37 @@ static void test_memstick_layout(const char *base, char sep) {
     assert(unlink(paths.record) == 0);
 #endif
     assert(nk_platform_remove_empty_dir(paths.stick));
+    /* Nor is a folder that has lost both, once the first move put a stick in place (#5943). A
+       journal that never got that far says nothing of one. */
+    {
+        char journal[NK_MAX_PATH], file[NK_MAX_PATH];
+        memstick_fixture_path(journal, paths.migration, "psp-savedata");
+        assert(nk_platform_mkdir_p(journal));
+        memstick_fixture_path(file, journal, "plan.json");
+        write_file_utf8(file, "{}");
+        assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) ==
+               NK_MEMSTICK_LAYOUT_ABSENT);
+        memstick_fixture_path(file, journal, "promotion.json");
+        write_file_utf8(file, "{}");
+        assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) ==
+               NK_MEMSTICK_LAYOUT_RECORD_MISSING);
+        assert(strstr(err, "SAVES_LAYOUT_RECORD_MISSING") != NULL && strstr(err, file) != NULL);
+        assert(nk_platform_remove_tree(paths.migration, NULL));
+    }
+    /* A record that says "ready" needs its stick; the record itself may still be replaced. */
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "0.1.0"));
+    assert(nk_memstick_layout_write(saves, &layout, err, sizeof(err)) == NK_MEMSTICK_LAYOUT_OK);
+    assert(nk_memstick_layout_write(saves, &layout, err, sizeof(err)) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) ==
+           NK_MEMSTICK_LAYOUT_STICK_MISSING);
+    assert(strstr(err, "SAVES_LAYOUT_STICK_MISSING") != NULL && strstr(err, paths.stick) != NULL);
+    assert(layout.sources == NULL && layout.schema_version == 0);
+    assert(nk_platform_mkdir_p(paths.stick));
+    assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) == NK_MEMSTICK_LAYOUT_OK);
+    assert(layout.state == NK_MEMSTICK_STATE_READY);
+    nk_memstick_layout_free(&layout);
+    assert(nk_platform_remove_empty_dir(paths.stick) && nk_remove_utf8(paths.record) == 0);
 
     /* A record round-trips byte for byte, through a temporary sibling that does not stay. */
     memstick_layout_sample(&layout);
@@ -9398,7 +9429,9 @@ static void test_memstick_layout(const char *base, char sep) {
     assert(strcmp(pending->reason, "MIGRATION_SOURCE_UNREADABLE") == 0 && !pending->record[0]);
     assert(!nk_memstick_layout_find_source(&layout, "xabc12345"));
 
-    /* A source replaced in place keeps its position; the state moves to ready. */
+    /* A source replaced in place keeps its position; the state moves to ready, as the first move
+       has it once the stick is in place. */
+    assert(nk_platform_mkdir_p(paths.stick));
     assert(nk_memstick_layout_put_source(&layout, "XABC12345", NK_MEMSTICK_SOURCE_MOVED,
                                          ".nakagawa-migration/XABC12345.json", NULL, err,
                                          sizeof(err)) == NK_MEMSTICK_LAYOUT_OK);

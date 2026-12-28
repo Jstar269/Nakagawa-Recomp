@@ -5218,32 +5218,41 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("Couldn't recover your save", texts[-1])
         self.assertNotIn(self.NO_SAVES, " ".join(texts))
 
-    def test_next_ui_saves_say_when_the_stick_has_no_record(self) -> None:
-        """#5943: with a shared stick but no nakagawa-saves.json, the Saves page names the folder
-        the file goes in and does not say that there are no saves. Enter on the control it
-        opens on (Back) changes nothing."""
-        fixture = {
-            "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"on the stick",
-            "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"older",
+    def test_next_ui_saves_say_when_the_stick_or_its_record_is_gone(self) -> None:
+        """#5943: with a shared stick but no nakagawa-saves.json, with the record but no stick, or
+        with neither once the first move put a stick in place, the Saves page says what is missing,
+        names the folder it goes in and does not say that there are no saves. Enter on the control
+        it opens on (Back) changes nothing. Failing before: without the stick nothing said that it
+        is missing, and without both the page offered the older saves of the game's own folder."""
+        cases = {
+            "record": ({"Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"on the stick"},
+                       "The file nakagawa-saves.json is missing from your saves."),
+            "stick": ({"nakagawa-saves.json": self.ready_stick_bring_in_fixture()["nakagawa-saves.json"]},
+                      "The folder Memory Stick is missing from your saves."),
+            "both": ({".nakagawa-migration/psp-savedata/promotion.json": b"{}"},
+                     "The file nakagawa-saves.json is missing from your saves."),
         }
-        run = self.next_ui_run(
-            "library",
-            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN",
-             "WAIT_MS=200"),
-            dedicated_data_root=True, save_fixture=dict(fixture),
-            env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
-        stdout = run["stdout"]
-        assert isinstance(stdout, str)
-        self.assertIn("BACK UP SAVES", stdout)
-        self.assertNotIn("No current saves found here.", stdout)
-        prefix = "[PLAYER_UI_TEST] saves_problem text="
-        drawn = {"".join(line[len(prefix):].split()) for line in stdout.splitlines()
-                 if line.startswith(prefix)}
-        self.assertEqual(len(drawn), 1, stdout)
-        shown = drawn.pop().replace("\\", "/")
-        self.assertTrue(shown.startswith("Thefilenakagawa-saves.jsonismissingfromyoursaves."), shown)
-        self.assertTrue(shown.endswith("/dedicated-data-root/saves"), shown)
-        self.assertEqual(run["save_fixture"], fixture)
+        for name, (there, sentence) in cases.items():
+            with self.subTest(gone=name):
+                fixture = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"older", **there}
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN",
+                     "WAIT_MS=200"),
+                    dedicated_data_root=True, save_fixture=dict(fixture),
+                    env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                stdout = run["stdout"]
+                assert isinstance(stdout, str)
+                self.assertIn("BACK UP SAVES", stdout)
+                self.assertNotIn("No current saves found here.", stdout)
+                prefix = "[PLAYER_UI_TEST] saves_problem text="
+                drawn = {"".join(line[len(prefix):].split()) for line in stdout.splitlines()
+                         if line.startswith(prefix)}
+                self.assertEqual(len(drawn), 1, stdout)
+                shown = drawn.pop().replace("\\", "/")
+                self.assertTrue(shown.startswith("".join(sentence.split())), shown)
+                self.assertTrue(shown.endswith("/dedicated-data-root/saves"), shown)
+                self.assertEqual(run["save_fixture"], fixture)
 
     def test_next_ui_saves_reads_again_when_the_game_ends(self) -> None:
         """#5918: Saves opened while a game runs is read again when that game ends, and a record

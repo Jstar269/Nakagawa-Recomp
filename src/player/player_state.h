@@ -2271,9 +2271,9 @@ typedef enum {
  *   - Remove from library with saves backs up the game's units, then deletes only its own. A
  *     PSP/GAME folder left out of that backup stays, and the removal names it.
  *   The old per-game folders are only read in this state: nothing here changes or deletes one.
- * - REFUSED: the record is newer, damaged or unreadable, or a stick is there without it. Every
+ * - REFUSED: the record is newer, damaged or unreadable, or the stick or its record is gone. Every
  *   action refuses with the record's code (SAVES_LAYOUT_NEWER, SAVES_LAYOUT_DAMAGED,
- *   SAVES_LAYOUT_IO, SAVES_LAYOUT_RECORD_MISSING). */
+ *   SAVES_LAYOUT_IO, SAVES_LAYOUT_RECORD_MISSING, SAVES_LAYOUT_STICK_MISSING). */
 typedef enum {
     PLAYER_SAVES_OLD_FOLDER = 0,
     PLAYER_SAVES_MOVING,
@@ -2314,7 +2314,8 @@ typedef struct {
     bool left_out_own;
     char left_out[NK_MAX_PATH];
     char problem[256];       /* why the units could not be read, "CODE: sentence", or "" */
-    bool record_missing;     /* place is REFUSED: a stick is there, but its record is not */
+    bool record_missing;     /* place is REFUSED: a stick is or was there, but its record is not */
+    bool stick_missing;      /* place is REFUSED: the record says the stick is ready, but it is not there */
     PlayerSaveUnitsProblemKind problem_kind;
     char recovery_path[NK_MAX_PATH * 2]; /* the whole path of a failed swap recovery, or "" */
 } PlayerSaveUnitSummary;

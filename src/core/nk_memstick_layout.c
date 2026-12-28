@@ -19,6 +19,10 @@
 #include <time.h>
 
 #define MIGRATION_PREFIX NK_MEMSTICK_MIGRATION_NAME "/"
+/* The first move's journal folder there, and the file it writes in it just before it puts the
+   stick in place, which stays from then on. */
+#define SAVEDATA_MOVE_JOURNAL "psp-savedata"
+#define SAVEDATA_MOVE_PROMOTION "promotion.json"
 
 static void layout_error(char *err, size_t err_size, const char *format, ...) {
     if (!err || err_size == 0u) return;
@@ -38,6 +42,7 @@ const char *nk_memstick_layout_result_code(NkMemstickLayoutResult result) {
         case NK_MEMSTICK_LAYOUT_IO: return "SAVES_LAYOUT_IO";
         case NK_MEMSTICK_LAYOUT_INVALID: return "SAVES_LAYOUT_INVALID";
         case NK_MEMSTICK_LAYOUT_RECORD_MISSING: return "SAVES_LAYOUT_RECORD_MISSING";
+        case NK_MEMSTICK_LAYOUT_STICK_MISSING: return "SAVES_LAYOUT_STICK_MISSING";
     }
     return "SAVES_LAYOUT_INVALID";
 }
@@ -743,6 +748,17 @@ static bool read_record_file(const char *path, char **out_bytes, size_t *out_len
     return true;
 }
 
+/* Whether something tells of a stick in this saves folder: the stick itself, or the first move's
+   word that it put one in place. `trace` is its path. */
+static bool layout_tells_of_a_stick(const NkMemstickPaths *paths, char trace[NK_MAX_PATH]) {
+    char journal[NK_MAX_PATH];
+    memcpy(trace, paths->stick, NK_MAX_PATH);
+    return !nk_platform_path_missing(trace) ||
+           (layout_join(paths->migration, SAVEDATA_MOVE_JOURNAL, journal) &&
+            layout_join(journal, SAVEDATA_MOVE_PROMOTION, trace) &&
+            !nk_platform_path_missing(trace));
+}
+
 NkMemstickLayoutResult nk_memstick_layout_read(const char *saves_root, NkMemstickLayout *out,
                                                char *err, size_t err_size) {
     if (out) memset(out, 0, sizeof(*out));
@@ -757,7 +773,8 @@ NkMemstickLayoutResult nk_memstick_layout_read(const char *saves_root, NkMemstic
         return NK_MEMSTICK_LAYOUT_DAMAGED;
     }
     if (!nk_platform_file_exists(paths.record)) {
-        if (nk_platform_path_missing(paths.stick)) {
+        char trace[NK_MAX_PATH];
+        if (!layout_tells_of_a_stick(&paths, trace)) {
             layout_error(err, err_size, "SAVES_LAYOUT_ABSENT: %s does not exist", paths.record);
             return NK_MEMSTICK_LAYOUT_ABSENT;
         }
@@ -767,7 +784,7 @@ NkMemstickLayoutResult nk_memstick_layout_read(const char *saves_root, NkMemstic
            SAVES_LAYOUT_IO when it can't be. */
         if (nk_platform_path_missing(paths.record)) {
             layout_error(err, err_size, "SAVES_LAYOUT_RECORD_MISSING: %s does not exist, but %s does",
-                         paths.record, paths.stick);
+                         paths.record, trace);
             return NK_MEMSTICK_LAYOUT_RECORD_MISSING;
         }
     }
@@ -792,6 +809,12 @@ NkMemstickLayoutResult nk_memstick_layout_read(const char *saves_root, NkMemstic
     if (result != NK_MEMSTICK_LAYOUT_OK) {
         layout_error(err, err_size, "%s: %s: %s", nk_memstick_layout_result_code(result),
                      paths.record, detail);
+    } else if (out->state == NK_MEMSTICK_STATE_READY && nk_platform_path_missing(paths.stick)) {
+        /* The first move puts the stick in place before the record says "ready". */
+        nk_memstick_layout_free(out);
+        layout_error(err, err_size, "SAVES_LAYOUT_STICK_MISSING: %s says that the stick is ready, "
+                     "but %s does not exist", paths.record, paths.stick);
+        result = NK_MEMSTICK_LAYOUT_STICK_MISSING;
     }
     return result;
 }
@@ -814,7 +837,7 @@ static NkMemstickLayoutResult layout_write(const char *saves_root, const NkMemst
     NkMemstickLayoutResult found = nk_memstick_layout_read(saves_root, &current, err, err_size);
     nk_memstick_layout_free(&current);
     if (found != NK_MEMSTICK_LAYOUT_OK && found != NK_MEMSTICK_LAYOUT_ABSENT &&
-        found != NK_MEMSTICK_LAYOUT_RECORD_MISSING) {
+        found != NK_MEMSTICK_LAYOUT_RECORD_MISSING && found != NK_MEMSTICK_LAYOUT_STICK_MISSING) {
         size_t used = err ? strlen(err) : 0u;
         if (err && used < err_size) {
             layout_error(err + used, err_size - used, "; it is kept and not replaced");
@@ -2625,10 +2648,8 @@ NkMemstickCollisionResult nk_memstick_replay_savedata(const char *saves_root,
 
 /* ---- Durable first-move plan and checkpoint ---- */
 
-#define SAVEDATA_MOVE_JOURNAL "psp-savedata"
 #define SAVEDATA_MOVE_PLAN "plan.json"
 #define SAVEDATA_MOVE_PROGRESS "progress.json"
-#define SAVEDATA_MOVE_PROMOTION "promotion.json"
 /* plan.json only. Schema 1 had narrower rows and no scope flags; no reader is kept for it. */
 #define SAVEDATA_MOVE_PLAN_SCHEMA 2u
 

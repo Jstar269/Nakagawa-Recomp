@@ -6750,11 +6750,11 @@ bool player_app_list_game_removal(const PlayerApp *app, int game_index,
                                     data_root, "games", staging, "memstick") && ok;
         }
     }
-    bool record_missing = false;
+    bool part_missing = false;
     if (have_saves) {
         PlayerSaveUnitSummary units;
         (void)player_list_save_units(app, game_index, NULL, 0u, &units, false);
-        record_missing = units.record_missing;
+        part_missing = units.record_missing || units.stick_missing;
         if (units.place == PLAYER_SAVES_SHARED_STICK) {
             /* On a READY shared stick (#2744) the old per-game folder is only read and stays;
                the saves that go are the game's own units on the stick. A stick whose units
@@ -6768,8 +6768,9 @@ bool player_app_list_game_removal(const PlayerApp *app, int game_index,
                                     saves_root, disc, NULL, NULL) && ok;
         }
     }
-    /* A stick without its record (#5943): a removal with saves is refused, so none is offered. */
-    if (record_missing) plan->has_saves = false;
+    /* A stick without its record, or the record without its stick (#5943): a removal with saves is
+       refused, so none is offered. */
+    if (part_missing) plan->has_saves = false;
     return ok;
 }
 
@@ -10275,8 +10276,9 @@ static bool player_stick_reason_names(const char *reason, const char *code) {
 
 /* The shared stick's refusals of a start (#2744), each on its own card, with the code and the
    named reason in the details. Saves paths stay out of the details, stdout and stderr, and of
-   every card but the two whose remedy is in a folder: a missing record and a stick that cannot
-   be written (#5943). Cancel of the first move goes back to the library with no card. */
+   every card but the three whose remedy is in a folder: a missing record, a missing stick and a
+   stick that cannot be written (#5943). Cancel of the first move goes back to the library with no
+   card. */
 static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWork *work) {
     const char *reason = app->launch_session.last_error;
     if (player_launch_code_is(reason, "SAVES_MOVE_CANCELLED")) {
@@ -10357,6 +10359,11 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
         } else if (player_stick_reason_names(reason, "SAVES_LAYOUT_RECORD_MISSING")) {
             title = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_TITLE);
             snprintf(named, sizeof(named), NK_UI_STR(ERROR_SAVES_RECORD_MISSING_MESSAGE_FORMAT),
+                     paths.saves);
+            text = named;
+        } else if (player_stick_reason_names(reason, "SAVES_LAYOUT_STICK_MISSING")) {
+            title = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_TITLE);
+            snprintf(named, sizeof(named), NK_UI_STR(ERROR_SAVES_STICK_MISSING_MESSAGE_FORMAT),
                      paths.saves);
             text = named;
         } else if (player_stick_reason_names(reason, "SAVES_STICK_NOT_WRITABLE")) {
@@ -15661,13 +15668,16 @@ static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
                                                   : NK_UI_STR(ADAPTER_SAVES_MOVE_STOPPED), tail);
         return;
     }
-    if (code &&
-        strcmp(code, nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_RECORD_MISSING)) == 0) {
+    const bool no_stick =
+        code && strcmp(code, nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_STICK_MISSING)) == 0;
+    if (no_stick || (code && strcmp(code, nk_memstick_layout_result_code(
+                                        NK_MEMSTICK_LAYOUT_RECORD_MISSING)) == 0)) {
         NkMemstickPaths paths;
         char missing[NK_MAX_PATH + 256];
         if (!nk_memstick_layout_resolve_paths(&paths)) memset(&paths, 0, sizeof(paths));
-        snprintf(missing, sizeof(missing), NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT),
-                 paths.saves);
+        snprintf(missing, sizeof(missing),
+                 no_stick ? NK_UI_STR(REMOVE_SAVES_STICK_MISSING_FORMAT)
+                          : NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT), paths.saves);
         player_saves_error(error, error_size, "%s: %s%s%s", code, tail,
                            tail[0] ? " " : "", missing);
         return;
@@ -18538,9 +18548,9 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
             return false;
         }
         if (nk_platform_dir_exists(out)) return true;
-        /* The record says the stick is ready, but its folder is gone (moved or renamed). A new
-           empty one here would let the next Play start without the saves, so this refuses as
-           Play does (ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE). */
+        /* Something that is no folder stands where the stick belongs; a missing stick was refused
+           above. A new empty one here would let the next Play start without the saves, so this
+           refuses as Play does (ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE). */
         if (!nk_platform_dir_exists(paths.stick)) {
             player_saves_error(error, error_size,
                                "%s: Nakagawa couldn't verify the shared Memory Stick or its save "
@@ -18614,6 +18624,8 @@ static size_t player_list_save_units(const PlayerApp *app, int game_index, Playe
     if (summary->place == PLAYER_SAVES_REFUSED) {
         summary->record_missing = code && strcmp(code, nk_memstick_layout_result_code(
                                               NK_MEMSTICK_LAYOUT_RECORD_MISSING)) == 0;
+        summary->stick_missing = code && strcmp(code, nk_memstick_layout_result_code(
+                                             NK_MEMSTICK_LAYOUT_STICK_MISSING)) == 0;
         player_saves_place_refusal(summary->place, code, "", summary->problem,
                                    sizeof(summary->problem));
         return 0u;
