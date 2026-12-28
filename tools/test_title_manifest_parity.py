@@ -202,13 +202,13 @@ class TitleManifestParityTests(unittest.TestCase):
     def test_a_change_to_any_generator_file_moves_both_digests_alike(self) -> None:
         """Edit each file the generator uses in a copy of the tree: the digests the player and the
         build tools compute both change, and agree. Without the file the player has none (#5696)."""
-        own_digest = ("codegen.py", "title_codegen_plan.py")
+        own_digest = ("tools/codegen.py", "tools/title_codegen_plan.py")
         with scratch_dir.TemporaryDirectory(prefix="nk_generator_digest_") as scratch:
-            tools = Path(scratch) / "tools"
-            tools.mkdir()
+            root = Path(scratch)
             names = (*package_cache.ANALYZER_SOURCES, *own_digest)
             for name in names:
-                shutil.copyfile(ROOT / "tools" / name, tools / name)
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, root / name)
 
             def native() -> tuple[int, list[str]]:
                 run = subprocess.run([str(self.native_exe), "--source-identity", scratch],
@@ -216,14 +216,14 @@ class TitleManifestParityTests(unittest.TestCase):
                 return run.returncode, run.stdout.split()
 
             def python() -> list[str]:
-                return [package_cache.analyzer_sources_sha256(tools),
-                        *(package_cache.sha256_file(tools / name) for name in own_digest)]
+                return [package_cache.analyzer_sources_sha256(root),
+                        *(package_cache.sha256_file(root / name) for name in own_digest)]
 
             base = python()
             self.assertEqual(native(), (0, base))
             for name in names:
                 with self.subTest(name=name):
-                    path = tools / name
+                    path = root / name
                     original = path.read_bytes()
                     path.write_bytes(original + b"# edited\n")
                     edited = python()

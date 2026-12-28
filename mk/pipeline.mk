@@ -34,14 +34,15 @@ ENHANCEMENT_PACKAGE_PATH := $(subst \,/,$(strip $(ENHANCEMENT_PACKAGE)))
 ENHANCEMENT_PACKAGE_PREREQ := $(ENHANCEMENT_PACKAGE_PATH) $(subst \,/,$(strip $(ENHANCEMENT_CODE_HOOK_PACKAGE))) \
 	$(if $(ENHANCEMENT_PACKAGE_PATH),$(wildcard $(basename $(ENHANCEMENT_PACKAGE_PATH)).symbols.json))
 
-# Every tools/ file codegen imports, so editing one regenerates (#5696): package_cache.ANALYZER_SOURCES
-# but for title_manifest.py, which only the package planner reads (test_package_cache compares them).
+# Codegen reads the VFPU table and uses the NID corpus for import names and timing packages.
+# test_package_cache checks the imports below (#5696).
 CODEGEN_SOURCES := $(addprefix tools/,codegen.py \
 	analyze.py analyze_cfg.py build_profile.py code_capture.py codegen_hst_stubs.py \
 	compat_overrides.py elf_bounds.py enhancement_package.py entry_frame_balance.py \
 	gen_nidnames.py host_stubs.py imports.py lowering_plan.py miss_seeds.py \
 	nid_name_proof.py prx_reloc_model.py prxload.py psp_import_table.py \
 	timing_package.py)
+CODEGEN_SOURCES += src/rt/hle_evidence.h tools/nid_corpus.json
 
 ifeq ($(NK_AOT_PREGENERATED),1)
 $(BUILD_DIR)/$(GAME_NAME)_recomp.c $(BUILD_DIR)/$(GAME_NAME)_recomp_funcs.h:

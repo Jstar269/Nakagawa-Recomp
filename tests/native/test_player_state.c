@@ -10059,7 +10059,7 @@ static void write_tree_file(const char *root, const char *relative, const char *
     write_text_file(path, text);
 }
 
-/* The translator's files under tools/ (package_cache.ANALYZER_SOURCES, codegen.py and the
+/* The translator's files (package_cache.ANALYZER_SOURCES, codegen.py and the
  * planner). A tree without one of them has no build identity. */
 static const char *const k_translator_files[] = {
     "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py",
@@ -10069,7 +10069,7 @@ static const char *const k_translator_files[] = {
     "tools/lowering_plan.py", "tools/miss_seeds.py", "tools/nid_name_proof.py",
     "tools/prx_reloc_model.py", "tools/prxload.py", "tools/psp_import_table.py",
     "tools/timing_package.py", "tools/title_manifest.py", "tools/codegen.py",
-    "tools/title_codegen_plan.py",
+    "tools/title_codegen_plan.py", "tools/nid_corpus.json", "src/rt/hle_evidence.h",
 };
 #define TRANSLATOR_FILE_COUNT (sizeof(k_translator_files) / sizeof(k_translator_files[0]))
 
@@ -10120,9 +10120,9 @@ static void test_build_identity_matches_the_python_digest(void) {
     NkPackageBuildIdentity identity;
     assert(nk_title_manifest_source_build_identity(root, &identity));
     assert(strcmp(identity.runtime_source_digest,
-                  "61aa969c1ec9460b856e36b5f4703a2f809bbd6d385d640f1ec930ade70da478") == 0);
+                  "4507e032e56f97cf9728b07d6dfeeb7cca01cc78d0bb31768b0772aabe9e49cd") == 0);
     assert(strcmp(identity.analyzer_sha256,
-                  "34cedb5477e2ba6830d73a0471f41c2c10fd3d0cd422645174dd918251b492b4") == 0);
+                  "fa1127aaed74a9f16f6e0c122acb90e13c24608f81a53176dc04da9e7bf31b60") == 0);
     assert(strcmp(identity.codegen_sha256,
                   "e11c8fd1740ed0f4d16e62bf2780b8385ae7541a86b12ad89f3574ef47453bad") == 0);
     assert(strcmp(identity.planner_sha256,
@@ -10197,7 +10197,8 @@ static void test_build_identity_opens_sources_side_by_side(void) {
     nk_title_manifest_test_source_opens(4, source_open_hook);
     assert(nk_title_manifest_source_build_identity(root, &opened_ahead));
     nk_title_manifest_test_source_opens(0, NULL);
-    assert(s_source_opens == SOURCES && "every source is opened once ahead of the digest");
+    /* hle_evidence.h is also a runtime source. */
+    assert(s_source_opens == SOURCES + 1 && "every source is opened once ahead of the digest");
 #if defined(_WIN32) || defined(_WIN64)
     assert(s_source_opens_peak >= 2 && "the opens overlap");
 #else

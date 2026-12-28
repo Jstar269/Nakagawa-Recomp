@@ -111,22 +111,21 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-# Every tools/ file that decides what the generated code looks like, besides codegen.py and
-# title_codegen_plan.py, which the cache key names on their own (codegen_sha256, planner_sha256):
-# the analyzer and what those three import, directly or through another file (#5696).
-# test_package_cache walks the imports and fails when a file is missing here; it also lists the
-# imports left out on purpose, with the reason. PACKAGE_ANALYZER_SOURCES in
-# src/core/nk_title_manifest.c is the same list in the same order.
+# Project files the translator imports or reads (#5696). Codegen and the planner have their
+# own digests. test_package_cache walks the imports and records reads during translation.
+# Keep PACKAGE_ANALYZER_SOURCES in src/core/nk_title_manifest.c in the same order.
 ANALYZER_SOURCES = (
-    "analyze.py", "analyze_cfg.py", "build_profile.py", "code_capture.py", "codegen_hst_stubs.py",
-    "compat_overrides.py", "elf_bounds.py", "enhancement_package.py", "entry_frame_balance.py",
-    "gen_nidnames.py", "host_stubs.py", "imports.py", "lowering_plan.py", "miss_seeds.py",
-    "nid_name_proof.py", "prx_reloc_model.py", "prxload.py", "psp_import_table.py", "timing_package.py",
-    "title_manifest.py",
+    "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py", "tools/code_capture.py",
+    "tools/codegen_hst_stubs.py", "tools/compat_overrides.py", "tools/elf_bounds.py",
+    "tools/enhancement_package.py", "tools/entry_frame_balance.py", "tools/gen_nidnames.py",
+    "tools/host_stubs.py", "tools/imports.py", "tools/lowering_plan.py", "tools/miss_seeds.py",
+    "tools/nid_name_proof.py", "tools/prx_reloc_model.py", "tools/prxload.py",
+    "tools/psp_import_table.py", "tools/timing_package.py", "tools/title_manifest.py",
+    "tools/nid_corpus.json", "src/rt/hle_evidence.h",
 )
 
 
-def analyzer_sources_sha256(tools_dir: Path) -> str:
+def analyzer_sources_sha256(repository_root: Path) -> str:
     """One digest over every file in ANALYZER_SOURCES, so a change to any of them changes the cache key.
 
     SHA-256 over each source's name, NUL, the hex SHA-256 of its bytes, NUL, in ANALYZER_SOURCES order.
@@ -135,7 +134,7 @@ def analyzer_sources_sha256(tools_dir: Path) -> str:
     """
     digest = hashlib.sha256()
     for name in ANALYZER_SOURCES:
-        digest.update(name.encode("ascii") + b"\0" + sha256_file(tools_dir / name).encode("ascii") + b"\0")
+        digest.update(name.encode("ascii") + b"\0" + sha256_file(repository_root / name).encode("ascii") + b"\0")
     return digest.hexdigest()
 
 
