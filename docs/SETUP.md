@@ -2179,8 +2179,8 @@ artifacts with their pinned version, size and SHA-256, and every file listed in
 its recorded size. A folder that fails the check is refused with
 `PREREQUISITE_BUNDLE_INVALID`, naming the first missing or changed file, and nothing is
 downloaded in its place: extract the release zip again into a short folder path. The player
-does not hash the bundled files, about 730 files and 130 MB, because that would hold BUILD
-PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
+does not hash the bundled files, about 730 files and 130 MB, so a build starts at once;
+packaging verifies them. **Settings → Third-party notices** then lists the
 bundled components; **Open license texts** opens `prereqs/notices`. **Remove build tools** never
 touches `prereqs/`.
 

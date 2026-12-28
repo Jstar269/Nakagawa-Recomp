@@ -716,10 +716,10 @@ PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, c
 /* ---- Bundled prerequisites (#1285) ---------------------------------------
  * A release zip carries the pinned tree in prereqs/ beside bin/ and source/.
  * It is checked against the pinned manifest the same release ships: no file
- * contents are hashed here (7,600 files and about 700 MB would stall BUILD
- * PACKAGE for seconds), but every inventory entry must exist with its exact
- * size, which catches a partial extraction, a quarantined or truncated file and
- * a tree left over from another release. */
+ * contents are hashed here (about 730 files and 130 MB), so a build starts at
+ * once, but every inventory entry must exist with its exact size, which catches
+ * a partial extraction, a quarantined or truncated file and a tree left over
+ * from another release. */
 
 #define PACKAGE_BUNDLE_RECORD "installed.json"
 #define PACKAGE_BUNDLE_INVENTORY "bundle-inventory.txt"
