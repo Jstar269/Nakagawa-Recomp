@@ -39,6 +39,7 @@
 #define SR_DIALOG_UI_H
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "msgdialog_overlay.h"
@@ -91,6 +92,36 @@ static inline int dialog_ui_box_allowed(const char *setting, int interactive, in
     if (setting && setting[0] && strcmp(setting, "0") == 0) return 0;
     return dialog_ui_wanted(NULL, interactive, window_hidden, automation);
 }
+
+/* SR_WINDOW_HIDDEN, as the presenters read it: the window was made hidden for a headless route. */
+static inline int dialog_ui_window_hidden_env(void) {
+    const char *hidden = getenv("SR_WINDOW_HIDDEN");
+    return hidden && hidden[0] && strcmp(hidden, "0") != 0;
+}
+
+/* A run something other than a person drives: a pad script, a fixed pad pattern, a timed exit,
+ * a pause script, or a recording or replay of input. Its dialogs keep the answer given at
+ * once, so a route recorded before there was a dialog UI still replays (#3389). A recording a
+ * person plays (SR_RECORD_PLAYED, #4969) is theirs to answer. */
+static inline int dialog_ui_automation_env(void) {
+    const char *played = getenv("SR_RECORD_PLAYED");
+    static const char *const names[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
+                                         "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const char *value = getenv(names[i]);
+        if (played && strcmp(played, "1") == 0 && strcmp(names[i], "SR_RECORD") == 0) continue;
+        if (value && value[0]) return 1;
+    }
+    return 0;
+}
+
+/* gui_dialog_host for a presenter that draws no dialogs and can open no message box (the
+ * Nintendo 3DS build): always 0. `person` is 1 while someone holds the device or sits at the
+ * window. Then, unless the run is hidden or automated, it first latches that the window cannot
+ * show dialogs (sr_dialog_ui_abandon), so a question nobody can see gets No and never the game's
+ * default button, a save list is cancelled and the log names the question, as at a desktop
+ * window that cannot draw (#5899). Hidden and automated runs keep the answer given at once. */
+int sr_dialog_ui_host_undrawn(int person);
 
 /* ---- the save list chooser: instance API, no host dependency ---------------------------- */
 

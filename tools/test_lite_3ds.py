@@ -4,6 +4,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,23 @@ import hle_sources  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = shutil.which("gcc")
+
+
+class LiteDialogContractTests(unittest.TestCase):
+    def test_an_unseen_question_on_the_device_is_answered_no(self) -> None:
+        """A person holds the 3DS and Lite draws no dialogs, so its dialog host goes through the
+        shared rule that gives an unseen question No (dialog-ui-selftest runs the rule; this file
+        cannot be compiled without libctru)."""
+        presenter = (ROOT / "src/platform/n3ds/lite_present.c").read_text(encoding="utf-8")
+        self.assertIn("int gui_dialog_host(void) { return sr_dialog_ui_host_undrawn(s_ready); }", presenter)
+        self.assertEqual(len(re.findall(r"\bint gui_dialog_host\(void\)", presenter)), 1)
+        build = (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
+        self.assertIn("src/rt/dialog_ui.c", build)
+        rule = (ROOT / "src/rt/dialog_ui.c").read_text(encoding="utf-8")
+        body = rule.split("int sr_dialog_ui_host_undrawn(int person) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("== DIALOG_UI_UNSHOWN)", body)
+        self.assertIn("sr_dialog_ui_abandon(", body)
+        self.assertTrue(body.rstrip().endswith("return 0;"))
 
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")

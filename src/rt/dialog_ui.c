@@ -472,6 +472,13 @@ void sr_dialog_ui_abandon(const char *why) {
 
 int sr_dialog_ui_draw_failed(void) { return s_draw_failed; }
 
+int sr_dialog_ui_host_undrawn(int person) {
+    if (dialog_ui_path(getenv("SR_DIALOG_UI"), person, dialog_ui_window_hidden_env(),
+                       dialog_ui_automation_env(), 0) == DIALOG_UI_UNSHOWN)
+        sr_dialog_ui_abandon("this device cannot draw dialogs");
+    return 0;
+}
+
 #if defined(SR_DIALOG_UI_SELFTEST) || defined(SR_HLE_THREAD_SELFTEST)
 void sr_dialog_ui_reset_draw_failed(void) {
     s_draw_failed = 0;

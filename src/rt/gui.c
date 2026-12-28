@@ -4697,27 +4697,9 @@ int gui_pause_busy_reason(void) {
     return 0;
 }
 
-/* SR_WINDOW_HIDDEN, read as sdl3vk.c reads it: the window was made hidden for a headless route. */
-static int gui_window_hidden_env(void) {
-    const char *hidden = getenv("SR_WINDOW_HIDDEN");
-    return hidden && hidden[0] && strcmp(hidden, "0") != 0;
-}
-
-/* A run something other than a person drives: a pad script, a fixed pad pattern, a timed exit,
- * a pause script, or a recording or replay of input. Its dialogs keep the answer given at
- * once, so a route recorded before there was a dialog UI still replays (#3389). A recording a
- * person plays (SR_RECORD_PLAYED, #4969) is theirs to answer. */
-static int gui_dialog_automation(void) {
-    const char *played = getenv("SR_RECORD_PLAYED");
-    static const char *const names[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
-                                         "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        const char *value = getenv(names[i]);
-        if (played && strcmp(played, "1") == 0 && strcmp(names[i], "SR_RECORD") == 0) continue;
-        if (value && value[0]) return 1;
-    }
-    return 0;
-}
+/* The run's own account of itself, by the rules every presenter shares (dialog_ui.h). */
+static int gui_window_hidden_env(void) { return dialog_ui_window_hidden_env(); }
+static int gui_dialog_automation(void) { return dialog_ui_automation_env(); }
 
 #if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
 /* A renderer that has turned terminal (sdl3vk_renderer_terminal: the graphics device was lost,

@@ -20,6 +20,7 @@
 #include "dialog_ui.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int s_checks;
@@ -831,9 +832,62 @@ static void test_moved_text_is_shown_again(void) {
     sr_msgdialog_overlay_set_host(0);
 }
 
+static void test_env(const char *name, const char *value) {
+#ifdef _WIN32
+    (void)_putenv_s(name, value ? value : "");
+#else
+    if (value) (void)setenv(name, value, 1);
+    else (void)unsetenv(name);
+#endif
+}
+
+/* A presenter that draws no dialogs and opens no message box (the Nintendo 3DS build) answers 0
+ * for every dialog. With a person holding the device it first latches that dialogs cannot be
+ * shown, so the HLE gives a question No (hle-thread-selftest runs that route); a hidden or
+ * automated run, a run with nobody there, and SR_DIALOG_UI=0 latch nothing and keep the answer
+ * given at once.
+ * MUTANT: sr_dialog_ui_host_undrawn never abandons -- a person's unseen question keeps the
+ * game's default button. MUTANT: it abandons in every run -- a scripted run answers No. */
+static void test_host_that_draws_nothing(void) {
+    static const char *const automation[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
+                                              "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
+    test_env("SR_WINDOW_HIDDEN", NULL);
+    test_env("SR_DIALOG_UI", NULL);
+    test_env("SR_RECORD_PLAYED", NULL);
+    for (size_t i = 0; i < sizeof automation / sizeof automation[0]; i++) test_env(automation[i], NULL);
+    sr_dialog_ui_reset_draw_failed();
+    CHECK(sr_dialog_ui_host_undrawn(0) == 0 && !sr_dialog_ui_draw_failed(),
+          "undrawn host: nobody at the device latches nothing");
+    test_env("SR_WINDOW_HIDDEN", "1");
+    CHECK(sr_dialog_ui_host_undrawn(1) == 0 && !sr_dialog_ui_draw_failed(), "undrawn host: a hidden run latches nothing");
+    test_env("SR_WINDOW_HIDDEN", NULL);
+    test_env("SR_DIALOG_UI", "0");
+    CHECK(sr_dialog_ui_host_undrawn(1) == 0 && !sr_dialog_ui_draw_failed(), "undrawn host: SR_DIALOG_UI=0 latches nothing");
+    test_env("SR_DIALOG_UI", NULL);
+    for (size_t i = 0; i < sizeof automation / sizeof automation[0]; i++) {
+        test_env(automation[i], "1");
+        CHECK(sr_dialog_ui_host_undrawn(1) == 0 && !sr_dialog_ui_draw_failed(), automation[i]);
+        test_env("SR_DIALOG_UI", "1");
+        CHECK(sr_dialog_ui_host_undrawn(1) == 0 && !sr_dialog_ui_draw_failed(), automation[i]);
+        test_env("SR_DIALOG_UI", NULL);
+        test_env(automation[i], NULL);
+    }
+    CHECK(sr_dialog_ui_host_undrawn(1) == 0 && sr_dialog_ui_draw_failed(),
+          "undrawn host: a person's dialogs are latched as not shown, so a question gets No");
+    sr_dialog_ui_reset_draw_failed();
+    test_env("SR_RECORD", "run.nkrec");
+    test_env("SR_RECORD_PLAYED", "1");
+    CHECK(sr_dialog_ui_host_undrawn(1) == 0 && sr_dialog_ui_draw_failed(),
+          "undrawn host: a recording a person plays is a person's run");
+    test_env("SR_RECORD", NULL);
+    test_env("SR_RECORD_PLAYED", NULL);
+    sr_dialog_ui_reset_draw_failed();
+}
+
 int main(void) {
     rows_build();
     test_policy();
+    test_host_that_draws_nothing();
     test_list_moves_and_load();
     test_list_overwrite_and_delete();
     test_list_open_limits();

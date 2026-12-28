@@ -163,8 +163,9 @@ void gui_shutdown(void) {
 
 int nk_lite_gfx_active(void) { return s_gfx; }
 
-/* Lite has no presenter for host utility dialogs. */
-int gui_dialog_host(void) { return 0; }
+/* Lite draws no utility dialogs. A person holds the device, so a question they cannot see gets
+ * No, never the game's default button (dialog_ui.h). */
+int gui_dialog_host(void) { return sr_dialog_ui_host_undrawn(s_ready); }
 
 /* Nor for the runtime's own in-game messages (recomp.h): each is said on stderr instead. */
 void gui_toast(const char *head, const char *text) {
