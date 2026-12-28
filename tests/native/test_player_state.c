@@ -39850,7 +39850,8 @@ static void test_play_mode_title_page(void) {
 }
 
 /* #5911: the play mode is kept by disc ID, so both cards of a game and its fan translation
- * start the package it selects, at once and whichever page it was changed on.
+ * start the package it selects, at once and whichever page it was changed on. Without Wider
+ * culling that is the timing package in every mode: it runs the stock code too (#6152).
  *
  * Failing before: only the card the change named was given the other package. */
 static void test_play_mode_reaches_every_card_of_the_disc(void) {
@@ -39880,7 +39881,7 @@ static void test_play_mode_reaches_every_card_of_the_disc(void) {
         assert(strcmp(app->games[2].enhancement_package_id, (expected)) == 0);             \
         assert(app->games[1].enhancement_package_id[0] == '\0');                           \
     } while (0)
-    SHARED_CARDS_ARE("");
+    SHARED_CARDS_ARE(timing);
     app->selected_game_index = 2;
     /* The second card's Play mode button, to Ace. */
     while (player_app_title_play_mode(app, 2) != PLAYER_PLAY_ACE) {
@@ -39889,7 +39890,7 @@ static void test_play_mode_reaches_every_card_of_the_disc(void) {
     SHARED_CARDS_ARE(timing);
     assert(app->request_package_status_retry); /* the open page's new package is looked at */
     player_app_set_title_60hz(app, 0, false);
-    SHARED_CARDS_ARE("");
+    SHARED_CARDS_ARE(timing);
     player_app_set_title_60hz(app, 2, true);
     SHARED_CARDS_ARE(timing);
     /* The Enhanced options page of the second card. */
@@ -39899,7 +39900,7 @@ static void test_play_mode_reaches_every_card_of_the_disc(void) {
     SHARED_CARDS_ARE("shared-60hz+shared-cull");
     assert(app->request_package_status_retry);
     player_app_enhanced_page_set_mode(app, 1); /* Authentic */
-    SHARED_CARDS_ARE("");
+    SHARED_CARDS_ARE(timing);
     player_app_enhanced_page_set_mode(app, 3); /* Ace */
     SHARED_CARDS_ARE("shared-60hz+shared-cull");
     player_app_cycle_title_part(app, 0, PLAYER_PART_CULL); /* to Off */
