@@ -187,7 +187,9 @@ come out of the same user partition, from its top, as on a PSP, and the free
 space the allocator reports ends at the first live stack. The runtime's own
 VBLANK interrupt stack and nested-call frames sit in kernel RAM, outside the
 user partition (see C-4 and C-6). A fixed-address
-module (ELF type 2) must lie inside user memory without overlapping the main image.
+module (ELF type 2) must lie inside user memory. One that overlaps the main image is a program of
+its own: it is built only for a title that starts programs with `sceKernelLoadExec`, and left out by
+name otherwise.
 
 What the runtime cannot yet reproduce faithfully fails closed with
 `SCE_KERNEL_ERROR_NOTIMP` and a `GUEST_MODULE_BOUNDARY: <name>` line: a module the
