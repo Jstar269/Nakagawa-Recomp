@@ -1236,7 +1236,7 @@ static bool stage_record_matches(const char *tree, const char *identity,
 
 /* Plain words for a failed extraction. The extractor's own technical detail
  * follows the sentence when it adds something. */
-const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
+const char *player_stage_extraction_text(NkHostKind host, NkDeviceForm form, NkResult result) {
     switch (result) {
         case NK_ERROR_CANCELLED:
             return "[STAGE_CANCELLED] Setup was canceled before the game's files were in place, so nothing was added. Start setup again whenever you are ready.";
@@ -1255,8 +1255,8 @@ const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
         case NK_ERROR_PERMISSION:
             return "[STAGE_PERMISSION] Permission was denied while writing the game's files. Check the permissions of Nakagawa's data folder, then try again.";
         case NK_ERROR_OUT_OF_MEMORY:
-            return host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_MEMORY_DEVICE)
-                                           : NK_UI_STR(WIZARD_MEMORY);
+            return nk_device_is_pc(host, form) ? NK_UI_STR(WIZARD_MEMORY)
+                                               : NK_UI_STR(WIZARD_MEMORY_DEVICE);
         default:
             return "[STAGE_FAILED] The game's files could not be set up. Try again; if it keeps happening, the details below say what stopped it.";
     }
@@ -1264,7 +1264,8 @@ const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
 
 static void stage_title_extraction_message(NkResult result, const char *detail,
                                            char *message, size_t message_size) {
-    const char *sentence = player_stage_extraction_text(nk_platform_host_kind(), result);
+    const char *sentence = player_stage_extraction_text(nk_platform_host_kind(),
+                                                        nk_platform_device_form(), result);
     if (result != NK_ERROR_CANCELLED && detail && detail[0] && detail[0] != '[') {
         stage_title_message(message, message_size, "%s Details: %s", sentence, detail);
     } else {
@@ -1294,6 +1295,23 @@ static bool stage_move_saves(const char *from, const char *to) {
     return stage_title_join(old_stick, sizeof(old_stick), from, "memstick") &&
            stage_title_join(new_stick, sizeof(new_stick), to, "memstick") &&
            stage_rename_directory(old_stick, new_stick);
+}
+
+/* Why what an earlier setup left stops this one: the path to the saves in it is over the system's
+ * limit (#6040), so they can't be moved, or a program holds the folder. */
+static NkResult stage_leftover_blocks(const PlayerStageTitlePaths *paths, const char *in_use,
+                                      char *message, size_t message_size) {
+    const char *const leftovers[] = {paths->staging_root, paths->retired_root};
+    for (size_t i = 0; i < sizeof(leftovers) / sizeof(leftovers[0]); i++) {
+        char stick[PLAYER_STAGE_PATH_MAX];
+        if (stage_title_join(stick, sizeof(stick), leftovers[i], "memstick") &&
+            nk_platform_path_exceeds_limit(stick, false) && !nk_platform_path_missing(stick)) {
+            stage_title_extraction_message(NK_ERROR_PATH_TOO_LONG, NULL, message, message_size);
+            return NK_ERROR_PATH_TOO_LONG;
+        }
+    }
+    stage_title_message(message, message_size, "%s", in_use);
+    return NK_ERROR_IO;
 }
 
 /* Discards a transaction tree, its staging record first: a discard that stops
@@ -1463,9 +1481,10 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
                                                            : paths.staging_root;
         if (survivor && (!stage_move_saves(other, survivor) ||
                          !stage_rename_directory(survivor, paths.final_root))) {
-            stage_title_message(message, message_size, "%s",
-                "[STAGE_CLEANUP_BLOCKED] An unfinished earlier setup of this game could not be put back in place. Close any program that is using the game's folder, then try again.");
-            return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
+            const NkResult blocked = stage_leftover_blocks(&paths,
+                "[STAGE_CLEANUP_BLOCKED] An unfinished earlier setup of this game could not be put back in place. Close any program that is using the game's folder, then try again.",
+                message, message_size);
+            return stage_title_fail(&lock, NULL, summary, blocked);
         }
     }
 
@@ -1486,9 +1505,10 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
                             leftovers[i]);
                 } else {
                     /* The game would start without them. */
-                    stage_title_message(message, message_size, "%s",
-                        "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.");
-                    return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
+                    const NkResult blocked = stage_leftover_blocks(&paths,
+                        "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.",
+                        message, message_size);
+                    return stage_title_fail(&lock, NULL, summary, blocked);
                 }
             }
             snprintf(prepared_root, prepared_root_size, "%s", paths.final_root);
@@ -1516,9 +1536,10 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
         (nk_platform_dir_exists(paths.retired_root) &&
          (!stage_move_saves(paths.retired_root, paths.final_root) ||
           !stage_tree_discard(paths.retired_root)))) {
-        stage_title_message(message, message_size, "%s",
-            "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.");
-        return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
+        const NkResult blocked = stage_leftover_blocks(&paths,
+            "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.",
+            message, message_size);
+        return stage_title_fail(&lock, NULL, summary, blocked);
     }
 
     /* A data folder the disc does not have cannot appear by copying it, so say
@@ -1642,6 +1663,28 @@ static bool stage_import_filename_safe(const char *name) {
 
 static bool stage_import_refuse(char *error, size_t error_size, const char *message) {
     if (error && error_size) snprintf(error, error_size, "%s", message);
+    return false;
+}
+
+/* A file over the import's limit: the import's own sentence, else one that names the limit from
+   max_bytes (#4872). */
+static bool stage_import_too_large(char *error, size_t error_size,
+                                   const PlayerStageImportOptions *options) {
+    const uint64_t max_bytes = options->max_bytes;
+    const uint64_t mb = 1024ULL * 1024ULL, gb = mb * 1024ULL;
+    char limit[32];
+    if (options->too_large) return stage_import_refuse(error, error_size, options->too_large);
+    /* A whole number reads as one: "2 GB", not "2.00 GB". */
+    if (max_bytes >= gb && max_bytes % gb == 0u) {
+        snprintf(limit, sizeof(limit), "%llu GB", (unsigned long long)(max_bytes / gb));
+    } else if (max_bytes >= mb && max_bytes % mb == 0u) {
+        snprintf(limit, sizeof(limit), "%llu MB", (unsigned long long)(max_bytes / mb));
+    } else {
+        nk_shared_format_size(limit, sizeof(limit), max_bytes);
+    }
+    if (error && error_size) {
+        snprintf(error, error_size, NK_UI_STR(ERROR_IMPORT_TOO_LARGE_FORMAT), limit);
+    }
     return false;
 }
 
@@ -1850,6 +1893,7 @@ static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
     }
 
     const char *failure = NULL;
+    char too_large[160];
     uint64_t total = 0;
     NkSha256 written;
     nk_sha256_init(&written);
@@ -1861,7 +1905,8 @@ static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
         }
         if (got == 0) break;
         if ((uint64_t)got > options->max_bytes - total) {
-            failure = "The picked file is larger than the supported import limit.";
+            (void)stage_import_too_large(too_large, sizeof(too_large), options);
+            failure = too_large;
             break;
         }
         if (fwrite(buf, 1, (size_t)got, out) != (size_t)got) {
@@ -1988,27 +2033,76 @@ typedef enum {
     STAGE_IMPORT_UNREADABLE_FILE
 } StageImportMatch;
 
-static StageImportMatch stage_import_match_record(const char *path, const StageImportRecord *record) {
+/* What tells the recorded file from another without reading it: the file's identity on its
+ * volume and its size. A match is not proof (the file may have been written over in place):
+ * only stage_import_match_record allows a deletion. proof, when given, takes what the file is
+ * now. */
+static StageImportMatch stage_import_match_identity(const char *path, const StageImportRecord *record,
+                                                    PlayerStageImportProof *proof) {
     if (nk_platform_path_missing(path)) return STAGE_IMPORT_OTHER_FILE;
-    uint64_t change, volume, id;
-    nk_platform_file_change_identity(path, &change, &volume, &id);
-    if (id == 0) return STAGE_IMPORT_UNREADABLE_FILE;
+    PlayerStageImportProof now;
+    nk_platform_file_change_identity(path, &now.change, &now.volume, &now.file_id);
+    if (now.file_id == 0) return STAGE_IMPORT_UNREADABLE_FILE;
     /* A no-replace collision can leave the record beside someone else's file,
      * even when that file happens to have the same bytes. */
-    if (volume != record->volume || id != record->file_id) return STAGE_IMPORT_OTHER_FILE;
+    if (now.volume != record->volume || now.file_id != record->file_id) return STAGE_IMPORT_OTHER_FILE;
+    int64_t size = nk_platform_get_file_size(path);
+    if (size >= 0 && (uint64_t)size != record->bytes) return STAGE_IMPORT_OTHER_FILE;
     FILE *regular = nk_platform_open_regular_file(path);
     if (!regular) return STAGE_IMPORT_UNREADABLE_FILE;
     fclose(regular);
+    if (proof) *proof = now;
+    return STAGE_IMPORT_MATCHED_FILE;
+}
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static uint64_t s_stage_import_hashed;
+uint64_t player_stage_test_hashed_bytes(void) { return s_stage_import_hashed; }
+#endif
+
+typedef struct {
+    PlayerStageImportStepFn step;
+    void *ctx;
+    bool stopped;
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    uint64_t counted;
+#endif
+} StageImportHash;
+
+static void stage_import_hashed(uint64_t done, uint64_t total, void *ctx) {
+    StageImportHash *hash = (StageImportHash *)ctx;
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    s_stage_import_hashed += done - hash->counted;
+    hash->counted = done;
+#endif
+    if (hash->step && !hash->step(hash->ctx, done, total)) hash->stopped = true;
+}
+
+static bool stage_import_hash_stopped(void *ctx) {
+    return ((const StageImportHash *)ctx)->stopped;
+}
+
+/* The full check: the recorded file by its identity, then by every byte. Reads the whole
+ * file, up to 2 GB, so never on the thread that draws (#5531). */
+static StageImportMatch stage_import_match_record(const char *path, const StageImportRecord *record,
+                                                  PlayerStageImportStepFn step, void *step_ctx,
+                                                  PlayerStageImportProof *proof) {
+    PlayerStageImportProof before, after;
+    StageImportMatch match = stage_import_match_identity(path, record, &before);
+    if (match != STAGE_IMPORT_MATCHED_FILE) return match;
     uint64_t bytes;
     char sha[65];
-    if (!nk_disc_file_identity(path, NULL, sha, &bytes, NULL)) return STAGE_IMPORT_UNREADABLE_FILE;
-    uint64_t after_change, after_volume, after_id;
-    nk_platform_file_change_identity(path, &after_change, &after_volume, &after_id);
-    if (after_id != id || after_volume != volume || after_change != change) {
+    StageImportHash hash = { .step = step, .ctx = step_ctx };
+    NkDiscExpandCallbacks callbacks = { stage_import_hashed, stage_import_hash_stopped, &hash };
+    if (!nk_disc_file_identity(path, &callbacks, sha, &bytes, NULL)) return STAGE_IMPORT_UNREADABLE_FILE;
+    nk_platform_file_change_identity(path, &after.change, &after.volume, &after.file_id);
+    if (after.file_id != before.file_id || after.volume != before.volume ||
+        after.change != before.change) {
         return STAGE_IMPORT_UNREADABLE_FILE;
     }
-    return bytes == record->bytes && strcmp(sha, record->sha) == 0
-        ? STAGE_IMPORT_MATCHED_FILE : STAGE_IMPORT_OTHER_FILE;
+    if (bytes != record->bytes || strcmp(sha, record->sha) != 0) return STAGE_IMPORT_OTHER_FILE;
+    if (proof) *proof = before;
+    return STAGE_IMPORT_MATCHED_FILE;
 }
 
 bool player_stage_same_import_path(const char *left, const char *right) {
@@ -2046,7 +2140,7 @@ static bool stage_import_resolve(const char *dir, const char *path, const char *
                 nk_remove_utf8(pending) != 0) return false;
         } else if (renamed != 0) return false;
     } else {
-        StageImportMatch match = stage_import_match_record(path, &receipt);
+        StageImportMatch match = stage_import_match_record(path, &receipt, NULL, NULL, NULL);
         if (match == STAGE_IMPORT_UNREADABLE_FILE ||
             (match == STAGE_IMPORT_MATCHED_FILE && nk_remove_utf8(path) != 0) ||
             !nk_platform_sync_dir(dir) || nk_remove_utf8(pending) != 0) return false;
@@ -2173,7 +2267,7 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
         return stage_import_refuse(error, error_size, "The picked file name or destination folder is invalid.");
     }
     if (options->expected_bytes >= 0 && (uint64_t)options->expected_bytes > options->max_bytes) {
-        return stage_import_refuse(error, error_size, "The picked file is larger than the supported import limit.");
+        return stage_import_too_large(error, error_size, options);
     }
 
     char final[NK_MAX_PATH], temp[NK_MAX_PATH], digest[NK_MAX_PATH], digest_temp[NK_MAX_PATH];
@@ -2332,28 +2426,95 @@ static bool stage_import_disc_path(const char *path, char dir[NK_MAX_PATH],
     return n > 0 && n < NK_MAX_PATH;
 }
 
-static bool stage_import_owned(const char *actual, const char *digest) {
-    StageImportRecord record;
+/* The write record beside an import, when it names that file. */
+static bool stage_import_record_of(const char *actual, const char *digest, StageImportRecord *record) {
     const char *name = strrchr(actual, nk_platform_path_separator()) + 1;
-    return stage_import_read_digest(digest, &record) &&
-           nk_platform_compare_file_names(name, record.name) == 0 &&
-           stage_import_match_record(actual, &record) == STAGE_IMPORT_MATCHED_FILE;
+    return stage_import_read_digest(digest, record) &&
+           nk_platform_compare_file_names(name, record->name) == 0;
 }
 
 bool player_stage_path_is_imported_disc(const char *path) {
     char dir[NK_MAX_PATH], actual[NK_MAX_PATH], digest[NK_MAX_PATH];
-    return stage_import_disc_path(path, dir, actual, digest) && stage_import_owned(actual, digest);
+    StageImportRecord record;
+    return stage_import_disc_path(path, dir, actual, digest) &&
+           stage_import_record_of(actual, digest, &record) &&
+           stage_import_match_identity(actual, &record, NULL) == STAGE_IMPORT_MATCHED_FILE;
+}
+
+bool player_stage_check_imported_disc(const char *path, PlayerStageImportStepFn step, void *step_ctx,
+                                      PlayerStageImportProof *proof) {
+    char dir[NK_MAX_PATH], actual[NK_MAX_PATH], digest[NK_MAX_PATH];
+    StageImportRecord record;
+    return proof && stage_import_disc_path(path, dir, actual, digest) &&
+           stage_import_record_of(actual, digest, &record) &&
+           stage_import_match_record(actual, &record, step, step_ctx, proof) == STAGE_IMPORT_MATCHED_FILE;
+}
+
+struct PlayerStageImportHold {
+    PlayerStageLock lock;
+    char lock_path[NK_MAX_PATH]; /* the lock keeps a pointer to it */
+};
+
+#define STAGE_IMPORT_HOLD_POLL_MS 20u
+
+int player_stage_hold_imports(PlayerStageImportHold **hold, unsigned wait_ms,
+                              bool (*go_on)(void *ctx), void *go_on_ctx) {
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH];
+    if (!hold) return -1;
+    *hold = NULL;
+    if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
+        !stage_title_join(dir, sizeof(dir), root, "imports") ||
+        !stage_import_directory_owned(dir)) return -1;
+    PlayerStageImportHold *held = calloc(1, sizeof(*held));
+    if (!held) return -1;
+    int acquired = -1;
+    if (stage_title_join(held->lock_path, sizeof(held->lock_path), dir, ".import.lock")) {
+        unsigned waited = 0u;
+        while ((acquired = stage_lock_acquire(dir, held->lock_path, &held->lock)) == 0 &&
+               waited < wait_ms && (!go_on || go_on(go_on_ctx))) {
+            nk_platform_sleep_ms(STAGE_IMPORT_HOLD_POLL_MS);
+            waited += STAGE_IMPORT_HOLD_POLL_MS;
+        }
+    }
+    if (acquired == 1) *hold = held;
+    else free(held);
+    return acquired;
+}
+
+void player_stage_release_imports(PlayerStageImportHold *hold) {
+    if (!hold) return;
+    stage_lock_release(&hold->lock);
+    free(hold);
 }
 
 bool player_stage_remove_imported_disc(const char *path) {
-    char dir[NK_MAX_PATH], actual[NK_MAX_PATH], digest[NK_MAX_PATH], lock_path[NK_MAX_PATH];
-    if (!stage_import_disc_path(path, dir, actual, digest) ||
-        !stage_title_join(lock_path, sizeof(lock_path), dir, ".import.lock")) return false;
-    PlayerStageLock lock;
-    if (stage_lock_acquire(dir, lock_path, &lock) != 1) return false;
-    bool ok = stage_import_owned(actual, digest) && nk_remove_utf8(actual) == 0 &&
-              nk_platform_sync_dir(dir) && nk_remove_utf8(digest) == 0 &&
-              nk_platform_sync_dir(dir);
-    stage_lock_release(&lock);
+    PlayerStageImportProof proof;
+    PlayerStageImportHold *hold = NULL;
+    if (!player_stage_path_is_imported_disc(path) ||
+        player_stage_hold_imports(&hold, 0u, NULL, NULL) != 1) return false;
+    bool ok = player_stage_check_imported_disc(path, NULL, NULL, &proof) &&
+              player_stage_remove_checked_import(path, &proof, hold);
+    player_stage_release_imports(hold);
     return ok;
+}
+
+bool player_stage_remove_checked_import(const char *path, const PlayerStageImportProof *proof,
+                                        const PlayerStageImportHold *hold) {
+    char dir[NK_MAX_PATH], actual[NK_MAX_PATH], digest[NK_MAX_PATH];
+    if (!proof || !hold || !stage_import_disc_path(path, dir, actual, digest)) return false;
+    /* The bytes were read just before this. They still are the checked ones when the file is
+     * the same and has not changed since; a volume that keeps no change time cannot say so,
+     * and there the file is read again. */
+    StageImportRecord record;
+    PlayerStageImportProof now;
+    bool same = stage_import_record_of(actual, digest, &record) &&
+                (proof->change != 0
+                     ? stage_import_match_identity(actual, &record, &now) == STAGE_IMPORT_MATCHED_FILE &&
+                           now.change == proof->change && now.volume == proof->volume &&
+                           now.file_id == proof->file_id
+                     : stage_import_match_record(actual, &record, NULL, NULL, NULL) ==
+                           STAGE_IMPORT_MATCHED_FILE);
+    return same && nk_remove_utf8(actual) == 0 &&
+           nk_platform_sync_dir(dir) && nk_remove_utf8(digest) == 0 &&
+           nk_platform_sync_dir(dir);
 }

@@ -150,6 +150,13 @@ static int flat_entry_length(const char *name)
         {"amctrl.loc_1CD4", 16},
         {"amctrl.loc_1CE4", 16},
         {"amctrl.loc_1CF4", 16},
+        /* The masks of the save encryption modes 3 and 5 (nk_psp_savecrypt.c). */
+        {"savedata.mask_2", 16},
+        {"savedata.mask_3", 16},
+        {"savedata.mask_4", 16},
+        {"savedata.mask_5", 16},
+        {"savedata.mask_6", 16},
+        {"savedata.mask_7", 16},
     };
     for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++) {
         if (strcmp(name, exact[i].name) == 0) return exact[i].len;
