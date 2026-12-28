@@ -396,12 +396,13 @@ static uint32_t h_USec2SysClockWide(CpuState *s) {
     s->r[3] = 0u;
     return A0;
 }
-/* sceKernelLibcTime(out) returns the time and writes it to a pointer that is not NULL. For one that
- * cannot be written a PSP returned 0, not an error code (PSPAutotests tests/misc/libc.expected,
- * e37443a6, recorded on a PSP). */
+/* sceKernelLibcTime(out) returns the time and writes it to a pointer that is not NULL, an uncached one too.
+ * For an address of the kernel's half it returns 0 and writes nothing (PSP-HLE-LIBC-PTR-001 libcptr-time;
+ * PSPAutotests tests/misc/libc.expected, e37443a6, recorded 0 for 0xDEADBEEF). An address in the lower half
+ * that is no memory is not measured; it gets the same answer. */
 static uint32_t h_LibcTime(CpuState *s) {
     (void)s;
-    if (A0 && !sr_guest_span_writable(A0, 4u)) return 0u;
+    if (A0 && ((A0 & 0x80000000u) || !sr_guest_span_writable(A0, 4u))) return 0u;
     uint64_t tick = rtc_now_tick();
     uint64_t seconds = tick >= RTC_UNIX_EPOCH_TICK
         ? (tick - RTC_UNIX_EPOCH_TICK) / 1000000u : 0u;
@@ -419,9 +420,12 @@ static uint32_t h_LibcClock(CpuState *s) { (void)s; return (uint32_t)rtc_now_tic
  * Both runs were on one day, so what a PSP does at the next midnight is not known. Here the seconds count on
  * from the midnight before the program started: after a jump from 86399 to 0, a game that waits for a
  * difference would wait for a day.
- * Both spans are preflighted before any write; the refusal is unmeasured. */
+ * An address of the kernel's half, in either pointer, is answered with 1 and neither record is written;
+ * uncached addresses work (PSP-HLE-LIBC-PTR-001 libcptr-day, libcptr-zone).
+ * Both spans are preflighted before any write; the refusal of a lower address is unmeasured. */
 static uint32_t h_LibcGettimeofday(CpuState *s) {
     (void)s;
+    if ((A0 | A1) & 0x80000000u) return 1u;
     if (A0 && !sr_guest_span_writable(A0, 8u)) return RTC_ILLEGAL_ADDR;
     if (A1 && !sr_guest_span_writable(A1, 8u)) return RTC_ILLEGAL_ADDR;
     uint64_t tick = rtc_now_tick();

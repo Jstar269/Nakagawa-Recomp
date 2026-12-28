@@ -4636,19 +4636,23 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-time)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
+            "tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses",
         ],
-        "limitation": "NULL, a valid pointer and the recording's invalid one (0xDEADBEEF) follow it, and so does every address outside memory; a kernel address such as 0x88000000 is still taken here: the call returns the time and writes it to the memory below, and what a PSP does with one is not measured",
+        "limitation": "NULL, plain, uncached and kernel addresses follow the recordings; an address in the lower half that is no memory answers 0 here, which is not measured",
     },
     "h_LibcGettimeofday": {
         "status": "partial",
         "evidence": [
             "public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-time, tt-libc-second)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-day, libcptr-zone)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
+            "tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses",
             "tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free",
         ],
-        "limitation": "the seconds since midnight UTC and a timezone record of 0, 0, as measured on a console five hours behind UTC; both runs were on one day, and at the next midnight the seconds count on here, which is not measured; a console with daylight saving time set and the refusal of an unwritable span are not measured",
+        "limitation": "the seconds since midnight UTC and a timezone record of 0, 0, as measured on a console five hours behind UTC; both runs were on one day, and at the next midnight the seconds count on here, which is not measured; plain, uncached and kernel addresses of both records follow a PSP; a console with daylight saving time set and the refusal of an unwritable span in the lower half are not measured",
     },
     # Interrupt-enable predicate: returns 1 when the CPU interrupt state is enabled. The selftest
     # reads it before and after SuspendIntr/ResumeIntr in the production scheduler path.
