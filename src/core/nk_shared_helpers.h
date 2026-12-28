@@ -134,8 +134,26 @@ static inline void nk_guest_log(const char *format, ...) {
     if (text != local) free(text);
 }
 
+/* The longest event line, its line end not counted, and the buffer that holds one: a line end
+ * before it, the text, its line end and a terminator. */
+#define NK_EVENT_LINE_MAX 1023u
+#define NK_EVENT_LINE_BUFFER_BYTES (NK_EVENT_LINE_MAX + 3u)
+/* How much of a refused event's text its replacement line quotes. */
+#define NK_EVENT_LINE_HEAD_BYTES 96u
+
+/* One whole event line in out, ready for one write (#4253): with fresh_line a line end first, so
+ * the event starts a line of its own after output that did not end one; then the text, " t_ns="
+ * and the timestamp when it is not 0, and the line end. Returns its length, or 0 when out is
+ * smaller than NK_EVENT_LINE_BUFFER_BYTES. An event over NK_EVENT_LINE_MAX is never cut in
+ * silence: the line is then
+ *   BOOT_EVENT phase=event_not_written reason=too_long bytes=<n> limit=1023 event=<its start>
+ * (reason=format when the text cannot be formatted at all). */
+size_t nk_shared_event_line_format(char *out, size_t out_capacity, bool fresh_line,
+                                   uint64_t timestamp_ns, const char *format, va_list args);
+
 /* Writes the same formatted line to stderr_stream and, when path is nonempty, to an
- * append-binary event file. The caller supplies one timestamp for both records. */
+ * append-binary event file, each in one write, so no other thread's output can land inside it.
+ * The caller supplies one timestamp for both records. */
 void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
                                  const char *format,
                                  va_list args);

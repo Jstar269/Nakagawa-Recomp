@@ -124,8 +124,6 @@ static float corner_ref(double from_centre, double centre) {
     return (float)(floor((cut + centre) * 16.0) / 16.0);
 }
 
-/* What ge.c hands to the rasterizer for a vertex reference: project_corner_cvtx, or the through-mode
- * vertex as load_vtx leaves it. */
 /* 1/w as a corner takes it (ge_shared.h ge_corner_rw): the nearest of 17 significant bits. */
 static double corner_rw_ref(double w) {
     int e;
@@ -133,6 +131,8 @@ static double corner_rw_ref(double w) {
     return ldexp(floor(m * 131072.0 + 0.5), e - 17);
 }
 
+/* What ge.c hands to the rasterizer for a vertex reference: project_corner_cvtx, or the through-mode
+ * vertex as load_vtx leaves it. */
 static void ge_vertex(const MotionTapPrim *p, const GeMotionVtx *r, GeVtx *o) {
     memset(o, 0, sizeof *o);
     if (p->through) {
