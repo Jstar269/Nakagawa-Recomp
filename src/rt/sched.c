@@ -4608,7 +4608,8 @@ static int s_host_work_test_force;   /* a fixture on a virtual clock asks for th
 #endif
 
 #if SCHED_HOST_SDL3
-static SDL_Thread *s_host_work_thread;
+static SDL_Thread *s_host_work_thread;   /* the handle and the id below belong to the mutex once it exists */
+static SDL_ThreadID s_host_work_id;
 static SDL_Mutex *s_host_work_mutex;
 static SDL_Condition *s_host_work_cond;
 static SrHostWork *s_host_work_head, *s_host_work_tail;
@@ -4617,6 +4618,7 @@ static int SDLCALL sched_host_work_main(void *unused) {
     (void)unused;
     sr_perf_exclude_thread();   /* the perf counters are the scheduler thread's alone */
     SDL_LockMutex(s_host_work_mutex);
+    s_host_work_id = SDL_GetCurrentThreadID();
     while (s_host_work_state >= 0 || s_host_work_head) {
         SrHostWork *w = s_host_work_head;
         if (!w) {
@@ -4686,16 +4688,30 @@ static int sched_host_work_start(void) {
 #endif
 
 /* Stop before SDL_Quit. Only the call already taken off the queue may finish.
- * Keep the mutex for submitters that abandon their items during teardown. */
+ * Keep the mutex for submitters that abandon their items during teardown.
+ * One caller joins the thread and the others wait for it, so each returns only once the worker
+ * has ended. A call on the worker itself closes the queue and returns: it cannot join itself. */
 void sched_host_work_stop(void) {
 #if SCHED_HOST_SDL3
-    if (!s_host_work_thread) return;
+    static int joining;
+    if (!s_host_work_state || !s_host_work_mutex) return;
     SDL_LockMutex(s_host_work_mutex);
     s_host_work_state = -1;
-    SDL_SignalCondition(s_host_work_cond);
+    SDL_BroadcastCondition(s_host_work_cond);
+    if (s_host_work_id != SDL_GetCurrentThreadID()) {
+        while (joining) SDL_WaitCondition(s_host_work_cond, s_host_work_mutex);
+        if (s_host_work_thread) {
+            joining = 1;
+            SDL_UnlockMutex(s_host_work_mutex);
+            SDL_WaitThread(s_host_work_thread, NULL);
+            SDL_LockMutex(s_host_work_mutex);
+            s_host_work_thread = NULL;
+            s_host_work_id = 0;   /* the host may give the id to another thread */
+            joining = 0;
+            SDL_BroadcastCondition(s_host_work_cond);
+        }
+    }
     SDL_UnlockMutex(s_host_work_mutex);
-    SDL_WaitThread(s_host_work_thread, NULL);
-    s_host_work_thread = NULL;
 #endif
 }
 

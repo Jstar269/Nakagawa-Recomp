@@ -4,6 +4,7 @@
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -434,6 +435,7 @@ int main(void) {
         code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
         start = code.index("_Noreturn void __wrap__Exit(")
         body = code[start:code.index("\n}\n", start)]
+        body = re.sub(r"/\*.*?\*/|//[^\n]*", " ", body, flags=re.S)   # a call in a comment is no call
         # _Exit skips atexit. A disc read must also end before finish_log unmounts RomFS.
         self.assertLess(body.index("finish_log();"), body.index("__real__Exit(result);"))
         for call in ("sched_preempt_timer_stop();", "sched_host_work_stop();", "sr_audio_cleanup();"):

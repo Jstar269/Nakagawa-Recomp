@@ -3232,7 +3232,7 @@ void     sched_block_on(uint32_t obj);              /* block current thread unti
 typedef struct SrHostWork SrHostWork;
 typedef void (*SrHostWorkFn)(void *ctx);
 int      sched_host_work_usable(void);
-void     sched_host_work_stop(void);                /* join after the current call and cancel queued calls */
+void     sched_host_work_stop(void);                /* join after the current call and cancel queued calls; on the worker: only cancel */
 SrHostWork *sched_host_work_submit(SrHostWorkFn run, SrHostWorkFn drop, void *ctx);   /* NULL: make the call yourself */
 int      sched_host_work_done(SrHostWork *work);
 uint64_t sched_host_work_finish(SrHostWork *work);    /* after done: releases the item, not ctx; the host ns run took */

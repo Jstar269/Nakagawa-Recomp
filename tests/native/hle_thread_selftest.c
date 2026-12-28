@@ -58774,10 +58774,13 @@ static void test_at3_first_frame_note_3703(void) {
     sr_hle_test_atrac_first_frame_note_reset();
     const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     const uint32_t id = tk_open(size);
+    const uint32_t again = tk_open(size);
     if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
-    expect(capturing && id == ATRAC_ERROR_UNKNOWN_FORMAT && count_occurrences(log, "ATRAC3_NOT_MEASURED") == 1,
-           "#3703: a 4-byte fact chunk is refused with the unmeasured note");
+    expect(capturing && id == ATRAC_ERROR_UNKNOWN_FORMAT && again == ATRAC_ERROR_UNKNOWN_FORMAT &&
+               count_occurrences(log, "ATRAC3_NOT_MEASURED") == 1,
+           "#3703: a 4-byte fact chunk is refused twice with one unmeasured note");
     tk_close(id);
+    tk_close(again);
 }
 
 /* Where the sound starts: a 12-byte fact chunk, a start in frame 2 or later, and an ATRAC3+ stream's
