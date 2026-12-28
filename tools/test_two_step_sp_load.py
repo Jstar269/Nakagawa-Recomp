@@ -31,7 +31,10 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
+import types
 import unittest
+import unittest.mock
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -49,6 +52,9 @@ except ModuleNotFoundError:
 
 ROOT = Path(__file__).resolve().parent.parent
 CODEGEN = ROOT / "tools" / "codegen.py"
+sys.path.insert(0, str(ROOT / "tools"))   # codegen.py imports its siblings by their plain names
+
+import codegen  # noqa: E402
 CC = shutil.which("gcc")
 #: The sources a mutant here changes (a scratch copy of), by the name the probe takes.
 MUTATED_SOURCES = {
@@ -1573,6 +1579,170 @@ class ChainTests(unittest.TestCase):
             rc, output, fields = boundary._run_depth_probe(exe, 0)
             self.assertEqual(rc, 0, output)
         return fields["r2"], fields["r3"] - _PROBE_SP
+
+
+class HandedSpStateTests(unittest.TestCase):
+    """The entries that the build finds a chain has to hand something (handed_sp_state in
+    tools/codegen.py). Every other body is generated as if there were no such analysis."""
+
+    def _handed(self, shape: Shape) -> dict[str, set[int]]:
+        """What the build names in an image of ``shape`` alone, by its labels; 29 stands for a chain
+        that may be away from its frame."""
+        words, (f,), _firsts, others = _image_of({"": shape})
+        with scratch_dir.TemporaryDirectory(prefix="handed_") as tmp:
+            path = Path(tmp) / "fixture.elf"
+            boundary._write_minimal_elf(path, words, base=boundary._PROBE_BASE)
+            elf = codegen.Elf(str(path))
+        entries, ranges = codegen.analyze(elf)
+        names = {f: "F", **dict(zip(others, ("G", *shape.entries), strict=True))}
+        return {names[entry]: set(registers) for entry, registers in
+                codegen.handed_sp_state(elf, ranges, set(entries)).items()}
+
+    def test_the_cuts_that_matter_are_named(self) -> None:
+        # The word is handed on where the first cut parts its load from its move. Where the second one
+        # parts a move away from one back, that is handed on. Nothing else is.
+        for name, shape in _cut_shapes().items():
+            expected = {"L1": {_A1}} if "L1" in shape.entries else {}
+            if "L2" in shape.entries and "for good" not in name:
+                expected["L2"] = {_SP}
+            with self.subTest(name):
+                self.assertEqual(self._handed(shape), expected)
+
+    def test_the_chains_are_named_with_what_they_hand_on(self) -> None:
+        a1, word, both, away = {_A1}, {_S2}, {_A1, _S2}, {_SP}
+        expected: dict[str, dict[str, set[int]]] = {
+            "a load and a move in delay slots": {"X": a1},
+            "a move that F runs on into": {"X": a1},
+            "a load held across a call": {"X": {_S0}},
+            "a loaded word that the body between copies": {"X": {_A2}, "Y": a1},
+            "a branch to the move": {"X": a1},
+            "a likely branch with the load in its slot": {"X": a1},
+            "a move of a word that one of two ways loaded": {"X": a1},
+            "a copy of the other stack's $sp that the next body moves": {"X": word},
+            "on through other stacks in the next body": {"X": both | {_A2}, "Z": word | away | {_A2}},
+            "a body that moves a loaded word in every round": {"X": a1 | away},
+            "a body that moves a loaded word and is called again": {"X": a1},
+            "below, back on one of two ways": {"X": a1, "Y": away},
+            "below, back on one of two ways that F left": {"X": away, "Y": away},
+            "below, back to the entry $sp, loaded after a register jump": {"X": a1},
+            "below, back above the entry $sp, left after a jump": {"X": away},
+            "below, back and there again": {"X": both, "Y": word | away, "Z": word | away},
+            "below, back and there again by a copy": {
+                "X": a1, "Y": away, "Z": word | away, "P": word | away},
+        }
+        shapes = _chain_shapes()
+        for name, handed in expected.items():
+            with self.subTest(name):
+                self.assertEqual(self._handed(shapes[name]), handed)
+
+    def test_a_program_that_only_looks_like_a_chain_names_nothing(self) -> None:
+        load, move = boundary._lw(_A1, 0x10, _S1), boundary._addu(_SP, _A1, 0)
+        other = [*_FRAME, boundary._addiu(_T8, _SP, _BELOW), boundary._sw(_T8, 0x10, _S1)]
+        leaf = [boundary._lw(_RA, 0x1C, _S1), boundary._addiu(_V0, 0, 0x5A), boundary._jr(_RA), _NOP]
+        x: list[Item] = ["X", move, *leaf]
+        elsewhere, go = [*other, boundary._lw(_SP, 0x10, _S1)], [_j("X"), _NOP]
+        programs: dict[str, list[Item]] = {
+            "another value replaces the word": [*other, load, boundary._addiu(_A1, _SP, -0x40), *go, *x],
+            "X replaces the word before it moves the register":
+                [*other, load, *go, "X", boundary._addiu(_A1, _SP, -0x40), move, *leaf],
+            "X links over the word before it moves the register":
+                [*other, boundary._lw(_RA, 0x10, _S1), *go, "X", _jal("ON"), _NOP, "ON",
+                 boundary._addu(_SP, _RA, 0), *leaf],
+            "a callee may change the register": [*other, load, _jal("G"), _NOP, *x],
+            "the link of a jal to the next word replaces the word":
+                [*other, boundary._lw(_RA, 0x10, _S1), _jal("ON"), _NOP, "ON", *go,
+                 "X", boundary._addu(_SP, _RA, 0), *leaf],
+            "a call hands nothing on": [*other, load, _jal("X"), _NOP, *leaf, *x],
+            "a register jump names no target": [*other, load, *_to("X"), *x],
+            "the slot of a return does not run on into X": [*other, boundary._jr(_RA), load, *x],
+            # The free of an alloca looks the same, and the pieces after it are right as they are.
+            "F goes to another stack by `lw sp`, and X moves another register":
+                [*elsewhere, *go, "X", boundary._addu(_SP, _S1, 0), *leaf],
+            "F is on another stack, and X keeps its own $sp for Y":
+                [*elsewhere, *go, "X", boundary._addu(_S0, _SP, 0), _j("Y"), _NOP,
+                 "Y", boundary._addu(_SP, _S0, 0), *leaf],
+        }
+        for name, code in programs.items():
+            labels = tuple(item for item in code if item in ("X", "Y"))
+            with self.subTest(name):
+                self.assertEqual(self._handed(Shape(code, labels, ((0, 0),))), {})
+        for name, shape in _stack_shapes().items():
+            with self.subTest(name):
+                self.assertEqual(self._handed(shape), {})
+
+    def test_the_slot_of_a_likely_branch_runs_on_the_taken_way_alone(self) -> None:
+        # The slot replaces the word for X, and Y gets it.
+        load, move = boundary._lw(_A1, 0x10, _S1), boundary._addu(_SP, _A1, 0)
+        shape = Shape([*_FRAME, load, _branch(0x14, _A0, 0, "X"), boundary._addiu(_A1, _SP, -0x40),
+                       _j("Y"), _NOP, "X", move, boundary._jr(_RA), _NOP,
+                       "Y", move, boundary._jr(_RA), _NOP], ("X", "Y"), ((0, 0),))
+        self.assertEqual(self._handed(shape), {"Y": {_A1}})
+
+    def test_a_load_that_no_entry_leads_to_is_data(self) -> None:
+        # Between F's return and X lies a word that reads as `lw a1, 0x10(s1)`. It hands X a loaded
+        # word only as code: where the analyzer has made it an entry, or an entry leads to it.
+        words = (boundary._jr(_RA), _NOP, boundary._lw(_A1, 0x10, _S1), boundary._addu(_SP, _A1, 0),
+                 boundary._jr(_RA), _NOP)
+        base, x = 0x1000, 0x100C
+        elf, ranges = _Words(words, base), [(base, base + 4 * len(words))]
+        self.assertEqual(codegen.handed_sp_state(elf, ranges, {base, x}), {})
+        self.assertEqual(codegen.handed_sp_state(elf, ranges, {base, x, x - 4}), {x: {_A1}})
+
+    def test_a_jump_the_loader_leaves_or_cannot_relocate_names_no_way(self) -> None:
+        # In a relocatable module an unrelocated `j` leads out of the module, and a relocation that
+        # straddles the word refuses every body with it: neither may end the analysis.
+        base, x = 0x1000, 0x100C
+        words = (boundary._lw(_A1, 0x10, _S1), boundary._j(x), _NOP, boundary._addu(_SP, _A1, 0),
+                 boundary._jr(_RA), _NOP)
+        elf, ranges = _Words(words, base), [(base, base + 4 * len(words))]
+        self.assertEqual(codegen.handed_sp_state(elf, ranges, {base, x}), {x: {_A1}})
+        for name, sites in (("unrelocated", ()), ("straddled", (base + 5,))):
+            model = types.SimpleNamespace(
+                relocatable=True, site=lambda at, sites=sites: types.SimpleNamespace(kind="jump26")
+                if at in sites else None)
+            space = codegen.AddressSpace("sr_test_module_base", "m0", relocations=model)
+            with self.subTest(name), unittest.mock.patch.object(codegen, "ADDRESS_SPACE", space):
+                self.assertEqual(codegen.handed_sp_state(elf, ranges, {base, x}), {})
+
+    def test_only_the_bodies_of_the_chain_change(self) -> None:
+        # Not the entry body, G or P, and once F loads nothing not F and X either.
+        shape = _cut_shapes()["below and back by a register, cut at [1, 3]"]
+        load, plain = boundary._lw(_A1, 0x10, _S1), boundary._addiu(_A1, _SP, -0x40)
+        for code, chain in ((shape.code, {"F", "L1"}),
+                            ([plain if item == load else item for item in shape.code], set())):
+            words, (f,), _firsts, others = _image_of({"": shape._replace(code=code)})
+            entries = {boundary._PROBE_BASE: "E", f: "F", **dict(zip(others, ("G", *shape.entries), strict=True))}
+            elf, ranges = _Words(words, boundary._PROBE_BASE), [
+                (boundary._PROBE_BASE, boundary._PROBE_BASE + 4 * len(words))]
+            handed = codegen.handed_sp_state(elf, ranges, set(entries))
+            changed = {name for entry, name in entries.items()
+                       if codegen.emit_function(elf, entry, ranges, set(entries), handed=handed)
+                       != codegen.emit_function(elf, entry, ranges, set(entries))}
+            self.assertEqual(changed, chain)
+
+    def test_the_analysis_takes_time_in_step_with_the_code(self) -> None:
+        # One entry with 6,000 loads and moves in a row. The first version searched back to the entry
+        # from each load: 9.3 s for a sixth of this, where this takes a fraction of a second.
+        words = (boundary._lw(_A1, 0x10, _S1), _NOP, boundary._addu(_SP, _A1, 0)) * 6000 + (
+            boundary._jr(_RA), _NOP)
+        base = 0x08900000
+        elf, ranges = _Words(words, base), [(base, base + 4 * len(words))]
+        started = time.process_time()
+        codegen.handed_sp_state(elf, ranges, {base, base + 4 * 9002})
+        self.assertLess(time.process_time() - started, 10)
+
+
+class _Words:
+    """Words from ``base``, read as code generation reads an image."""
+
+    def __init__(self, words: tuple[int, ...], base: int) -> None:
+        self.words, self.base = words, base
+
+    def read_at_vaddr(self, addr: int, size: int) -> bytes | None:
+        index = (addr - self.base) >> 2
+        if size != 4 or addr & 3 or not 0 <= index < len(self.words):
+            return None
+        return (self.words[index] & 0xFFFFFFFF).to_bytes(4, "little")
 
 
 if __name__ == "__main__":
