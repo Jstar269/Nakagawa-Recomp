@@ -3286,6 +3286,56 @@ static int coherence_mip_hook_level(const CohMipCase *c, int persp, float rw, in
     return g == 255u - r ? (int)(r >> 6) : -1;
 }
 
+/* PSP-GE-MIP-001 (docs/HARDWARE_ORACLE.md): solid colours name the level. The first
+ * draw queues xBRZ and reads the original. Every pixel and all VRAM must match on reuse. */
+static int coherence_run_mip_scale(void) {
+    CohMipCase c = { "mip-scale", 4u, 3u, 1u, 0u, 0, 0, 0, 0, 0, 1.0f, 0 };
+    int ok = 1;
+    nk_tex_scale_set_sync(1);
+    for (unsigned l = 0; l < 4; l++) {
+        const uint32_t addr = COH_MIP_TEX + l * 0x1000u;
+        for (unsigned i = 0; i < 64; i++)
+            ((uint32_t *)SR_HOST(addr))[i] = coherence_mip_texel(l, 0, 0);
+        sr_gpu_vram_dirty(addr, 256);
+    }
+    static const struct { unsigned mode, bias, filter; float span; int want, rewrite; } cases[] = {
+        {1, 0, 4, 8, 0, 0}, {1, 16, 4, 8, 1, 0}, {1, 32, 4, 8, 2, 0}, {1, 48, 4, 8, 3, 0},
+        {1, 24, 6, 8, 1, 0},    /* halfway between levels 1 and 2 */
+        {0, 0, 4, 64, 2, 0},    /* automatic, four texels per pixel */
+        {2, 0, 4, 8, 2, 0},     /* slope 1 at w=2 */
+        {2, 0, 4, 8, 1, 1},     /* same key, level 2 now has level 1's colour */
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]) && ok; i++) {
+        c.mode = cases[i].mode;
+        c.bias16 = cases[i].bias;
+        c.tflt = cases[i].filter;
+        const int want = cases[i].want;
+        if (cases[i].rewrite) {
+            memcpy(SR_HOST(COH_MIP_TEX + 0x2000u), SR_HOST(COH_MIP_TEX + 0x1000u), 32);
+            sr_gpu_vram_dirty(COH_MIP_TEX + 0x2000u, 32);
+        }
+        const uint64_t bound = s_cnt_xs_bound;
+        const float span = cases[i].span;
+        const uint64_t src = fnv64(0, SR_HOST(COH_MIP_TEX), 0x3100u);
+        const int plain = coherence_mip_hook_level(&c, 1, 0.5f, 16, span, 0);
+        const uint64_t hash = fnv64(0, SR_HOST(0x04000000u), 0x200000u);
+        ok = plain == want && s_cnt_xs_bound == bound;
+        const int scaled = coherence_mip_hook_level(&c, 1, 0.5f, 16, span, 0);
+        ok = ok && scaled == want && s_cnt_xs_bound > bound && s_tex_bound_scale == 2 &&
+             s_tex_cur && s_tex_cur->xs.bytes == (64 + 16 + 4 + 1) * 16u &&
+             src == fnv64(0, SR_HOST(COH_MIP_TEX), 0x3100u) &&
+             hash == fnv64(0, SR_HOST(0x04000000u), 0x200000u);
+        if (!ok)
+            fprintf(stderr, "gpu coherence selftest [mip-scale %zu]: plain %d scaled %d want %d, factor %d\n",
+                    i, plain, scaled, want, s_tex_bound_scale);
+    }
+    nk_tex_scale_set_sync(0);
+    coherence_mip_reset_state();
+    coherence_reset_targets();
+    if (ok) printf("gpu coherence selftest: PASS mip-scale at %dx, same levels and VRAM after scaling\n", s_scale);
+    return ok;
+}
+
 /* Per-fragment levels of detail through the hooks (#1373): psp.frag takes a triangle's as
  * raster_tri does, from the gradient of u/w and v/w per PSP pixel over 1/w (mip-span holds the
  * cells whose 1/w varies), and a sprite's from its footprint. Only the level is
@@ -32073,6 +32123,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "batch-state-elision") == 0) return coherence_run_batch_state_elision();
         if (strcmp(only, "scaled-upload") == 0) return coherence_run_scaled_upload();
         if (strcmp(only, "mip-lod") == 0) return coherence_run_mip_lod();
+        if (strcmp(only, "mip-scale") == 0) return coherence_run_mip_scale();
         if (strcmp(only, "mip-span") == 0) return coherence_run_mip_span();
         if (strcmp(only, "mip-sheet") == 0) return coherence_run_mip_sheet();
         if (strcmp(only, "mip-clut") == 0) return coherence_run_mip_clut();

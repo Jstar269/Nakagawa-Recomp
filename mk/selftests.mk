@@ -1729,6 +1729,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --twin native --case fb-retire-full
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
+	$(GPU_COHERENCE_RUN) --scale 1 --case mip-scale --twin-key off --tex-scale 2
+	$(GPU_COHERENCE_RUN) --scale 4 --case mip-scale --twin-key off --tex-scale 2
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-span
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-span
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-sheet
@@ -2461,6 +2463,8 @@ gpu-mips-selftest: shader-verify $(RT_GE_O)
 	@$(call gpu_mips_run,--scale 4,scale 4)
 	@$(call gpu_mips_run,--scale 2,scale 2)
 	@$(call gpu_mips_run,--scale 1,scale 1)
+	@$(call gpu_mips_run,--scale 1 --ace '$(GPU_MIPS_LINE);af=0;texscale=2',guest mips 1)
+	@$(call gpu_mips_run,--scale 4 --ace '$(GPU_MIPS_LINE);af=0;texscale=2',guest mips 4)
 	@$(call gpu_mips_run,--scale 4 --ace '$(GPU_MIPS_LINE);af=16;mips=on',scale 4 af 16)
 	@$(call gpu_mips_run,--scale 4 --ace '$(GPU_MIPS_LINE);af=0',scale 4 mips off)
 

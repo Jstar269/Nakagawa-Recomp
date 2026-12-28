@@ -1874,7 +1874,10 @@ The code is `src/rt/gpu_sdl3vk/tex_scale.c` and its hook in `ge_gpu.c`'s texture
   and `SR_SMART_2D`, which did before the keys existed, are retired, and a run started with either set to anything
   (`off` included) stops at once with one line that names the key, as `SR_GLYPHS` does (section 10.13). Section
   11.3.3 is their entry: admitted, off by default.
-- **What is scaled.** A texture the texture cache decodes, with one level (no mipmaps), after its palette lookup.
+- **What is scaled.** The cache scales decoded textures after palette lookup, including the game's mip chains.
+  It stacks the levels with separate borders, runs xBRZ once and uploads each level at its place in the chain.
+  The game still chooses the level and blend. Each side halves down to one texel. Levels that do not fit
+  this layout use the original sheet (#6074). A write to any level invalidates the whole copy.
   The factor drops for a texture whose scaled side would pass 2048 texels, and a texture that would pass 2048 at 2x
   is not scaled. The image is padded by two texels, repeated or clamped by the texture's wrap mode, so a repeating
   texture tiles without a seam.
@@ -1889,11 +1892,11 @@ The code is `src/rt/gpu_sdl3vk/tex_scale.c` and its hook in `ge_gpu.c`'s texture
   queues the decoded texels and stores finished copies at a later lookup. The jobs, waiting, running or finished, are
   at most 64 and hold at most 128 MiB of host memory together, whatever the worker count: a job is counted with its
   source, its result and the padded buffers its scale makes while it runs (`nk_tex_scale_job_bytes`; about 34 MiB for
-  the largest copy, 16 MiB), and one job is always accepted, so that copy can be made. Storing a copy is an upload
+  a single 2048 × 2048 result, about 58 MiB for its eight-level chain). Storing a copy is an upload
   on the renderer thread, so at most 8 MiB of copies are stored per present, the first copy of a present always;
   the rest wait in the job table for the next present. Until its copy is stored, or with the job table full, a
   texture is drawn unscaled. Nothing is hidden or skipped.
-- **Budget.** The copies hold at most `SR_TEX_SCALE_BUDGET_MB` of GPU memory. A copy that would not fit first frees
+- **Budget.** All levels count towards the upload limit and `SR_TEX_SCALE_BUDGET_MB`. A copy that would not fit first frees
   copies that no draw has bound for 60 presents (one to two seconds), the longest idle first, until a quarter of the
   budget is spare besides the new copy. Freeing waits for nothing: a freed copy's GPU memory goes once the GPU has
   finished the work already submitted that may sample it (#2623). A texture that has left the texture cache keeps
@@ -1950,6 +1953,9 @@ The code is `src/rt/gpu_sdl3vk/tex_scale.c` and its hook in `ge_gpu.c`'s texture
   at render scales 1, 4 and 2, the budget's reclamation included: its Ace line carries `texscale` and `smart2d=on`,
   and its first cell checks that the renderer's factor and filter are the line's and that the report names them; its
   replace-only run, whose line carries neither key, sets the retired variables and checks both features stay off.
+  `gpu-mips-selftest` and the `mip-scale` coherence case compare level choice and the full VRAM hash
+  before and after scaling solid colours at 1x and 4x, including a rewrite of level 2 alone.
+  `tex-scale-selftest` compares each level with a separate scale for all four wrap settings.
   `gpu-texscale-mutant` builds a cache that binds a
   copy without its content check (state, serial and hash) and passes only when the rewrite cell fails for that
   reason.

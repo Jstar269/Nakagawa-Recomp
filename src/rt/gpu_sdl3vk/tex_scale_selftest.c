@@ -351,6 +351,22 @@ static void test_jobs(void) {
     CHECK(st.refused_full - st0.refused_full == 1u && st.scaled - st0.scaled == (uint64_t)NK_TEX_SCALE_QUEUE + 2u,
           "jobs: stats added scaled=%llu full=%llu (want %d, 1)", (unsigned long long)(st.scaled - st0.scaled),
           (unsigned long long)(st.refused_full - st0.refused_full), NK_TEX_SCALE_QUEUE + 2);
+    /* Every edge of each level must match scaling it alone, including a 1x1 tail. */
+    CHECK(!nk_tex_scale_can_submit_chain(512, 512, 5, 8), "mip side above 2048");
+    CHECK(!nk_tex_scale_can_submit_chain(8, 8, 2, 5), "mip past 1x1");
+    for (int wrap = 0; wrap < 4; wrap++) {
+        CHECK(nk_tex_scale_submit_chain(8, 3, tex, 8, 8, F, wrap & 1, wrap >> 1, 4), "mip submit");
+        nk_tex_scale_wait_idle();
+        CHECK(nk_tex_scale_take(&r), "mip result");
+        int off = 0;
+        for (int d = 8; d && r.rgba; d >>= 1) {
+            CHECK(nk_tex_scale_image(tex + off, d, d, F, wrap & 1, wrap >> 1, want) &&
+                  !memcmp(want, r.rgba + off * F * F, d * d * F * F * sizeof(*want)),
+                  "mip border: %dx%d, wrap %d", d, d, wrap);
+            off += d * d;
+        }
+        nk_tex_scale_release(&r);
+    }
     nk_tex_scale_shutdown();
     if (!s_fail) printf("tex scale selftest: PASS jobs queued=%d held, full, ordered, sync\n", queued);
 }

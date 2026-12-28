@@ -1353,7 +1353,8 @@ static GeGpuCpuProfileStats s_cpu_profile_stats;
 static int s_cpu_profile;
 static int s_cpu_profile_hook_depth;
 
-static uint32_t s_texscratch[512 * 512];
+/* A halving chain fits in 1 + 1/4 + 1/16 + ... times the largest level. */
+static uint32_t s_texscratch[512 * 512 * 4 / 3];
 static uint32_t s_pxscratch[FB_W * FB_H];
 /* One guest row at device width (each pixel repeated s_scale times), in cached memory. The
  * s_scale device rows of an upload are each copied from here. The upload ring is TRANSFER_SRC
@@ -7239,8 +7240,8 @@ static int tex_xs_factor(const TexEnt *e) {
 /* Bytes entry `e`'s copy takes: a replacement's own size, else the texture's at its factor. */
 static uint64_t tex_xs_need(const TexEnt *e) {
     if (e->xs.repl_factor) return nk_tex_scale_image_bytes(e->xs.repl.w, e->xs.repl.h, e->xs.repl.levels);
-    const uint64_t f = (uint64_t)tex_xs_factor(e);
-    return (uint64_t)e->w * (uint64_t)e->h * f * f * 4u;
+    const int f = tex_xs_factor(e);
+    return 4u * nk_tex_scale_texels(e->w * f, e->h * f, e->mip.max_level + 1u);
 }
 
 /* The copy did not fit: draw unscaled, and try again on a hit in a later present. */
@@ -7784,6 +7785,7 @@ static int tex_decode_upload(VkImage img, int w, int h, uint32_t levels, TexEnt 
     VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
     const int chain = hm && hm->hm_levels > 1u && levels == 1u;
     if (!tex_mip_chain_supported()) return tex_sheet_upload(img, levels);
+    uint32_t *px = s_texscratch;
     if (sr_perf_enabled) sr_perf_texture_cache(0);
     for (uint32_t level = 0; level < levels; level++) {
         int lw = w >> level, lh = h >> level;
@@ -7791,14 +7793,15 @@ static int tex_decode_upload(VkImage img, int w, int h, uint32_t levels, TexEnt 
         if (lh < 1) lh = 1;
         uint64_t decode_started = cpu_profile_now();
         uint64_t perf_decode_started = sr_perf_now_ns();
-        if (level == 0u) ge_decode_tex_rgba(s_texscratch);
-        else ge_decode_tex_level_rgba(level, s_texscratch);
+        if (level == 0u) ge_decode_tex_rgba(px);
+        else ge_decode_tex_level_rgba(level, px);
         if (perf_decode_started)
             sr_perf_texture_decode(perf_decode_started,
                                    level ? tex_level_source_size(level) : tex_source_size());
         cpu_profile_add(GEGPU_CPU_TEXTURE_DECODE, decode_started);
-        if (!tex_upload_level(img, &lay, level, level + 1u == levels, s_texscratch, lw, lh))
+        if (!tex_upload_level(img, &lay, level, level + 1u == levels, px, lw, lh))
             return 0;
+        px += lw * lh;
 #ifdef SR_GPU_COHERENCE_SELFTEST
         if (level == s_selftest_upload_fail_after) {
             s_selftest_upload_fail_after = UINT32_MAX;
@@ -7993,15 +7996,14 @@ static void tex_mip_targets_readback(const TexMipKey *mip, const uint32_t *level
 }
 
 /* Whether entry `e` (with `levels` mip levels) may be drawn from a scaled copy: texture
- * scaling is on, it has one level or its copy is a pack's image (which has the levels the game
- * samples), it is not a render target read back through the cache (s_tex_noscale), and no byte of
- * it lies inside a render target, whose contents stay exactly as the GE drew them. An entry whose
+ * scaling is on, it is not a render target read back through the cache (s_tex_noscale), and no byte of
+ * any level lies inside a render target, whose contents stay exactly as the GE drew them. An entry whose
  * levels do not halve is a sheet (tex_sheet_upload), which psp.frag reads by its own table: no copy
- * has one. Checked when a copy is offered and again whenever one would be bound. */
+ * has one. A softened copy has one level. Checked when a copy is offered and again whenever one would be bound. */
 static int tex_vram_meets_target(uint32_t addr, uint32_t bytes);
 
 static int tex_xs_eligible(const TexEnt *e, uint32_t levels) {
-    if (!xs_enabled() || s_tex_noscale || (levels != 1u && (!e->xs.repl_factor || e->xs.soft))) return 0;
+    if (!xs_enabled() || s_tex_noscale || (levels != 1u && e->xs.soft)) return 0;
     if (e->sheet || !tex_xs_factor(e)) return 0;
     if (tex_vram_meets_target(e->addr, e->bytes)) return 0;
     for (uint32_t l = 1; l < levels; l++)
@@ -8973,7 +8975,7 @@ static int tex_soft_match(TexEnt *e, uint64_t hash, uint32_t levels) {
     return e->xs.soft_edge;
 }
 
-/* Offer the content just decoded into s_texscratch (level 0 of entry `e`, hash `hash`) for
+/* Offer the packed levels just decoded into s_texscratch (entry `e`, hash `hash`) for
  * scaling. A full queue leaves the entry unscaled and marks it to be offered again on a later
  * hit. A copy that would not fit the budget first frees idle copies (tex_xs_reclaim); if it still
  * does not fit, the entry is drawn unscaled and offered again in a later present. */
@@ -9048,8 +9050,8 @@ static void tex_xs_offer(TexEnt *e, uint64_t hash, uint32_t levels) {
             s_cnt_soft_queued++;
         }
     } else {
-        queued = nk_tex_scale_submit(e->xs.serial, hash, s_texscratch, e->w, e->h, f,
-                                     e->xs.clamp_u, e->xs.clamp_v);
+        queued = nk_tex_scale_submit_chain(e->xs.serial, hash, s_texscratch, e->w, e->h, f,
+                                           e->xs.clamp_u, e->xs.clamp_v, levels);
     }
     if (!queued) {
         e->xs.retry = XS_RETRY_QUEUE;
@@ -9188,7 +9190,8 @@ static void tex_xs_collect(void) {
         TexEnt *e = NULL;
         for (int i = 0; i < s_tex_n && !e; i++)
             if (s_tex[i].xs.state == XS_QUEUED && s_tex[i].xs.serial == r.serial) e = &s_tex[i];
-        if (e && e->w == r.w && e->h == r.h && e->hash == r.hash) {
+        if (e && e->w == r.w && e->h == r.h && e->hash == r.hash &&
+            (e->xs.repl_factor || e->mip.max_level + 1u == (uint32_t)r.levels)) {   /* a pack's image has levels of its own */
             if (tex_xs_store(e, &r))
                 s_xs_upload_bytes += nk_tex_scale_image_bytes(r.image_w, r.image_h, r.levels);
             else
@@ -9473,7 +9476,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
 static void tex_xs_retry(TexEnt *e, uint32_t levels) {
     if (e->xs.retry == XS_RETRY_NONE ||
         !(e->xs.repl_factor ? nk_tex_scale_can_submit_image(tex_xs_need(e))
-                            : nk_tex_scale_can_submit(e->w, e->h, tex_xs_factor(e))))
+                            : nk_tex_scale_can_submit_chain(e->w, e->h, tex_xs_factor(e), levels)))
         return;
     if (e->xs.retry == XS_RETRY_BUDGET) {
         const uint64_t now = xs_now();
@@ -9482,6 +9485,8 @@ static void tex_xs_retry(TexEnt *e, uint32_t levels) {
         if (!e->xs.factor && !tex_xs_fits(tex_xs_need(e), tex_xs_idle_bytes(now))) return;
     }
     ge_decode_tex_rgba(s_texscratch);
+    for (uint32_t l = 1; l < levels; l++)
+        ge_decode_tex_level_rgba(l, s_texscratch + nk_tex_scale_texels(e->w, e->h, l));
     tex_xs_offer(e, e->hash, levels);
 }
 
@@ -9823,7 +9828,7 @@ static VkDescriptorSet tex_get(void) {
         tex_shadow_store(e);
         e->pending = 1;
         s_cnt_texup++;
-        tex_xs_note_upload(e, levels);   /* s_texscratch still holds level 0 when levels == 1 */
+        tex_xs_note_upload(e, levels);   /* s_texscratch still holds its levels, one after another */
         tex_dump_note(e, levels);
         return tex_bind_set(e, levels);
     }
@@ -9878,7 +9883,7 @@ static VkDescriptorSet tex_get(void) {
     s_cnt_texup++;
     tex_index_put(s_tex_n);
     s_tex_n++;
-    tex_xs_note_upload(e, levels);   /* s_texscratch still holds level 0 when levels == 1 */
+    tex_xs_note_upload(e, levels);   /* s_texscratch still holds its levels, one after another */
     tex_dump_note(e, levels);
     return tex_bind_set(e, levels);
 }

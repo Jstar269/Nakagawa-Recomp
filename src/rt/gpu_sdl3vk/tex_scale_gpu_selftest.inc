@@ -2503,6 +2503,27 @@ static int xst_cell_dump_mip(int f) {
         w0 != XST_W || h0 != XST_H || w1 != XST_W / 2 || h1 != XST_H / 2)
         return xst_dump_fail("a mip-mapped texture's levels are not each dumped at their own size");
     printf("gpu texscale selftest: PASS %-12s a mip-mapped texture's levels are dumped, level 1 as _1\n", "dump-mip");
+    /* Turn the dump into a 2x pack. PSP-GE-MIP-001: constant bias 1 selects level 1. */
+    uint32_t image[32 * 32];
+    char path[512], err[200];
+    for (int i = 0; i < 32 * 32; i++) image[i] = 0xFF0000FFu;
+    snprintf(path, sizeof(path), "%s/%s", dir, name0);
+    if (!synpng_write(path, 32, 32, image)) return xst_dump_fail("cannot write level 0");
+    for (int i = 0; i < 16 * 16; i++) image[i] = 0xFF00FF00u;
+    snprintf(path, sizeof(path), "%s/%s", dir, name1);
+    if (!synpng_write(path, 16, 16, image)) return xst_dump_fail("cannot write level 1");
+    NkTexRepl *saved = s_repl;
+    s_repl = nk_texrepl_open(dir, 0, err, sizeof(err));
+    xst_dump_mip_state(l1, 1);
+    s_ge->tex_lod_bias = 1.0f;
+    ge_state_note_external_write();
+    const uint64_t bound = s_cnt_repl_bound;
+    ok = s_repl && xst_draw(20, 140) && s_cnt_repl_bound > bound && xst_matches(20, 140, image);
+    xst_dump_mip_state(l1, 0);
+    nk_texrepl_close(s_repl);
+    s_repl = saved;
+    if (!ok) return xst_dump_fail("the draw did not use the pack's level 1");
+    printf("gpu texscale selftest: PASS replace-mip  level 1 from the pack\n");
     return 1;
 }
 

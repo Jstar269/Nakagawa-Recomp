@@ -136,6 +136,11 @@ int nk_tex_scale_workers(void);
  * full or memory ran out (the texture is drawn unscaled). */
 int nk_tex_scale_submit(uint64_t serial, uint64_t hash, const uint32_t *rgba, int w, int h,
                         int factor, int clamp_u, int clamp_v);
+/* Guest mip levels in order, tightly packed. The result halves the scaled dimensions. */
+size_t nk_tex_scale_texels(int w, int h, unsigned levels);
+int nk_tex_scale_submit_chain(uint64_t serial, uint64_t hash, const uint32_t *rgba, int w, int h,
+                              int factor, int clamp_u, int clamp_v, unsigned levels);
+int nk_tex_scale_can_submit_chain(int w, int h, int factor, unsigned levels);
 /* Queue a finished image: `rgba` is already (w*factor) x (h*factor) (R in the low byte). It is
  * copied and comes back from nk_tex_scale_take like a scaled result, with `serial` and `hash`; no
  * scaling and no worker are involved. Refused like nk_tex_scale_submit when the queue or the
@@ -171,7 +176,7 @@ typedef struct NkTexScaleResult {
     uint64_t serial, hash;
     int w, h, factor;      /* source size and factor */
     int image_w, image_h;  /* the pixels: w*factor x h*factor, or a submitted image's own size */
-    int levels;            /* mip levels in rgba, one after another (1 for a scale) */
+    int levels;            /* mip levels in rgba, one after another (as many as the texture's for a scale) */
     uint32_t *rgba;        /* R in the low byte; owned by the result */
 } NkTexScaleResult;
 
