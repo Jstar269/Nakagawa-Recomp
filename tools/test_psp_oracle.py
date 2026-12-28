@@ -4063,7 +4063,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
                          | {204, 206, 207, 208, 209, 213, 280}
-                         | {270, 271, 272, 273, 274, 290, 294, 1272}
+                         | {270, 271, 272, 273, 274, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293}
                          | {260, 261, 262}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292}
@@ -4107,6 +4107,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-rest"), "221")
         self.assertEqual((routes.get("at3-calls"), routes.get("audio-chan")), ("222", "223"))
         self.assertEqual(routes.get("at3-starts"), "295")
+        self.assertEqual(routes.get("ge-signal-handlers"), "296")
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
         self.assertEqual(routes.get("sas-voice"), "226")
 
@@ -14067,7 +14068,8 @@ class GeSignalProbeTests(unittest.TestCase):
                 stack.extend(node.values())
             elif isinstance(node, list):
                 stack.extend(node)
-        start = cls.probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL\n/*")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || "
+                                "PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS\n/*")
         end = cls.probe.index("#endif /* PSP_ORACLE_CASE_GE_SIGNAL */", start)
         cls.section = cls.probe[start:end]
 
@@ -14077,8 +14079,10 @@ class GeSignalProbeTests(unittest.TestCase):
         self.assertIn("#define PSP_ORACLE_CASE_GE_SIGNAL 181\n", self.probe)
         self.assertIn("#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL\n"
                       '#define PROBE_HOST0_LOG "host0:/ge_signal_log.txt"\n', self.probe)
-        self.assertIn("#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL\n"
+        self.assertIn("#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || "
+                      "PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS\n"
                       "    run_ge_signal(emulated);\n", self.probe)
+        self.assertIn('#define GSG_CASE "ge-signal"\n#define GSG_TEST_ID "PSP-GE-SIGNAL-001"\n', self.section)
         # The bounded-wait helpers (ge_wait_idle, ge_reset_queues) are built for this case.
         self.assertIn("    PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || \\\n", self.probe)
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "ge-signal").name,
@@ -14139,8 +14143,8 @@ class GeSignalProbeTests(unittest.TestCase):
                          "#define GSG_SEQ_WORDS (2u + 2u * GSG_RUNS)",
                          "#define GSG_RUN_WORDS (GSG_SEQ_WORDS + GSG_REGS + 1u)",
                          "#define GSG_END_WORDS (4u + GSG_SEQ_WORDS + 5u + GSG_REGS)",
-                         "out, 3u + GSG_REGS);", "out, 12u);",
-                         "uint32_t done = 1u + 3u * GSG_CELLS + 1u;"):
+                         "out, 3u + GSG_REGS + 2u * GSG_MORE);", "out, 12u);",
+                         "uint32_t done = 1u + (3u + GSG_MORE) * GSG_CELLS + 1u;"):
             self.assertIn(fragment, self.section)
         for part, width in parse_golden.GE_SIGNAL_PARTS:
             self.assertIn(f'"gsg-%s-{part}", cell->name);', self.section)
@@ -14166,9 +14170,9 @@ class GeSignalProbeTests(unittest.TestCase):
                          "ge_wait_idle(qid, qid >= 0 ? GE_IDLE_DEADLINE_US : 0u)"):
             self.assertIn(fragment, code)
         bodies = _c_function_bodies(code)
-        self.assertLess(bodies["gsg_cell"].index('probe_step(emulated, "ge-signal", cell->name);'),
+        self.assertLess(bodies["gsg_cell"].index("probe_step(emulated, GSG_CASE, cell->name);"),
                         bodies["gsg_cell"].index("sceGeListEnQueue("))
-        self.assertLess(bodies["gsg_cell"].index('probe_step(emulated, "ge-signal", "reset");'),
+        self.assertLess(bodies["gsg_cell"].index('probe_step(emulated, GSG_CASE, "reset");'),
                         bodies["gsg_cell"].index("ge_reset_queues(&w)"))
         # XMB context: continue and reset rest on this list's state and a bounded idle wait,
         # never on one sceGeDrawSync(1) sample (the VSH queues its own lists every frame).
@@ -14192,6 +14196,32 @@ class GeSignalProbeTests(unittest.TestCase):
                       code)
         self.assertIn("sceGeListEnQueue(list, list, cbid, jump ? &args : NULL)", code)
         self.assertIn("sceGeListUpdateStallAddr(qid, (void *)&s_gsg_list[GSG_LIST_WORDS])", code)
+
+    def test_the_second_case_keeps_the_safe_cells_and_can_be_accepted(self) -> None:
+        # ge-signal-handlers (296, PSP-GE-SIGNAL-002, #2397).
+        table = _matched(re.search(r"s_gsg_more\[GSG_CELLS\] = \{(.*?)\n\};", self.section, re.DOTALL)).group(1)
+        names = tuple(re.findall(r'\{\{"([\w-]+)", GSG_KIND_', table))
+        self.assertEqual(names, parse_golden.GE_SIGNAL_HANDLER_CELLS)
+        self.assertIn(f"#define GSG_CELLS {len(names)}u", self.section)
+        self.assertEqual(set(parse_golden.GE_SIGNAL_CELLS) - set(names), {"rjump-un", "rcall-un"})
+        self.assertNotIn("0x22u", table)
+        self.assertEqual(names[-2:], ("b00", "b04"))
+        # Every cell that changes the SDK version comes before those two and gives it back before its records.
+        flags = dict(re.findall(r'^    \{\{"([\w-]+)".*, (\w+)\},$', table, re.MULTILINE))
+        self.assertEqual([name for name in names if flags[name] == "GSG_F_OLD"],
+                         [name for name in names if name.startswith("old-")])
+        cell = _c_function_bodies(_c_code(self.section))["gsg_cell"]
+        self.assertLess(cell.index("sceKernelSetCompiledSdkVersion606(sdk)"), cell.index("emit_ge_signal("))
+        # Its reset is a word of the -end record, never a TIMEOUT status.
+        self.assertIn("emit_ge_signal(emulated, case_id, status, tail[4], end, GSG_END_WORDS);", cell)
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-signal-handlers"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-GE-SIGNAL-002", "ge-signal-handlers-done"))
+        self.assertEqual(len(spec.semantic_cases), 2 + 4 * len(names))
+        self.assertEqual((counts["gsg-setup"], counts["gsg-in-enq-act"]), (9, 16))
+        self.assertIn("#define GSG_ACT_WORDS 16u", self.section)
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-signal-handlers"),
+                                                    "ge-signal-handlers").complete)
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-signal-handlers"], 120)
 
     def test_manifest_row_is_a_captured_case(self) -> None:
         self.assertEqual(len(self.rows), 1)
@@ -24826,6 +24856,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-rest", "PSP-SAS-008", "NOT_RUN"),
             ("at3-calls", "PSP-AT3-004", "NOT_RUN"),
             ("at3-starts", "PSP-AT3-005", "NOT_RUN"),
+            ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "NOT_RUN"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "NOT_RUN"),
             ("sas-rev", "PSP-SAS-009", "MEASURED"),
             ("sas-rev-set", "PSP-SAS-010", "MEASURED"),

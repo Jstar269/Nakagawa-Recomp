@@ -1577,6 +1577,21 @@ GE_SIGNAL_CASES = tuple(case for case, _count in GE_SIGNAL_ROWS)
 _register_campaign_probe(
     "ge-signal", "PSP-GE-SIGNAL-001", GE_SIGNAL_ROWS,
 )
+# ge-signal-handlers (296, probe.c): #2397, the same three records per cell and a fourth, -act.
+GE_SIGNAL_HANDLER_CELLS = (
+    "ctl", "b01", "b02", "b03", "b01-nocb", "b02-nocb", "b03-nocb", "b02-block", "rjump-al", "rcall-al",
+    "two-b01", "two-b02", "mask-ctl", "mask-b01", "mask-b02", "in-stall", "in-enq", "in-head", "in-deq",
+    "in-cont", "in-cont-b03", "b01-e2", "b03-e0", "b03-e1", "b03-e3", "b08", "old-ctl", "old-b01", "old-b02",
+    "old-b03", "old-b01-nocb", "old-b03-e0", "old-b01-e1", "old-b01-e2", "old-b01-e3", "old-b01-e4", "b00",
+    "b04",
+)
+_register_campaign_probe(
+    "ge-signal-handlers", "PSP-GE-SIGNAL-002",
+    (("gsg-setup", 9),)
+    + tuple((f"gsg-{cell}-{part}", count) for cell in GE_SIGNAL_HANDLER_CELLS
+            for part, count in (*GE_SIGNAL_PARTS, ("act", 16)))
+    + (("gsg-teardown", 12),),
+)
 _register_campaign_probe(
     "kernel-misc", "PSP-KERNEL-MISC-001",
     {"sysclock-wide": 4, "ctrl-sampling-mode": 2, "thread-profiler": 2,

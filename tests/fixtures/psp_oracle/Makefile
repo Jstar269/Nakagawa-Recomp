@@ -167,6 +167,9 @@ CASE_ID = 78
 # offset alignment, bounded per cell (probe.c, PSP-GE-SIGNAL-001).
 else ifeq ($(CASE),ge-signal)
 CASE_ID = 181
+# 296: #2397, the cells of 181 that end, list calls inside a signal handler, SDK 2.00 programs (probe.c, run_ge_signal).
+else ifeq ($(CASE),ge-signal-handlers)
+CASE_ID = 296
 else ifeq ($(CASE),refer-status-size)
 CASE_ID = 65
 else ifeq ($(CASE),registry-readonly)
@@ -698,7 +701,7 @@ else ifeq ($(CASE),hle-module-calls-helper)
 CFLAGS += -DNK_HELPER_MODULE_CALLS=1
 endif
 # These carry an import block in their C source or in probe_hle_harness.h, which includes the SDK's pspimport.s.
-ifneq ($(filter hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-thread-time-calls-sdk6 hle-unload-armed hle-rtc-callback,$(CASE)),)
+ifneq ($(filter ge-signal-handlers hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-rtc-callback hle-thread-time-calls-sdk6 hle-unload-armed,$(CASE)),)
 CFLAGS += -Wa,-I$(shell psp-config --pspsdk-path)/include
 endif
 ifeq ($(CASE),dma-size-matrix-cell)

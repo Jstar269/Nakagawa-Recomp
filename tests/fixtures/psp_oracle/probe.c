@@ -134,6 +134,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_GE_SYNC_IDS 78
 /* GE SIGNAL handler behaviours 0x00-0x04 and RJUMP/RCALL offset alignment (PSP-GE-SIGNAL-001). */
 #define PSP_ORACLE_CASE_GE_SIGNAL 181
+/* #2397: the cells of 181 that end, what a signal handler may call, SDK 2.00 programs; see run_ge_signal. */
+#define PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS 296
 /* #1106: a late-loaded PRX that owns a semaphore-blocked waiter, an event flag and a callback. Its
    module_stop returns 0 without deleting, waking or otherwise touching them. PSPLink's modstop and
    modunld then measure what survives. Never returns from main, so the probe teardown never runs. */
@@ -365,6 +367,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/ge_sync_ids_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL
 #define PROBE_HOST0_LOG "host0:/ge_signal_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS
+#define PROBE_HOST0_LOG "host0:/ge_signal_handlers_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
 #define PROBE_HOST0_LOG "host0:/refer_status_size_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY
@@ -2970,6 +2974,7 @@ static void run_display_mask_duty(int emulated) {
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_BREAK_CONTINUE || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SYNC_IDS || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_NAN || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_VRAM_MIRROR || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_TIMING || \
@@ -10522,7 +10527,7 @@ static void run_ge_sync_ids(int emulated) {
 }
 #endif
 
-#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS
 /* What the GE driver does with a SIGNAL whose behaviour is a handler code (0x01 suspend, 0x02
  * continue, 0x03 pause), an undefined low code (0x00, 0x04), and the relative jump and call
  * forms (RJUMP 0x13, RCALL 0x14) with a word-aligned and an unaligned offset. The runtime
@@ -10559,7 +10564,21 @@ static void run_ge_sync_ids(int emulated) {
  * the VSH draws its own lists every frame. The
  * undefined behaviours come last among the handler cells and the unaligned jump cells last of
  * all. Teardown restores the four marker commands with one more list, leaves the GE idle and
- * unregisters both callback ids. */
+ * unregisters both callback ids.
+ *
+ * ge-signal-handlers (296, PSP-GE-SIGNAL-002, #2397) is the case that can be accepted: the unaligned
+ * jumps, which stalled the console, are left out, and a reset is a word of a passing record. It adds a
+ * fourth record per cell and cells for what the runtime stops at by name: other END arguments, two
+ * SIGNALs in a row, list calls inside the handler, a SIGNAL met while interrupts are suspended, a
+ * program compiled for SDK 2.00, whose driver path differs, and behaviour 0x08 (SYNC in uofw). */
+#define GSG_MORE (PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS)
+#if GSG_MORE
+#define GSG_CASE "ge-signal-handlers"
+#define GSG_TEST_ID "PSP-GE-SIGNAL-002"
+#else
+#define GSG_CASE "ge-signal"
+#define GSG_TEST_ID "PSP-GE-SIGNAL-001"
+#endif
 #define GSG_CMD_NOP 0x00u
 #define GSG_CMD_END 0x0Cu
 #define GSG_CMD_SIGNAL 0x0Eu
@@ -10592,7 +10611,7 @@ static void run_ge_sync_ids(int emulated) {
 #define GSG_SIGNAL_ARG 0x00005161u
 #define GSG_FINISH_ARG 0x0000f161u
 
-enum { GSG_KIND_CONTROL, GSG_KIND_HANDLER, GSG_KIND_RJUMP, GSG_KIND_RCALL };
+enum { GSG_KIND_CONTROL, GSG_KIND_HANDLER, GSG_KIND_RJUMP, GSG_KIND_RCALL, GSG_KIND_TWO };
 
 typedef struct {
     const char *name;        /* step and record stem             */
@@ -10604,7 +10623,9 @@ typedef struct {
     uint16_t busy_us;        /* signal handler busy time         */
 } GsgCell;
 
+#if !GSG_MORE
 #define GSG_CELLS 14u
+#define GSG_CELL_AT(i) (&s_gsg_cells[i])
 static const GsgCell s_gsg_cells[GSG_CELLS] = {
     {"ctl", GSG_KIND_CONTROL, 0x00u, 0u, 1u, 0u, 0u},
     {"b01", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u},
@@ -10621,6 +10642,91 @@ static const GsgCell s_gsg_cells[GSG_CELLS] = {
     {"rjump-un", GSG_KIND_RJUMP, 0x13u, 0u, 1u, 0x22u, 0u},
     {"rcall-un", GSG_KIND_RCALL, 0x14u, 0u, 1u, 0x22u, 0u},
 };
+#else
+/* What the signal handler calls on its first run. */
+enum { GSG_ACT_NONE, GSG_ACT_STALL, GSG_ACT_ENQUEUE, GSG_ACT_ENQUEUE_HEAD, GSG_ACT_DEQUEUE, GSG_ACT_CONTINUE };
+#define GSG_F_MASKED 1u   /* the stall is released, and 2 ms pass, with the CPU's interrupts suspended */
+#define GSG_F_OLD 2u      /* the cell runs with the compiled SDK version set to 0x02000010 */
+#define GSG_OLD_SDK 0x02000010
+#define GSG_MASKED_US 2000u
+#define GSG_SECOND_ID 0x5679u
+
+typedef struct {
+    GsgCell cell;
+    uint8_t action;
+    uint8_t flags;
+} GsgMoreCell;
+
+#define GSG_CELLS 38u
+#define GSG_CELL_AT(i) (&s_gsg_more[i].cell)
+static const GsgMoreCell s_gsg_more[GSG_CELLS] = {
+    /* 181's cells that ended without a reset */
+    {{"ctl", GSG_KIND_CONTROL, 0x00u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b01", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b02", GSG_KIND_HANDLER, 0x02u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b03", GSG_KIND_HANDLER, 0x03u, 2u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b01-nocb", GSG_KIND_HANDLER, 0x01u, 0u, 0u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b02-nocb", GSG_KIND_HANDLER, 0x02u, 0u, 0u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b03-nocb", GSG_KIND_HANDLER, 0x03u, 2u, 0u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b02-block", GSG_KIND_HANDLER, 0x02u, 0u, 1u, 0u, 5000u}, GSG_ACT_NONE, 0u},
+    {{"rjump-al", GSG_KIND_RJUMP, 0x13u, 0u, 1u, 0x20u, 0u}, GSG_ACT_NONE, 0u},
+    {{"rcall-al", GSG_KIND_RCALL, 0x14u, 0u, 1u, 0x20u, 0u}, GSG_ACT_NONE, 0u},
+    /* two SIGNALs in a row, the first handler still running when the second is met */
+    {{"two-b01", GSG_KIND_TWO, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"two-b02", GSG_KIND_TWO, 0x02u, 0u, 1u, 0u, 2000u}, GSG_ACT_NONE, 0u},
+    /* the interrupt comes due while the CPU's interrupts are suspended */
+    {{"mask-ctl", GSG_KIND_CONTROL, 0x00u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_MASKED},
+    {{"mask-b01", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_MASKED},
+    {{"mask-b02", GSG_KIND_HANDLER, 0x02u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_MASKED},
+    /* list calls inside the handler */
+    {{"in-stall", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_STALL, 0u},
+    {{"in-enq", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_ENQUEUE, 0u},
+    {{"in-head", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_ENQUEUE_HEAD, 0u},
+    {{"in-deq", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_DEQUEUE, 0u},
+    {{"in-cont", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_CONTINUE, 0u},
+    {{"in-cont-b03", GSG_KIND_HANDLER, 0x03u, 2u, 1u, 0u, 0u}, GSG_ACT_CONTINUE, 0u},
+    /* other END arguments */
+    {{"b01-e2", GSG_KIND_HANDLER, 0x01u, 2u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b03-e0", GSG_KIND_HANDLER, 0x03u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b03-e1", GSG_KIND_HANDLER, 0x03u, 1u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b03-e3", GSG_KIND_HANDLER, 0x03u, 3u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b08", GSG_KIND_HANDLER, 0x08u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    /* a program compiled for SDK 2.00: for 0x01 the END argument becomes the list's state (uofw) */
+    {{"old-ctl", GSG_KIND_CONTROL, 0x00u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01", GSG_KIND_HANDLER, 0x01u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b02", GSG_KIND_HANDLER, 0x02u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b03", GSG_KIND_HANDLER, 0x03u, 2u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01-nocb", GSG_KIND_HANDLER, 0x01u, 0u, 0u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b03-e0", GSG_KIND_HANDLER, 0x03u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01-e1", GSG_KIND_HANDLER, 0x01u, 1u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01-e2", GSG_KIND_HANDLER, 0x01u, 2u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01-e3", GSG_KIND_HANDLER, 0x01u, 3u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    {{"old-b01-e4", GSG_KIND_HANDLER, 0x01u, 4u, 1u, 0u, 0u}, GSG_ACT_NONE, GSG_F_OLD},
+    /* undefined behaviours: the GE stays busy until the reset */
+    {{"b00", GSG_KIND_HANDLER, 0x00u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+    {{"b04", GSG_KIND_HANDLER, 0x04u, 0u, 1u, 0u, 0u}, GSG_ACT_NONE, 0u},
+};
+
+/* PSPSDK has no stub for the 6.06 call, so the whole SysMemUserForUser block stands here. */
+__asm__(
+    ".include \"pspimport.s\"\n"
+    "IMPORT_START \"SysMemUserForUser\", 0x40000000\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x237DBD4F, sceKernelAllocPartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xB6D61D02, sceKernelFreePartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x9D9A5BA1, sceKernelGetBlockHeadAddr\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xA291F107, sceKernelMaxFreeMemSize\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xFC114573, sceKernelGetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x7591C7DB, sceKernelSetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x358CA1BB, sceKernelSetCompiledSdkVersion606\n"
+    ".text\n");
+extern int sceKernelSetCompiledSdkVersion606(int version);
+
+static uint32_t s_gsg_second[8] __attribute__((aligned(64)));   /* the list a handler enqueues */
+static const GsgMoreCell *s_gsg_now;
+static volatile int s_gsg_cbid = -1;
+/* The handler's call: its result, and the list and draw states right after it. */
+static volatile uint32_t s_gsg_act[3];
+#endif
 
 static uint32_t s_gsg_list[GSG_LIST_WORDS] __attribute__((aligned(64)));
 static uint32_t s_gsg_restore[8] __attribute__((aligned(64)));
@@ -10641,12 +10747,40 @@ static volatile uint32_t s_gsg_busy_us;
 
 static void emit_ge_signal(int emulated, const char *case_id, const char *status,
                            uint32_t result, const uint32_t *out, size_t count) {
-    emit_record_extended(emulated, "PSP-GE-SIGNAL-001", case_id, status, result, out, count);
+    emit_record_extended(emulated, GSG_TEST_ID, case_id, status, result, out, count);
 }
 
 static uint32_t gsg_cmd(uint32_t cmd, uint32_t payload) {
     return (cmd << 24) | (payload & 0x00ffffffu);
 }
+
+#if GSG_MORE
+static void gsg_act(void) {
+    int rc = -1;
+    switch (s_gsg_now->action) {
+    case GSG_ACT_STALL:
+        rc = sceGeListUpdateStallAddr(s_gsg_qid, (void *)&s_gsg_list[GSG_LIST_WORDS]);
+        break;
+    case GSG_ACT_ENQUEUE:
+        rc = sceGeListEnQueue((const void *)s_gsg_second, NULL, s_gsg_cbid, NULL);
+        break;
+    case GSG_ACT_ENQUEUE_HEAD:
+        rc = sceGeListEnQueueHead((const void *)s_gsg_second, NULL, s_gsg_cbid, NULL);
+        break;
+    case GSG_ACT_DEQUEUE:
+        rc = sceGeListDeQueue(s_gsg_qid);
+        break;
+    case GSG_ACT_CONTINUE:
+        rc = sceGeContinue();
+        break;
+    default:
+        break;
+    }
+    s_gsg_act[0] = (uint32_t)rc;
+    s_gsg_act[1] = (uint32_t)sceGeListSync(s_gsg_qid, 1);
+    s_gsg_act[2] = (uint32_t)sceGeDrawSync(1);
+}
+#endif
 
 /* Runs in the GE interrupt. The third argument register is recorded as the handlers receive it
  * (uofw passes the list address there for an SDK version above 0x02000010). */
@@ -10665,6 +10799,9 @@ static void gsg_note(uint32_t which, int id, void *arg, void *a2) {
     r[GSG_CALL_STATE] = (uint32_t)sceGeListSync(s_gsg_qid, 1);
     r[GSG_CALL_MARK_IN] = sceGeGetCmd((int)GSG_REG_A);
     r[GSG_CALL_T_IN] = t_in - s_gsg_t0;
+#if GSG_MORE
+    if (which == GSG_SIG) gsg_act();
+#endif
     if (which == GSG_SIG && s_gsg_busy_us != 0u) {
         /* Hold the handler for busy_us; the cap only bounds a system timer that stops. */
         for (uint32_t k = 0; k < GSG_BUSY_SPIN_CAP; k++) {
@@ -10712,6 +10849,19 @@ static void gsg_build(const GsgCell *cell, uint32_t c) {
         w[9] = gsg_cmd(GSG_CMD_END, 0u);
         return;
     }
+#if GSG_MORE
+    if (cell->kind == GSG_KIND_TWO) {
+        w[5] = gsg_cmd(GSG_CMD_SIGNAL, ((uint32_t)cell->behaviour << 16) | GSG_SIGNAL_ID);
+        w[6] = gsg_cmd(GSG_CMD_END, cell->end_arg);
+        w[7] = gsg_cmd(GSG_REG_A, GSG_MARK_B | c);
+        w[8] = gsg_cmd(GSG_CMD_SIGNAL, ((uint32_t)cell->behaviour << 16) | (GSG_SIGNAL_ID + 1u));
+        w[9] = gsg_cmd(GSG_CMD_END, cell->end_arg);
+        w[10] = gsg_cmd(GSG_REG_A, GSG_MARK_NEXT | c);
+        w[11] = gsg_cmd(GSG_CMD_FINISH, GSG_FINISH_ID);
+        w[12] = gsg_cmd(GSG_CMD_END, 0u);
+        return;
+    }
+#endif
     /* Jump family: offset high 16 bits in the SIGNAL, low 16 in the END. */
     w[5] = gsg_cmd(GSG_CMD_SIGNAL, ((uint32_t)cell->behaviour << 16) | ((uint32_t)cell->offset >> 16));
     w[6] = gsg_cmd(GSG_CMD_END, (uint32_t)cell->offset & 0xffffu);
@@ -10800,17 +10950,37 @@ static void gsg_continue(uint32_t *out) {
 #define GSG_CB_WORDS 24u
 #define GSG_RUN_WORDS (GSG_SEQ_WORDS + GSG_REGS + 1u)
 #define GSG_END_WORDS (4u + GSG_SEQ_WORDS + 5u + GSG_REGS)
+/* 296 only: -act (16): the handler's call, its result, sceGeListSync(qid, 1) and sceGeDrawSync(1) after it; the
+ *      finish handler's last id, a2 and us; the state of the list the handler enqueued; for a masked cell us at
+ *      the resume, the signal and finish counts before it and right after it, us after it; the compiled SDK
+ *      version of the cell, the result of setting it, and the version afterwards. */
+#define GSG_ACT_WORDS 16u
 static void gsg_cell(int emulated, uint32_t index, int cbid_handlers, int cbid_null) {
-    const GsgCell *cell = &s_gsg_cells[index];
+    const GsgCell *cell = GSG_CELL_AT(index);
     const uint32_t c = index + 1u;
     char case_id[48];
-    probe_step(emulated, "ge-signal", cell->name);
+    probe_step(emulated, GSG_CASE, cell->name);
     gsg_build(cell, c);
     for (uint32_t w = 0; w < 2u; w++) {
         for (uint32_t k = 0; k < GSG_CALL_WORDS; k++) s_gsg_calls[w][k] = 0u;
     }
     s_gsg_busy_us = cell->busy_us;
     s_gsg_qid = -1;
+#if GSG_MORE
+    uint32_t act[GSG_ACT_WORDS];
+    const GsgMoreCell *more = &s_gsg_more[index];
+    memset(act, 0, sizeof(act));
+    s_gsg_now = more;
+    s_gsg_cbid = cbid_handlers;
+    for (uint32_t k = 0; k < 3u; k++) s_gsg_act[k] = 0xffffffffu;
+    s_gsg_second[0] = gsg_cmd(GSG_REG_FIRST + 3u, GSG_MARK_PREV | c);
+    s_gsg_second[1] = gsg_cmd(GSG_CMD_FINISH, GSG_SECOND_ID);
+    s_gsg_second[2] = gsg_cmd(GSG_CMD_END, 0u);
+    s_gsg_second[3] = gsg_cmd(GSG_CMD_NOP, 0u);
+    const int sdk = sceKernelGetCompiledSdkVersion();
+    if ((more->flags & GSG_F_OLD) != 0u) act[14] = (uint32_t)sceKernelSetCompiledSdkVersion(GSG_OLD_SDK);
+    act[13] = (uint32_t)sceKernelGetCompiledSdkVersion();
+#endif
     sceKernelDcacheWritebackAll();
     PspGeListArgs args;
     memset(&args, 0, sizeof(args));
@@ -10825,6 +10995,25 @@ static void gsg_cell(int emulated, uint32_t index, int cbid_handlers, int cbid_n
     if (qid >= 0) {
         s_gsg_qid = qid;
         s_gsg_t0 = (uint32_t)sceKernelGetSystemTimeLow();
+#if GSG_MORE
+        if ((more->flags & GSG_F_MASKED) != 0u) {
+            const unsigned int intr = sceKernelCpuSuspendIntr();
+            stall_rc = sceGeListUpdateStallAddr(qid, (void *)&s_gsg_list[GSG_LIST_WORDS]);
+            for (uint32_t k = 0; k < GSG_BUSY_SPIN_CAP; k++) {
+                if ((uint32_t)sceKernelGetSystemTimeLow() - s_gsg_t0 >= GSG_MASKED_US) break;
+            }
+            act[8] = s_gsg_calls[GSG_SIG][GSG_CALL_COUNT];
+            act[9] = s_gsg_calls[GSG_FIN][GSG_CALL_COUNT];
+            act[7] = (uint32_t)sceKernelGetSystemTimeLow() - s_gsg_t0;
+            sceKernelCpuResumeIntr(intr);
+            act[10] = s_gsg_calls[GSG_SIG][GSG_CALL_COUNT];
+            act[11] = s_gsg_calls[GSG_FIN][GSG_CALL_COUNT];
+            act[12] = (uint32_t)sceKernelGetSystemTimeLow() - s_gsg_t0;
+        } else if (more->action == GSG_ACT_STALL) {
+            /* Only to the word after the SIGNAL's END: the handler moves the stall on. */
+            stall_rc = sceGeListUpdateStallAddr(qid, (void *)&s_gsg_list[7]);
+        } else
+#endif
         stall_rc = sceGeListUpdateStallAddr(qid, (void *)&s_gsg_list[GSG_LIST_WORDS]);
     }
 
@@ -10840,7 +11029,7 @@ static void gsg_cell(int emulated, uint32_t index, int cbid_handlers, int cbid_n
        paused (PSPSDK PspGeListState 1-4). sceGeDrawSync is recorded but not used here: in the
        XMB context the VSH queues its own lists every frame. */
     if (qid >= 0 && last1 >= 1 && last1 <= 4) {
-        probe_step(emulated, "ge-signal", "continue");
+        probe_step(emulated, GSG_CASE, "continue");
         end[0] = 1u;
         gsg_continue(&end[1]);
         (void)gsg_poll(qid, &end[4]);
@@ -10854,7 +11043,7 @@ static void gsg_cell(int emulated, uint32_t index, int cbid_handlers, int cbid_n
     const int final_list = (int)tail[0];
     const int timed_out = !w.idle || (qid >= 0 && final_list >= 1 && final_list <= 4);
     if (timed_out) {
-        probe_step(emulated, "ge-signal", "reset");
+        probe_step(emulated, GSG_CASE, "reset");
         tail[2] = 1u;
         tail[3] = (uint32_t)ge_reset_queues(&w);
     }
@@ -10875,20 +11064,38 @@ static void gsg_cell(int emulated, uint32_t index, int cbid_handlers, int cbid_n
         cb[5u + GSG_CALL_WORDS + k] = s_gsg_calls[GSG_FIN][fin[k]];
     }
     const char *status = qid < 0 ? "SKIP" : "PASS";
+#if GSG_MORE
+    if ((more->flags & GSG_F_OLD) != 0u) (void)sceKernelSetCompiledSdkVersion606(sdk);
+    act[0] = s_gsg_act[0];
+    act[1] = s_gsg_act[1];
+    act[2] = s_gsg_act[2];
+    act[3] = s_gsg_calls[GSG_FIN][GSG_CALL_LAST_ID];
+    act[4] = s_gsg_calls[GSG_FIN][GSG_CALL_LAST_A2];
+    act[5] = s_gsg_calls[GSG_FIN][GSG_CALL_LAST_T];
+    const int queued = more->action == GSG_ACT_ENQUEUE || more->action == GSG_ACT_ENQUEUE_HEAD;
+    act[6] = queued && (int)act[0] >= 0 ? (uint32_t)sceGeListSync((int)act[0], 1) : 0xffffffffu;
+    act[15] = (uint32_t)sceKernelGetCompiledSdkVersion();
+#endif
     snprintf(case_id, sizeof(case_id), "gsg-%s-cb", cell->name);
     emit_ge_signal(emulated, case_id, status, cb[5], cb, GSG_CB_WORDS);
     snprintf(case_id, sizeof(case_id), "gsg-%s-run", cell->name);
     emit_ge_signal(emulated, case_id, status, (uint32_t)draw1, run, GSG_RUN_WORDS);
     snprintf(case_id, sizeof(case_id), "gsg-%s-end", cell->name);
+#if GSG_MORE   /* the reset is the cell's measured outcome: end[20] */
+    emit_ge_signal(emulated, case_id, status, tail[4], end, GSG_END_WORDS);
+    snprintf(case_id, sizeof(case_id), "gsg-%s-act", cell->name);
+    emit_ge_signal(emulated, case_id, status, act[0], act, GSG_ACT_WORDS);
+#else
     emit_ge_signal(emulated, case_id, qid < 0 ? "SKIP" : timed_out ? "TIMEOUT" : "PASS",
                    tail[4], end, GSG_END_WORDS);
+#endif
 }
 
 static void run_ge_signal(int emulated) {
     uint32_t out[12];
     uint32_t orig[GSG_REGS];
 
-    probe_step(emulated, "ge-signal", "setup");
+    probe_step(emulated, GSG_CASE, "setup");
     gsg_read_markers(orig);
     PspGeCallbackData cb;
     memset(&cb, 0, sizeof(cb));
@@ -10908,15 +11115,20 @@ static void run_ge_signal(int emulated) {
     out[1] = (uint32_t)cbid_handlers;
     out[2] = (uint32_t)cbid_null_rc;
     for (uint32_t r = 0; r < GSG_REGS; r++) out[3u + r] = orig[r];
+    /* 296 adds the addresses of the list and of the one a handler enqueues, for the third argument. */
+#if GSG_MORE
+    out[3u + GSG_REGS] = (uint32_t)(uintptr_t)s_gsg_list;
+    out[4u + GSG_REGS] = (uint32_t)(uintptr_t)s_gsg_second;
+#endif
     emit_ge_signal(emulated, "gsg-setup", cbid_handlers >= 0 ? "PASS" : "SKIP",
-                   (uint32_t)cbid_handlers, out, 3u + GSG_REGS);
+                   (uint32_t)cbid_handlers, out, 3u + GSG_REGS + 2u * GSG_MORE);
 
     for (uint32_t i = 0; i < GSG_CELLS; i++) {
         gsg_cell(emulated, i, cbid_handlers, cbid_null);
     }
 
     /* Restore the four marker commands, leave the GE idle and unregister both ids. */
-    probe_step(emulated, "ge-signal", "teardown");
+    probe_step(emulated, GSG_CASE, "teardown");
     for (uint32_t r = 0; r < GSG_REGS; r++) {
         s_gsg_restore[r] = gsg_cmd(GSG_REG_FIRST + r, orig[r]);
     }
@@ -10950,8 +11162,8 @@ static void run_ge_signal(int emulated) {
     emit_ge_signal(emulated, "gsg-teardown", w.idle ? "PASS" : "TIMEOUT", (uint32_t)reset_rc,
                    out, 12u);
 
-    uint32_t done = 1u + 3u * GSG_CELLS + 1u;  /* the records above */
-    emit_record_extended(emulated, "PSP-GE-SIGNAL-001", "ge-signal-done", "PASS", 0, &done, 1);
+    uint32_t done = 1u + (3u + GSG_MORE) * GSG_CELLS + 1u;  /* the records above */
+    emit_record_extended(emulated, GSG_TEST_ID, GSG_CASE "-done", "PASS", 0, &done, 1);
 }
 #endif /* PSP_ORACLE_CASE_GE_SIGNAL */
 
@@ -18570,7 +18782,7 @@ int main(int argc, char *argv[]) {
     run_ge_break_continue(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SYNC_IDS
     run_ge_sync_ids(emulated);
-#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS
     run_ge_signal(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
     run_refer_status_size(emulated);
