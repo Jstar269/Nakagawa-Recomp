@@ -3568,6 +3568,7 @@ static void test_curl_cancel(const PackageCurlApi *api) {
         assert(cancel != NULL);
         client.api = api;
         client.cancel = options.cancel = cancel;
+        client.key = NULL;
         fake_curl_reset();
         g_curl.cancel = cancel;
         g_curl.cancel_at_poll = i < 2 ? 1 : 0;

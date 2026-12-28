@@ -417,7 +417,7 @@ static void test_write_times(const char *root) {
     /* Setting the time flushes the file, and a flush that fails (a full disk) drops the bytes. The
        extraction must still fail, not leave a cut-off save. */
     {
-        struct rlimit before, none;
+        struct rlimit before = {0}, none;
         void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
         NkZipStatus status;
         path_join(path, sizeof(path), root, "times-full");

@@ -21439,7 +21439,7 @@ PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, c
     PlayerStick stick;
     NkZipError zerr;
     NkZipReader *check = NULL;
-    NkZipStatus status;
+    NkZipStatus status = NK_ZIP_ERR_IO;   /* GCC at -O3 does not see that every way sets it */
     uint16_t dos_date = 0, dos_time = 0;
     size_t entries = 0u;
     uint64_t bytes = 0u;
