@@ -2259,45 +2259,53 @@ def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[s
 
 #: An import statement at the start of a line, for text that is not valid Python on its own:
 #: ``import a.b as c, d`` or ``from .a import b, c`` (a parenthesised name list may span lines).
-_IMPORT_STATEMENT = re.compile(
-    r"(?:^|[;:])[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
+_IMPORT_LIST = re.compile(r"import\b[ \t]*(\((?:[^()#]|#[^\n]*)*\)|(?:[^\n#;\\]|\\\n)+)")
+_IMPORT_SOURCE = re.compile(r"from(?:(?:[ \t]|\\\n)+|(?=\.))(\.*[\w.]*)(?:[ \t]|\\\n)*\Z")
+_IMPORTED_NAME = re.compile(r"\s*([\w.]+|\*)")
 
 
-def _imported_names(text: str, strings: bool = True) -> list[tuple[str, list[str]]]:
+def _imported_names(text: str) -> list[tuple[str, list[str]]]:
     """``(module, names)`` for each import in *text*: ``("", ["a.b", "d"])`` for ``import a.b as c, d``
-    and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Python's parser finds them, with *strings*
-    also in the strings, because a test can hand code to another Python; text that it refuses is
-    searched line by line."""
-
-    def names(listing: str) -> list[str]:
-        cleaned = re.sub(r"#[^\n]*", " ", listing).replace("(", " ").replace(")", " ").replace("\\", " ")
-        return [item.split()[0] for item in cleaned.split(",") if item.split()]
-
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # an odd escape in a string of code
-            tree = ast.parse(text)
-    except (SyntaxError, ValueError):
-        listed = [(match[1], names(match[2])) if match[3] is None else ("", names(match[3]))
-                  for match in _IMPORT_STATEMENT.finditer(text)]
-        return [entry for entry in listed if entry[1]]
+    and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Every ``import`` counts, one in a string or
+    a comment too, because a test can hand code to another Python: this quick search finds too much
+    rather than too little, and ``_real_imports`` tells the statements apart."""
     found: list[tuple[str, list[str]]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            found.append(("", [alias.name for alias in node.names]))
-        elif isinstance(node, ast.ImportFrom):
-            found.append(("." * node.level + (node.module or ""), [alias.name for alias in node.names]))
-        elif strings and isinstance(node, ast.Constant) and isinstance(node.value, str) and "import" in node.value:
-            found.extend(_imported_names(node.value))
+    at = text.find("import")
+    while at >= 0:
+        listing = _IMPORT_LIST.match(text, at)
+        if listing is not None:
+            names = [name[1] for item in re.sub(r"#[^\n]*|\\\n", " ", listing[1]).strip(" \t()").split(",")
+                     if (name := _IMPORTED_NAME.match(item)) is not None]
+            source = _IMPORT_SOURCE.search(text, max(0, at - 200), at)
+            if names:
+                found.append((source[1] if source is not None else "", names))
+        at = text.find("import", at + 6)
     return found
 
 
+@lru_cache(maxsize=4096)
+def _real_imports(text: str) -> tuple[tuple[str, tuple[str, ...]], ...] | None:
+    """What ``_imported_names`` gives for the import statements alone, found by Python's parser, or
+    None for text that it refuses."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # an odd escape in a string
+            tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    return tuple(
+        ("", tuple(alias.name for alias in node.names)) if isinstance(node, ast.Import)
+        else ("." * node.level + (node.module or ""), tuple(alias.name for alias in node.names))
+        for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)))
+
+
 def _import_targets(tools_dir: Path, module_path: Path, text: str,
-                    deleted: frozenset[str] = frozenset(), strings: bool = True) -> set[str]:
+                    deleted: frozenset[str] = frozenset(), statements: bool = False) -> set[str]:
     """The ``tools/`` Python files *module_path* imports, as strings: ``import x``, ``import pkg.mod``,
     ``from x import y``, ``from pkg import mod`` (a submodule), ``from tools import x`` and the
     relative imports of a package module.  A name that is neither a file under *tools_dir* nor in
-    *deleted* (the files a change removed) is left out.  *strings*: see ``_imported_names``."""
+    *deleted* (the files a change removed) is left out.  With *statements* an import in a string or a
+    comment does not count."""
 
     def candidates(parts: list[str], base: Path) -> list[Path]:
         if parts and parts[0] == "tools" and base == tools_dir:
@@ -2308,7 +2316,8 @@ def _import_targets(tools_dir: Path, module_path: Path, text: str,
         return [stem.with_name(stem.name + ".py"), stem / "__init__.py"]
 
     found: set[Path] = set()
-    for source, listed in _imported_names(text, strings):
+    real = _real_imports(text) if statements else None
+    for source, listed in _imported_names(text) if real is None else real:
         if not source:
             for name in listed:
                 found.update(candidates(name.split("."), tools_dir))
@@ -2680,10 +2689,11 @@ def _tool_users(path: str, root: Path) -> set[str]:
     for module_name, module_path, text in _test_module_texts(root):
         if word not in text:
             continue
-        if target in _import_targets(root / "tools", module_path, text, deleted, strings=False) or (
-                module_name not in _TOOL_NAME_ONLY and runs.search(text)):
+        named = target in _import_targets(root / "tools", module_path, text, deleted)
+        if (module_name not in _TOOL_NAME_ONLY and runs.search(text)) or (
+                named and target in _import_targets(root / "tools", module_path, text, deleted, statements=True)):
             users.add(module_name)
-        elif target in _import_targets(root / "tools", module_path, text, deleted):
+        elif named:
             quoted.add(module_name)
     return quoted | (users or {
         module for module, helpers in _imported_helpers(root, deleted).items() if target in helpers})

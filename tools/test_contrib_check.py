@@ -735,15 +735,26 @@ class TestImportedHelperSelection(unittest.TestCase):
                         'HINT = "Usage: from tools import ("\nfrom tools import test_shared\n\n'
                         'class Variant(test_shared.TestShared):\n    pass\n'):
             with self.subTest(written=written):
-                found = contrib_check._imported_names(written)
-                self.assertEqual([names for module, names in found if module == "tools"],
-                                 [["other", "test_shared"] if "other" in written else ["test_shared"]])
+                wanted = ["other", "test_shared"] if "other" in written else ["test_shared"]
+                self.assertIn(("tools", wanted), contrib_check._imported_names(written))
+                real = contrib_check._real_imports(written)
+                assert real is not None
+                self.assertEqual([names for module, names in real if module == "tools"], [tuple(wanted)])
         # Code that a test hands to another Python counts too.
         for written in ("CODE = \"import sys; sys.path.insert(0, 'tools'); import maker; print(maker.answer)\"\n",
                         'CODE = """\nimport sys\nimport maker\n"""\n',
+                        "CODE = 'import sys\\nimport maker\\nprint(maker.answer)'\n",
                         'CODE = dedent("""\n    from tools import maker\n    print({value} {value})\n    """)\n'):
             with self.subTest(written=written):
                 self.assertIn("maker", [name for _, names in contrib_check._imported_names(written) for name in names])
+                self.assertNotIn("maker", str(contrib_check._real_imports(written)))
+        self.assertIsNone(contrib_check._real_imports("not Python: import maker\n"))
+        # The quick search never misses a statement that the parser finds.
+        for module in sorted((ROOT / "tools").glob("*.py"))[::9]:
+            text = module.read_text(encoding="utf-8")
+            quick = {(source, name) for source, names in contrib_check._imported_names(text) for name in names}
+            self.assertEqual([(source, name) for source, names in contrib_check._real_imports(text) or ()
+                              for name in names if (source, name) not in quick], [], module.name)
         reader = ROOT / "tools" / "test_app_identity.py"
         self.assertIn(str(ROOT / "tools" / "build_installer.py"), contrib_check._import_targets(
             ROOT / "tools", reader, reader.read_text(encoding="utf-8")))
