@@ -120,17 +120,17 @@ message and code, and puts both in the developer log.
 | `PSAR_FONT_CACHE_CONFLICT` | decrypt, player | A slot of the existing cache contains different bytes. Check existing imports before retrying. |
 | `PSAR_FONT_CACHE_DAMAGED` | decrypt, player | The existing cache is damaged: its list is malformed, a listed font is missing or does not match the list, or a font's name in the cache is a folder, a link or a file of an impossible size. Nothing was changed. Remove the imported fonts, then retry. |
 | `PSAR_FONT_CACHE_UNREADABLE` | decrypt, player | A file of the existing cache is there but could not be read. Nothing was changed; try again. |
-| `PSAR_FONT_DECODE` | decrypt, player | An encrypted block failed authentication, uses an unsupported recipe or the font stream is invalid. |
+| `PSAR_FONT_DECODE` | decrypt, player | An encrypted block failed authentication, uses an unsupported recipe or the font stream is invalid. For a file list that needs another key, the message gives its tag. |
 | `PSAR_FONT_FIRMWARE_CONFLICT` | decrypt, player | A prior firmware folder at this version does not have matching copies of the requested fonts. |
 | `PSAR_FONT_FORMAT` | decrypt, player | A disc directory record, PBP, archive, record or declared size is malformed, truncated or outside the supported bounds. |
-| `PSAR_FONT_LAYOUT` | decrypt, player | The updater does not give direct paths. The reader will not try other payloads as file lists. |
+| `PSAR_FONT_LAYOUT` | decrypt, player | The updater gives neither direct paths nor a file list ahead of its numbered files. The reader will not try other payloads as file lists. |
 | `PSAR_FONT_MEMORY` | decrypt, player | The reader could not allocate space for a bounded record. |
-| `PSAR_FONT_NAME` | decrypt, player | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly. |
+| `PSAR_FONT_NAME` | decrypt, player | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly, or a font or its number comes twice in one group. |
 | `PSAR_FONT_NONE` | decrypt, player | No named font passed both the PGF and script checks. |
 | `PSAR_FONT_NO_UPDATER` | decrypt, player | The disc lookup found no updater file at the required path. |
 | `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened, or a read of it failed part way. |
 | `PSAR_FONT_RECOVERY_REQUIRED` | decrypt, player | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
-| `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. The import reads updaters up to version 3.52; try a disc with version 3.52 or older. |
+| `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. The import reads updaters up to version 6.61; try a disc with version 6.61 or older. |
 | `PSAR_FONT_WRITE_FAILED` | decrypt, player | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |
 | `PSONE_CLASSIC_UNSUPPORTED` | decrypt, disc, player | The package is a PSOne Classic, a PlayStation game for the PSP's emulator, which Nakagawa does not support yet. |
 | `RESOURCE_LIMIT` | decrypt, player | The file on the disc is empty or over the decryption size limit, or memory for it could not be allocated. |

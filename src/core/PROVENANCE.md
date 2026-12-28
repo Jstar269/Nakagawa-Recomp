@@ -20,23 +20,30 @@ Derived work below uses the `derived-translated` classification
 
 The following sources refer to PPSSPP revision `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`.
 The updater reader and both adapted tables are `derived-translated`, conveyed under GPL-3.0-or-later.
-Codex wrote the C implementation and its project-specific interface, staging and tests.
+Codex wrote the C implementation and its project-specific interface, staging and tests. Claude Code added the
+file lists of newer updaters ([#5341](https://github.com/Jstar269/nakagawa-recomp/issues/5341)); for them the sources are
+PPSSPP `v2.0` (`30ac244e064748164c2ea4a135a597761aa1ab63`), where the first and third file below are unchanged.
 
 - `nk_psp_psar_fonts.c` is derived-translated from the archive descriptions in `docs/PsarFileFormat.md`,
   `Core/ELF/PBPReader.h` and `Core/Util/PSARUnpack.cpp` (PPSSPP Project, GPL-2.0-or-later).
   `nk_psp_psar_fonts.h` is the project's own interface.
-  The reader uses bounded unbuffered reads, refuses indirect names and never reads past a record for
-  decryption. Only the 18 named fonts go through zlib and the project's PGF and slot checks.
-- `nk_psp_builtin_keys.c` and `.h` expose two isolated arrays via accessors. `psar_updater_key` serializes
+  The reader uses bounded unbuffered reads and never reads past a record for decryption. A file number counts only
+  when a file list the reader opened gives it to one of the 18 fonts. It opens the lists of the common group and the
+  first PSP model, by their fixed names, and unlike PPSSPP never tries a payload to see whether it is a list. Only the
+  lists and the 18 named fonts go through zlib, and the fonts through the project's PGF and slot checks. Its DES is
+  written from FIPS 46-3 and checked against OpenSSL; the constants are the standard's.
+- `nk_psp_builtin_keys.c` and `.h` expose three isolated arrays via accessors. `psar_updater_key` serializes
   the raw words of `g_keyUPDATER_PSAR` from `Core/ELF/PrxDecrypter.cpp` (PPSSPP Project, GPL-2.0-or-later)
   in little-endian order. The reader expands this block recipe using the existing KIRK row 0x51.
   `psar_demangle_key` is the outer AES-CBC header key from row 0x55 of `ext/libkirk/kirk_engine.c`
   (KIRK-ENGINE by Draan and contributors, GPL-3.0-or-later), selected by `Core/Util/PSARUnpack.cpp`.
-  Neither array is in the game recipes, key-file schema or flat KeyStore values.
+  `psar_list_keys` serializes the first five sets of `kTableKeys` from `Core/Util/PSARUnpack.cpp` (PPSSPP Project,
+  GPL-2.0-or-later): each DES key big-endian, high word first, then its initial vector. No version selects the sixth
+  set, so it was left out. None of these arrays is in the game recipes, key-file schema or flat KeyStore values.
 - `nk_psp_prx.c` and `.h` expose the existing authenticated type 0/1 operation for one bounded block.
   `nk_psp_container.c` and `.h` expose only the fixed disc updater's extent to this reader.
-  The game route still refuses updater paths, tags and forms. No version-1 recipe, name-list tables,
-  console values or firmware bytes were added.
+  The game route still refuses updater paths, tags and forms. No version-1 recipe, console values or firmware
+  bytes were added. The lists use the block recipe above; the code has no recipe for a list with another tag.
 
 ## Built-in key tables (`LOCAL DELTA`)
 
