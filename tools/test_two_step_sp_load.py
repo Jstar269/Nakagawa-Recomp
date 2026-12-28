@@ -1459,6 +1459,116 @@ class ChainTests(_ShapeRuns):
                         del found["r29"], want["r29"]
                     self.assertEqual(found, want)
 
+    def test_each_part_of_a_chain_decides_a_shape(self) -> None:
+        """Each mutant breaks one part, and a shape then ends at another $sp than its own, the one the
+        broken part gives. "way" names the bodies left to the interpreter, and a build with the
+        stack census or one that splits bodies at every entry. "thread" is a run in which another
+        guest thread runs at every yield."""
+        hand, tail = "{emit_hand_on(ctx.chain, target)}", "{emit_tail_transfer("
+        known = "G(target), ADDRESS_SPACE.symbol(target, resume_owners), resumable or "
+        saved = "_CALL_SAVED_MARKS = _ELSEWHERE | sum(1 << reg for reg in _CALL_SAVED_GPRS)"
+        held, copied = "a load held across a call", "a copy of the other stack's $sp that the next body moves"
+        cut, one_way = "below, for good, cut at [1]", "below, back on one of two ways"
+        mutants = (
+            # What the build finds.
+            ("no chain is found", "", "codegen.py", "    if not moves:\n        return {}\n",
+             "    return {}\n", cut, 0, 0),
+            ("a copy of a loaded word is none", "", "codegen.py", "            elif held or w >> 26 == 0x23:\n",
+             "            elif held and source == 29 or w >> 26 == 0x23:\n",
+             "a loaded word that the body between copies", 0, 0),
+            ("a copy of the other stack's $sp is no loaded word", "", "codegen.py",
+             "held = marks & (_AWAY | _ELSEWHERE if source == 29 else 1 << source)",
+             "held = marks & (0 if source == 29 else 1 << source)", copied, 0, 0),
+            ("a `lw sp` leads to no other stack", "", "codegen.py",
+             "            if _sets_sp(w) and not _moves_into_sp(w):\n                marks |= _ELSEWHERE\n"
+             "            elif", "            if", copied, 0, 0),
+            ("a call changes every register", "", "codegen.py", saved,
+             "_CALL_SAVED_MARKS = _ELSEWHERE | _AWAY", held, 0, 0),
+            ("a call brings the chain back", "", "codegen.py", saved,
+             "_CALL_SAVED_MARKS = sum(1 << reg for reg in _CALL_SAVED_GPRS if reg != 29)",
+             "below and back by a register, cut at [2, 3]", 0, -0x20),
+            ("no entry is told that the chain is away", "", "codegen.py",
+             "~(0 if entry in judged else _AWAY)", "~_AWAY", one_way, 1, _BELOW - 0x20),
+            ("only the body that comes back is told", "", "codegen.py",
+             "pending += [at for at in leading_to(addr) if marks.get(at, 0) & _AWAY",
+             "pending += [at for at in leading_to(addr) if addr not in entries and marks.get(at, 0) & _AWAY",
+             "below, back past a frame there", 0, -0x20),
+            ("a delay slot runs on to the word after it", "", "codegen.py",
+             "            if slot:\n                yield addr - 4\n            if not slot or", "            if",
+             "a load and a move in delay slots", 0, 0),
+            ("a branch leads to no other body", "split", "codegen.py",
+             "        transfers.setdefault(target, []).extend(source for source, _kind in sources)\n",
+             "        pass\n", "a branch to the move", 0, 0),
+            # Each transfer hands on, to a body and to an address that has none.
+            ("a j hands nothing on", "", "codegen.py", f"{hand}{tail}{known}addr", f"{tail}{known}addr",
+             cut, 0, 0),
+            ("a j to an address hands nothing on", "L1", "codegen.py",
+             f"{hand}{tail}'_t', None, resumable or addr", f"{tail}'_t', None, resumable or addr", cut, 0, 0),
+            ("a branch hands nothing on", "split", "codegen.py",
+             "tail = emit_hand_on(ctx.chain, target) + emit_tail_transfer(", "tail = emit_tail_transfer(",
+             "a branch to the move", 0, 0),
+            ("a branch to an address hands nothing on", "split, X", "codegen.py",
+             f"      if (_c) {{{{ {{{{ s->pc = {{G(target)}}; {hand}",
+             "      if (_c) {{ {{ s->pc = {G(target)}; ", "a branch to the move", 0, 0),
+            ("a likely branch to an address hands nothing on", "split, X", "codegen.py",
+             f"{{_delay_inline}} {{{{ s->pc = {{G(target)}}; {hand}",
+             "{_delay_inline} {{ s->pc = {G(target)}; ", "a likely branch with the load in its slot", 0, 0),
+            ("running on hands nothing on", "", "codegen.py", f"{hand}{tail}{known}guest",
+             f"{tail}{known}guest", held, 0, 0),
+            ("running on to an address hands nothing on", "X", "codegen.py",
+             f'{hand}"\n                f"', '"\n                f"', held, 0, 0),
+            ("running on leads to no other body", "", "codegen.py",
+             "targets.union(edges.continuations.values())", "targets", held, 0, 0),
+            # What a body of a chain hands on, and what it starts from.
+            ("no register is handed on", "", "codegen.py", "f'_sp_loaded & 0x{mask:x}u' if mask else '0u'",
+             "'0u'", cut, 0, 0),
+            ("nobody hears where the frame was left", "", "codegen.py", "}, _sp_left, _sp_frame); \"",
+             "}, 0u, _sp_frame); \"", "below, back past a frame there", 0, -0x20),
+            ("a piece hands on its own entry $sp as the frame's", "", "codegen.py",
+             "}, _sp_left, _sp_frame); \"", "}, _sp_left, _sp_entry); \"",
+             "below, back past a frame there", 0, -0x20),
+            ("a body takes what is handed on after its yield", "thread", "codegen.py",
+             "    if chain is not None:   # before the yield",
+             '    if chain is not None: out.append(f"    SR_YIELD(s, {G(start)});")\n'
+             "    if chain is not None:   # before the yield", cut, 0, 0),
+            ("the walk decides for a body of a chain, census", "census", "codegen.py",
+             "bool(notes.mixed) or chain is not None\n", "bool(notes.mixed)\n",
+             "below, back and there again", 0, -0x20),
+            ("a body of a chain starts in the frame", "", "codegen.py",
+             "**({_STAYED: 0, _HOME: 0} if exact else {})} if chain is None else {}\n",
+             "**({_STAYED: 0, _HOME: 0} if exact else {})}\n", cut, 0, 0),
+            ("no register is entered with a loaded word", "", "codegen.py",
+             "for reg in notes.sources - (chain.taken if chain else frozenset())", "for reg in notes.sources",
+             cut, 0, 0),
+            ("a copy of $sp taken away from the frame is no loaded word", "", "codegen.py",
+             "    if (notes.again or notes.chain is not None) and addr in notes.copies:\n",
+             "    if notes.again and addr in notes.copies:\n", "below, back and there again by a copy", 0, 0),
+            ("only the walk's own bodies keep marks", "", "codegen.py",
+             "return bool(self.mixed or self.chain is not None and self.sources)", "return bool(self.mixed)",
+             cut, 0, 0),
+            ("a body keeps no mark that only a later one needs", "", "codegen.py",
+             "        sources |= chain.handed_registers\n", "        pass\n", cut, 0, 0),
+            ("a body that writes no $sp owes its entry $sp", "", "codegen.py",
+             "    if not (explicit_sp_write or chain is not None\n", "    if not (explicit_sp_write\n", cut, 0, 0),
+        )
+
+        def run(mutant: tuple[str, str, str, str, str, str, int, int]) -> tuple[int, int]:
+            _name, way, source, old, new, shape, a0, _wrong = mutant
+            words = way.split(", ") if way else []
+            builds = {"census": "--stack-census", "split": "--region-split-threshold=0"}
+            return self._ends(self.shapes[shape], tuple(builds[word] for word in words if word in builds),
+                              a0=a0, mode=("other-thread",) if "thread" in words else (),
+                              interpreted=tuple(word for word in words if word not in (*builds, "thread")),
+                              mutate={source: (old, new)})
+
+        with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+            found = list(pool.map(run, mutants))
+        for (name, way, _source, _old, _new, shape, a0, wrong), ends in zip(mutants, found, strict=True):
+            with self.subTest(name, way=way, shape=shape):
+                v0, moved = self.shapes[shape].ends[a0]
+                self.assertNotEqual(moved, wrong)
+                self.assertEqual(ends, (v0, wrong), "MUTANT_SURVIVED" if ends == (v0, moved) else "")
+
     def test_a_body_in_a_chain_walks_a_frame_of_its_own(self) -> None:
         # W and X lead to the same code at R, which is no entry, and entries that share code share
         # one walk of its frame. X alone is entered with a loaded word, and W is walked first. The
@@ -1567,10 +1677,11 @@ class ChainTests(_ShapeRuns):
             self.assertTrue(all("sr_tail_hand_on(" in bodies[entry] or "sr_tail_take(" in bodies[entry]
                                 for entry in chain))
 
-    def _ends(self, shape: Shape, extra: tuple[str, ...] = (), *, interpreted: tuple[str, ...] = (),
+    def _ends(self, shape: Shape, extra: tuple[str, ...] = (), *, a0: int = 0,
+              interpreted: tuple[str, ...] = (), mode: tuple[str, ...] = (),
               mutate: dict[str, tuple[str, str]] | None = None) -> tuple[int, int]:
-        """What F gives with a0 = 0 in an image of ``shape`` alone: v0, and how far $sp ends above
-        the caller's. ``interpreted`` names the bodies left to the interpreter."""
+        """What F gives in an image of ``shape`` alone: v0, and how far $sp ends above the caller's.
+        ``interpreted`` names the bodies left to the interpreter, and ``mode`` is the probe's."""
         words, functions, _firsts, others = _image_of({"": shape})
         at = dict(zip(("F", *shape.entries), (*functions, *others[1:]), strict=True))
         with scratch_dir.TemporaryDirectory(prefix="chain_") as tmp:
@@ -1578,7 +1689,7 @@ class ChainTests(_ShapeRuns):
                 *extra, *(f"--omit-aot=0x{at[name]:08x}" for name in interpreted)))
             if exe is None:
                 self.fail(f"BUILD_FAILED\n{output}")
-            rc, output, fields = boundary._run_depth_probe(exe, 0)
+            rc, output, fields = boundary._run_depth_probe(exe, a0, *mode)
             self.assertEqual(rc, 0, output)
         return fields["r2"], fields["r3"] - _PROBE_SP
 

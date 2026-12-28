@@ -931,7 +931,7 @@ in its destination register before the delay slot can read it. Where only some w
 loaded the word, generated code keeps a mark of the loaded registers while the body runs, as the
 interpreter does, and the move is a load only when the way taken loaded it (#5961).
 
-**A chain of bodies.** Loading another stack's pointer, moving it into `$sp` and coming back may each
+**A chain of bodies (#5961).** Loading another stack's pointer, moving it into `$sp` and coming back may each
 lie in a body of its own: `lw a1, ...; j X`, then `move sp, a1; jal G; j Y` at X, and `move sp, s0` at
 Y. The bodies that a chain of TAIL transfers joins therefore judge `$sp` as one body would. A
 transfer hands on what the body knows of its `$sp` (`sr_tail_hand_on`): which registers hold a loaded
