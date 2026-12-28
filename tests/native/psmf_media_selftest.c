@@ -5378,6 +5378,29 @@ static void test_movie_provenance_mpeg_csc(void) {
           "movie-csc: the 8888 picture is noted at the destination with the context's handle");
     const char *words = ace_captions_words(sr_movie_frame_caption(MC_DEST, 128u, 3u));
     CHECK(words && !strcmp(words, "First"), "movie-csc: the buffered picture keeps its own cue");
+    /* In strips only the first conversion's header still names the planes the decoder wrote (#3401). */
+    uint32_t cue_planes[8];
+    for (uint32_t i = 0; i < 8u; i++) cue_planes[i] = MEM_R32(MC_YCBCR + 16u + 4u * i);
+    MEM_W32(MC_RANGE + 12u, 16u);
+    for (uint32_t row = 0; row < height; row += 16u) {
+        for (uint32_t i = 0; i < 8u; i++)
+            MEM_W32(MC_YCBCR + 16u + 4u * i, cue_planes[i] + row * (i < 4u ? 8u : 4u));
+        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + row * 512u) == 0,
+              "movie-csc: a strip with a cue converts");
+    }
+    for (uint32_t i = 0; i < 8u; i++) MEM_W32(MC_YCBCR + 16u + 4u * i, cue_planes[i]);
+    MEM_W32(MC_RANGE + 12u, height);
+    words = ace_captions_words(sr_movie_frame_caption(MC_DEST, 128u, 3u));
+    CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height && words &&
+              !strcmp(words, "First"), "movie-csc: a picture in strips keeps its first strip's cue");
+    /* A strip that names another cue: the picture has none, whatever the strips after it name. */
+    for (uint32_t i = 0; i < 3u; i++) {
+        const SrMovieRows rows = { MC_YCBCR + i * 128u, MC_YCBCR + (i + 1u) * 128u, height };
+        sr_movie_note_strip(MC_DESC, MC_DEST + i * 16u * 512u, 128u, 3u, width, 16u, &rows,
+                            pic.caption + (i == 1u));
+        CHECK(sr_movie_frame_caption(MC_DEST, 128u, 3u) == (i ? 0u : pic.caption),
+              "movie-csc: strips of two cues show none");
+    }
     (void)ace_captions_load(NULL, 0u, NULL, 0u);
     MEM_W32(MC_DEST + (10u * 128u + 20u) * 4u, MEM_R32(MC_DEST + (10u * 128u + 20u) * 4u) ^ 1u);
     CHECK(!sr_movie_find_pixel(MC_DEST, 128u, 3u, NULL, NULL, NULL),

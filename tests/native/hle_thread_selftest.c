@@ -11691,6 +11691,30 @@ static void test_ms0_open_results_and_stat(void) {
                !memcmp(SR_HOST_LINEAR(NAMES_DATA), SR_HOST_LINEAR(NAMES_STAT), 0x40u),
            "#5622 after . and .. the file has the same dates and permissions as its stat");
     (void)names_fd_call(NAMES_DCLOSE, dir, 0u, 0u);
+    /* A slash at the end and a relative name give the same two folders (#5619). App's date is its own. */
+    MEM_W32(NAMES_STAT + 0x30u, 5u << 16 | 2014u);
+    expect(names_call(NAMES_CHSTAT, "ms0:/App", NAMES_STAT, 0x20u) == 0u, "#5622 a folder takes a date");
+    static const struct { const char *from, *path; } listed[] = {
+        {"ms0:/", "ms0:/App"}, {"ms0:/", "ms0:/App/"}, {"ms0:/", "App/"}, {"ms0:/App", "."}, {"ms0:/App", "../App/"},
+    };
+    for (size_t i = 0; i < sizeof(listed) / sizeof(listed[0]); i++) {
+        expect(names_call(NAMES_CHDIR, listed[i].from, 0u, 0u) == 0u, "#5622 the listing's start folder");
+        dir = names_call(NAMES_DOPEN, listed[i].path, 0u, 0u);
+        expect(names_fd_call(DREAD, dir, NAMES_DATA, 0u) == 1u && MEM_R32(NAMES_DATA + 0x58u) == 0x2eu &&
+                   MEM_R16(NAMES_DATA + 0x30u) == 2014u &&
+                   names_fd_call(DREAD, dir, NAMES_DATA, 0u) == 1u && MEM_R32(NAMES_DATA + 0x58u) == 0x2e2eu &&
+                   MEM_R16(NAMES_DATA + 0x30u) != 2014u, "#5622 . is the folder and .. its parent");
+        (void)names_fd_call(NAMES_DCLOSE, dir, 0u, 0u);
+    }
+    static const char *const roots[] = {"ms0:", "ms0:/", "ms0:/App/..", "ms0:/App/../"};
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        dir = names_call(NAMES_DOPEN, roots[i], 0u, 0u);
+        expect(names_fd_call(DREAD, dir, NAMES_DATA, 0u) == 1u && MEM_R8(NAMES_DATA + 0x58u) != '.',
+               "#5622 every name of the root lists no dot entries");
+        (void)names_fd_call(NAMES_DCLOSE, dir, 0u, 0u);
+    }
+    (void)names_call(NAMES_CHDIR, "ms0:/", 0u, 0u);
+    expect(names_stat(file) == 0u, "#5622 the file's stat again");
     const uint32_t wr = names_call(NAMES_OPEN, file, 2u, 0u);
     if (wr < 64u) (void)names_fd_call(NAMES_CLOSE, wr, 0u, 0u);
     expect(wr == 0x8001000du &&
@@ -42455,10 +42479,12 @@ static void folder_test_parents(const char *root, const char *outside, const cha
         fprintf(stderr, "SKIP: #5619 this host makes no folder link\n");
     }
     expect(names_call(NAMES_MKDIR, "ms0:/NO/../TMP", 0777u, 0u) == 0u &&
-               names_rename("ms0:/NO/../FILE", "ms0:/TMP/NO/../NEW") == 0u &&
-               names_read_is("ms0:/TMP/NEW", "inside"), "#5619 mkdir and both rename paths resolve ..");
+               names_write("ms0:/TMP/OLD", "moved") &&
+               names_rename("ms0:/NO/../TMP/OLD", "ms0:/PSP_GAME/NO/../NEW") == 0u &&
+               names_read_is("ms0:/TMP/NEW", "moved") && names_stat("ms0:/PSP_GAME/NEW") == 0x80010002u,
+           "#5619 mkdir and both rename paths resolve .., and the file stays in its folder (#5620)");
 #ifndef _WIN32
-    expect(names_rename("ms0:/TMP", "NO/../MOVED") == 0u && names_read_is("ms0:/MOVED/NEW", "inside") &&
+    expect(names_rename("ms0:/TMP", "NO/../MOVED") == 0u && names_read_is("ms0:/MOVED/NEW", "moved") &&
                names_rename("ms0:/MOVED", "TMP") == 0u, "#5619 a relative folder rename resolves ..");
 #endif
     MEM_W32(NAMES_STAT, 0x2000u | 0777u);
@@ -42466,6 +42492,7 @@ static void folder_test_parents(const char *root, const char *outside, const cha
                names_call(NAMES_REMOVE, "ms0:/NO/../TMP/NEW", 0u, 0u) == 0u &&
                names_call(NAMES_RMDIR, "ms0:/NO/../TMP", 0u, 0u) == 0u,
            "#5619 chstat, remove and rmdir resolve ..");
+    expect(names_call(NAMES_REMOVE, "ms0:/FILE", 0u, 0u) == 0u, "#5619 the file at the top is still there to remove");
     nk_remove_utf8(disc);
     nk_remove_utf8(guard);
     snprintf(dir, sizeof(dir), "%s/PSP_GAME", memstick);

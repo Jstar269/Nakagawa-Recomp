@@ -5577,7 +5577,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_current_font_picker_error_is_reported(self) -> None:
         run = self.run_player("psp-fonts", (*self.CHOOSE_FONTS, "PICK_FAIL=No portal",
                                             "WAIT_LAID_OUT=60000"))
-        self.assertIn("The font picker could not open: No portal", str(run["stderr"]))
+        self.assertIn("FONT_PICKER_FAILED: the file picker could not open: No portal", str(run["stderr"]))
         self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
 
     def test_late_font_picker_reply_after_back(self) -> None:
