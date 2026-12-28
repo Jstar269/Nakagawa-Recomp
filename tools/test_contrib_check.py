@@ -5071,6 +5071,7 @@ class TestStrictCompileOnUnchangedMain(unittest.TestCase):
         "tests/native/sched_selftest.c",
         "src/player/ui/player_ui_nk.c",
         "src/player/ui/scr_title.c",
+        "src/player/ui/scr_welcome.c",
         "tests/native/test_player_screens.c",
         "src/rt/gpu_sdl3vk/ge_gpu.c",
         "tests/fixtures/cosim/cosim_selftest.c",

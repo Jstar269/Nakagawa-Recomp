@@ -1357,7 +1357,14 @@ static uint32_t systemparam_int_value(uint32_t id) {
         case 5:  return 1;   /* TIME_FORMAT: measured (1 = 12-hour in the PSPSDK enumeration) */
         case 6:  return 0xfffffed4u; /* TIMEZONE minutes from UTC: measured -300 on the oracle, 2026-10-10 */
         case 7:  return 1;   /* DAYLIGHTSAVINGS: measured 1 (PSPSDK SAVING) */
-        case 8:  return 1;   /* LANGUAGE: measured (English) */
+        case 8: { /* LANGUAGE: measured English unless the launcher supplies a default. */
+            const char *lang = getenv("SR_GAME_LANGUAGE");
+            if (lang && lang[0] >= '0' && lang[0] <= '9' && !lang[1]) return lang[0] - '0';
+            if (lang && !strcmp(lang, "10")) return 10;
+            if (lang && !strcmp(lang, "11")) return 11;
+            if (lang) fprintf(stderr, "sceReg: invalid SR_GAME_LANGUAGE, using English\n");
+            return 1;
+        }
         case 9:  return 1;   /* BUTTON_PREFERENCE: measured */
         case 10: return 9;   /* LOCK_PARENTAL_LEVEL: measured 9 (off) on the oracle, 2026-10-10 */
         default: return 1;   /* unreachable through the getter, which refuses ids outside 2..10 */

@@ -36,10 +36,8 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
   (`docs/COMPATIBILITY.md`), never from layout code.
 - **Bring your own game.** No game data, art, music or fonts ship with the player; placeholders say where the
   user's own disc art will appear.
-- **Say it once, where the user decides.** The privacy promise ("Your games stay on this PC. Offline by default.")
-  appears on the setup wizard's Welcome step and nowhere else: not in prompt-bar corners, not on the
-  Add card, not in page footers. A screen that asks for consent (the build-tool download) says exactly what it
-  fetches, from where, and how big it is.
+- **Say it once, where the user decides.** The build tools question says what it downloads, from where
+  and how big it is.
 - **No console trade dress.** No PSP system icons, sounds or names, no XMB-style horizontal category bar. The
   waves, the palette and the seasonal arc are the project's own.
 - **No key-file UI anywhere.** The player decrypts the user's own disc with built-in tables (#1494) and reads no key
@@ -61,6 +59,8 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 | `selected_neutral_edge` | `#6B7684` | edge of a current value marked without the accent (4.2:1 on the ground, 3.5:1 on `surface_high`); a page's scroll bar thumb (3.4:1 on its `line` track) |
 | `selected_neutral_edge_dimmed` | `#576270` | that edge on a dimmed row, a step weaker (3.1:1 on the ground; 2.6:1 on `surface_high`, its own box, under 3:1 and accepted because a dimmed row is inert) |
 | `paper` | `#F5F7FA` | primary text |
+| `welcome_intro` | `#E3EAF2` | welcome tagline |
+| `welcome_edge` | `#8A95A5` | secondary buttons on the welcome page |
 | `muted` | `#9AA4B2` | secondary text (7.6:1 on the ground) |
 | `dim` | `#6B7684` | disabled text, disabled switch knobs and footnotes (4.2:1, not for body text) |
 | `accent_dark` | `#6B9FF0` | the brand blue, the website's dark accent: focus ring, primary button, active tab rule, toggles, sliders, progress; as a ring 7.2:1 against its dark edge, whatever is under it (see [Focus](#focus)) |
@@ -118,6 +118,10 @@ letter-spacing (it follows every character).
 | `LABEL_S` | Geist Mono Medium, caps | 11 / 14 | 0.06em | chips, card meta rows |
 | `EYEBROW` | Geist Mono Medium, caps, `muted` | 11 / 14 | 0.12em | section headers |
 | `MICRO` | Geist Mono Medium, caps | 10 / 12 | 0.08em | badges over art |
+| `TAB` | Geist Mono Medium | 17 / 22 | 0.06em | compact top bar tab |
+| `TAB_WIDE` | Geist Mono Medium | 20 / 24 | 0.06em | compact top bar tab |
+| `BRAND` | Chakra Petch Bold | 20 / 24 | 0.06em | compact top bar wordmark |
+| `BRAND_WIDE` | Chakra Petch Bold | 24 / 28 | 0.06em | compact top bar wordmark |
 | `DATA` | Geist Mono | 12 / 16 | 0 | disc IDs, figures, paths |
 
 Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sentence case in data.
@@ -341,11 +345,21 @@ not from constants. At a larger text size:
   a game's page shows varies (#2245); the screen tests check that its fullest form scrolls at 1280x720 with the
   prompt bar whole.
 
-The launcher offers it as Settings > Accessibility > Text size; the in-game overlay stays at 100%. The launcher's
-screens are laid out on at least its
-1280 x 720 design size (`NkUiViewport.min_logical_w` / `min_logical_h`): a smaller window, down to the 960 x 540
-minimum, lowers the density so the same layout is drawn smaller, instead of pushing buttons and the prompt bar off
-the window. A larger window keeps its density and gains room. The window here is its safe area
+The launcher offers Text size under Settings > Accessibility. The in-game overlay stays at 100%.
+
+The launcher checks the device and window each frame, including after a display or scale change.
+`player_ui_compact` uses window pixels divided by display scale, before Interface size.
+
+- Roomy starts at 1280 x 720. Desktop windows keep this layout even when they shrink. A larger window
+  keeps its density and gains room. A phone or tablet with at least 1280 x 720 dp also uses Roomy.
+- Compact starts at 960 x 540. TVs and smaller touch windows use it. A handheld uses it until the
+  window fits Roomy and exceeds 1280 dp wide, which we treat as a docked monitor. Automatic fits the
+  page to the safe area. Interface size can set the density in either layout up to the page limit.
+- Compact cards start at 196 px. Names take one line with an ellipsis. After the heading, bars and demos,
+  the art takes the remaining height in two rows. At 960 x 540 there are four columns, at 960 x 720 three,
+  and at 1200 x 540 five. Larger text can cost a row or column.
+
+The window used for layout is its safe area
 (`SDL_GetWindowSafeArea`, `player_ui_safe_pixel_rect`): on Android the app draws edge to edge, so the launcher lays
 out and draws inside the area the system bars, the gesture-navigation insets and a display cutout leave, and pointer
 positions are taken from that area's corner (`nk_ui_sdl_input_set_event_origin`). The page colour still fills the
@@ -454,7 +468,7 @@ size, scaled up with a linear filter, and keep the frame until the command chang
 | Badge | `nk_ui_badge` | 20 px on `art_scrim`, radius 4, `MICRO` |
 | Eyebrow | `nk_ui_eyebrow` | `EYEBROW`; names a section or a card |
 | Card | `nk_ui_card_begin` | `surface_raised`, `line`, radius 12, 16/20 px padding |
-| Top bar | `nk_ui_top_bar` | N1 mark (28 px) and wordmark; section tabs in `LABEL` with a 3 px accent rule under the active one; input chip on the right (dot in `ready` for a controller) |
+| Top bar | `nk_ui_top_bar` | Roomy has a 28 px mark, wordmark, `LABEL` tabs and an input chip. Compact has larger tabs and shows battery and time. |
 | Prompt bar | `nk_ui_prompt_bar` | `surface_raised`; an optional hint in `CAPTION` `muted` on the left, used only for a screen-specific tip (never a standing disclaimer); glyph (24 px, current prompt style) + `LABEL` per action on the right, 18 px apart |
 | Vector art | `nk_ui_shapes` | rects, circles and convex polygons in a view box, fitted and centred; used for the N1 mark, the showcase demos' pictures and icons |
 
@@ -534,6 +548,17 @@ and named once in the log (`GAME_MUSIC_DAMAGED`, `GAME_MUSIC_NO_DEVICE`) by its 
 Only actions the screen handles appear in its prompt bar.
 
 ## Screens
+
+### Top bar
+
+Compact uses a 30 px mark, 20 px name and 17 px tabs with 22 px on each side. From 1200 px wide
+these become 34, 24, 20 and 26 px. When space runs short the name goes first, then the clock, then
+the battery number. The prompt bar shows the input device.
+
+A running build adds a ring before the input chip or battery. It shows the percentage when known
+and opens the queue. Only the ring takes focus among the readings. Compact checks battery power
+at most every 30 seconds, shows charging and leaves out a missing battery. The clock uses the
+system clock format and changes only on the minute.
 
 ### Library (C5, built)
 
@@ -721,12 +746,14 @@ another card opens. PLAY of an installed build never asks, and no setting turns 
 
 ### Tell me when a newer version is out? (built)
 
-Asked once, over the library, after the nickname prompt (#5840; when it opens:
-[`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The Stop game card's shape: the title "Tell me when a newer
-version is out?", one `BODY_S` line in `paper` ("Nakagawa checks GitHub when it starts. You can turn this off in
-Settings."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
-over the library takes the question down unanswered, and it comes back with the library. A press made before the card
-was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
+Asked once (#5840; when it opens: [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The setup asks it in its
+UPDATES step: YES enables checks at startup and checks now, NO leaves them off, BACK returns to the previous step.
+A setup started later in the run that showed the welcome page, or while Go offline is on, leaves it out.
+A player whom the setup has not asked gets it over the library, but never in the run that showed the welcome page. There
+it has the Stop game card's shape: the title "Tell me when a newer version is out?", one `BODY_S` line in `paper`
+("Nakagawa checks GitHub when it starts. You can turn this off in Settings."), then YES (primary, the first focus) and
+NO. Back and closing the window are NO. Another view over the library takes the question down unanswered, and it comes
+back with the library. A press made before the card was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
 
 ### Nakagawa 0.1.2 is out (built)
 
@@ -1061,7 +1088,6 @@ Reached from the top bar's ABOUT tab (L / R or Q / E switch tabs; Back returns t
 - the N1 mark at 72 px beside `NAKAGAWA RECOMP` in `DISPLAY_XL`, with the version line under it in `LABEL_L`
   accent: `v`, then `NK_PLAYER_VERSION`, then the build date as `(MM-DD-YYYY)`, for example `v0.0.2 (11-07-2026)`;
 - a `BODY_L` `muted` line saying what it is, one short sentence ("A new, recompiled life for your PSP games.");
-  the privacy promise is on the Welcome step, not here;
 - a LICENSE card (GNU GPL version 3, and a THIRD-PARTY NOTICES button that opens the existing licences screen) beside
   a CREDITS card (the upstream lineage in three lines, pointing at `CREDITS.md` and `NOTICE.md`);
 - the non-affiliation notice ending "No game data is included.", the project link in `DATA`, and the short source
@@ -1161,15 +1187,15 @@ one that is not its control's in the catalog, and for a row the line pushes out 
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS); the online options, the notices, build tools and cache and the removal check are dialog cards.
-REMOVE IMPORTED FONTS (#5592), a `DANGER` button on PSP fonts and on the setup wizard's fonts step, opens one shared
-question: what goes, that it can be imported again, and CANCEL (focused) beside REMOVE FONTS. Back is CANCEL. An answer
-returns to the same page or step. The button is disabled while no font is imported.
+REMOVE IMPORTED FONTS (#5592) on PSP fonts opens a question that says which fonts it removes and how to
+import them again. CANCEL has focus beside REMOVE FONTS. Back cancels. Both answers return to PSP fonts.
+The button is disabled while there is no import to remove.
 A warning about the settings file or the launcher window (#4796) shows on every Settings page while its cause stands
 (#4797). The online options name Online play ONLINE PLAY (EXPERIMENTAL) on every platform (#5043, #5833); a server
 host too wide for the button beside that name goes into the row's sentence.
 ACCESSIBILITY (#1739) has four settings plus Theme where available. Each has a button that steps through its values beside a
-sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Automatic follows the display scale, or
-100, 125, 150 or 200%; a larger size needs a window large enough for the 1280 x 720 layout at that size), TEXT SIZE
+sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Automatic,
+100, 125, 150 or 200%, limited by the room for the chosen layout), TEXT SIZE
 (Standard, Large or Larger: 100, 125 or 150% type, with controls and the layout's spacing kept, in any window), HIGH
 CONTRAST and REDUCE MOTION (Automatic, On or Off; Automatic follows Windows' contrast themes and Animation effects,
 and Android's Remove animations,
@@ -1531,25 +1557,35 @@ developer mode ends. The screens keep their width, so the panel covers their rig
 
 ### First run (C7)
 
-Built now: the setup wizard's four steps (Welcome, Developer, Game, Verify) on the existing wizard state, in the
-dialog card the build and error screens use. Copying the disc's files at Verify ends on the library card, where the
-game is built and played, and the PSP fonts are imported in Settings > PSP fonts, so the step chips name only those
-four steps. The older Fonts and Ready step states remain only for state-only callers.
-Developer (titled "Developer mode", the one thing it sets; [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one line saying "Turn on online features in Settings.", one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
-`ready` edge and a check); each step has one primary action first, then Back and Cancel. Every control returns
-`PLAYER_UI_ACTION_WIZARD` with an op that `main.c` runs through the handlers the existing wizard calls. The Welcome
-step says the privacy promise once. The left rail below is a design that is not built:
+The first frame starts a one-second clock while the library checks its packages. The mark stays
+until those checks finish. A press skips it and goes no further. Direct launches, returns from a game,
+named views, captures, scripts and runs without a window skip it. Reduce motion cuts to the next
+page as soon as the library is ready.
 
-- Left rail 260 px (32/24 px padding, `line` edge on the right) listing the steps: Welcome, Disc image, System
-  fonts, Build, Play. There is no key-file step. Each step is 44 px with a 26 px numbered circle (`line_strong`
-  edge); current: accent fill and ink number, name in SemiBold; done: `ready` edge and number; failed: `error`.
-  Below 900 px the rail hides and the step shows as an eyebrow.
-- Content: 36/56 px padding; `DISPLAY_XL` headline; `BODY_L` `muted` lead, at most 720 px wide; choice cards
-  (`card`, 18 px padding, tag chip, `HEADING`, `BODY_S`); check rows (38 px, `line` underneath: name 170 px,
-  code in `DATA` 140 px, status word 120 px in its colour, detail `CAPTION`).
-- Build: stage rows 50 px with a 26 px circle (running: accent fill), name 170 px, and a 6 px progress bar (accent
-  on `line_strong`); a log box (`#080B0F`, `line`, radius 10, mono 12/1.6 `muted`).
-- One primary action per step at the bottom left (CONTINUE, BUILD, PLAY), secondary actions after it.
+Only a profile without games, settings or a nickname sees Welcome. ADD A GAME opens the disc
+page of the setup. TRY A DEMO focuses the first demo, and LOOK AROUND opens the library. Each saves
+`welcome_done` in settings version 2. Nickname stays in Settings. The mark moves from 26% of the
+page height to 21% on Welcome or to the top bar's actual box in 0.65 seconds. Pages fade over
+0.45 seconds. Setup slides out 30% and in 40% over 0.6 seconds, reversing on Back.
+
+The first start and Welcome triple the wave peaks and allow luminance 0.11. Setup lowers the
+target evenly with each chip, from GAME to PLAY, where the waves are the library's. Other pages use the library limit. Each wave frame
+closes 7% of the gap. Reduce motion sets the level at once. The secondary buttons sit on
+`scrim` because their edges alone fall below 3:1 over the brightest wave.
+
+The chips show GAME, LOOK, CONTROLS, NAME, UPDATES and PLAY. Completed steps have a check.
+GAME chooses and checks the disc. BUILD GAME and SKIP save the game and copy files when needed. Only BUILD GAME queues a build.
+The game's tools question comes before LOOK. BACK never queues the same request again.
+A tools download that fails, or a build that can't start, shows its card over the setup, and the card's Back goes on
+with the setup.
+BACK on GAME leaves the setup and ends the copy of a picked file, and GAME says "Import canceled." when the setup
+opens again.
+LOOK sets the library default, the game's Ace switch where available and text size.
+CONTROLS appears with a controller and offers setup for an unknown one. NAME groups the nickname
+and game language. A nickname or update question answered before this setup is left out, chip included. BACK passes
+by an update question answered in this setup. Android can ask for build notifications instead during a build. PLAY shows
+progress, the ready game or how to build later.
+Leaving for the library keeps the build running. Developer mode and PSP fonts live in Settings.
 
 ### Error dialogs (C8)
 
@@ -1722,8 +1758,8 @@ wording, do not exist yet.
   of the main Settings page and the Controls page (with the Controls page's stick, controller and calibrate
   buttons), the storage rows' buttons in Settings, the build queue's row buttons, a save's RESTORE and the Saves
   card's NEWER and OLDER, a cheat's switch and the Cheats card's PREVIOUS and NEXT, the account buttons of Add to
-  Steam, Build for Android's OPEN FOLDER, the game page's HIDE on its picture notice, the setup wizard's font
-  buttons, the buttons on the library's update, disc check and rebuild notices, and the error card's SEE EXISTING
+  Steam, Build for Android's OPEN FOLDER, the game page's HIDE on its picture notice, the buttons on the
+  library's update, disc check and rebuild notices, and the error card's SEE EXISTING
   REPORTS (with REPORT THIS GAME too when the card offers a known issue). Two more are small to save room: the
   library's heading-row buttons (FIND, SORT and the page buttons) and the on-screen keyboard's keys, so that a row
   of cards still fits under the find box at 1280 x 720. The in-game menu's entries under RESUME turn small only
@@ -1920,6 +1956,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "muted", "value": "#9AA4B2", "role": "secondary text"},
     {"name": "focus", "value": "#6B9FF0", "role": "the focus ring"},
     {"name": "line", "value": "#1C232D", "role": "hairlines, card edges, disabled button edge"},
+    {"name": "welcome_intro", "value": "#E3EAF2", "role": "welcome tagline"},
+    {"name": "welcome_edge", "value": "#8A95A5", "role": "welcome button edge"},
     {"name": "line_strong", "value": "#2E3846", "role": "control and chip edges, focused card edge, progress track"},
     {"name": "dim", "value": "#6B7684", "role": "disabled text and footnotes"},
     {"name": "pressed", "value": "#222C39", "role": "pressed secondary button, row, tab or card"},
@@ -2032,6 +2070,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "NK_UI_WAVES_RIBBON_COUNT", "source": "src/ui/nk_ui_waves.h", "value": 4, "role": "ribbons behind the launcher"},
     {"name": "NK_UI_WAVES_TINT_COUNT", "source": "src/ui/nk_ui_waves.h", "value": 12, "role": "month tints"},
     {"name": "NK_UI_WAVES_ALPHA_CAP_MAX", "source": "src/ui/nk_ui_waves.h", "value": 0.24, "role": "most alpha a ribbon may have"},
+    {"name": "NK_UI_WAVES_WELCOME_MAX", "source": "src/ui/nk_ui_waves.h", "value": 0.11, "role": "welcome wave limit"},
     {"name": "NK_UI_WAVES_LUMINANCE_MAX", "source": "src/ui/nk_ui_waves.h", "value": 0.0399, "role": "brightest luminance the waves and the backdrop may reach behind text"}
   ],
   "fonts": [
@@ -2063,10 +2102,16 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "LABEL_S", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 11, "line_px": 14, "tracking_em": 0.06, "wraps": false, "role": "chips, card meta rows, small buttons"},
     {"name": "EYEBROW", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 11, "line_px": 14, "tracking_em": 0.12, "wraps": false, "role": "section headers"},
     {"name": "MICRO", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 10, "line_px": 12, "tracking_em": 0.08, "wraps": false, "role": "badges and notes over art"},
-    {"name": "DATA", "font": "NK_UI_FONT_MONO", "size_px": 12, "line_px": 16, "tracking_em": 0, "wraps": false, "role": "disc IDs, figures, paths, log lines"}
+    {"name": "DATA", "font": "NK_UI_FONT_MONO", "size_px": 12, "line_px": 16, "tracking_em": 0, "wraps": false, "role": "disc IDs, figures, paths, log lines"},
+    {"name": "TAB", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 17, "line_px": 22, "tracking_em": 0.06, "wraps": false, "role": "compact top bar tab"},
+    {"name": "TAB_WIDE", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 20, "line_px": 24, "tracking_em": 0.06, "wraps": false, "role": "compact top bar tab"},
+    {"name": "BRAND", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 20, "line_px": 24, "tracking_em": 0.06, "wraps": false, "role": "compact top bar wordmark"},
+    {"name": "BRAND_WIDE", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 24, "line_px": 28, "tracking_em": 0.06, "wraps": false, "role": "compact top bar wordmark"}
   ],
   "backgrounds": [
     {"name": "ground", "colour": "surface", "role": "the page, and ground-filled boxes inside cards"},
+    {"name": "welcome_buttons", "colour": "scrim", "over": "#FFFFFF", "role": "welcome button backing even over white"},
+    {"name": "welcome", "luminance": "NK_UI_WAVES_WELCOME_MAX", "role": "brightest welcome wave"},
     {"name": "wave_limit", "luminance": "NK_UI_WAVES_LUMINANCE_MAX", "role": "the ground under the brightest waves or library backdrop allowed"},
     {"name": "panel", "colour": "surface_raised", "role": "cards, dialogs, flow cards, bars, the in-game overlay's card"},
     {"name": "control", "colour": "surface_high", "role": "pills, tags, focused or hovered controls and rows"},
@@ -2088,6 +2133,9 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "hc_keyline", "colour": "hc_keyline_black", "role": "the high-contrast ring's keylines"}
   ],
   "pairs": [
+    {"text": "paper", "on": "welcome", "kind": "text", "roles": ["DISPLAY", "WORDMARK"], "where": "welcome heading and start name"},
+    {"text": "welcome_intro", "on": "welcome", "kind": "text", "roles": ["BODY_L"], "where": "welcome tagline"},
+    {"text": "welcome_edge", "on": "welcome_buttons", "kind": "edge", "where": "welcome secondary buttons"},
     {"text": "paper", "on": "ground", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL", "LABEL_S", "FOOTNOTE"], "where": "screen names and text on the page; Love All's credits note (scr_love_all.c); secondary button labels (nk_ui_button_text_rgba); text in ground boxes (scr_error.c details, scr_form.c wizard boxes)"},
     {"text": "paper", "on": "wave_limit", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL", "FOOTNOTE"], "where": "the same text on the page over the waves or backdrop"},
     {"text": "muted", "on": "ground", "kind": "text", "roles": ["BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL", "LABEL_S", "FOOTNOTE"], "where": "captions and eyebrows on the page; About's source commit and data folder (scr_about.c); tab labels (nk_ui_section_tabs); option chips and stepper values (scr_settings.c); details and file lists in ground boxes"},

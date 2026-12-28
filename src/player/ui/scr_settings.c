@@ -201,6 +201,10 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
     float name_width = rows->name_width;
     bool pressed = false;
     row.align_y = NK_UI_ALIGN_CENTER;
+    if (nk_ui_bar_status(ui)->compact && value != NULL && nk_ui_text_scale(ui) > 1.0f) {
+        row.direction = NK_UI_LAYOUT_COLUMN;
+        name_width = rows->row_width;
+    }
     if (!nk_ui_begin_container(ui, base, &row, NULL)) return false;
     if (value == NULL) {
         /* A switch leaves most of its cell empty: a name too long for the names' column takes
@@ -444,7 +448,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                                PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, SET_ID_TEXT + 0x13u,
                                PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
                                PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, rows, result);
-            /* These two last, so the rows above keep their places beside the other card's (#5339). */
+            /* These three last, so the rows above keep their places beside the other card's (#5339). */
             if (settings_row(ui, 18u, PLAYER_UI_ID_SETTINGS_PERFORMANCE, NK_UI_STR(SETTINGS_PERFORMANCE),
                              NK_UI_STR(SETTINGS_PERFORMANCE_SENTENCE),
                              model->performance_mode ? NK_UI_STR(SETTINGS_ON_OPTIONS)
@@ -459,6 +463,11 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                              NK_UI_STR(SETTINGS_HELP_PAUSE_IN_BACKGROUND), NULL,
                              model->pause_in_background, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_PAUSE_IN_BACKGROUND);
+            }
+            if (settings_row(ui, 20u, PLAYER_UI_ID_LANGUAGE, NK_UI_STR(GAME_LANGUAGE),
+                             NK_UI_STR(GAME_LANGUAGE_SENTENCE),
+                             safe_text(model->language, NK_UI_STR(SETTINGS_AUTOMATIC)), false, rows)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_LANGUAGE);
             }
             nk_ui_end_container(ui);
         }
@@ -549,7 +558,8 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
            larger text size sets the two cards' rows unevenly, so position alone could pick
            the row above or below; and a named row is taken even while the page has it
            scrolled away, so a move never leaves the cards for the top bar. */
-        static const NkUiId beside[][2] = {
+        const bool pc = player_ui_host_is_pc(model->host); /* only there Pause in background */
+        const NkUiId beside[][2] = {
             {PLAYER_UI_ID_SETTINGS_RESOLUTION, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN},
             {PLAYER_UI_ID_SETTINGS_VSYNC, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN},
             {PLAYER_UI_ID_SETTINGS_FULLSCREEN, PLAYER_UI_ID_SETTINGS_ACCESSIBILITY},
@@ -557,10 +567,12 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             {PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_ID_SETTINGS_CONTROLLER},
             {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, PLAYER_UI_ID_SETTINGS_UPDATES},
             {PLAYER_UI_ID_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC},
-            {PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN},
+            {pc ? PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND : PLAYER_UI_ID_LANGUAGE,
+             PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN},
+            {PLAYER_UI_ID_LANGUAGE, PLAYER_UI_ID_SETTINGS_GAME_MUSIC},
         };
         size_t rows = sizeof(beside) / sizeof(beside[0]);
-        if (!player_ui_host_is_pc(model->host)) rows--;   /* the last row is not there */
+        if (!pc) rows--;
         for (size_t i = 0u; i < rows; ++i) {
             nk_ui_focus_beside(ui, beside[i][0], 0u, beside[i][1]);
             nk_ui_focus_beside(ui, beside[i][1], beside[i][0], 0u);
@@ -592,8 +604,6 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
              PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET}
         };
         NkUiFlowRow flow;
-        const NkUiId last_game_row = player_ui_host_is_pc(model->host)
-            ? PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND : PLAYER_UI_ID_SETTINGS_PERFORMANCE;
         if (nk_ui_flow_begin(ui, &flow, SET_ID_ACTIONS, &layout, column)) {
             for (size_t i = 0u; i < sizeof(actions) / sizeof(actions[0]); ++i) {
                 if (actions[i].op == PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE &&
@@ -612,7 +622,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                 /* Left and Right stay on this row: the cards' last rows end just above it. */
                 if (nk_ui_button_between(ui, actions[i].id, actions[i].label,
                                          actions[i].flags | NK_UI_BUTTON_ROW,
-                                         under_game ? last_game_row : 0u, 0u)) {
+                                         under_game ? PLAYER_UI_ID_LANGUAGE : 0u, 0u)) {
                     *result = settings_op(actions[i].op);
                 }
             }
@@ -1000,8 +1010,11 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                &text);
                 }
                 if (!model->update_distrusted && model->update_page_url && model->update_page_url[0]) {
-                    nk_ui_text_role(ui, SET_ID_TEXT + 0xD5u, model->update_page_url,
-                                    NK_UI_TYPE_CAPTION, theme->dim);
+                    if (nk_ui_bar_status(ui)->compact)
+                        settings_update_text(ui, SET_ID_TEXT + 0xD5u, model->update_page_url,
+                                             nk_ui_type(NK_UI_TYPE_CAPTION, theme->dim), text_width);
+                    else nk_ui_text_role(ui, SET_ID_TEXT + 0xD5u, model->update_page_url,
+                                         NK_UI_TYPE_CAPTION, theme->dim);
                 }
                 if (!model->update_has_zip) {
                     (void)snprintf(line, sizeof(line),
@@ -2546,12 +2559,14 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
         for (int i = 0; i < PLAYER_UI_ENHANCED_GROUP_COUNT; ++i) {
             const char *label = player_ui_enhanced_group_label((PlayerUiEnhancedGroup)i);
             strip += ceilf(nk_ui_text_width(ui, nk_ui_caps(ui, label), &tab)) +
-                     2.0f * NK_UI_SPACE_3 + (i > 0 ? NK_UI_SPACE_1 : 0.0f);
+                     2.0f * (nk_ui_bar_status(ui)->compact ? NK_UI_SPACE_1 : NK_UI_SPACE_3) +
+                     (i > 0 ? NK_UI_SPACE_1 : 0.0f);
         }
         if (inner - detail_width - NK_UI_SPACE_4 < strip) {
             detail_width = floorf(inner - NK_UI_SPACE_4 - strip);
         }
-        if (detail_width < floorf(inner * 0.24f)) detail_width = floorf(inner * 0.24f);
+        if (!nk_ui_bar_status(ui)->compact && detail_width < floorf(inner * 0.24f))
+            detail_width = floorf(inner * 0.24f);
     }
     left_width = inner - detail_width - NK_UI_SPACE_4;
     row_width = left_width - 2.0f * ENHANCED_BOX_PAD - 2.0f * ENHANCED_LIST_PAD -
@@ -5556,7 +5571,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                model->page == PLAYER_UI_SETTINGS_PAGE_FACTORY_DELETE) {
         scr_flow_end(ui, "", step_prompts, sizeof(step_prompts) / sizeof(step_prompts[0]));
     } else if (model->page == PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS) {
-        /* Over PSP fonts or the setup wizard: Back is Cancel, not a way to Settings. */
+        /* Back cancels removal and returns to PSP fonts. */
         const NkUiPromptItem question[] = {
             prompts[0], prompts[1], {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_CANCEL)}};
         scr_flow_end(ui, "", question, sizeof(question) / sizeof(question[0]));

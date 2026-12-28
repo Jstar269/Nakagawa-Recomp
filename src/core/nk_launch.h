@@ -148,6 +148,8 @@ typedef struct {
        SR_NICKNAME so an inherited value cannot name the console. The runtime re-validates it
        and serves NK_NICKNAME_DEFAULT, with a log line, for an empty or invalid value. */
     char nickname[NK_NICKNAME_MAX_BYTES + 1u];
+    int game_language;
+    bool timing_enabled;
     /* Go offline (#4959) was on when the game was started: it gets no server and no room, whatever
        the fields below say, also when the switch goes off before the game looks for its file. */
     bool offline;

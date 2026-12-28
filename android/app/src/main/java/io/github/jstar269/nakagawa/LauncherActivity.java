@@ -990,18 +990,26 @@ public class LauncherActivity extends SDLActivity {
 
     /**
      * Called by player_host_build_state on SDL's thread (#5103) when a package build starts,
-     * moves or ends: BuildService keeps it going with the screen off. A build's start, not its
-     * later steps, asks for notifications, for the service's progress; the build runs whatever
-     * the answer.
+     * moves or ends. Setup asks for notifications after the other choices.
      */
-    private void buildState(boolean running, byte[] title, int percent, int process) {
+    private void buildState(boolean running, byte[] title, int percent, int process, boolean setup) {
         String name = new String(title, StandardCharsets.UTF_8);
         runOnUiThread(() -> {
             boolean starts = buildStarts(mBuildRunning, running);
             mBuildRunning = running;
-            if (starts && sCurrent == this) ask(NOTIFICATIONS);
+            if (starts && !setup) askBuildNotifications();
             BuildService.update(getApplicationContext(), running, name, percent, process);
         });
+    }
+
+    private void askBuildNotifications() {
+        if (mBuildRunning && sCurrent == this) ask(NOTIFICATIONS);
+    }
+
+    private boolean setupNotifications(boolean show) {
+        if (allowed(NOTIFICATIONS)) return false;
+        if (show) runOnUiThread(this::askBuildNotifications);
+        return true;
     }
 
     /** Called by player_host_ask_local_network on SDL's thread when Local play, or Online play

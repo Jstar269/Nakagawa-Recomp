@@ -155,8 +155,8 @@ table predate that change.
 
 ## Your PSP's own fonts
 
-For the PSP's original look, import the system fonts from your own PSP: the setup wizard's fonts step does it, and so
-does `python tools/nk_cli.py fonts import <folder>` (see [System fonts](../docs/SETUP.md#system-fonts)). Imported fonts
+For the PSP's original look, import your PSP's fonts in **Settings > PSP fonts** or run
+`python tools/nk_cli.py fonts import <folder>` (see [System fonts](../docs/SETUP.md#system-fonts)). Imported fonts
 are kept in your user data folder (`<user data>/fonts/v2`), not here. The project never includes, downloads or uploads
 the PSP's fonts.
 

@@ -534,13 +534,13 @@ bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *
 #endif
 }
 
-void player_host_build_state(bool running, const char *title, int percent, int process_id) {
+void player_host_build_state(bool running, const char *title, int percent, int process_id, bool setup) {
 #if defined(__ANDROID__)
     /* The title goes as UTF-8 bytes: a disc's title need not be valid modified UTF-8, which
        NewStringUTF requires. */
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject activity = NULL;
-    jmethodID method = player_host_launcher_method(env, 4, "buildState", "(Z[BII)V", &activity);
+    jmethodID method = player_host_launcher_method(env, 4, "buildState", "(Z[BIIZ)V", &activity);
     if (!method) {
         fprintf(stderr, "[PLAYER] BUILD_SERVICE_UNAVAILABLE: the launcher has no buildState\n");
         return;
@@ -550,7 +550,7 @@ void player_host_build_state(bool running, const char *title, int percent, int p
     if (bytes) {
         if (length) (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)length, (const jbyte *)title);
         (*env)->CallVoidMethod(env, activity, method, (jboolean)running, bytes, (jint)percent,
-                               (jint)process_id);
+                               (jint)process_id, (jboolean)setup);
     }
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
@@ -562,6 +562,26 @@ void player_host_build_state(bool running, const char *title, int percent, int p
     (void)title;
     (void)percent;
     (void)process_id;
+    (void)setup;
+#endif
+}
+
+bool player_host_setup_notifications(bool show) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, "setupNotifications", "(Z)Z", &activity);
+    if (!method) return false;
+    jboolean needed = (*env)->CallBooleanMethod(env, activity, method, (jboolean)show);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        needed = JNI_FALSE;
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return needed;
+#else
+    (void)show;
+    return false;
 #endif
 }
 

@@ -151,6 +151,7 @@ struct NkUi {
     NkUiTheme theme;
     NkUiTextBackend text;
     NkUiViewport viewport;
+    NkUiBarStatus bar;
     NkUiScale scale;
     float text_scale;           /* viewport.text_size_pct / 100: type only, over the density */
     NkUiPrefs prefs;
@@ -256,6 +257,12 @@ struct NkUi {
     /* The last wave palette solved (its contrast cap is a bisection), kept across
        frames: it depends only on its tint. */
     NkUiWavePalette wave_palette;
+    float wave_level;
+    NkUiDrawBuffer previous, blend;
+    NkUiPage outgoing, incoming;
+    NkUiRect mark_from, mark_now;
+    float glide;
+    bool blending;
     unsigned wave_palette_tint;
     bool wave_palette_ok;
     NkUiCustomSlot custom[NK_UI_CUSTOM_SLOTS];
@@ -415,8 +422,9 @@ static NkUiId nk_ui_pointer_target(NkUi *ui) {
 
 /* Off the window, Clay is told the pointer is at a point no layout reaches. */
 static void nk_ui_send_pointer(NkUi *ui) {
-    nk_ui_clay_set_pointer(ui->clay, ui->pointer_inside ? ui->pointer_x : -1.0f,
-                           ui->pointer_inside ? ui->pointer_y : -1.0f, ui->pointer_down);
+    float dx = ui->incoming.divider && ui->pointer_y < NK_UI_TOP_BAR_HEIGHT ? 0 : ui->incoming.x;
+    nk_ui_clay_set_pointer(ui->clay, ui->pointer_inside ? ui->pointer_x - dx : -1.0f,
+                           ui->pointer_inside ? ui->pointer_y - ui->incoming.y : -1.0f, ui->pointer_down);
     ui->pointer_sent = true;
 }
 
@@ -715,6 +723,8 @@ void nk_ui_destroy(NkUi *ui) {
     nk_ui_clay_destroy(ui->clay);
     nk_ui_focus_graph_destroy(ui->focus_graph);
     nk_ui_draw_buffer_destroy(&ui->draw);
+    nk_ui_draw_buffer_destroy(&ui->previous);
+    nk_ui_draw_buffer_destroy(&ui->blend);
     free(ui->access);
     free(ui->access_words);
     while (ui->text_blocks != NULL) {
@@ -1219,7 +1229,8 @@ void nk_ui_end_container(NkUi *ui) {
 }
 
 NkUiTypeRole nk_ui_button_role(uint32_t flags) {
-    return (flags & NK_UI_BUTTON_LARGE) != 0u ? NK_UI_TYPE_LABEL_L :
+    return (flags & NK_UI_BUTTON_WELCOME) != 0u ? NK_UI_TYPE_TAB_WIDE :
+           (flags & NK_UI_BUTTON_LARGE) != 0u ? NK_UI_TYPE_LABEL_L :
            (flags & NK_UI_BUTTON_SMALL) != 0u ? NK_UI_TYPE_LABEL_S : NK_UI_TYPE_LABEL;
 }
 
@@ -1233,9 +1244,12 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
     if (ui == NULL || layout == NULL || style == NULL) {
         return;
     }
-    if ((flags & NK_UI_BUTTON_LARGE) != 0u) {
+    if ((flags & NK_UI_BUTTON_WELCOME) != 0u) {
+        height = 64.0f;
+        padding = 30.0f;
+    } else if ((flags & NK_UI_BUTTON_LARGE) != 0u) {
         height = NK_UI_CONTROL_HEIGHT_LARGE;
-        padding = primary ? 34.0f : 22.0f;
+        padding = ui->bar.compact ? NK_UI_SPACE_3 : primary ? 34.0f : 22.0f;
     } else if ((flags & NK_UI_BUTTON_SMALL) != 0u) {
         height = NK_UI_CONTROL_HEIGHT_SMALL;
         padding = NK_UI_SPACE_3;
@@ -1264,8 +1278,9 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
         style->fill_rgba = ui->theme.accent_dark;
         style->border_rgba = ui->theme.accent_dark;
     } else {
-        style->fill_rgba = 0x00000000u;
-        style->border_rgba = ui->theme.line_strong;
+        bool welcome = (flags & NK_UI_BUTTON_WELCOME) != 0u;
+        style->fill_rgba = welcome ? ui->theme.scrim : 0x00000000u;
+        style->border_rgba = welcome ? ui->theme.welcome_edge : ui->theme.line_strong;
     }
 }
 
@@ -1486,6 +1501,10 @@ float nk_ui_text_scale(const NkUi *ui) {
 
 float nk_ui_density(const NkUi *ui) {
     return ui != NULL ? ui->scale.density : 1.0f;
+}
+
+NkUiBarStatus *nk_ui_bar_status(NkUi *ui) {
+    return &ui->bar;
 }
 
 float nk_ui_layout_width(const NkUi *ui) {
@@ -2775,6 +2794,24 @@ static bool nk_ui_paint_custom(void *user, void *data, NkUiRect rect, float dens
     return true;
 }
 
+void nk_ui_pages(NkUi *ui, bool change, NkUiPage out, NkUiPage in, NkUiRect mark_from,
+                 float glide, float level) {
+    if (change) {
+        /* A choice can interrupt the glide into Welcome. Continue from the last picture. */
+        ui->mark_from = ui->blending && ui->incoming.mark ? ui->mark_now : mark_from;
+    }
+    ui->blending = !ui->prefs.reduce_motion && (glide < 1 || in.x || in.y || in.alpha < 1);
+    if (change && ui->blending) {
+        NkUiDrawBuffer swap = ui->previous;
+        ui->previous = ui->draw;
+        ui->draw = swap;
+    }
+    ui->incoming = ui->blending ? in : (NkUiPage){0};
+    ui->outgoing = out;
+    ui->glide = glide;
+    ui->wave_level = level;
+}
+
 bool nk_ui_waves_element(NkUi *ui, NkUiId id, NkUiRect rect, unsigned tint_index) {
     NkUiPixelRect bounds;
     if (ui == NULL || !ui->frame_open) {
@@ -2807,6 +2844,8 @@ bool nk_ui_waves_element(NkUi *ui, NkUiId id, NkUiRect rect, unsigned tint_index
                             floor(ui->now_s / NK_UI_MOTION_WAVE_FRAME) * NK_UI_MOTION_WAVE_FRAME,
                         (float)(bounds.x1 - bounds.x0), (float)(bounds.y1 - bounds.y0),
                         &ui->wave_palette, &ui->waves.command);
+    ui->waves.command.level = ui->wave_level;
+    ui->waves.command.cap += ui->wave_level * (ui->wave_palette.welcome_cap - ui->wave_palette.cap);
     return true;
 }
 
@@ -2993,7 +3032,7 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
         ui->frame_ok = false;
     }
     ui->transitioning = nk_ui_clay_transitioning(ui->clay) || ui->art_fading ||
-                        ui->toggle_sliding;
+                        ui->toggle_sliding || ui->blending;
     if (!ui->frame_ok) ui->final_count = 0u;   /* the player never sees this frame */
     /* A picture not drawn this frame starts afresh when it comes back. */
     {
@@ -3043,6 +3082,24 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
     ui->taps_queued = ui->tap_count > 0u;
     ui->tap_count = 0u;
     nk_ui_restore_held_events(ui);
+    if (ui->frame_ok && ui->blending) {
+        NkUiRect to;
+        nk_ui_draw_buffer_reset(&ui->blend);
+        if (!nk_ui_draw_page(&ui->blend, &ui->draw.list, ui->incoming, ui->scale.density, true) ||
+            !nk_ui_draw_page(&ui->blend, &ui->previous.list, ui->outgoing, ui->scale.density, false))
+            return NULL;
+        if (ui->incoming.mark && nk_ui_element_rect(ui, ui->incoming.mark, &to)) {
+            float t = 1 - ui->glide;
+            to.x += (ui->mark_from.x - to.x) * t;
+            to.y += (ui->mark_from.y - to.y) * t;
+            to.w += (ui->mark_from.w - to.w) * t;
+            to.h += (ui->mark_from.h - to.h) * t;
+            ui->mark_now = to;
+            if (!nk_ui_paint_shapes(&ui->blend, nk_ui_art_n1_mark(), to, ui->scale.density,
+                                    ui->incoming.mark)) return NULL;
+        }
+        return &ui->blend.list;
+    }
     return ui->frame_ok ? &ui->draw.list : NULL;
 }
 

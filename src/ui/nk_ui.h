@@ -51,6 +51,7 @@ typedef uint32_t NkUiId;
 #define NK_UI_ID_SCREEN_CONTROLS 0x64u
 #define NK_UI_ID_SCREEN_DEVELOPER_LOG 0x65u
 #define NK_UI_ID_SCREEN_DISC_VERIFY 0x66u   /* reserved: disc verification's own pages */
+#define NK_UI_ID_SCREEN_WELCOME 0x67u
 #define NK_UI_ID_SCREEN_OVERLAY 0x70u       /* the in-game overlay's pages (src/rt/overlay) */
 
 typedef enum {
@@ -172,6 +173,7 @@ typedef struct {
     float letter_spacing;
     float line_height;
     bool wrap;
+    bool center; /* Centre each line within a wrapped run. */
 } NkUiTextStyle;
 
 typedef struct {
@@ -423,7 +425,9 @@ enum {
        double click on the button that opened the question can land here. An earlier press does
        nothing, and neither does one held from before. Each button has its own second, also one
        that takes another's place on the same page. */
-    NK_UI_BUTTON_FINAL = 1u << 12
+    NK_UI_BUTTON_FINAL = 1u << 12,
+    /* A choice of the welcome page: larger, with a fill of its own over the moving waves. */
+    NK_UI_BUTTON_WELCOME = 1u << 13
 };
 #define NK_UI_FINAL_WAIT_S 1.0
 
@@ -616,6 +620,14 @@ bool nk_ui_take_prompt_back(NkUi *ui);
    geometric glyphs. */
 struct NkUiPromptImages;
 void nk_ui_set_prompt_images(NkUi *ui, const struct NkUiPromptImages *images);
+
+/* Before begin, keep the outgoing page for a slide. Only the incoming layout takes input. */
+typedef struct {
+    float x, y, zoom, alpha;
+    NkUiId mark, divider;
+} NkUiPage;
+void nk_ui_pages(NkUi *ui, bool change, NkUiPage out, NkUiPage in, NkUiRect mark_from,
+                 float glide, float level);
 
 /* Launcher-only custom element. Returns true when the waves were queued for the
    frame. Returns false, and draws nothing, on an overlay host (rejected by

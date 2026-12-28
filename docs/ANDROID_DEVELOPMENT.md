@@ -164,8 +164,10 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   picture to the area beside them and centres it on the screen, moved only as far as it must be,
   so an 80-pixel cutout at the left of that screen gives Sharp 1840x1042 at x = 80. A display
   with no cutout draws as before; the gesture areas, which stay set while the bars are hidden,
-  are not counted. The
-  launcher keeps the system bars, as other Android apps do; its own Fullscreen setting hides them.
+  are not counted.
+- **The launcher** uses the same immersive mode in Compact landscape. Swipe from an edge to show
+  the bars. The launcher keeps the camera cutout clear and shows its own clock and battery.
+  Portrait keeps the system bars. Roomy landscape follows the launcher's Fullscreen setting.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
   ordinary route; the default APK contains no C compiler, Make or CPython, while

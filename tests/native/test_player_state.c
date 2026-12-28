@@ -4647,11 +4647,19 @@ static void test_library_change_the_file_refused_is_undone(void) {
     assert(app->library.count == 1);
     assert(player_app_find_game_by_disc_id(app, "TEST00061") >= 0);
 
-    /* The setup wizard's Ready step says the title was not saved. */
+    /* #6152: a copy without a staged folder cannot finish setup. */
+    player_app_start_setup_wizard(app);
+    player_app_wizard_begin_extraction(app);
+    player_app_wizard_finish_extraction(app, NK_OK, NULL);
+    assert(app->wizard.extraction_failed && !app->wizard.extraction_complete);
+    assert(app->wizard.extraction_result == NK_ERROR_IO && app->wizard.extraction_error[0]);
+    assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+
+    /* Verify reports an unsaved game before setup can queue a build. */
     seed_entry(&app->inspecting_game, "TEST00062", "Synthetic Wizard Title");
-    app->wizard.step = WIZARD_STEP_READY_LAUNCH;
-    app->active_view = VIEW_SETUP_WIZARD;
-    player_app_wizard_next(app);
+    app->inspecting_game.is_experimental = true;
+    player_app_wizard_add_experimental(app);
+    assert(!app->rebuild_queue.active);
     assert(player_app_find_game_by_disc_id(app, "TEST00062") == -1);
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "LIBRARY_WRITE_FAILED") == 0);
@@ -5096,7 +5104,8 @@ static void test_play_online_starts_the_original_game(void) {
     /* That launch, and only its own copies. */
     assert(player_app_take_launch_request(app, false) == 0);
     assert(player_app_launch_begin(app, 0, work));
-    assert(!work->game.enhancement_package_id[0] && !player_game_has_timing_package(&work->game));
+    assert(!work->game.enhancement_package_id[0] && !player_game_has_timing_package(&work->game) &&
+           !work->timing_enabled);
     assert(!work->settings.cheats && !work->cheats_session && !work->cheats_file[0]);
     player_play_resolve(&work->settings, game->disc_id, &play);
     assert(play.on && play.mode == PLAYER_PLAY_ENHANCED && !play.logic_60 &&
@@ -7071,7 +7080,7 @@ static bool text_names_file_kind(const char *text, const char *ext) {
     return false;
 }
 
-/* #5075: the wizard's requirement line and the drop refusal name every kind of file the
+/* #5075: the drop refusal names every kind of file the
    player takes as a game: a plain .iso, each compressed kind nk_disc_expand knows (read
    from its own list, so a new kind can't be left out of the words) and a PSN EBOOT.PBP. */
 static void test_disc_sentences_name_every_accepted_format(void) {
@@ -7079,7 +7088,6 @@ static void test_disc_sentences_name_every_accepted_format(void) {
     char dir[NK_MAX_PATH - 16];
     char iso[NK_MAX_PATH], text[NK_MAX_PATH];
     const char sep = nk_platform_path_separator();
-    const char *requirement = NK_UI_STR(WIZARD_DISC_REQUIREMENT);
     const char *kinds[8];
     size_t kind_count = 0;
     int format;
@@ -7108,11 +7116,6 @@ static void test_disc_sentences_name_every_accepted_format(void) {
     player_app_drop_finish(app);
     assert(strstr(app->drop_notice, "None is a disc image") != NULL);
     for (size_t i = 0; i < kind_count; i++) {
-        if (!text_names_file_kind(requirement, kinds[i])) {
-            fprintf(stderr, "the wizard's requirement line does not name .%s: %s\n", kinds[i],
-                    requirement);
-            assert(!"the requirement line names every accepted kind of file");
-        }
         assert(text_names_file_kind(app->drop_notice, kinds[i]));
     }
     /* The check itself: a word that only starts with the kind does not count. */
@@ -13129,7 +13132,15 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
     assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
     assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
     player_app_start_setup_wizard(app);
-    player_app_wizard_begin_extraction(app);
+    app->inspecting_game = app->games[0];
+    if (download) {
+        player_app_wizard_begin_extraction(app);
+    } else {
+        app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
+        app->inspecting_game.status = NK_STATUS_VERIFIED;
+        app->wizard.skip_build = true;
+        player_app_wizard_next(app);
+    }
     assert(player_app_wizard_take_extraction_request(app));
     player_app_wizard_set_extraction_progress(app, 30, 3, 10, "synthetic.bin");
     poll_player_package_build_to_terminal(app);
@@ -13178,17 +13189,17 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
         assert(queue->entries[1].state == PLAYER_REBUILD_ACTIVE);
     }
 
-    /* Simulate the worker's promoted root on one route, the Fonts step on the other. */
-    if (download) {
-        app->inspecting_game.assets_staged = true;
-        snprintf(app->inspecting_game.prepared_root, sizeof(app->inspecting_game.prepared_root),
-                 "%s", user_root);
-    }
+    /* The library copy opens the library. A setup copy continues through Look and Play. */
+    app->inspecting_game.assets_staged = true;
+    snprintf(app->inspecting_game.prepared_root, sizeof(app->inspecting_game.prepared_root),
+             "%s", user_root);
     player_app_wizard_finish_extraction(app, NK_OK, NULL);
     if (!download) {
         player_app_rebuild_queue_step(app);
-        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SYSTEM_FONTS);
-        player_app_wizard_next(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+        assert(queue->count == 2);
+        while (app->wizard.step != WIZARD_STEP_PLAY) player_app_wizard_next(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && queue->count == 2);
         player_app_wizard_next(app);
     }
     assert(app->active_view == (download ? PLAYER_VIEW_READY_LIBRARY : VIEW_LIBRARY));
@@ -16533,6 +16544,29 @@ static void test_queue_case_tools_try_again(const char *root) {
     assert(queue_case_builds(app, 1));
     queue_case_finish_build(app, true);
     assert(!queue->active);
+    queue_case_end(app);
+
+    /* The setup's own build that can't start: the card's Back leads to the setup, and so does
+       Try again, which starts that build there. */
+    app = queue_case_begin(root, 1);
+    write_tree_file(root, "assets/prereq_manifest.json", queue_case_manifest);
+    write_text_file(tools, "a file where the tools folder belongs");
+    player_app_start_setup_wizard(app);
+    app->inspecting_game = app->games[0];
+    player_app_wizard_added(app);
+    assert(app->active_view == VIEW_ERROR &&
+           strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+    assert(strcmp(app->last_error.recovery_action_label, "Back") == 0);
+    player_app_rebuild_queue_step(app);
+    label = player_error_retry_label(&app->last_error);
+    assert(label && strcmp(label, "Try again") == 0);
+    assert(nk_remove_utf8(tools) == 0);
+    write_tree_file(root, "assets/prereq_manifest.json", "{}");
+    assert(player_app_retry_from_error(app));
+    assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0) && app->active_view == VIEW_SETUP_WIZARD);
+    queue_case_finish_build(app, true);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     package_builder_test_download_available = false;
 #endif
@@ -16601,6 +16635,86 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     player_app_prereq_cancel(app);
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_LIBRARY && queue->paused);
+    assert(player_app_build_queue_remove(app, app->games[0].disc_id));
+    player_app_start_setup_wizard(app);
+    app->inspecting_game = app->games[0];
+    player_app_wizard_added(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+    player_app_prereq_cancel(app);
+    assert(!queue->active && app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+    /* A queue's download goes on behind a card. One that ends there, done or canceled, leaves the
+       card open, and its Back leads to the setup that waited. */
+    player_app_start_setup_wizard(app);
+    app->inspecting_game = app->games[0];
+    player_app_wizard_added(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+    for (int canceled = 0; canceled < 2; ++canceled) {
+        app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+        app->wizard.waiting_tools = true;
+        player_app_set_error(app, "CARD_FIXTURE", "Fixture", "Fixture", "Back to library",
+                             VIEW_LIBRARY);
+        if (canceled) player_app_prereq_finish_cancel(app);
+        else player_app_prereq_complete(app);
+        assert(app->active_view == VIEW_ERROR && !app->wizard.waiting_tools);
+        assert(strcmp(app->last_error.recovery_action_label, "Back") == 0);
+        player_app_error_back(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+        assert(queue->active == !canceled && app->prerequisites.resume_build_pending == !canceled);
+    }
+    /* A download that fails has its own card. Retry download asks again, and Back goes on with
+       the setup, whose build leaves the queue, as after Cancel. So does Back on the card of a
+       Python that Windows won't start (elsewhere it is a missing one). */
+    enum { FAILED_BACK, FAILED_RETRY, FAILED_PYTHON };
+    const PackagePythonCheck no_python = {
+        .status = PACKAGE_PYTHON_BLOCKED, .spawn_error = 5, .path = "C:/tools/python.exe"};
+    for (int way = FAILED_BACK; way <= FAILED_PYTHON; ++way) {
+        player_app_start_setup_wizard(app);
+        app->inspecting_game = app->games[0];
+        player_app_wizard_added(app);
+        assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+        app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+        app->active_view = VIEW_PREREQ_PROGRESS;
+        if (way == FAILED_PYTHON) player_app_prereq_no_python(app, &no_python);
+        else player_app_prereq_fail(app, "PREREQUISITE_DOWNLOAD_FAILED", "Fixture");
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_ERROR && queue->paused);
+        assert(strcmp(app->last_error.recovery_action_label, "Back to library") != 0);
+        if (way == FAILED_RETRY) {
+            player_app_error_recover(app);
+            assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+            player_app_prereq_cancel(app);
+        } else {
+            player_app_error_back(app);
+        }
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+        assert(!app->wizard.waiting_tools && !queue->active);
+    }
+    /* One that fails behind another card leaves that card open. Its Back leads to the setup, and
+       the download's own card waits for the library. */
+    for (int way = FAILED_BACK; way <= FAILED_PYTHON; way += FAILED_PYTHON - FAILED_BACK) {
+        player_app_start_setup_wizard(app);
+        app->inspecting_game = app->games[0];
+        player_app_wizard_added(app);
+        app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+        player_app_set_error(app, "CARD_FIXTURE", "Fixture", "Fixture", "Back to library", VIEW_LIBRARY);
+        if (way == FAILED_PYTHON) player_app_prereq_no_python(app, &no_python);
+        else player_app_prereq_fail(app, "PREREQUISITE_DOWNLOAD_FAILED", "Fixture");
+        char failed[sizeof(app->prerequisites.error_code)];
+        snprintf(failed, sizeof(failed), "%s", app->prerequisites.error_code);
+        assert(app->active_view == VIEW_ERROR &&
+               strcmp(app->last_error.error_code, "CARD_FIXTURE") == 0);
+        assert(strcmp(app->last_error.recovery_action_label, "Back") == 0);
+        player_app_error_back(app);
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && !app->wizard.waiting_tools);
+        player_app_wizard_cancel(app);
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, failed) == 0);
+        player_app_error_back(app);
+        assert(app->active_view == VIEW_LIBRARY);
+    }
+    assert(player_app_build_queue_add(app, 0));
+    player_app_build_queue_pause(app);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     package_builder_test_download_available = false;
 #endif
@@ -16612,6 +16726,30 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_SETUP_WIZARD && queue_case_builds(app, 0));
     queue_case_finish_build(app, true);
+    queue_case_end(app);
+    /* The wizard's own game goes into the durable queue once. */
+    app = queue_case_begin(root, 1);
+    app->inspecting_game = app->games[0];
+    player_app_start_setup_wizard(app);
+    app->wizard.skip_build = true;
+    player_app_wizard_added(app);
+    assert(app->wizard.step == WIZARD_STEP_LOOK && !app->rebuild_queue.active);
+    player_app_start_setup_wizard(app);
+    player_app_wizard_added(app);
+    assert(queue_case_builds(app, 0));
+    player_app_wizard_back(app);
+    player_app_wizard_next(app);
+    assert(app->rebuild_queue.count == 1 && queue_case_builds(app, 0));
+    PlayerApp *restart = calloc(1, sizeof(*restart));
+    assert(restart);
+    snprintf(restart->runtime_root, sizeof(restart->runtime_root), "%s", root);
+    snprintf(restart->settings_path, sizeof(restart->settings_path), "%s", app->settings_path);
+    assert(player_app_rebuild_queue_load(restart) && restart->rebuild_queue.count == 1);
+    assert(restart->rebuild_queue.entries[0].state == PLAYER_REBUILD_PENDING);
+    free(restart);
+    queue_case_finish_build(app, false);
+    while (app->wizard.step != WIZARD_STEP_PLAY) player_app_wizard_next(app);
+    assert(app->active_view == VIEW_ERROR && app->last_error.error_code[0]);
     queue_case_end(app);
     puts("[PLAYER_STATE_TEST] the queue's build tools question waits for a disc setup PASS");
 }
@@ -38054,7 +38192,7 @@ static void assert_cull_build_matches_line(const PlayerApp *app, int index) {
     memset(&config, 0, sizeof(config));
     PlayerPlayResolved play;
     player_play_config_session(&app->settings, game->disc_id,
-                               player_game_has_timing_package(game), false, &config, &play);
+                               player_app_title_60hz_on(app, index), false, &config, &play);
     bool line_cull = strstr(config.ace_spec, ";cull=on") != NULL;
     bool usable = app->title_enhancements[index].cull_available;
     if (with_hook != (line_cull && usable)) {
@@ -38411,15 +38549,20 @@ static void test_play_mode_settings(void) {
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_LIBRARY &&
                app->settings.enhanced.library == PLAYER_PLAY_ENHANCED);
         assert(!player_app_title_cull_on(app, 2));
-        assert(!app->games[2].enhancement_package_id[0] && !app->games[2].enhancement_hook_only);
+        /* The first build is the timing package, which runs the stock code too: Ace later needs
+           no second one (#6152). */
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !app->games[2].enhancement_hook_only);
         assert_cull_build_matches_line(app, 2);
         player_app_cycle_title_play_mode(app, 2);                     /* -> Authentic */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_AUTHENTIC);
-        assert(!player_app_title_cull_on(app, 2) && !app->games[2].enhancement_package_id[0]);
+        assert(!player_app_title_cull_on(app, 2) &&
+               strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         assert_cull_build_matches_line(app, 2);
         player_app_cycle_title_play_mode(app, 2);                     /* -> Enhanced */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_ENHANCED);
-        assert(!player_app_title_cull_on(app, 2) && !app->games[2].enhancement_package_id[0]);
+        assert(!player_app_title_cull_on(app, 2) &&
+               strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         assert_cull_build_matches_line(app, 2);
         /* The session's 60 FPS switch runs a title on Enhanced as Ace (player_play_apply_logic_60),
            so its line carries the title's cull=on and the build carries the culling package
@@ -38431,7 +38574,7 @@ static void test_play_mode_settings(void) {
                !app->games[2].enhancement_hook_only);
         assert_cull_build_matches_line(app, 2);
         player_app_set_experimental_60hz_session(app, false);
-        assert(!app->games[2].enhancement_package_id[0]);
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         player_app_cycle_title_play_mode(app, 2);                     /* -> Ace */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_ACE);
         assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz+fixture-cull") == 0);
@@ -38539,7 +38682,8 @@ static void test_play_mode_settings(void) {
         assert(app->settings.enhanced.part[PLAYER_PART_CULL] == 0);
         player_app_cycle_title_play_mode(app, 2);                     /* Ace -> library */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_LIBRARY);
-        assert(!app->games[2].enhancement_package_id[0]);
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !player_app_title_60hz_on(app, 2));
         /* The library's play mode reselects every title's build: with the session's 60 FPS
            switch, a title following the library on Enhanced runs its timing package, and the
            library turned to Authentic runs none. Failing before: the toggle kept the timing
@@ -38549,13 +38693,14 @@ static void test_play_mode_settings(void) {
         assert(player_game_has_timing_package(&app->games[2]));
         player_app_toggle_library_play_mode(app);                     /* Enhanced -> Authentic */
         assert(app->settings.enhanced.library == PLAYER_PLAY_AUTHENTIC);
-        assert(!app->games[2].enhancement_package_id[0] &&
-               !player_game_has_timing_package(&app->games[2]));
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !player_app_title_60hz_on(app, 2));
         player_app_toggle_library_play_mode(app);                     /* Authentic -> Enhanced */
         assert(app->settings.enhanced.library == PLAYER_PLAY_ENHANCED);
         assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         player_app_set_experimental_60hz_session(app, false);
-        assert(!app->games[2].enhancement_package_id[0]);
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !player_app_title_60hz_on(app, 2));
         /* The culling package alone carries no timing package. */
         GameRecord hook_only = app->games[2];
         snprintf(hook_only.enhancement_package_id, sizeof(hook_only.enhancement_package_id),
@@ -38611,9 +38756,10 @@ static void test_play_mode_settings(void) {
     app->settings.enhanced.library = PLAYER_PLAY_AUTHENTIC;
     player_app_set_experimental_60hz_session(app, true);
     assert(!player_app_title_60hz_on(app, 2));
-    assert(app->games[2].enhancement_package_id[0] == '\0');
+    assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+           !player_app_title_60hz_on(app, 2));
     player_play_resolve(&app->settings, "TEST90003", &r);
-    player_play_apply_logic_60(&r, app->games[2].enhancement_package_id[0] != '\0');
+    player_play_apply_logic_60(&r, player_app_title_60hz_on(app, 2));
     assert(!r.on && r.mode == PLAYER_PLAY_AUTHENTIC && !r.logic_60);
     assert(player_play_launch_line(&r, line, sizeof(line)) && strcmp(line, "off") == 0);
     player_app_set_experimental_60hz_session(app, false);
@@ -38625,14 +38771,15 @@ static void test_play_mode_settings(void) {
     assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
     player_play_resolve(&app->settings, "TEST90003", &r);
     assert(r.mode == PLAYER_PLAY_ENHANCED && !r.logic_60);
-    player_play_apply_logic_60(&r, app->games[2].enhancement_package_id[0] != '\0');
+    player_play_apply_logic_60(&r, player_app_title_60hz_on(app, 2));
     assert(r.on && r.mode == PLAYER_PLAY_ACE && r.logic_60 && r.part[PLAYER_PART_SMOOTH] == 0);
     assert(player_play_launch_line(&r, line, sizeof(line)) &&
            strcmp(line, "v1;tier=ace;af=16;text=off;readout=on;notice=on;wide=off;"
                         "smooth=off;sas=off;tess=off;twin=off") == 0);
     assert(!player_app_title_60hz_on(app, 1) && app->games[1].enhancement_package_id[0] == '\0');
     player_app_set_experimental_60hz_session(app, false);
-    assert(app->games[2].enhancement_package_id[0] == '\0');
+    assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+           !player_app_title_60hz_on(app, 2));
     /* Ace's own off switch on a title that follows the library is an entry of its own: it is
        kept and saved (section 10.9), and holds once the title chooses Ace. */
     player_app_set_title_60hz(app, 1, false);
@@ -45455,7 +45602,8 @@ static void test_play_mode_title_page(void) {
 }
 
 /* #5911: the play mode is kept by disc ID, so both cards of a game and its fan translation
- * start the package it selects, at once and whichever page it was changed on.
+ * start the package it selects, at once and whichever page it was changed on. Without Wider
+ * culling that is the timing package in every mode: it runs the stock code too (#6152).
  *
  * Failing before: only the card the change named was given the other package. */
 static void test_play_mode_reaches_every_card_of_the_disc(void) {
@@ -45485,7 +45633,7 @@ static void test_play_mode_reaches_every_card_of_the_disc(void) {
         assert(strcmp(app->games[2].enhancement_package_id, (expected)) == 0);             \
         assert(app->games[1].enhancement_package_id[0] == '\0');                           \
     } while (0)
-    SHARED_CARDS_ARE("");
+    SHARED_CARDS_ARE(timing);
     app->selected_game_index = 2;
     /* The second card's Play mode button, to Ace. */
     while (player_app_title_play_mode(app, 2) != PLAYER_PLAY_ACE) {
@@ -45494,7 +45642,7 @@ static void test_play_mode_reaches_every_card_of_the_disc(void) {
     SHARED_CARDS_ARE(timing);
     assert(app->request_package_status_retry); /* the open page's new package is looked at */
     player_app_set_title_60hz(app, 0, false);
-    SHARED_CARDS_ARE("");
+    SHARED_CARDS_ARE(timing);
     player_app_set_title_60hz(app, 2, true);
     SHARED_CARDS_ARE(timing);
     /* The Enhanced options page of the second card. */
@@ -45504,7 +45652,7 @@ static void test_play_mode_reaches_every_card_of_the_disc(void) {
     SHARED_CARDS_ARE("shared-60hz+shared-cull");
     assert(app->request_package_status_retry);
     player_app_enhanced_page_set_mode(app, 1); /* Authentic */
-    SHARED_CARDS_ARE("");
+    SHARED_CARDS_ARE(timing);
     player_app_enhanced_page_set_mode(app, 3); /* Ace */
     SHARED_CARDS_ARE("shared-60hz+shared-cull");
     player_app_cycle_title_part(app, 0, PLAYER_PART_CULL); /* to Off */
@@ -46156,7 +46304,7 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
         assert(!app->is_game_running);
     }
 
-    /* The valid timing package must never answer a missing stock package. */
+    /* The headless acceptance checkpoint still requires the stock executable. */
     write_text_file(declaration, timing_declaration);
     player_app_refresh_title_enhancements(app);
     assert(strcmp(app->games[0].enhancement_package_id, timing_id) == 0);
@@ -46170,6 +46318,24 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
     assert(nk_platform_path_missing(report_path) && !app->is_game_running);
     assert(player_app_title_60hz_saved(app, disc_id));
 
+    /* With only the timing package, all three modes use its executable. */
+    app->headless_accept_presented_frames = 0;
+    for (int mode = 0; mode < 3; mode++) {
+        app->inspecting_game = app->games[0];
+        player_app_wizard_look(app, mode != 0, mode == 2);
+        player_app_refresh_title_enhancements(app);
+        assert(strcmp(app->games[0].enhancement_package_id, timing_id) == 0);
+        assert(player_app_launch_game(app, 0));
+        assert(strstr(app->launch_session.executable_path, "-enhanced-fixture-60hz"));
+        assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+        RepeatLaunchReport report = read_repeat_launch_report(report_path);
+        assert(report.valid && remove(report_path) == 0);
+        assert(strcmp(report.logic_60, mode == 2 ? "1" : "0") == 0);
+        assert(mode == 0 ? strcmp(report.ace, "off") == 0 :
+               strstr(report.ace, mode == 2 ? "tier=ace" : "tier=enhanced") != NULL);
+        app->launch_time_ms = 1000u;
+        assert(player_app_monitor_game_session(app, 1600u));
+    }
     native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", NULL);
     native_test_set_env("SR_EXPERIMENTAL_60HZ", NULL);
     native_test_set_env("SR_ACE", NULL);
@@ -46191,6 +46357,7 @@ static const struct { const char *name, *why; } k_authentic_settings[] = {
     {"SR_PRESENT_SCALING", "how the finished picture is fitted to the window"},
     {"SR_VSYNC", "how the finished picture is shown"},
     {"SR_MASTER_VOLUME", "the volume, as on a PSP"},
+    {"SR_GAME_LANGUAGE", "the PSP system language"},
     {"SR_NICKNAME", "the PSP's own setting"},
     {"SR_REDUCE_MOTION", "Nakagawa's menus over the game"},
     {"SR_RENDER_SCALE_NOT_KEPT", "Performance mode: what a row of Nakagawa's pause menu says"},
@@ -46315,9 +46482,10 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"launcher_music_volume", "30"}, {"save_backup_keep", "2"}, {"launcher_game_music", "false"},
     {"launcher_theme", "\"walk-theme\""}, {"theme_unlocks", "[\"walk-theme\"]"},
     {"library_sort", "\"name\""}, {"share_system_libraries", "false"}, {"build_speed", "\"fastest\""},
+    {"welcome_done", "true"},
     {"check_updates_at_start", "true"}, {"update_question_asked", "true"}, {"discord_presence", "true"},
     {"achievements_enabled", "true"}, {"download_cover_art", "true"}, {"cheats", "true"},
-    {"rebuild_prompt_version", "\"0.1.0\""}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},
+    {"rebuild_prompt_version", "\"0.1.0\""}, {"game_language", "7"}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},
     {"master_volume", "35"}, {"pause_in_background", "true"}, {"confirm_button", "\"east\""},
     {"steam_artwork", "true"}, {"online_play_update_question_asked", "true"},
     {"online_play_update_check", "true"}, {"multiplayer_cross_play", "false"}, {"cheat_db_downloaded", "true"},
@@ -46517,6 +46685,7 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
     /* The settings: the library's Authentic and the game's own, with online play and local play, then
        the game's own once more in Performance mode. */
     char *fresh = authentic_start(&w);
+    authentic_expect(fresh, "SR_GAME_LANGUAGE", "1");
     authentic_stop(&w);
     for (int round = 0; round < 3; round++) {
         NkDiscordActivity activity;
@@ -46527,6 +46696,7 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
         assert(dev_log_contains(w.app, "started TEST00001 (Synthetic walk), Authentic"));
         authentic_expect(env, "SR_RESOLUTION_SCALE", "1");
         authentic_expect(env, "SR_ACE", "off");
+        authentic_expect(env, "SR_GAME_LANGUAGE", "7");
         authentic_expect(env, "SR_TEX_REPLACE", "");
         authentic_expect(env, "SR_CHEATS", "0");
         authentic_expect(env, "SR_FAST_FORWARD_SPEED", "3");
@@ -46988,6 +47158,12 @@ static void test_player_nickname(void) {
     assert(player_app_load_settings(app, path) == NK_OK);
     assert(strcmp(app->settings.nickname, "Player") == 0 && app->settings.nickname_asked);
 
+    assert(player_device_language("zh", "HK") == 10 && player_device_language("zh", "CN") == 11);
+    assert(player_device_language("ja", NULL) == 0 && player_device_language("xx", NULL) == 1);
+    assert(app->settings.game_language == 0);
+    player_app_cycle_language(app);
+    assert(player_app_load_settings(back, path) == NK_OK && back->settings.game_language == 1);
+
     /* A true first run, with no settings.json at all: "Player", and the prompt asks. */
     nk_remove_utf8(path);
     player_app_init(app);
@@ -47052,11 +47228,21 @@ static void test_player_update_question(void) {
         *blockers[i] = false;
         assert(player_app_update_question_visible(app));
     }
+    /* Go offline (#4959) keeps it down here and in the setup, which has a step for it (#6152). */
+    for (int offline = 1; offline >= 0; offline--) {
+        nk_offline_force_for_test(offline != 0);
+        app->active_view = VIEW_LIBRARY;
+        assert(player_app_update_question_visible(app) == (offline == 0));
+        player_app_start_setup_wizard(app);
+        assert(app->wizard.updates == (offline == 0));
+    }
+    app->active_view = VIEW_LIBRARY;
 
     player_app_update_question_answer(app, false);
     assert(!player_app_update_question_visible(app) && !app->settings.check_updates_at_start);
     saved = read_text_file(path);
     assert(saved && strstr(saved, "\"update_question_asked\": true") != NULL &&
+           strstr(saved, "\"welcome_done\": true") != NULL &&
            strstr(saved, "\"check_updates_at_start\": false") != NULL);
     free(saved);
     player_app_init(app);
@@ -48222,14 +48408,9 @@ static void test_add_to_steam_artwork_per_title(void) {
     free(app);
 }
 
-/* Audit 2026-11-17 (F-e7f8730a): the setup wizard's Ready step threw away
- * player_app_add_game's result and went on to the library, so a title library.json
- * did not take was reported nowhere and was gone on the next start.
- *
- * Failing before: the Ready step showed the library with no error card. Here the
- * library's folder is a file, so the library write fails. */
-static void test_wizard_ready_step_reports_a_title_not_saved(void) {
-    printf("[PLAYER_STATE_TEST] Subtest: the wizard's Ready step reports a title not saved\n");
+/* A library write fails when the library's folder is a file. */
+static void test_wizard_verify_reports_a_title_not_saved(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: Verify reports a title not saved\n");
     char sep = nk_platform_path_separator();
     char blocker[1024];
     char path[1100];
@@ -48245,16 +48426,19 @@ static void test_wizard_ready_step_reports_a_title_not_saved(void) {
     strcpy(app->library.library_path, path);
 
     seed_entry(&app->inspecting_game, "TEST00063", "Synthetic Wizard Title");
-    app->wizard.step = WIZARD_STEP_READY_LAUNCH;
-    app->active_view = VIEW_SETUP_WIZARD;
-    player_app_wizard_next(app);
+    player_app_start_setup_wizard(app);
+    app->inspecting_game.is_experimental = true;
+    app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
+    app->wizard.skip_build = true;
+    player_app_wizard_add_experimental(app);
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "LIBRARY_WRITE_FAILED") == 0);
-    assert(app->wizard.step == WIZARD_STEP_READY_LAUNCH);
+    assert(app->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+    assert(!app->wizard.extraction_complete && !app->rebuild_queue.active);
 
     assert(nk_remove_utf8(blocker) == 0);
     free(app);
-    printf("[PLAYER_STATE_TEST] the wizard's Ready step reports a title not saved PASS\n");
+    printf("[PLAYER_STATE_TEST] Verify reports a title not saved PASS\n");
 }
 
 static void prereq_resume_set_game(GameRecord *game, const char *disc_id, const char *iso) {
@@ -50684,7 +50868,7 @@ static void test_missing_file_to_add_says_so(void) {
     assert(!app->wizard.extraction_requested && !app->wizard.extraction_cancel_requested);
     player_app_wizard_reset_extraction(app);
     player_app_start_setup_wizard(app);
-    assert(app->wizard.step == WIZARD_STEP_WELCOME && !app->wizard.is_extracting);
+    assert(app->wizard.step == WIZARD_STEP_SELECT_GAME && !app->wizard.is_extracting);
 
     /* A file that is there, a folder and no path at all are not missing. */
     (void)snprintf(kept, sizeof(kept), "%s", "player_state_missing_file_kept.iso");
@@ -51167,6 +51351,13 @@ static void test_disc_copy_line_and_place(void) {
         player_app_content_import_line_end(app, false, true, left != 0);
         assert(app->content_import_notice[0] == '\0');
         assert(strcmp(app->wizard.status_message, said) == 0);
+        /* Back from the disc step leaves the setup: the next one says it, once. */
+        app->active_view = VIEW_LIBRARY;
+        player_app_content_import_line_end(app, false, true, left != 0);
+        player_app_start_setup_wizard(app);
+        assert(strcmp(app->wizard.status_message, said) == 0);
+        player_app_start_setup_wizard(app);
+        assert(app->wizard.status_message[0] == '\0');
         app->active_view = VIEW_PSP_FONTS;
         player_app_content_import_progress(app, true, 42);
         assert(strstr(app->wizard.font_message, "42%"));
@@ -51182,7 +51373,7 @@ static void test_disc_copy_line_and_place(void) {
        a question or a running setup. */
     app->active_view = VIEW_LIBRARY;
     const unsigned flow = app->content_flow_serial;
-#define PLACE() player_app_content_import_place(app, VIEW_LIBRARY, WIZARD_STEP_WELCOME, flow)
+#define PLACE() player_app_content_import_place(app, VIEW_LIBRARY, WIZARD_STEP_SELECT_GAME, flow)
     assert(PLACE() == PLAYER_IMPORT_OPENS);
     player_app_set_view(app, VIEW_SETTINGS);
     assert(PLACE() == PLAYER_IMPORT_WAITS && player_app_card_may_open(app));
@@ -51209,7 +51400,7 @@ static void test_disc_copy_line_and_place(void) {
     assert(player_app_failure_may_open(app));
     for (size_t i = 0; i < sizeof(cards) / sizeof(cards[0]); ++i) {
         player_app_set_view(app, cards[i]);
-        assert(player_app_content_import_place(app, cards[i], WIZARD_STEP_WELCOME,
+        assert(player_app_content_import_place(app, cards[i], WIZARD_STEP_SELECT_GAME,
                                                app->content_flow_serial) == PLAYER_IMPORT_OPENS);
         assert(!player_app_failure_may_open(app));
     }
@@ -58147,16 +58338,11 @@ static int run_player_state_test(int argc, char **argv) {
 
         player_app_start_setup_wizard(wiz);
         assert(wiz->active_view == VIEW_SETUP_WIZARD);
-        assert(wiz->wizard.step == WIZARD_STEP_WELCOME);
+        assert(wiz->wizard.step == WIZARD_STEP_SELECT_GAME);
         /* The Game step draws the status line as the reason no disc is chosen:
            a new wizard has nothing to report (the walkthrough saw a welcome
            sentence there in the warning colour). */
         assert(wiz->wizard.status_message[0] == '\0');
-
-        player_app_wizard_next(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_next(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_SELECT_GAME);
 
         /* Moving next without selected ISO requests file picker */
         wiz->request_file_picker = false;
@@ -58204,18 +58390,23 @@ static int run_player_state_test(int argc, char **argv) {
         assert(strlen(staged_library_path) < sizeof(wiz->library.library_path));
         memcpy(wiz->library.library_path, staged_library_path,
                strlen(staged_library_path) + 1);
-        assert(player_app_register_staged_game(wiz) == true);
+        assert(player_app_register_staged_game(wiz, PLAYER_STAGE_TITLE_STAGED));
+        assert(wiz->wizard.files_copied);
         assert(wiz->game_count == 1);
         assert(player_app_find_game_by_disc_id(wiz, "UCUS98701") == 0);
         assert(wiz->games[0].extracted_asset_count == 4);
-        assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
-        /* The setup wizard's own copy ends on the library; a copy that Add to library on the
-           disc card started opens the game's page (#4917). */
-        assert(!wiz->open_added_title);
+        assert(wiz->active_view == VIEW_SETUP_WIZARD);
+        /* The setup's own copy goes on in the setup; a copy that Add to library on the disc card
+           started opens the game's page (#4917). */
+        assert(wiz->wizard.setup_copy && !wiz->open_added_title);
+        wiz->wizard.setup_copy = false;
         wiz->wizard.from_disc_card = true;
-        assert(player_app_register_staged_game(wiz) && wiz->game_count == 1);
+        assert(player_app_register_staged_game(wiz, PLAYER_STAGE_TITLE_STAGED) && wiz->game_count == 1);
         assert(wiz->open_added_title && strcmp(wiz->added_title.disc_id, "UCUS98701") == 0);
         assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
+        wiz->open_added_title = wiz->wizard.from_disc_card = false;
+        wiz->wizard.setup_copy = true;
+        wiz->active_view = VIEW_SETUP_WIZARD;
         static NkLibrary persisted;  /* too large for the stack (NK_MAX_GAMES) */
         assert(nk_library_load(&persisted, staged_library_path) == NK_OK);
         const NkGameEntry *persisted_game = nk_library_find_by_disc_id(&persisted, "UCUS98701");
@@ -58223,23 +58414,43 @@ static int run_player_state_test(int argc, char **argv) {
         assert(persisted_game->assets_staged == true);
         assert(persisted_game->extracted_audio_count == 1);
         player_app_wizard_finish_extraction(wiz, NK_OK, NULL);
-        assert(wiz->wizard.step == WIZARD_STEP_READY_LAUNCH);
-        assert(wiz->wizard.extraction_complete == true);
-        assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
-
-        /* Back navigation */
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_SYSTEM_FONTS);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_SELECT_GAME);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_WELCOME);
-        player_app_wizard_back(wiz);
+        assert(wiz->wizard.step == WIZARD_STEP_LOOK && wiz->wizard.extraction_complete);
+        assert(wiz->active_view == VIEW_SETUP_WIZARD);
+        for (int mask = 0; mask < 8; mask++) {
+            wiz->wizard.controls = (mask & 1) != 0;
+            wiz->wizard.name = (mask & 2) != 0;
+            wiz->wizard.updates = (mask & 4) != 0;
+            for (int bit = 0; bit < 3; bit++) {
+                if (!(mask & (1 << bit))) continue;
+                player_app_wizard_next(wiz);
+                assert(wiz->wizard.step == (WizardStep)(WIZARD_STEP_CONTROLS + bit));
+                /* The setup draws the name's page itself, and passing it answers the question. */
+                assert(!player_app_nickname_prompt_visible(wiz));
+                if (wiz->wizard.step == WIZARD_STEP_NAME) wiz->settings.nickname_asked = false;
+            }
+            player_app_wizard_next(wiz);
+            assert(wiz->wizard.step == WIZARD_STEP_PLAY && (!wiz->wizard.name || wiz->settings.nickname_asked));
+            if (wiz->wizard.updates) {
+                /* Back passes a question by that was answered; its chip stays. */
+                wiz->wizard.updates_answered = true;
+                player_app_wizard_back(wiz);
+                assert(wiz->wizard.step < WIZARD_STEP_UPDATES && wiz->wizard.updates);
+                wiz->wizard.updates_answered = false;
+            }
+            while (wiz->wizard.step > WIZARD_STEP_LOOK) player_app_wizard_back(wiz);
+            player_app_wizard_back(wiz);
+            assert(wiz->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+            player_app_wizard_next(wiz);
+            assert(wiz->wizard.step == WIZARD_STEP_LOOK && !wiz->wizard.extraction_requested);
+        }
+        player_app_wizard_cancel(wiz);
         assert(wiz->active_view == VIEW_LIBRARY);
+        player_app_start_setup_wizard(wiz);
+        player_app_wizard_begin_extraction(wiz);
+        assert(player_app_register_staged_game(wiz, PLAYER_STAGE_TITLE_REUSED));
+        player_app_wizard_finish_extraction(wiz, NK_OK, NULL);
+        assert(wiz->wizard.extraction_complete && !wiz->wizard.files_copied);
+        assert(!wiz->wizard.status_message[0]);
         remove(staged_library_path);
         {
             char staged_library_bak[720];
@@ -59857,10 +60068,9 @@ static int run_player_state_test(int argc, char **argv) {
         nk_library_init(&psp_app->library);
         player_app_set_runtime_root(psp_app, per_user);
 
+        player_app_set_view(psp_app, VIEW_PSP_FONTS);
         player_app_refresh_font_status(psp_app);
         assert(psp_app->wizard.font_own_count == 0);
-        assert(strstr(psp_app->wizard.font_summary,
-                      "None of the 18 PSP fonts is your PSP's original yet") != NULL);
 
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots, 2) == false);
         assert(strstr(psp_app->wizard.font_message, "No PSP fonts were found on this PC's drives. "
@@ -59887,6 +60097,7 @@ static int run_player_state_test(int argc, char **argv) {
         /* The message names the storage and the drive's own name, never the folder's path: a
            Linux mount point such as /media/<user>/<drive> holds the user's name (#1630). */
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots, 4));
+        assert(psp_app->active_view == VIEW_PSP_FONTS);
         assert(strncmp(psp_app->wizard.font_message,
                        "From your PSP's Memory Stick (drive2), the first of several drives with "
                        "PSP fonts: Imported 3 PSP font file(s)", 110) == 0);
@@ -59907,8 +60118,6 @@ static int run_player_state_test(int argc, char **argv) {
             nk_font_latin_index_states(per_user, own_font_dir, own_latin);
             assert(nk_font_own_font_count_from_states(own_states, own_latin) == 3);
         }
-        assert(strstr(psp_app->wizard.font_summary,
-                      "3 of the 18 PSP fonts are your PSP's originals") != NULL);
         assert(strcmp(psp_app->wizard.font_latin_index_detail[0], "L1 exact ltn0.pgf") == 0);
         assert(strncmp(psp_app->wizard.font_latin_index_detail[1], "L2 missing; fallback ", 21) == 0);
 
@@ -59951,7 +60160,6 @@ static int run_player_state_test(int argc, char **argv) {
         assert(strstr(psp_app->wizard.font_message, "Imported 18 PSP font file(s)") != NULL);
         assert(strstr(psp_app->wizard.font_message, "several drives") == NULL);
         assert(psp_app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
-        assert(strcmp(psp_app->wizard.font_summary, "All 18 PSP fonts are your PSP's originals.") == 0);
 
         /* Replacement fonts and the game page's font note (owner request 2026-11-19). */
         printf("[PLAYER_STATE_TEST] Subtest: replacement fonts are stand-ins; the font note\n");
@@ -60003,7 +60211,6 @@ static int run_player_state_test(int argc, char **argv) {
             assert(strcmp(psp_app->wizard.font_slot_detail[NK_FONT_SLOT_JAPANESE],
                           "Japanese: a replacement font.") == 0);
             assert(strcmp(psp_app->wizard.font_latin_index_detail[0], "L1 replacement ltn0.pgf") == 0);
-            assert(strstr(psp_app->wizard.font_summary, "None of the 18 PSP fonts") != NULL);
 
             /* The launch check names them as replacements, and still does not block. */
             snprintf(psp_app->inspecting_game.disc_id, sizeof(psp_app->inspecting_game.disc_id),
@@ -61554,7 +61761,7 @@ static int run_player_state_test(int argc, char **argv) {
             assert(!x_app->title_enhancements[1].available);
             assert(x_app->title_enhancements[1].problem[0] == '\0');
             assert(!player_app_title_60hz_on(x_app, 0));
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             assert(x_app->games[1].enhancement_package_id[0] == '\0');
             /* Remove from library also plans the title's enhanced build. */
             {
@@ -61584,7 +61791,7 @@ static int run_player_state_test(int argc, char **argv) {
                Authentic, and never saved. With the library's default Authentic it selects
                nothing (docs/ENHANCEMENT_CONTRACT.md section 10.5); on Enhanced, it does. */
             player_app_set_experimental_60hz_session(x_app, true);
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             x_app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
             player_app_set_experimental_60hz_session(x_app, true);
             assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
@@ -61597,7 +61804,7 @@ static int run_player_state_test(int argc, char **argv) {
             assert(x_reload->settings.vsync == x_app->settings.vsync);
             assert(x_reload->settings.title_play_count == 0);
             player_app_set_experimental_60hz_session(x_app, false);
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             x_app->settings.enhanced.library = PLAYER_PLAY_AUTHENTIC;
 
             /* The per-title switch: Ace with its 60 FPS game logic, saved,
@@ -61674,7 +61881,7 @@ static int run_player_state_test(int argc, char **argv) {
 
             /* Off again: the authentic package, and Ace saved with that part off. */
             player_app_set_title_60hz(x_app, 0, false);
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             memset(x_reload, 0, sizeof(*x_reload));
             assert(player_app_load_settings(x_reload, test_settings_path) == NK_OK);
             assert(!player_app_title_60hz_saved(x_reload, "TEST80001"));
@@ -63408,10 +63615,13 @@ static int run_player_state_test(int argc, char **argv) {
             block_work.game.enhancement_hook_only = true;
             assert(player_launch_achievements_block(&block_work) == NULL);
             block_work.game.enhancement_hook_only = false;
+            assert(player_launch_achievements_block(&block_work) == NULL);
+            block_work.timing_enabled = true;
             assert(player_launch_achievements_block(&block_work) != NULL &&
                    strstr(player_launch_achievements_block(&block_work), "60 FPS") != NULL);
             assert(player_launch_achievements_block(NULL) == NULL);
             block_work.game.enhancement_package_id[0] = '\0';
+            block_work.timing_enabled = false;
 
             /* #5659: a title file that loads its game at address 0 (Hot Shots Tennis is the one
                here) keeps the game's memory outside the PSP addresses the achievements read, so
@@ -63461,6 +63671,7 @@ static int run_player_state_test(int argc, char **argv) {
                 } else {
                     snprintf(block_work.game.enhancement_package_id,
                              sizeof(block_work.game.enhancement_package_id), "synthetic-60");
+                    block_work.timing_enabled = true;
                 }
                 const char *why = player_launch_achievements_block(&block_work);
                 assert(why != NULL);
@@ -64032,19 +64243,10 @@ static int run_player_state_test(int argc, char **argv) {
         dev->settings.developer_mode = true;
         dev->active_view = VIEW_ONLINE_SETTINGS;
 
-        /* The wizard step: Welcome -> Developer -> Select game, and skipping
-           turns developer mode off. Every first run passes through it: it needs no game. */
-        dev->active_view = VIEW_SETUP_WIZARD;
-        dev->wizard.step = WIZARD_STEP_WELCOME;
-        player_app_wizard_next(dev);
-        assert(dev->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_skip_options(dev);
-        assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME);
-        assert(!dev->settings.developer_mode);
+        player_app_start_setup_wizard(dev);
+        assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME && dev->settings.developer_mode);
         player_app_wizard_back(dev);
-        assert(dev->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_next(dev);
-        assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME);
+        assert(dev->active_view == VIEW_LIBRARY && dev->settings.developer_mode);
         assert(dev->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
         free(dev);
     }
@@ -68742,7 +68944,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_prototype_expansion_follows_its_entry_key();
     test_prototype_old_key_keeps_its_catalog_entry();
     test_game_build_check_names_the_executable_build();
-    test_wizard_ready_step_reports_a_title_not_saved();
+    test_wizard_verify_reports_a_title_not_saved();
     test_prerequisite_resume_follows_the_title();
     test_picker_reply_must_match_its_request();
     test_only_the_players_move_cancels_a_pick();

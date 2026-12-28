@@ -119,6 +119,7 @@ typedef enum {
     PLAYER_UI_ACTION_PRIMARY,
     PLAYER_UI_ACTION_OPEN_SAVE_FOLDER,
     PLAYER_UI_ACTION_START_WIZARD,
+    PLAYER_UI_ACTION_WELCOME,
     PLAYER_UI_ACTION_OPEN_SETTINGS,
     PLAYER_UI_ACTION_CANCEL_BUILD,     /* ask before stopping a running build */
     PLAYER_UI_ACTION_KEEP_JOB,
@@ -537,6 +538,7 @@ typedef struct {
     size_t page_index;
     size_t page_size;
     size_t columns;
+    float card_height; /* zero for the roomy grid */
     size_t selected_index;
     float logical_width;
     const char *page_label;
@@ -607,20 +609,16 @@ typedef struct {
 typedef enum {
     PLAYER_UI_WIZARD_NONE = 0,
     PLAYER_UI_WIZARD_NEXT,
+    PLAYER_UI_WIZARD_SKIP_BUILD, PLAYER_UI_WIZARD_AUTHENTIC, PLAYER_UI_WIZARD_ENHANCED,
+    PLAYER_UI_WIZARD_ACE, PLAYER_UI_WIZARD_TEXT, PLAYER_UI_WIZARD_MAP,
+    PLAYER_UI_WIZARD_SOUTH, PLAYER_UI_WIZARD_EAST, PLAYER_UI_WIZARD_YES, PLAYER_UI_WIZARD_NO,
     PLAYER_UI_WIZARD_BACK,
     PLAYER_UI_WIZARD_CANCEL,             /* leave the wizard (skip to library, cancel) */
     PLAYER_UI_WIZARD_CHOOSE_ISO,         /* open the file picker */
     PLAYER_UI_WIZARD_CHOOSE_DIFFERENT,   /* back to Select Game and open the picker */
     PLAYER_UI_WIZARD_ADD_EXPERIMENTAL,   /* add the inspected experimental title */
-    PLAYER_UI_WIZARD_ACCEPT_FONTS,       /* confirm the fonts step and continue */
-    PLAYER_UI_WIZARD_CYCLE_RESOLUTION,
-    PLAYER_UI_WIZARD_IMPORT_FONTS,       /* open the font folder picker */
-    PLAYER_UI_WIZARD_REMOVE_FONTS,       /* ask, as Settings > PSP fonts does */
-    PLAYER_UI_WIZARD_FINISH,             /* save to the library, and launch when ready */
+    PLAYER_UI_WIZARD_FINISH,             /* launch the saved game */
     PLAYER_UI_WIZARD_GO_TO_LIBRARY,
-    PLAYER_UI_WIZARD_TOGGLE_DEVELOPER,
-    PLAYER_UI_WIZARD_SKIP_OPTIONS,       /* both off, on to the game step */
-    PLAYER_UI_WIZARD_PSP_FONTS,          /* find a connected PSP's copied fonts and import them */
     PLAYER_UI_WIZARD_CHECK_AGAIN,        /* check the same disc again, with no new import */
     PLAYER_UI_WIZARD_OPEN_INPUT_FOLDER,  /* open the folder the disc's files go in */
     PLAYER_UI_WIZARD_CHOOSE_FILES        /* Android: choose those files instead (#4871) */
@@ -635,7 +633,6 @@ typedef struct {
     uint32_t rgba;        /* the status word's colour */
 } PlayerUiCheckRow;
 
-#define PLAYER_UI_WIZARD_FONT_LINES 24u
 #define PLAYER_UI_WIZARD_CHECKS 10u
 
 /* What a one-line outcome says, which picks its colour: muted, ready,
@@ -647,16 +644,16 @@ typedef enum {
     PLAYER_UI_NOTE_ERROR
 } PlayerUiNoteKind;
 
-/* The setup wizard's steps that a first run shows: Welcome, Developer
-   mode, Select game and Verify. Copying the files ends on the library
-   card, and the fonts are imported in Settings > PSP fonts. */
-#define PLAYER_UI_WIZARD_ROUTE_STEPS 4
+#define PLAYER_UI_WIZARD_ROUTE_STEPS 6
 
-/* The setup wizard (VIEW_SETUP_WIZARD). step is 0-5: Welcome, Developer
-   mode, Select game, Verify, then Fonts and system and Ready, which only the
-   older state-only callers reach. */
 typedef struct {
     int step;
+    unsigned omitted;
+    bool enhanced, ace_available, ace, confirm_east, unknown_pad, building;
+    const char *text_size;
+    const char *nickname, *language;
+    const char *south_name, *east_name;     /* what the pad prints on the two buttons */
+    int percent;
     /* Select game */
     bool has_iso;
     bool iso_selected;
@@ -670,6 +667,7 @@ typedef struct {
     /* The progress is a PSN package turning back into its disc image (#295). */
     bool converting_package;
     bool extraction_complete;
+    bool files_copied;
     bool extraction_failed;
     bool experimental;
     bool recorded;   /* experimental, but on the compatibility list (Hot Shots Tennis) */
@@ -687,21 +685,8 @@ typedef struct {
     int total_files;
     int extraction_percent;
     const char *current_file;
-    /* Fonts and system */
-    const char *resolution_line;
-    const char *controller_line;
-    const char *font_lines[PLAYER_UI_WIZARD_FONT_LINES];
-    size_t font_line_count;
-    const char *font_message;
-    PlayerUiNoteKind font_message_kind;
-    const char *font_summary;       /* how many of the PSP fonts are the user's own */
-    bool font_imports_present;      /* there is an imported font to remove */
-    bool fonts_all_own;
-    /* Ready */
+    /* Play */
     bool runtime_ready;
-    const char *summary_line;
-    /* Developer mode */
-    bool developer_mode;
     float logical_width;
     float logical_height;
     /* Verify, blocked: the files the disc needs (#308). With files, the step
@@ -710,7 +695,6 @@ typedef struct {
     /* What the last pick of the game's own files left out (#4871), or NULL. */
     const char *input_note;
     NkHostKind host;                /* as PlayerUiLibraryModel.host */
-    NkDeviceForm form;
     bool build_unavailable;         /* independent of the device wording */
 } PlayerUiWizardModel;
 
@@ -792,7 +776,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE,
     PLAYER_UI_SETTINGS_PAGE_FONTS,
-    PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS, /* the question, over PSP fonts or the wizard (#5592) */
+    PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS, /* the question over PSP fonts (#5592) */
     PLAYER_UI_SETTINGS_PAGE_UPDATES,      /* VIEW_UPDATES: check for updates */
     PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, /* VIEW_CONFIRM_FACTORY_RESET */
     PLAYER_UI_SETTINGS_PAGE_FACTORY_DELETE, /* the same view, asking the second question */
@@ -894,6 +878,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE,
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
     PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST,  /* Automatic, On, Off */
+    PLAYER_UI_SETTINGS_LANGUAGE,
     PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE,      /* Standard, Large, Larger (100, 125, 150%) */
     PLAYER_UI_SETTINGS_CYCLE_LAUNCHER_THEME, /* the next theme offered (launcher_themes.h) */
     PLAYER_UI_SETTINGS_OPEN_ACE,             /* Settings > Enhanced, the library's page */
@@ -1161,6 +1146,7 @@ typedef struct {
     const char *controller_line;    /* "Keyboard ready" or the pad's name */
     const char *saves_folder;
     const char *notice;             /* a settings notice (a failed save), or NULL */
+    const char *language;
     const char *nickname;           /* the console nickname games read (#2197) */
     /* The graphics preset's note (#2150): where the preset applies, or NULL for Custom. Settings >
        Enhanced draws it in the panel while the Graphics preset row has focus. */
@@ -1777,16 +1763,15 @@ enum {
     PLAYER_UI_ID_ERROR_REPORT = 0x4204u,
     PLAYER_UI_ID_ERROR_REPORTS = 0x4205u,
     PLAYER_UI_ID_ERROR_ISSUE = 0x4206u,
+    PLAYER_UI_ID_WIZARD_ACE = 0x430Bu,
+    PLAYER_UI_ID_WIZARD_TEXT = 0x430Cu,
+    PLAYER_UI_ID_LANGUAGE = 0x430Du,
     PLAYER_UI_ID_WIZARD_PRIMARY = 0x4301u,
     PLAYER_UI_ID_WIZARD_SECOND = 0x4302u,
     PLAYER_UI_ID_WIZARD_BACK = 0x4303u,
     PLAYER_UI_ID_WIZARD_CANCEL = 0x4304u,
-    PLAYER_UI_ID_WIZARD_IMPORT_FONTS = 0x4305u,
-    PLAYER_UI_ID_WIZARD_REMOVE_FONTS = 0x4306u,
-    PLAYER_UI_ID_WIZARD_DEVELOPER = 0x4308u,
     PLAYER_UI_ID_WIZARD_OPEN_FOLDER = 0x4309u,
-    PLAYER_UI_ID_WIZARD_PSP_FONTS = 0x430Au,
-    PLAYER_UI_ID_WIZARD_CHOOSE_FILES = 0x430Bu,
+    PLAYER_UI_ID_WIZARD_CHOOSE_FILES = 0x430Eu,
     PLAYER_UI_ID_LIBRARY_ITEM_BASE = 0x10000u,       /* + the title's index, up to NK_MAX_GAMES */
     PLAYER_UI_ID_TITLE_BACK = 0x2001u,
     PLAYER_UI_ID_TITLE_PRIMARY = 0x2002u,
@@ -1876,6 +1861,7 @@ enum {
     PLAYER_UI_ID_QUIT_LAYER = 0x0F04u,
     PLAYER_UI_ID_QUIT_NOTICE = 0x0F05u,
     PLAYER_UI_ID_QUIT_TEXT = 0x0F06u,
+    PLAYER_UI_ID_BUILD_RING = 0x0F07u,
     PLAYER_UI_ID_ABOUT_NOTICES = 0x3001u,
     PLAYER_UI_ID_ABOUT_LOVE_ALL = 0x3002u,         /* About's Love All, once the code is found */
     PLAYER_UI_ID_LOVE_ALL_BACK = 0x3003u,          /* Love All's Back */
@@ -2168,10 +2154,15 @@ size_t player_ui_library_page_size(float logical_width, float logical_height,
    height from the grid's. */
 size_t player_ui_library_page_size_with_demos(float logical_width, float logical_height,
                                               size_t demo_count, size_t *columns_out);
+void player_ui_fit_viewport(NkUiViewport *viewport, bool compact);
+bool player_ui_compact(int form, float width_dp, float height_dp);
+
 /* Any of those at a text scale (nk_ui_text_scale_for_viewport): the functions
    above are 1, the design text size. A larger text size widens the narrowest
    card and makes cards, the heading row and TEST THIS PC taller, so a page
    holds fewer cards. `finding` is the find box's page; it ignores demo_count. */
+size_t player_ui_library_grid_size(float width, float height, bool finding, size_t demos,
+                                   float text_scale, bool compact, size_t *columns, float *card_height);
 size_t player_ui_library_page_size_at(float logical_width, float logical_height,
                                       float text_scale, bool finding, size_t demo_count,
                                       size_t *columns_out);
@@ -2194,6 +2185,29 @@ void player_ui_library_status(PlayerUiTitle *title, const NkUiTheme *theme, bool
 
 /* The library's find box, for a tap on it. */
 NkUiId player_ui_library_find_box(void);
+typedef enum {
+    PLAYER_OPEN_OTHER, PLAYER_OPEN_START, PLAYER_OPEN_WELCOME, PLAYER_OPEN_LIBRARY,
+    PLAYER_OPEN_SETUP /* plus the step number */
+} PlayerOpeningPage;
+
+typedef struct {
+    bool start, welcome, loading, demo, drawn, moving;
+    bool welcomed; /* this run showed the welcome page: it asks nothing over the library */
+    int page, from;
+    double since, tick;
+    float level;
+} PlayerOpening;
+
+PlayerOpening *player_ui_opening(PlayerUiNk *player);
+PlayerOpening player_ui_start(bool direct, bool named, bool window, bool games, bool saved,
+                              bool nickname);
+bool player_ui_skip_start(PlayerOpening *opening);
+void player_ui_opening_frame(PlayerOpening *opening, NkUi *ui, NkUiScale scale, double now,
+                             bool reduce, int destination);
+PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start);
+/* Which of the setup's chips (GAME is 0, PLAY the last) a wizard step belongs to. */
+int player_ui_wizard_chip(int step);
+
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
 PlayerUiAction player_ui_screen_title(NkUi *ui,
@@ -2741,6 +2755,10 @@ bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t userna
 bool player_ui_nk_nickname_open(const PlayerUiNk *player);
 /* True while "Tell me when a newer version is out?" is on screen (#5840). */
 bool player_ui_nk_update_question_open(const PlayerUiNk *player);
+/* True while the build queue's page is on screen, over a setup page too (#6152). */
+bool player_ui_nk_queue_open(const PlayerUiNk *player);
+/* Physical South and East choose directly only on the two answer buttons. */
+bool player_ui_nk_confirm_choice_focused(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);

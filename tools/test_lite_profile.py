@@ -87,7 +87,7 @@ LEFT_ALONE = {
                          "SR_HIGH_CONTRAST_FOCUS", "SR_PAUSE_IN_BACKGROUND", "SR_PRESENT_SCALING", "SR_REDUCE_MOTION",
                          "SR_VSYNC"),
     # What a PSP's owner sets on the console itself.
-    "console settings": ("SR_HOST_TIME_ZONE", "SR_NICKNAME"),
+    "console settings": ("SR_GAME_LANGUAGE", "SR_HOST_TIME_ZONE", "SR_NICKNAME"),
     # Inert while the table fixes SR_ADHOC_ENABLED=0 and SR_CHEATS=0.
     "online-play and cheat details": ("SR_ADHOC_BUILD", "SR_ADHOC_CROSS_PLAY", "SR_ADHOC_NAME_MARK",
                                       "SR_ADHOC_OFF_FILE", "SR_ADHOC_PORT_OFFSET",
