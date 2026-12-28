@@ -2263,11 +2263,11 @@ _IMPORT_STATEMENT = re.compile(
     r"(?:^|[;:])[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
 
 
-def _imported_names(text: str) -> list[tuple[str, list[str]]]:
+def _imported_names(text: str, strings: bool = True) -> list[tuple[str, list[str]]]:
     """``(module, names)`` for each import in *text*: ``("", ["a.b", "d"])`` for ``import a.b as c, d``
-    and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Python's parser finds them, also in the
-    strings, because a test can hand code to another Python; text that it refuses is searched line by
-    line."""
+    and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Python's parser finds them, with *strings*
+    also in the strings, because a test can hand code to another Python; text that it refuses is
+    searched line by line."""
 
     def names(listing: str) -> list[str]:
         cleaned = re.sub(r"#[^\n]*", " ", listing).replace("(", " ").replace(")", " ").replace("\\", " ")
@@ -2287,17 +2287,17 @@ def _imported_names(text: str) -> list[tuple[str, list[str]]]:
             found.append(("", [alias.name for alias in node.names]))
         elif isinstance(node, ast.ImportFrom):
             found.append(("." * node.level + (node.module or ""), [alias.name for alias in node.names]))
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "import" in node.value:
+        elif strings and isinstance(node, ast.Constant) and isinstance(node.value, str) and "import" in node.value:
             found.extend(_imported_names(node.value))
     return found
 
 
 def _import_targets(tools_dir: Path, module_path: Path, text: str,
-                    deleted: frozenset[str] = frozenset()) -> set[str]:
+                    deleted: frozenset[str] = frozenset(), strings: bool = True) -> set[str]:
     """The ``tools/`` Python files *module_path* imports, as strings: ``import x``, ``import pkg.mod``,
     ``from x import y``, ``from pkg import mod`` (a submodule), ``from tools import x`` and the
     relative imports of a package module.  A name that is neither a file under *tools_dir* nor in
-    *deleted* (the files a change removed) is left out."""
+    *deleted* (the files a change removed) is left out.  *strings*: see ``_imported_names``."""
 
     def candidates(parts: list[str], base: Path) -> list[Path]:
         if parts and parts[0] == "tools" and base == tools_dir:
@@ -2308,7 +2308,7 @@ def _import_targets(tools_dir: Path, module_path: Path, text: str,
         return [stem.with_name(stem.name + ".py"), stem / "__init__.py"]
 
     found: set[Path] = set()
-    for source, listed in _imported_names(text):
+    for source, listed in _imported_names(text, strings):
         if not source:
             for name in listed:
                 found.update(candidates(name.split("."), tools_dir))
@@ -2667,19 +2667,26 @@ def _runs_tool(path: str) -> re.Pattern[str]:
 
 def _tool_users(path: str, root: Path) -> set[str]:
     """The test modules that import the tool at *path* or run it (``_runs_tool``); when there is none,
-    those that import it through another tool.  *path* may be a file the change deleted."""
+    those that import it through another tool.  A module with the import only in a string is one more
+    in both cases: the string can be code for another Python or just an example, so it never takes the
+    place of the others.  *path* may be a file the change deleted."""
     target = str(root / path)
     deleted = frozenset() if (root / path).is_file() else frozenset({target})
     tool = PurePosixPath(path)
     word = tool.parent.name if tool.name == "__init__.py" else tool.stem
     runs = _runs_tool(path)
-    users = {
-        module_name for module_name, module_path, text in _test_module_texts(root)
-        if word in text and (
-            target in _import_targets(root / "tools", module_path, text, deleted)
-            or (module_name not in _TOOL_NAME_ONLY and runs.search(text)))
-    }
-    return users or {module for module, helpers in _imported_helpers(root, deleted).items() if target in helpers}
+    users: set[str] = set()
+    quoted: set[str] = set()
+    for module_name, module_path, text in _test_module_texts(root):
+        if word not in text:
+            continue
+        if target in _import_targets(root / "tools", module_path, text, deleted, strings=False) or (
+                module_name not in _TOOL_NAME_ONLY and runs.search(text)):
+            users.add(module_name)
+        elif target in _import_targets(root / "tools", module_path, text, deleted):
+            quoted.add(module_name)
+    return quoted | (users or {
+        module for module, helpers in _imported_helpers(root, deleted).items() if target in helpers})
 
 
 def _tool_readers(paths: list[str], root: Path | None = None) -> dict[str, ToolReaders]:

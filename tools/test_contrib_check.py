@@ -762,6 +762,26 @@ class TestImportedHelperSelection(unittest.TestCase):
                 """), encoding="utf-8")
             self.assertIn("tools.test_user", contrib_check._source_tests_for_paths(["src/rt/other.c"], root))
 
+    def test_an_import_in_a_string_adds_a_test_and_replaces_none(self) -> None:
+        """A string with an import can be code for another Python or only an example, so the test that
+        imports the tool through another one stays selected beside it."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._root(scratch)
+            for name, text in {
+                "maker.py": "answer = 41\n",
+                "wrap.py": "from tools.maker import answer\n",
+                "test_read.py": "from tools import wrap\n",
+                "test_syntax.py": "import ast\nTREE = ast.parse('import maker')\n",
+            }.items():
+                (root / "tools" / name).write_text(text, encoding="utf-8")
+            self.assertEqual(contrib_check._tool_users("tools/maker.py", root),
+                             {"tools.test_read", "tools.test_syntax"})
+            (root / "tools" / "test_direct_user.py").write_text("from tools import maker\n", encoding="utf-8")
+            for cached in (contrib_check._test_module_texts, contrib_check._imported_helpers):
+                getattr(cached, "cache_clear", lambda: None)()
+            self.assertEqual(contrib_check._tool_users("tools/maker.py", root),
+                             {"tools.test_direct_user", "tools.test_syntax"})
+
     def test_importing_a_fixture_does_not_run_unrelated_test_methods(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = self._root(scratch)
