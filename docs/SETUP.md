@@ -2232,7 +2232,7 @@ itself. `<name>` is the start of the list's own SHA-256.
 - A second window waits for the first one's unpacking and uses its result.
 - After an update the first build unpacks the new release's tools. The old folder is deleted once the
   new one is checked, unless a build runs.
-- The tools take about 240 MB there. **Remove build tools** deletes them; the next build unpacks them
+- The tools take about 270 MB there. **Remove build tools** deletes them; the next build unpacks them
   again.
 
 The installer, the Linux archive and a source checkout hold their folders unpacked and use them in
