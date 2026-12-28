@@ -19,6 +19,15 @@
 extern "C" {
 #endif
 
+/* A runtime with no child processes must not even include spawn.h. */
+#ifndef NK_HAS_SPAWN
+#if defined(__3DS__) || defined(NK_NEWLIB_DATA)
+#define NK_HAS_SPAWN 0
+#else
+#define NK_HAS_SPAWN 1
+#endif
+#endif
+
 /* Standardized structured data directory categories */
 typedef enum {
     NK_PATH_CONFIG,  /* User preferences & settings */

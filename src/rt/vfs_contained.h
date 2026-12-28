@@ -147,7 +147,8 @@
  * evidence rather than a claim; production builds never define it. */
 #if defined(SR_CD_FORCE_UNSUPPORTED_BACKEND)
 #define SR_CD_BACKEND_NONE 1
-#elif defined(__3DS__) || defined(SR_CD_TEST_FAT)
+#elif defined(__3DS__) || defined(SR_CD_TEST_FAT) || defined(SR_CD_FAT)
+/* Share the link-free FAT operations with single-process newlib ports. */
 #define SR_CD_BACKEND_3DS 1
 #include <dirent.h>
 #include <errno.h>
@@ -156,7 +157,9 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
-#ifndef SR_CD_TEST_FAT
+#if defined(SR_CD_FAT)
+int sr_cd_fat_commit(const char *directory);
+#elif !defined(SR_CD_TEST_FAT)
 #include <3ds.h>
 #endif
 #elif defined(_WIN32)
@@ -295,7 +298,11 @@ static inline const char *sr_cd_backend_name(void) {
 #elif defined(SR_CD_BACKEND_POSIX_AT)
     return "posix-descriptor-relative";
 #elif defined(SR_CD_BACKEND_3DS)
+#ifdef SR_CD_FAT
+    return "newlib-fat";
+#else
     return "3ds-fat-sdmc";
+#endif
 #else
     return "unsupported";
 #endif
@@ -1825,7 +1832,11 @@ static inline sr_cd_status sr_cd__fat_mkdir(const char *path) {
  * missing components of its stand-in root. */
 static inline sr_cd_status sr_cd_fat_ensure_root(const char *path) {
     if (!path || !*path || strlen(path) >= SR_CD_HOST_PATH_MAX) return SR_CD_INVALID_PATH;
-#ifndef SR_CD_TEST_FAT
+#ifdef SR_CD_FAT
+    if (strcmp(path, sr_ms0_root()) || *path != '/' || !sr_cd_rel_is_acceptable(path + 1))
+        return SR_CD_INVALID_PATH;
+    const size_t first = 1u;
+#elif !defined(SR_CD_TEST_FAT)
     if (strcmp(path, sr_ms0_root()) != 0 || !sr_cd_rel_is_acceptable(path + sizeof("sdmc:/") - 1u))
         return SR_CD_INVALID_PATH;
     const size_t first = sizeof("sdmc:/") - 1u;
@@ -1875,6 +1886,17 @@ static inline sr_cd_status sr_cd_dir_is_contained(const sr_cd_root *root, const 
     if (st != SR_CD_OK) return st;
     return S_ISDIR(info.st_mode) ? SR_CD_OK : SR_CD_NOT_A_DIRECTORY;
 }
+
+#ifdef SR_CD_FAT
+static inline sr_cd_status sr_cd_sync_dir(const sr_cd_root *root, const char *rel) {
+    char path[SR_CD_HOST_PATH_MAX];
+    sr_cd_status st = sr_cd_dir_is_contained(root, rel);
+    if (st != SR_CD_OK) return st;
+    st = sr_cd__fat_path(root, rel, path);
+    if (st != SR_CD_OK) return st;
+    return sr_cd_fat_commit(path) == 0 ? SR_CD_OK : SR_CD_IO_ERROR;
+}
+#endif
 
 static inline sr_cd_status sr_cd_fat_opendir(const sr_cd_root *root, const char *rel, DIR **out) {
     *out = NULL;
@@ -2041,15 +2063,18 @@ static inline sr_cd_status sr_cd_rename_file_ex(const sr_cd_root *root, const ch
         if (!replace) return SR_CD_ALREADY_EXISTS;
         if (S_ISDIR(info.st_mode)) return SR_CD_IS_DIRECTORY;
         if (info.st_nlink != 1) return SR_CD_NOT_CONTAINED;
+#ifndef SR_CD_FAT
         /* FAT has no atomic replacing rename. The destination is removed and
          * then `from` is renamed. A stop between the two leaves `from` whole
          * at its own name and nothing at `to`: only the content the caller
          * asked to replace is gone, never the content moving there. */
         if (unlink(dst) != 0) return sr_cd__fat_errno();
+#endif
     } else if (st != SR_CD_NOT_FOUND) {
         return st;
     }
-#ifdef SR_CD_TEST_FAT
+#if defined(SR_CD_TEST_FAT) || defined(SR_CD_FAT)
+    /* A port without replacing rename must refuse it, leaving the old file intact. */
     return rename(src, dst) == 0 ? SR_CD_OK : sr_cd__fat_errno();
 #else
     uint16_t src16[SR_CD_HOST_PATH_MAX], dst16[SR_CD_HOST_PATH_MAX];

@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **827** (dedicated **791**, fake_success **3**, controlled_unsupported **33**).
-Semantic handler census: **765** handlers across **33** API families, covering **795** handler-associated NID registrations.
+Registered NIDs: **827** (dedicated **792**, fake_success **2**, controlled_unsupported **33**).
+Semantic handler census: **766** handlers across **33** API families, covering **796** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 25 |
-| `partial` | 725 | 742 |
+| `partial` | 726 | 743 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 4 |
 | `unreviewed` | 22 | 23 |
@@ -81,7 +81,7 @@ Semantic handler census: **765** handlers across **33** API families, covering *
 | `sceNet` | 0 | 85 | 0 | 0 | 0 | 85 | 85 |
 | `sceNp` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
 | `sceOpen` | 0 | 1 | 0 | 0 | 0 | 1 | 1 |
-| `scePower` | 0 | 19 | 0 | 0 | 0 | 19 | 24 |
+| `scePower` | 0 | 20 | 0 | 0 | 0 | 20 | 25 |
 | `scePsmf` | 0 | 18 | 0 | 0 | 0 | 18 | 18 |
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
 | `sceRtc` | 5 | 30 | 0 | 0 | 0 | 35 | 35 |
@@ -92,7 +92,7 @@ Semantic handler census: **765** handlers across **33** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **725** | **1** | **3** | **22** | **765** | **795** |
+| **Total** | **14** | **726** | **1** | **3** | **22** | **766** | **796** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -1983,13 +1983,16 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
   - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
 - **`h_Mp3LowLevelDecode`** (`sceMp3`): `sceMp3LowLevelDecode` (0xe3ee2c81)
-  - Limitation: PPSSPP-derived, not PSP-measured. Bytes used are the leading zero bytes plus the frame, as PPSSPP's bundled FFmpeg and JPCSP both report (a PPSSPP build on libavcodec 57.48.101 or later reports the whole window). A non-header start, too few bytes or an ID3v1 tag returns 0 with no PCM as in PPSSPP, where JPCSP returns 0x80672001. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).
+  - Limitation: PPSSPP-derived, not PSP-measured. For a complete frame, the count includes leading zeros and the frame, as in PPSSPP's bundled FFmpeg and JPCSP. With libavcodec 57.48.101 or later, PPSSPP counts the whole input packet when it receives a frame. A bad header, fewer than four bytes after leading zeros or an ID3v1 tag gives 0 with no PCM here. JPCSP passes 10000 bytes to its decoder and returns 0x80672001 on decoder error. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).
   - Evidence: PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelDecode, one frame from at most 4096 source bytes into stereo s16, the bytes used and PCM bytes written, result 0
-  - Evidence: PPSSPP bundled FFmpeg b87f7c6d522d (libavcodec 57.24.102) libavcodec/mpegaudiodec_template.c decode_frame: leading zero bytes plus one frame are the bytes used; JPCSP 00ac4d6daedd Mp3Decoder.java agrees
+  - Evidence: PPSSPP v2.0 (30ac244e) Core/HLE/sceMp3.cpp and Core/HW/SimpleAudioDec.cpp: up to 4096 readable bytes, with the count depending on the decoder
+  - Evidence: PPSSPP bundled FFmpeg b87f7c6d522d (libavcodec 57.24.102) libavcodec/mpegaudiodec_template.c decode_frame: leading zero bytes plus one complete frame
+  - Evidence: JPCSP 00ac4d6daedd src/jpcsp/HLE/modules/sceMp3.java and src/jpcsp/media/codec/mp3/Mp3Decoder.java: input length, frame byte count and error handling
   - Evidence: tests/native/hle_thread_selftest.c:test_mp3_low_level
 - **`h_Mp3LowLevelInit`** (`sceMp3`): `sceMp3LowLevelInit` (0x1b839b83)
   - Limitation: PPSSPP-derived, not PSP-measured. Takes any handle number without sceMp3InitResource and ignores its second argument, as the #2640 checklist asks; JPCSP instead requires a reserved handle 0 or 1. A low-level context does not count against the two reserved handles, and the stream and format calls answer its number as an unused one.
   - Evidence: PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelInit, a context under any caller-chosen handle number, replacing one already held there
+  - Evidence: JPCSP 00ac4d6daedd src/jpcsp/HLE/modules/sceMp3.java checkInitId: both low-level calls require a reserved handle
   - Evidence: tests/native/hle_thread_selftest.c:test_mp3_low_level
 - **`h_Mp3NotifyAddStreamData`** (`sceMp3`): `sceMp3NotifyAddStreamData` (0x0db149f4)
   - Limitation: the count follows the size as recorded; bytes past the stream area are not taken and are reported by name, which is not measured
@@ -2561,10 +2564,15 @@ Semantic handler census: **765** handlers across **33** API families, covering *
 - **`h_NpDrmSetLicenseeKey`** (`sceNp`): `sceNpDrmSetLicenseeKey` (0xa1336091)
   - Limitation: records the 16-byte key and returns 0; the 0x80550902 refusal of a null or unreadable key follows PPSSPP and is not hardware measured; sceNpDrmEdataSetupKey only checks that a key was set, as PPSSPP does, and does not decrypt with its bytes
 - **`h_OpenPSIDGetOpenPSID`** (`sceOpen`): `sceOpenPSIDGetOpenPSID` (0xc69bebce)
-  - Limitation: answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's
+  - Limitation: answers 0 with the 16 profile bytes. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is the runtime's.
   - Evidence: public ABI (PSPSDK pspopenpsid.h: sceOpenPSIDGetOpenPSID)
   - Evidence: probe case hle-user-misc, row misc-psid (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): answers 0, writes 16 bytes and nothing behind them, the same both times; the bytes were not recorded
   - Evidence: tests/native/hle_thread_selftest.c:test_console_profile_identity
+- **`h_PowerCheckWlanCoexistenceClock`** (`scePower`): `scePowerCheckWlanCoexistenceClock` (0xa85880d0)
+  - Limitation: VSH uses the installed model (PSP-1000 or PSP-2000). Games keep the PSP-1000 limit.
+  - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_power_battery_20261024
+  - Evidence: PPSSPP 7fab97c05f9568b17ac79c235b945f568eaf6384 scePower.cpp (model-dependent capability)
+  - Evidence: docs.rs/pspsdk sys::power::scePowerCheckWlanCoexistenceClock and WlanCoexistenceClock
 - **`h_PowerGetBatteryChargingStatus`** (`scePower`): `scePowerGetBatteryChargingStatus` (0xb4432bc8)
   - Limitation: reports the modeled charging state, measured 0 on AC with a full battery and on battery; the status of a charging battery is not measured
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_power_battery_20261024
@@ -3129,7 +3137,7 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SYSPARAM-001: int-id-2..int-id-9, int-unknown-0, int-unknown-10, int-unknown-64)
   - Evidence: tests/native/hle_thread_selftest.c:test_sysreg_virtual_registry
 - **`h_GetSystemParamString`** (`sceUtility`): `sceUtilityGetSystemParamString` (0x34b78343)
-  - Limitation: the nickname (id 1) copy with its NUL, which writes the string and its NUL only and nothing past them in the 128-byte field, and the short-buffer 0x80110102 refusal that writes nothing are measured; other string ids, a null buffer and len <= 0 return 0x80110103 without a measurement; the nickname is the registry value, by default the user-chosen SR_NICKNAME or the neutral "Player" (never derived from the OS), not the console's; the player's 32-byte cap is the project's setting limit (PPSSPP's Nickname editor also caps at 32), below the PSP's 128-byte field (127 characters and the NUL), and how long a nickname the PSP's own System Settings accepts is unmeasured
+  - Limitation: The measured nickname read (id 1) writes only the string and NUL. A short buffer gets 0x80110102 and no write. Other ids, a null buffer and len <= 0 return 0x80110103 (unmeasured). The registry defaults to SR_NICKNAME if supplied, otherwise empty for VSH or "Player" for games. The player limits names to 32 bytes, as PPSSPP does. The PSP field holds 128 bytes including the NUL. The System Settings limit is unmeasured.
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SYSPARAM-001: string-id-1-len-0x80, string-id-1-len-0x04)
   - Evidence: tests/native/hle_thread_selftest.c:test_sysparam_nickname_string
   - Evidence: tests/native/hle_thread_selftest.c:test_sysparam_nickname_from_launcher
@@ -3321,7 +3329,7 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Limitation: before any decode returns 0x806201FE and changes nothing (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0); after a decode drops the host decoder and returns 0 (JPCSP, synthetic pending W-LLE-1); whether the PSP drains pending pictures is not measured
   - Evidence: tests/native/videocodec_selftest.c:test_teardown
 - **`h_WlanGetEtherAddr`** (`sceWlan`): `sceWlanGetEtherAddr` (0x0c622081)
-  - Limitation: answers 0 with the address of the console profile, never a real one's; the refusal of NULL or an unwritable output is not measured
+  - Limitation: answers 0 with the profile address. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is unmeasured.
   - Evidence: PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): 0 with the switch on
   - Evidence: tests/native/hle_thread_selftest.c:test_console_profile_identity
 - **`h_WlanOn`** (`sceWlan`): `sceWlanDevIsPowerOn` (0x93440b11), `sceWlanGetSwitchState` (0xd7763699)

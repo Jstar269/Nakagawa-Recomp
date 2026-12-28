@@ -930,13 +930,13 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
    clears it. */
 void package_builder_test_set_lock_probe_hook(void (*hook)(const char *lock_path, void *ctx),
                                               void *ctx);
-/* Test only, Windows: with a port other than 0 every request of the native transport goes to
-   127.0.0.1 at that port without TLS, whatever host its address names, so that a test's own
-   server can stall it at each stage; 0 ends that. close_thread gives the ID of the thread that
+/* Set before starting workers. A nonzero port sends native requests to 127.0.0.1 without TLS.
+   Zero restores the normal destination. */
+void package_builder_test_http_loopback(unsigned short port);
+/* Windows only. close_thread gives the ID of the thread that
    closed a request's handle last and forgets it (0: none since the last call). calls_alive
    counts what requests still share with WinHTTP's callback: 0 once every closed request's
    handle is gone. */
-void package_builder_test_winhttp_loopback(unsigned short port);
 unsigned long package_builder_test_winhttp_close_thread(void);
 long package_builder_test_winhttp_calls_alive(void);
 #endif

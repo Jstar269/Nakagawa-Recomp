@@ -2114,25 +2114,28 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     refuses the pack whole with the reader's code (`TEX_REPLACE: refused (texture pack ZIP refused (ZIP_...)...)`).
     Each file's CRC-32 is checked when it is first read: a damaged image is noted and that texture drawn as the
     game made it, like a damaged PNG in a folder.
-  - *`textures.ini`* (optional in a folder; a folder with none reads as `quick`). The line rules are PPSSPP's:
-    `;` or `#` starts a comment line, `#` starts a comment after a value unless the value is in double quotes,
-    `\#` is a `#`, the blanks around a key or value and one pair of quotes around a value are removed, a section
+  - *`textures.ini`* (optional in a folder; a folder with none reads as `quick`). As in PPSSPP 2.0,
+    `;` or `#` starts a comment line. Outside a fully quoted value, `#` starts a comment and `\#` is a literal `#`.
+    The reader removes blanks around a key or value and one pair of quotes around a value. A section
     header starts its line and any text after its `]` is a comment, and only the first section of each name is
     read (a later one is noted). `[options]` takes `hash = quick | xxh32 | xxh64` (required), `ignoreAddress`,
     `reduceHash`, `skipLastDXT1Blocks128x64`, `skipLastDXT1Blocks128x128`, `ignoreMipmap` (which PPSSPP uses only
-    when dumping) and `version`; the first line of each counts, and a value that is not a bool or a number leaves
-    the option at its default, as PPSSPP's reader does, with a note. The two skip counts are held to the number
+    when dumping) and `version`. The first line of each counts. Use `true`, `false`, `1` or `0` for switches.
+    Nakagawa reads skip counts and version as decimal integers from -1000000 to 1000000. An invalid
+    skip count gives 0 here. PPSSPP 2.0 can read just the numeric prefix (`2x` gives 2).
+    For valid counts, both readers limit the skip to the number
     of 4x4 blocks of the texture (512 and 1024), and a skip that would take all of the hashed bytes is not
     applied, as in PPSSPP 2.0. `[hashranges]` (`addr,w,h = newW,newH`; a range larger than its texture or empty
     is not read, nor is one whose source is larger than 1024 in either direction, with a note) and
-    `[reducehashranges]` (`w,h = fraction`; 0 or a value that is not a finite number is not read) are read as
-    PPSSPP reads them, a later line for the same texture replacing an earlier one. With `ignoreAddress`, a range
+    `[reducehashranges]` (`w,h = fraction`, finite and nonzero) keep the last valid line for each texture here.
+    PPSSPP 2.0 keeps the first identical key in each section and parses the keys in string order
+    (`IniFile.cpp`, `Section::ToMap`). Give each range just once. With `ignoreAddress`, a range
     at address 0 applies to every texture of that size that has no range at its own address, as in PPSSPP 2.0;
     without it only the texture's own address is looked up. The lines are sorted once at open and looked up by
     binary search, so any number the 4 MiB `textures.ini` holds is read.
-  - *`[hashes]` keys* are read as PPSSPP reads them, with the C library's `sscanf("%16llx%8x_%d")` and at least
+  - *`[hashes]` keys* follow PPSSPP 2.0's `sscanf("%16llx%8x_%d")` format, with at least
     its first field matched: up to 16 hex digits of key, up to 8 of data hash, then `_<level>`; a field not
-    matched is 0. So every form PPSSPP takes is taken: the full `<16><8>` name, `<16><8>_<level>`, a 16-digit
+    matched is 0. Both readers take the full `<16><8>` name, `<16><8>_<level>`, a 16-digit
     key alone (any data hash), a shorter key, a name with blanks between the two fields, a 25-digit name (the
     25th digit is no level). A level past an `int`'s range, where `sscanf`'s `%d` is undefined, is read as the
     largest or smallest `int` (so `_99999999999` is level 2,147,483,647, a chain no image reaches). A key whose
@@ -2152,41 +2155,39 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     the last level does. The sizes in the header are checked before any memory is allocated from them.
   - *Mip levels.* The lines and files of one key make its mip chain as PPSSPP's alias map does: the last entry
     for each level counts; levels are taken from 0 up while they follow one another (a gap ends the chain, with
-    a note); a value holding `|` names several levels, since PPSSPP joins and splits the names with `|`; a blank
+    a note). A `[hashes]` value with `|` names several levels here. PPSSPP 2.0 skips a line containing `|`
+    in the value and uses that separator only internally. Use one line per level for both readers. A blank
     name ends the chain; at most 12 levels. A key whose entries do not start at level 0 (a negative level sorts
     first), or whose level 0 is blank, has no chain: the texture is left alone. When level 0's file is a DDS with
     levels of its own, those are the whole chain and the files listed for other levels are not read, with a note.
     Otherwise a level counts only when every level below it is a readable image and level *n* is level 0's size halved
-    *n* times (at least 1), as PPSSPP
-    loads a chain. `nk_texrepl_lookup_chain` gives the renderer the levels it can use: none
+    *n* times (at least 1). PPSSPP 2.0 also stops at a change of image format or after a DDS file.
+    `nk_texrepl_lookup_chain` gives the renderer the levels it can use: none
     below the image's 1x1 one, so files a pack lists past it, as one made from a dump does for a small image, are
     not read.
   - *Reported, not applied:* `[filtering]` (the game's own filtering is kept), `[games]`' per-game ini
     overrides (its list of disc IDs is read, as **Settings** says), `saveIndexed`, and any key or section this reader does not know, one `TEX_REPLACE: note:` line
     each. A texture `[indexed]` marks (`true`, `1` or `gpu`, looked up with the same wildcards) is not
     replaced: its image holds palette indices for the game's palette to colour, which this build does not draw.
-- **Identity.** A texture is identified as in PPSSPP: its address (30 bits) and size code in the high half of the
-  key, its quick (or xxh) hash of the guest bytes in the low half, and for a palette format the palette's XXH32
-  hash (seed 0xC0108888) folded into the key together with the CLUTFORMAT command word, opcode byte 0xC5
-  included. The bytes hashed are PPSSPP's: the last CLUT load's size plus the format's index start position,
-  capped at the largest load seen. A run in which the game has loaded no palette yet hashes the 16 or 256
-  entries the texture can index, which a replayed capture is the only case of. Lookup tries, in PPSSPP's order,
-  the exact key, the palette alone, the key with no data hash, the data hash with no address, the address and
-  data hash without the palette, the address alone, and last the data hash alone; with `ignoreAddress` the
-  address is zeroed first and the steps that keep it are skipped.
+- **Identity.** As in PPSSPP 2.0, the high half of the 64-bit key holds the address (30 bits) and the low
+  half starts with the size code. The quick or xxh hash of the guest bytes follows as a separate 32-bit field.
+  For ordinary palette replacements, XOR the low half with the palette's XXH32 hash (seed 0xC0108888)
+  and the CLUTFORMAT command word, including opcode byte 0xC5. Hash the last CLUT load's byte count
+  plus the start offset in bytes, capped at the largest load seen. With no palette load yet, Nakagawa
+  hashes 16 or 256 entries. Both readers try the full name, then the low half alone, the key without
+  the data hash, the low half with the data hash, the address with the data hash, the address alone
+  and finally the data hash alone. With `ignoreAddress` they clear the address and skip forms that keep it.
 - **Which textures.** Any texture, with or without mip levels of its own, that is not a render target at any level
   and whose guest bytes the renderer can read directly. The image may be any size up to 2048 texels a side, larger or
   smaller than the texture and of another shape, and it stands for the whole texture, or for the part a
   `[hashranges]` line gives it.
-- **Where an emulator pack cannot match, and why.** Each of these was checked in this build's code; a pack that
-  depends on one replaces less here than in PPSSPP, or is refused.
-  - *512-high textures.* PPSSPP hashes a texture 512 texels high only down to the tallest row the game has drawn
-    from it (`maxSeenV`) when no `[hashranges]` line covers it; the renderer does not track that row and passes 0,
-    so such a texture is hashed whole and its pack name does not match unless a `[hashranges]` line gives the
-    height.
-  - *Image size.* PPSSPP 2.0 refuses an image with a side over 8192 texels; here one over 2048 is skipped by name.
-  - *Image formats.* KTX2 and ZIM files, and DDS formats not named above, match but are not decoded, so their
-    textures are drawn as the game made them; PPSSPP uploads them.
+- **Where an emulator pack can differ.** These are source comparisons with PPSSPP 2.0 (`30ac244e`),
+  chiefly `GPU/Common/TextureReplacer.cpp` and `GPU/Common/ReplacedTexture.cpp`.
+  - *512-high textures.* Without a matching range, PPSSPP shortens the hash height to `maxSeenV` only
+    for values from 1 to 511. Nakagawa passes 0 and uses all 512 rows. Set a range if the heights differ.
+  - *Image size.* PPSSPP 2.0 refuses a side of zero or over 8192 texels. Nakagawa accepts 1 to 2048.
+  - *Image formats.* Nakagawa skips KTX2, ZIM and DDS formats outside the list above. PPSSPP 2.0 can
+    load some KTX2 and ZIM images. Its DDS support depends on the graphics device and excludes non-FourCC DDS.
   - *`[indexed]` and `[filtering]`.* An indexed texture is not replaced (above); a `[filtering]` line's filter
     is not applied.
   - *`[games]` overrides.* A pack that keeps per-game settings in a second ini named by `[games]` is read with its
@@ -2200,39 +2201,37 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     a range at address 0 applies to every texture of that size that has no range of its own (not under a quick
     hash, where 2.0 clears `ignoreAddress`); a range whose source is larger than 1024 in either direction is not
     read; and the two `skipLastDXT1Blocks` counts are held to the texture's block count and applied only when they
-    leave bytes to hash. What is not followed is 2.0's refusal of a `|` in a `[hashes]` value, which names several
-    mip levels here as in the PPSSPP this reader was translated from. That is decided: the line keeps working, it is a
-    superset of what 2.0 accepts, and the pack-path check still runs on every level's file
+    leave bytes to hash. Nakagawa keeps the `|` syntax from `3bc60270` and checks every level's path
     ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
-  - *Case in a folder.* PPSSPP 2.0's folder reader ignores case on every system, except for a pack reached through
-    an Android content URI, where it leaves case to that storage, which already ignores it; this reader opens a folder pack's
+  - *Case in a folder.* PPSSPP 2.0 uses the file system's case rules on Windows and the storage provider's
+    rules for Android content URIs. Elsewhere it retries without regard to case. Nakagawa opens a folder pack's
     files by their exact name, so on a case-sensitive file system (Linux, Android) a `[hashes]` value whose case
     differs from the file's does not load. ZIP packs ignore case everywhere.
-  - *Refused here, loaded there.* Lines PPSSPP keeps as comments refuse the pack here: a line with no `=` or
-    nothing before it, a `#` before the `=`, a line before any section, an indented section header, a `[` with no `]`. A
-    `textures.zip` that is not a valid ZIP refuses the pack (PPSSPP falls back to the folder). A ZIP with ZIP64
+  - *Refused here.* Nakagawa refuses an entry outside a section, an indented or unfinished header, a
+    missing key or `=`, or an unescaped `#` inside a key. PPSSPP can keep malformed lines as comments
+    and puts entries before the first header in an unnamed section.
+    If PPSSPP cannot open `textures.zip`, it tries the folder. Nakagawa refuses the pack. A ZIP with ZIP64
     (more than 65,534 entries or 4 GiB), encryption, a method other than stored or DEFLATE, or a name
     `nk_zip.c` refuses (a Windows-reserved name or character, a `.` or `..` folder, two names equal when case is
-    ignored) is refused; PPSSPP's ZIP library may read it. So is a DEFLATE entry, `textures.ini` included, packed
+    ignored) is refused. PPSSPP's bundled libzip supports ZIP64, but the reader supplies no password for
+    encrypted entries. Other methods and names depend on the library and the storage path.
+    Nakagawa also refuses a DEFLATE entry, `textures.ini` included, packed
     in more than its declared size plus an eighth plus 64 bytes: no archiver we measured (Python `zipfile`, 7-Zip,
     Windows `tar.exe` and `Compress-Archive`, at every level) comes near that (stored blocks cost 5 bytes in
     65,535), so the rest is padding a reader would have to work through. An encoder that flushes after every few
     bytes can pass it, and such an entry is refused. A `textures.ini` over
-    4 MiB refuses the pack. Images
-    PPSSPP may still read are skipped here: a folder file that is a link or junction leading out of the pack, a
+    4 MiB refuses the pack. Nakagawa skips a folder file that is a link or junction leading out of the pack, a
     device or FIFO, a name the ZIP reader refuses (`CON.png`, `CON .png`, `a.png.`), a file over 64 MiB, a PNG with
-    any chunk's CRC wrong (libpng, which PPSSPP uses, by default only warns about a bad CRC in an ancillary chunk),
-    a PNG whose image data unpacks to more or less than its `IHDR` implies or whose Adler-32 is wrong (libpng
-    ignores extra data and, by default, a bad Adler-32), bytes after the Adler-32 inside the image data, and a grey
-    or RGB `tRNS` naming a sample the image's depth cannot hold. A second `PLTE` is refused and a `PLTE` in a grey
-    image ignored, as libpng does. A palette longer than its depth can index (more than 16 entries in a 4-bit image)
-    is kept whole, as stb_image keeps it, and so is a `tRNS` of that length, whose alpha values then apply to the
-    entries the pixels name; libpng cuts such a palette to the entries the depth can index and drops that `tRNS`
-    whole, so the same image is opaque there.
-  - *The skip-last-DXT1 options* (`skipLastDXT1Blocks128x64`, `skipLastDXT1Blocks128x128`) are applied as
-    PPSSPP applies them, so they are not a difference.
+    any chunk's CRC wrong, a PNG whose image data unpacks to more or less than its `IHDR` implies, a bad
+    Adler-32, bytes after it inside the image data, and a grey or RGB `tRNS` naming a sample outside the
+    image's depth. A second `PLTE` is refused and a `PLTE` in a grey image ignored. Nakagawa keeps a
+    palette longer than its depth can index and its matching `tRNS` transparency values.
+  - *PNG differences.* PPSSPP 2.0's bundled libpng17 defaults to rejecting critical CRC errors and
+    warning and discarding the chunk for ancillary CRC errors. An Adler-32 mismatch can produce a warning.
+    For a 4-bit palette with 256 entries it keeps 16 and drops a 256-entry `tRNS`, leaving the image
+    opaque (`pngread.c`, `pngrutil.c`). A build using system libpng can differ.
 - **How it draws.** The image is stored as the entry's scaled copy, at its own size. The PSP's sample-point rule
   (section 10.10, "Sampling") runs in steps of a guest texel that put a whole number of steps on each texel of the
   image, so nearest filtering shows every one of them: 3 steps for an image three times the size, 5 for one 2.5

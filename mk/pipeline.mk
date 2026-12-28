@@ -239,7 +239,7 @@ portable-core-sdl3-audit: $(TITLE_CONFIG_HEADER)
 	done; \
 	if [ -n "$$reached" ]; then \
 		echo "portable-core-sdl3-audit: FAIL: these no-SDL3 sources reach an SDL3 header:$$reached" >&2; \
-		echo "  Guard the SDL3 use by the runtime that has SDL3 (see SCHED_HOST_SDL3 in src/rt/sched.c)," >&2; \
+		echo "  Guard the SDL3 use by the runtime that has SDL3 (see NK_HOST_THREADS in src/rt/sched.c)," >&2; \
 		echo "  or take the source out of PORTABLE_CORE_SRCS." >&2; \
 		exit 1; \
 	fi; \

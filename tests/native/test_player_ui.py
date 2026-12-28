@@ -8818,6 +8818,54 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(str(run["stdout"]).count(f"badge_reply=200 bytes={len(png)}"), 2)
         self.assertIn("achievements-badges/b12345.png", run["data_folder_files"])
 
+    @unittest.skipUnless(os.name == "nt" or sys.platform == "linux", "needs WinHTTP or libcurl")
+    def test_native_achievement_requests(self) -> None:
+        # docs/ONLINE_FEATURES.md, RetroAchievements. A login2 form and a chunked PNG.
+        # Plain loopback HTTP cannot test certificates. Only WinHTTP supports POST.
+        def chunked(data: bytes, media: str = "image/png") -> bytes:
+            return (f"HTTP/1.1 200 OK\r\nContent-Type: {media}\r\nTransfer-Encoding: chunked\r\n"
+                    f"Connection: close\r\n\r\n{len(data):x}\r\n".encode() + data + b"\r\n0\r\n\r\n")
+
+        login = (chunked(self.ACH_LOGIN_OK, "application/json") if os.name == "nt" else
+                 self.online_answers(self.ACH_LOGIN_OK, "application/json", 4096)["ok"])
+        png = png_pixel(10, 20, 30)
+        replies = self.online_answers(png, "image/png", 65536)
+        over = png.ljust(65537)
+        for case, answer, final, status in (
+            ("ok", chunked(png), "", 200),
+            ("short", replies["short"], "", -2),
+            ("redirect", replies["redirect"], "", -1),
+            ("declared too large", self.online_answers(over, "image/png", 65536)["ok"], "", -1),
+            ("too large", chunked(over), "", -2),
+            ("wrong host", chunked(png), "https://other.invalid/Badge/12345.png", -1),
+            ("wrong badge", chunked(png), "https://media.retroachievements.org/Badge/1.png", -1),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
+                    self.online_server(login, answer, answer) as (env, requests):
+                run = self.next_ui_run("settings", self.achievements_sign_in_steps(), env_extra={
+                    **env, "NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_BADGE": "1",
+                    "NK_UI_TEST_NATIVE_HTTP": "1", "NK_UI_TEST_ACH_FINAL_URL": final})
+                stdout = str(run["stdout"])
+                self.assertEqual(len(requests), 2 if status == 200 else 3)
+                self.assertRegex(stdout, self.ACH_SIGN_IN_REQUEST)
+                self.assertIn("allow=media.retroachievements.org content_type=(none)", stdout)
+                header, body = requests[0].split(b"\r\n\r\n")
+                self.assertTrue(header.startswith(b"POST /dorequest.php HTTP/1.1\r\n"))
+                self.assertIn(b"Host: retroachievements.org", header.split(b"\r\n"))
+                self.assertIn(b"Content-Type: application/x-www-form-urlencoded", header)
+                self.assertEqual(body, b"r=login2&u=player_one&p=hunter2")
+                agent = header.split(b"User-Agent: ")[1].split(b"\r\n")[0]
+                self.assertRegex(agent, rb"^NakagawaRecomp/\S+ \([^)]+\) rcheevos/\S+$")
+                for request in requests[1:]:
+                    self.assertTrue(request.startswith(b"GET /Badge/12345.png HTTP/1.1\r\n"))
+                    self.assertIn(b"\r\nHost: media.retroachievements.org\r\n", request)
+                    self.assertIn(b"\r\nUser-Agent: " + agent + b"\r\n", request)
+                    self.assertNotIn(b"Content-Type:", request)
+                size = len(png) if status == 200 else 0
+                self.assertEqual(re.findall(r"badge_reply=(-?\d+ bytes=\d+)", stdout),
+                                 [f"{status} bytes={size}"] * 2)
+                self.assertEqual("achievements-badges/b12345.png" in run["data_folder_files"], status == 200)
+
     def test_loopback_sign_in(self) -> None:
         # RetroAchievements login2 returns the user, scores and a token. Only synthetic values here.
         replies = self.online_answers(self.ACH_LOGIN_OK, "application/json", 4 * 1024 * 1024)

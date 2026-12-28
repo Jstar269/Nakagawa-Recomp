@@ -21,14 +21,18 @@ job already uses, which is where the POSIX half actually means something.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import inspect
 import os
 import re
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from typing import ClassVar, cast
 from unittest import mock
@@ -114,6 +118,7 @@ def _build_and_run(
     extra_sources: tuple[str, ...] = (),
     extra_runs: tuple[tuple[str, ...], ...] = (),
     passed_marker: str | None = None,
+    args: tuple[str, ...] = (),
 ) -> str:
     owner = type(test_case)
     if shutil.which("gcc") is None:
@@ -171,7 +176,7 @@ def _build_and_run(
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_STATE_HOME": str(home / ".local" / "state"),
     })
-    return _run_harness([str(out)], env, test_case, test_source, profile, extra_runs,
+    return _run_harness([str(out), *args], env, test_case, test_source, profile, extra_runs,
                         passed_marker)
 
 
@@ -415,6 +420,204 @@ class HarnessExitContractTests(unittest.TestCase):
         self.assertNotIn("subprocess.run([str(out)]", body)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("gcc"), "needs Linux and gcc")
+class ConsoleHostTests(unittest.TestCase):
+    def test_latency(self) -> None:
+        """#3406 host reserve with the PSP-HLE-AUDIO-REST-002 regular channel offset."""
+        with tempfile.TemporaryDirectory() as scratch:
+            exe = Path(scratch) / "latency"
+            subprocess.run(["gcc", "-std=gnu11", "-Isrc/rt", "-Isrc/core", "-Isrc/rt/atrac3p",
+                            "-include", hle_sources.defining_file("audio_host_hold_frames"), "-ffunction-sections",
+                            "-fdata-sections", "-Wl,--gc-sections", "-x", "c", "-", "-o", str(exe)],
+                           input=r"""
+#include <assert.h>
+int sr_audio_host_pull_frames(void) { return 441; }
+int main(void) {
+    assert(audio_host_hold_frames(0, 256) == 441 + 736 - 256 - 64);
+    sr_audio_set_latency_frames(4410);
+    assert(audio_host_hold_frames(0, 256) == 441 + 4410 - 256 - 64);
+    sr_audio_set_latency_frames(441);
+    assert(audio_host_hold_frames(0, 256) == 441 + 441 - 256 - 64);
+}
+""", cwd=ROOT, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_software_runtime(self) -> None:
+        """Host contract #3406. No title, device, SDL, Vulkan or process launcher."""
+        sources = subprocess.check_output(
+            [sys.executable, "tools/hle_sources.py", "--software"], cwd=ROOT, text=True).splitlines()
+        with tempfile.TemporaryDirectory() as scratch:
+            exe = Path(scratch) / "host"
+            (Path(scratch) / "host_threads.h").write_text(r"""
+#include <pthread.h>
+#include <time.h>
+#include <threads.h>
+typedef pthread_mutex_t NkHostMutex;
+typedef pthread_cond_t NkHostCondition;
+typedef thrd_t NkHostThread;
+typedef thrd_t NkHostThreadID;
+#define NK_THREAD_CALL
+#define nk_lock pthread_mutex_lock
+#define nk_unlock pthread_mutex_unlock
+#define nk_wait pthread_cond_wait
+#define nk_signal pthread_cond_signal
+#define nk_broadcast pthread_cond_broadcast
+#define nk_thread_id thrd_current
+#define nk_thread_join(t) thrd_join(*(t), NULL)
+#define nk_mutex_destroy pthread_mutex_destroy
+#define nk_condition_destroy pthread_cond_destroy
+#define nk_high_priority() 0
+#define nk_thread_error() "no priority change"
+#define nk_video_driver() NULL
+static NkHostMutex *nk_mutex_create(void) {
+    static NkHostMutex m = PTHREAD_MUTEX_INITIALIZER;
+    return &m;
+}
+static NkHostCondition *nk_condition_create(void) {
+    static NkHostCondition c = PTHREAD_COND_INITIALIZER;
+    return &c;
+}
+static NkHostThread *nk_thread_create(thrd_start_t fn, const char *name, void *arg) {
+    static NkHostThread t;
+    return thrd_create(&t, fn, arg) == thrd_success ? &t : NULL;
+}
+static void nk_delay_ns(uint64_t ns) {
+    struct timespec t = {ns / 1000000000, ns % 1000000000};
+    thrd_sleep(&t, NULL);
+}
+#define nk_delay_precise nk_delay_ns
+static void nk_wait_ms(NkHostCondition *c, NkHostMutex *m, int ms) {
+    struct timespec t;
+    timespec_get(&t, TIME_UTC);
+    t.tv_nsec += ms * 1000000L;
+    t.tv_sec += t.tv_nsec / 1000000000;
+    t.tv_nsec %= 1000000000;
+    pthread_cond_timedwait(c, m, &t);
+}
+""", encoding="ascii")
+            subprocess.run([sys.executable, "tools/title_runtime_config.py", "--output",
+                            f"{scratch}/sr_title_config.h"], cwd=ROOT, check=True)
+            subprocess.run(["gcc", "-std=gnu11", "-Isrc/rt", "-Isrc/core", "-Isrc/rt/atrac3p",
+                            f"-I{scratch}", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                            '-DNK_SCHED_HOST_HEADER="host_threads.h"', "-DSR_HOST_CLOCK=test_clock",
+                            "-DSR_CORO_HOST_STACK", "-DSR_RUNTIME_LIBRARY", "-DSR_SOFTWARE_ONLY",
+                            "-DSR_NULL_HOST", "-DSR_OFFLINE_ONLY", "-DSR_CD_FAT", "-DSR_CD_TEST_FAT",
+                            "-DNK_NEWLIB_MEMALIGN",
+                            "-DSR_GUEST_CORO_STACK_SIZE=4194304", "-DSR_PUBLIC_SAFE",
+                            *sources, "src/rt/harness_stubs.c", "src/core/nk_platform_n3ds.c",
+                            f'-DNK_NEWLIB_DATA="{scratch}/app"', "-x", "c", "-", "-lm", "-o", str(exe)],
+                           input=r"""
+#define _GNU_SOURCE
+#include "hle_internal.h"
+#include "sr_coro.h"
+#include <assert.h>
+#include <sys/mman.h>
+#include <pthread.h>
+static int allocated, deny;
+uint64_t test_clock(void) { return 123456789; }
+static void mark(void *p) { *(int *)p = 1; }
+void *sr_coro_host_alloc(size_t bytes, size_t guard) {
+    if (deny) return NULL;
+    assert(guard >= 65536 && bytes - guard == 4194304);
+    void *map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(map != MAP_FAILED && !mprotect(map, guard, PROT_NONE));
+    ++allocated;
+    return map;
+}
+void sr_coro_host_free(void *map, size_t bytes) {
+    assert(!munmap(map, bytes));
+    --allocated;
+}
+int sr_coro_host_bounds(void **low, size_t *size) {
+    pthread_attr_t attr;
+    assert(!pthread_getattr_np(pthread_self(), &attr));
+    assert(!pthread_attr_getstack(&attr, low, size));
+    pthread_attr_destroy(&attr);
+    return 1;
+}
+static void child(void *arg) {
+    size_t left;
+    assert(allocated == 1 && sr_coro_stack_remaining(&left) && left && left < 4194304);
+    sr_coro_switch(arg);
+}
+int sr_cd_fat_commit(const char *dir) { return strcmp(dir, getenv("SR_MEMSTICK")); }
+static int entered;
+static void entry(CpuState *cpu) {
+    assert(cpu->pc == 0x08800000 && MEM_R8(cpu->pc) == 42);
+    entered = 1;
+}
+void sr_register_all(void) {
+    assert(sr_exec_span_register(0x08800000, 0x08800004));
+    sr_register(0x08800000, entry);
+}
+int main(int argc, char **argv) {
+    char dir[4096];
+    assert(!NK_HAS_SPAWN && nk_platform_get_path(NK_PATH_LOGS, dir, sizeof dir));
+    assert(nk_platform_dir_exists(dir) && !nk_platform_mkdir_p(NK_NEWLIB_DATA "/../escape"));
+    assert(sched_host_now_ns() == test_clock());
+    int ran = 0;
+    SrHostWork *work = sched_host_work_submit(mark, NULL, &ran);
+    assert(work);
+    while (!sched_host_work_done(work)) sched_yield();
+    sched_host_work_finish(work);
+    sched_host_work_stop();
+    assert(ran);
+    assert(SR_GUEST_CORO_STACK_SIZE == 4194304);
+    SrCoro *parent = sr_coro_main();
+    assert(parent);
+    deny = 1;
+    assert(!sr_coro_create(child, parent, SR_GUEST_CORO_STACK_SIZE));
+    deny = 0;
+    SrCoro *c = sr_coro_create(child, parent, SR_GUEST_CORO_STACK_SIZE);
+    assert(c);
+    sr_coro_switch(c);
+    sr_coro_destroy(c);
+    assert(!allocated);
+    assert(sr_audio_init() < 0 && sr_audio_queued(0) < 0 && !sr_audio_host_pull_frames());
+    uint8_t x, y;
+    gui_analog(&x, &y);
+    assert(x == 128 && y == 128 && !gui_on() && !gui_present(0, 0, 0));
+    assert(!gui_headless_acceptance_ready() && !gui_pause_presenter());
+    assert(sr_host_data_prepare() == SR_DATA_STATE_READY && sr_host_data_entry_count() == 1);
+    FILE *f;
+    uint32_t size;
+    assert(data_loose_file_open("one.bin", &f, &size) == 1 && size == 4 && fgetc(f) == 42);
+    fclose(f);
+    sr_cd_root root;
+    assert(!strcmp(sr_cd_backend_name(), "newlib-fat"));
+    assert(sr_cd_root_open(sr_ms0_root(), &root) == SR_CD_OK);
+    assert(sr_cd_mkdir_leaf(&root, "..") == SR_CD_INVALID_PATH);
+    assert(sr_cd_open_file(&root, "", "one", SR_CD_FILE_READ_WRITE_NEW, &f) == SR_CD_OK);
+    assert(fputc(42, f) == 42 && !fclose(f));
+    assert(sr_cd_rename_file(&root, "one", "two") == SR_CD_OK);
+    assert(sr_cd_open_file(&root, "", "two", SR_CD_FILE_READ, &f) == SR_CD_OK);
+    assert(fgetc(f) == 42 && !fclose(f));
+    assert(sr_cd_sync_dir(&root, "") == SR_CD_OK);
+    assert(sr_cd_mkdir_leaf(&root, "PSP") == SR_CD_OK);
+    assert(sr_cd_sync_dir(&root, "PSP") == SR_CD_IO_ERROR);
+    SrRuntimeArgs args = {argc, argv, SR_GUEST_CORO_STACK_SIZE};
+    assert(sr_runtime_run(&args) == 2 && !entered);
+    args.stack_required = 0;
+    assert(sr_runtime_run(&args) == 2 && !entered);
+    args.stack_required = 1024;
+    assert(sr_runtime_run(&args) == 0 && entered);
+    return 0;
+}
+""", cwd=ROOT, text=True, check=True)
+            data = Path(scratch) / "data"
+            data.mkdir()
+            (data / "one.bin").write_bytes(b"*\0\0\0")
+            symbols = subprocess.check_output(["nm", "-u", str(exe)], text=True)
+            self.assertNotRegex(symbols, r"SDL_|gegpu_|posix_spawn|openat|fstatat|socket@")
+            run = subprocess.run([str(exe), "--image", "data/one.bin", "08800000", "08800000", "none", "none"],
+                                 cwd=scratch, text=True, capture_output=True,
+                                 env={"SR_MEMSTICK": f"{scratch}/stick", "SR_DATAROOT": str(data)})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("HOST_STACK_TOO_SMALL", run.stderr)
+            self.assertIn("HOST_STACK_BUDGET_UNAVAILABLE", run.stderr)
+            self.assertIn("done (hit_hle=0)", run.stderr)
+
+
 class NativeHostBackendTests(unittest.TestCase):
     _object_dir: ClassVar[Path]
     _objects: ClassVar[dict[str, Path]]
@@ -575,6 +778,71 @@ class NativeHostBackendTests(unittest.TestCase):
             extra_sources=("src/player/package_builder.c",),
         )
         self.assertIn("ALL PACKAGE BUILDER TESTS PASSED", stdout)
+
+    def test_native_transport_builds(self) -> None:
+        """Only the regression object contains the port switch and plain HTTP route."""
+        source = "src/player/package_builder.c"
+        normal = _compile_object(type(self), source, "normal.o", (
+            "-Isrc/player", "-DNK_UI_WITH_SDL3", "-UNK_PLAYER_STATE_TEST_SEAMS",
+            "-UNK_TITLE_MANIFEST_TEST_SEAMS", "-UNK_SAVES_TEST_SEAMS")).read_bytes()
+        test = self._objects[source].read_bytes()
+        for name in (b"package_builder_test_http_loopback", b"s_http_test_port"):
+            self.assertIn(name, test)
+            self.assertNotIn(name, normal)
+        for name in (b"NK_UI_TEST_HTTP_PORT", b"NK_UI_TEST_NATIVE_HTTP", b"package_http_test_loopback",
+                     b"127.0.0.1", "127.0.0.1".encode("utf-16le")):
+            self.assertNotIn(name, normal)
+
+    @unittest.skipUnless(_WINDOWS or sys.platform == "linux", "needs WinHTTP or libcurl")
+    def test_native_http(self) -> None:
+        """#4760. Only the native client can end the two stalled requests."""
+        requests: list[tuple[str, str, str]] = []
+        stalls: dict[str, float] = {}
+
+        class Server(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                requests.append((self.headers["Host"], self.path, self.headers["User-Agent"]))
+                start = time.monotonic()
+                if self.path == "/file":
+                    self.send_response(302)
+                    self.send_header("Location", "https://two.invalid/answer")
+                    self.end_headers()
+                    return
+                if self.path != "/slow":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "1" if self.path == "/answer" else "2")
+                    self.end_headers()
+                    self.wfile.write(b"x")
+                if self.path in ("/slow", "/cancel"):
+                    self.connection.settimeout(60)
+                    try:
+                        if self.connection.recv(1):
+                            return
+                    except ConnectionResetError:
+                        pass
+                    stalls[self.path] = time.monotonic() - start
+
+        with HTTPServer(("127.0.0.1", 0), Server) as server, socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                _build_and_run(self, "tests/native/test_package_builder.c", "test_package_builder",
+                               extra_sources=("src/player/package_builder.c",),
+                               args=("--native-http", str(server.server_port), str(closed.getsockname()[1])))
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(requests, [(host + ".invalid", "/" + path, "NakagawaRecomp/Test")
+                                    for host, path in (("one", "file"), ("one", "file"), ("two", "answer"),
+                                                       ("one", "file"), ("one", "short"), ("one", "slow"),
+                                                       ("one", "cancel"))])
+        self.assertGreaterEqual(stalls["/slow"], 29)
+        self.assertLess(stalls["/slow"], 45)
+        self.assertLess(stalls["/cancel"], 5)
 
     def test_public_pgf_reader(self) -> None:
         """Synthetic PGF reader contract on the current host compiler."""

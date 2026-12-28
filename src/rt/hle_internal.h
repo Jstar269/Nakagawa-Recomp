@@ -1053,7 +1053,7 @@ typedef struct {
  *   GE_LIST_STALLED    the active head, waiting at its stall address.
  *   GE_LIST_COMPLETED  ran to its END. Its slot is free for reuse already, and a
  *                      sceGeDrawSync(0) turns it FREE (uofw sceGeDrawSync).
- *   GE_LIST_PAUSED     the head, paused by sceGeBreak(0).
+ *   GE_LIST_PAUSED     the head, paused by sceGeBreak(0) or SIGNAL PAUSE.
  *   GE_LIST_DRAWING    reached its END; the opt-in timing model has not completed it yet.
  *   GE_LIST_QUEUED     enqueued behind the head; it has not started.
  * The blocking sceGeListSync waits on a completion bit per slot, as the driver waits on an
@@ -1087,7 +1087,7 @@ typedef struct {
     uint32_t driver_addr;
     uint32_t stall_addr;
     uint32_t cbid;
-    uint32_t cbarg;
+    GeSignalState signal;
     uint32_t signal_stacks; // SIGNAL CALLs it may nest: SceGeListArgs.numStacks or the SDK default
     int status; // GE_LIST_*
     int executed; // the GE ran this list to its END; a later stall address must not re-run it
@@ -1493,6 +1493,9 @@ extern int s_osk_field;
 void osk_abandon_request(void);
 void hle_register_utility_dialog_handlers(void);
 int console_profile_identity(void);
+static inline const char *console_identity_error(void) {
+    return sr_vsh_model ? "the VSH profile has no console identity" : "the host's random source is unavailable";
+}
 extern int s_volatile_locked;
 void hle_register_umd_callback_handlers(void);
 extern size_t s_callbacks_cap;
@@ -1657,6 +1660,8 @@ void hle_debug_commands_vblank(uint32_t vcount);
 void hle_enhancement_speed_vblank(uint32_t vcount);
 extern GeCallback s_ge_cb[16];
 void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg);
+int ge_signal_masked_pending(void);
+void ge_signal_deliver_masked(CpuState *s);
 void ge_finish_release_owner(uint32_t owner);
 /* GE signal handlers (hle_route.c): run the signal function of callback `cbid` as
  * signal_func(id, signal_arg, a2), or stop the run by name where this runtime cannot take it.
@@ -1665,6 +1670,7 @@ void ge_finish_release_owner(uint32_t owner);
  * after it: the caller makes that switch (hle_ge.c ge_signal_take_switch). */
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2);
 int ge_signal_handler_running(void);
+int ge_signal_old_suspend(void);
 /* 1 while the caller is inside an interrupt handler, a GE finish or signal handler included. */
 int hle_in_interrupt_handler(void);
 int ge_finish_masked_pending(void);

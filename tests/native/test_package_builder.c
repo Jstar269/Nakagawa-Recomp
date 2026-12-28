@@ -5581,7 +5581,7 @@ static void test_native_transport_cancel_ordering(void) {
  * short steps, sees the cancel between them and closes the handle itself.
  *
  * The cases below run the real transport against a server of their own on 127.0.0.1 that stalls
- * where each one says (package_builder_test_winhttp_loopback sends every request there, without
+ * where each one says (package_builder_test_http_loopback sends every request there, without
  * TLS). Nothing leaves this computer. */
 typedef enum {
     LOOPBACK_STALL_CONNECT, /* the connection is never taken up */
@@ -5743,11 +5743,11 @@ static void loopback_start(LoopbackServer *server, LoopbackMode mode) {
     assert(server->stalled && server->release);
     server->thread = CreateThread(NULL, 0, loopback_server_thread, server, 0, NULL);
     assert(server->thread != NULL);
-    package_builder_test_winhttp_loopback(server->port);
+    package_builder_test_http_loopback(server->port);
 }
 
 static void loopback_stop(LoopbackServer *server) {
-    package_builder_test_winhttp_loopback(0);
+    package_builder_test_http_loopback(0);
     SetEvent(server->release);
     assert(WaitForSingleObject(server->thread, 10000) == WAIT_OBJECT_0);
     CloseHandle(server->thread);
@@ -6151,11 +6151,81 @@ static void test_prerequisite_fetch_refuses_a_running_session(void) {
     assert(session.failure_code[0] == '\0');
 }
 
+/* tools/test_native_host_backends.py owns both loopback ports. The second is bound
+   but never listens. Plain HTTP exercises the client, not certificate validation. */
+static void test_native_http(unsigned short port, unsigned short closed) {
+    const char *url = "https://one.invalid/file";
+    const char *hosts = "one.invalid;two.invalid";
+    PackageHttpOptions options = {"NakagawaRecomp/Test", package_http_cancel_create()};
+    PackageHttpResponse r;
+    unsigned char data[8];
+    size_t got;
+    assert(port && closed && options.cancel);
+    package_builder_test_http_loopback(closed);
+    assert(!package_builder_native_transport_request(&options, url, hosts, "GET", NULL, NULL, 0, &r));
+    assert(r.failure && !r.refused);
+    package_builder_test_http_loopback(port);
+    assert(!package_builder_native_transport_request(&options, url, "two.invalid", "GET", NULL, NULL, 0, &r));
+    assert(!package_builder_native_transport_request(&options, "http://one.invalid/file", hosts,
+                                                      "GET", NULL, NULL, 0, &r));
+#if defined(__linux__)
+    assert(!package_builder_native_transport_request(&options, url, hosts, "POST",
+                                                      "application/x-www-form-urlencoded", "a=b", 3, &r));
+#endif
+    /* A single request returns the redirect itself, even to an allowed host. */
+    assert(package_builder_native_transport_request(&options, url, hosts, "GET", NULL, NULL, 0, &r));
+    assert(r.http_status == 302 && strcmp(r.final_url, url) == 0);
+    r.close(r.context);
+    assert(package_builder_native_transport_get_following(&options, url, hosts, &r));
+    assert(r.http_status == 200 && strcmp(r.final_url, "https://two.invalid/answer") == 0);
+    assert(r.has_content_length && r.content_length == 1);
+    assert(r.read(r.context, data, sizeof data, &got) && got == 1 && data[0] == 'x');
+    assert(r.read(r.context, data, sizeof data, &got) && got == 0);
+    r.close(r.context);
+    /* The rejected destination is reported for the caller's final-URL check. */
+    assert(package_builder_native_transport_get_following(&options, url, "one.invalid", &r));
+    assert(r.http_status == 302 && strcmp(r.final_url, "https://two.invalid/answer") == 0);
+    assert(!package_builder_url_allowed(r.final_url, "one.invalid"));
+    r.close(r.context);
+    /* A short body can fail during open, on read or at the caller's length check. */
+    if (package_builder_native_transport_request(&options, "https://one.invalid/short", hosts,
+                                                  "GET", NULL, NULL, 0, &r)) {
+        assert(r.http_status == 200 && r.has_content_length && r.content_length == 2);
+        size_t total = 0;
+        while (r.read(r.context, data, sizeof data, &got) && got) total += got;
+        assert(total < r.content_length);
+        r.close(r.context);
+    } else {
+        assert(r.failure && !r.refused);
+    }
+    assert(!package_builder_native_transport_request(&options, "https://one.invalid/slow", hosts,
+                                                      "GET", NULL, NULL, 0, &r));
+    assert(r.failure && !r.refused);
+    assert(package_builder_native_transport_request(&options, "https://one.invalid/cancel", hosts,
+                                                     "GET", NULL, NULL, 0, &r));
+    assert(r.read(r.context, data, sizeof data, &got) && got == 1 && data[0] == 'x');
+    package_http_cancel(options.cancel);
+    assert(!r.read(r.context, data, sizeof data, &got));
+    r.close(r.context);
+    package_http_cancel_destroy(options.cancel);
+    package_builder_test_http_loopback(0);
+}
+
 int main(int argc, char *argv[]) {
     /* As the player does: a route test passes folders the PC's code page can't hold (#5618). */
     (void)nk_platform_init_utf8_main(&argc, &argv);
     if (argc == 2 && strcmp(argv[1], "--child-exit-zero") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--child-exit-three") == 0) return 3;
+    if (argc == 4 && strcmp(argv[1], "--native-http") == 0) {
+        native_test_create_root("native-http");
+        native_test_isolate_user_data_roots();
+        if (!package_builder_can_download()) {
+            puts("SKIP native HTTP needs WinHTTP or system libcurl");
+            return 77;
+        }
+        test_native_http((unsigned short)atoi(argv[2]), (unsigned short)atoi(argv[3]));
+        return 0;
+    }
 #if defined(_WIN32) || defined(_WIN64)
     if ((argc == 2 || argc == 3) && strcmp(argv[1], "--winhttp-cancel") == 0) {
         /* The native transport's cancel alone, against this test's own server on 127.0.0.1;

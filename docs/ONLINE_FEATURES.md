@@ -967,7 +967,10 @@ results. They do not measure a game, hardware, a TCP relay or the LAN host's sep
 - The scripted player tests in `tests/native/test_player_ui.py` serve synthetic answers on
   `127.0.0.1` for covers, the server picker, cheats and achievements. Only the test build accepts
   `NK_UI_TEST_HTTP_PORT`. The tests use plain HTTP on loopback and the player's host checks.
-  They do not exercise TLS. A failed refresh keeps the previous list, cover or database.
+  With `NK_UI_TEST_NATIVE_HTTP` set too, WinHTTP sends the sign-in and badge requests.
+  On Linux, libcurl sends the badge request. The test client still sends the sign-in because
+  the Linux transport only supports GET. Plain HTTP leaves TLS certificate checks untested.
+  A failed refresh keeps the previous list, cover or database.
 - When present, Content-Type must match the download. Server lists and achievements replies use
   JSON, covers and badges use PNG, and raw GitHub cheat files use plain text or binary. The source
   list also accepts JSON. The readers still check the body when the header is missing.

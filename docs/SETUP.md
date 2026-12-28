@@ -1272,7 +1272,7 @@ An NPUMDIMG image whose block table marks a block as made by a packaging tool, n
 
 **Experimental.** You can try importing the 18 system fonts from an updater you own
 ([#4314](https://github.com/Jstar269/nakagawa-recomp/issues/4314)). Installing or running the rest of the
-firmware is not available yet ([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)).
+firmware in the player is not available yet ([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)).
 
 Select a disc you added to your library. Open **Settings > PSP fonts**, check the selected disc and press
 **Get fonts from a game disc**. Adding or starting a game never starts this import. The disc must have

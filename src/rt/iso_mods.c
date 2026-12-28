@@ -46,7 +46,7 @@
 #ifndef strncasecmp
 #define strncasecmp _strnicmp
 #endif
-#elif defined(__3DS__)
+#elif defined(__3DS__) || defined(SR_CD_FAT)
 #include <strings.h>
 #else
 #include <dirent.h>
@@ -143,7 +143,7 @@ static bool mod_pread(ModHandle h, uint32_t offset, uint8_t *dst, uint32_t bytes
     }
     return true;
 }
-#elif defined(__3DS__)
+#elif defined(__3DS__) || defined(SR_CD_FAT)
 typedef int ModHandle;
 #define MOD_NO_HANDLE (-1)
 static void mod_close(ModHandle h) { (void)h; }
@@ -744,7 +744,7 @@ static bool mods_walk(ModFiles *files, const char *mod, const char *host, const 
     FindClose(h);
     return ok;
 }
-#elif defined(__3DS__)
+#elif defined(__3DS__) || defined(SR_CD_FAT)
 static bool mods_folder_is_link(const char *host) { (void)host; return false; }
 static bool mods_walk(ModFiles *files, const char *mod, const char *host, const char *path, unsigned depth,
                       ModFault *fault) {

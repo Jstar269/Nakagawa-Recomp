@@ -171,6 +171,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelInit, a context under any caller-chosen handle number, replacing one already held there",
+            "JPCSP 00ac4d6daedd src/jpcsp/HLE/modules/sceMp3.java checkInitId: both low-level calls require a reserved handle",
             "tests/native/hle_thread_selftest.c:test_mp3_low_level",
         ],
         "limitation": "PPSSPP-derived, not PSP-measured. Takes any handle number without sceMp3InitResource and ignores its second argument, as the #2640 checklist asks; JPCSP instead requires a reserved handle 0 or 1. A low-level context does not count against the two reserved handles, and the stream and format calls answer its number as an unused one.",
@@ -179,10 +180,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelDecode, one frame from at most 4096 source bytes into stereo s16, the bytes used and PCM bytes written, result 0",
-            "PPSSPP bundled FFmpeg b87f7c6d522d (libavcodec 57.24.102) libavcodec/mpegaudiodec_template.c decode_frame: leading zero bytes plus one frame are the bytes used; JPCSP 00ac4d6daedd Mp3Decoder.java agrees",
+            "PPSSPP v2.0 (30ac244e) Core/HLE/sceMp3.cpp and Core/HW/SimpleAudioDec.cpp: up to 4096 readable bytes, with the count depending on the decoder",
+            "PPSSPP bundled FFmpeg b87f7c6d522d (libavcodec 57.24.102) libavcodec/mpegaudiodec_template.c decode_frame: leading zero bytes plus one complete frame",
+            "JPCSP 00ac4d6daedd src/jpcsp/HLE/modules/sceMp3.java and src/jpcsp/media/codec/mp3/Mp3Decoder.java: input length, frame byte count and error handling",
             "tests/native/hle_thread_selftest.c:test_mp3_low_level",
         ],
-        "limitation": "PPSSPP-derived, not PSP-measured. Bytes used are the leading zero bytes plus the frame, as PPSSPP's bundled FFmpeg and JPCSP both report (a PPSSPP build on libavcodec 57.48.101 or later reports the whole window). A non-header start, too few bytes or an ID3v1 tag returns 0 with no PCM as in PPSSPP, where JPCSP returns 0x80672001. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).",
+        "limitation": "PPSSPP-derived, not PSP-measured. For a complete frame, the count includes leading zeros and the frame, as in PPSSPP's bundled FFmpeg and JPCSP. With libavcodec 57.48.101 or later, PPSSPP counts the whole input packet when it receives a frame. A bad header, fewer than four bytes after leading zeros or an ID3v1 tag gives 0 with no PCM here. JPCSP passes 10000 bytes to its decoder and returns 0x80672001 on decoder error. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).",
     },
     "h_Mp3InitResource": {
         "status": "partial",
@@ -1148,7 +1151,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): 0 with the switch on",
             "tests/native/hle_thread_selftest.c:test_console_profile_identity",
         ],
-        "limitation": "answers 0 with the address of the console profile, never a real one's; the refusal of NULL or an unwritable output is not measured",
+        "limitation": "answers 0 with the profile address. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is unmeasured.",
     },
     "h_OpenPSIDGetOpenPSID": {
         "status": "partial",
@@ -1157,7 +1160,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "probe case hle-user-misc, row misc-psid (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): answers 0, writes 16 bytes and nothing behind them, the same both times; the bytes were not recorded",
             "tests/native/hle_thread_selftest.c:test_console_profile_identity",
         ],
-        "limitation": "answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's",
+        "limitation": "answers 0 with the 16 profile bytes. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is the runtime's.",
     },
     "h_NetTerm": {
         "status": "partial",
@@ -1815,8 +1818,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_psp_measured_power_battery_20261024",
             "PPSSPP 7fab97c05f9568b17ac79c235b945f568eaf6384 scePower.cpp (model-dependent capability)",
+            "docs.rs/pspsdk sys::power::scePowerCheckWlanCoexistenceClock and WlanCoexistenceClock",
         ],
-        "limitation": "returns the derived PSP-1000 capability value 0 for every model; later model selection is not implemented",
+        "limitation": "VSH uses the installed model (PSP-1000 or PSP-2000). Games keep the PSP-1000 limit.",
     },
     "h_PowerGetBatteryChargingStatus": {
         "status": "partial",
@@ -4731,7 +4735,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sysparam_nickname_string",
             "tests/native/hle_thread_selftest.c:test_sysparam_nickname_from_launcher",
         ],
-        "limitation": "the nickname (id 1) copy with its NUL, which writes the string and its NUL only and nothing past them in the 128-byte field, and the short-buffer 0x80110102 refusal that writes nothing are measured; other string ids, a null buffer and len <= 0 return 0x80110103 without a measurement; the nickname is the registry value, by default the user-chosen SR_NICKNAME or the neutral \"Player\" (never derived from the OS), not the console's; the player's 32-byte cap is the project's setting limit (PPSSPP's Nickname editor also caps at 32), below the PSP's 128-byte field (127 characters and the NUL), and how long a nickname the PSP's own System Settings accepts is unmeasured",
+        "limitation": "The measured nickname read (id 1) writes only the string and NUL. A short buffer gets 0x80110102 and no write. Other ids, a null buffer and len <= 0 return 0x80110103 (unmeasured). The registry defaults to SR_NICKNAME if supplied, otherwise empty for VSH or \"Player\" for games. The player limits names to 32 bytes, as PPSSPP does. The PSP field holds 128 bytes including the NUL. The System Settings limit is unmeasured.",
     },
     "h_CtrlReadLatch": {
         "status": "partial",

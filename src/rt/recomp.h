@@ -302,6 +302,13 @@ _Static_assert(sizeof(CpuState) == 1000u, "CpuState size drift");
  * lands inside the allocation. Keeping SR_RAM_BASE at 0x08000000 means the recompiled code's
  * MEM_* macros are unchanged (no rebuild of the big object). */
 extern uint8_t *g_mem;
+/* The driver binds this once before a VSH session. Games leave it unset. */
+typedef enum SrVshModel {
+    SR_VSH_NONE = 0,
+    SR_VSH_PSP_1000 = 1000,
+    SR_VSH_PSP_2000 = 2000
+} SrVshModel;
+extern SrVshModel sr_vsh_model;
 #define SR_RAM_BASE 0x08000000u
 #define SR_PHYS(a)  ((a) & 0x1FFFFFFFu)
 #define SR_VRAM_CPU_BASE 0x04000000u
@@ -2492,11 +2499,56 @@ static inline void sr_tail_record(CpuState *s, uint32_t target, RecompFn fn,
 }
 /* The bound of the release a generated body's checked $sp load from `before` to `after` makes
  * (_sp_load_check in tools/codegen.py), given the SP the body named so far, its entry SP or
- * an earlier release's bound: a load below where $sp was leaves every frame, and one at or
- * above the entry SP the frames whose restore is at or below `after` (#1935). */
+ * an earlier release's bound: a load below where $sp was, and below the entry SP, leaves every
+ * frame, and one at or above the entry SP the frames whose restore is at or below `after`
+ * (#1935). */
 static inline uint32_t sr_tail_release_bound(uint32_t named, uint32_t before, uint32_t after) {
-    if (after < before) return SR_TAIL_RELEASES_ALL;
+    if (after < before && after < named) return SR_TAIL_RELEASES_ALL;
     return after > named ? after : named;
+}
+/* The word that a sum or difference of the registers `a` and `b` set $sp from: the one nearer to
+ * `sp`, the result, since the other is the distance. */
+static inline uint32_t sr_sp_sum_from(uint32_t sp, uint32_t a, uint32_t b) {
+    const uint32_t to_a = sp - a < a - sp ? sp - a : a - sp;
+    const uint32_t to_b = sp - b < b - sp ? sp - b : b - sp;
+    return to_a <= to_b ? a : b;
+}
+/* Where a body stands after it set $sp away from its frame (#5961, #5992): the one rule of
+ * generated code (_sp_set_check in tools/codegen.py) and of the interpreter (note_sp_load).
+ *
+ * `*left` is where $sp was when the body left its frame, and 0 in it: the function then does
+ * nothing and returns 0. `entry` is its entry $sp. The write moved $sp from `before` to `after`,
+ * and `from` is the word it set $sp from, a loaded one or another register's, to which an
+ * `addiu $sp, reg, imm` or a sum (sr_sp_sum_from) adds a distance. `loaded` is 0 for a move of a
+ * register that holds no loaded word, an ordinary frame adjustment.
+ *
+ * When that move starts in, lands in or crosses the frame the body kept, from `*left` up to
+ * `entry`, the body is back in it and owes its restore as if it had never left. The frame was
+ * live all along, so no other stack, above it or below, holds those addresses. Anywhere else the
+ * body is still away, and where it stands decides which earlier restores are void: at or above
+ * `entry` those at or below $sp, and on a stack below the frame every one. A body that went up
+ * may have stayed on its own stack, as an alloca free in a piece does, and pushed a frame there
+ * since: the frame it keeps then reaches down to `before`. */
+static inline int sr_sp_set_away(uint32_t entry, uint32_t before, uint32_t from, uint32_t after,
+                                 int loaded, uint32_t *left, uint32_t *verdict, uint32_t *named) {
+    if (*left == 0u) return 0;
+    if (before < *left && *named != SR_TAIL_RELEASES_ALL) *left = before;
+    if ((from < after ? from : after) <= entry && (from < after ? after : from) >= *left) {
+        *left = 0u;
+        *verdict = SR_TAIL_OWES;
+        *named = entry;
+    } else if (loaded || (*verdict == SR_TAIL_RELEASES && after >= entry)) {
+        *verdict = SR_TAIL_RELEASES;
+        *named = after >= entry ? after : SR_TAIL_RELEASES_ALL;
+    }
+    return 1;
+}
+/* Whether a body that left its frame and releases the restores up to `named` may be on another
+ * stack, so that a copy of $sp it takes counts as a loaded word (#5961): on a stack below, where
+ * every restore is void, or at or above its entry $sp. One that went up and has pushed its way
+ * back below `entry` never left its own stack, since no stack above reaches down there. */
+static inline int sr_sp_may_be_away(uint32_t entry, uint32_t sp, uint32_t named) {
+    return named == SR_TAIL_RELEASES_ALL || sp >= entry;
 }
 /* A guest exit that returns with no record: `verdict` and `sp` are the body's _sp_kept and
  * _sp_named (#1935). */
@@ -2617,19 +2669,21 @@ extern uint32_t g_ge_stall_addr;
  * at that command; ge_take_signal_fault names it once. */
 extern uint32_t g_ge_signal_stack_limit;
 extern uint32_t g_ge_signal_handler;
+typedef struct {
+    uint32_t pending;   /* PAUSE or SYNC word waiting for FINISH */
+    uint32_t after_end;
+    int finish_seen, standing;
+} GeSignalState;
+extern GeSignalState g_ge_signal_state;
 int ge_take_signal_fault(char *detail, size_t size);
-/* A SIGNAL HANDLER_SUSPEND (0x01) or HANDLER_CONTINUE (0x02) the run met while its list had a
- * signal callback (g_ge_signal_handler != 0): the SIGNAL's 16-bit argument, the behaviour and
- * the address of the word after the END that follows it. The run does not call the guest: it
- * queues these, up to GE_SIGNAL_DISPATCH_MAX a run, and the caller makes the calls once the run
- * has returned (hle_ge.c ge_list_run). A HANDLER_SUSPEND, or the dispatch that fills the queue,
- * stops the run at the word after its END, as a stall does; the run resumes there. */
-enum { GE_SIGNAL_DISPATCH_MAX = 8 };
+/* The caller dispatches the SIGNAL after the run returns. For PAUSE, after_end
+ * follows the FINISH pair and the list pauses even without a handler. */
+enum { GE_SIGNAL_DISPATCH_MAX = 1, GE_SIGNAL_BEFORE_FINISH = 2 };
 typedef struct {
     uint32_t id, behaviour, after_end;
 } GeSignalDispatch;
 /* Move the dispatches the last run queued into out[] (at most `max`) and return how many;
- * *suspended is 1 when the run stopped after one of them rather than at a stall or its END. */
+ * *suspended is nonzero for an interrupt stop, GE_SIGNAL_BEFORE_FINISH at FINISH. */
 unsigned ge_take_signal_dispatches(GeSignalDispatch *out, unsigned max, int *suspended);
 /* Diagnostic counters the watchdog and statistics reports print (hle.c). The GE ones
  * are kept by ge.c, the MPEG ones by mpeg.c. */
@@ -2653,6 +2707,16 @@ uint32_t ge_get_cmd(uint32_t cmd);
  * as 24-bit float words. Returns the number of words, 12 or 16, or 0 for a type that names none. */
 enum { GE_MTX_WORLD = 8, GE_MTX_VIEW = 9, GE_MTX_PROJECTION = 10, GE_MTX_TEXGEN = 11 };
 uint32_t ge_get_matrix(uint32_t type, uint32_t words[16]);
+
+/* One run per process. The driver can exit and installs process exit handlers. */
+typedef struct SrRuntimeArgs {
+    int argc;
+    char **argv;
+    size_t stack_required;  /* deepest native guest chain in bytes, before unwind space */
+} SrRuntimeArgs;
+int sr_runtime_run(const SrRuntimeArgs *args);
+
+#define SR_DISPATCH_STACK_SAFETY_MARGIN ((size_t)128u << 10)
 
 /* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the explicit
  * offscreen sink; gui_present accepts a frame from sceDisplaySetFrameBuf and samples live input.
@@ -3439,6 +3503,11 @@ void     sched_scanout_invalidate(void);
 uint32_t sr_ctrl_live_buttons(void);
 /* The guest VBLANK count (hle.c) and the host audio backend's statistics dump. */
 uint32_t sr_audio_vbl(void);
+int      sr_audio_init(void);
+int      sr_audio_queued(int ch);
+int      sr_audio_host_pull_frames(void);
+/* Host refill window in 44100 Hz mixer frames. Zero restores the display-period default. */
+void     sr_audio_set_latency_frames(uint16_t frames);
 void     sr_audio_dump_stats(void);
 void     sr_audio_dump_finish(void);
 void     sr_audio_cleanup(void);                   /* close the host device even on an immediate exit */

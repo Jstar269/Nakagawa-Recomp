@@ -1524,6 +1524,29 @@ distance must be at most `threshold` (default 0). A unique wrong match is `FAIL`
 matches, no match, late transitions and missing evidence are `Inconclusive` (3). Only a complete route
 with a verified return gets `PASS` (0).
 
+### Start a translated menu with a model check
+
+The native driver can start an already translated menu module with the scheduler
+([#5326](https://github.com/Jstar269/nakagawa-recomp/issues/5326)). Only synthetic inputs have been tested.
+Use a runtime built for that module. The font importer does not create menu images.
+
+| Command | Required guest RAM |
+| --- | --- |
+| `driver --vsh=PSP-1000 menu.bin` | 32 MiB (compact build) |
+| `driver --vsh=PSP-2000 menu.bin` | 64 MiB (Slim, standard build) |
+
+The private image starts with `NKVSH1` and two zero bytes. Five little-endian 32-bit words follow in order.
+They give the installed model (1000 or 2000), RAM in bytes, load address, entry address and payload size in
+bytes. The rest is the relocated module, including zero-filled data. Its entry must be word-aligned inside
+the image. The image must fit in main RAM with room for the heap below `0x0a000000` on either model.
+
+The driver checks the header against the selection and build before loading guest memory or registering
+modules. It refuses `SR_HEAP_BASE` and `SR_PARTITION_TOP` overrides. It leaves the boot argument empty
+unless you set `SR_BOOT_PATH`. VSH reads only a registry selected with `SR_SYSTEM_REGISTRY`. It does
+not save host settings on first use. Without a supplied nickname it leaves the name empty. Calls that
+need a missing MAC address or OpenPSID stop by name. No console identity goes in the image.
+The model selects the WLAN clock limit. Ordinary games keep the PSP-1000 limit.
+
 ### Widths in guest reads
 
 A press or a release is normally held for its width in vblanks. On a host that falls behind,

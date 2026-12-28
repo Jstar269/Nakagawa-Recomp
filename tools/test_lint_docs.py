@@ -2226,6 +2226,25 @@ class TestDigestInventory(unittest.TestCase):
                              [f"{DIGEST_DOC}: missing; it holds the digest inventory"])
 
 
+class TestPpssppComparisons(unittest.TestCase):
+    def test_texture_pack_differences(self) -> None:
+        # PPSSPP v2.0 (30ac244e), IniFile.cpp, TextureReplacer.cpp and ReplacedTexture.cpp.
+        page = (ROOT / "docs/ENHANCEMENT_CONTRACT.md").read_text(encoding="utf-8")
+        pack = " ".join(page.split("**The pack.**", 1)[1].split("**How it draws.**", 1)[0].split())
+        for rule in ("first identical key", "skips a line containing `|`", "zero or over 8192",
+                     "separate 32-bit field", "no password for encrypted entries", "bundled libpng17"):
+            with self.subTest(rule=rule):
+                self.assertTrue(rule in pack, f"Missing texture pack rule: {rule}")
+        self.assertNotIn("PPSSPP uploads them", pack)
+
+    def test_sas_gain_scope(self) -> None:
+        # PSP-SAS-003 and PPSSPP v2.0 Core/HLE/sceSas.cpp, _sceSasCoreWithMix.
+        page = (ROOT / "docs/COMPATIBILITY.md").read_text(encoding="utf-8")
+        audio = next(line for line in page.splitlines() if line.startswith("| Audio output (SAS"))
+        self.assertIn("PSP-SAS-003", audio)
+        self.assertNotIn("mix gain follow PPSSPP", audio)
+
+
 class RecompListingMetadataTests(unittest.TestCase):
     """.recomp.json is published metadata recomp.fyi consumes; its notes must say what
     README.md's Legal section says, not deny what the player does with the user's own disc."""
@@ -2245,6 +2264,7 @@ class RecompListingMetadataTests(unittest.TestCase):
         self.assertIn("decrypts your own disc locally", notes)
         self.assertIn("it is built to refuse PSP system software", notes)
         for text in (readme, notes):
+            self.assertIn("refuse PSP system software when opening a game", text)
             self.assertNotIn("never decrypts firmware", text)
         # The key claim names the console-bound keys the project never ships, not the public
         # game key tables src/core/nk_psp_builtin_keys.c does ship.

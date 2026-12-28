@@ -936,16 +936,12 @@ runs at the live SP. An interpreted body entered by a computed step leaves the s
 entry-SP restore a native body entered there would record, so both tiers give the chain the same
 restore (#1935). A body whose `$sp` load left its frame, a context switch or a longjmp, may have
 moved the guest out of frames entered before it: its record releases them (`SR_TAIL_RELEASES`),
-bounded by the `$sp` it loaded. A load below where `$sp` was leaves every frame. A load at or
-above the body's entry `$sp` leaves only the frames whose restore is at or below that `$sp`, so an
-alloca free in a piece keeps the restore of the body that handed it the frame. A body that left for
-a lower address, another stack, and then loads or moves `$sp` back between where it left and its
-entry `$sp` is in its own live frame again, and owes its restore as if it had never left (#5961).
-Generated code (`_SP_RETURNS`) and the interpreter (`sp_returns_to_frame`) decide this alike. A
-copy of `$sp` taken on that other stack (`move s2, sp`, `addiu s2, sp, imm`) counts as a loaded
-word, so a move of it into `$sp` after the return leaves the frame again. A body that comes back
-from a higher address still releases: from there neither can tell another stack from a longjmp,
-which ends the frame. A write of `$sp`
+bounded by the `$sp` it loaded. A load below where `$sp` was, and below the body's entry `$sp`,
+leaves every frame. A load at or above that entry `$sp` leaves only the frames whose restore is at
+or below where it landed, so an
+alloca free in a piece keeps the restore of the body that handed it the frame. An
+`addiu $sp, reg, -n` from a loaded word that points into the frame, or above it, moves down on the
+body's own stack and leaves nothing: a constant does not reach from one stack to another. A write of `$sp`
 from two other registers gets the same verdict as a load. A write that moves `$sp` by a
 register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or above the
 body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its
@@ -968,6 +964,51 @@ interpreter follows the stack the guest moved to, and generated code restores th
 a restore is void, the first restore recorded after the release is the chain's. A body that leaves
 that way by returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain, for the enclosing drain and for an
 interpreted caller's continuation.
+
+**Coming back to a frame (#5961, #5992).** A body that left its frame for another stack, below it or
+above, is back when it sets `$sp` again, by a load, a move or a sum of other registers, and that
+move starts in, lands in or crosses the part of the frame it kept: from where `$sp` was when it left
+up to its entry `$sp`. It then owes its restore as if it had never left. Its frame was live all
+along, so no other stack holds those addresses, and one move may bring it back and lower or raise
+`$sp` (`addiu $sp, s1, -0x20`, or `addu $sp, s1, t0`, which starts from the operand nearer to where
+it lands). Generated code and the interpreter call the same function for it, `sr_sp_set_away` in
+`src/rt/recomp.h`. It also says where a body that is still away stands: at or above its entry `$sp`
+its release reaches the restores at or below `$sp`, and on a stack below it reaches every one. A
+copy of `$sp` taken away from the frame (`move s2, sp`, `addiu s2, sp, imm`) counts as a loaded
+word, so a move of it into `$sp` after the return leaves the frame again. A body that went above its
+entry `$sp` and has pushed its way back below it is on its own stack, and its copies are ordinary
+registers (`sr_sp_may_be_away`). Generated code asks only at a write from which the body can still
+hand on by a TAIL transfer: a return leaves `$sp` as the guest set it, whether the body came back or
+not.
+
+A longjmp to an outer frame ends the frame instead, and the outer function's next frames take its
+addresses, so there such a write can read as a return to a frame that is gone. That changes no
+result. The outer function returns past this body's call, and that return gives its caller the
+`$sp` of the call it ends (`sr_aot_return_boundary_end`), whatever this body owes; and if the outer
+function makes the same call again, its callee owes the same `$sp`.
+
+Where nothing in the code tells two cases apart, the rule keeps the plainer reading. Both tiers then
+end at the same wrong `$sp` for:
+
+- a copy of `$sp` that points below where the body left (`addiu s3, sp, -0x300`) and is moved into
+  `$sp` later: it may as well be a stack of its own in the free space there, so it is no way back;
+- a body that hands on while it is away, to one that comes back: that one has an entry `$sp` of its
+  own and cannot give the first one's back;
+- a translated piece that frees a frame which the body that switched for good left on the new stack:
+  it ends at the `$sp` it was entered at, as any callable body does (the `spleak` cell).
+
+A switch for good that the body makes without a load looks like a frame adjustment, and there the
+tiers can also differ: one gives the entry `$sp` back where the other stays on the new stack. That
+is a switch through a register the body did not load (an argument), which reads as an alloca through
+a register or its free, and a switch by a sum of two registers with an alloca after it through a
+third (`subu a3, sp, t0`, `move sp, a3`), which the frame walk reads as the end of the body's own
+adjustment (#3576).
+
+**Leaving for code the body also holds (#5991).** A branch into another entry carries a body into
+that entry's code, so a body can hold the word where both ways of an `if` join although that word
+is an entry. A `j` to it, or a call or a straight line that runs on into it, still leaves by a TAIL
+transfer. The frame walk takes each such edge as an exit (`_BodyEdges` in `tools/codegen.py`), so
+its record carries the same verdict as any other TAIL's.
 
 The slot is never live across a yield, syscall, dispatch entry or unwind; each of those refuses a
 live transfer with a named `TAIL_TRANSFER_FAULT`.
