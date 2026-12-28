@@ -2826,6 +2826,12 @@ the report runs the toolchain check, which can take a minute.
 
 ### Windows host pitfalls
 
+The player and games built with the Windows resource generator can use paths of 260 characters
+or more when Windows has **Enable Win32 long paths** turned on. With it off, the usual Windows
+limits still apply. Leave room for save names and temporary files. Many paths in the player
+must fit in 511 UTF-8 bytes, and build tools may have shorter limits. If a path is too long,
+choose a folder closer to the drive root.
+
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | Make stops with `<target> needs a POSIX sh, and mingw32-make found no sh.exe on PATH` | `mingw32-make` found no POSIX `sh`, so it would run that recipe with `cmd.exe`, which misreads sh syntax; the Makefile refuses before any line of the recipe runs | Put Git for Windows' `usr\bin` ahead of `C:\msys64\usr\bin` on `PATH` (see [PATH order](#path-order)) |
