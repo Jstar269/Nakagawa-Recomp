@@ -851,7 +851,7 @@ void sr_mods_start(void) {
     } else if (mods.left_out) {
         /* A reason is short; a folder's name can be any length. */
         if (strlen(mods.first_left_out) > 60u) snprintf(text, sizeof(text), "%s.", mods.first_reason);
-        else snprintf(text, sizeof(text), "%s: %s.", mods.first_left_out, mods.first_reason);
+        else snprintf(text, sizeof(text), "%.60s: %s.", mods.first_left_out, mods.first_reason);
         gui_toast("Mod left out", text);
     }
 }
@@ -860,7 +860,7 @@ void sr_mods_start(void) {
 static void io_mod_lost_note(void) {
     char mod[256], text[192];
     if (!iso_mods_lost(mod)) return;
-    snprintf(text, sizeof(text), "%s was changed or removed while the game runs. Start the game again.",
+    snprintf(text, sizeof(text), "%.60s was changed or removed while the game runs. Start the game again.",
              strlen(mod) > 60u ? "A mod" : mod);
     gui_toast("Mod file missing", text);
 }
