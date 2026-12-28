@@ -202,16 +202,19 @@ class CompilerWrapperTests(unittest.TestCase):
         self.assertIn("x.c:1: error: bad", event["diagnostics"])
 
 
+MAKE = shutil.which("mingw32-make") or shutil.which("make")
+
+
 class LaterGateTests(unittest.TestCase):
-    """What Clang met at the later veto gates (#317)."""
+    """What Clang and lld met at the later veto gates and in the measured builds (#317)."""
 
     @unittest.skipIf(os.name == "nt", "sr_coro.c uses no feature macro on Windows")
-    @unittest.skipUnless(shutil.which("make") and shutil.which("gcc"), "needs make and gcc")
+    @unittest.skipUnless(MAKE and shutil.which("gcc"), "needs make and gcc")
     def test_the_mutated_prelude_leaves_the_coroutine_unit_its_declarations(self) -> None:
         # Clang and GCC 14 refuse an undeclared function; GCC 13 only warns, so ask it to refuse.
         prelude = "src/rt/fp_convert.h"
         planned = subprocess.run(
-            ["make", "--no-print-directory", "-n", f"COSIM_FP_CONVERT_PRELUDE={prelude}",
+            [cast(str, MAKE), "--no-print-directory", "-n", f"COSIM_FP_CONVERT_PRELUDE={prelude}",
              "--eval=nk-show-prelude: ; @echo PRELUDE $(COSIM_FP_CONVERT_PRELUDE_FLAG)", "nk-show-prelude"],
             cwd=compiler_compare.ROOT, capture_output=True, text=True, timeout=300, check=True).stdout
         flags = next(line.partition("PRELUDE ")[2] for line in planned.splitlines()
@@ -222,6 +225,20 @@ class LaterGateTests(unittest.TestCase):
              *shlex.split(flags), "src/rt/sr_coro.c"],
             cwd=compiler_compare.ROOT, capture_output=True, text=True, timeout=300, check=False)
         self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    @unittest.skipUnless(MAKE and shutil.which("gcc"), "needs make and gcc")
+    def test_the_stand_in_encoder_links_with_the_chosen_linker(self) -> None:
+        # The tool refuses a row in which any link leaves out the row's linker.
+        for ldflags, wanted in (("-fuse-ld=lld", True), ("", False)):
+            with self.subTest(ldflags=ldflags), tempfile.TemporaryDirectory() as temporary:
+                # The link is in this target's own recipe, so the recursive makes need not run.
+                planned = subprocess.run(
+                    [cast(str, MAKE), "--no-print-directory", "-n", "MAKE=echo", "CC=gcc", f"LDFLAGS={ldflags}",
+                     f"BUILD_ROOT={Path(temporary).as_posix()}", "display-smoke-run"],
+                    cwd=compiler_compare.ROOT, capture_output=True, text=True, timeout=300, check=True).stdout
+                links = [line for line in planned.replace("\\\n", " ").splitlines()
+                         if "videorec_fake_ffmpeg.exe tests/native/videorec_selftest.c" in line]
+                self.assertEqual(["-fuse-ld=lld" in line for line in links], [wanted], planned[-2000:])
 
     @unittest.skipUnless(shutil.which("clang"), "clang is not installed")
     def test_clang_accepts_the_pad_and_pointer_unit_without_sdl(self) -> None:
