@@ -250,12 +250,20 @@ final class TitleLibrary {
     }
 
     /**
+     * Why a title did not start: written after its exit status 127, for the launcher's details
+     * (player_early_exit_details in src/player/player_state.c). Its library did not load; the
+     * library has no entry; its process ID could not be recorded; the launcher stopped it before
+     * it had a process; the launcher did not give it the shared Memory Stick's lock.
+     */
+    enum StartFailure { LIBRARY, ENTRY, PROCESS, STOPPED, STICK }
+
+    /**
      * Records {@code status} in {@code path} as nk_android_title.c does: written to a temporary
      * name, then renamed, so the launcher never reads a partial number. The temporary file is
      * always a new one: a link or file left at its name is removed, never written through.
      * Returns whether it is recorded; {@code failure} takes the exception that stopped it.
      */
-    static boolean writeStatus(String path, int status, Consumer<Exception> failure) {
+    static boolean writeStatus(String path, int status, StartFailure reason, Consumer<Exception> failure) {
         try {
             Path temp = Paths.get(path + ".tmp");
             if (Files.isSymbolicLink(temp) || Files.isRegularFile(temp, LinkOption.NOFOLLOW_LINKS)) {
@@ -263,7 +271,8 @@ final class TitleLibrary {
             }
             try (OutputStream out = Files.newOutputStream(temp, StandardOpenOption.CREATE_NEW,
                     StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-                out.write((status + "\n").getBytes(StandardCharsets.US_ASCII));
+                String suffix = reason == null ? "" : " " + reason.name();
+                out.write((status + suffix + "\n").getBytes(StandardCharsets.US_ASCII));
             }
             // Nothing is renamed into place after a failed write: the launcher never reads it.
             return temp.toFile().renameTo(new File(path));
@@ -275,20 +284,20 @@ final class TitleLibrary {
 
     /**
      * Records this process's {@code pid} in {@code pidFile} (NK_ANDROID_PID_FILE) and returns
-     * whether the title may start. It may not when the launcher was asked to stop it before this
+     * null if the title may start. It may not when the launcher was asked to stop it before this
      * process existed: the ".stop" file android_refuse_start (src/core/nk_platform_posix.c) left
      * beside it says so and is removed here. The pid comes first and the look second, the
      * launcher's order reversed, so a stop is never missed by both (#5952). A pid that cannot be
      * recorded refuses the start too: the launcher could not end that title. {@code failure} takes
      * the exception that kept it from being recorded.
      */
-    static boolean recordStart(String pidFile, int pid, Consumer<Exception> failure) {
-        if (!writeStatus(pidFile, pid, failure)) return false;
+    static StartFailure recordStart(String pidFile, int pid, Consumer<Exception> failure) {
+        if (!writeStatus(pidFile, pid, null, failure)) return StartFailure.PROCESS;
         File stop = new File(pidFile.substring(0, pidFile.length() - "pid".length()) + "stop");
-        if (!stop.exists()) return true;
+        if (!stop.exists()) return null;
         stop.delete();
         new File(pidFile).delete();
-        return false;
+        return StartFailure.STOPPED;
     }
 
     /** A library directly in the native library folder, named lib[name].so. */

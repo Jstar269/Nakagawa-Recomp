@@ -21781,6 +21781,12 @@ static void test_save_copy_failure_names_its_check(void) {
     free(app);
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static NkHostKind g_test_run_host;
+
+static NkHostKind test_run_host(void) { return g_test_run_host; }
+#endif
+
 /* #4872: the exit codes the title's process gives on Android are named in the details; another
  * system's 126 and 127, and any other code, stay a number.
  *
@@ -21789,23 +21795,42 @@ static void test_early_exit_details_name_android_codes(void) {
     printf("[PLAYER_STATE_TEST] Subtest: an early exit's details name Android's codes\n");
     fflush(stdout);
     char out[128];
-    player_early_exit_details(NK_HOST_ANDROID, 126, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_ANDROID, 126, NULL, 300u, out, sizeof(out));
     assert(strcmp(out, "The game's files were refused. Exit code 126 after 300 ms.") == 0);
-    player_early_exit_details(NK_HOST_ANDROID, 127, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_ANDROID, 127, NULL, 300u, out, sizeof(out));
     assert(strcmp(out, "The game didn't start. Exit code 127 after 300 ms.") == 0);
-    player_early_exit_details(NK_HOST_ANDROID, 1, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_ANDROID, 1, "LIBRARY", 300u, out, sizeof(out));
     assert(strcmp(out, "Exit code 1 after 300 ms.") == 0);
-    player_early_exit_details(NK_HOST_LINUX, 127, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_LINUX, 127, "LIBRARY", 300u, out, sizeof(out));
     assert(strcmp(out, "Exit code 127 after 300 ms.") == 0);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* TitleActivity and TitleLibrary supply a reason only for a failed Android start. */
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    g_player_state_test_run_host = test_run_host;
+    g_test_run_host = NK_HOST_ANDROID;
+    static const struct { const char *reason, *details; } cases[] = {
+        {"LIBRARY", "The game's library didn't load. Exit code 127 after 300 ms."},
+        {"ENTRY", "The game's start function didn't run. Exit code 127 after 300 ms."},
+        {"PROCESS", "Nakagawa couldn't record the game's process ID. Exit code 127 after 300 ms."},
+        {"STICK", "Nakagawa couldn't reserve the shared Memory Stick for the game. Exit code 127 "
+                  "after 300 ms."},
+        {"OTHER", "The game didn't start. Exit code 127 after 300 ms."},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        player_app_set_game_stop_error(app, "RUNTIME_PREMATURE_EXIT", cases[i].reason,
+                                       0, 127, 300u, "", "");
+        assert(strcmp(app->last_error.details, cases[i].details) == 0);
+    }
+    g_player_state_test_run_host = NULL;
+    free(app);
+#endif
 }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
-static NkHostKind g_test_run_host;
-
-static NkHostKind test_run_host(void) { return g_test_run_host; }
-
-/* #4872: the card itself, for a run whose child ended after `elapsed_ms` with `exit_code`. */
-static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code,
+/* #4872: the card itself, for a run whose child ended after `elapsed_ms` with `exit_code`, and on
+ * Android recorded `reason` with it. */
+static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code, const char *reason,
                                 const char *boot_phase, uint64_t elapsed_ms, const char *error_code,
                                 const char *title, const char *details) {
     char code[8];
@@ -21817,6 +21842,8 @@ static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code,
     assert(player_app_launch_game(app, 0));
     app->launch_time_ms = 1000u;
     assert(nk_launch_wait(&app->launch_session, 10000) == exit_code);
+    snprintf(app->launch_session.process.android_start_failure,
+             sizeof(app->launch_session.process.android_start_failure), "%s", reason);
     g_test_run_host = host;
     g_player_state_test_run_host = test_run_host;
     assert(player_app_monitor_game_session(app, 1000u + elapsed_ms));
@@ -65499,24 +65526,24 @@ static int run_player_state_test(int argc, char **argv) {
         /* #4872: Android's two codes for a title that never ran are a failed start with their
            meaning in the details, however long its process took to give them.
            Failing before: from 500 ms on, "Game closed unexpectedly" and the bare number. */
-        static const struct { int code; uint64_t ms; const char *details; } failed_starts[] = {
-            {126, 499u, "The game's files were refused. Exit code 126 after 499 ms."},
-            {126, 900u, "The game's files were refused. Exit code 126 after 900 ms."},
-            {127, 499u, "The game didn't start. Exit code 127 after 499 ms."},
-            {127, 500u, "The game didn't start. Exit code 127 after 500 ms."},
-            {127, 20000u, "The game didn't start. Exit code 127 after 20000 ms."},
+        static const struct { int code; const char *reason; uint64_t ms; const char *details; } failed_starts[] = {
+            {126, "", 499u, "The game's files were refused. Exit code 126 after 499 ms."},
+            {126, "", 900u, "The game's files were refused. Exit code 126 after 900 ms."},
+            {127, "", 499u, "The game didn't start. Exit code 127 after 499 ms."},
+            {127, "", 500u, "The game didn't start. Exit code 127 after 500 ms."},
+            {127, "LIBRARY", 20000u, "The game's library didn't load. Exit code 127 after 20000 ms."},
         };
         for (size_t i = 0u; i < sizeof(failed_starts) / sizeof(failed_starts[0]); ++i) {
-            check_run_exit_card(rep, NK_HOST_ANDROID, failed_starts[i].code, "",
+            check_run_exit_card(rep, NK_HOST_ANDROID, failed_starts[i].code, failed_starts[i].reason, "",
                                 failed_starts[i].ms, "RUNTIME_PREMATURE_EXIT",
                                 "Game couldn't start", failed_starts[i].details);
         }
         /* A runtime that ran, another code and another system keep the ordinary card. */
-        check_run_exit_card(rep, NK_HOST_ANDROID, 127, "window_ready", 900u, "RUNTIME_ERROR_EXIT",
+        check_run_exit_card(rep, NK_HOST_ANDROID, 127, "", "window_ready", 900u, "RUNTIME_ERROR_EXIT",
                             "Game closed unexpectedly", "Exit code 127 after 900 ms.");
-        check_run_exit_card(rep, NK_HOST_ANDROID, 1, "", 900u, "RUNTIME_ERROR_EXIT",
+        check_run_exit_card(rep, NK_HOST_ANDROID, 1, "", "", 900u, "RUNTIME_ERROR_EXIT",
                             "Game closed unexpectedly", "Exit code 1 after 900 ms.");
-        check_run_exit_card(rep, NK_HOST_LINUX, 127, "", 900u, "RUNTIME_ERROR_EXIT",
+        check_run_exit_card(rep, NK_HOST_LINUX, 127, "", "", 900u, "RUNTIME_ERROR_EXIT",
                             "Game closed unexpectedly", "Exit code 127 after 900 ms.");
 #else
         note_case_left_out("a first frame written between the live read and the exit check", "NK_PLAYER_STATE_TEST_SEAMS");

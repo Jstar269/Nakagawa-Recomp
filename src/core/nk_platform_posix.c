@@ -3794,11 +3794,20 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                                NK_PROCESS_PRIORITY_NORMAL, lock->fd, out_process);
 }
 
-static bool android_read_int(const char *path, int *out) {
+static bool android_read_int(const char *path, int *out, NkProcessHandle *title) {
     FILE *f = fopen(path, "r");
     if (!f) return false;
     int value = 0;
     bool ok = fscanf(f, "%d", &value) == 1;
+    if (ok && title && value == 127 && fgetc(f) == ' ') {
+        char *reason = title->android_start_failure;
+        size_t n = fread(reason, 1, sizeof(title->android_start_failure), f);
+        if (n && feof(f) && !ferror(f) && reason[n - 1] == '\n' && !memchr(reason, '\0', n)) {
+            reason[n - 1] = '\0';
+        } else {
+            reason[0] = '\0';
+        }
+    }
     fclose(f);
     if (ok) *out = value;
     return ok;
@@ -3849,7 +3858,7 @@ static bool android_learn_pid(NkProcessHandle *process) {
     int value = 0;
     if (process->process_id <= 0 &&
         android_launch_file((unsigned)(uintptr_t)process->native_handle, "pid", path, sizeof(path)) &&
-        android_read_int(path, &value) && value > 0) {
+        android_read_int(path, &value, NULL) && value > 0) {
         process->process_id = value;
     }
     return process->process_id > 0;
@@ -3887,7 +3896,7 @@ bool nk_platform_is_process_running(NkProcessHandle *process) {
     unsigned serial = (unsigned)(uintptr_t)process->native_handle;
     char path[NK_MAX_PATH];
     int value = 0;
-    if (android_launch_file(serial, "exit", path, sizeof(path)) && android_read_int(path, &value)) {
+    if (android_launch_file(serial, "exit", path, sizeof(path)) && android_read_int(path, &value, process)) {
         /* It recorded its end, which it does last. After a stop, a process that is still
            there all the same gets the kill too: nobody would look at it again. */
         if (process->stop_requested && android_learn_pid(process) &&
@@ -3918,7 +3927,7 @@ bool nk_platform_is_process_running(NkProcessHandle *process) {
     }
     /* Gone. It may have recorded its status between the first check and now. */
     const bool recorded = android_launch_file(serial, "exit", path, sizeof(path)) &&
-                          android_read_int(path, &value);
+                          android_read_int(path, &value, process);
     return android_title_ended(process, recorded ? value : -1);
 }
 
@@ -3980,6 +3989,7 @@ void nk_platform_close_process(NkProcessHandle *process) {
     process->is_active = false;
     process->has_cached_exit = false;
     process->cached_exit_code = 0;
+    process->android_start_failure[0] = '\0';
     process->stop_requested = false;
     process->stop_forced_ms = 0u;
 }

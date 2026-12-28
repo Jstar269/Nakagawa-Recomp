@@ -3472,9 +3472,10 @@ const char *player_runtime_stop_feature(const char *boundary);
    gave no answer, which says nothing. */
 bool player_vulkan_missing(NkHostKind host, const char *answer);
 /* The details of a game that ended while it started: its exit code, and on Android what the
-   title's process meant by it (EXIT_REFUSED and EXIT_NOT_STARTED in TitleActivity.java). */
-void player_early_exit_details(NkHostKind host, int exit_code, uint64_t elapsed_ms, char *out,
-                               size_t out_size);
+   title's process meant by it (EXIT_REFUSED and EXIT_NOT_STARTED in TitleActivity.java); `reason`
+   is the word it recorded with the second (TitleLibrary.StartFailure), or NULL. */
+void player_early_exit_details(NkHostKind host, int exit_code, const char *reason,
+                               uint64_t elapsed_ms, char *out, size_t out_size);
 /* The title and message of the window-unavailable card (#5083). A PC's names a window and a
    display; Android's names neither, and says what a phone's player can do. */
 typedef struct {

@@ -11347,13 +11347,19 @@ bool player_vulkan_missing(NkHostKind host, const char *answer) {
     return host == NK_HOST_ANDROID && answer && strcmp(answer, "0") == 0;
 }
 
-void player_early_exit_details(NkHostKind host, int exit_code, uint64_t elapsed_ms, char *out,
-                               size_t out_size) {
+void player_early_exit_details(NkHostKind host, int exit_code, const char *reason,
+                               uint64_t elapsed_ms, char *out, size_t out_size) {
     /* Elsewhere a program's own 126 and 127 mean nothing the player knows. */
-    const char *meaning = host != NK_HOST_ANDROID ? ""
-                          : exit_code == 126 ? NK_UI_STR(ERROR_EXIT_FILES_REFUSED)
-                          : exit_code == 127 ? NK_UI_STR(ERROR_EXIT_NOT_STARTED)
-                                             : "";
+    const char *meaning = "";
+    if (host == NK_HOST_ANDROID && exit_code == 126) {
+        meaning = NK_UI_STR(ERROR_EXIT_FILES_REFUSED);
+    } else if (host == NK_HOST_ANDROID && exit_code == 127) {
+        meaning = NK_UI_STR(ERROR_EXIT_NOT_STARTED);
+        if (reason && !strcmp(reason, "LIBRARY")) meaning = NK_UI_STR(ERROR_EXIT_LIBRARY);
+        else if (reason && !strcmp(reason, "ENTRY")) meaning = NK_UI_STR(ERROR_EXIT_ENTRY);
+        else if (reason && !strcmp(reason, "PROCESS")) meaning = NK_UI_STR(ERROR_EXIT_PROCESS);
+        else if (reason && !strcmp(reason, "STICK")) meaning = NK_UI_STR(ERROR_EXIT_STICK);
+    }
     if (!out || out_size == 0u) return;
     snprintf(out, out_size, "%s%sExit code %d after %llu ms.", meaning, meaning[0] ? " " : "",
              exit_code, (unsigned long long)elapsed_ms);
@@ -11495,7 +11501,7 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                              "again. If it keeps happening, use Copy details and include the "
                              "report when you ask for help.",
                              "Back to library", VIEW_LIBRARY);
-        player_early_exit_details(player_run_host(), exit_code, elapsed_ms,
+        player_early_exit_details(player_run_host(), exit_code, boundary, elapsed_ms,
                                   app->last_error.details, sizeof(app->last_error.details));
     } else if (strcmp(code, "RUNTIME_START_TIMEOUT") == 0) {
         player_app_set_error(app, code, "Game couldn't start",
@@ -14990,6 +14996,8 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     uint64_t elapsed_ms = now_ms >= app->launch_time_ms
         ? (now_ms - app->launch_time_ms) : 0;
     int code = nk_launch_wait(&app->launch_session, 0);
+    char start_failure[sizeof(app->launch_session.process.android_start_failure)];
+    memcpy(start_failure, app->launch_session.process.android_start_failure, sizeof(start_failure));
     /* The child could append its last event after the live read took its snapshot. */
     player_drain_boot_events(app);
     char stopped_boundary[96] = "";
@@ -15088,7 +15096,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", app->startup_stop,
                                        0, code, elapsed_ms, stopped_disc_id, run_log);
     } else if (premature_exit) {
-        player_app_set_game_stop_error(app, "RUNTIME_PREMATURE_EXIT", NULL, 0, code,
+        player_app_set_game_stop_error(app, "RUNTIME_PREMATURE_EXIT", start_failure, 0, code,
                                        elapsed_ms, stopped_disc_id, run_log);
     } else if (code != 0) {
         player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0, code, elapsed_ms,

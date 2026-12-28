@@ -966,6 +966,9 @@ typedef struct {
        code on demand, so it never sets these. */
     bool has_cached_exit;
     int cached_exit_code;
+    /* Android: the word the title's process recorded with exit status 127 (TitleLibrary.StartFailure),
+       or "". */
+    char android_start_failure[16];
     /* Why the last nk_platform_spawn_process into this handle failed, as the
        OS said it: GetLastError() after CreateProcessW on Win32, errno on POSIX,
        where a failed exec (EACCES, ENOENT, ENOEXEC) or child set-up fails the

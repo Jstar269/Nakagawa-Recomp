@@ -2110,7 +2110,8 @@ class Host {
             self.assertLess(created.index("super.onCreate(savedInstanceState);"), created.index(call), name)
         title = (java / "TitleActivity.java").read_text(encoding="utf-8")
         broken = title[title.index("        if (mBrokenLibraries) {"):]
-        self.assertLess(broken.index("endProcess(EXIT_NOT_STARTED);\n            return;\n        }"),
+        self.assertLess(broken.index("endProcess(EXIT_NOT_STARTED, TitleLibrary.StartFailure.LIBRARY);\n"
+                                     "            return;\n        }"),
                         broken.index("NakagawaHost.sendBackToSdl(this);"))
 
     def test_the_title_runtime_traps_the_system_back(self) -> None:
@@ -2225,7 +2226,8 @@ class Host {
         self.assertEqual(checks, known)
         for constant, code in (("EXIT_REFUSED", "126"), ("EXIT_NOT_STARTED", "127")):
             self.assertIn(f"static final int {constant} = {code};", title)
-            self.assertIn(f"exit_code == {code} ? NK_UI_STR(ERROR_EXIT_", state)
+            self.assertIn(f"host == NK_HOST_ANDROID && exit_code == {code}) {{\n"
+                          "        meaning = NK_UI_STR(ERROR_EXIT_", state)
 
     def test_factory_reset_waits_for_exported_file_worker(self) -> None:
         """The UI reset guard includes the worker writing imports/android-file."""
@@ -2438,7 +2440,8 @@ class Host {
                                    r"intent\.setAction\(StickLock\.KEY\)\.putExtras\(lock\);")
         title = (java / "TitleActivity.java").read_text(encoding="utf-8")
         check = re.search(r"if \(StickLock\.KEY\.equals\(getIntent\(\)\.getAction\(\)\) && sStickLock == null\s+"
-                          r"&& !takeStickLock\(getIntent\(\)\)\) \{[^}]*endProcess\(EXIT_NOT_STARTED\);[^\n]*\n"
+                          r"&& !takeStickLock\(getIntent\(\)\)\) \{[^}]*"
+                          r"endProcess\(EXIT_NOT_STARTED, TitleLibrary\.StartFailure\.STICK\);[^\n]*\n"
                           r"\s+return;", title)
         self.assertIsNotNone(check)
         assert check is not None
@@ -2688,7 +2691,7 @@ class Host {
                      for node in manifest.iter("activity")}
         self.assertEqual(processes, {".LauncherActivity": None, ".TitleActivity": ":title"})
         posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
-        android = posix[posix.index("static bool android_read_int(const char *path, int *out) {"):]
+        android = posix[posix.index("static bool android_read_int("):]
         android = android[:android.index("\nvoid nk_platform_close_process(")]
         android = "static void android_stick_withdraw(unsigned launch) { (void)launch; }\n" + android
         with tempfile.TemporaryDirectory(prefix="nk-title-process-") as tmp:
@@ -2740,6 +2743,12 @@ class Host {
             self.assertEqual(launcher("query"), ended)
             (work / "title.exit").write_text("5\n", encoding="ascii")
             self.assertEqual(launcher("query"), "running=0 exit=5")
+            for reason in ("LIBRARY", "ENTRY", "PROCESS", "STOPPED", "STICK"):
+                (work / "title.exit").write_text(f"127 {reason}\n", encoding="ascii")
+                self.assertEqual(launcher("query"), f"running=0 exit=127 {reason}")
+            for bad in ("LIBRARY", "LIBRARY\0x\n", "LIBRARY" * 3 + "\n"):
+                (work / "title.exit").write_bytes(b"127 " + bad.encode("ascii"))
+                self.assertEqual(launcher("query"), "running=0 exit=127")
             (work / "title.exit").unlink()
             (work / "title.pid").unlink()
             self.assertEqual(launcher("query"), running)
@@ -5896,6 +5905,7 @@ import java.util.function.BooleanSupplier;
 
 class Host {
     void onWindowFocusChanged(boolean focused) {}
+    protected void main() {}
     static class Intent {
         static final int FLAG_ACTIVITY_REORDER_TO_FRONT = 1;
         Intent(Object owner, Class<?> target) {}
@@ -5908,6 +5918,7 @@ class Host {
     }
     static class Log {
         static void w(String tag, String text, Throwable error) { throw new AssertionError(error); }
+        static void e(String tag, String text, Throwable... error) { System.err.println(text); }
     }
     abstract static class FileObserver {
         static final int MODIFY = 2;
@@ -5919,6 +5930,11 @@ class Host {
 }
 
 class TitleActivity extends Host {
+    static final int EXIT_NOT_STARTED = 127;
+    String mLibraryPath, mLibraryName = "";
+    void endProcess(int code, TitleLibrary.StartFailure reason) {
+        System.out.println(code + " " + reason);
+    }
     File data;
     boolean focus;
     int requests;
@@ -5932,6 +5948,11 @@ class TitleActivity extends Host {
     // ACTIVITY
     public static void main(String[] args) throws IOException {
         TitleActivity a = new TitleActivity();
+        if (args[1].equals("load")) {
+            a.mLibraryPath = args[0];
+            a.main();
+            return;
+        }
         a.data = new File(args[0]);
         File log = new File(a.data, "cache/player-boot-1-2.events");
         Files.createDirectories(log.getParentFile().toPath());
@@ -6000,14 +6021,15 @@ public final class TitleLibraryProbe {
         }
         if (args[0].equals("--write-status")) {
             boolean recorded = TitleLibrary.writeStatus(args[1], Integer.parseInt(args[2]),
+                args.length > 3 ? TitleLibrary.StartFailure.valueOf(args[3]) : null,
                 e -> System.out.println(e.getClass().getSimpleName()));
             System.out.println(recorded ? "RECORDED" : "FAILED");
             return;
         }
         if (args[0].equals("--record-start")) {
-            boolean start = TitleLibrary.recordStart(args[1], Integer.parseInt(args[2]),
+            TitleLibrary.StartFailure reason = TitleLibrary.recordStart(args[1], Integer.parseInt(args[2]),
                 e -> System.err.println("FAILURE " + e.getClass().getSimpleName()));
-            System.out.println(start ? "START" : "REFUSED");
+            System.out.println(reason == null ? "START" : reason.name());
             return;
         }
         for (int i = 2; i < args.length; i++) {
@@ -6050,7 +6072,8 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         methods = activity[activity.index("    private void watchStartup"):
                            activity.index("    protected void onDestroy")]
         (package / "TitleActivity.java").write_text(
-            _STARTUP_ACTIVITY.replace("// ACTIVITY", fields + methods[:methods.rindex("@Override")]),
+            _STARTUP_ACTIVITY.replace("// ACTIVITY", fields + methods[:methods.rindex("@Override")]
+                                      + _java_method(activity, "    protected void main()")),
             encoding="utf-8")
         classes = cls.work / "classes"
         subprocess.run([javac, "-d", str(classes), "-encoding", "UTF-8",
@@ -6347,6 +6370,19 @@ class AndroidTitleLibraryTests(unittest.TestCase):
             refused.append(f"--image,{link.as_posix()},{tail}")              # a link that resolves out
         self.assertEqual(self._probe("--arguments", f, *refused), ["REFUSED"] * len(refused))
 
+    def test_startup_failure_keeps_the_reason_with_the_status(self) -> None:
+        for reason in ("LIBRARY", "ENTRY", "PROCESS", "STOPPED", "STICK"):
+            path = self.work / f"startup-{reason}.exit"
+            self.assertEqual(self._probe("--write-status", str(path), "127", reason), ["RECORDED"])
+            self.assertEqual(path.read_bytes(), f"127 {reason}\n".encode("ascii"))
+
+    def test_a_broken_package_library_is_a_load_failure(self) -> None:
+        library = self.files / "demos/packages/TEST00007/libshowcase-scene.so"
+        run = subprocess.run([*self.java[:-1], "io.github.jstar269.nakagawa.TitleActivity",
+                              str(library), "load"], check=True, capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.stdout.strip(), "127 LIBRARY")
+        self.assertIn("TITLE_LIBRARY_LOAD_FAILED", run.stderr)
+
     def test_a_status_is_recorded_only_when_written_in_full(self) -> None:
         """As nk_android_title.c's write_number_file: the temporary file is renamed over the
         status file only after the whole number is written, so a failed write publishes
@@ -6383,17 +6419,18 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         # The stopped title is another launch, whose pid file does not exist yet.
         pid_file.unlink()
         stop_file.write_bytes(b"")
-        self.assertEqual(self._probe("--record-start", str(pid_file), "4243"), ["REFUSED"])
+        self.assertEqual(self._probe("--record-start", str(pid_file), "4243"), ["STOPPED"])
         self.assertEqual(list(folder.iterdir()), [], "both files are gone")
         (folder / "title-launch-1-2.pid.tmp").mkdir()   # the pid cannot be written
         refused = subprocess.run([*self.java, "--record-start", str(folder / "title-launch-1-2.pid"), "4244"],
                                  check=True, capture_output=True, text=True, timeout=120)
-        self.assertEqual(refused.stdout.splitlines(), ["REFUSED"])
+        self.assertEqual(refused.stdout.splitlines(), ["PROCESS"])
         self.assertIn("FAILURE ", refused.stderr, "the reason reaches the log")
         source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
                   "nakagawa" / "TitleActivity.java").read_text(encoding="utf-8")
-        check = re.search(r"if \(pidFile != null && !TitleLibrary\.recordStart\(pidFile, "
-                          r"Process\.myPid\(\),\s+e -> Log\.e\([^\n]*, e\)\)\) \{[^}]*endProcess\(EXIT_NOT_STARTED\);[^\n]*\n"
+        check = re.search(r"if \(pidFile != null\) \{\s+TitleLibrary.StartFailure reason = "
+                          r"TitleLibrary\.recordStart\(pidFile, Process\.myPid\(\),\s+e -> Log\.e\([^\n]*, e\)\);"
+                          r"\s+if \(reason != null\) \{[^}]*endProcess\(EXIT_NOT_STARTED, reason\);"
                           r"\s+return;", source)
         self.assertIsNotNone(check)
         assert check is not None
@@ -6423,7 +6460,7 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertIn("TitleLibrary.resolve(\n                    library, "
                       "getApplicationInfo().nativeLibraryDir, getFilesDir().getPath(),\n"
                       "                    e -> Log.e(NakagawaHost.TAG, ", source)
-        self.assertRegex(source, r"if \(choice == null\) \{[^}]*endProcess\(EXIT_REFUSED\);")
+        self.assertRegex(source, r"if \(choice == null\) \{[^}]*endProcess\(EXIT_REFUSED, null\);")
         self.assertIn("static final int EXIT_REFUSED = 126;", source)
         self.assertIn("Process.killProcess(Process.myPid());", source)
         # The env is applied before the library is chosen, so a refusal can record its status.
@@ -6442,7 +6479,7 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         started = source.index("super.onCreate(savedInstanceState);")
         self.assertLess(check, started)
         self.assertRegex(source[check:started], r"^if \(!TitleLibrary\.launchArguments\(mArgs, getFilesDir\(\)"
-                                                r"\.getPath\(\)\)\) \{[^}]*endProcess\(EXIT_REFUSED\);[^\n]*\n"
+                                                r"\.getPath\(\)\)\) \{[^}]*endProcess\(EXIT_REFUSED, null\);[^\n]*\n"
                                                 r"\s+return;")
         self.assertLess(source.index("if (args != null) mArgs = args;"), check)
         self.assertEqual(source.count("mArgs ="), 2)   # the field's empty list, then the extra
@@ -6473,7 +6510,7 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         code in the title's activity kills it."""
         source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
                   / "TitleActivity.java").read_text(encoding="utf-8")
-        body = _java_method(source, "    private void endProcess(int status)")
+        body = _java_method(source, "    private void endProcess(int status, TitleLibrary.StartFailure reason)")
         steps = [body.index(step) for step in ("TitleLibrary.writeStatus(mExitFile, status,", "\n        finish();",
                                                "Process.killProcess(Process.myPid());", "System.exit(status);")]
         self.assertEqual(steps, sorted(steps))
@@ -6491,10 +6528,10 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertIsNotNone(main)
         assert main is not None
         self.assertLess(main.group(1).index("super.main();"),
-                        main.group(1).index("endProcess(EXIT_NOT_STARTED);"))
+                        main.group(1).index("endProcess(EXIT_NOT_STARTED, reason);"))
         created = source[source.index("super.onCreate(savedInstanceState);"):]
         self.assertRegex(created, r"^super\.onCreate\(savedInstanceState\);\s+if \(mBrokenLibraries\) \{"
-                                  r"[^}]*endProcess\(EXIT_NOT_STARTED\);")
+                                  r"[^}]*endProcess\(EXIT_NOT_STARTED, TitleLibrary\.StartFailure\.LIBRARY\);")
         shim = (ANDROID / "app" / "src" / "main" / "cpp" / "nk_android_title.c").read_text(encoding="utf-8")
         self.assertIn("    __wrap_exit(main(argc, argv));\n}", shim)
 
@@ -7178,7 +7215,8 @@ int main(int argc, char **argv) {
     title.is_active = true;
     if (strcmp(argv[1], "stop") == 0) nk_platform_terminate_process(&title);
     bool running = nk_platform_is_process_running(&title);
-    printf("running=%d exit=%d\n", running, title.cached_exit_code);
+    printf("running=%d exit=%d%s%s\n", running, title.cached_exit_code,
+           title.android_start_failure[0] ? " " : "", title.android_start_failure);
     return 0;
 }
 """

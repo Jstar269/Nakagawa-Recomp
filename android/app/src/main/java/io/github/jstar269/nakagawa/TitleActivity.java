@@ -107,19 +107,21 @@ public class TitleActivity extends SDLActivity {
             }
         }
         // Before any game code is loaded: the launcher may have stopped this title already.
-        if (pidFile != null && !TitleLibrary.recordStart(pidFile, Process.myPid(),
-                e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not write its process ID", e))) {
-            Log.w(NakagawaHost.TAG, "TITLE_ACTIVITY not started: stopped before its process"
-                    + " existed, or its process ID could not be recorded");
-            endProcess(EXIT_NOT_STARTED);   // does not return
-            return;
+        if (pidFile != null) {
+            TitleLibrary.StartFailure reason = TitleLibrary.recordStart(pidFile, Process.myPid(),
+                    e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not write its process ID", e));
+            if (reason != null) {
+                Log.w(NakagawaHost.TAG, "TITLE_ACTIVITY not started: " + reason);
+                endProcess(EXIT_NOT_STARTED, reason);
+                return;
+            }
         }
         // On the shared Memory Stick no game code runs without the stick's lock (#3919).
         if (StickLock.KEY.equals(getIntent().getAction()) && sStickLock == null
                 && !takeStickLock(getIntent())) {
             Log.e(NakagawaHost.TAG, "STICK_HANDOFF_FAILED: the launcher did not give this title the"
                     + " shared Memory Stick's lock, so it does not start");
-            endProcess(EXIT_NOT_STARTED);   // does not return
+            endProcess(EXIT_NOT_STARTED, TitleLibrary.StartFailure.STICK);   // does not return
             return;
         }
         if (log != null && TitleLibrary.bootEventsFile(log, cache) == null) {
@@ -134,7 +136,7 @@ public class TitleActivity extends SDLActivity {
             if (choice == null) {
                 Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY refused library " + library
                         + ": not a library the APK ships nor one built in the app's files folder");
-                endProcess(EXIT_REFUSED);   // does not return
+                endProcess(EXIT_REFUSED, null);   // does not return
                 return;
             }
             mLibraryName = choice.bundledName;
@@ -144,7 +146,7 @@ public class TitleActivity extends SDLActivity {
         if (!TitleLibrary.launchArguments(mArgs, getFilesDir().getPath())) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY refused args: not the launcher's argument list,"
                     + " --image <image in the app's files folder> <base> <entry> none none --gui|--sched");
-            endProcess(EXIT_REFUSED);   // does not return
+            endProcess(EXIT_REFUSED, null);   // does not return
             return;
         }
         // The working directory stays the app's files folder, where SDL also resolves relative
@@ -159,7 +161,7 @@ public class TitleActivity extends SDLActivity {
             // dialog, which would leave this process alive with no status for the launcher.
             Log.e(NakagawaHost.TAG, "TITLE_LIBRARY_LOAD_FAILED library=" + mLibraryPath
                     + ": the runtime did not start");
-            endProcess(EXIT_NOT_STARTED);
+            endProcess(EXIT_NOT_STARTED, TitleLibrary.StartFailure.LIBRARY);
             return;
         }
         // Edge to edge (#4001): the runtime makes the game window fullscreen, which SDL turns
@@ -262,14 +264,24 @@ public class TitleActivity extends SDLActivity {
     /**
      * On SDL's thread. nk_android_title_main ends the process itself when the run ends
      * (nk_android_title.c), so SDL's main returns here only when it never ran: SDL could not
-     * dlopen() the library, or the library has no nk_android_title_main.
+     * dlopen() the library, or the library has no nk_android_title_main. SDL does not say which,
+     * so a package's library is loaded once more here, which gives the loader's own error.
      */
     @Override
     protected void main() {
         super.main();
+        TitleLibrary.StartFailure reason = TitleLibrary.StartFailure.ENTRY;
+        if (mLibraryName.isEmpty()) {
+            try {
+                System.load(mLibraryPath);
+            } catch (UnsatisfiedLinkError | SecurityException e) {
+                Log.e(NakagawaHost.TAG, "TITLE_LIBRARY_LOAD_FAILED library=" + mLibraryPath, e);
+                reason = TitleLibrary.StartFailure.LIBRARY;
+            }
+        }
         Log.e(NakagawaHost.TAG, "TITLE_MAIN_NOT_RUN library=" + mLibraryPath
                 + ": nk_android_title_main did not run, so the runtime did not start");
-        endProcess(EXIT_NOT_STARTED);
+        endProcess(EXIT_NOT_STARTED, reason);
     }
 
     /**
@@ -279,8 +291,8 @@ public class TitleActivity extends SDLActivity {
      * first: Android starts an activity on screen again when its process ends without that, and it
      * would only refuse again, without end, over the launcher and its message (#5484).
      */
-    private void endProcess(int status) {
-        if (mExitFile != null && !TitleLibrary.writeStatus(mExitFile, status,
+    private void endProcess(int status, TitleLibrary.StartFailure reason) {
+        if (mExitFile != null && !TitleLibrary.writeStatus(mExitFile, status, reason,
                 e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not write " + mExitFile, e))) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not record the exit status " + status
                     + " in " + mExitFile);
