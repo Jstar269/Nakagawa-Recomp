@@ -1347,15 +1347,18 @@ def _chain_shapes() -> dict[str, Shape]:
              boundary._lw(_RA, 0xC, _SP), boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x10),
              "U", boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x40)], ("X", "V", "U"), there),
     }
-    # Y goes to the lowest stack and hands on to U there. K, which U hands on to, loads the pointers of
-    # two stacks between that one and F's, and X goes to one and on to the other: no way back to F's.
-    # The census wraps F, which writes no $sp but its frame's.
-    for name, jump in (("a jump", go("Y")), ("a register jump", _to("Y"))):
-        shapes[f"on to stacks in between, after {name} and a body that knows nothing"] = Shape(
-            [*_FRAME, *other(4 * _BELOW), *other(2 * _BELOW, 0x14), *other(_BELOW, 0x18), *jump,
-             "Y", load, move, *go("U"), "U", *go("K"), "K", boundary._lw(_A1, 0x14, _S1),
-             boundary._lw(_A2, 0x18, _S1), *go("X"), "X", move, boundary._addu(_SP, _A2, 0), *go("T"),
-             "T", *leaf()], ("X", "Y", "U", "K", "T"), there, census=False)
+    # Y goes to the lowest stack by `lw sp`, which the build does not follow to U and K. K loads the
+    # pointers of two stacks between that one and F's, and X goes to one and on to the other, where it
+    # takes a copy of $sp, and to a third one. T goes to the second again by that copy: no way back to
+    # F's. The census wraps F, which writes no $sp but its frame's, unless F goes to the lowest itself.
+    for name, jump in (("a jump", go("Y")), ("a register jump", _to("Y")), ("F's own load of $sp", [])):
+        shapes[f"on to stacks in between, after {name}"] = Shape(
+            [*_FRAME, *other(4 * _BELOW), *other(2 * _BELOW, 0x14), *other(_BELOW, 0x18),
+             *other(3 * _BELOW, 0xC), *jump, *(["Y"] if jump else []), boundary._lw(_SP, 0x10, _S1), *go("U"),
+             "U", *go("K"), "K", boundary._lw(_A1, 0x14, _S1), boundary._lw(_A2, 0x18, _S1), *go("X"),
+             "X", move, boundary._addu(_SP, _A2, 0), boundary._addu(_S2, _SP, 0),
+             boundary._lw(_SP, 0xC, _S1), *call, *go("T"), "T", boundary._addu(_SP, _S2, 0), *go("V"),
+             "V", *leaf()], ("X", *(["Y"] if jump else []), "U", "K", "T", "V"), there, census=not jump)
     for offset, where in ((_BELOW, "below"), (_ABOVE, "above")):
         away, pop = [*_FRAME, save, *other(offset)], _epilogue(0x20, 0x3A)
         # With a0 = 0 Y stays there for good, and with a0 = 1 it comes back. X went there, or F did.
@@ -1469,6 +1472,10 @@ class ChainTests(_ShapeRuns):
         saved = "_CALL_SAVED_MARKS = _ELSEWHERE | sum(1 << reg for reg in _CALL_SAVED_GPRS)"
         held, copied = "a load held across a call", "a copy of the other stack's $sp that the next body moves"
         cut, one_way = "below, for good, cut at [1]", "below, back on one of two ways"
+        round_trip, past = "below and back by a register, cut at [2, 3]", "below, back past a frame there"
+        taken_back = "below, a piece that takes the frame it freed back after a trip"
+        to_the_entry = "below, back to the entry $sp, loaded after a jump"
+        again, between = "below, back and there again", "on to stacks in between, after "
         mutants = (
             # What the build finds.
             ("no chain is found", "", "codegen.py", "    if not moves:\n        return {}\n",
@@ -1485,14 +1492,13 @@ class ChainTests(_ShapeRuns):
             ("a call changes every register", "", "codegen.py", saved,
              "_CALL_SAVED_MARKS = _ELSEWHERE | _AWAY", held, 0, 0),
             ("a call brings the chain back", "", "codegen.py", saved,
-             "_CALL_SAVED_MARKS = sum(1 << reg for reg in _CALL_SAVED_GPRS if reg != 29)",
-             "below and back by a register, cut at [2, 3]", 0, -0x20),
+             "_CALL_SAVED_MARKS = sum(1 << reg for reg in _CALL_SAVED_GPRS if reg != 29)", round_trip, 0, -0x20),
             ("no entry is told that the chain is away", "", "codegen.py",
              "~(0 if entry in judged else _AWAY)", "~_AWAY", one_way, 1, _BELOW - 0x20),
             ("only the body that comes back is told", "", "codegen.py",
              "pending += [at for at in leading_to(addr) if marks.get(at, 0) & _AWAY",
              "pending += [at for at in leading_to(addr) if addr not in entries and marks.get(at, 0) & _AWAY",
-             "below, back past a frame there", 0, -0x20),
+             past, 0, -0x20),
             ("a delay slot runs on to the word after it", "", "codegen.py",
              "            if slot:\n                yield addr - 4\n            if not slot or", "            if",
              "a load and a move in delay slots", 0, 0),
@@ -1523,17 +1529,18 @@ class ChainTests(_ShapeRuns):
             ("no register is handed on", "", "codegen.py", "f'_sp_loaded & 0x{mask:x}u' if mask else '0u'",
              "'0u'", cut, 0, 0),
             ("nobody hears where the frame was left", "", "codegen.py", "}, _sp_left, _sp_frame); \"",
-             "}, 0u, _sp_frame); \"", "below, back past a frame there", 0, -0x20),
+             "}, 0u, _sp_frame); \"", past, 0, -0x20),
             ("a piece hands on its own entry $sp as the frame's", "", "codegen.py",
-             "}, _sp_left, _sp_frame); \"", "}, _sp_left, _sp_entry); \"",
-             "below, back past a frame there", 0, -0x20),
+             "}, _sp_left, _sp_frame); \"", "}, _sp_left, _sp_entry); \"", past, 0, -0x20),
+            ("a piece comes back only below its entry $sp", "", "codegen.py",
+             "sr_sp_set_away_in(_sp_frame, _sp_entry", "sr_sp_set_away_in(_sp_entry, _sp_entry",
+             to_the_entry, 0, -0x20),
             ("a body takes what is handed on after its yield", "thread", "codegen.py",
              "    if chain is not None:   # before the yield",
              '    if chain is not None: out.append(f"    SR_YIELD(s, {G(start)});")\n'
              "    if chain is not None:   # before the yield", cut, 0, 0),
             ("the walk decides for a body of a chain, census", "census", "codegen.py",
-             "bool(notes.mixed) or chain is not None\n", "bool(notes.mixed)\n",
-             "below, back and there again", 0, -0x20),
+             "bool(notes.mixed) or chain is not None\n", "bool(notes.mixed)\n", again, 0, -0x20),
             ("a body of a chain starts in the frame", "", "codegen.py",
              "**({_STAYED: 0, _HOME: 0} if exact else {})} if chain is None else {}\n",
              "**({_STAYED: 0, _HOME: 0} if exact else {})}\n", cut, 0, 0),
@@ -1550,6 +1557,87 @@ class ChainTests(_ShapeRuns):
              "        sources |= chain.handed_registers\n", "        pass\n", cut, 0, 0),
             ("a body that writes no $sp owes its entry $sp", "", "codegen.py",
              "    if not (explicit_sp_write or chain is not None\n", "    if not (explicit_sp_write\n", cut, 0, 0),
+            # What the runtime makes of it (sr_tail_take, sr_sp_set_away_in and the dispatcher).
+            ("a body does not learn how far up the frame goes", "", "recomp.h",
+             "if (handed.left_sp != 0u || handed.frame_sp > *entry) *frame", "if (handed.left_sp != 0u) *frame",
+             past, 0, -0x20),
+            ("a piece judges by the chain's entry $sp", "", "recomp.h",
+             "    if (handed.left_sp != 0u) {\n        *left",
+             "    *entry = *named = *frame;\n    if (handed.left_sp != 0u) {\n        *left", taken_back, 0, -0x20),
+            ("a piece that is back owes the chain's restore", "", "recomp.h", "        *named = own;\n",
+             "        *named = entry; (void)own;\n", taken_back, 0, -0x20),
+            ("a body entered away takes itself for in the frame", "", "recomp.h",
+             "        *left = handed.left_sp;\n", "        (void)left;\n", round_trip, 0, -0x20),
+            ("a body entered away judges by its own entry $sp", "", "recomp.h",
+             "        *entry = *named = *frame;\n", "        *named = *frame;\n", past, 0, -0x20),
+            ("a body entered away owes a restore", "", "recomp.h",
+             "        if (handed.release_sp != 0u) {\n            *verdict", "        if (0) {\n            *verdict",
+             one_way, 0, 0),
+            ("a body entered away releases the frame alone", "", "recomp.h",
+             "            *named = handed.release_sp;\n", "", "below, back and there again by a copy", 0, 0),
+            ("the yield before a body loses it", "L1, thread", "recomp.c",
+             "    handed.target = target;\n    sr_tail_handed = handed;\n",
+             "    sr_tail_handed.target = target;\n", cut, 0, 0),
+            ("a chain inside another knows only its own frame", "", "recomp.c",
+             "handed.left_sp != 0u ? 0u : handed.frame_sp);", "0u);",
+             "below, back to the entry $sp, loaded after a register jump", 0, -0x20),
+            ("a chain inside another is told of a frame that was left", "F", "recomp.c",
+             "handed.left_sp != 0u ? 0u : handed.frame_sp);", "handed.frame_sp);",
+             f"{between}F's own load of $sp", 0, 0),
+            # The drain.
+            ("the drain drops the marks", "", "guest_interp.c", "{ next.target, next.loaded, next.left_sp,",
+             "{ next.target, 0u, next.left_sp,", cut, 0, 0),
+            ("the drain drops where the frame was left", "", "guest_interp.c",
+             "{ next.target, next.loaded, next.left_sp,", "{ next.target, next.loaded, 0u,", round_trip, 0, -0x20),
+            ("the drain drops the release", "", "guest_interp.c",
+             "            next.left_sp != 0u ? next.release_sp : 0u,\n", "            0u,\n", one_way, 0, 0),
+            ("the drain knows no frame", "", "guest_interp.c", ": chain.restores ? chain.restore_sp : 0u };",
+             ": 0u };", past, 0, -0x20),
+            ("a restore hides the frame around the chain", "F", "guest_interp.c",
+             "chain.frame_sp != 0u ? chain.frame_sp\n                : chain.restores", "chain.restores",
+             to_the_entry, 0, -0x20),
+            ("a chain keeps the frame that it left", "", "guest_interp.c",
+             "    if (bound >= chain->frame_sp) chain->frame_sp = 0u;\n", "", f"{between}a register jump", 0, 0),
+            # The interpreter, as a step of a chain and as a caller that goes on in translated code.
+            ("a step takes no marks", "L1", "guest_interp.c", "    loaded_words.mask = sr_tail_take(",
+             "    loaded_words.mask = 0u; (void)sr_tail_take(", cut, 0, 0),
+            ("a step does not know the values of the words", "X", "guest_interp.c",
+             "loaded_words.value[r] = s->r[r];\n    int", "loaded_words.value[r] = 0u;\n    int", again, 0, 0),
+            ("a step starts with no release", "Y", "guest_interp.c",
+             "    int loaded_sp = verdict == SR_TAIL_RELEASES;\n", "    int loaded_sp = 0;\n", one_way, 0, 0),
+            ("a step comes back only below its entry $sp", "X", "guest_interp.c",
+             "sr_sp_set_away_in(chain_sp, *frame_sp,", "sr_sp_set_away_in(*frame_sp, *frame_sp,",
+             to_the_entry, 0, -0x20),
+            ("a step hands on no marks", "X", "guest_interp.c", "sr_tail_hand_on(loaded_words.mask, left_sp,",
+             "sr_tail_hand_on(0u, left_sp,", again, 0, 0),
+            ("a step does not say where it left", "X", "guest_interp.c",
+             "sr_tail_hand_on(loaded_words.mask, left_sp,", "sr_tail_hand_on(loaded_words.mask, 0u,", past, 0, -0x20),
+            ("a step hands on its own entry $sp as the frame's", "X", "guest_interp.c",
+             "sr_tail_hand_on(loaded_words.mask, left_sp, chain_frame_sp);",
+             "sr_tail_hand_on(loaded_words.mask, left_sp, tail_entry_sp);", past, 0, -0x20),
+            ("a step's record says no release, census", "census, X", "guest_interp.c",
+             "loaded_sp ? release_sp : tail_entry_sp,\n                               loaded_sp ? SR_TAIL_RELEASES\n"
+             "                                         : tail_entry_sp",
+             "tail_entry_sp,\n                               tail_entry_sp", one_way, 0, 0),
+            ("a step that is back owes no restore, census", "census, Z", "guest_interp.c",
+             ": tail_entry_sp != run_sp ? SR_TAIL_OWES : 0u);", ": 0u);", past, 0, -0x20),
+            ("a step returns without its release, census", "census, L1", "guest_interp.c",
+             "    if (tail_step && loaded_sp) sr_tail_note_exit(SR_TAIL_RELEASES, release_sp);\n",
+             "#if !defined(SR_STACK_CENSUS_ENABLED)\n"
+             "    if (tail_step && loaded_sp) sr_tail_note_exit(SR_TAIL_RELEASES, release_sp);\n#else\n"
+             "    (void)tail_step; (void)loaded_sp; (void)release_sp;\n#endif\n", cut, 0, 0),
+            ("an interpreted caller hands on no marks", "F", "guest_interp.c",
+             "{ pc, loaded_words.mask, left_sp, loaded_sp ?", "{ pc, 0u, left_sp, loaded_sp ?", cut, 0, 0),
+            ("an interpreted caller does not say where it left", "F", "guest_interp.c",
+             "{ pc, loaded_words.mask, left_sp, loaded_sp ?", "{ pc, loaded_words.mask, 0u, loaded_sp ?",
+             round_trip, 0, -0x20),
+            ("an interpreted caller hands on no release", "F", "guest_interp.c",
+             "left_sp, loaded_sp ? release_sp : 0u,\n", "left_sp, 0u,\n", f"{one_way} that F left", 0, 0),
+            ("an interpreted caller hands on no frame", "F", "guest_interp.c",
+             "left_sp != 0u ? boundary->entry_sp : entry_sp };", "left_sp != 0u ? boundary->entry_sp : 0u };",
+             to_the_entry, 0, -0x20),
+            ("an interpreted caller names no frame it left", "F", "guest_interp.c",
+             "left_sp != 0u ? boundary->entry_sp : entry_sp };", "entry_sp };", round_trip, 0, -0x20),
         )
 
         def run(mutant: tuple[str, str, str, str, str, str, int, int]) -> tuple[int, int]:
