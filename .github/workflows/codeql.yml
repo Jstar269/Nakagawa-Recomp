@@ -172,9 +172,28 @@ jobs:
                 head: `${headOwner}:${run.head_branch}`,
                 per_page: 100,
               });
-              const exactMatches = matches.filter((pr) =>
+              const ofHead = (pr) =>
                 pr.head.repo?.full_name?.toLowerCase() === headRepository.full_name.toLowerCase() &&
-                pr.head.ref === run.head_branch && pr.head.sha === run.head_sha);
+                pr.head.ref === run.head_branch;
+              const exactMatches = matches.filter((pr) => ofHead(pr) && pr.head.sha === run.head_sha);
+              if (exactMatches.length === 0) {
+                // The pull request the wake ran for may have closed or got a new head while this run
+                // waited (#5781). Look the head up in any state, newest first. A pull request that
+                // closed before the wake ran is another one, and a head with none is refused below.
+                const { data: known } = await github.rest.pulls.list({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  state: "all",
+                  base: defaultBranch,
+                  head: `${headOwner}:${run.head_branch}`,
+                  sort: "created",
+                  direction: "desc",
+                  per_page: 100,
+                });
+                const woke = known.find((pr) => ofHead(pr) &&
+                  (pr.state === "open" || Date.parse(pr.closed_at) >= Date.parse(run.created_at)));
+                if (woke && await endedStale(woke, run.head_sha)) return;
+              }
               if (exactMatches.length !== 1) {
                 core.setFailed("The trigger run does not map to exactly one open PR at its exact head SHA");
                 return;
@@ -205,18 +224,49 @@ jobs:
 
             core.setFailed(`unsupported event: ${context.eventName}`);
 
+            // BEGIN stale target
+            // A target that closed or moved is neither analysed nor uploaded: the result would no
+            // longer describe it. That is not an error, so the run says what moved and ends without one
+            // (#4742, #5781). Only an upload creates the required "CodeQL" check, so the target still has
+            // none and cannot merge on this run. The prepare and upload jobs hold the same copy
+            // (tools/test_public_ci_wiring.py).
+            async function nothingUploaded(moved, outcome, next) {
+              const reason = `${moved.join("; ")}. ${outcome}`;
+              core.notice(`${reason} ${next}`, { title: "Trusted CodeQL: nothing uploaded" });
+              await core.summary
+                .addHeading("Trusted CodeQL: nothing uploaded, the target moved")
+                .addRaw(`${reason} ${next}`, true)
+                .write();
+            }
+            // END stale target
+
+            // Whether the pull request closed or got a new head since the wake ran on headSha. If so,
+            // the run ends here: the stale output skips the steps below, and with no scan output the
+            // analyze and upload jobs do not run.
+            async function endedStale(pr, headSha) {
+              const moved = [];
+              if (pr.state !== "open") moved.push(`Pull request ${pr.number} is no longer open`);
+              if (/^[0-9a-f]{40}$/.test(pr.head.sha || "") && pr.head.sha !== headSha) {
+                moved.push(`The head of pull request ${pr.number} moved from ${headSha} to ${pr.head.sha}`);
+              }
+              if (moved.length === 0) return false;
+              await nothingUploaded(moved, `${headSha} was not analysed.`, pr.state !== "open"
+                ? "A closed pull request needs no analysis."
+                : "A new push to a batch/ branch is analysed by its own run. " +
+                  `To analyse the pull request as it is now: gh workflow run codeql.yml -f pull_request_number=${pr.number}`);
+              core.setOutput("stale", "true");
+              return true;
+            }
+
             async function resolvePullRequest(number, expectedHeadSha) {
               const { data: pr } = await github.rest.pulls.get({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 pull_number: number,
               });
+              if (expectedHeadSha && await endedStale(pr, expectedHeadSha)) return;
               if (pr.state !== "open") {
                 core.setFailed(`pull request ${number} is not open`);
-                return;
-              }
-              if (expectedHeadSha && pr.head.sha !== expectedHeadSha) {
-                core.setFailed(`pull request ${number} head changed after the trigger run completed`);
                 return;
               }
               if (pr.base.ref !== defaultBranch ||
@@ -244,6 +294,7 @@ jobs:
       # oversized blobs, and oversized trees before materialization.
       - name: Fetch and validate the exact source tree
         id: materialize
+        if: ${{ steps.target.outputs.stale != 'true' }}
         env:
           TARGET_KIND: ${{ steps.target.outputs.kind }}
           TARGET_REF: ${{ steps.target.outputs.ref }}
@@ -331,6 +382,7 @@ jobs:
       # default branch, the schedule and a forced dispatch always analyse in full.
       - name: Decide whether the change can affect the analysis
         id: scope
+        if: ${{ steps.target.outputs.stale != 'true' }}
         env:
           TARGET_KIND: ${{ steps.target.outputs.kind }}
           TARGET_SHA: ${{ steps.target.outputs.sha }}
@@ -784,18 +836,22 @@ jobs:
               return;
             }
 
-            // A target that moved while it was analysed is never uploaded: the result no longer
-            // describes it. That is not an error, so the run says what moved and ends without one
-            // (#4742). Only an upload creates the required "CodeQL" check, so the target still has
-            // none and cannot merge on this run.
-            async function nothingUploaded(moved, next) {
-              const reason = `${moved.join("; ")}. The analysis of ${targetSha} is stale and was not uploaded.`;
+            // BEGIN stale target
+            // A target that closed or moved is neither analysed nor uploaded: the result would no
+            // longer describe it. That is not an error, so the run says what moved and ends without one
+            // (#4742, #5781). Only an upload creates the required "CodeQL" check, so the target still has
+            // none and cannot merge on this run. The prepare and upload jobs hold the same copy
+            // (tools/test_public_ci_wiring.py).
+            async function nothingUploaded(moved, outcome, next) {
+              const reason = `${moved.join("; ")}. ${outcome}`;
               core.notice(`${reason} ${next}`, { title: "Trusted CodeQL: nothing uploaded" });
               await core.summary
                 .addHeading("Trusted CodeQL: nothing uploaded, the target moved")
                 .addRaw(`${reason} ${next}`, true)
                 .write();
             }
+            // END stale target
+            const staleAnalysis = `The analysis of ${targetSha} is stale and was not uploaded.`;
 
             if (kind === "pull-request") {
               if (!/^[0-9]+$/.test(process.env.PR_NUMBER || "")) {
@@ -819,7 +875,7 @@ jobs:
                 if (now !== before) moved.push(`The pull request's ${name} moved from ${before} to ${now || "none"}`);
               }
               if (moved.length > 0) {
-                await nothingUploaded(moved, "A new push to a batch/ branch is analysed by its own run. " +
+                await nothingUploaded(moved, staleAnalysis, "A new push to a batch/ branch is analysed by its own run. " +
                   `To analyse the pull request as it is now: gh workflow run codeql.yml -f pull_request_number=${process.env.PR_NUMBER}`);
                 return;
               }
@@ -834,7 +890,7 @@ jobs:
               });
               if (queued.object.sha !== targetSha) {
                 await nothingUploaded([`The merge group's ref moved from ${targetSha} to ${queued.object.sha}`],
-                  "The queue starts a run for each new group.");
+                  staleAnalysis, "The queue starts a run for each new group.");
                 return;
               }
             } else {
@@ -844,7 +900,7 @@ jobs:
               }));
               if (ref.object.sha !== targetSha) {
                 await nothingUploaded([`${defaultBranch} moved from ${targetSha} to ${ref.object.sha}`],
-                  `Each push to ${defaultBranch} is analysed by its own run.`);
+                  staleAnalysis, `Each push to ${defaultBranch} is analysed by its own run.`);
                 return;
               }
             }
