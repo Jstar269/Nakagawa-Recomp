@@ -8073,7 +8073,6 @@ void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint3
 }
 void nk_overlay_host_close(NkOverlayHost *host) { (void)host; s_pf.page_open = 0; }
 void nk_overlay_host_unbind(NkOverlayHost *host) { (void)host; }
-bool nk_overlay_confirm_east(void) { return false; }
 bool nk_overlay_host_is_open(const NkOverlayHost *host) { return host && s_pf.page_open; }
 bool nk_overlay_confirm_east(void) { return s_pf.confirm_east; }
 bool nk_overlay_host_due(const NkOverlayHost *host, double now_s) { (void)host; (void)now_s; return false; }
