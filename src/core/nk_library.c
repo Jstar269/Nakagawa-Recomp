@@ -324,7 +324,8 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
     char bak_path[NK_MAX_PATH + 8];
     snprintf(bak_path, sizeof(bak_path), "%s.bak", target);
     long backup = nk_user_data_file_version(bak_path, (size_t)NK_LIBRARY_MAX_BYTES);
-    if (backup == NK_USER_DATA_VERSION_OVERSIZE) return NK_ERROR_IO;
+    if (backup == NK_USER_DATA_VERSION_OVERSIZE || backup == NK_USER_DATA_VERSION_IO_FAILED)
+        return NK_ERROR_IO;
     if (backup > NK_LIBRARY_SCHEMA_VERSION) {
         return NK_ERROR_NEWER_SCHEMA;
     }

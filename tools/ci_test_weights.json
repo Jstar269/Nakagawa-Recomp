@@ -1,5 +1,5 @@
 {
-  "description": "Measured wall-clock seconds per tools/test_*.py module for tools/ci_test_shards.py, and per test class (MODULE.CLASS) for each module listed in split, which the planner schedules class by class. Taken from the `unittest -v` logs of the six hosted python_tools shards of three green landing-batch CI runs over the whole suite (runs 50946835550, 50837092295 and 50708886478, 2026-12-21 01:40 to 2026-12-22 03:08 UTC, in the pull-request test tier and under coverage as the job runs them): every log line carries a timestamp, a test's seconds are the gap between its status line and the previous test's status line, and they are summed per module (per class for a split module). Each weight is the median over the runs that ran the unit, because one runner can be half again as slow as another. A module measured below 0.01 s is recorded as 0.01. Only the relative weights matter. Modules and classes missing here use default_seconds. docs/CI.md, 'Python test sharding', says when and how to refresh this file.",
+  "description": "Measured wall-clock seconds per tools/test_*.py module for tools/ci_test_shards.py, and per test class (MODULE.CLASS) for each module listed in split, which the planner schedules class by class. Taken from the `unittest -v` logs of the six hosted python_tools shards of three green landing-batch CI runs over the whole suite (runs 50946835550, 50837092295 and 50708886478, 2026-12-21 01:40 to 2026-12-22 03:08 UTC, in the pull-request test tier and under coverage as the job runs them): every log line carries a timestamp, a test's seconds are the gap between its status line and the previous test's status line, and they are summed per module (per class for a split module). For test_player_ui_numbers, the weight is the median wall time of three local Linux runs of python -m unittest tools.test_player_ui_numbers without coverage. Each other weight is the median over the runs that ran the unit, because one runner can be half again as slow as another. A module measured below 0.01 s is recorded as 0.01. Only the relative weights matter. Modules and classes missing here use default_seconds. docs/CI.md, 'Python test sharding', says when and how to refresh this file.",
   "default_seconds": 0.5,
   "separate": [
     [
@@ -189,6 +189,7 @@
     "test_platform_seam": 0.38,
     "test_player_package_determinism": 0.05,
     "test_player_package_route": 4.68,
+    "test_player_ui_numbers": 0.38,
     "test_pngcmp": 0.28,
     "test_policy_sync": 0.1,
     "test_ppmdiff_coverage": 0.44,

@@ -911,6 +911,7 @@ typedef enum {
                                                 on a title's page */
     PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT,  /* Settings > Problem report: lists the files */
     PLAYER_UI_SETTINGS_CREATE_REPORT,        /* write the bundle on this PC */
+    PLAYER_UI_SETTINGS_NEXT_REPORT,          /* the game whose report waited for this one */
     PLAYER_UI_SETTINGS_OPEN_REPORT_FOLDER,
     PLAYER_UI_SETTINGS_COPY_REPORT,          /* Android: the report's text on the clipboard */
     PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER,     /* the folder holding the library, games and settings */
@@ -983,7 +984,7 @@ typedef enum {
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
    single row-to-group table used by the page and its native screen fixture. Its length is checked
    against PLAYER_PART_COUNT in both translation units that build it. */
-#define PLAYER_UI_ENHANCED_ROWS 27
+#define PLAYER_UI_ENHANCED_ROWS 29
 typedef enum {
     PLAYER_UI_ENHANCED_GROUP_PICTURE = 0,
     PLAYER_UI_ENHANCED_GROUP_MOTION,
@@ -1010,7 +1011,9 @@ const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group);
     X(PLAYER_PART_TEXT, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_GLYPHS, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_MOVIE, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
+    X(PLAYER_PART_HDR, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_SMOOTH, PLAYER_UI_ENHANCED_GROUP_MOTION) \
+    X(PLAYER_PART_LATENCY, PLAYER_UI_ENHANCED_GROUP_MOTION) \
     X(PLAYER_PART_SAS, PLAYER_UI_ENHANCED_GROUP_SOUND) \
     X(PLAYER_PART_PEAK, PLAYER_UI_ENHANCED_GROUP_SOUND) \
     X(PLAYER_PART_STICK, PLAYER_UI_ENHANCED_GROUP_CONTROLS) \
@@ -1245,6 +1248,8 @@ typedef struct {
     bool update_distrusted;   /* this release was refused (player_update_release_refused): no release page */
     /* Problem report (VIEW_PROBLEM_REPORT): the files it would hold, then where it went */
     PlayerUiReportStep report_step;
+    const char *report_game;        /* the game this report is about; NULL for none */
+    const char *report_next_game;   /* the game whose report comes after it; NULL for none */
     const char *report_lines[PLAYER_UI_REPORT_LINES];   /* "name  (size)" */
     size_t report_line_count;
     size_t report_file_total;       /* every file the ZIP holds; report_lines has the first */
@@ -1954,6 +1959,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT = 0x4550u,   /* Settings: opens the Problem report page */
     PLAYER_UI_ID_REPORT_CREATE = 0x4551u,
     PLAYER_UI_ID_REPORT_FOLDER = 0x4552u,
+    PLAYER_UI_ID_REPORT_NEXT = 0x45E0u,               /* Problem report: the next game's report */
     PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER = 0x4553u, /* Settings: shows the data folder */
     PLAYER_UI_ID_SETTINGS_OPEN_LOGS = 0x4554u,        /* Settings: shows the logs folder */
     PLAYER_UI_ID_SETTINGS_BUILD_SPEED = 0x4555u,      /* Build tools and cache: Build speed */

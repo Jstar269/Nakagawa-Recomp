@@ -212,6 +212,16 @@ static uint32_t utility_module_load(const char *api, uint32_t module, int av_api
     return 0;
 }
 
+static void reset_atrac_slots(void) {
+    for (unsigned i = 0; i < sizeof(s_atrac) / sizeof(s_atrac[0]); i++) {
+        atrac_release_decoder(&s_atrac[i]);
+        atrac_stream_window_free(&s_atrac[i]);
+        memset(&s_atrac[i], 0, sizeof(s_atrac[i]));
+    }
+    s_atrac_caps_configured = 0;
+    memset(s_atrac_slot_codec, 0, sizeof(s_atrac_slot_codec));
+}
+
 static uint32_t utility_module_unload(const char *api, uint32_t module, int av_api) {
     int index = utility_module_index(module);
     if (index < 0)
@@ -221,6 +231,9 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
     if ((module == UTILITY_NET_COMMON || module == UTILITY_NET_INET) && hle_net_inet_initialized())
         return hle_unmodelled_stop(api, "while sceNetInet is initialized (UNMEASURED teardown order)");
     s_utility_module_loaded[index] = 0u;
+    /* Inferred: a reloaded library starts empty. The user partition survives. */
+    if (module == PSP_AV_MODULE_ATRAC3PLUS) reset_atrac_slots();
+    if (module == PSP_AV_MODULE_SASCORE) hle_sas_guest_reset();
     hle_net_module_unloaded(module);
     fprintf(stderr, "%s: recognized %s (utility module state unloaded)\n", api,
             s_utility_modules[index].name);
@@ -685,6 +698,8 @@ static uint32_t h_DlgShutdown(CpuState *s) {
 /* The common-block result an aborted dialog finishes with (see utility_dialog_abort): UNMEASURED.
  * The name and number are from PPSSPP's Core/Dialog/PSPDialog.h. */
 #define UTILITY_DIALOG_RESULT_ABORT 2u
+/* The first Update that finishes an aborted message dialog (see utility_dialog_abort). */
+#define MSG_DIALOG_ABORT_UPDATE 8u
 /* The common-block result of a dialog that ended without an answer (PSPSDK
  * PSP_UTILITY_DIALOG_RESULT_CANCEL). The OSK writes it for a parameter block it cannot use
  * (osk_collect); that a PSP answers such a block this way is UNMEASURED. */
@@ -710,9 +725,10 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
     d->param = param;
     d->param_size = MEM_R32(param);      /* the version the caller's size check just proved */
     d->result = 0;
+    d->default_answer = 0;
     d->generation++;
     d->status = 1;
-    d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0;
+    d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0;
     s_utility_step_vcount = sr_display_vcount();
     MEM_W32(param + 0x1c, 0);
     dialog_unlock();
@@ -728,8 +744,8 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
 #define MSG_DIALOG_OPTION_DEFAULT_NO 0x100u
 static uint32_t msg_dialog_default_answer(uint32_t options) {
     const int no = (options & MSG_DIALOG_OPTION_YESNO) && (options & MSG_DIALOG_OPTION_DEFAULT_NO);
-    fprintf(stderr, "sceUtilityMsgDialog: nobody at the window to answer; answered %s, the default "
-            "button (options 0x%08" PRIx32 ")\n", no ? "NO" : "YES/OK", options);
+    fprintf(stderr, "sceUtilityMsgDialog: nobody at the window to answer; the answer will be %s, "
+            "the default button (options 0x%08" PRIx32 ")\n", no ? "NO" : "YES/OK", options);
     return no ? 2u : 1u;
 }
 
@@ -805,8 +821,8 @@ static uint32_t msg_dialog_unshown_answer(uint32_t param) {
             question[n] = c < 0x20u || c == 0x7fu ? ' ' : (char)c;
         }
         question[n] = '\0';
-        nk_guest_log("sceUtilityMsgDialog: the window could not show the question \"%s\"; answered "
-                     "NO (UNMEASURED)\n", question);
+        nk_guest_log("sceUtilityMsgDialog: the window could not show the question \"%s\"; the answer "
+                     "will be NO (UNMEASURED)\n", question);
         return 2u;
     }
     return msg_dialog_default_answer(options);
@@ -1005,6 +1021,7 @@ static int netconf_adhoc_poll(int action, uint32_t group, int *phase, uint32_t *
 
 static uint32_t utility_dialog_update(UtilityDialog *d) {
     uint32_t param = 0, param_size = 0, generation = 0, result = 0, adhoc_group = 0;
+    uint32_t default_answer = 0;
     unsigned kind = 0;
     int msg_poll = 0;                      /* a message dialog waiting on the person */
     int msg_waiting = 0;                   /* this Update opened that dialog */
@@ -1025,10 +1042,15 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         dialog_unlock();
         return SCE_ERROR_UTILITY_INVALID_STATUS;
     }
+    if (d->status == 2 && d->updates < MSG_DIALOG_ABORT_UPDATE) d->updates++;
     if (d->status == 2 && d->aborted) {
-        /* An aborted dialog finishes on the next Update (sceUtilityMsgDialogAbort). */
-        d->status = 3;
-        if (d->param) MEM_W32(d->param + 0x1c, UTILITY_DIALOG_RESULT_ABORT);
+        if (d->updates == MSG_DIALOG_ABORT_UPDATE) {
+            d->status = 3;
+            if (d->param) {
+                MEM_W32(d->param + 0x1c, UTILITY_DIALOG_RESULT_ABORT);
+                MEM_W32(d->param + 0x30, 0u);        /* the message dialog's own result word */
+            }
+        }
     } else if (d->status == 2 && !d->work_started) {
         d->work_started = 1;
         param = d->param;
@@ -1052,6 +1074,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
     } else if (d->status == 2 && d->work_done) {  /* the work completed: FINISHED */
         d->status = 3;
         if (d->param) MEM_W32(d->param + 0x1c, d->result);
+        if (d->param && d->default_answer) MEM_W32(d->param + 0x240, d->default_answer);
     } else if (d->status == 2 && d->adhoc_pending) {
         /* A netconf ad hoc action still running: this Update takes its next step, and another
          * Update meanwhile does not (adhoc_pending is set again below while it runs on). */
@@ -1072,11 +1095,14 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         /* The gamedata notice has no answer to hand over: it finishes CANCELLED, nothing
          * installed, however it was closed. Its block has no buttonPressed. */
         const int notice = kind == UTILITY_GAMEDATA;
-        if (!notice && param_size >= 0x244u)
-            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_unshown_answer(param));
+        if (!notice && param_size >= 0x244u) {
+            if (answer) MEM_W32(param + 0x240, (uint32_t)answer);
+            else default_answer = msg_dialog_unshown_answer(param);
+        }
         dialog_lock();
         if (generation == d->generation) {
             d->result = notice ? UTILITY_DIALOG_RESULT_CANCEL : 0u;
+            d->default_answer = default_answer;
             d->work_done = 1;
         }
         dialog_unlock();
@@ -1114,9 +1140,11 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
          * version is the size InitStart proved, never a re-read of the guest's size word. */
         else if (kind == UTILITY_MSG) {
             /* With a person at the window the dialog opens there and stays RUNNING: its answer
-             * lands on a later Update (above). Otherwise the fallback answers now. */
+             * lands on a later Update (above). Otherwise the fallback answers now, and the
+             * block gets that answer at FINISHED: an Abort before then leaves buttonPressed
+             * as the game set it (utility_dialog_abort). */
             if (msg_dialog_open_session(param, param_size)) msg_waiting = 1;
-            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_unshown_answer(param));
+            else if (param_size >= 0x244u) default_answer = msg_dialog_unshown_answer(param);
         }
     }
     if (param || adhoc) {
@@ -1126,6 +1154,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         if (!msg_waiting && generation == d->generation) {
             if (done) {
                 d->result = result;
+                d->default_answer = default_answer;
                 d->work_done = 1;
             } else {
                 d->adhoc_pending = 1;
@@ -1177,19 +1206,23 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
 /* sceUtilityMsgDialogAbort(void). Measured on a PSP by pspautotests
  * tests/utility/msgdialog/abort.expected (rev 2ed7c9c5): before any InitStart it returns
  * 0x80110005; during INIT 0x80110001; while the dialog is visible 0, and again 0 a second time,
- * with GetStatus still 2; the next Update returns 0 and GetStatus then reads 3 (FINISHED); a third
+ * with GetStatus still 2; the next Update (60 came before the Abort) returns 0 and GetStatus then
+ * reads 3 (FINISHED); a third
  * Abort, one during or after ShutdownStart, and one after the dialog is back to NONE all return
  * 0x80110001. Here the slot keeps its last type after a shutdown, so "never started" is the slot
  * held by no message dialog (WRONG_TYPE) and every other state but RUNNING is INVALID_STATUS.
- * That Abort came well after the 8th Update. A later capture, tests/utility/dialog/abort.expected (added in
- * 5c8d925c), shows that an early Abort finishes at the dialog's 8th Update, with 0 in the message
- * dialog's own result word (+0x30) and buttonPressed unchanged. That is with one Update per vblank:
- * with one every other vblank the test's author saw 6, so it is not a plain count. This model differs: it finishes on
- * the next Update at any time, does not write +0x30, and keeps an answer it already wrote at the
- * first Update (the default button, utility_dialog_update).
+ * Which Update finishes it is in tests/utility/dialog/abort.expected (rev 5c8d925c), one Update
+ * per vblank: the dialog's 8th when Abort came after 0, 2 or 5 of them, whatever animSpeed is, and
+ * the next one when it came after 10. The dialog's own result word (+0x30) then reads 0, and
+ * buttonPressed (+0x240) is what the game put there.
+ * The model counts Updates at any pace. That is UNMEASURED for other paces, and known to differ
+ * for one Update every other vblank: abort.c notes 6 Updates there, with no recorded row and no
+ * rule that gives both numbers.
  * Neither capture prints the common result (+0x1c), so it is UNMEASURED. This model writes 2, which
  * PPSSPP's Core/Dialog/PSPDialog.h names SCE_UTILITY_DIALOG_RESULT_ABORT; PPSSPP's message dialog
- * sets no common result on an abort (PSPMsgDialog.cpp, the same at 3bc60270 and v2.0).
+ * sets no common result on an abort (PSPMsgDialog.cpp, the same at 3bc60270 and v2.0). An answer given
+ * before the Abort, by a person or by the No the presenter picks when its window stops drawing, stays
+ * in buttonPressed (UNMEASURED).
  * An abort while the window shows the dialog closes it there and writes no answer (#3389). */
 static uint32_t utility_dialog_abort(UtilityDialog *d) {
     dialog_lock();
@@ -1204,7 +1237,7 @@ static uint32_t utility_dialog_abort(UtilityDialog *d) {
     }
     d->aborted = 1;
     dialog_unlock();
-    /* The aborted dialog finishes on its next Update; the request a person was answering is
+    /* The aborted dialog finishes on a later Update; the request a person was answering is
      * closed now, so its answer is discarded. */
     if (d->kind == UTILITY_MSG) sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);
     return 0;
@@ -1400,7 +1433,7 @@ static void utility_dialog_settle(UtilityDialog *d) {
         d->status = 0;
         d->param = 0;
         d->param_size = 0;
-        d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0;
+        d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0;
     }
 }
 void utility_slot_settle_locked(void) {
@@ -1870,6 +1903,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
         unload_prx_image(s_prx_images[0].base);
     memset(s_loaded_modules, 0, sizeof(s_loaded_modules));
     s_nloaded_modules = 0;
+    hle_unlinked_imports_reset();
     s_deferred_self_stop_uid = 0u;
     s_deferred_self_stop_thread_uid = 0u;
     s_last_prx_base = s_last_prx_entry = s_last_prx_stop = 0u;
@@ -1891,6 +1925,14 @@ void sr_hle_loadexec_reset_guest_state(void) {
 
     fpl_table_reset();
     vpl_table_reset();
+    tlspl_table_reset();
+    for (int i = 0; i < MSG_PIPE_MAX; i++) {
+        free(s_msg_pipes[i].data);
+        free(s_msg_pipes[i].waiters);
+    }
+    memset(s_msg_pipes, 0, sizeof s_msg_pipes);
+    memset(s_vtimers, 0, sizeof s_vtimers);
+    s_vtimer_in_handler = 0u;
     hle_sync_reset();
     mbx_table_reset();
     mutex_reset_all();
@@ -1899,7 +1941,6 @@ void sr_hle_loadexec_reset_guest_state(void) {
     s_callbacks = NULL;
     s_callbacks_len = 0u;
     s_callbacks_cap = 0u;
-    s_callback_dispatch_depth = 0;
     memset(s_memstick_callbacks, 0, sizeof(s_memstick_callbacks));
     s_memstick_callback_count = 0u;
     s_exit_cb_uid = 0u;
@@ -1925,13 +1966,8 @@ void sr_hle_loadexec_reset_guest_state(void) {
     for (size_t i = 0; i < sizeof(s_psmf_players) / sizeof(s_psmf_players[0]); i++) {
         psmf_player_release(&s_psmf_players[i]);
     }
-    for (unsigned i = 0; i < sizeof(s_atrac) / sizeof(s_atrac[0]); i++) {
-        atrac_release_decoder(&s_atrac[i]);
-        atrac_stream_window_free(&s_atrac[i]);
-        memset(&s_atrac[i], 0, sizeof(s_atrac[i]));
-    }
-    s_atrac_caps_configured = 0;
-    memset(s_atrac_slot_codec, 0, sizeof(s_atrac_slot_codec));
+    (void)mpeg_finish();
+    reset_atrac_slots();
     hle_atrac_context_reset();        /* the ATRAC context table's block went with the partition */
     hle_audio_guest_reset();
     hle_mp3_guest_reset();            /* sceMp3 handles, their decoders and the resource flag */

@@ -1346,6 +1346,7 @@ class PortableCoreSourceSetTests(unittest.TestCase):
         "$(PGF_BACKEND_SRC)",
         "src/rt/savedata.c",
         "src/rt/ge.c",
+        "src/rt/ge_thread.c",
         "src/rt/h264_null.c",
         "src/rt/sr_coro.c",
         "src/rt/sched.c",

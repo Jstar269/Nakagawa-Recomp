@@ -8779,6 +8779,7 @@ int main(int argc, char **argv) {
     test_ge_texture_declared_size();
     test_ge_texture_mip_levels();
     test_ge_mip_use_trace_routes();
+    test_ge_sprite_scissor_clamp();
     test_ge_matrix_cursors();
     test_ge_sprite_scissor_clamp();
     test_ge_immediate_mode();

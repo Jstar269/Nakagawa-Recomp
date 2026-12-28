@@ -128,7 +128,8 @@ class TestHleEventFlagWiring(unittest.TestCase):
 
     def test_wait_validates_args_and_consumes_via_helpers(self):
         body = function_body("h_WaitEventFlag")
-        self.assertIn("sr_evf_check_wait_args(bits, mode)", body)
+        self.assertIn("evf_wait_entry(bits, mode)", body)
+        self.assertIn("sr_evf_check_wait_args(bits, mode)", function_body("evf_wait_entry"))
         self.assertIn("sr_evf_matches(m->pattern, bits, mode)", body)
         self.assertIn("sr_evf_consume(m->pattern, bits, mode)", body)
         self.assertNotRegex(body, r"mode\s*&\s*0x[12]0", "no inline clear-bit handling")

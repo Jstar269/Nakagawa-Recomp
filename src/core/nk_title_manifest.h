@@ -539,7 +539,7 @@ bool nk_title_manifest_aot_package_cache_identity(
  *   runtime_source_digest  cache.key.native.components: the runtime, core and
  *                          player C sources, the Makefile and assets/vfpu
  *                          (tools/nk_core/package_cache.py source_tree_digest)
- *   analyzer_sha256        cache.key.aot.components: tools/analyze.py and the other tools/ files
+ *   analyzer_sha256        cache.key.aot.components: tools/analyze.py and the other project files
  *                          that decide the generated code (package_cache.ANALYZER_SOURCES)
  *   codegen_sha256         cache.key.aot.components: tools/codegen.py
  *   planner_sha256         cache.codegen_options: tools/title_codegen_plan.py
@@ -616,6 +616,8 @@ void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
 extern bool (*nk_title_manifest_test_available_bytes)(const char *path, uint64_t *available);
 /* Fail the writes of Import's staging copy with this errno (0 turns it off). */
 extern int nk_title_manifest_test_import_write_error;
+/* Advance only the display memo's clock, leaving the file identity intact. */
+extern unsigned nk_title_manifest_test_media_age_seconds;
 /* Runs where the inbox comparison has its result and is about to read every input's
    stamp again before giving it, and where Import has found a record in the library and is
    about to look again whether it may replace it. */

@@ -82,13 +82,18 @@ def function_body(source, name):
 
 
 class PickNextStrictPriorityTests(unittest.TestCase):
-    def test_rotation_is_filtered_to_best_priority(self):
-        body = strip_comments(function_body(SCHED, "pick_next"))
-        self.assertIn("best_pri", body, "pick_next must compute the best runnable priority")
+    def test_place_in_the_queue_only_orders_equal_priorities(self):
         self.assertRegex(
+            strip_comments(function_body(SCHED, "pick_next")),
+            r"sched_ready_head\(-1\)",
+            "pick_next must take the head of the best priority's ready queue",
+        )
+        body = re.sub(r"\s+", " ", strip_comments(function_body(SCHED, "sched_ready_head")))
+        self.assertIn(
+            "head < 0 || t->priority < s_tcb[head].priority || "
+            "(t->priority == s_tcb[head].priority && t->ready_place < s_tcb[head].ready_place)",
             body,
-            r"priority\s*==\s*best_pri",
-            "rotation candidates must be restricted to the best priority",
+            "priority comes first; the place in the queue may only decide between equals",
         )
 
     def test_anti_starvation_override_is_gone(self):
@@ -101,8 +106,10 @@ class PickNextStrictPriorityTests(unittest.TestCase):
         self.assertNotIn("SCHED_ROT", strip_comments(SCHED))
 
     def test_only_ready_threads_are_selectable(self):
-        body = strip_comments(function_body(SCHED, "pick_next"))
-        self.assertRegex(body, r"state\s*==\s*TH_READY")
+        body = strip_comments(function_body(SCHED, "sched_ready_head"))
+        self.assertRegex(
+            body, r"if \(t->state != TH_READY \|\| t->suspended \|\|[^;]*\) continue;"
+        )
 
 
 class DisplayWaitIsReadinessIndependentTests(unittest.TestCase):
@@ -892,7 +899,7 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
     """Only the documented OSK worker, diagnostic-stream drain, Android output pump,
     RetroAchievements frame service, Linux keep-awake request, side-by-side file opens,
     the launcher's game-output relay and game starter, shown-picture watch,
-    texture-scaling workers, pipeline-prewarm worker, host worker and preemption timer may
+    texture-scaling workers, GE thread, pipeline-prewarm worker, host worker and preemption timer may
     create a native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
 
     def test_native_thread_creators_are_allowlisted(self):
@@ -920,6 +927,7 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
                        "src/rt/debug.c",
                        "src/rt/gpu_sdl3vk/ge_gpu.c",  # pipelines made ahead, nk-prewarm (#2578)
                        "src/rt/gpu_sdl3vk/sdl3vk.c",  # when each picture was shown (#5856)
+                       "src/rt/ge_thread.c",  # display lists, behind SR_GE_THREAD (#4276)
                        "src/rt/gpu_sdl3vk/tex_scale.c",
                        "src/rt/osk_text_entry.c",
                        "src/rt/sched.c",    # the preemption timer

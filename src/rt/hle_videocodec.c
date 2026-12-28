@@ -62,9 +62,10 @@
  * Every value marked plain "synthetic" below is JPCSP's value at 00ac4d6d, not a PSP measurement by
  * this project; PSP request W-LLE-1 measures them. Values marked "synthetic, unrecorded read" come
  * from a W-LLE-1 read (zeroed contexts, the ATRAC3plus work area given the halfwords 0x5C28,
- * 0x5C5C and 0 at +40) that the hardware register does not record: docs/HARDWARE_ORACLE.md lists
- * PSP-VCODEC-001 as NOT_RUN. They cover Open, GetEDRAM, Init, SetMemory and Stop before any decode,
- * and sceAudiocodecCheckNeedMem, and count as synthetic until PSP-VCODEC-001 records a capture.
+ * 0x5C5C and 0 at +40) that the hardware register does not record. They cover Open, GetEDRAM, Init,
+ * SetMemory and Stop before any decode, and sceAudiocodecCheckNeedMem. The PSP-VCODEC-001 capture of
+ * 2026-12-26 has the same words (docs/HARDWARE_ORACLE.md), but it is not acceptance-eligible, so they
+ * still count as synthetic.
  * The decode words, the band layout, the CSC conversion and the copy sizes are synthetic, pending
  * W-LLE-1. Unknown codec types, a context the runtime did not open, a span that starts in ME RAM
  * and leaves it, an address in neither ME RAM nor guest memory, zero-length packets and a build

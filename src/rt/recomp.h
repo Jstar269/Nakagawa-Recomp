@@ -105,7 +105,7 @@ static inline void sr_cpu_link_clear(CpuState *s) {
  * PSP-3000 with mfvc at thread entry, before any vrnds (2026-10-24, issue #326):
  * RCX0-3 = 3f800001 3f800002 3f800004 3f800008, RCX4-7 = 3f800000. The measurement
  * cannot tell thread creation from reset, so every thread-entry seed site calls
- * this. Controls 3-7 (CC and the rest) keep whatever the caller left. */
+ * this, through sr_thread_ctrl_init. Controls 3-7 (CC and the rest) keep whatever the caller left. */
 static inline void sr_vfpu_thread_ctrl_init(CpuState *s) {
     s->vfpuCtrl[0] = 0xe4u;
     s->vfpuCtrl[1] = 0xe4u;
@@ -114,6 +114,14 @@ static inline void sr_vfpu_thread_ctrl_init(CpuState *s) {
         s->vfpuCtrl[8 + i] = 0x3f800000u | (1u << i);
         s->vfpuCtrl[12 + i] = 0x3f800000u;
     }
+}
+
+/* FPU and VFPU control state of a new thread. FCR31 holds the enable bits of invalid operation,
+ * division by zero and overflow (SR_FCR31_THREAD_ENTRY); the runtime raises no FPU exception, so
+ * they only show in what the guest reads. */
+static inline void sr_thread_ctrl_init(CpuState *s) {
+    s->fcr31 = SR_FCR31_THREAD_ENTRY;
+    sr_vfpu_thread_ctrl_init(s);
 }
 
 /* One step of the VFPU random unit, as one vrndi.s draw takes it (issue #326). The
@@ -1322,14 +1330,128 @@ static inline float sr_vfpu_sop(const float *fa, const float *fb, int n) {
     return out;
 }
 
+/* VFPU prefix rules beyond sr_vread/sr_vwrite, shared by the generated code and sr_vfpu_interp
+ * (issue #5706). The words are pspautotests 49ed32cd tests/cpu/vfpu, recorded on a PSP;
+ * check_pspautotests_prefixes in tests/native/vfpu_interp_selftest.c pins them. A prefix keeps
+ * lane i's swizzle in bits 2i..2i+1, abs in bit 8+i, constant in 12+i and negate in 16+i. */
+#define SR_VFPU_PFX_ID    0xe4u
+#define SR_VFPU_PFX_CONST 0xf000u
+
+/* The lanes below n whose swizzle names a lane at or past n (bit i for lane i). */
+static inline uint32_t sr_vfpu_pfx_outside(uint32_t prefix, int n) {
+    uint32_t lanes = 0u;
+    if (prefix == SR_VFPU_PFX_ID || n >= 4) return 0u;
+    for (int i = 0; i < n; i++)
+        if (!((prefix >> (12 + i)) & 1u) && ((prefix >> (2 * i)) & 3u) >= (uint32_t)n) lanes |= 1u << i;
+    return lanes;
+}
+
+/* vadd, vsub, vmul and vscl, and the last lane of the forms below: a lane with an operand from
+ * outside the width is +0, not a result over 0 (prefix_ctrl.expected and prefix_sat.expected:
+ * vadd.s/.p/.t; the others share the rule by extension). */
+static inline void sr_vfpu_zero_outside(float *d, int n, uint32_t sp, uint32_t tp) {
+    const uint32_t lanes = sr_vfpu_pfx_outside(sp, n) | sr_vfpu_pfx_outside(tp, n);
+    for (int i = 0; i < n && lanes != 0u; i++)
+        if ((lanes >> i) & 1u) d[i] = 0.0f;
+}
+
+/* vrcp, vrsq, vsin, vcos, vexp2, vlog2, vsqrt, vasin, their negated forms, and vdiv: a prefix
+ * reaches only the last lane, by the fields of lane 0 and the rule of .s (prefix_sat.expected,
+ * prefix_consume.expected). The other lanes read and write as with no prefix. The caller applies
+ * sr_vfpu_last_lane_zero before the NaN trap, so a report shows the lane as it is written. */
+static inline void sr_vfpu_last_lane_read(float *r, const CpuState *s, const uint8_t *idx, int n, uint32_t prefix) {
+    sr_vread(r, s, idx, n, SR_VFPU_PFX_ID);
+    if (prefix != SR_VFPU_PFX_ID) sr_vread(r + n - 1, s, idx + n - 1, 1, prefix);
+}
+static inline void sr_vfpu_last_lane_zero(float *d, int n, uint32_t sp, uint32_t tp) {
+    sr_vfpu_zero_outside(d + n - 1, 1, sp, tp);
+}
+static inline void sr_vfpu_last_lane_write(CpuState *s, const uint8_t *idx, float *d, int n, uint32_t dprefix) {
+    sr_vwrite(s, idx, d, n - 1, 0u);
+    sr_vwrite(s, idx + n - 1, d + n - 1, 1, dprefix);
+}
+
+/* The product unit sums four lanes at every width n: a constant past the width, or a swizzle there that
+ * names a lane inside it, joins the sum, and a lane with an operand from outside the width adds nothing,
+ * whatever the other operand is (PSP-VFPU-PREFIX-002: vfad, vavg, vdet, vhdp, vqmul, vcrsp, vtfm, vhtfm,
+ * vmmul; prefix_lanes.expected for vdot). sr_vfpu_read4 reads one operand and returns those lanes. */
+static inline uint32_t sr_vfpu_read4(float *r, const CpuState *s, const uint8_t *idx, int n, uint32_t prefix) {
+    uint8_t lanes[4];
+    uint32_t outside = 0u;
+    for (int i = 0; i < 4; i++) lanes[i] = idx[i < n ? i : 0];
+    sr_vread(r, s, lanes, 4, prefix);
+    for (int i = 0; i < 4; i++) {
+        if (((prefix >> (12 + i)) & 1u) || ((prefix >> (2 * i)) & 3u) < (uint32_t)n) continue;
+        r[i] = 0.0f;
+        outside |= 1u << i;
+    }
+    return outside;
+}
+static inline float sr_vfpu_dot4(float *a, float *b, const CpuState *s, const uint8_t *si, uint32_t sp,
+                                 const uint8_t *ti, uint32_t tp, int n) {
+    const uint32_t outside = sr_vfpu_read4(a, s, si, n, sp) | sr_vfpu_read4(b, s, ti, n, tp);
+    for (int i = 0; i < 4; i++)
+        if ((outside >> i) & 1u) a[i] = b[i] = 0.0f;
+    return sr_vfpu_sop(a, b, 4);
+}
+
+/* n constant lanes, each the table's entry idx (2 bits a lane, as a swizzle), under the user's abs and
+ * negate bits: 0 with abs is 3 and 1 with abs is 1/3 (PSP-VFPU-PREFIX-002: vmidt, vsgn, vsocp, vfad). */
+static inline void sr_vfpu_const_read(float *r, const CpuState *s, int n, uint32_t idx, uint32_t prefix) {
+    static const uint8_t any[4] = {0, 0, 0, 0}; /* a constant lane does not use its register */
+    sr_vread(r, s, any, n, (prefix & 0xf0f00u) | SR_VFPU_PFX_CONST | idx);
+}
+
+/* The T operand of vscl: one register in every lane, each lane's swizzle read as x, constants
+ * included, and the abs, constant and negate bits as given (prefix_consume.expected vscl.q,
+ * prefixes.expected checkVScl). */
+static inline void sr_vfpu_scalar_read(float *r, const CpuState *s, uint8_t idx, int n, uint32_t prefix) {
+    const uint8_t lanes[4] = {idx, idx, idx, idx};
+    sr_vread(r, s, lanes, n, (prefix & ~0xffu) ? prefix & ~0xffu : SR_VFPU_PFX_ID);
+}
+
+/* vneg sets every lane's negate bit, so a lane the prefix already negates stays negated, and
+ * vabs sets the abs bit under the prefix's own negate (prefix_consume.expected). A constant
+ * lane's abs bit selects another constant; vabs leaves it as given. */
+static inline uint32_t sr_vfpu_neg_prefix(uint32_t sp) { return sp | 0xf0000u; }
+static inline uint32_t sr_vfpu_abs_prefix(uint32_t sp) { return sp | (0xf00u & ~((sp >> 4) & 0xf00u)); }
+
+/* vcrs.t is vmul.t with both swizzles fixed, S to y,z,x and T to z,x,y; the other fields keep
+ * their lanes (prefix_consume.expected vcrs.t records the S swizzle being ignored and a negate on
+ * every lane; that a constant's index is the fixed swizzle follows vscl.q). */
+static inline uint32_t sr_vfpu_swizzled_prefix(uint32_t prefix, uint32_t swizzle) {
+    return (prefix & ~0xffu) | swizzle;
+}
+#define SR_VFPU_VCRS_S 0xc9u /* y, z, x, w */
+#define SR_VFPU_VCRS_T 0xd2u /* z, x, y, w */
+
+/* The prefixes are as vpfxs/vpfxt/vpfxd leave them once consumed. */
+static inline int sr_vfpu_pfx_none(const CpuState *s) {
+    return s->vfpuCtrl[0] == SR_VFPU_PFX_ID && s->vfpuCtrl[1] == SR_VFPU_PFX_ID && s->vfpuCtrl[2] == 0u;
+}
+/* An integer unpack (vuc2i, vc2i, vus2i, vs2i) whose S swizzle leaves the width replays an earlier
+ * word of the prefix unit (prefix_unpack.expected), which nothing here models: it is refused. */
+static inline int sr_vfpu_unpack_unrecorded(uint32_t sp, int n) { return sr_vfpu_pfx_outside(sp, n) != 0u; }
+
+/* The prefix a form reads where the PSP fixes some of its fields (PSP-VFPU-PREFIX-002). vhdp and
+ * vhtfm: lane k is the constant 1 under the user's abs and negate. vqmul's last lane and z of vcrsp.t:
+ * T's swizzle and negate bits are the form's. vdet.p: T's lanes 0 and 1 are (y, x), with lane 1's negate
+ * bit always set; the rest is the user's (pspautotests 49ed32cd prefix_lanes.expected has constants in
+ * lanes 2 and 3). */
+static inline uint32_t sr_vfpu_one_lane(uint32_t prefix, int k) {
+    return (prefix & ~(3u << (2 * k))) | (1u << (2 * k)) | (0x1000u << k);
+}
+static inline uint32_t sr_vfpu_vqmul_t(uint32_t tp) { return (tp & 0xff00u) | 0x700e4u; }
+static inline uint32_t sr_vfpu_vcrsp_t(uint32_t tp) { return (tp & 0xff00u) | 0x200b1u; }
+static inline uint32_t sr_vfpu_vdet_t(uint32_t tp) { return (tp & 0xffff0u) | 0x20001u; }
+
 /* vdet at .p/.t/.q: s.x * t.y - s.y * t.x, plus s.z * t.z and s.w * t.w at .t and .q, as one
  * sum of products, T taken as (t.y, -t.x, t.z, t.w). pspautotests e37443a6 tests/cpu/vfpu
  * (recorded on a PSP): vector.expected's 25 vdet_p rows (s = (1, 2), t = (-0.1, 1000) gives
  * 1000.199951, 0x447a0ccc, where a rounded product and a rounded subtract give 0x447a0ccd),
  * nan_gen.expected's 0x7f800001 for inf * 0 and inf - inf, signed_zero.expected's +0 for every
  * zero sum and 0xc0000000 for 1 - 1, and undefined.expected's one .p, .t and .q word each.
- * Only identity prefixes are modelled; prefix_lanes.expected shows constants in the lanes past
- * .p joining the sum, which the callers refuse rather than model. */
+ * This is the form with no prefix; vdet.p under one is sr_vfpu_dot4 with sr_vfpu_vdet_t. */
 static inline float sr_vfpu_det(const float *fs, const float *ft, int n) {
     float t[4];
     uint32_t tx;
@@ -1386,6 +1508,12 @@ static inline float sr_vfpu_sub(float a, float b) {
 static inline float sr_vfpu_mul(float a, float b) {
     a = sr_vfpu_daz(a); b = sr_vfpu_daz(b);
     const float r = a * b;
+    /* A product below the smallest normal is a zero before it rounds: 0x80ffffff * 0.5 is -0,
+     * not -0x00800000 (pspautotests 49ed32cd tests/cpu/vfpu/fcr31.expected "vmul denorm"). */
+    if ((sr_vfpu_bits(r) & 0x7fffffffu) == 0x00800000u) {
+        const double exact = (double)a * (double)b;
+        if (exact < 0x1p-126 && exact > -0x1p-126) return sr_vfpu_from_bits(sr_vfpu_bits(r) & 0x80000000u);
+    }
     return r == r ? sr_vfpu_daz(r) : sr_vfpu_nan_signed(a, b);
 }
 static inline float sr_vfpu_div(float a, float b) {
@@ -1418,6 +1546,9 @@ float sr_vfpu_exp2(float x);
 #define SR_VFPU_STATE   2
 #define SR_VFPU_ACCESS_REFUSED 3
 int sr_vfpu_interp(CpuState *s, uint32_t op);
+/* One word of a form whose generated body models no prefix, while one is pending: the rules a PSP
+ * was recorded with (PSP-VFPU-PREFIX-002) live in sr_vfpu_interp alone. */
+static inline int sr_vfpu_prefixed(CpuState *s, uint32_t op) { return sr_vfpu_interp(s, op); }
 
 /* Unverified VFPU forms in the run log (#1877; patterns generated into hle_evidence.h from
  * docs/HLE_COVERAGE.md). sr_vfpu_note_unverified is the interpreter floor's once-per-pattern
@@ -3196,6 +3327,10 @@ int      sched_thread_set_gp(uint32_t uid, uint32_t gp);
 int      sched_module_range_busy(uint32_t start, uint32_t end, uint32_t ignored_uid);
 typedef void (*SrSchedThreadExitHook)(uint32_t uid);
 void     sched_set_thread_exit_hook(SrSchedThreadExitHook hook);
+/* Called when a timed object wait expires, with the object's uid, before any thread runs: a
+ * thread queued behind the expired one may be served now. It readies threads, never switches. */
+typedef void (*SrSchedWaitExpiredHook)(uint32_t object);
+void     sched_set_wait_expired_hook(SrSchedWaitExpiredHook hook);
 /* Watchdog thread-dump detail: hle.c names the kernel object an object wait is on (returns
  * 0 when no object has the uid) and the NID of an import; sr_syscall reports each import's
  * return on the current thread. */
@@ -3215,11 +3350,19 @@ void     sched_set_ge_timing_hooks(SrSchedGeNextDeadline next_deadline, SrSchedG
  * called. */
 void     sched_set_ge_waiting_hook(SrSchedGeServiceDue deliver_waiting);
 /* VTimer handlers (hle.c): the earliest guest-time deadline of a running VTimer with a
- * handler (UINT64_MAX when none), and the interrupt-service step that runs the most overdue
- * handler once.  With no hooks registered the scheduler behaves as before. */
+ * handler (UINT64_MAX when none), the list of the handlers due now (at most `max`; returns how
+ * many it wrote), and the interrupt-service step that runs one due handler once: the timer `uid`,
+ * or the most overdue one for uid 0.  With no hooks registered the scheduler behaves as before. */
+#define SR_SCHED_VTIMER_DUE_MAX 64u
+typedef struct {
+    uint64_t deadline;
+    uint32_t uid;
+} SrSchedVtimerDue;
 typedef uint64_t (*SrSchedVtimerNextDeadline)(void);
-typedef void (*SrSchedVtimerServiceOne)(void);
+typedef unsigned (*SrSchedVtimerListDue)(SrSchedVtimerDue *out, unsigned max);
+typedef void (*SrSchedVtimerServiceOne)(uint32_t uid);
 void     sched_set_vtimer_hooks(SrSchedVtimerNextDeadline next_deadline,
+                                SrSchedVtimerListDue list_due,
                                 SrSchedVtimerServiceOne service_one);
 /* hle.c's user-partition overlap test: sched.c refuses a thread stack range it reports. */
 typedef int (*SrSchedStackRangeRefusal)(uint32_t base, uint32_t end);
@@ -3266,6 +3409,9 @@ int      sr_thread_has_pending_callbacks(uint32_t thread_uid);
 int      sr_thread_dispatch_callbacks(void);
 int      sr_vblank_dispatch_registered(void);
 void     sr_vblank_tick(void);
+/* Asked inside sr_vblank_tick: whether another VBLANK of the same catch-up follows before any
+ * guest thread runs (#5637). */
+int      sched_vblank_more_owed(void);
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
 /* Exact software scanout observation within the current VBLANK service batch. */
 int      sched_scanout_batch_clean(void);
@@ -3281,6 +3427,7 @@ uint32_t sr_ctrl_live_buttons(void);
 uint32_t sr_audio_vbl(void);
 void     sr_audio_dump_stats(void);
 void     sr_audio_dump_finish(void);
+void     sr_audio_cleanup(void);                   /* close the host device even on an immediate exit */
 int      sched_guest_thread_running(void);
 void     sched_request_guest_reset(void);
 void     sched_exit_current(int32_t status);        /* non-delete exit; normalize signed-negative status */
@@ -3294,6 +3441,7 @@ int      sched_interrupts_enabled(void);
 uint32_t sched_suspend_dispatch(void);              /* sceKernelSuspendDispatchThread */
 uint32_t sched_resume_dispatch(uint32_t state);     /* sceKernelResumeDispatchThread */
 int      sched_dispatch_enabled(void);
+int      sched_current_suspended_dispatch(void);    /* 1 when dispatch is off and the running thread turned it off */
 /* State-only query: interrupts enabled AND dispatch enabled. Carries no policy --
  * each blocking handler asks it at its own point, after its own validation. See the
  * definition in sched.c for why a universal pre-handler gate is ruled out. */
@@ -3325,16 +3473,19 @@ void     sched_block_on(uint32_t obj);              /* block current thread unti
  * the scheduler until it is done, so the other threads run meanwhile. usable is true only in a
  * paced run, on a guest thread that may wait; otherwise the caller makes its call itself. run
  * must not touch guest state. The submitter finishes a done item; if its thread ends first the
- * item is abandoned, and drop (may be NULL) releases ctx once the call has returned. */
+ * item is abandoned, and drop (may be NULL) releases ctx once the call has returned or
+ * been cancelled at shutdown. A cancelled item has no result and may only be abandoned. */
 typedef struct SrHostWork SrHostWork;
 typedef void (*SrHostWorkFn)(void *ctx);
 int      sched_host_work_usable(void);
+void     sched_host_work_stop(void);                /* join after the current call and cancel queued calls; on the worker: only cancel */
 SrHostWork *sched_host_work_submit(SrHostWorkFn run, SrHostWorkFn drop, void *ctx);   /* NULL: make the call yourself */
 int      sched_host_work_done(SrHostWork *work);
 uint64_t sched_host_work_finish(SrHostWork *work);    /* after done: releases the item, not ctx; the host ns run took */
 void     sched_host_work_abandon(SrHostWork *work);   /* the waiting thread ended */
 void     sched_wait_vblank_start(void);             /* sceDisplayWaitVblankStart: always block to the next vblank start edge */
 int      sched_wait_vblank(void);                   /* sceDisplayWaitVblank: 1 if already inside the vblank interval (no block), else blocks and returns 0 */
+int      sched_wait_vblank_periods(uint32_t periods, int callbacks); /* sceDisplayWaitVblankStartMulti[CB]: `periods` after the thread's last vblank wait, at least one; -1 without a current thread */
 int      sched_wait_vblank_cb(int wait_start);       /* callback-aware display wait; wait_start selects WaitVblankStart semantics */
 int      sched_block_on_timeout(uint32_t obj, uint32_t usec);  /* returns 1 if timed out */
 void     sched_wake(uint32_t obj);                  /* ready all threads blocked on obj */
@@ -3372,10 +3523,15 @@ int      sched_wait_notify(SrWaitHandle handle); /* notification, not an object 
 int      sched_wait_complete(SrWaitHandle handle, uint32_t result); /* exact invocation, including callback parents */
 SrWaitHandle sched_wait_begin_join(uint32_t target, uint64_t deadline, int callback_enabled);
 int      sched_wait_take_result(SrWaitHandle handle, uint32_t *result);
+uint32_t sched_wait_time_left(SrWaitHandle handle); /* at the end of the last block */
+int      sched_thread_waits_cb_join(uint32_t uid);
 int      sched_wait_finish(SrWaitHandle handle); /* returns notifications; caller owns preemption */
 void     sched_wait_cancel_object(uint32_t object, uint32_t result);
 void     sched_set_current_wait_kind(int kind); /* latch Refer waitType before blocking */
 int      sched_is_intr_context(void);               /* 1 if running in interrupt context, 0 otherwise */
+typedef struct { int cur, servicing; } SrSchedHandlerFrame;
+SrSchedHandlerFrame sched_interrupt_handler_enter(void); /* run a guest handler as an interrupt episode... */
+void     sched_interrupt_handler_leave(SrSchedHandlerFrame frame); /* ...and back; the caller owns preemption */
 int      sched_servicing_interrupts(void);          /* 1 inside an interrupt episode (handlers run with the CPU's interrupts off on a PSP) */
 void     sr_hle_release_thread_resources(uint32_t thread_uid); /* release HLE resources on thread teardown */
 /* Wait-object ids shared between hle.c (wait side) and sched.c (thread-dump side). */
@@ -3423,6 +3579,9 @@ static inline int sr_vcount_window_crossed(uint32_t vcount, uint32_t period,
 }
 void     sched_set_current_cb_wait(int cb_wait);    /* mark running thread as callback-waiting */
 void     sched_wake_callbacks(uint32_t thread_uid); /* wake thread waiting in CB-wait */
+void     sched_current_callback_enter(void);         /* the running thread starts a callback body */
+void     sched_current_callback_leave(void);         /* ... and returned from it */
+int      sched_current_in_callback(void);            /* 1 while the running thread is inside one */
 uint32_t sched_thread_sleep(void);                  /* sceKernelSleepThread (wakeup-count); 0 or a release result */
 uint32_t sched_thread_sleep_cb(void);               /* sceKernelSleepThreadCB (wakeup-count); 0 or a release result */
 uint32_t sched_thread_wakeup(uint32_t uid);         /* sceKernelWakeupThread (banks if not asleep) */

@@ -47,11 +47,15 @@ API_TOKEN_PATTERN = re.compile(
 # did exactly that and failed this gate for it, with BEGIN and END on one prose
 # line and no bytes between them. Requiring a real base64 body after the header
 # keeps actual keys caught, since PEM, OpenSSH and encrypted forms all carry one.
+# A key with a PEM header line (Proc-Type, DEK-Info) before its body is not found here, because
+# that line is not base64; the Betterleaks scans find it. Only one part matches the blank lines
+# before a body: when a group of their own did too, a header followed by many of them took the
+# square of their number, hours for 1 MiB (#6004).
 PEM_KEY_MATERIAL = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----"
-    r"(?:[^\S\n]*\n)+"          # end of the header line, then any blank lines
-    r"(?:[A-Za-z0-9+/=\s]*?)"   # optional PEM headers (Proc-Type, DEK-Info, ...)
-    r"[A-Za-z0-9+/]{40,}",      # at least one full-width base64 body line
+    r"[^\S\n]*\n"               # end of the header line
+    r"[A-Za-z0-9+/=\s]*?"       # blank lines and shorter base64 lines
+    r"[A-Za-z0-9+/]{40}",       # one full-width base64 body line
 )
 
 # Sensitive local path patterns (fragmented to prevent self-match). A drive path's

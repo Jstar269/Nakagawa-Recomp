@@ -24,14 +24,14 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
-| `hardware-measured` | 64 | 77 |
-| `ppsspp-derived` | 247 | 88 |
+| `hardware-measured` | 64 | 75 |
+| `ppsspp-derived` | 246 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 496 | 187 |
-| `unverified` | 20 | 22 |
-| total | 827 | 374 |
+| `synthetic` | 500 | 193 |
+| `unverified` | 17 | 22 |
+| total | 827 | 378 |
 
-The VFPU census also lists 301 forms the runtime refuses at the
+The VFPU census also lists 298 forms the runtime refuses at the
 issue #326 boundary (`unsupported-encoding` and `supported-opcode-form-unmodeled`). No path executes
 them, so they carry no class; `python tools/vfpu_coverage_report.py --format json` lists them as
 the rows with those dispositions.
@@ -64,20 +64,18 @@ the rows with those dispositions.
   function, another NID of the same handler, an unused variable, a recipe that only echoes and a
   comment earn nothing. The ledger does not judge what an assertion compares, does not follow a NID
   through a coroutine or a callback, and does not prove that the recipe runs the binary it builds.
-- Measured VFPU oracle rows that no census form cites yet: `PSP-VFPU-CONSTANTS-001`, `PSP-VFPU-MFVMTV-001`, `PSP-VFPU-ROUNDSEP-001`, `PSP-VFPU-UNMODELED-001`. Their forms keep the class
+- Measured VFPU oracle rows that no census form cites yet: `PSP-VFPU-CONSTANTS-001`, `PSP-VFPU-MFVMTV-001`, `PSP-VFPU-PREFIX-002`, `PSP-VFPU-ROUNDSEP-001`, `PSP-VFPU-UNMODELED-001`. Their forms keep the class
   their census row gives until the census links them.
 
 At run time `sr_syscall` logs one line the first time each `unverified` NID with a handler is
 called: `HLE: unverified: <name> (NID 0x<nid>) has no recorded evidence (docs/HLE_COVERAGE.md)`.
 Controlled refusals already log their own line once.
 
-The SAS reverb controls (`__sceSasRevType`, `__sceSasRevParam`, `__sceSasRevEVOL` and
-`__sceSasRevVON`) store settings. Stereo output still plays only the dry mix and ignores
-the dry and wet switches; four-channel output gives the game its effect sends without
-reverb. The first request in either mode with an active effect type, wet output on and a
-positive wet volume on either side logs `SAS_REVERB_UNMODELED` once per process. The
-synthetic warning test exercises `RevType`, `RevEVOL` and `RevVON` in both output modes.
-The mixer does not model reverb
+The SAS reverb (`__sceSasRevType`, `__sceSasRevParam`, `__sceSasRevEVOL` and `__sceSasRevVON`) is played
+in stereo output, for all nine types. `test_sas_reverb_cells` compares 36 measured cells sample for sample and 13 more
+by their first and last frame. In four-channel output the game gets its effect sends as they are, because what a PSP
+does there is not measured. The first request there with an active effect type, wet output on and a positive wet volume
+on either side logs `SAS_REVERB_UNMODELED` once per process
 ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 VFPU forms are reported by word pattern, because a census form is not a word range. For each
@@ -150,7 +148,7 @@ a title that translates none has generated code unchanged.
 | `0x0db149f4` | `sceMp3NotifyAddStreamData` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0x0ddcd2c9` | `sceKernelTryLockMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x0e20f177` | `sceDisplaySetMode` | display | `synthetic` | HLE selftest dispatch |
-| `0x0e2a73ab` | `sceAtracSetData` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0x0e2a73ab` | `sceAtracSetData` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp; unlinked hardware note |
 | `0x0e3c2e9d` | `sceMpegAvcDecode` | mpeg | `ppsspp-derived` | handler comment names PPSSPP; sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x0ed48fe2` | `sceKernelDeleteNotifyCallback` | kernel_thread | `unverified` | no recorded evidence |
 | `0x0f6c18d7` | `sceMpegAvcDecodeDetail` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
@@ -163,7 +161,7 @@ a title that translates none has generated code unchanged.
 | `0x1117c65f` | `sceIoRmdir` | io | `synthetic` | HLE selftest dispatch |
 | `0x1181e963` | `sceKernelDelaySysClockThreadCB` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x12748eb9` | `sceNetResolverWaitAsync` | network | `synthetic` | HLE selftest dispatch |
-| `0x132f1eca` | `sceAtracReinit` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0x132f1eca` | `sceAtracReinit` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp; unlinked hardware note |
 | `0x13407f13` | `sceMpegRingbufferDestruct` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x136caf51` | `sceAudioOutputBlocking` | audio | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
 | `0x13a5abef` | `sceKernelPrintf` | kernel_utils | `synthetic` | HLE selftest dispatch |
@@ -229,7 +227,7 @@ a title that translates none has generated code unchanged.
 | `0x26d7a24a` | `sceRtcTickAddHours` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x278c0df5` | `sceKernelWaitThreadEnd` | kernel_thread | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
 | `0x27c4594c` | `sceRtcGetTime_t` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0x27cc57f0` | `sceKernelLibcTime` | kernel_time | `synthetic` | HLE selftest dispatch |
+| `0x27cc57f0` | `sceKernelLibcTime` | kernel_time | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x27e22ec2` | `sceKernelResumeDispatchThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x27eb27b8` | `sceIoLseek` | io | `hardware-measured` | PSP oracle PSP-IO-001 |
 | `0x27f6e642` | `sceFontGetNumFontList` | font | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -296,7 +294,7 @@ a title that translates none has generated code unchanged.
 | `0x369ed59d` | `sceKernelGetSystemTimeLow` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0x36aa6e91` | `sceImposeSetLanguageMode` | utility | `synthetic` | HLE selftest dispatch |
 | `0x36cdfade` | `sceDisplayWaitVblank` | display | `synthetic` | conformance cells and HLE selftest dispatch |
-| `0x36faabfb` | `sceAtracGetNextSample` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0x36faabfb` | `sceAtracGetNextSample` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp; unlinked hardware note |
 | `0x37295ed8` | `sceMpegRingbufferConstruct` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x37431849` | `sceKernelTryLockLwMutex_600` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0x37fb5c42` | `sceKernelGetGPI` | kernel_utils | `synthetic` | HLE selftest dispatch |
@@ -359,7 +357,7 @@ a title that translates none has generated code unchanged.
 | `0x492b5e4b` | `sceMpegBaseCscInit` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_csc` |
 | `0x4a719fb2` | `sceKernelFreeTlspl` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0x4a9e5e29` | `sceUmdWaitDriveStatCB` | umd | `synthetic` | conformance cells and HLE selftest dispatch |
-| `0x4aa9ead6` | `__sceSasSetVoiceATRAC3` | audio | `unverified` | no recorded evidence |
+| `0x4aa9ead6` | `__sceSasSetVoiceATRAC3` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x4ac57943` | `sceKernelRegisterExitCallback` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0x4aecd179` | `sceUtilityGamedataInstallUpdate` | utility | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
 | `0x4b1b5e82` | `sceRtcCheckValid` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -401,7 +399,7 @@ a title that translates none has generated code unchanged.
 | `0x57cf62dd` | `sceKernelGetThreadmanIdType` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x57fcb733` | `sceFontOpenUserFile` | font | `synthetic` | HLE selftest dispatch |
 | `0x585f1c09` | `sceKernelUtilsSha1BlockResult` | kernel_utils | `synthetic` | HLE selftest dispatch |
-| `0x58b1f937` | `sceKernelPollSema` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x58b1f937` | `sceKernelPollSema` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP; unlinked hardware note |
 | `0x58b83577` | `scePsmfPlayerSetPsmfCB` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x591a4aa2` | `sceMpegUnRegistStream` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x5963991b` | `sceNetApctlDelHandler` | network | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
@@ -452,12 +450,12 @@ a title that translates none has generated code unchanged.
 | `0x68651cbc` | `sceMp4Init` | mpeg | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x687660fa` | `sceCtrlGetIdleCancelThreshold` | input | `synthetic` | HLE selftest dispatch |
 | `0x68963324` | `sceIoLseek32` | io | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0x68a46b95` | `__sceSasGetEndFlag` | audio | `synthetic` | HLE selftest dispatch |
+| `0x68a46b95` | `__sceSasGetEndFlag` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x68ab0f86` | `sceHttpsInitWithPath` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x68da9e36` | `sceKernelDelayThreadCB` | kernel_thread | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
 | `0x6a2774f3` | `sceCtrlSetSamplingCycle` | input | `synthetic` | HLE selftest dispatch |
 | `0x6a638d83` | `sceIoRead` | io | `hardware-measured` | PSP oracle PSP-IO-001 |
-| `0x6a8c3cd5` | `sceAtracDecodeData` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0x6a8c3cd5` | `sceAtracDecodeData` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp; unlinked hardware note |
 | `0x6ad345d7` | `sceKernelSetGPO` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x6af9b50a` | `sceUmdCancelWaitDriveStat` | umd | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x6b30100f` | `sceKernelUnlockMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -472,7 +470,7 @@ a title that translates none has generated code unchanged.
 | `0x71040d5c` | `_sceKernelTryLockLwMutex` | kernel_sync | `unverified` | no recorded evidence; unlinked hardware note |
 | `0x71b19e77` | `sceIoLseekAsync` | io | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x71bc9871` | `sceKernelChangeThreadPriority` | kernel_thread | `synthetic` | HLE selftest dispatch |
-| `0x71ec4271` | `sceKernelLibcGettimeofday` | kernel_time | `synthetic` | HLE selftest dispatch |
+| `0x71ec4271` | `sceKernelLibcGettimeofday` | kernel_time | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x721067f3` | `sceKernelReferTlsplStatus` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0x72189c48` | `sceImposeSetUMDPopup` | utility | `synthetic` | HLE selftest dispatch |
 | `0x730ed8bc` | `sceKernelReferCallbackStatus` | kernel_thread | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_refer_run_and_callback_status_check_their_span` |
@@ -483,20 +481,20 @@ a title that translates none has generated code unchanged.
 | `0x745a7b7a` | `sceVideocodecSetMemory` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_context_words` |
 | `0x74829b76` | `sceKernelReceiveMsgPipe` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x748cbed9` | `sceKernelQueryModuleInfo` | kernel_module | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0x7497ea85` | `__sceSasConcatenateATRAC3` | audio | `unverified` | no recorded evidence |
-| `0x74ae582a` | `__sceSasGetEnvelopeHeight` | audio | `synthetic` | HLE selftest dispatch |
+| `0x7497ea85` | `__sceSasConcatenateATRAC3` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x74ae582a` | `__sceSasGetEnvelopeHeight` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x74b21701` | `sceFontPixelToPointH` | font | `synthetic` | HLE selftest dispatch |
 | `0x75156e8f` | `sceKernelResumeThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x7591c7db` | `sceKernelSetCompiledSdkVersion` | kernel_memory | `synthetic` | registry evidence `tools/test_sdkver_c.py` |
 | `0x75ecd386` | `sceNetAdhocctlGetState` | network | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x769bebb6` | `sceMpegRingbufferQueryPackNum` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x76d1363b` | `sceHttpSaveSystemCookie` | network | `ppsspp-derived` | registry notes name PPSSPP |
-| `0x76f01aca` | `__sceSasSetKeyOn` | audio | `synthetic` | HLE selftest dispatch |
+| `0x76f01aca` | `__sceSasSetKeyOn` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x773dd3a3` | `sceDisplayGetCurrentHcount` | display | `ppsspp-derived` | handler comment names PPSSPP |
 | `0x779103a0` | `sceIoRename` | io | `synthetic` | HLE selftest dispatch |
 | `0x779242a2` | `sceRtcConvertLocalTimeToUTC` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x77ed8b3a` | `sceDisplayWaitVblankStartMultiCB` | display | `synthetic` | HLE selftest dispatch; PSP-measured cells only: `sceDisplayWaitVblankStartMultiCB(1u)` argument 1 from a user thread (PSP-KERNEL-MISC-001 `display-basic`) |
-| `0x780f88d1` | `sceAtracGetAtracID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0x780f88d1` | `sceAtracGetAtracID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp; unlinked hardware note |
 | `0x7853182d` | `sceUtilityGameSharingUpdate` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x787d04d5` | `__sceSasSetPause` | audio | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x7893f79a` | `sceKernelSetCompiledSdkVersion507` | kernel_memory | `synthetic` | HLE selftest dispatch |
@@ -511,7 +509,7 @@ a title that translates none has generated code unchanged.
 | `0x7c0dc2a0` | `sceKernelCreateMsgPipe` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP |
 | `0x7c41f2c2` | `sceKernelSendMsgPipeCB` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0x7cff8cf3` | `_sceKernelLockLwMutex` | kernel_sync | `unverified` | no recorded evidence; unlinked hardware note |
-| `0x7db31251` | `sceAtracAddStreamData` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0x7db31251` | `sceAtracAddStreamData` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp; unlinked hardware note |
 | `0x7de6711b` | `sceRtcFormatRFC2822LocalTime` | rtc | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x7e65b999` | `sceKernelCancelAlarm` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-TIMER-ORDER-001 |
 | `0x7e69eda4` | `sceHprmIsHeadphoneExist` | input | `hardware-measured` | PSP oracle PSP-HLE-HPRM-001 |
@@ -533,10 +531,10 @@ a title that translates none has generated code unchanged.
 | `0x83bf7afd` | `sceAtracSetSecondBuffer` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x83e85ea0` | `sceAtracGetSecondBufferInfo` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x840259f1` | `sceKernelUtilsSha1Digest` | kernel_utils | `synthetic` | HLE selftest dispatch |
-| `0x840e8133` | `sceKernelWaitThreadEndCB` | kernel_thread | `synthetic` | conformance cells and HLE selftest dispatch |
+| `0x840e8133` | `sceKernelWaitThreadEndCB` | kernel_thread | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
 | `0x843fbf43` | `scePowerSetCpuClockFrequency` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x86255ada` | `sceKernelDeleteMbx` | kernel_sync | `hardware-measured` | PSP oracle PSP-KERNEL-001 |
-| `0x868120b5` | `sceAtracSetLoopNum` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0x868120b5` | `sceAtracSetLoopNum` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp; unlinked hardware note |
 | `0x87440f5e` | `scePowerIsPowerOnline` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x874624d6` | `sceMpegFinish` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x87533940` | `sceUmdReplaceProhibit` | umd | `synthetic` | HLE selftest dispatch |
@@ -568,7 +566,7 @@ a title that translates none has generated code unchanged.
 | `0x8eefd953` | `sceHttpCreateConnection` | network | `synthetic` | HLE selftest dispatch |
 | `0x8ef08fce` | `sceUmdWaitDriveStat` | umd | `synthetic` | conformance cells and HLE selftest dispatch |
 | `0x8efb3fa2` | `scePowerGetBatteryLifeTime` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0x8f2df740` | `sceKernelStopUnloadSelfModuleWithStatus` | kernel_module | `synthetic` | HLE selftest dispatch |
+| `0x8f2df740` | `sceKernelStopUnloadSelfModuleWithStatus` | kernel_module | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x8f450998` | `sceMp3GetSamplingRate` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision; registry notes name PPSSPP |
 | `0x8f58bedf` | `sceNetAdhocMatchingCancelTargetWithOpt` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x8ffdf9a2` | `sceKernelCancelSema` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP; unlinked hardware note |
@@ -576,7 +574,7 @@ a title that translates none has generated code unchanged.
 | `0x912354a7` | `sceKernelRotateThreadReadyQueue` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x91929a21` | `sceMpegBaseCscAvc` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_csc` |
 | `0x91de343c` | `sceKernelSetCompiledSdkVersion500_505` | kernel_memory | `synthetic` | registry evidence `tools/test_sdkver_c.py` |
-| `0x91e4f6a7` | `sceKernelLibcClock` | kernel_time | `synthetic` | HLE selftest dispatch |
+| `0x91e4f6a7` | `sceKernelLibcClock` | kernel_time | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x91e70e35` | `sceUtilityNetconfUpdate` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x920f104a` | `sceKernelIcacheInvalidateAll` | cache_dma | `synthetic` | HLE selftest dispatch |
 | `0x92e41280` | `sceRegOpenRegistry` | system | `synthetic` | HLE selftest dispatch |
@@ -591,7 +589,7 @@ a title that translates none has generated code unchanged.
 | `0x957ecbe2` | `sceSslInit` | network | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x95a84ee5` | `scePsmfPlayerStart` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x95fc253b` | `sceUtilityMsgDialogUpdate` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0x95fd0c2d` | `sceAudioChangeChannelConfig` | audio | `ppsspp-derived` | handler comment names PPSSPP |
+| `0x95fd0c2d` | `sceAudioChangeChannelConfig` | audio | `synthetic` | HLE selftest dispatch |
 | `0x977de386` | `sceKernelLoadModule` | kernel_module | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x9790b33c` | `sceUtilitySavedataShutdownStart` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x980f4895` | `sceFontGetCharGlyphImage` | font | `synthetic` | HLE selftest dispatch |
@@ -600,7 +598,7 @@ a title that translates none has generated code unchanged.
 | `0x9944f31f` | `sceKernelSuspendThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x99560abe` | `sceNetAdhocctlGetAddrByName` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x9988172d` | `sceHttpSetSendTimeOut` | network | `synthetic` | HLE selftest dispatch |
-| `0x99944089` | `__sceSasSetVoice` | audio | `synthetic` | HLE selftest dispatch |
+| `0x99944089` | `__sceSasSetVoice` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x9a1c91d7` | `sceUtilityMsgDialogGetStatus` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x9ac2eeac` | `sceNetAdhocPtpFlush` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x9ace131e` | `sceKernelSleepThread` | kernel_thread | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
@@ -627,7 +625,7 @@ a title that translates none has generated code unchanged.
 | `0xa089eca4` | `sceKernelMemset` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0xa0b5a7c2` | `sceIoReadAsync` | io | `synthetic` | HLE selftest dispatch |
 | `0xa0b8ca55` | `scePsmfPlayerUpdate` | mpeg | `synthetic` | HLE selftest dispatch |
-| `0xa0cf2fa4` | `__sceSasSetKeyOff` | audio | `synthetic` | HLE selftest dispatch |
+| `0xa0cf2fa4` | `__sceSasSetKeyOff` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa11c7026` | `sceMpegAvcDecodeMode` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0xa12a0514` | `sceIoSetAsyncCallback` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
 | `0xa1336091` | `sceNpDrmSetLicenseeKey` | npdrm | `ppsspp-derived` | registry notes name PPSSPP |
@@ -637,7 +635,7 @@ a title that translates none has generated code unchanged.
 | `0xa291f107` | `sceKernelMaxFreeMemSize` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa2bba8be` | `sceAtracGetSoundSample` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xa2f0564e` | `sceVideocodecStop` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_teardown` |
-| `0xa3589d81` | `__sceSasCore` | audio | `synthetic` | HLE selftest dispatch |
+| `0xa3589d81` | `__sceSasCore` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa3d81169` | `scePsmfPlayerChangePlayMode` | mpeg | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xa423a21b` | `sceNetAdhocDiscoverRequestSuspend` | network | `synthetic` | HLE selftest dispatch |
 | `0xa4fc06a4` | `sceGeSetCallback` | ge | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -667,7 +665,7 @@ a title that translates none has generated code unchanged.
 | `0xabed3790` | `sceNetAdhocPdpSend` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0xace946e8` | `sceIoGetstat` | io | `ppsspp-derived` | handler comment names PPSSPP |
 | `0xad6844c6` | `sceNetThreadAbort` | network | `synthetic` | HLE selftest dispatch |
-| `0xad84d37f` | `__sceSasSetPitch` | audio | `ppsspp-derived` | handler comment names PPSSPP |
+| `0xad84d37f` | `__sceSasSetPitch` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xae6d2027` | `sceMp3GetMPEGVersion` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0xae948fee` | `sceHttpDisableAuth` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xaee7404d` | `sceUmdRegisterUMDCallBack` | umd | `ppsspp-derived` | registry notes name PPSSPP |
@@ -699,7 +697,7 @@ a title that translates none has generated code unchanged.
 | `0xb6d61d02` | `sceKernelFreePartitionMemory` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xb736e9ff` | `sceKernelFreeVpl` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xb75d5b0a` | `sceNetInetInetAddr` | network | `synthetic` | HLE selftest dispatch |
-| `0xb7660a23` | `__sceSasSetNoise` | audio | `synthetic` | HLE selftest dispatch |
+| `0xb7660a23` | `__sceSasSetNoise` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xb77905ea` | `sceGeEdramSetAddrTranslation` | ge | `hardware-measured` | PSP oracle PSP-HLE-GE-EDRAM-001 |
 | `0xb7c18b77` | `sceKernelGetVTimerBaseWide` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0xb7d098c6` | `sceKernelCreateMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -758,7 +756,7 @@ a title that translates none has generated code unchanged.
 | `0xcab439df` | `printf` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0xcb05f8d6` | `sceIoGetAsyncStat` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
 | `0xcb2e439e` | `sceAudioSetChannelDataLen` | audio | `synthetic` | HLE selftest dispatch |
-| `0xcbcd4f79` | `__sceSasSetSimpleADSR` | audio | `synthetic` | HLE selftest dispatch |
+| `0xcbcd4f79` | `__sceSasSetSimpleADSR` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xcbe9f02a` | `sceUmdReplacePermit` | umd | `synthetic` | HLE selftest dispatch |
 | `0xcc393e48` | `sceNetGetMallocStat` | network | `unverified` | no recorded evidence |
 | `0xccbd167a` | `sceHttpDisableCache` | network | `ppsspp-derived` | registry notes name PPSSPP |
@@ -850,9 +848,9 @@ a title that translates none has generated code unchanged.
 | `0xe81caf8f` | `sceKernelCreateCallback` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0xe83742ba` | `sceUmdDeactivate` | umd | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP; unlinked hardware note |
 | `0xe8454c65` | `sceNetAdhocMatchingStart2` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
-| `0xe855bf76` | `__sceSasSetOutputmode` | audio | `synthetic` | HLE selftest dispatch |
+| `0xe855bf76` | `__sceSasSetOutputmode` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xe860e75e` | `sceKernelUtilsMt19937Init` | kernel_utils | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0xe88f759b` | `sceAtracGetInternalErrorInfo` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0xe88f759b` | `sceAtracGetInternalErrorInfo` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xe95a012b` | `sceIoIoctlAsync` | io | `synthetic` | HLE selftest dispatch |
 | `0xe9b3061e` | `sceKernelSendMbx` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0xe9d97901` | `sceAudioGetChannelRestLen` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -890,7 +888,7 @@ a title that translates none has generated code unchanged.
 | `0xf475845d` | `sceKernelStartThread` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xf5478233` | `sceMp3ReleaseMp3Handle` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceMp3 block: derived-translated from PPSSPP at a pinned revision; registry notes name PPSSPP |
 | `0xf5ce1134` | `sceUtilityHtmlViewerShutdownStart` | utility | `ppsspp-derived` | registry notes name PPSSPP |
-| `0xf6107f00` | `__sceSasUnsetATRAC3` | audio | `unverified` | no recorded evidence |
+| `0xf6107f00` | `__sceSasUnsetATRAC3` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xf6269b82` | `sceUtilityOskInitStart` | utility | `synthetic` | HLE selftest dispatch |
 | `0xf6414a71` | `sceKernelFreeFpl` | kernel_memory | `hardware-measured` | PSP oracle PSP-HLE-KERNEL-STATUS-001 |
 | `0xf64910f0` | `sceUtilityUnloadUsbModule` | utility | `synthetic` | HLE selftest dispatch |
@@ -970,39 +968,39 @@ a title that translates none has generated code unchanged.
 | `vfpu-12-48e10000-d585297d9fe8` | `0x12` | `0x48e10087` | - | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
 | `vfpu-12-48e10000-df9fd7f06492` | `0x12` | `0x48e1008e` | - | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
 | `vfpu-12-48e10000-f99a062f0b13` | `0x12` | `0x48e10080` | - | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-18-60000000-0cfa9a75d8be` | `0x18` | `0x60000088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-18-60000000-f0e692b53dcb` | `0x18` | `0x60000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-18-60008000-34d6ca7e595c` | `0x18` | `0x60008008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-18-60000000-1272a97cecef` | `0x18` | `0x60000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-18-60000000-cf692912a664` | `0x18` | `0x60000088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-18-60008000-b5c9b371eb65` | `0x18` | `0x60008088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-18-60800000-d34f72a61eb2` | `0x18` | `0x60800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-18-60800000-f58796aae9ea` | `0x18` | `0x60800080` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-18-60008000-e4512c11ddc0` | `0x18` | `0x60008008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-18-60800000-3f6167bfc8bf` | `0x18` | `0x60800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-18-60800000-57b74fbbc7df` | `0x18` | `0x60800080` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-18-60808000-15638c638103` | `0x18` | `0x60808008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-18-60808000-544f2bc0907b` | `0x18` | `0x60808088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-18-60808000-d8b16bd16650` | `0x18` | `0x60808008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-18-61000000-6c06a04da821` | `0x18` | `0x61000000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_pspautotests_vsbn` |
-| `vfpu-18-63800000-4bf35e2af6e6` | `0x18` | `0x63800088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-18-63800000-f37c025679d4` | `0x18` | `0x63800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-18-63808000-499be6aa48a0` | `0x18` | `0x63808008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-18-63808000-5dbbd521d19e` | `0x18` | `0x63808081` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-19-64000000-08b6957f3e98` | `0x19` | `0x64000088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-19-64000000-3f34375f3ca5` | `0x19` | `0x64000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-18-61000000-112ab5beebe9` | `0x18` | `0x61000000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_pspautotests_vsbn` |
+| `vfpu-18-63800000-308a9b8ebff9` | `0x18` | `0x63800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-18-63800000-c0dd12bec0c7` | `0x18` | `0x63800088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-18-63808000-b5f817ca0a43` | `0x18` | `0x63808081` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-18-63808000-c78033f2cc27` | `0x18` | `0x63808008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-19-64000000-7b6d951dcbfd` | `0x19` | `0x64000088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-19-64000000-f942aa64ba70` | `0x19` | `0x64000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
 | `vfpu-19-64008000-3e257e869ced` | `0x19` | `0x64008088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-19-64008000-67cfc07f3b90` | `0x19` | `0x64008008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-19-64800000-0da2a221599c` | `0x19` | `0x64800080` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
-| `vfpu-19-64800000-e312edbc6fb8` | `0x19` | `0x64800000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-19-64808000-6bda61775b9a` | `0x19` | `0x64808008` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-a, issue-40-group-b |
-| `vfpu-19-64808000-b67a1ab661ca` | `0x19` | `0x64808088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
-| `vfpu-19-65000000-7777348e5b92` | `0x19` | `0x65000088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-19-65000000-cfacbeef7841` | `0x19` | `0x65000000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-19-65008000-45ad8b99a713` | `0x19` | `0x65008088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-19-65008000-6ec5653d8a7f` | `0x19` | `0x65008008` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
-| `vfpu-19-66000000-16fd60090ea0` | `0x19` | `0x66000088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-19-66000000-1e6d66f9fff4` | `0x19` | `0x66000000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-19-66008000-0d636b33954a` | `0x19` | `0x66008008` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-a, issue-40-group-b |
-| `vfpu-19-66008000-438352e68b6e` | `0x19` | `0x66008088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
-| `vfpu-19-66808000-3fa57998d4ff` | `0x19` | `0x66808001` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
-| `vfpu-19-67010100-a5e808c8d281` | `0x19` | `0x6701018f` | 2 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_pspautotests_vdet` |
-| `vfpu-19-67038100-7233b2807171` | `0x19` | `0x6703810f` | 3 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_pspautotests_vdet` |
-| `vfpu-19-67058100-c940cc74b7f7` | `0x19` | `0x67058181` | 4 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_pspautotests_vdet` |
+| `vfpu-19-64008000-704a9310244b` | `0x19` | `0x64008008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-19-64800000-9fcb964702b1` | `0x19` | `0x64800000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-19-64800000-db9095b19516` | `0x19` | `0x64800080` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-19-64808000-030409a90a22` | `0x19` | `0x64808008` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-a, issue-40-group-b |
+| `vfpu-19-64808000-3e3f0b7a3baa` | `0x19` | `0x64808088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-19-65000000-0f8460f41db0` | `0x19` | `0x65000000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-19-65000000-5749ec887ca9` | `0x19` | `0x65000088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-19-65008000-7f5ec74211ba` | `0x19` | `0x65008088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-19-65008000-f0f5c5e78753` | `0x19` | `0x65008008` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
+| `vfpu-19-66000000-2e3f654abf0a` | `0x19` | `0x66000000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-19-66000000-8081e70d97a9` | `0x19` | `0x66000088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-19-66008000-655ab3a1e11e` | `0x19` | `0x66008008` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-a, issue-40-group-b |
+| `vfpu-19-66008000-be639dcafd0b` | `0x19` | `0x66008088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-19-66808000-e4b0d7767e4e` | `0x19` | `0x66808001` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
+| `vfpu-19-67010100-c1f8cdc88606` | `0x19` | `0x6701018f` | 2 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_pspautotests_vdet` |
+| `vfpu-19-67038100-2c3430329eb7` | `0x19` | `0x6703810f` | 3 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_pspautotests_vdet` |
+| `vfpu-19-67058100-a9499cc6255b` | `0x19` | `0x67058181` | 4 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_pspautotests_vdet` |
 | `vfpu-1b-6c000000-74fc41be7f4a` | `0x1b` | `0x6c000000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-1b-6c018100-0566dd17110c` | `0x1b` | `0x6c01810f` | 3 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
 | `vfpu-1b-6c018100-d625eb3b8732` | `0x1b` | `0x6c01818f` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-CCCMOV-001 |
@@ -1031,14 +1029,14 @@ a title that translates none has generated code unchanged.
 | `vfpu-1b-6e808000-60c44851743e` | `0x1b` | `0x6e808001` | 3 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
 | `vfpu-1b-6e808000-d5aff2b94fa6` | `0x1b` | `0x6e808090` | 4 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
 | `vfpu-1b-6e810100-2116777d0d40` | `0x1b` | `0x6e810190` | 2 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-1b-6f000000-c76c882fac89` | `0x1b` | `0x6f000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-CMP-001 |
-| `vfpu-1b-6f010100-ea8a350b708d` | `0x1b` | `0x6f01018f` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-1b-6f028000-9b185cb51eac` | `0x1b` | `0x6f028084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-1b-6f028000-cf13e937e2b1` | `0x1b` | `0x6f028004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-1b-6f800000-5d8abd9df115` | `0x1b` | `0x6f800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-CMP-001 |
-| `vfpu-1b-6f808000-17b86eaa660a` | `0x1b` | `0x6f808081` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-1b-6f810100-751ff06bc92c` | `0x1b` | `0x6f810181` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-1b-6f828000-e057fab353aa` | `0x1b` | `0x6f828004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-1b-6f000000-5d6068a6ea57` | `0x1b` | `0x6f000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-CMP-001 |
+| `vfpu-1b-6f010100-d375cdc4d2a7` | `0x1b` | `0x6f01018f` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-1b-6f028000-147c0670dd3d` | `0x1b` | `0x6f028084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-1b-6f028000-b85188bc3cbd` | `0x1b` | `0x6f028004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-1b-6f800000-20a2c3af95a3` | `0x1b` | `0x6f800000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-CMP-001 |
+| `vfpu-1b-6f808000-4ea9e66c5736` | `0x1b` | `0x6f808081` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-1b-6f810100-19d61029549c` | `0x1b` | `0x6f810181` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-1b-6f828000-31e09f41b65b` | `0x1b` | `0x6f828004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-32-c8000000-4ed11a01c431` | `0x32` | `0xc8000000` | - | `aot-direct` | `unverified` | no recorded evidence |
 | `vfpu-32-c8018100-b06fdc4468bf` | `0x32` | `0xc801810f` | - | `aot-direct` | `unverified` | no recorded evidence |
 | `vfpu-32-c8050100-7190ae39c3e3` | `0x32` | `0xc805010f` | - | `aot-direct` | `unverified` | no recorded evidence |
@@ -1055,110 +1053,106 @@ a title that translates none has generated code unchanged.
 | `vfpu-34-d0000000-94b906e3c033` | `0x34` | `0xd0000084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
 | `vfpu-34-d0008000-4d607a362c28` | `0x34` | `0xd0008084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
 | `vfpu-34-d0008000-62bb79c43fa8` | `0x34` | `0xd0008004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0010000-b971a5528982` | `0x34` | `0xd0010084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0010000-d86d0cd5b2fc` | `0x34` | `0xd0010000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0018000-3f3edf2482ce` | `0x34` | `0xd0018004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0018000-c4ecd4ba8f0b` | `0x34` | `0xd0018084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0020000-4821ecf1e2d6` | `0x34` | `0xd0020084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0020000-ab0ff5b761bb` | `0x34` | `0xd0020000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0028000-256d0e3657e8` | `0x34` | `0xd0028084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0028000-d21363515da0` | `0x34` | `0xd0028004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0030000-a7ca06293e38` | `0x34` | `0xd0030000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0030000-fbe568a7e3d7` | `0x34` | `0xd0030084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0038000-7fe09cd8240e` | `0x34` | `0xd0038084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0038000-8f018b9a6422` | `0x34` | `0xd0038004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0010000-81684c481dee` | `0x34` | `0xd0010000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-34-d0010000-f018739846a5` | `0x34` | `0xd0010084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-34-d0018000-a28c4792d2a1` | `0x34` | `0xd0018004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0018000-eb54f376a2ca` | `0x34` | `0xd0018084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-34-d0020000-5b53e6c6dad2` | `0x34` | `0xd0020000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-34-d0020000-ae57e3194300` | `0x34` | `0xd0020084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-34-d0028000-9bf2bd7d145f` | `0x34` | `0xd0028084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-34-d0028000-ca8151f4104e` | `0x34` | `0xd0028004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0030000-8ed97eb4d45f` | `0x34` | `0xd0030000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-34-d0030000-bdc57acee857` | `0x34` | `0xd0030084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
+| `vfpu-34-d0038000-003d649e6e16` | `0x34` | `0xd0038004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0038000-a2824592e9a3` | `0x34` | `0xd0038084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
 | `vfpu-34-d0040000-0be3552d4b88` | `0x34` | `0xd0040000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d0040000-0ea342f0dc67` | `0x34` | `0xd0040084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d0048000-23260f835bca` | `0x34` | `0xd0048004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d0048000-67a101b3b656` | `0x34` | `0xd0048084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0050000-8e54d9835911` | `0x34` | `0xd0050000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0050000-af00e1d2232f` | `0x34` | `0xd0050084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0058000-6f7a7995a5b8` | `0x34` | `0xd0058004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0058000-8a0e31df1185` | `0x34` | `0xd0058084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0060000-632ff28fb776` | `0x34` | `0xd0060084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0060000-db745a74ba51` | `0x34` | `0xd0060000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0068000-5791705e7685` | `0x34` | `0xd0068004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0068000-c82dcb4f7a31` | `0x34` | `0xd0068084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-BASICARITH-001 |
-| `vfpu-34-d0100000-57f920b3947f` | `0x34` | `0xd0100084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
-| `vfpu-34-d0100000-6868bfad7d0b` | `0x34` | `0xd0100000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
-| `vfpu-34-d0108000-7156d63bfade` | `0x34` | `0xd0108080` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
-| `vfpu-34-d0108000-f1df803fef4f` | `0x34` | `0xd0108004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
-| `vfpu-34-d0110000-0e53b2895c73` | `0x34` | `0xd0110000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
-| `vfpu-34-d0110000-3cfb3f4c8c4a` | `0x34` | `0xd0110084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
-| `vfpu-34-d0118000-440600abcaa9` | `0x34` | `0xd0118004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
-| `vfpu-34-d0118000-faaea0c2a3dc` | `0x34` | `0xd0118084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
-| `vfpu-34-d0120000-c200b26cfabd` | `0x34` | `0xd0120000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
-| `vfpu-34-d0120000-ccac51ef155a` | `0x34` | `0xd0120084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
-| `vfpu-34-d0128000-4da601adaceb` | `0x34` | `0xd0128084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
-| `vfpu-34-d0128000-f9bf9a91cdf7` | `0x34` | `0xd0128004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
-| `vfpu-34-d0130000-a31b9b725c6b` | `0x34` | `0xd0130000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
-| `vfpu-34-d0130000-f2fc81e4cf44` | `0x34` | `0xd0130084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
-| `vfpu-34-d0138000-dfec13a0f62b` | `0x34` | `0xd0138004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
-| `vfpu-34-d0138000-f2de0975f8a9` | `0x34` | `0xd0138084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
-| `vfpu-34-d0140000-9b21beaabdb2` | `0x34` | `0xd0140000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
-| `vfpu-34-d0140000-ec2f36e12d09` | `0x34` | `0xd0140084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
-| `vfpu-34-d0148000-19b26cfbfa5e` | `0x34` | `0xd0148004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
-| `vfpu-34-d0148000-e73bf7873b90` | `0x34` | `0xd0148084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
-| `vfpu-34-d0150000-641d19d807e5` | `0x34` | `0xd0150084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
-| `vfpu-34-d0150000-72b9c73cbf41` | `0x34` | `0xd0150000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
-| `vfpu-34-d0158000-0163ae09fbce` | `0x34` | `0xd0158004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
-| `vfpu-34-d0158000-0dae02a3c86e` | `0x34` | `0xd0158084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
-| `vfpu-34-d0160000-02627384716d` | `0x34` | `0xd0160084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
-| `vfpu-34-d0160000-e2b4eb7f4a35` | `0x34` | `0xd0160000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
-| `vfpu-34-d0168000-2742d32096ae` | `0x34` | `0xd0168004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
-| `vfpu-34-d0168000-54c7c9ad558d` | `0x34` | `0xd0168084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
-| `vfpu-34-d0170000-410d5047de4e` | `0x34` | `0xd0170000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
-| `vfpu-34-d0170000-7f0feed51c8e` | `0x34` | `0xd0170084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
-| `vfpu-34-d0178000-054464988104` | `0x34` | `0xd0178004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
-| `vfpu-34-d0178000-2c8afdd0d491` | `0x34` | `0xd0178084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
-| `vfpu-34-d0180000-9caa01c00cbc` | `0x34` | `0xd0180000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
-| `vfpu-34-d0180000-f2e38a0ec474` | `0x34` | `0xd0180084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
-| `vfpu-34-d0188000-370b1000419b` | `0x34` | `0xd0188004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
-| `vfpu-34-d0188000-85547ccbc787` | `0x34` | `0xd0188084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
-| `vfpu-34-d0190000-90fe4f6ae71f` | `0x34` | `0xd0190084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
-| `vfpu-34-d0190000-94eccde94c05` | `0x34` | `0xd0190000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
-| `vfpu-34-d0198000-ba6b7f14e327` | `0x34` | `0xd0198004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
-| `vfpu-34-d0198000-c8a88ed7c33b` | `0x34` | `0xd0198084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
-| `vfpu-34-d01a0000-8143dfd76daa` | `0x34` | `0xd01a0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
-| `vfpu-34-d01a0000-b52584cfdb7d` | `0x34` | `0xd01a0000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
-| `vfpu-34-d01a8000-8f1bbaed4548` | `0x34` | `0xd01a8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
-| `vfpu-34-d01a8000-fc41f82bc679` | `0x34` | `0xd01a8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
-| `vfpu-34-d01b0000-0a5ece804bb9` | `0x34` | `0xd01b0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
-| `vfpu-34-d01b0000-98ebf7080867` | `0x34` | `0xd01b0000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
-| `vfpu-34-d01b8000-022cd47e8e14` | `0x34` | `0xd01b8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
-| `vfpu-34-d01b8000-63e35c246687` | `0x34` | `0xd01b8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
-| `vfpu-34-d01c0000-1e11bb35b0d7` | `0x34` | `0xd01c0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
-| `vfpu-34-d01c0000-d2bbb648cba7` | `0x34` | `0xd01c0000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-TRANSCENDENTAL-001 |
-| `vfpu-34-d01c8000-85e1a9a3851e` | `0x34` | `0xd01c8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
-| `vfpu-34-d01c8000-96924f606b41` | `0x34` | `0xd01c8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
-| `vfpu-34-d01d0000-2d107eb4f24f` | `0x34` | `0xd01d0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
-| `vfpu-34-d01d0000-f03a69303af8` | `0x34` | `0xd01d0000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
-| `vfpu-34-d01d8000-9eb82ddc74db` | `0x34` | `0xd01d8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
-| `vfpu-34-d01d8000-ad9fd650b163` | `0x34` | `0xd01d8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
-| `vfpu-34-d01e0000-c307b4fa41a3` | `0x34` | `0xd01e0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
-| `vfpu-34-d01e0000-f52c2d804d2a` | `0x34` | `0xd01e0000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
-| `vfpu-34-d01e8000-46e5d3117a18` | `0x34` | `0xd01e8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
-| `vfpu-34-d01e8000-551b0fe74f76` | `0x34` | `0xd01e8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
-| `vfpu-34-d01f0000-32796ed55400` | `0x34` | `0xd01f0000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
-| `vfpu-34-d01f0000-e6fbe0819423` | `0x34` | `0xd01f0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
-| `vfpu-34-d01f8000-13306d9c22d2` | `0x34` | `0xd01f8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
-| `vfpu-34-d01f8000-4a572d3f61f1` | `0x34` | `0xd01f8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
+| `vfpu-34-d0050000-0dbf8460e3aa` | `0x34` | `0xd0050084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0050000-8ce24795a91a` | `0x34` | `0xd0050000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0058000-ca7a83929368` | `0x34` | `0xd0058084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0058000-fb831a95b392` | `0x34` | `0xd0058004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0100000-a4e151a10be9` | `0x34` | `0xd0100000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
+| `vfpu-34-d0100000-fa2d28aadee9` | `0x34` | `0xd0100084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
+| `vfpu-34-d0108000-cfc278272869` | `0x34` | `0xd0108004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
+| `vfpu-34-d0108000-d899e0d6da0b` | `0x34` | `0xd0108080` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
+| `vfpu-34-d0110000-8968843dfccf` | `0x34` | `0xd0110084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
+| `vfpu-34-d0110000-c0a16d9db7c5` | `0x34` | `0xd0110000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
+| `vfpu-34-d0118000-204f3ba0c688` | `0x34` | `0xd0118004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
+| `vfpu-34-d0118000-df74b40f98bf` | `0x34` | `0xd0118084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
+| `vfpu-34-d0120000-102571d43874` | `0x34` | `0xd0120000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
+| `vfpu-34-d0120000-62f126d9e5a2` | `0x34` | `0xd0120084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
+| `vfpu-34-d0128000-08b900412b43` | `0x34` | `0xd0128004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
+| `vfpu-34-d0128000-b9c0f76455e9` | `0x34` | `0xd0128084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
+| `vfpu-34-d0130000-20bc0a104390` | `0x34` | `0xd0130000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
+| `vfpu-34-d0130000-89cba796e017` | `0x34` | `0xd0130084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
+| `vfpu-34-d0138000-6112e4da6f3f` | `0x34` | `0xd0138004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
+| `vfpu-34-d0138000-e523824a55f4` | `0x34` | `0xd0138084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
+| `vfpu-34-d0140000-2bd03be2434c` | `0x34` | `0xd0140084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
+| `vfpu-34-d0140000-998b7431e9ab` | `0x34` | `0xd0140000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
+| `vfpu-34-d0148000-066b5ebaa041` | `0x34` | `0xd0148004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
+| `vfpu-34-d0148000-c34f43850da5` | `0x34` | `0xd0148084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
+| `vfpu-34-d0150000-8f6b6100678d` | `0x34` | `0xd0150000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
+| `vfpu-34-d0150000-ee02aa06d4ba` | `0x34` | `0xd0150084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
+| `vfpu-34-d0158000-3e7ed9146297` | `0x34` | `0xd0158084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
+| `vfpu-34-d0158000-e7ad52998253` | `0x34` | `0xd0158004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
+| `vfpu-34-d0160000-0a42e99dd800` | `0x34` | `0xd0160084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
+| `vfpu-34-d0160000-5a2585d2ccd6` | `0x34` | `0xd0160000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
+| `vfpu-34-d0168000-13852516d7d8` | `0x34` | `0xd0168004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
+| `vfpu-34-d0168000-648002433a0f` | `0x34` | `0xd0168084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
+| `vfpu-34-d0170000-7842bd393837` | `0x34` | `0xd0170084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
+| `vfpu-34-d0170000-892312600503` | `0x34` | `0xd0170000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
+| `vfpu-34-d0178000-1509c48f6e67` | `0x34` | `0xd0178004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
+| `vfpu-34-d0178000-1f6fa9fa74ad` | `0x34` | `0xd0178084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
+| `vfpu-34-d0180000-8d4ef7e1effa` | `0x34` | `0xd0180000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
+| `vfpu-34-d0180000-da1e6e1e46f8` | `0x34` | `0xd0180084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
+| `vfpu-34-d0188000-81a8bf080339` | `0x34` | `0xd0188084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
+| `vfpu-34-d0188000-ead132288fc8` | `0x34` | `0xd0188004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rcp` |
+| `vfpu-34-d0190000-7198886b010d` | `0x34` | `0xd0190084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
+| `vfpu-34-d0190000-9488ad3811e4` | `0x34` | `0xd0190000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
+| `vfpu-34-d0198000-7fcaf730fa9c` | `0x34` | `0xd0198084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
+| `vfpu-34-d0198000-c2b585efdad1` | `0x34` | `0xd0198004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_rsqrt` |
+| `vfpu-34-d01a0000-04ab3e1ab0c1` | `0x34` | `0xd01a0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
+| `vfpu-34-d01a0000-b5e620079566` | `0x34` | `0xd01a0000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
+| `vfpu-34-d01a8000-d1d5d3341277` | `0x34` | `0xd01a8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
+| `vfpu-34-d01a8000-effd851d2a4b` | `0x34` | `0xd01a8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sin` |
+| `vfpu-34-d01b0000-7dab87477418` | `0x34` | `0xd01b0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
+| `vfpu-34-d01b0000-b11b52c6a547` | `0x34` | `0xd01b0000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
+| `vfpu-34-d01b8000-a2ebc4f81045` | `0x34` | `0xd01b8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
+| `vfpu-34-d01b8000-d1760f486db4` | `0x34` | `0xd01b8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos` |
+| `vfpu-34-d01c0000-66dca7dcfa1a` | `0x34` | `0xd01c0000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-TRANSCENDENTAL-001 |
+| `vfpu-34-d01c0000-dcb4fd365afa` | `0x34` | `0xd01c0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
+| `vfpu-34-d01c8000-87902047c097` | `0x34` | `0xd01c8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
+| `vfpu-34-d01c8000-cc9d37501880` | `0x34` | `0xd01c8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_exp2` |
+| `vfpu-34-d01d0000-a4e56fc97acf` | `0x34` | `0xd01d0000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
+| `vfpu-34-d01d0000-c0ac6d9d845d` | `0x34` | `0xd01d0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
+| `vfpu-34-d01d8000-73fc790760b4` | `0x34` | `0xd01d8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
+| `vfpu-34-d01d8000-9a6cc6f3a761` | `0x34` | `0xd01d8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_log2` |
+| `vfpu-34-d01e0000-3ee5c644a42c` | `0x34` | `0xd01e0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
+| `vfpu-34-d01e0000-9c22de3c9520` | `0x34` | `0xd01e0000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
+| `vfpu-34-d01e8000-083f4e762447` | `0x34` | `0xd01e8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
+| `vfpu-34-d01e8000-ea1607afbe5f` | `0x34` | `0xd01e8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_sqrt` |
+| `vfpu-34-d01f0000-765c462b5e1a` | `0x34` | `0xd01f0084` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
+| `vfpu-34-d01f0000-8e7c3d25ee2d` | `0x34` | `0xd01f0000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
+| `vfpu-34-d01f8000-7e7639d5cd91` | `0x34` | `0xd01f8084` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
+| `vfpu-34-d01f8000-aa9039951469` | `0x34` | `0xd01f8004` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_asin` |
 | `vfpu-34-d0200000-569020674441` | `0x34` | `0xd0200000` | 1 | `aot-routes-to-sr-vfpu-interp` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS2-001 |
-| `vfpu-34-d0210000-12b37ebc278e` | `0x34` | `0xd0210000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff`, `vfpu-interp-selftest:check_vrndi_rule_cells` |
+| `vfpu-34-d0210000-be3da53a75f4` | `0x34` | `0xd0210000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff`, `vfpu-interp-selftest:check_vrndi_rule_cells` |
 | `vfpu-34-d0218000-ac69ea1bf731` | `0x34` | `0xd021800f` | 3 | `aot-routes-to-sr-vfpu-interp` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001, PSP-VFPU-FORMS2-001 |
-| `vfpu-34-d0220000-41aec2c1ea09` | `0x34` | `0xd0220000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
+| `vfpu-34-d0220000-49b513153168` | `0x34` | `0xd0220000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
 | `vfpu-34-d0228000-bf2dcb1482da` | `0x34` | `0xd022808f` | 4 | `aot-routes-to-sr-vfpu-interp` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001, PSP-VFPU-FORMS2-001 |
 | `vfpu-34-d0328000-bf2dcb1482da` | `0x34` | `0xd0328090` | 4 | `aot-routes-to-sr-vfpu-interp` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS2-001 |
-| `vfpu-34-d0330000-812afb3b7a6b` | `0x34` | `0xd0330000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
-| `vfpu-34-d0380000-a8e1644c3022` | `0x34` | `0xd0380000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
+| `vfpu-34-d0330000-ae22eb66a29a` | `0x34` | `0xd0330000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
+| `vfpu-34-d0380000-807312e84def` | `0x34` | `0xd0380000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
 | `vfpu-34-d0390000-01881cbef1ef` | `0x34` | `0xd0390000` | 1 | `aot-routes-to-sr-vfpu-interp` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS2-001 |
 | `vfpu-34-d0398100-bf2dcb1482da` | `0x34` | `0xd039818f` | 4 | `aot-routes-to-sr-vfpu-interp` | `synthetic` | `vfpu-interp-selftest:check_pspautotests_byte_unpack_sizes` |
-| `vfpu-34-d03a0000-d9c2f025e1c0` | `0x34` | `0xd03a0000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-VUS2I-001 |
-| `vfpu-34-d03a8000-eabf54a5c23e` | `0x34` | `0xd03a8008` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-RESERVED-001 |
-| `vfpu-34-d03b0000-5bf1c1e7f497` | `0x34` | `0xd03b0000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-VUS2I-001 |
-| `vfpu-34-d03b0000-695999f072c8` | `0x34` | `0xd03b0084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-VUS2I-001 |
-| `vfpu-34-d03b8000-65b917bad035` | `0x34` | `0xd03b8084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d03b8000-fe32fd38ba6b` | `0x34` | `0xd03b8004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d03a0000-4b0a086b3f81` | `0x34` | `0xd03a0000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-VUS2I-001 |
+| `vfpu-34-d03a8000-32426a4793d6` | `0x34` | `0xd03a8008` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-RESERVED-001 |
+| `vfpu-34-d03b0000-60a49e0cd0c1` | `0x34` | `0xd03b0000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-VUS2I-001 |
+| `vfpu-34-d03b0000-6d0e6798cff9` | `0x34` | `0xd03b0084` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-VUS2I-001 |
+| `vfpu-34-d03b8000-1d8d3bf0f80a` | `0x34` | `0xd03b8084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d03b8000-567a11cb7c97` | `0x34` | `0xd03b8004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d03c0000-aa28f693e213` | `0x34` | `0xd03c0000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d03c0000-de575981a63f` | `0x34` | `0xd03c0084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d03c8000-c67f27e66a31` | `0x34` | `0xd03c8004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
@@ -1167,20 +1161,20 @@ a title that translates none has generated code unchanged.
 | `vfpu-34-d03d0000-bfc7c26c893c` | `0x34` | `0xd03d0084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d03d8000-b2a50e5225ad` | `0x34` | `0xd03d8084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d03d8000-ff3c38483c57` | `0x34` | `0xd03d8004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d03e0000-1addfd8e3e87` | `0x34` | `0xd03e0084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d03e0000-aa4a2358a0a8` | `0x34` | `0xd03e0000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d03e0000-dc690907c6f1` | `0x34` | `0xd03e0000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d03e0000-fb93ec698317` | `0x34` | `0xd03e0084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d03e8000-53d2b9277ab2` | `0x34` | `0xd03e8084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d03e8000-93b994a98b01` | `0x34` | `0xd03e8004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d03f0000-5fb5cc0ce92c` | `0x34` | `0xd03f0084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d03f0000-e78ad9932eff` | `0x34` | `0xd03f0000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d03f0000-152b4aa9ad09` | `0x34` | `0xd03f0084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d03f0000-e7f1a0bf6bc3` | `0x34` | `0xd03f0000` | 1 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d03f8000-a9f423550f5f` | `0x34` | `0xd03f8084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d03f8000-c17e8d52cda8` | `0x34` | `0xd03f8004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0440000-6b66cb78f426` | `0x34` | `0xd0440084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0440000-e01586f1ea6d` | `0x34` | `0xd0440000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEROPS-001 |
-| `vfpu-34-d0448000-be8e9522f6a3` | `0x34` | `0xd0448004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d0448000-fdfe44897f18` | `0x34` | `0xd0448084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEROPS-001 |
-| `vfpu-34-d0450000-6b85266691e1` | `0x34` | `0xd0450000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
-| `vfpu-34-d0450100-d11658a3e0f7` | `0x34` | `0xd0450180` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
+| `vfpu-34-d0440000-65a0f088cd45` | `0x34` | `0xd0440084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0440000-facf08870c14` | `0x34` | `0xd0440000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEROPS-001 |
+| `vfpu-34-d0448000-7031dd5485c8` | `0x34` | `0xd0448004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d0448000-b0cfa7b96c90` | `0x34` | `0xd0448084` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEROPS-001 |
+| `vfpu-34-d0450000-b36ebdcde3a0` | `0x34` | `0xd0450000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
+| `vfpu-34-d0450100-7cc556baa1aa` | `0x34` | `0xd0450180` | 2 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
 | `vfpu-34-d0468000-ac69ea1bf731` | `0x34` | `0xd046807f` | 3 | `aot-routes-to-sr-vfpu-interp` | `hardware-measured` | selftest pinned to PSP-VFPU-FUNNEL-001 |
 | `vfpu-34-d0478000-bf2dcb1482da` | `0x34` | `0xd04780ff` | 4 | `aot-routes-to-sr-vfpu-interp` | `hardware-measured` | selftest pinned to PSP-VFPU-FUNNEL-001 |
 | `vfpu-34-d0488000-bf2dcb1482da` | `0x34` | `0xd0488090` | 4 | `aot-routes-to-sr-vfpu-interp` | `hardware-measured` | selftest pinned to PSP-VFPU-SORT-001 |
@@ -1208,7 +1202,14 @@ a title that translates none has generated code unchanged.
 | `vfpu-34-d2a60000-f50a6c70188b` | `0x34` | `0xd2a60084` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d2a68000-7118faa02091` | `0x34` | `0xd2a68004` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
 | `vfpu-34-d2a68000-bbca1f833115` | `0x34` | `0xd2a68084` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-34-d3000000-8d033fde8982` | `0x34` | `0xd3000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
+| `vfpu-34-d2a70000-d54c9c76bf12` | `0x34` | `0xd2a70000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d2a70100-19a3067d37c1` | `0x34` | `0xd2a701ff` | 2 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d2a78000-c7bd7d7f68d6` | `0x34` | `0xd2a7808f` | 4 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d2af0000-f248574e9d20` | `0x34` | `0xd2af0000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d2af8000-98c852a4287e` | `0x34` | `0xd2af8081` | 4 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d2bf7f00-a77d0d83aca4` | `0x34` | `0xd2bf7f80` | 2 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d2bfff00-57d2095afcb0` | `0x34` | `0xd2bfff00` | 3 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-34-d3000000-9412c8f91c4c` | `0x34` | `0xd3000000` | 1 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-FORMS-001 |
 | `vfpu-35-d4000000-30ed52b75295` | `0x35` | `0xd4000000` | - | `aot-routes-to-sr-vfpu-interp` | `synthetic` | `vfpu-interp-selftest:check_quad_memops` |
 | `vfpu-35-d4018100-f95e3da828e4` | `0x35` | `0xd401810f` | - | `aot-routes-to-sr-vfpu-interp` | `synthetic` | `vfpu-interp-selftest:check_quad_memops` |
 | `vfpu-35-d4050100-241b7b54d297` | `0x35` | `0xd4050101` | - | `aot-routes-to-sr-vfpu-interp` | `synthetic` | `vfpu-interp-selftest:check_quad_memops` |
@@ -1236,66 +1237,67 @@ a title that translates none has generated code unchanged.
 | `vfpu-3a-e8250000-ef69f6c7813d` | `0x3a` | `0xe825000f` | - | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback` |
 | `vfpu-3a-e8258000-aa889c2278dc` | `0x3a` | `0xe8258081` | - | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback` |
 | `vfpu-3a-e8260000-420666dfdabb` | `0x3a` | `0xe8260001` | - | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback` |
-| `vfpu-3c-f0000000-4b10eb4e893b` | `0x3c` | `0xf0000000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-3c-f0018100-2c959207adde` | `0x3c` | `0xf001818f` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
-| `vfpu-3c-f0018100-b9d44eee71c0` | `0x3c` | `0xf001810f` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f0040000-994a363e741d` | `0x3c` | `0xf0040088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f0800000-9f68c7ffe735` | `0x3c` | `0xf0800080` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f0800000-f37d5c1bc8f7` | `0x3c` | `0xf0800000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-3c-f0818100-1208ecf419e9` | `0x3c` | `0xf081818f` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f0818100-1a27b2b2edcb` | `0x3c` | `0xf0818101` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f1000000-e1bdd899ee5b` | `0x3c` | `0xf1000000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-3c-f1018000-a2ff358acd79` | `0x3c` | `0xf101807f` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f1018100-d337c174f6fe` | `0x3c` | `0xf1018180` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f1040000-af1c71a4986e` | `0x3c` | `0xf1040088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f1800000-5d02d6a62119` | `0x3c` | `0xf1800000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-3c-f1808000-aa6561e8ccbb` | `0x3c` | `0xf1808010` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
-| `vfpu-3c-f1818000-140d9a6b2ea4` | `0x3c` | `0xf1818090` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
-| `vfpu-3c-f1830000-bdcf1cbef03b` | `0x3c` | `0xf18300ff` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f2000000-041d394607e1` | `0x3c` | `0xf2000000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-3c-f2008000-09ed18e5bfd0` | `0x3c` | `0xf200807f` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
-| `vfpu-3c-f2018000-07cde07daa28` | `0x3c` | `0xf20180ff` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f2030100-8deefcb20043` | `0x3c` | `0xf20301ff` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f2808000-52b8120a1908` | `0x3c` | `0xf2808001` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
-| `vfpu-3c-f2808000-80dbf9496d08` | `0x3c` | `0xf2808090` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
-| `vfpu-3c-f3800000-33c04b695fcc` | `0x3c` | `0xf3800088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f3800000-8a57926c1d7d` | `0x3c` | `0xf3800000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-3c-f3808000-7b56bb3b366e` | `0x3c` | `0xf3808008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f3808000-c9722109ff7d` | `0x3c` | `0xf3808081` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
-| `vfpu-3c-f3810000-041d394607e1` | `0x3c` | `0xf3810000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-3c-f3810000-8deefcb20043` | `0x3c` | `0xf3810088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f3818000-07cde07daa28` | `0x3c` | `0xf3818088` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f3818000-09ed18e5bfd0` | `0x3c` | `0xf3818008` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
-| `vfpu-3c-f3830000-4d3e36431900` | `0x3c` | `0xf3830000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
-| `vfpu-3c-f3830000-b0763af87a26` | `0x3c` | `0xf3830080` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f3838000-2559d0e2853f` | `0x3c` | `0xf3838008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
-| `vfpu-3c-f3838000-4172a423a232` | `0x3c` | `0xf3838088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
-| `vfpu-3c-f3a00000-15f095708365` | `0x3c` | `0xf3a0000f` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3a00000-37b15d195917` | `0x3c` | `0xf3a00088` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3a00000-f37f7c6d720b` | `0x3c` | `0xf3a00000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3a08000-39e06b8fb5a2` | `0x3c` | `0xf3a08008` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3a08000-e8955f46d066` | `0x3c` | `0xf3a08088` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3a10000-7162b88501d5` | `0x3c` | `0xf3a1008f` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3a18000-626883cc090d` | `0x3c` | `0xf3a1800f` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3a18100-8807ce4d9f43` | `0x3c` | `0xf3a181ff` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
-| `vfpu-3c-f3a30000-76a1225e7e87` | `0x3c` | `0xf3a30080` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3a48000-105f3406c43a` | `0x3c` | `0xf3a48000` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3aa0000-66df0f1d7e2d` | `0x3c` | `0xf3aa0080` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3ab8100-85713a518829` | `0x3c` | `0xf3ab8181` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3b00000-46a7a428fd2b` | `0x3c` | `0xf3b0008f` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3b00000-9ca49b2d3822` | `0x3c` | `0xf3b00000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3b00000-a6fba74192e7` | `0x3c` | `0xf3b0007f` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3b08000-c786e838faea` | `0x3c` | `0xf3b0807f` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3b10000-2b025366b623` | `0x3c` | `0xf3b100ff` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3b18000-ae62d9348f5a` | `0x3c` | `0xf3b18010` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3b28000-86260727e427` | `0x3c` | `0xf3b28090` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3b58000-6c8278a28c91` | `0x3c` | `0xf3b5808f` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3b58000-aa7a8d815c6f` | `0x3c` | `0xf3b58000` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3b68000-eda99f84b9d9` | `0x3c` | `0xf3b68080` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3b90000-5192c51cf623` | `0x3c` | `0xf3b90080` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3bb8100-d4ba071b47ae` | `0x3c` | `0xf3bb8101` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3bf7f00-2468b129850e` | `0x3c` | `0xf3bf7fff` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
-| `vfpu-3c-f3bfff00-71d7fd3c1ae4` | `0x3c` | `0xf3bfffff` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f0000000-47e1bf906ff6` | `0x3c` | `0xf0000000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-3c-f0018100-38c4c6644945` | `0x3c` | `0xf001810f` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f0018100-abe1853a9dbb` | `0x3c` | `0xf001818f` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-3c-f0040000-21c9854c4575` | `0x3c` | `0xf0040088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f0800000-86b434a81d6d` | `0x3c` | `0xf0800080` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f0800000-a822a77d033e` | `0x3c` | `0xf0800000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-3c-f0818100-2d3f526cf023` | `0x3c` | `0xf0818101` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f0818100-addda2489eea` | `0x3c` | `0xf081818f` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f1000000-775db6b3f6bf` | `0x3c` | `0xf1000000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-3c-f1018000-0518dd0ecbc7` | `0x3c` | `0xf101807f` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f1018100-939f4b14e8cf` | `0x3c` | `0xf1018180` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f1040000-0552167335a3` | `0x3c` | `0xf1040088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f1800000-84ffc81e49e1` | `0x3c` | `0xf1800000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-3c-f1808000-00b68e117b40` | `0x3c` | `0xf1808010` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-3c-f1818000-d006537aa550` | `0x3c` | `0xf1818090` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-3c-f1830000-87944a031345` | `0x3c` | `0xf18300ff` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f2000000-89fb38beeb95` | `0x3c` | `0xf2000000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-3c-f2008000-2ec5441c5bb3` | `0x3c` | `0xf200807f` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
+| `vfpu-3c-f2018000-073c9039e4e6` | `0x3c` | `0xf20180ff` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-3c-f2030100-149217d5a1fd` | `0x3c` | `0xf20301ff` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f2808000-a2d2574d2587` | `0x3c` | `0xf2808090` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-3c-f2808000-d863eb49b88a` | `0x3c` | `0xf2808001` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-3c-f2818000-717a63ee9509` | `0x3c` | `0xf2818000` | 3 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-3c-f3800000-6289a62fb7ee` | `0x3c` | `0xf3800088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f3800000-8ef709344447` | `0x3c` | `0xf3800000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-3c-f3808000-deb10867a081` | `0x3c` | `0xf3808081` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-3c-f3808000-ee84b66120ea` | `0x3c` | `0xf3808008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f3810000-149217d5a1fd` | `0x3c` | `0xf3810088` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f3810000-89fb38beeb95` | `0x3c` | `0xf3810000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-3c-f3818000-073c9039e4e6` | `0x3c` | `0xf3818088` | 4 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f3818000-2ec5441c5bb3` | `0x3c` | `0xf3818008` | 3 | `aot-direct` | `hardware-measured` | census tier H: issue-40-group-b |
+| `vfpu-3c-f3830000-88ee941b4741` | `0x3c` | `0xf3830080` | 2 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f3830000-ffd22b7ce6d6` | `0x3c` | `0xf3830000` | 1 | `aot-direct` | `synthetic` | `vfpu-interp-selftest:check_alias_edge_sweep`, `vfpu-interp-selftest:check_overlap_diff` |
+| `vfpu-3c-f3838000-369e3ec4ec2b` | `0x3c` | `0xf3838008` | 3 | `aot-direct` | `synthetic` | `make vfpu_fuzz`, `tools.test_vfpu_synth_corpus.CategoryDistinguishingTests.test_positive_corpus_has_no_fallback`, `vfpu-interp-selftest:check_alias_edge_sweep` |
+| `vfpu-3c-f3838000-4092386417b1` | `0x3c` | `0xf3838088` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-3c-f3a00000-1b765b2e68de` | `0x3c` | `0xf3a00088` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3a00000-4f6f1186cb76` | `0x3c` | `0xf3a0000f` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3a00000-72fd9209a5d9` | `0x3c` | `0xf3a00000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3a08000-b9ec3f31adac` | `0x3c` | `0xf3a08008` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3a08000-e2d27bd3ac7d` | `0x3c` | `0xf3a08088` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3a10000-7debe5af400e` | `0x3c` | `0xf3a1008f` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3a18000-b25fded90941` | `0x3c` | `0xf3a1800f` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3a18100-2b851cc8a16e` | `0x3c` | `0xf3a181ff` | 4 | `aot-direct` | `hardware-measured` | selftest pinned to PSP-VFPU-WIDEDOT-001 |
+| `vfpu-3c-f3a30000-17a9fe767a6d` | `0x3c` | `0xf3a30080` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3a48000-9752229eb4d9` | `0x3c` | `0xf3a48000` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3aa0000-0c3aa90104f1` | `0x3c` | `0xf3aa0080` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3ab8100-db72f00d3be1` | `0x3c` | `0xf3ab8181` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3b00000-8681fe7484ae` | `0x3c` | `0xf3b0008f` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3b00000-b7e12648ccab` | `0x3c` | `0xf3b0007f` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3b00000-c70fe9e5be6c` | `0x3c` | `0xf3b00000` | 1 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3b08000-a426dcac60d0` | `0x3c` | `0xf3b0807f` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3b10000-c8540c8c62c4` | `0x3c` | `0xf3b100ff` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3b18000-c9e16cc719c1` | `0x3c` | `0xf3b18010` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3b28000-3d594df7edbd` | `0x3c` | `0xf3b28090` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3b58000-43f0a6597a12` | `0x3c` | `0xf3b58000` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3b58000-4ccba5cf536f` | `0x3c` | `0xf3b5808f` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3b68000-186a0fef8c41` | `0x3c` | `0xf3b68080` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3b90000-1b7b499c8598` | `0x3c` | `0xf3b90080` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3bb8100-b393d201535b` | `0x3c` | `0xf3bb8101` | 3 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3bf7f00-f6e483ff0c2b` | `0x3c` | `0xf3bf7fff` | 2 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
+| `vfpu-3c-f3bfff00-9623183321b4` | `0x3c` | `0xf3bfffff` | 4 | `aot-direct` | `ppsspp-derived` | calls `sr_vfpu_cos`, `sr_vfpu_sin` |
 | `vfpu-3d-f4000000-780daabd6524` | `0x3d` | `0xf4000000` | - | `aot-routes-to-sr-vfpu-interp` | `synthetic` | `vfpu-interp-selftest:check_quad_memops` |
 | `vfpu-3d-f4018100-085ff4a242cc` | `0x3d` | `0xf401810f` | - | `aot-routes-to-sr-vfpu-interp` | `synthetic` | `vfpu-interp-selftest:check_quad_memops` |
 | `vfpu-3d-f4050100-2015e3b47e92` | `0x3d` | `0xf4050101` | - | `aot-routes-to-sr-vfpu-interp` | `synthetic` | `vfpu-interp-selftest:check_quad_memops` |

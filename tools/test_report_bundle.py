@@ -1113,11 +1113,21 @@ class BundleTests(unittest.TestCase):
 
     def test_about_names_the_power_state_and_the_refresh_rates(self) -> None:
         """#2809: a laptop on its battery and a mixed-rate desktop explain many speed reports."""
+        power_probe, refresh_probe = mock.Mock(return_value="plugged in"), mock.Mock(return_value=[])
+        plan = build(self.fx.inputs(), power=power_probe, refresh=refresh_probe)
+        text = next(e.data for e in plan.entries if e.arcname == "about.txt")
+        power_probe.assert_not_called()
+        refresh_probe.assert_not_called()
+        self.assertNotIn(b"Display refresh rate:", text)
+        self.assertNotIn(b"Power:", text)
+
         def about(power: str, rates: list[str]) -> str:
-            plan = build(self.fx.inputs(), power=lambda: power, refresh=lambda: rates)
+            plan = build(self.fx.inputs(include_power_and_refresh=True), power=lambda: power, refresh=lambda: rates)
             return str(next(e for e in plan.entries if e.arcname == "about.txt").data, "utf-8")
 
         text = about("on battery, 54% charged", ["144 Hz", "60 Hz"])
+        self.assertEqual(text.count("\nDisplay refresh rate:"), 1)
+        self.assertEqual(text.count("\nPower:"), 1)
         self.assertIn("\nDisplay refresh rate: 144 Hz, 60 Hz\nPower: on battery, 54% charged\n", text)
         self.assertIn("\nDisplay refresh rate: unknown\nPower: unknown\n", about("unknown", []))
 
@@ -1505,6 +1515,15 @@ class CliTests(unittest.TestCase):
                     for marker in FORBIDDEN_MARKERS:
                         self.assertNotIn(marker, data)
                     self.assertNotIn(USER.lower().encode(), data.lower())
+
+    def test_report_power_and_refresh_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            done = self.run_cli(Path(tmp), "--include-power-and-refresh", fx=fx)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            with zipfile.ZipFile(json.loads(done.stdout)["path"]) as archive:
+                self.assertIn(b"\nDisplay refresh rate:", archive.read("about.txt"))
+                self.assertIn(b"\nPower:", archive.read("about.txt"))
 
     def test_bad_title_id_exits_with_a_message(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

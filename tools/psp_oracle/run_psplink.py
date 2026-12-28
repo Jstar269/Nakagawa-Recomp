@@ -328,6 +328,8 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     # ge-exact-*: 24 to 68 lists each, with 64K pixels compared by the CPU after every one.
     **{case: 180 for case in _parse_golden.GE_EXACT_COMPARED},
     "ge-exact-rest": 300,               # starts no cell after 240 s
+    "ge-exact-prims": 300,              # the same limit
+    "ge-depth-views": 300,              # the same limit
     # ge-time-*: up to 127 cells of ten lists each, with the same risk when stopped mid-list.
     **{case: 180 for case in _parse_golden.GE_TIME_CELLS},
     "ge-time-all": 300,                 # starts no cell after 240 s
@@ -354,6 +356,12 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-impose-language": 60,
     "hle-utility-busy": 120,
     "hle-libc-pointers": 60,
+    "hle-async-pools": 90,              # its watchdog allows 60 s
+    "vfpu-prefix-forms": 120,           # 489 records
+    "vfpu-prefix-widths": 120,          # 468 records
+    "at3-starts": 120,                  # 434 records
+    "at3-refusals": 120,                # 386 records
+    "ge-signal-handlers": 120,          # 38 cells of up to half a second
 }
 
 

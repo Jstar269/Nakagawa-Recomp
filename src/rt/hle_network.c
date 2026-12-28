@@ -842,6 +842,15 @@ static uint32_t h_NetInetInetNtop(CpuState *s) {
 #define ADHOCCTL_PARAM_WRITE_SIZE 146u
 #define ADHOC_PUMP_INTERVAL_US 2000u
 #define ADHOC_POLL_WAIT_STEP_US 1000u
+/* One step of a blocking PDP or PTP call or a poll. An interrupt handler has no thread to delay, so
+ * on a virtual clock the loop around this would never end; what a PSP answers there is not
+ * measured, so the run stops by name. */
+static void adhoc_poll_wait(void) {
+    if (sched_servicing_interrupts())
+        (void)hle_unmodelled_stop("sceNetAdhoc", "blocking call from an interrupt handler has no "
+                                                 "measured result");
+    sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+}
 
 /* The id type a game passes to sceNetAdhocctlInit before it shares its Game Sharing version with
  * another console, with the product "000000001": PPSSPP rev 3bc60270 Core/HLE/proAdhoc.h names
@@ -1117,7 +1126,7 @@ static struct {
     uint64_t request_due;    /* guest time its event is due */
     int scan_shown;          /* the thread has shown the scan's state 2 */
     uint8_t group[8];        /* the group asked for, then the group held */
-    int group_null;          /* that name was NULL */
+    int group_null;          /* that name was NULL or empty */
     uint8_t bssid[6];        /* resolved group BSSID */
     int online_active;       /* online transport attached for this Init session */
     int lobby_group;         /* the lobby was asked to put this console in a group and has not
@@ -2131,9 +2140,11 @@ static uint32_t h_NetAdhocctlGetState(CpuState *s) {
 
 /* A group name: at most 8 bytes, ended early by a NUL. NULL is accepted (adhocctl.expected:42);
  * upper-case letters and digits are (TESTGRP1, ABANDON, CTLINIT1 ...); '-', ' ' and '_' are
- * refused with INVALID_ARG (:43-45). Any other byte, and the empty name, are UNMEASURED. Returns
- * 0 when valid, 1 for INVALID_ARG, -1 for a stop. */
-static int adhocctl_check_group(const char *name, uint32_t addr, uint8_t out[8]) {
+ * refused with INVALID_ARG (:43-45). Offline, the empty name is accepted by Connect
+ * (PSP-HLE-ADHOCCTL-SWITCH-001 adhocsw-connect-empty, WLAN switch on: 0, then the CONNECT event,
+ * as for a name nobody hosts) and UNMEASURED for Create, as is any other byte. Returns 0 when
+ * valid, 1 for INVALID_ARG, -1 for a stop. */
+static int adhocctl_check_group(const char *name, uint32_t addr, int connect, uint8_t out[8]) {
     memset(out, 0, 8u);
     if (!addr) return 0;
     const int online = s_adhocctl.online_active || adhoc_online_mode();
@@ -2168,6 +2179,7 @@ static int adhocctl_check_group(const char *name, uint32_t addr, uint8_t out[8])
     }
     if (len == 0u) {
         if (online) return 1;
+        if (connect) return 0;
         hle_unmodelled_stop(name, "with an empty group name (UNMEASURED)");
         return -1;
     }
@@ -2197,7 +2209,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
     if (adhocctl_thread_lost(name, &lost)) return lost;
     uint8_t group[8];
     if (named) {
-        const int bad = adhocctl_check_group(name, group_addr, group);
+        const int bad = adhocctl_check_group(name, group_addr, request == ADHOCCTL_REQ_CONNECT, group);
         if (bad < 0) return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
         if (bad && s_adhocctl.request != ADHOCCTL_REQ_NONE)
             return hle_unmodelled_stop(name, "with an invalid group name while a request is in flight "
@@ -2216,7 +2228,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
     }
     if (named) {
         memcpy(s_adhocctl.group, group, sizeof(group));
-        s_adhocctl.group_null = group_addr == 0u;
+        s_adhocctl.group_null = group[0] == 0u;
     }
 #ifndef __3DS__
     if (s_adhocctl.online_active && s_adhocctl.stock_only_refused) {
@@ -2381,7 +2393,7 @@ int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint
     }
 #endif
     uint8_t group[8];
-    const int bad = adhocctl_check_group(name, group_addr, group);
+    const int bad = adhocctl_check_group(name, group_addr, action != HLE_NETCONF_ADHOC_CREATE, group);
     if (bad) {
         *error = bad < 0 ? HLE_KERNEL_ERROR_NOT_IMPLEMENTED : ADHOCCTL_ERROR_INVALID_ARG;
         return HLE_NETCONF_ADHOC_FAILED;
@@ -2451,7 +2463,7 @@ static uint32_t h_NetAdhocctlGetParameter(CpuState *s) {
     if (!adhocctl_query_settled("sceNetAdhocctlGetParameter")) return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     if (s_adhocctl.state != 1) return ADHOCCTL_ERROR_DISCONNECTED;
     if (s_adhocctl.group_null)
-        return hle_unmodelled_stop("sceNetAdhocctlGetParameter", "in a group created with a NULL "
+        return hle_unmodelled_stop("sceNetAdhocctlGetParameter", "in a group with a NULL or empty "
                                    "name (UNMEASURED)");
     if (!A0 || !sr_guest_span_writable(A0, 146u))
         return hle_unmodelled_stop("sceNetAdhocctlGetParameter", "with output 0x%08x (UNMEASURED)", A0);
@@ -3256,7 +3268,7 @@ static uint32_t h_NetAdhocPdpRecv(CpuState *s) {
             rc = SCE_NET_ADHOC_ERROR_TIMEOUT;
             break;
         }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         cur = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!cur) { rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED; break; }
     }
@@ -3328,7 +3340,7 @@ static uint32_t ptp_poll_connect_blocking(int id, uint32_t timeout, uint32_t fla
         if (sk->state == ADHOC_PTP_STATE_CLOSED) return SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED;
         if (flag & ADHOC_F_NONBLOCK) return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
         if (sched_vtime_us() >= deadline) return SCE_NET_ADHOC_ERROR_TIMEOUT;
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) return SCE_NET_ADHOC_ERROR_SOCKET_DELETED;
     }
@@ -3562,7 +3574,7 @@ static uint32_t h_NetAdhocPtpAccept(CpuState *s) {
         if (child_th != NK_NET_AGAIN) return SCE_NET_ADHOC_ERROR_DISCONNECTED;
         if (flag & ADHOC_F_NONBLOCK) return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
         if (sched_vtime_us() >= deadline) return SCE_NET_ADHOC_ERROR_TIMEOUT;
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) return SCE_NET_ADHOC_ERROR_SOCKET_DELETED;
     }
@@ -3665,7 +3677,7 @@ static uint32_t h_NetAdhocPtpSend(CpuState *s) {
             if (total_sent == 0u) rc = SCE_NET_ADHOC_ERROR_TIMEOUT;
             break;
         }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) { rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED; break; }
     }
@@ -3729,7 +3741,7 @@ static uint32_t h_NetAdhocPtpRecv(CpuState *s) {
         }
         if (flag & ADHOC_F_NONBLOCK) { rc = SCE_NET_ADHOC_ERROR_WOULD_BLOCK; break; }
         if (sched_vtime_us() >= deadline) { rc = SCE_NET_ADHOC_ERROR_TIMEOUT; break; }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) { rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED; break; }
     }
@@ -3948,7 +3960,7 @@ static uint32_t h_NetAdhocPollSocket(CpuState *s) {
         if (res < 0) { out_rc = exc; break; }
         if (res > 0 || (nonblock & ADHOC_F_NONBLOCK)) { out_rc = (uint32_t)res; break; }
         if (sched_vtime_us() >= deadline) { out_rc = SCE_NET_ADHOC_ERROR_TIMEOUT; break; }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         if (s_adhoc.gen != mod_gen || !s_adhoc.inited) {
             out_rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED;
             break;

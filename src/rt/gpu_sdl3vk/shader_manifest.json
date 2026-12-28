@@ -173,6 +173,15 @@
       "spirv_bytes": 2848,
       "spirv_sha256": "6743abaf8c31fee01fed007164b1c0d05fd5ed27a2c8bc5a48124d6fbdc68cd1",
       "stage": "comp"
+    },
+    {
+      "embedded": "hdr10_comp.inc",
+      "embedded_sha256": "ae61258f45d09bbeea3d41c1cf9993b7d50917efda3cb9a81633ef9a18f4f33f",
+      "source": "shaders/hdr10.comp",
+      "source_sha256": "be8641a0b07a01cdb2e0edeffe57a8244296dde5a49f85a62fc280e4e2e4f5b6",
+      "spirv_bytes": 4284,
+      "spirv_sha256": "a3f6ea2fb47a5e5252b1e66c88b058aec1e3ddc97b33563525f117ec1379134b",
+      "stage": "comp"
     }
   ]
 }

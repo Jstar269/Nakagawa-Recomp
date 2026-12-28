@@ -234,6 +234,7 @@ PUBLIC_TARGETS := \
 	glyph-recon-mutant \
 	ge-replay \
 	ge-first-bad-draw-selftest \
+	ge-thread-replay-selftest \
 	run \
 	run_elf \
 	vfpu_fuzz \
@@ -306,7 +307,7 @@ HELP_DESCRIPTION_display-smoke-anime4k := compare the display smoke with the Ani
 HELP_DESCRIPTION_display-smoke-fsr1 := compare the display smoke with the FSR 1 presentation upscaler off and on (needs a Vulkan device)
 HELP_DESCRIPTION_display-smoke-quit := close the display smoke window mid-run and check the orderly quit
 HELP_DESCRIPTION_display-smoke-player := build the player and run display smoke
-HELP_DESCRIPTION_display-smoke-player-cheats := apply a cheat chosen in the player and check the Vulkan marker (Windows; SKIP elsewhere)
+HELP_DESCRIPTION_display-smoke-player-cheats := turn a cheat on, then off, in the player and check the game's word and Vulkan marker (needs a Vulkan device and a display)
 HELP_DESCRIPTION_display-smoke-clean := remove display smoke artifacts
 HELP_DESCRIPTION_title-qualification := validate public title manifests, input profiles and staging declarations
 HELP_DESCRIPTION_title-qualification-smoke := launch the public display fixture through the native player and write its bring-up report
@@ -486,6 +487,7 @@ HELP_DESCRIPTION_gpu-glyph-selftest := run sharp game text on a real Vulkan devi
 HELP_DESCRIPTION_gpu-glyph-mutant := prove the GPU glyph cells kill a bound stale tile, a missing per-present count, and the removed VRAM, hard-edge, colour and Ace guards
 HELP_DESCRIPTION_ge-replay := run the graphics-engine replay selftest
 HELP_DESCRIPTION_ge-first-bad-draw-selftest := prove ge_replay --first-bad-draw finds the draw an executed Vulkan mutant changes (SKIPs without Vulkan)
+HELP_DESCRIPTION_ge-thread-replay-selftest := prove a replay with its lists on the GE thread leaves the same frame and VRAM (the Vulkan half SKIPs without Vulkan)
 HELP_DESCRIPTION_run := build and launch the current title runtime
 HELP_DESCRIPTION_run_elf := build the reference interpreter runner
 HELP_DESCRIPTION_vfpu_fuzz := build and run the VFPU differential fuzzer

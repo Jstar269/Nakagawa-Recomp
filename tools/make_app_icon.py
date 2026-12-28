@@ -508,11 +508,9 @@ def _rc_string(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '""') + '"'
 
 
-# Windows then gives the program its arguments and environment in UTF-8 and reads the names it
-# opens as UTF-8 (Windows 10 1903 and later). Without it the runtime's getenv and fopen get them in
-# the PC's code page, which can't hold every folder name (#5618). The rest is what the toolchain's
-# own default manifest says, which this one replaces.
-TITLE_MANIFEST_XML = (
+# Keep the toolchain's default privileges and supported Windows versions. Both programs
+# opt in to long paths where Windows allows them (#6050).
+_MANIFEST_START = (
     "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>",
     "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>",
     "<trustInfo xmlns='urn:schemas-microsoft-com:asm.v3'><security><requestedPrivileges>",
@@ -526,19 +524,20 @@ TITLE_MANIFEST_XML = (
     "<supportedOS Id='{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}'/>",
     "</application></compatibility>",
     "<application xmlns='urn:schemas-microsoft-com:asm.v3'><windowsSettings>",
-    "<activeCodePage xmlns='http://schemas.microsoft.com/SMI/2019/WindowsSettings'>UTF-8"
-    "</activeCodePage></windowsSettings></application>",
-    "</assembly>",
+    "<longPathAware xmlns='http://schemas.microsoft.com/SMI/2016/WindowsSettings'>true</longPathAware>",
 )
+_MANIFEST_END = ("</windowsSettings></application>", "</assembly>")
+PLAYER_MANIFEST_XML = _MANIFEST_START + _MANIFEST_END
+# Only the game needs UTF-8 arguments, getenv and fopen (#5618). The player reads UTF-16 itself.
+TITLE_MANIFEST_XML = _MANIFEST_START + (
+    "<activeCodePage xmlns='http://schemas.microsoft.com/SMI/2019/WindowsSettings'>UTF-8"
+    "</activeCodePage>",
+) + _MANIFEST_END
 
 
 def render_version_rc(description: str, original_filename: str, version: str,
                       *, utf8_paths: bool = False) -> str:
-    """The complete resource script, as text with LF line endings.
-
-    ``utf8_paths`` adds the manifest a game program needs (TITLE_MANIFEST_XML). The player reads
-    its names as UTF-16 itself and goes without.
-    """
+    """The complete resource script, with the game's manifest for UTF-8 paths."""
     fields = numeric_version(version)
     numeric = ",".join(str(field) for field in fields)
     flags = _VS_FF_PRERELEASE if "-" in version else 0
@@ -589,10 +588,10 @@ def render_version_rc(description: str, original_filename: str, version: str,
         "END",
         "",
     ]
-    if utf8_paths:
-        lines += ["/* 24 is RT_MANIFEST, 1 a program's own. */", "1 24", "BEGIN"]
-        lines += [f'    "{line}\\n"' for line in TITLE_MANIFEST_XML]
-        lines += ["END", ""]
+    manifest = TITLE_MANIFEST_XML if utf8_paths else PLAYER_MANIFEST_XML
+    lines += ["/* 24 is RT_MANIFEST, 1 a program's own. */", "1 24", "BEGIN"]
+    lines += [f'    "{line}\\n"' for line in manifest]
+    lines += ["END", ""]
     return "\n".join(lines)
 
 

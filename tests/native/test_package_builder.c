@@ -5944,8 +5944,9 @@ static void test_winhttp_cancel_at_each_stage(void) {
                    client->received < LOOPBACK_BODY_SIZE);
             assert(client->body_matches);
         } else {
-            assert(!client->opened && client->http_status == 0 && client->failure[0] == '\0');
-            assert(strcmp(client->refused, "refused: the request was canceled") == 0);
+            /* The request may already have been sent, so a cancel here is no refusal. */
+            assert(!client->opened && client->http_status == 0 && client->refused[0] == '\0');
+            assert(strcmp(client->failure, "the request was cancelled") == 0);
         }
     }
 }

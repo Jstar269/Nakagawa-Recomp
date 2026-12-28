@@ -2287,6 +2287,60 @@ class WorkFolderTests(unittest.TestCase):
         with mock.patch.object(title_codegen_plan.shutil, "disk_usage", return_value=mock.Mock(free=100)):
             title_codegen_plan._require_room_for_package(folder, target)
 
+    def test_the_shared_build_folder_leaves_none_after_a_failed_build(self) -> None:
+        """The player's data folder holds BUILD_ROOT too: its work folder goes with the build."""
+        class StopAtMake(Exception):
+            pass
+
+        data = self.data("Nakagawa data")
+        elf = self.root / "fixture.elf"
+        elf.write_bytes(b"synthetic ELF identity")
+        manifest = ROOT / "assets" / "titles" / "synthetic-title2.json"
+        seen: list[Path] = []
+        run = subprocess.run
+
+        def stop_at_make(argv, **kwargs):
+            if Path(argv[0]).name != "fixture-make":
+                return run(argv, **kwargs)
+            seen.append(Path(kwargs["env"]["BUILD_ROOT"]))
+            self.assertTrue(seen[0].parent.is_dir())
+            self.assertEqual(self.notes(data), [seen[0].parent.name])
+            raise StopAtMake
+
+        os.environ["BUILD_ROOT"] = str(data / "cache" / "build")
+        with mock.patch.object(title_codegen_plan.shutil, "which",
+                               side_effect=lambda name, **_kwargs: f"/fixture/{name}"), \
+                mock.patch.object(title_codegen_plan, "_version_identity", return_value=("tool", "tool 1")), \
+                mock.patch.object(title_codegen_plan.subprocess, "run", side_effect=stop_at_make), \
+                self.assertRaises(StopAtMake):
+            title_codegen_plan.build_package(
+                json.loads(manifest.read_text(encoding="utf-8")), manifest_path=manifest, game_elf=elf,
+                output_dir=self.root / "package", game_name="synthetic", make_command="fixture-make",
+                aot_stage=True, data_root=data)
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(title_codegen_plan._make_unsafe(seen[0].as_posix()))
+        self.assertFalse(seen[0].parent.exists())
+        self.assertEqual(self.notes(data), [])
+
+    def test_the_linux_library_check_gets_a_build_folder_make_can_read(self) -> None:
+        import nk_doctor_checks
+
+        seen: list[Path] = []
+
+        def answer(environ, **_kwargs):
+            seen.append(Path(environ["BUILD_ROOT"]))
+            self.assertTrue(seen[0].parent.is_dir())
+            return mock.Mock(unanswered="", refusal="BUILD_LIBRARIES_MISSING: Vulkan")
+
+        os.environ["BUILD_ROOT"] = str(self.data("Nakagawa data") / "cache" / "build")
+        with mock.patch.object(title_codegen_plan, "_linux_host", return_value=True), \
+                mock.patch.object(nk_doctor_checks, "linux_build_library_gaps", side_effect=answer), \
+                self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+            title_codegen_plan._refuse_missing_build_libraries("host")
+        self.assertEqual(caught.exception.code, "BUILD_LIBRARIES_MISSING")
+        self.assertFalse(title_codegen_plan._make_unsafe(seen[0].as_posix()))
+        self.assertFalse(seen[0].parent.exists())
+
     def test_a_data_root_with_a_space_is_read_through_a_link(self) -> None:
         """The 60 FPS packages read the game's files in place, below the same data folder."""
         spaced = self.data("Nakagawa data", "titles")

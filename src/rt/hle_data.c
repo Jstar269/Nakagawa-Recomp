@@ -4306,7 +4306,7 @@ static uint32_t edata_setup_error(SrPgdError cause) {
  * and the call returns 0, and an EDAT needs the game to have set its licensee key first
  * (0x80550901). Unlike PPSSPP, an EDAT that wraps no PGD stops by name instead of being read
  * as plain bytes. The ciphertext comes only from the game's own disc member or a Memory Stick
- * file opened read-only; console-bound PGD stops as EDATA_CONTEXT_REQUIRED. */
+ * file opened read-only. A missing console ID for type 2 gives EDATA_CONTEXT_REQUIRED. */
 uint32_t hle_io_edata_setup(uint32_t fd, int licensee_key_set) {
     uint32_t raw_error = hle_io_raw_fd_boundary(fd, IO_RAW_BOUNDARY_IOCTL, "sceNpDrmEdataSetupKey");
     if (raw_error != 0u) return raw_error;

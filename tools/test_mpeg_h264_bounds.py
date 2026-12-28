@@ -316,7 +316,7 @@ static void IMFSample_Release(IMFSample *s) { if (s->b) IMFMediaBuffer_Release(s
 static void IMFSample_AddBuffer(IMFSample *s, IMFMediaBuffer *b) { s->b = b; b->refs++; }
 #define IMFSample_SetSampleTime(s, v) ((s)->t = (v))
 #define IMFSample_GetSampleTime(s, v) (*(v) = (s)->t, 0)
-#define IMFSample_GetUINT32(s, k, v) ((void)(k), (s)->damaged ? (*(v) = 1u, 0) : -1)
+#define IMFSample_GetUINT32(s, k, v) ((void)(k), (s)->damaged ? (*(v) = (s)->damaged & 1u, 0) : -1)
 #define IMFSample_ConvertToContiguousBuffer(s, o) ((s)->b->refs++, *(o) = (s)->b, 0)
 #define IMFMediaBuffer_Lock(b_, p, m, c) fake_lock(b_, p, c)
 static HRESULT fake_lock(IMFMediaBuffer *b, BYTE **p, DWORD *cur) { *p = b->d; if (cur) *cur = b->len; return 0; }
@@ -370,7 +370,7 @@ static HRESULT IMFTransform_ProcessOutput(IMFTransform *x, int f, int n, MFT_OUT
     memset(o->pSample->b->d, cut && g_marks ? 200 : 32 + (cut ? 0 : pic.number), FAKE_BYTES);
     o->pSample->b->len = FAKE_BYTES;
     o->pSample->t = pic.t;
-    o->pSample->damaged = cut && g_marks;
+    o->pSample->damaged = !g_marks ? 0u : cut ? 1u : 2u;   /* it says nothing, damaged or whole */
     return 0;
 }
 """
@@ -574,6 +574,12 @@ class TestMediaFoundationOrder(unittest.TestCase):
         # A last unit that is whole is shown as it is.
         out, _ = self.play(whole, last=5)
         self.assertEqual(out, self.at_once(5) + " drains 1 wrong 0")
+        # So is one that looks like an earlier picture, where the decoder says that it is whole.
+        again = whole[:-2] + bytes([16]) + whole[-1:]
+        out, _ = self.play(again, last=5, marks=1)
+        self.assertEqual(out, self.at_once(4) + " 0@36 | drains 1 wrong 0")
+        out, _ = self.play(again, last=5)
+        self.assertEqual(out, self.at_once(4) + " 3@36 | drains 1 wrong 0")
 
     def test_a_short_movie_that_starts_over_shows_its_last_picture_each_time(self) -> None:
         once = movie(66, 0, ["IPP"])

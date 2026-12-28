@@ -125,8 +125,9 @@ typedef struct { uint32_t nid, target; } LateImportEntry;
 /* Partition metadata is kernel-owned. sceKernelGetBlockHeadAddr returns the first
  * caller-usable byte, so keep bookkeeping host-side: retail newlib immediately
  * writes malloc chunk metadata at the start of its UserSbrk block. */
-/* `high` marks a High block (sceKernelAllocMemoryBlock placement 1): it lives in the top-down
- * arena the thread stacks share (sched_partition_alloc_high) and goes back there when freed. */
+/* `high` marks a High block (sceKernelAllocMemoryBlock placement 1), or a Low block in a gap between
+ * High blocks (hle.c partition_gap_alloc_low): it lives in the top-down arena the thread stacks
+ * share (sched_partition_alloc_high) and goes back there when freed. */
 /* `part5` marks a block of partition 5, the volatile region (volatile_part_alloc). */
 typedef struct { uint32_t uid, addr, size, slot_size, prev, next; int high, part5; } Block;
 /* How many live partition blocks this runtime can record. A host table, not a PSP limit: a PSP
@@ -280,7 +281,7 @@ typedef struct {
     int used;
     char name[32];         /* pspautotests tests/threads/vpl/refer.expected prints name=refer */
     VplSpan *free;
-    int nfree, free_cap;
+    int nfree, free_cap, next_free;
     VplAlloc *allocs;
     int nallocs, allocs_cap;
     VplWaiter waiters[VPL_MAX_WAITERS];
@@ -330,19 +331,26 @@ typedef struct {
     uint32_t image_end;
     int start_entry_ran;
     LoadedModuleState state;
+    /* The thread that runs module_start or module_stop while the caller of the start or stop waits
+     * for it, and that caller; else 0. sceKernelUnloadModule waits for the entry too
+     * (module_wait_for_entry). */
+    uint32_t entry_thread;
+    uint32_t entry_caller;
     int in_use;
     /* A guest-placed module: laid out by the guest allocator when the game loaded it
      * and bound to its position-independent translation (`code`, NULL when the module
-     * is optional and absent, so host HLE serves it). Its entry points run with its own
-     * $gp, as the kernel starts a module, and `host_served` records that host HLE
-     * implements one of its named exports. */
+     * is optional and absent, so host HLE serves it). `host_served` records that host HLE
+     * implements one of its named exports. `gp` is the module's own $gp, which its entry
+     * points run with, as the kernel starts a module; a module the manifest places at a
+     * fixed address has it too, or 0 when its module info records none. */
     int runtime_placed;
     int host_served;
     uint32_t gp;
     const SrModuleCode *code;
-    /* The kernel's record of a guest-placed module, filled from its ELF and the loader's
-     * relocated image when it was placed (sceKernelQueryModuleInfo). has_info is 0 for a
-     * module placed any other way, which then has no such record. */
+    /* The kernel's record of a module whose image the runtime loaded, guest-placed or at its
+     * fixed address, filled from its ELF and the loader's relocated image
+     * (sceKernelQueryModuleInfo). has_info is 0 when there is no image or its headers are
+     * incomplete; the start-thread fields hold what the image declares either way. */
     int has_info;
     SrMainModuleRecord info;
 } LoadedModule;
@@ -364,6 +372,9 @@ typedef struct {
     uint32_t alloc_uid;
     int started;
     const SrModuleCode *code;   /* translation bound at base (guest-placed images only) */
+    uint32_t gp;                /* the module info's $gp, relocated with the image */
+    int has_info;               /* LoadedModule.has_info and .info of a fixed-address image */
+    SrMainModuleRecord info;
 } PrxImage;
 #define SR_VAR_EXPORT_MAX 1024u
 #define SR_VAR_LINK_MAX 4096u
@@ -406,6 +417,7 @@ typedef struct {
     /* Since the play mode was set: updates, pictures handed out, and how many of those were new
      * (psmf_mode_picture_due).  againPixels is the last new one, rows packed, to hand out again. */
     uint64_t modeUpdates, modePictures, modeAdvances;
+    uint32_t pictureUpdates;                   /* updates since the last new picture (psmf_counts_updates) */
     uint8_t *againPixels; uint32_t againWidth, againHeight, againBpp; int againPixelMode;
     uint32_t pixelMode, loopStatus, warmup, breakRequested, stoppedAfterStart; int64_t currentPts, durationPts, presentationBase;
     SrPsmfProducer *producer;
@@ -414,7 +426,9 @@ typedef struct {
      * comes from the H.264 backend writing the guest display buffer, audio from the
      * project's ATRAC3+ bridge decoding one compressed frame per guest block. */
     int h264;                                  /* sr_h264 instance, -1 when unavailable */
-    int h264Unavailable;                       /* decoder creation already failed once */
+    int h264Unavailable;                       /* decoder could not start or failed during playback */
+    enum { PSMF_VIDEO_OK, PSMF_VIDEO_RETRY, PSMF_VIDEO_FAILED } videoState;
+    int decoderFailureNamed;                   /* once per open movie */
     int64_t videoClock; int videoClockValid;   /* running presentation time per picture */
     int64_t auPts[PSMF_OUT_PTS_CAPACITY];     /* one entry per submitted picture */
     int auPtsHead, auPtsCount; uint64_t auPtsLost;
@@ -545,19 +559,17 @@ typedef struct {
     uint32_t secondBuf;           /* sceAtracSetSecondBuffer guest address (0 = none) */
     uint32_t secondBufSize;       /* sceAtracSetSecondBuffer byte size */
     uint32_t bufferMaxSize;       /* ring capacity (SetData bufferSize) */
-    uint32_t fileSize;            /* total track size in bytes (RIFF extent) */
+    uint32_t fileSize;            /* end of audio data for AT3, RIFF extent for AT3+ */
     uint32_t dataByteOffset;      /* file offset where audio frames start */
     uint32_t bytesPerFrame;       /* frame size (RIFF fmt blockAlign) */
     uint32_t avgBytesPerSec;      /* RIFF fmt nAvgBytesPerSec (bitrate source) */
     uint16_t formatTag;           /* RIFF fmt wFormatTag */
     uint8_t at3Extradata[14];     /* validated AT3 WAVEFORMATEX extension */
-    uint32_t at3FactSize;         /* RIFF fact chunk size (8 or 12) */
-    uint32_t at3FactDelay;        /* fact word after the sample count */
+    uint32_t at3FactDelay;        /* ATRAC3 fact offset, 0 for the default */
     int at3FirstFramePending;     /* no frame decoded since SetData */
     int at3SkipApplied;           /* leading samples the first call dropped (guest position offset) */
-    /* Streamed AT3: file frame 0, held from SetData to prime the decoder (#1096). */
-    uint8_t at3PrimeFrame[1024];
-    int at3PrimeValid;
+    int at3Primed;                /* frame zero already decoded by SetData */
+    uint32_t internalError;
     int endSample, posSample, loopNum;
     int loopStartSample, loopEndSample;   /* 'smpl' loop points; -1 when absent */
     uint32_t bufferPos;           /* ring offset of the next frame to consume */
@@ -565,7 +577,8 @@ typedef struct {
     uint32_t bufferHeaderSize;    /* physical header prefix; becomes zero after first wrap */
     int bufferState;              /* ATRAC_STATE_* */
     int leadSamples;              /* decoded samples before the track's first (atrac_file_sample), 0 = not known */
-    int dataOverrun;              /* the data chunk claims more bytes than the RIFF holds */
+    int dataOverrun;              /* the data chunk claims more bytes than the RIFF or the buffer holds */
+    int riffTooSmall;             /* it claims more than the RIFF holds, there or not (#5930) */
     int linearWarmPending;        /* whole or halfway buffer: warm the decoder up before the next output */
     uint32_t ringWarmFrames;      /* ring: frames to decode and drop before the next output */
     int streamWraps;              /* ring: loop refills queued and not yet reached */
@@ -594,7 +607,18 @@ typedef struct {
     int host_frame_cap;           /* allocated size of host_frame */
     int16_t *host_pcm;            /* decode output staging, channels*2048 */
     uint32_t ctxAddr;             /* guest context from _sceAtracGetContextAddress (#322), 0 = none */
+    uint32_t sasToken;            /* identifies this track across ID reuse */
 } Atrac;
+
+typedef struct {
+    Atrac *id;                    /* static slot, owned by sceAtrac */
+    uint32_t token, addr, left, filled;
+    int started;
+} SasAtrac;
+
+uint32_t hle_atrac_sas_bind(SasAtrac *voice, uint32_t ctx);
+uint32_t hle_atrac_sas_queue(SasAtrac *voice, uint32_t addr, uint32_t size);
+int hle_atrac_sas_sample(SasAtrac *voice, int *pos, int *count, int *sample);
 enum {
     UTILITY_SLOT_NONE = 0, UTILITY_SLOT_SAVEDATA, UTILITY_SLOT_MSG, UTILITY_SLOT_NETCONF,
     UTILITY_SLOT_GAMEDATA, UTILITY_SLOT_GAMESHARING, UTILITY_SLOT_OSK
@@ -612,12 +636,14 @@ typedef struct UtilityDialog {
     uint32_t param;
     uint32_t param_size;      /* the block's size word as InitStart proved it */
     uint32_t result;
+    uint32_t default_answer;  /* message: the button nobody pressed, written at FINISHED; 0 none */
     uint32_t generation;
     int status;
     unsigned kind;
     unsigned work_started : 1;
     unsigned work_done : 1;
     unsigned aborted : 1;     /* sceUtilityMsgDialogAbort was accepted while visible */
+    unsigned updates : 4;     /* Updates taken while RUNNING, up to MSG_DIALOG_ABORT_UPDATE */
     unsigned adhoc_pending : 1; /* netconf: an ad hoc action still runs (hle_net_netconf_adhoc_step) */
     int adhoc_action;         /* that action, and the step's phase */
     int adhoc_phase;
@@ -1104,8 +1130,6 @@ typedef struct {
     int used;
     uint32_t uid, attr, capacity, read_pos, write_pos, count;
     uint32_t send_calls, receive_calls;
-    SrWaitHandle reservation;
-    uint32_t reserved;
     uint8_t *data;
     MsgPipeWaiter *waiters;
     int nwaiters, wait_cap;
@@ -1208,6 +1232,7 @@ extern uint32_t sr_last_alloc_addr;
 void user_partition_init(void);
 extern Block s_blocks[HLE_MAX_PARTITION_BLOCKS];
 uint32_t user_partition_top(void);
+uint32_t partition_gap_bytes(uint32_t *largest);
 extern int s_nblocks;
 extern HleMemoryBlock s_memory_blocks[HLE_MAX_MEMORY_BLOCKS];
 extern FreeBlock s_free_blocks[HLE_MAX_FREE_BLOCKS];
@@ -1259,7 +1284,9 @@ void sreg_note_placeholder_read(int node, const char *caller);
 extern uint32_t s_ctrl_sampling_mode;
 extern uint32_t s_ctrl_sampling_cycle;
 __attribute__((format(printf, 2, 3))) uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...);
+uint32_t hle_wait_refused(void);   /* 0 when a call may wait here, else the PSP's refusal (hle.c) */
 const char *hle_import_name(uint32_t nid);
+int hle_import_is_guest_code(uint32_t nid);
 unsigned hle_import_stop_issue(const char *import_name);
 int guest_cstr(uint32_t addr, char *out, int max);
 uint32_t free_block(uint32_t uid);
@@ -1297,6 +1324,7 @@ size_t vpl_slot_count(void);
 VplPool *vpl_slot(size_t index);
 VplPool *vpl_new_slot(void);
 void vpl_table_reset(void);
+void tlspl_table_reset(void);   /* drops every thread-local pool; the caller resets the partition */
 void vpl_release(VplPool *p);
 VplPool *vpl_lookup(uint32_t uid);
 extern TlsplPool s_tlspls[TLSPL_MAX];
@@ -1315,6 +1343,10 @@ extern char s_loadexec_program_path[256];
 LoadedModule *find_loaded_module(uint32_t uid);
 LoadedModule *alloc_loaded_module_slot(void);
 void retire_loaded_module(LoadedModule *mod);
+int hle_module_release(LoadedModule *mod);
+int hle_module_release_failed_start(LoadedModule *mod);
+void hle_unlinked_import_forget_locked(uint32_t nid);
+void hle_unlinked_imports_reset(void);
 extern uint32_t s_last_prx_entry;
 extern uint32_t s_last_prx_stop;
 extern uint32_t s_last_prx_base;
@@ -1335,8 +1367,10 @@ void unload_prx_image(uint32_t base);
 int prx_image_bounds(uint32_t base, uint32_t *start_out, uint32_t *end_out);
 extern uint32_t s_psmfplayer_lib_version;
 int load_prx_image(const char *host_path, uint32_t base, const char *name);
+void module_info_from_image(LoadedModule *mod);
 int loadexec_module_file_matches_translation(const char *file);
 uint32_t load_module_by_guest_path(const char *path, uint32_t option);
+void module_entry_caller_gone(uint32_t thread_uid);
 uint32_t h_ok(CpuState *s);
 void hle_register_icache_handlers(void);
 void hle_register_dcache_handlers(void);
@@ -1367,6 +1401,8 @@ void psmf_av_video_presented(uint32_t addr, int32_t stride, int32_t fmt);
 void psmf_av_audio_by_content(PsmfAvStream *st, int ch, uint32_t buf, uint32_t bytes, uint32_t bytes_per_frame, uint32_t rate_hz);
 void psmf_av_audio_submit(int ch, uint32_t buf, uint32_t bytes, uint32_t bytes_per_frame, uint32_t rate_hz);
 void psmf_player_release(SrPsmfPlayer *p);
+uint32_t mpeg_finish(void);
+unsigned psmf_live_players(void);
 FILE *sr_fopen_utf8(const char *path, const wchar_t *mode);
 extern uint32_t s_main_module_uid;
 extern const SrMainModuleRecord *s_main_module_record;
@@ -1438,6 +1474,7 @@ void dialog_lock(void);
 void dialog_unlock(void);
 extern int s_utility_slot;
 uint64_t rtc_now_tick(void);
+uint64_t rtc_start_midnight_tick(void);
 int64_t psp_profile_local_offset_minutes(int32_t *zone_out, uint32_t *daylight_out);
 extern int s_dlg_status;
 extern uint32_t s_dlg_param , s_dlg_param_size , s_dlg_result , s_dlg_generation;
@@ -1624,12 +1661,18 @@ void ge_finish_release_owner(uint32_t owner);
 /* GE signal handlers (hle_route.c): run the signal function of callback `cbid` as
  * signal_func(id, signal_arg, a2), or stop the run by name where this runtime cannot take it.
  * Returns 1 when it ran and the run goes on, 0 after a stop. ge_signal_handler_running() is 1
- * while one runs (on any thread: a handler that blocks lets others run). */
+ * while one runs. The handler runs as an interrupt episode, so a thread it readies runs only
+ * after it: the caller makes that switch (hle_ge.c ge_signal_take_switch). */
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2);
 int ge_signal_handler_running(void);
+/* 1 while the caller is inside an interrupt handler, a GE finish or signal handler included. */
+int hle_in_interrupt_handler(void);
 int ge_finish_masked_pending(void);
 void ge_finish_deliver_masked(CpuState *s);
 void ge_finish_from_ge_interrupt(void);
+/* The next ge_signal_callback_run() is raised by the GE interrupt itself (a list the GE thread ran,
+ * collected by the scheduler), so it runs although interrupts are being serviced. */
+void ge_signal_from_ge_interrupt(void);
 void ge_finish_masked_reset_for_loadexec(void);
 void ge_sync_wake(void);
 extern GeListInfo s_ge_lists[GE_LIST_MAX];
@@ -1645,6 +1688,10 @@ void ge_list_completed(int slot);
 extern uint64_t s_ge_busy_until_ns;
 extern unsigned s_ge_timing_drawing;
 int ge_timing_on(void);
+/* Display lists on the GE thread (hle_ge.c, SR_GE_THREAD; #4276): when the scheduler next has
+ * something to do about the list in flight (0: now, UINT64_MAX: nothing), and doing it. */
+uint64_t ge_async_next_deadline_us(void);
+void ge_async_service_due(CpuState *s);
 void hle_sas_guest_reset(void);
 extern MsgPipe s_msg_pipes[MSG_PIPE_MAX];
 MsgPipe *msg_pipe_find(uint32_t uid);
@@ -1672,6 +1719,10 @@ void hle_sync_reset(void);
 /* LwMutex wait records (hle_kernel_sync.c): a thread torn down while it waits leaves its
  * record and its numWaitThreads count; LoadExec forgets every record. */
 void sr_hle_lwmutex_release_thread(uint32_t thread_uid);
+/* A thread left its wait on `object` without what it waited for, or a thread is torn down: a
+ * semaphore or message pipe serves the threads queued behind it (hle_kernel_sync.c). */
+void sr_hle_object_waiter_left(uint32_t object);
+void sr_hle_sema_release_thread(uint32_t thread_uid);
 void sr_hle_lwmutex_waits_reset(void);
 extern Mutex **s_mutexes;
 extern size_t s_mutex_len;
@@ -1773,7 +1824,6 @@ uint32_t sr_alloc_block_at(uint32_t addr, uint32_t size, const char *name);
 extern CallbackEntry *s_callbacks;
 extern size_t s_callbacks_len;
 /* Callback dispatch passes in progress; the table is compacted only at 0 (hle_kernel_thread.c). */
-extern int s_callback_dispatch_depth;
 int sr_callback_find_in_table(uint32_t uid);
 void hle_register_osk_handlers(void);
 int sr_callback_table_unregister(uint32_t uid);
@@ -1785,6 +1835,7 @@ void nk_lite_poll_pad(void);
 extern uint64_t s_ctrl_live_poll_ns;
 extern uint32_t s_ctrl_live_taps;
 extern int s_ctrl_live_keyboard;
+extern int s_ctrl_live_remapped;
 extern uint32_t s_ctrl_dialog_held;   /* held from a system dialog until released (#5246) */
 uint64_t ctrl_last_read_poll_ns(void);
 /* How many guest calls, of every read path (buffer reads and peeks, latch reads and peeks),
@@ -1793,10 +1844,16 @@ uint64_t ctrl_last_read_poll_ns(void);
 uint64_t ctrl_read_seq(void);
 int ctrl_refresh_allowed(void);
 int ctrl_refresh_newest(uint32_t buttons, uint8_t lx, uint8_t ly, uint64_t poll_ns, uint32_t taps);
+/* That refresh wrote a stick through Ace's remap: counted unless the latch it replaced was. */
+void ctrl_refresh_note_remap(void);
 /* The button pulses a refresh consumed into the newest sample while no guest call has been handed
  * it: the next VBLANK sample carries them, as it would carry the unconsumed pulses without the
  * part. 0 unless a refresh ran. */
 uint32_t ctrl_unread_refresh_taps(void);
+/* The window's presses no guest call has been handed (#5637, hle_input.c). */
+uint32_t ctrl_unread_taps(void);
+void ctrl_taps_drop(void);
+void ctrl_taps_latched(uint32_t taps, int more_owed);
 
 
 /* Success-result exceptions named in the end-of-run summary. sceKernelVolatileMemUnlock is absent:

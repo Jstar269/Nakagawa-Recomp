@@ -1752,6 +1752,8 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.present_scaling = NK_PRESENT_SCALING_SHARP;
     session->config.present_upscale = NK_PRESENT_UPSCALE_OFF;
     session->config.movie_upscale = NK_MOVIE_UPSCALE_OFF;
+    session->config.low_latency = false;
+    session->config.hdr_nits = 0;
     session->config.fast_forward_speed = 3;
     session->config.fps_cap = -1;
     session->config.fullscreen = false;
@@ -3097,8 +3099,9 @@ static void launch_relay_line_done(NkOutputRelay *relay) {
     if (relay->line_length > 0u && relay->line[relay->line_length - 1u] == '\r') relay->line_length--;
     relay->line[relay->line_length] = '\0';
     /* A runtime's refusal before the first frame is a named line of its own, not an event. */
-    if (!relay->line_too_long && (strstr(relay->line, "BOOT_EVENT") != NULL ||
-                                  strstr(relay->line, "SEMANTIC_BOUNDARY: ") != NULL)) {
+    if (!relay->line_too_long && !nk_run_log_line_is_mark(relay->line) &&
+        (strstr(relay->line, "BOOT_EVENT") != NULL ||
+         strstr(relay->line, "SEMANTIC_BOUNDARY: ") != NULL)) {
         nk_platform_mutex_lock(relay->mutex);
         launch_relay_queue_line(relay, relay->line, relay->line_length);
         nk_platform_mutex_unlock(relay->mutex);
@@ -3508,6 +3511,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_scale[32];
     char env_present_scaling[48];
     char env_vsync[32];
+    char env_hdr[32];
     char env_dataroot[NK_MAX_PATH + 16];
     char env_loose_content_roots[NK_LAUNCH_LOOSE_ROOTS_ENV_CAPACITY + 32];
     char env_font[NK_MAX_PATH + 16];
@@ -3695,6 +3699,16 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = movie == NK_MOVIE_UPSCALE_ANIME4K ? "SR_MOVIE_UPSCALE=anime4k"
                           : movie == NK_MOVIE_UPSCALE_FSR1    ? "SR_MOVIE_UPSCALE=fsr1"
                                                               : "SR_MOVIE_UPSCALE=off";
+        /* HDR output (#2298) and low latency (#2299) are Enhanced parts too: the same rule. One
+           inherited value is kept, with the part on or off: SR_LOW_LATENCY=measure, which has no
+           setting and only counts the queued frames (docs/SETUP.md). */
+        if (authentic || session->config.hdr_nits <= 0) snprintf(env_hdr, sizeof(env_hdr), "SR_HDR=off");
+        else snprintf(env_hdr, sizeof(env_hdr), "SR_HDR=%d", session->config.hdr_nits);
+        envp[env_count++] = env_hdr;
+        const char *latency = getenv("SR_LOW_LATENCY");
+        if (authentic) envp[env_count++] = "SR_LOW_LATENCY=off";
+        else if (latency && strcmp(latency, "measure") == 0) envp[env_count++] = "SR_LOW_LATENCY=measure";
+        else envp[env_count++] = session->config.low_latency ? "SR_LOW_LATENCY=on" : "SR_LOW_LATENCY=off";
     }
     envp[env_count++] = env_vsync;
     /* Always set, as the display settings are, so an inherited value never pauses a game. */

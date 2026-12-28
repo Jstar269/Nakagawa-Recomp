@@ -2757,6 +2757,8 @@ static uint32_t io_rename_target(const char *old_guest, const char *given, char 
     if (sr_ms0_classify(old_guest, &leaf) != SR_MS0_OWNED) return 0x80010016u;
     if (sr_ms0_classify(given, &name) != SR_MS0_OWNED)
         return io_path_device_known(given) ? IO_ERROR_CROSS_DEVICE : 0x80010016u;
+    /* PSPAutotests io/file/rename.expected records ms0 to host0 and wildcards in either name. */
+    if (strpbrk(old_guest, "*?") || strpbrk(given, "*?")) return 0x80010016u;
     if (strchr(leaf, ':') || strchr(name, ':')) return 0x80010016u;
     for (const char *c = leaf; *c; c++) if (*c == '/' || *c == '\\') leaf = c + 1;
     for (const char *c = name; *c; c++) if (*c == '/' || *c == '\\') name = c + 1;

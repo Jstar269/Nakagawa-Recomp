@@ -1132,16 +1132,19 @@ class CiPathAdversarialTests(unittest.TestCase):
             (tools / "pack").mkdir(parents=True)
             (tools / "nk_cli.py").write_text("from pack import part\n", encoding="utf-8")
             (tools / "pack" / "__init__.py").write_text("", encoding="utf-8")
-            (tools / "pack" / "part.py").write_text("def load():\n    import helper\n", encoding="utf-8")
-            (tools / "helper.py").write_text("", encoding="utf-8")
+            (tools / "helper.py").write_text("def run(): pass\n", encoding="utf-8")
             (tools / "alone.py").write_text("", encoding="utf-8")
-            ci_paths_module._native_tool_import_closure.cache_clear()
-            try:
-                with patch.object(ci_paths_module, "ROOT", Path(scratch)):
+            self.addCleanup(ci_paths_module._native_tool_import_closure.cache_clear)
+            for statement in ("import helper", "import tools.helper as h", "from tools.helper import run",
+                              "from tools import helper as h", "from .. import helper", "from ..helper import run"):
+                with self.subTest(statement=statement), patch.object(ci_paths_module, "ROOT", Path(scratch)):
+                    (tools / "pack" / "part.py").write_text(f"def load():\n    {statement}\n", encoding="utf-8")
+                    ci_paths_module._native_tool_import_closure.cache_clear()
                     closure = ci_paths_module._native_tool_import_closure()
-            finally:
-                ci_paths_module._native_tool_import_closure.cache_clear()
-        self.assertEqual(closure, frozenset({"tools/nk_cli.py", "tools/pack/", "tools/helper.py"}))
+                    self.assertEqual(closure, frozenset({"tools/nk_cli.py", "tools/pack/", "tools/helper.py"}))
+                    result = classify(["tools/helper.py"], event_name="pull_request", tier="full")
+                    for gate in ("run_native", "run_windows", "run_installer"):
+                        self.assertEqual(result[gate], "true", gate)
 
     def test_an_unreadable_code_generator_makes_every_tool_native(self) -> None:
         ci_paths_module._native_tool_import_closure.cache_clear()

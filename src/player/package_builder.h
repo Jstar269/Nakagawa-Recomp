@@ -262,6 +262,8 @@ typedef struct {
     /* Set by the caller before package_builder_start: Settings > Build speed. It picks
        the job count (--build-speed) and the priority the child starts at. */
     PackageBuildSpeed build_speed;
+    /* The player can offer Fastest for a first build if no other build holds a lock. */
+    bool idle_player;
     /* The build card's speed line: the mode's name from the start, then the child's
        own line once it has planned the jobs (an event's "speed"). */
     char speed_line[192];

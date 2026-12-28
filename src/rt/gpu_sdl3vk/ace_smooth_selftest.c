@@ -107,6 +107,19 @@ static int gpu_open(char *why, size_t cap) {
 #if defined(_WIN32)
     HMODULE lib = LoadLibraryA("vulkan-1.dll");
     if (lib) g.gipa = (PFN_vkGetInstanceProcAddr)(void (*)(void))GetProcAddress(lib, "vkGetInstanceProcAddr");
+#elif defined(__APPLE__)
+    static const char *const candidates[] = {
+        "libvulkan.1.dylib",
+        "libvulkan.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+    };
+    void *lib = NULL;
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !lib; i++)
+        lib = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+    if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
 #else
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
@@ -119,6 +132,32 @@ static int gpu_open(char *why, size_t cap) {
     memset(&ici, 0, sizeof(ici));
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
+#if defined(__APPLE__)
+    /* Only macOS asks for portability drivers (MoltenVK is one); elsewhere it could list a translation
+     * driver next to the real one (#3390). */
+    PFN_vkEnumerateInstanceExtensionProperties enum_inst_ext =
+        (PFN_vkEnumerateInstanceExtensionProperties)g.gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+    const char *inst_ext[1];
+    if (enum_inst_ext) {
+        uint32_t nx = 0;
+        VkExtensionProperties *xs = NULL;
+        if (enum_inst_ext(NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+            (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+            if (enum_inst_ext(NULL, &nx, xs) == VK_SUCCESS) {
+                for (uint32_t i = 0; i < nx; i++) {
+                    if (strcmp(xs[i].extensionName, "VK_KHR_portability_enumeration") == 0) {
+                        inst_ext[0] = "VK_KHR_portability_enumeration";
+                        ici.enabledExtensionCount = 1;
+                        ici.ppEnabledExtensionNames = inst_ext;
+                        ici.flags |= (VkInstanceCreateFlags)0x00000001u;
+                        break;
+                    }
+                }
+            }
+            free(xs);
+        }
+    }
+#endif
     if (!CreateInstance || CreateInstance(&ici, NULL, &g.instance) != VK_SUCCESS) {
         snprintf(why, cap, "no usable Vulkan driver");
         return 0;
@@ -152,11 +191,34 @@ static int gpu_open(char *why, size_t cap) {
     qci.queueFamilyIndex = g.family;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
+    const char *dev_ext[1];
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    {
+        PFN_vkEnumerateDeviceExtensionProperties enum_dev_ext =
+            (PFN_vkEnumerateDeviceExtensionProperties)g.gipa(g.instance, "vkEnumerateDeviceExtensionProperties");
+        if (enum_dev_ext) {
+            uint32_t nx = 0;
+            VkExtensionProperties *xs = NULL;
+            if (enum_dev_ext(g.physical, NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+                (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+                if (enum_dev_ext(g.physical, NULL, &nx, xs) == VK_SUCCESS) {
+                    for (uint32_t i = 0; i < nx; i++) {
+                        if (strcmp(xs[i].extensionName, "VK_KHR_portability_subset") == 0) {
+                            dev_ext[0] = "VK_KHR_portability_subset";
+                            dci.enabledExtensionCount = 1;
+                            dci.ppEnabledExtensionNames = dev_ext;
+                            break;
+                        }
+                    }
+                }
+                free(xs);
+            }
+        }
+    }
     if (CreateDevice(g.physical, &dci, NULL, &g.device) != VK_SUCCESS) {
         /* A device with the queue is there, and could not be made: a failure, not a skip. */
         snprintf(why, cap, "vkCreateDevice failed");
