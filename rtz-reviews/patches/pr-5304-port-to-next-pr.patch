@@ -1,0 +1,106 @@
+diff --git a/docs/COMPATIBILITY.md b/docs/COMPATIBILITY.md
+index 5562f9131..31071b345 100644
+--- a/docs/COMPATIBILITY.md
++++ b/docs/COMPATIBILITY.md
+@@ -460,7 +460,7 @@ usually stop at a named point. SAS reverb in four-channel output logs a warning
+ | Thread scheduler & Kernel synchronization | Works | A cooperative scheduler runs threads with semaphores, mutexes, event flags, message boxes and VBLANK wake-ups. Thread attributes were measured on hardware (CT/ST), and repeatable liveness and starvation workloads are in place ([#290](https://github.com/Jstar269/nakagawa-recomp/issues/290), done). The known gaps in unregistered wait and I/O kernel objects from the hardware conformance matrix have been filled ([#339](https://github.com/Jstar269/nakagawa-recomp/issues/339)). | [#339](https://github.com/Jstar269/nakagawa-recomp/issues/339) |
+ | Filesystem & Disc I/O (ISO9660, XB archives, VFS) | Partially works | A project-authored C reader for ISO9660 discs (`src/player/iso_reader.c`, `nk_iso_extract_game`) and a project-authored XB archive extractor (`src/core/nk_xb.c`). A title manifest can name several loose-content folders, each with its own guest mount point and priority, and those folders drive how the ISO is staged ([#289](https://github.com/Jstar269/nakagawa-recomp/issues/289)); for the flagship game this is checked only on the private route. The runtime has Experimental support for Joliet names, Rock Ridge alternate names and link metadata, and multi-extent files ([#4918](https://github.com/Jstar269/nakagawa-recomp/issues/4918)). It lists symbolic links but refuses to follow them. The runtime reads validated `.xb` archive members directly, without unpacking them first ([#475](https://github.com/Jstar269/nakagawa-recomp/pull/475), [#298](https://github.com/Jstar269/nakagawa-recomp/issues/298)). | [#289](https://github.com/Jstar269/nakagawa-recomp/issues/289), [#298](https://github.com/Jstar269/nakagawa-recomp/issues/298) |
+ | Encrypted executables & DRM (PGD / amctrl) | Partially works | For UMD disc images, the player decrypts the encrypted `EBOOT.BIN` and disc modules on your own device with built-in game tables taken from PPSSPP ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)), into `<user data>/titles/<DISC_ID>/decrypted/`, and checks that each one is a valid ELF32/MIPS program first. A file it can't decrypt stops as `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE` with a named reason; a plain copy you put in that folder under its disc file name or manifest module name is used instead and never replaced. The separate Experimental font importer does not change game decryption. The game route refuses firmware by tag, by form and, in a disc image, by path ([how](SETUP.md#encrypted-executables)). Built-in decryption was first added in [#548](https://github.com/Jstar269/nakagawa-recomp/pull/548) and [#550](https://github.com/Jstar269/nakagawa-recomp/pull/550), removed in [#1187](https://github.com/Jstar269/nakagawa-recomp/pull/1187), and is back since [#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494). A PSN release of a UMD game (`EBOOT.PBP` holding an NPUMDIMG disc image) is converted once into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso` and then decrypted the same way; PSOne Classics are refused as `PSONE_CLASSIC_UNSUPPORTED`. PGD-protected data files on your own disc image are decrypted in memory while the game runs, with the key the game supplies, and nothing decrypted is written out. This runs automatically, with no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)); it follows PPSSPP and has not been compared with a PSP. PSP-EDAT data files (`.EDAT`, such as PSN add-on content) are decrypted the same way, in memory and with no setting, from your disc image or the game's Memory Stick folder ([#5124](https://github.com/Jstar269/Nakagawa-Recomp/issues/5124), [how](SETUP.md#encrypted-executables)). An encrypted package that carries data other than an NPUMDIMG image is refused as `PBP_PACKAGE_UNSUPPORTED`, and console-bound PGD and EDAT files need [your PSP's Fuse ID](SETUP.md#console-bound-content-your-psps-fuse-id) ([#5126](https://github.com/Jstar269/nakagawa-recomp/issues/5126)). | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+-| Package building & Runtime launch (Native player) | Partially works | The player finds, checks and starts the runtime packages in `<user data>/packages/<DISC_ID>/`, and the display smoke fixture (`display-smoke-v1`). The library's **BUILD PACKAGE** button (or `tools/nk_cli.py build-package <disc_id>`) builds a package with live progress and a cancel button (PR [#465](https://github.com/Jstar269/nakagawa-recomp/pull/465)), and the build report names every part the package still can't handle, including PGD-protected data ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). Every package builds with the public backends ([#473](https://github.com/Jstar269/nakagawa-recomp/pull/473)), and building and playing your own disc works end to end in the player ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). A catalogued, non-experimental title whose developer runtime can be found starts without a package ([#483](https://github.com/Jstar269/nakagawa-recomp/pull/483)). A raw ISO with no title manifest takes the same steps: adding it writes a local Experimental title profile (`src/player/main.c`), and the build uses the C toolchain the release ZIP carries (a player built from source downloads it after you agree, or uses one you installed). In the whole-library run of 2026-10-31, 753 of 755 images built; in the one hidden first launch each got, with no input, 389 were still running when it ended, 259 stopped at a named limit and 105 ended without naming a cause ([whole library](#whole-library), [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). | [#296](https://github.com/Jstar269/nakagawa-recomp/issues/296), [#297](https://github.com/Jstar269/nakagawa-recomp/issues/297), [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
++| Package building & Runtime launch (Native player) | Partially works | The player finds, checks and starts the runtime packages in `<user data>/packages/<DISC_ID>/`, and the display smoke fixture (`display-smoke-v1`). The library's **BUILD PACKAGE** button (or `tools/nk_cli.py build-package <disc_id>`) builds a package with live progress and a cancel button (PR [#465](https://github.com/Jstar269/nakagawa-recomp/pull/465)), and the build report names what a package still needs from you: your own PSP fonts, and [your PSP's Fuse ID](SETUP.md#console-bound-content-your-psps-fuse-id) for console-bound PGD data ([#5126](https://github.com/Jstar269/nakagawa-recomp/issues/5126)). Every package builds with the public backends ([#473](https://github.com/Jstar269/nakagawa-recomp/pull/473)), and building and playing your own disc works end to end in the player ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). A catalogued, non-experimental title whose developer runtime can be found starts without a package ([#483](https://github.com/Jstar269/nakagawa-recomp/pull/483)). A raw ISO with no title manifest takes the same steps: adding it writes a local Experimental title profile (`src/player/main.c`), and the build uses the C toolchain the release ZIP carries (a player built from source downloads it after you agree, or uses one you installed). In the whole-library run of 2026-10-31, 753 of 755 images built; in the one hidden first launch each got, with no input, 389 were still running when it ended, 259 stopped at a named limit and 105 ended without naming a cause ([whole library](#whole-library), [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). | [#296](https://github.com/Jstar269/nakagawa-recomp/issues/296), [#297](https://github.com/Jstar269/nakagawa-recomp/issues/297), [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+ | Host platform support (OS) | Partially works | Windows 11 x64 is fully supported with SDL3 and Vulkan. Linux x64 is Experimental: v0.1.0 is the first release with a Linux player, as an Experimental archive ([install and what to check](SETUP.md#linux-x64-archive-experimental)), and the player also builds from source. Hosted CI builds the runtime and the installed player and smoke-tests them without a display; a window, sound and controllers on a real Linux desktop are unreported ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)). The Steam Deck is untested ([#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057)). Android ARM64 is Experimental: the launcher builds locally for arm64-v8a and x86_64, and hosted CI builds only the arm64-v8a launcher APK; v0.1.0 is the first release with an APK ([#4004](https://github.com/Jstar269/nakagawa-recomp/issues/4004)). Packages built on a PC have started on one phone, but gameplay from them is unverified and there is no supported-device list yet ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md), [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)). macOS on Apple Silicon ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)) is not supported. | [#306](https://github.com/Jstar269/nakagawa-recomp/issues/306), [#329](https://github.com/Jstar269/nakagawa-recomp/issues/329), [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360), [#4004](https://github.com/Jstar269/nakagawa-recomp/issues/4004), [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057) |
+ 
+ ### Making room on the Memory Stick
+diff --git a/tools/nk_cli.py b/tools/nk_cli.py
+index 60258837b..a088c3630 100644
+--- a/tools/nk_cli.py
++++ b/tools/nk_cli.py
+@@ -5124,7 +5124,7 @@ def _package_validate(st):
+     backends_mode = "public"
+     backend_limits = [
+         "Fonts: import your own PSP fonts; the public PGF reader is available for supported inputs.",
+-        "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
++        "Console-bound PGD data needs your PSP's Fuse ID.",
+     ]
+     try:
+         package_json = package_cache.read_bounded_json(build_dir / "package.json")
+diff --git a/tools/test_iso_parity.py b/tools/test_iso_parity.py
+index 8acb0aea1..635391455 100644
+--- a/tools/test_iso_parity.py
++++ b/tools/test_iso_parity.py
+@@ -4453,7 +4453,7 @@ int main(int argc, char **argv) {
+                     "backends": "public" if public else "private",
+                     "limits": [
+                         "Fonts: import your own PSP fonts; the public PGF reader is available for supported inputs.",
+-                        "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
++                        "Console-bound PGD data needs your PSP's Fuse ID.",
+                     ] if public else [],
+                 }),
+                 encoding="utf-8",
+@@ -4482,7 +4482,7 @@ int main(int argc, char **argv) {
+             self.assertEqual(completion.get("backends"), "public")
+             self.assertEqual(completion.get("limits"), [
+                 "Fonts: import your own PSP fonts; the public PGF reader is available for supported inputs.",
+-                "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
++                "Console-bound PGD data needs your PSP's Fuse ID.",
+             ])
+ 
+ 
+diff --git a/tools/test_production_smoke.py b/tools/test_production_smoke.py
+index 47758caff..b7fbfa06a 100644
+--- a/tools/test_production_smoke.py
++++ b/tools/test_production_smoke.py
+@@ -1832,7 +1832,7 @@ class TestProductionSmokePackage(unittest.TestCase):
+         self.assertEqual(report.get("optimization"),
+                          {"recomp_opt": package_cache.PACKAGE_RECOMP_OPT, "fallback_units": []})
+         self.assertIn("fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)", report.get("limits", []))
+-        self.assertIn("PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)", report.get("limits", []))
++        self.assertIn("Console-bound PGD data needs your PSP's Fuse ID (#5126)", report.get("limits", []))
+ 
+     def test_bad_executable_is_rejected_with_a_named_reason(self):
+         bad_elf = self.root / "bad.elf"
+@@ -7110,9 +7110,10 @@ class TestProductStatusCopy(unittest.TestCase):
+     The player builds runtime packages from the library (#465/#469) and the
+     clean-room public PGF reader landed in #474, closing #349, so wizard,
+     checklist and completion-manifest text that still described those as
+-    missing was a false product claim. Boundaries that really are unavailable
+-    stay named with their tracking issue: PGD-protected data, and encrypted
+-    executables the built-in tables cannot decrypt (#308).
++    missing was a false product claim. Boundaries that really are there stay
++    named with their tracking issue: console-bound PGD data without the user's
++    Fuse ID (#5126), and encrypted executables the built-in tables cannot
++    decrypt (#308).
+     """
+ 
+     def _source(self, relative: str) -> str:
+@@ -7193,7 +7194,7 @@ class TestProductStatusCopy(unittest.TestCase):
+             cli_source,
+         )
+         self.assertIn(
+-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
++            "Console-bound PGD data needs your PSP's Fuse ID.",
+             cli_source,
+         )
+         report_source = self._source("tools/title_codegen_plan.py")
+@@ -7203,7 +7204,7 @@ class TestProductStatusCopy(unittest.TestCase):
+             report_source,
+         )
+         self.assertIn(
+-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)",
++            "Console-bound PGD data needs your PSP's Fuse ID (#5126)",
+             report_source,
+         )
+         self.assertNotIn("public font reader in the works (#349)", report_source)
+diff --git a/tools/title_codegen_plan.py b/tools/title_codegen_plan.py
+index 1bb6e0399..78ee7937c 100644
+--- a/tools/title_codegen_plan.py
++++ b/tools/title_codegen_plan.py
+@@ -3335,7 +3335,7 @@ def build_package(
+         backends_mode = "public"
+         backend_limits = [
+             "fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)",
+-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)",
++            "Console-bound PGD data needs your PSP's Fuse ID (#5126)",
+         ]
+         from package_notices import runtime_source_commit
+         # The runtime source commit as the install record (or the checkout) records

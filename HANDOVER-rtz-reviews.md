@@ -2,52 +2,86 @@
 
 Branch `claude/rtz-reviews-20261228`, based on main 26371af4ca8b (#6149 landed). It holds only this file, the reviews and
 patches under `rtz-reviews/`. Take single patches from it; don't merge the branch. Nothing was posted on GitHub and
-nothing was pushed to an author's branch.
+nothing was pushed to an author's branch. State: 28 Dec 2026, 22:50Z.
 
 ## Verdicts
 
-| Branch | Exact head | Verdict | Review |
+| What | Exact head | Verdict | Review |
 | --- | --- | --- | --- |
-| claude/festive-carson-8ekcab | feff305a757d | **APPROVE** | [text](rtz-reviews/festive-carson-8ekcab.md) |
+| claude/homebrew-saves-5625-20261228 | 61fea372d564 | **CHANGES** | [text](rtz-reviews/homebrew-saves-5625.md) |
 | claude/hopeful-ramanujan-qqof2y | 9e58b8afc2b8 | **CHANGES** | [text](rtz-reviews/hopeful-ramanujan-qqof2y.md) |
 | claude/relaxed-bohr-xgsh7p-compiler-comparison | 40a4efad07e5 | **CHANGES** | [text](rtz-reviews/relaxed-bohr-xgsh7p-compiler-comparison.md) |
+| Pull request 5304 | ad06e6136d91 | **CHANGES**, port ready | [text](rtz-reviews/pr-5304.md) |
+| claude/unpack-on-first-build-4266-20261228 | 3f1866a93981 | **APPROVE** | [text](rtz-reviews/unpack-on-first-build-4266.md) |
+| claude/festive-carson-8ekcab | feff305a757d | **APPROVE** | [text](rtz-reviews/festive-carson-8ekcab.md) |
+| Pull request 5317 | 131ae84c766e | **APPROVE** | [text](rtz-reviews/pr-5317.md) |
+| Pull request 5064 | 19d819fc8a8b | **APPROVE** | [text](rtz-reviews/pr-5064.md) |
 
-Each reviewer was a separate agent that had seen neither the author's reports nor another opinion. The blocking findings
-below were then run again by the lane itself.
+Each reviewer was a separate agent that had been given no other opinion and took the author's report as claims to check.
+The lane itself ran the main blocking input of the saves and of the stack switch again, on the old and
+the new code, and ran the tests of every patch with and without the change it checks. The other findings rest on the
+reviewer's run alone.
 
-## What to do with each
+## For the Laptop Lead
 
-### claude/festive-carson-8ekcab: land it after #6153
-- New on top of #6153 (870f8810): 11 files, +342/-116. While 870f8810 is a real parent of the joint tree, `git merge`
-  has no conflict. After a squash of #6153 it conflicts in 7 files; the review says which difference to apply instead.
-- Take the test repair along: `git apply rtz-reviews/patches/festive-carson-8ekcab-run-off-ends-test.patch`. It adds the
-  two missing cases for `_run_off_ends`. Checked: without it two wrong variants of `tools/analyze.py:3014` pass all
-  tests, with it both fail, and the module passes (41 tests).
-- Leave the `Claude-Session:` lines out of the landing message.
-- `docs/ARCHITECTURE.md:991-994` promises a little more than the code does; the review has the wording.
+### claude/homebrew-saves-5625-20261228 (#5625 and the rest): two repairs before it lands
+1. **A save that came with the program's folder is in no backup, and nobody is told.** A player copies a homebrew
+   program with its saves from a PSP and adds it. Back up saves, the program overwrites the save, Restore: the page
+   says that it worked, and the save still is the overwritten one. 16aba824435e brought the old save back. Run again
+   here: "100 hours" comes back on 16aba824435e, "0 hours" stays on 61fea372d. The review has a repair in six steps. If
+   the sentence in the guide is meant to be enough, the program still must not say "restored" and "no saves" there.
+2. **With ac67e582ba06 merged, a homebrew backup with non-ASCII file names is refused whole** when one of its files is
+   gone from the stick. The review has the five lines; the reviewer ran the whole state test with them on that merge.
+- Take ac67e582ba06 first or together, and the older lane before the new part.
+- The trap in `nk_zip.c` is real: the wrong side compiles with `-Werror` and drops every note in a backup. Run
+  `test_nk_zip` and `test_homebrew_backup_holds_what_the_program_wrote`.
+- Worth repairing: 4,000 files beside the program make one backup take 18 s, 0.08 s before.
+- Five rules have no test that notices when they are gone; each would lose a save silently.
+- `rtz-reviews/patches/homebrew-saves-5625-scenarios.c.txt` holds the reviewer's scenarios.
 
-### claude/hopeful-ramanujan-qqof2y: don't land it yet
-- It repairs a one-way stack switch that a jump splits, but it breaks the round trip: a function that loads another
-  stack's pointer, jumps, switches, calls, jumps again and moves its own `$sp` back. On main its caller gets the right
-  `$sp`; with this branch it gets the other stack's, with no message. Run again here: right on b969b790, 0x220 too low on
-  9e58b8af.
-- No small repair. The author's session has to hand on where the chain left its frame, or leave such bodies alone. The
-  review has the program, a table of 48 cuts to pin as a test, and six test gaps that hide real mistakes.
-- When it is joined with main: an entry that takes or hands on marks must not use the shared frame walk
-  (`region.frame`). The branch's own tests don't notice when that is forgotten.
+### claude/unpack-on-first-build-4266-20261228 (#4266): approved
+- Merge fcf4af5f48aa first; one small conflict in `tools/stage_install.py`.
+- On main 26371af4ca8b 11 files conflict, and **two places merge silently and then stop the release packer**:
+  `_BADGE_LINK_RE` in `tools/lint_docs.py` is gone, and `analyzer_sources_sha256` takes the source root now. The tests
+  notice both. The review lists each resolution, the two for Play online's build and the factory reset among them.
+- Before a release, repair N1: each of the 2,900 files is closed and opened again only to flush it, and there is no
+  second try, so a virus scanner that holds one could stop the whole unpacking. Assumed, not measured.
+- N2: extra bytes between the files of `source.zip` pass the audit.
+
+## For the Desktop Lead
+
+### claude/festive-carson-8ekcab: approved, and already taken
+952db9620 on claude/round-translation-20261228 carries it with both missing test cases and the corrected wording. The
+patch file for it here is no longer needed.
+
+### claude/hopeful-ramanujan-qqof2y: not yet
+- It repairs a one-way stack switch that a jump splits, but breaks the round trip: load another stack's pointer, jump,
+  switch, call, jump, move the own `$sp` back. The caller then gets a wrong `$sp`, with no message. Run again here:
+  right on b969b790, wrong on 9e58b8af.
+- The author's session has read this review and started over on the joint tree (4b891c92ca6c, a merge that leaves its own change out). **Its
+  new head has no verdict and needs a second look.** The table of cuts in the review is what to hold it against.
 
 ### claude/relaxed-bohr-xgsh7p-compiler-comparison: don't merge it, take one part
-- main already has a newer answer to #317 from #6145: 13 gates and the package levels. This branch has the older tool
-  with 10 gates. Five files conflict, and taking the branch's side drops three gates while its own tests stay green.
-- Keep main's `tools/compiler_compare.py`, its test, `tools/README.md` and `mk/cosim_snapshot.mk`. The new and useful
-  part is the speed study in `docs/COMPILER_COMPARISON.md`; the review lists the sections to add and the lines to leave.
-- For the maintainer: whether #317 closes. main's page still lists what remains.
+- main has a newer answer to #317 from #6145: 13 gates and the package levels. This branch has the older tool with 10
+  gates. Five files conflict, and taking the branch's side drops three gates while its own tests stay green.
+- Keep main's `tools/compiler_compare.py`, its test, `tools/README.md` and `mk/cosim_snapshot.mk`. The new and useful part
+  is the speed study in `docs/COMPILER_COMPARISON.md`; the review lists the sections to add and the lines to leave.
 
-## In progress
-- claude/unpack-on-first-build-4266-20261228 (3f1866a93981) and claude/homebrew-saves-5625-20261228 (61fea372d564),
-  asked for by the Laptop Lead. Findings only; the repairs stay with the laptop.
-- Then the contributors' pull requests 5317, 5304 and 5064.
+### Contributors' pull requests
+| Pull request | What to land | Checked |
+| --- | --- | --- |
+| 5317 (#3390, tracks) | The pull request as it is, then `patches/pr-5317-follow-up.patch`. Both fit main and 027ea6877436 without a conflict. | The new test fails with the pull request's five recipes and passes with the patch |
+| 5304 (closes #5096) | `patches/pr-5304-port-to-main.patch`, or `pr-5304-port-to-next-pr.patch` on 027ea6877436, with the contributor as author. Not the branch: its sentence is no longer true since #6144. | 230 tests pass; back on main's sentence, the text test fails |
+| 5064 | `patches/pr-5064-port-to-main.patch`, the same commit on today's main, with its author and `Signed-off-by:` line. Fits 027ea6877436 too. | The new test fails without the change and passes with it |
+
+## For the maintainer
+- New wording for players and the build report, 5304: "Console-bound PGD data needs your PSP's Fuse ID."
+- New wording for saves, already in the branch: "Not restored, because the program was changed or removed after this
+  backup: %s." Proposed for finding 1: "This program hasn't changed or added a file since you added it, so there is
+  nothing to back up yet."
+- New wording for the build tools: the list is at the end of that review.
+- Whether #317 closes. main's page still lists what remains.
 
 ## Not run in any of these
-Windows, hosted CI, SDL3 targets, a real game, a PSP, PSPSDK programs, `tools/mypy_baseline.py` (it wants mypy 2.5.0) and
-`contrib-check` as a whole. Each review lists its own gaps.
+Windows, macOS, Android, hosted CI, SDL3 targets and the launcher's window tests, a real game, a PSP, PSPSDK programs,
+`tools/mypy_baseline.py` (it wants mypy 2.5.0) and `contrib-check` as a whole. Each review lists its own gaps.

@@ -1,0 +1,30 @@
+diff --git a/src/core/nk_decrypt_main.c b/src/core/nk_decrypt_main.c
+index 62c7a5e7f..12382787f 100644
+--- a/src/core/nk_decrypt_main.c
++++ b/src/core/nk_decrypt_main.c
+@@ -367,7 +367,7 @@ static int load_keys(NkKeystore *ks, const char *key_path)
+         return 0;
+     }
+     if (nk_keystore_load_file(ks, key_path, key_err, sizeof(key_err)) != NK_PSP_OK) {
+-        printf("KEYFILE_INVALID %s\n", key_err);
++        printf("KEY_FILE_INVALID %s\n", key_err);
+         return 6;
+     }
+     return 0;
+diff --git a/tools/test_failure_codes.py b/tools/test_failure_codes.py
+index a712d6365..8b129fe95 100644
+--- a/tools/test_failure_codes.py
++++ b/tools/test_failure_codes.py
+@@ -430,6 +430,12 @@ class DecryptTests(unittest.TestCase):
+         self.assertIsNone(decrypt_tool.status_code(0))
+         self.assertEqual(decrypt_tool.status_code(2), "INTERNAL_ERROR")
+ 
++    def test_key_file_diagnostic_uses_registered_decrypt_code(self) -> None:
++        diagnostic = _c_function("src/core/nk_decrypt_main.c", "load_keys")
++        emitted = set(re.findall(r'"([A-Z_]+) %s\\n"', diagnostic))
++        self.assertIn("KEY_FILE_INVALID", codes_in("decrypt"))
++        self.assertIn("KEY_FILE_INVALID", emitted)
++
+ 
+ class DiscTests(unittest.TestCase):
+     def test_every_disc_refusal_is_a_disc_code(self) -> None:

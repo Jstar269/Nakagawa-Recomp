@@ -1,0 +1,96 @@
+diff --git a/mk/cosim_snapshot.mk b/mk/cosim_snapshot.mk
+index 4f705e293..0e7fcee94 100644
+--- a/mk/cosim_snapshot.mk
++++ b/mk/cosim_snapshot.mk
+@@ -311,7 +311,7 @@ VERIFY_GENERATOR := tests/fixtures/verify/generate.py
+ VERIFY_DRIVER    := tests/fixtures/verify/selftest.py
+ VERIFY_CORE_SRCS := $(filter-out src/rt/snapshot_runner.c,$(SNAPSHOT_RUNNER_SRCS)) src/rt/verify.c
+ # Preprocess one hooked runtime unit as the default build compiles it: no -DSR_VERIFY.
+-VERIFY_PREPROCESS = $(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -I$(BUILD_DIR) $(HLE_INCLUDES) -E -P src/rt/$(1).c -o $(BUILD_DIR)/default_$(1).i
++VERIFY_PREPROCESS = $(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -I$(BUILD_DIR) -E -P src/rt/$(1).c -o $(BUILD_DIR)/default_$(1).i
+ VERIFY_GAME_VARS = GAME_NAME=verify GAME_ELF=$(VERIFY_FIXTURE)/guest.prx \
+ 	GAME_BASE=$(SNAPSHOT_BASE_ADDR) GAME_ENTRY=$(SNAPSHOT_BASE_ADDR) \
+ 	GAME_PSP_HEADER=$(VERIFY_FIXTURE)/guest.psp GAME_EXTRA_ELFS= TITLE_MANIFEST= \
+diff --git a/mk/selftests.mk b/mk/selftests.mk
+index 2cf170ad0..dfeab4a89 100644
+--- a/mk/selftests.mk
++++ b/mk/selftests.mk
+@@ -925,7 +925,7 @@ psmf-media-selftest: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_TITLE_CONFI
+ 	$(CC) $(CFLAGS) $(FUZZ_SAN_FLAGS) -Isrc/rt -std=c11 -Werror -c src/rt/psmf_producer.c -o $(BUILD_DIR)/psmf_producer_media_selftest.o
+ 	$(CC) $(CFLAGS) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Werror -ffunction-sections -fdata-sections -c tests/native/psmf_media_selftest.c -o $(BUILD_DIR)/psmf_media_selftest.o
+ 	$(file >$(BUILD_DIR)/psmf_media_selftest.rsp,$(BUILD_DIR)/psmf_producer_media_selftest.o $(BUILD_DIR)/psmf_media_selftest.o $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o)
+-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) $(HLE_INCLUDES) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
++	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
+ 		-o $(BUILD_DIR)/psmf_media_selftest.exe \
+ 		$(HLE_SRCS) @$(BUILD_DIR)/psmf_media_selftest.rsp \
+ 		$(PSMF_MEDIA_LIBS) $(LDFLAGS) $(LIBS) $(LD_GC_SECTIONS)
+@@ -939,7 +939,7 @@ psmf-media-selftest-csc-mutant: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_
+ 	$(NK_REQUIRE_POSIX_SHELL)
+ 	$(CC) $(CFLAGS) $(FUZZ_SAN_FLAGS) -Isrc/rt -std=c11 -Werror -c src/rt/psmf_producer.c -o $(BUILD_DIR)/psmf_producer_media_selftest_csc_mutant.o
+ 	$(CC) $(CFLAGS) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Werror -ffunction-sections -fdata-sections -DSR_MPEG_CSC_NO_WRITE_MUTANT -c tests/native/psmf_media_selftest.c -o $(BUILD_DIR)/psmf_media_selftest_csc_mutant.o
+-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) $(HLE_INCLUDES) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
++	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
+ 		-o $(BUILD_DIR)/psmf_media_selftest_csc_mutant.exe \
+ 		$(BUILD_DIR)/psmf_producer_media_selftest_csc_mutant.o $(BUILD_DIR)/psmf_media_selftest_csc_mutant.o \
+ 		$(HLE_SRCS) $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o \
+@@ -976,9 +976,9 @@ PSMF_MEDIA_FOCUSED_OBJS := $(PSMF_MEDIA_FOCUSED_RT_OBJS) \
+ psmf-media-focused-selftest: native-core-objects-core $(PSMF_MEDIA_FOCUSED_RT_OBJS) $(HLE_OBJS) $(RT_GE_O) $(GENERIC_TITLE_CONFIG_HEADER) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o tests/native/hle_focus_media_stubs.c tools/hle_focus_check.py
+ 	$(CC) $(CFLAGS) $(FUZZ_SAN_FLAGS) -Isrc/rt -std=c11 -Werror -c src/rt/psmf_producer.c -o $(BUILD_DIR)/psmf_producer_media_selftest.o
+ 	$(CC) $(CFLAGS) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Werror -ffunction-sections -fdata-sections -c tests/native/psmf_media_selftest.c -o $(BUILD_DIR)/psmf_media_selftest.o
+-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(HLE_INCLUDES) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Werror -c tests/native/hle_focus_media_stubs.c -o $(BUILD_DIR)/hle_focus_media_stubs.o
++	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Werror -c tests/native/hle_focus_media_stubs.c -o $(BUILD_DIR)/hle_focus_media_stubs.o
+ 	$(file >$(BUILD_DIR)/psmf_media_focused_selftest.rsp,$(BUILD_DIR)/psmf_producer_media_selftest.o $(BUILD_DIR)/psmf_media_selftest.o $(PSMF_MEDIA_FOCUSED_OBJS) $(RT_GE_O) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o)
+-	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) $(HLE_INCLUDES) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
++	$(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(FLIGHT_IDENTITY_DEFS) $(FUZZ_SAN_FLAGS) -DSR_MPEG_MEDIA_SELFTEST -Isrc/rt -std=c11 -Wno-unused-function -ffunction-sections -fdata-sections \
+ 		-o $(BUILD_DIR)/psmf_media_focused_selftest.exe \
+ 		$(HLE_MEDIA_FOCUS_SRCS) $(BUILD_DIR)/hle_focus_media_stubs.o @$(BUILD_DIR)/psmf_media_focused_selftest.rsp \
+ 		$(PSMF_MEDIA_LIBS) $(LDFLAGS) $(LIBS) $(LD_GC_SECTIONS)
+diff --git a/tools/test_build_truth.py b/tools/test_build_truth.py
+index 39b56878c..9198b1bd7 100644
+--- a/tools/test_build_truth.py
++++ b/tools/test_build_truth.py
+@@ -5620,7 +5620,8 @@ class LinkerSpellingTests(unittest.TestCase):
+                      "LINK_MAP=probe.map",
+                      "--eval", "nkprobe: ; @echo LD_GC_SECTIONS=$(LD_GC_SECTIONS); "
+                                "echo LINK_MAP_ARG=$(LINK_MAP_ARG); "
+-                               "echo RUNPATH=$(PLAYER_RUNPATH_FLAGS)",
++                               "echo RUNPATH=$(PLAYER_RUNPATH_FLAGS); "
++                               "echo DARWIN_SOURCE=$(filter -D_DARWIN_C_SOURCE,$(CFLAGS))",
+                      "nkprobe"],
+                     cwd=ROOT, capture_output=True, text=True, check=False,
+                 )
+@@ -5636,6 +5637,34 @@ class LinkerSpellingTests(unittest.TestCase):
+                     self.assertIn(f"LD_GC_SECTIONS={expected}", lines)
+                     self.assertIn(f"LINK_MAP_ARG={link_map}", lines)
+                     self.assertIn(f"RUNPATH=-Wl,-rpath,{origin}" if origin else "RUNPATH=", lines)
++                    # Only a build for the Mac itself needs the Darwin declarations back.
++                    define = "-D_DARWIN_C_SOURCE" if origin == "@loader_path" else ""
++                    self.assertIn(f"DARWIN_SOURCE={define}", lines)
++
++    def test_the_vendored_libav_headers_come_before_an_installed_one(self) -> None:
++        """Homebrew's prefix holds FFmpeg's libavutil/ beside the Vulkan headers, so a compile
++        line that names the SDK's folder first takes the wrong libavutil/common.h (#3390)."""
++        make = shutil.which("mingw32-make") or shutil.which("make")
++        if not make:
++            self.skipTest("GNU Make is required")
++        with tempfile.TemporaryDirectory(prefix="nakagawa-libav-order-") as temp:
++            root = Path(temp).as_posix()
++            completed = subprocess.run(
++                [make, "--no-print-directory", "-n", "-B", "GAME_NAME=probe", "OS=", "CC=gcc",
++                 f"PYTHON={Path(sys.executable).as_posix()}", f"VULKAN_SDK={root}/sdk",
++                 f"BUILD_ROOT={root}", f"BUILD_DIR={root}", "--eval",
++                 "nk-preprocess-probe: ; $(call VERIFY_PREPROCESS,recomp)", "nk-preprocess-probe",
++                 "runtime-objects", "atrac3p-selftest", "atrac3p-bridge-selftest",
++                 "videocodec-selftest", "hle-thread-selftest-build", "psmf-media-selftest",
++                 "psmf-media-selftest-csc-mutant", "psmf-media-focused-selftest"],
++                cwd=ROOT, capture_output=True, text=True, check=False,
++            )
++        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
++        vendored, sdk = "-Isrc/rt/atrac3p/libavutil ", f'-I"{root}/sdk/include"'
++        commands = [line for line in completed.stdout.replace("\\\n", " ").splitlines()
++                    if vendored in line and sdk in line]
++        self.assertGreater(len(commands), 60)
++        self.assertEqual([line[-120:] for line in commands if line.index(vendored) > line.index(sdk)], [])
+ 
+     def test_the_build_host_is_detected_when_not_given(self) -> None:
+         make = shutil.which("mingw32-make") or shutil.which("make")

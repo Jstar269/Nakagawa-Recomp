@@ -1,0 +1,255 @@
+/* The review's scenarios, to include in a scratch copy of tests/native/test_player_state.c just before main(), with
+ * `if (argc == 3 && strcmp(argv[1], "--adv") == 0) { native_test_create_root("adv");
+ * native_test_isolate_user_data_roots(); adv_case(atoi(argv[2])); return 0; }` at the start of main(). Case 1 is blocking
+ * finding 1. They print what happens; they assert almost nothing, so they are no tests yet. */
+/* Reviewer's own cases. Each prints what happened; nothing is asserted about the result under test. */
+#include <sys/stat.h>
+#include <unistd.h>
+#include <time.h>
+#define SAY(...) do { printf("ADV " __VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
+static const char *adv_result(PlayerSavesResult r) {
+    return r == PLAYER_SAVES_DONE ? "DONE" : r == PLAYER_SAVES_NOTHING ? "NOTHING" :
+           r == PLAYER_SAVES_FAILED ? "FAILED" : "OTHER";
+}
+typedef struct {
+    StickFixture s; char source[NK_MAX_PATH * 2], iso[NK_MAX_PATH], key[NK_MAX_DISC_ID_LEN];
+    uint8_t program[128]; int game; unsigned minute;
+} Adv;
+static void adv_make(Adv *a, const char *disc, unsigned salt, const char *folder) {
+    char error[2048];
+    memset(a, 0, sizeof(*a));
+    build_synthetic_mips_elf(a->program);
+    memset(a->program + 64, 0, 4);
+    a->program[84] ^= (uint8_t)salt;
+    stick_fixture_make(&a->s, disc);
+    char rel[128]; snprintf(rel, sizeof(rel), "adv-%s/%s", disc, folder);
+    stick_test_path(a->source, sizeof(a->source), native_test_get_root(), rel);
+    stick_test_file(a->source, "DATA.BIN", "the program's data");
+    stick_test_file(a->source, "SAVE.DAT", "100 hours on the PSP");
+    stick_test_file(a->source, "levels/ONE.BIN", "level one");
+    homebrew_stick_version(a->s.app, a->source, disc, a->program, a->iso, a->key);
+    assert(nk_pbp_homebrew_seed_memstick(a->iso, folder, a->s.paths.stick, error, sizeof(error)));
+    a->game = player_app_find_game_by_disc_id(a->s.app, a->key);
+}
+static PlayerSavesResult adv_back(Adv *a, char *zip, char *error) {
+    char stamp[16]; snprintf(stamp, sizeof(stamp), "20261228-2%u%02u00", a->minute / 60u, a->minute % 60u); ++a->minute;
+    zip[0] = error[0] = 0;
+    return player_app_back_up_saves(a->s.app, a->game, stamp, PLAYER_SAVE_BACKUP_MANUAL, zip, NK_MAX_PATH, error, 1536);
+}
+static PlayerSavesResult adv_restore(Adv *a, const char *zip, char *kept, char *error) {
+    char stamp[16]; snprintf(stamp, sizeof(stamp), "20261228-2%u%02u00", a->minute / 60u, a->minute % 60u); ++a->minute;
+    kept[0] = error[0] = 0;
+    return player_app_restore_saves(a->s.app, a->game, zip, stamp, kept, NK_MAX_PATH, error, 1536);
+}
+static void adv_list(const char *zip) {
+    NkZipReader *r = NULL; NkZipError err;
+    if (nk_zip_reader_open_file(&r, zip, &err) != NK_ZIP_OK) { SAY("  zip unreadable"); return; }
+    printf("ADV   note [%.40s...] entries:", nk_zip_reader_comment(r));
+    for (size_t i = 0; i < nk_zip_reader_count(r) && i < 14; ++i) { NkZipEntryInfo e; nk_zip_reader_entry(r, i, &e); printf(" %s", e.name); }
+    putchar('\n'); nk_zip_reader_close(r);
+}
+static void adv_read(const char *root, const char *rel, char *out) {
+    char p[NK_MAX_PATH * 3]; stick_test_path(p, sizeof(p), root, rel);
+    FILE *f = fopen(p, "rb"); out[0] = 0; if (!f) { strcpy(out, "(missing)"); return; }
+    size_t n = fread(out, 1, 60, f); out[n] = 0; fclose(f);
+}
+static void adv_own_folder(void) {
+    char error[1536], kept[NK_MAX_PATH], p[NK_MAX_PATH * 3]; PlayerSavesResult r;
+ /* own folder of a disc game: a backup that a shared stick made without the install, no note */
+        RemovalFixture f; NkZipError z; removal_fixture_make(&f, "ADW00016"); PlayerApp *app = removal_test_app(&f, "ADW00016");
+        static const char *const units[] = {"PSP/SAVEDATA/ADW00016S1"}; char backups[NK_MAX_PATH];
+        SAY("16 place: %d (0 old folder)", (int)player_app_saves_place(NULL));
+        removal_test_path(p, sizeof(p), f.saves, "SAVE.BIN", NULL, NULL); (void)nk_remove_utf8(p);
+        stick_test_file(f.saves, "PSP/SAVEDATA/ADW00016S1/DATA.BIN", "in the zip"); stick_test_file(f.saves, "PSP/GAME/ADW00016DLC/PARAM.PBP", "bought");
+        stick_test_file(f.saves, "PSP/SAVEDATA/ADW00016S2/DATA.BIN", "later");
+        assert(player_app_save_backup_folder(&app->games[0], backups, sizeof(backups))); assert(nk_platform_mkdir_p(backups));
+        removal_test_path(p, sizeof(p), backups, "ADW00016-saves-20261227-120000.zip", NULL, NULL);
+        assert(nk_zip_write_paths(f.saves, units, 1u, p, 0x5B7Du, 0u, NULL, NULL, &z) == NK_ZIP_OK);
+        r = player_app_restore_saves(app, 0, p, "20261228-200000", kept, sizeof(kept), error, sizeof(error));
+        SAY("16 restore: %s [%s] install still there %d, later save still there %d, kept %s", adv_result(r), error, !stick_test_missing(f.saves, "PSP/GAME/ADW00016DLC/PARAM.PBP"), !stick_test_missing(f.saves, "PSP/SAVEDATA/ADW00016S2/DATA.BIN"), strrchr(kept, '/') ? strrchr(kept, '/') : "");
+        }
+static void adv_case(int which) {
+    if (which == 16) { adv_own_folder(); return; }
+    static Adv a; char zip[NK_MAX_PATH], error[1536], kept[NK_MAX_PATH], text[64], text2[64], p[NK_MAX_PATH * 3], q[NK_MAX_PATH * 3];
+    PlayerSavesResult r; char disc[16]; snprintf(disc, sizeof(disc), "ADV%05d", which);
+    const char *S;
+    adv_make(&a, disc, 10u + (unsigned)which, "COOL"); S = a.s.paths.stick;
+#define F(x) "PSP/GAME/COOL/" x
+    switch (which) {
+    case 1: /* a save that came with the program's folder, copied from a PSP */
+        r = adv_back(&a, zip, error); SAY("1 imported save, first Back up saves: %s [%s] zip=%d", adv_result(r), error, zip[0] != 0);
+        stick_test_file(S, F("LOG.TXT"), "started");
+        r = adv_back(&a, zip, error); SAY("1 second backup: %s [%s] holds SAVE.DAT: %lu", adv_result(r), error, (unsigned long)stick_test_zip_count(zip, F("SAVE.DAT")));
+        stick_test_file(S, F("SAVE.DAT"), "new game, 0 hours");
+        { char zip2[NK_MAX_PATH]; strcpy(zip2, zip);
+        r = adv_restore(&a, zip2, kept, error); }
+        adv_read(S, F("SAVE.DAT"), text);
+        SAY("1 restore: %s [%s], SAVE.DAT is now \"%s\"", adv_result(r), error, text);
+        break;
+    case 2: /* empty folder made by the program, alone and beside a file */
+        stick_test_path(p, sizeof(p), S, F("slots/empty")); assert(nk_platform_mkdir_p(p));
+        r = adv_back(&a, zip, error); SAY("2 backup of an empty folder: %s [%s]", adv_result(r), error); if (zip[0]) adv_list(zip);
+        stick_test_path(q, sizeof(q), S, F("slots")); assert(nk_platform_remove_tree(q, NULL));
+        if (zip[0]) { char z[NK_MAX_PATH]; strcpy(z, zip); r = adv_restore(&a, z, kept, error); SAY("2 restore: %s [%s] folder there: %d", adv_result(r), error, nk_platform_dir_exists(p)); }
+        break;
+    case 3: /* two names that differ only in case */
+        stick_test_file(S, F("slot.sav"), "lower"); stick_test_file(S, F("SLOT.SAV"), "upper");
+        r = adv_back(&a, zip, error); SAY("3 case twins: %s [%s]", adv_result(r), error); if (zip[0]) adv_list(zip);
+        nk_remove_utf8((stick_test_path(p, sizeof(p), S, F("slot.sav")), p));
+        r = adv_back(&a, zip, error); SAY("3 one of them: %s", adv_result(r));
+        stick_test_file(S, F("slot.sav"), "lower");
+        { char z[NK_MAX_PATH]; strcpy(z, zip); r = adv_restore(&a, z, kept, error); SAY("3 restore with a twin on the stick: %s [%s]", adv_result(r), error); }
+        break;
+    case 4: /* links */
+        stick_test_file(S, F("SLOT.SAV"), "s"); stick_test_path(p, sizeof(p), S, F("LINK.SAV")); assert(symlink("SLOT.SAV", p) == 0);
+        r = adv_back(&a, zip, error); SAY("4 link beside a save: %s [%s]", adv_result(r), error); if (zip[0]) adv_list(zip);
+        remove(p); stick_test_path(q, sizeof(q), S, F("mine")); assert(nk_platform_mkdir_p(q)); stick_test_path(p, sizeof(p), S, F("mine/LINK")); assert(symlink("../SLOT.SAV", p) == 0);
+        r = adv_back(&a, zip, error); SAY("4 link in the program's new folder: %s [%s]", adv_result(r), error); if (zip[0]) adv_list(zip);
+        break;
+    case 5: /* unreadable */
+        stick_test_file(S, F("SLOT.SAV"), "s"); stick_test_path(p, sizeof(p), S, F("SLOT.SAV")); chmod(p, 0);
+        r = adv_back(&a, zip, error); SAY("5 unreadable save (uid %d): %s [%s]", (int)getuid(), adv_result(r), error); if (zip[0]) adv_list(zip);
+        chmod(p, 0644); stick_test_path(p, sizeof(p), S, F("DATA.BIN")); chmod(p, 0);
+        r = adv_back(&a, zip, error); SAY("5 unreadable program file: %s [%s]", adv_result(r), error); if (zip[0]) adv_list(zip);
+        chmod(p, 0644);
+        break;
+    case 6: { /* names */
+        static const char *const names[] = {F("\xe3\x82\xbb\xe3\x83\xbc\xe3\x83\x96.sav"), F("a:b.sav"), F("back\\slash.sav"), F("end."), F("end "), F("CON.sav"), F("\xff\xfe.sav"), F(".hidden"), F("new\nline.sav"), F("x-restore-20261228-120000"), F("y-aside-20261228-120000")};
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+            stick_test_file(S, names[i], "mine");
+            r = adv_back(&a, zip, error); SAY("6 name %lu: %s [%s] held %lu", (unsigned long)i, adv_result(r), error, zip[0] ? (unsigned long)stick_test_zip_count(zip, names[i]) : 0ul);
+            if (r == PLAYER_SAVES_DONE) { char z[NK_MAX_PATH]; strcpy(z, zip); stick_test_file(S, names[i], "other"); r = adv_restore(&a, z, kept, error); adv_read(S, names[i], text); SAY("6   restore: %s [%s] now %s", adv_result(r), error, text); }
+            stick_test_path(p, sizeof(p), S, names[i]); remove(p);
+        }
+        break; }
+    case 7: /* too many files, and too big */
+        for (int i = 0; i < 4100; ++i) { char n[64]; snprintf(n, sizeof(n), F("many/F%04d.SAV"), i); stick_test_file(S, n, "x"); }
+        r = adv_back(&a, zip, error); SAY("7 4100 files: %s [%s]", adv_result(r), error); if (zip[0]) adv_list(zip);
+        stick_test_path(p, sizeof(p), S, F("many")); assert(nk_platform_remove_tree(p, NULL));
+        stick_test_file(S, F("SLOT.SAV"), "s"); stick_test_big_file(S, F("HUGE.SAV"));
+        r = adv_back(&a, zip, error); SAY("7 one file over the limit: %s [%s]", adv_result(r), error); if (zip[0]) adv_list(zip);
+        { char rel[96]; snprintf(rel, sizeof(rel), "PSP/SAVEDATA/%sS1/DATA.BIN", a.key); stick_test_file(S, rel, "own"); }
+        r = adv_back(&a, zip, error); SAY("7 and a save in SAVEDATA: %s [%s]", adv_result(r), error); if (zip[0]) adv_list(zip);
+        break;
+    case 8: { /* a tampered archive */
+        static const char *const units[] = {F("EBOOT.PBP"), F("SLOT.SAV")}; char ver[80], note[256], name[96]; NkZipError z;
+        stick_test_file(S, F("SLOT.SAV"), "s"); r = adv_back(&a, zip, error); assert(r == PLAYER_SAVES_DONE);
+        NkZipReader *rd; assert(nk_zip_reader_open_file(&rd, zip, &z) == NK_ZIP_OK); snprintf(ver, sizeof(ver), "%.64s", nk_zip_reader_comment(rd) + 17); nk_zip_reader_close(rd);
+        const char *const forms[] = {"nakagawa-program %s PSP/GAME/COOL\n", "nakagawa-program %s PSP/GAME/../GAME/COOL\n", "nakagawa-program %s PSP/GAME/\n", "nakagawa-program %s PSP/GAME/OTHER\n", "nakagawa-program %s PSP/SAVEDATA/COOL\n", "nakagawa-later %s\n", "nakagawa-program %s PSP/GAME/cool\n"};
+        for (size_t i = 0; i < 7; ++i) {
+            stick_test_file(S, F("SLOT.SAV"), "in the zip"); snprintf(note, sizeof(note), forms[i], ver); snprintf(name, sizeof(name), "%s-saves-20261227-12%02u00.zip", a.key, (unsigned)i);
+            assert(player_app_save_backup_folder(&a.s.app->games[a.game], a.s.backups, sizeof(a.s.backups)));
+            removal_test_path(p, sizeof(p), a.s.backups, name, NULL, NULL);
+            assert(nk_zip_write_watched(S, units, 2u, p, 0x5B7Du, 0u, note, NULL, NULL, NULL, &z) == NK_ZIP_OK);
+            stick_test_file(S, F("SLOT.SAV"), "on the stick"); stick_test_file(S, F("LATER.SAV"), "later");
+            r = adv_restore(&a, p, kept, error); adv_read(S, F("SLOT.SAV"), text); adv_read(S, F("LATER.SAV"), text2);
+            SAY("8 note %lu: %s [%s] slot=%s later=%s keptlater=%d", (unsigned long)i, adv_result(r), error, text, text2, kept[0] ? !stick_test_missing(kept, F("LATER.SAV")) : -1);
+        }
+        break; }
+    case 9: { /* the same program added again from another place, and with one stray file */
+        stick_test_file(S, F("SLOT.SAV"), "s"); r = adv_back(&a, zip, error); char z[NK_MAX_PATH]; strcpy(z, zip);
+        char other[NK_MAX_PATH * 2]; stick_test_path(other, sizeof(other), native_test_get_root(), "adv9b/COOL");
+        stick_test_file(other, "DATA.BIN", "the program's data"); stick_test_file(other, "SAVE.DAT", "100 hours on the PSP"); stick_test_file(other, "levels/ONE.BIN", "level one");
+        { char ep[NK_MAX_PATH * 3], code[64], message[512]; PlayerPsnPackage pk; size_t n = 0; uint8_t *b = homebrew_pbp(disc, a.program, 88u, NULL, 0, &n); stick_test_path(ep, sizeof(ep), other, "EBOOT.PBP"); write_binary_file(ep, b, n); free(b);
+          if (!player_psn_package_inspect(ep, &pk, code, sizeof(code), message, sizeof(message))) { SAY("9 import refused: %s [%s]", code, message); return; } }
+        homebrew_stick_version(a.s.app, other, disc, a.program, a.iso, a.key); a.game = player_app_find_game_by_disc_id(a.s.app, a.key);
+        stick_test_file(S, F("SLOT.SAV"), "changed"); r = adv_restore(&a, z, kept, error); adv_read(S, F("SLOT.SAV"), text); SAY("9 same program from another folder: %s [%s] slot=%s", adv_result(r), error, text);
+        stick_test_file(other, "Thumbs.db", "windows made this");
+        homebrew_stick_version(a.s.app, other, disc, a.program, a.iso, a.key); a.game = player_app_find_game_by_disc_id(a.s.app, a.key);
+        stick_test_file(S, F("SLOT.SAV"), "changed"); r = adv_restore(&a, z, kept, error); adv_read(S, F("SLOT.SAV"), text); SAY("9 with a stray Thumbs.db: %s [%s] slot=%s", adv_result(r), error, text);
+        break; }
+    case 10: { /* restore into non-ASCII siblings */
+        stick_test_file(S, F("\xe3\x82\xbb\xe3\x83\xbc\xe3\x83\x96\x31.sav"), "one"); stick_test_file(S, F("\xe3\x82\xbb\xe3\x83\xbc\xe3\x83\x96\x32.sav"), "two");
+        r = adv_back(&a, zip, error); char z[NK_MAX_PATH]; strcpy(z, zip); SAY("10 backup: %s [%s]", adv_result(r), error);
+        stick_test_path(p, sizeof(p), S, F("\xe3\x82\xbb\xe3\x83\xbc\xe3\x83\x96\x32.sav")); remove(p);
+        r = adv_restore(&a, z, kept, error); SAY("10 restore of two Japanese names, one of them gone from the stick: %s [%s] back: %d", adv_result(r), error, !nk_platform_path_missing(p));
+        break; }
+    case 11: { /* stops half way: what the player is told at the next start */
+        for (int i = 0; i < 6; ++i) { char n[64]; snprintf(n, sizeof(n), F("S%d.SAV"), i); stick_test_file(S, n, "old"); }
+        r = adv_back(&a, zip, error); char z[NK_MAX_PATH]; strcpy(z, zip);
+        for (int i = 0; i < 6; ++i) { char n[64]; snprintf(n, sizeof(n), F("S%d.SAV"), i); stick_test_file(S, n, "new"); }
+        player_saves_test_stop_at_rename(7u); r = adv_restore(&a, z, kept, error); player_saves_test_stop_at_rename(0u);
+        char notice[2048] = ""; saves_test_next_start_says(notice, sizeof(notice)); int olds = 0, news = 0;
+        for (int i = 0; i < 6; ++i) { char n[64]; snprintf(n, sizeof(n), F("S%d.SAV"), i); adv_read(S, n, text); olds += !strcmp(text, "old"); news += !strcmp(text, "new"); }
+        SAY("11 crash in a restore of six files: %d restored, %d not, next start says [%s]", olds, news, notice);
+        for (int i = 0; i < 6; ++i) { char n[64]; snprintf(n, sizeof(n), F("S%d.SAV"), i); stick_test_file(S, n, "new"); }
+        player_saves_test_fail_rename(5u); r = adv_restore(&a, z, kept, error); player_saves_test_fail_rename(0u); SAY("11 a move that fails: %s [%s]", adv_result(r), error);
+        break; }
+    case 12: { /* a restore of 3000 files: time */
+        for (int i = 0; i < 3000; ++i) { char n[64]; snprintf(n, sizeof(n), F("F%04d.SAV"), i); stick_test_file(S, n, "x"); }
+        struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0); r = adv_back(&a, zip, error); clock_gettime(CLOCK_MONOTONIC, &t1);
+        SAY("12 backup of 3000 files: %s %.1fs", adv_result(r), (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec)); char z[NK_MAX_PATH]; strcpy(z, zip);
+        clock_gettime(CLOCK_MONOTONIC, &t0); r = adv_restore(&a, z, kept, error); clock_gettime(CLOCK_MONOTONIC, &t1);
+        SAY("12 restore: %s [%s] %.1fs", adv_result(r), error, (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec));
+        break; }
+    case 13: { /* a file in the place of the program's folder, and the reverse */
+        stick_test_file(S, F("mine/A.SAV"), "a"); { char rel[96]; snprintf(rel, sizeof(rel), "PSP/SAVEDATA/%sS1/DATA.BIN", a.key); stick_test_file(S, rel, "own"); }
+        r = adv_back(&a, zip, error); char z[NK_MAX_PATH]; strcpy(z, zip);
+        stick_test_path(p, sizeof(p), S, F("mine")); assert(nk_platform_remove_tree(p, NULL)); stick_test_file(S, F("mine"), "a file now");
+        r = adv_restore(&a, z, kept, error); SAY("13 a file where the save's folder was: %s [%s]", adv_result(r), error);
+        break; }
+    case 14: { /* the program deletes one of its own files, and an imported save */
+        stick_test_file(S, F("SLOT.SAV"), "s"); stick_test_path(p, sizeof(p), S, F("SAVE.DAT")); remove(p);
+        r = adv_back(&a, zip, error); SAY("14 imported save deleted: %s [%s]", adv_result(r), error); adv_list(zip);
+        break; }
+    case 15: { /* the imported save after both kinds of removal: is it anywhere? */
+        stick_test_file(S, F("LOG.TXT"), "started");
+        r = adv_back(&a, zip, error); SAY("15 backup: %s [%s]", adv_result(r), error);
+        stick_test_file(S, F("SAVE.DAT"), "new game, 0 hours");
+        r = adv_back(&a, zip, error); SAY("15 backup after the program changed it: %s", adv_result(r)); adv_list(zip);
+        bool gone = player_app_remove_game_and_data(a.s.app, a.game, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_ALSO_DISC_COPY, error, sizeof(error));
+        SAY("15 removed: %d [%s]", gone, error);
+        assert(player_app_save_backup_folder(&a.s.app->games[0], a.s.backups, sizeof(a.s.backups)));
+        char cmd[NK_MAX_PATH * 3]; snprintf(cmd, sizeof(cmd), "YOUR_SCRIPT_THAT_SEARCHES_EVERY_FILE_AND_ZIP '%s'", native_test_get_root());
+        if (system(cmd)) SAY("15 search failed");
+        break; }
+    case 17: { /* the folder that the program makes, many files: once in it, once beside the program */
+        struct timespec t0, t1;
+        for (int n = 500; n <= 4000; n *= 2) {
+            for (int i = 0; i < n; ++i) { char m[64]; snprintf(m, sizeof(m), F("F%04d.SAV"), i); stick_test_file(S, m, "x"); }
+            clock_gettime(CLOCK_MONOTONIC, &t0); r = adv_back(&a, zip, error); clock_gettime(CLOCK_MONOTONIC, &t1);
+            SAY("17 %d files: %s %.2fs", n, adv_result(r), (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec));
+        }
+        break; }
+    case 18: { /* the disk refuses at every rename in turn, not a crash: nothing may be lost and the message must fit */
+        stick_test_file(S, F("A.SAV"), "old"); stick_test_file(S, F("B.SAV"), "old"); r = adv_back(&a, zip, error); char z[NK_MAX_PATH]; strcpy(z, zip);
+        for (unsigned at = 1u; at < 9u; ++at) {
+            stick_test_file(S, F("A.SAV"), "new"); stick_test_file(S, F("B.SAV"), "new");
+            player_saves_test_fail_rename(at); r = adv_restore(&a, z, kept, error); player_saves_test_fail_rename(0u);
+            adv_read(S, F("A.SAV"), text); adv_read(S, F("B.SAV"), text2); SAY("18 rename %u fails: %s A=%s B=%s [%.260s]", at, adv_result(r), text, text2, error);
+            if (r == PLAYER_SAVES_DONE) break;
+        }
+        break; }
+    case 19: { /* the import's own copy of a program file is damaged: the good one is on the stick */
+        stick_test_file(S, F("SLOT.SAV"), "s"); snprintf(p, sizeof(p), "%.*s.ms0", (int)strlen(a.iso) - 4, a.iso);
+        stick_test_file(p, "PSP/GAME/COOL/SAVE.DAT", "damaged copy!"); r = adv_back(&a, zip, error); SAY("19 import's SAVE.DAT is damaged, backup: %s [%s]", adv_result(r), error); adv_list(zip);
+        stick_test_path(q, sizeof(q), p, "view.manifest"); FILE *mf = fopen(q, "rb"); static char all[8192]; size_t n = fread(all, 1, sizeof(all), mf); fclose(mf);
+        size_t cut = n; while (cut > 0 && all[cut - 1] == '\n') --cut; while (cut > 0 && all[cut - 1] != '\n') --cut; mf = fopen(q, "wb"); fwrite(all, 1, cut, mf); fclose(mf);
+        r = adv_back(&a, zip, error); SAY("19 list without its last line, backup: %s [%s]", adv_result(r), error); adv_list(zip);
+        mf = fopen(q, "wb"); fwrite(all, 1, cut / 2, mf); fclose(mf); r = adv_back(&a, zip, error); SAY("19 list cut in a line, backup: %s [%s]", adv_result(r), error); adv_list(zip);
+        break; }
+    case 20: { /* the slot is a folder on the stick, and a save folder of another game must still go back */
+        char rel[96]; snprintf(rel, sizeof(rel), "PSP/SAVEDATA/%sS1/DATA.BIN", a.key); stick_test_file(S, rel, "own"); stick_test_file(S, F("SLOT.SAV"), "s");
+        r = adv_back(&a, zip, error); char z[NK_MAX_PATH]; strcpy(z, zip); stick_test_file(S, rel, "lost"); stick_test_file(S, F("slot.sav"), "a twin");
+        r = adv_restore(&a, z, kept, error); adv_read(S, rel, text); SAY("20 a case twin in the program's folder, PSP/SAVEDATA save: %s [%s] save=%s", adv_result(r), error, text);
+        break; }
+    case 21: { /* added again from the same folder after a stray file came into it */
+        stick_test_file(S, F("SLOT.SAV"), "s"); r = adv_back(&a, zip, error); char z[NK_MAX_PATH]; strcpy(z, zip);
+        stick_test_file(a.source, "Thumbs.db", "the system made this");
+        homebrew_stick_version(a.s.app, a.source, disc, a.program, a.iso, a.key); a.game = player_app_find_game_by_disc_id(a.s.app, a.key);
+        stick_test_file(S, F("SLOT.SAV"), "changed"); r = adv_restore(&a, z, kept, error); adv_read(S, F("SLOT.SAV"), text); SAY("21 added again with a stray file: %s [%s] slot=%s", adv_result(r), error, text);
+        break; }
+    case 22: { /* a set of files: the index came with the program and was unchanged at the backup */
+        stick_test_file(S, F("SLOT.SAV"), "slot of day 1"); r = adv_back(&a, zip, error); char z[NK_MAX_PATH]; strcpy(z, zip);
+        stick_test_file(S, F("SLOT.SAV"), "slot of day 2"); stick_test_file(S, F("SAVE.DAT"), "index of day 2");
+        r = adv_restore(&a, z, kept, error); adv_read(S, F("SLOT.SAV"), text); adv_read(S, F("SAVE.DAT"), text2); SAY("22 a set of two files: %s [%s] slot=\"%s\" index=\"%s\"", adv_result(r), error, text, text2);
+        break; }
+    case 23: { /* two titles in the library, one folder name: whose files does the note let in */
+        stick_test_file(S, F("SLOT.SAV"), "s"); r = adv_back(&a, zip, error); char z[NK_MAX_PATH]; strcpy(z, zip);
+        stick_test_path(p, sizeof(p), S, F("EBOOT.PBP")); remove(p); stick_test_file(S, F("SLOT.SAV"), "changed");
+        r = adv_restore(&a, z, kept, error); adv_read(S, F("SLOT.SAV"), text); SAY("23 the program's EBOOT.PBP is gone from the stick: %s [%s] slot=%s kept=%d", adv_result(r), error, text, kept[0] != 0);
+        break; }
+    default: break;
+    }
+    (void)q; (void)text2;
+}
