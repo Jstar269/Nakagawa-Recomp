@@ -888,6 +888,8 @@ psmf-producer-selftest:
 # checked-in bitstream), so this target needs nothing but a compiler and, on Windows, the
 # Media Foundation libraries the runtime already links.  Off Windows h264_null.c supplies the
 # seam, the decode half reports SKIP, and the demux half still runs.
+# With FFmpeg the whole set runs a second time with a decoder that holds a group of pictures back,
+# as Media Foundation does (--hold-groups), so a rule that counts on a picture at once fails here too.
 ifeq ($(OS),Windows_NT)
 PSMF_MEDIA_LIBS := -lmfplat -lole32
 else
@@ -916,6 +918,7 @@ psmf-media-selftest: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_TITLE_CONFI
 		$(HLE_SRCS) @$(BUILD_DIR)/psmf_media_selftest.rsp \
 		$(PSMF_MEDIA_LIBS) $(LDFLAGS) $(LIBS) $(LD_GC_SECTIONS)
 	$(BUILD_DIR)/psmf_media_selftest.exe $(if $(MEDIA_FUZZ_ITERS),--fuzz-iters $(MEDIA_FUZZ_ITERS),)
+	$(if $(filter 1,$(H264_FFMPEG)),$(BUILD_DIR)/psmf_media_selftest.exe --hold-groups)
 
 # Prove the guest pixel assertion detects a Csc implementation that returns success but writes
 # nothing. The mutation is compiled only into this synthetic fixture translation unit.
