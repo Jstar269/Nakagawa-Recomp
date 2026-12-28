@@ -1295,6 +1295,8 @@ typedef enum {
     PLAYER_QUEUE_BUILD          /* it has no package yet: the title page's Add to queue */
 } PlayerQueueKind;
 
+#define PLAYER_REBUILD_IMAGE_NO_CARD UINT64_MAX
+
 typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     PlayerRebuildState state;
@@ -1304,7 +1306,10 @@ typedef struct {
     /* The image whose page queued it (#4923), as a hash of its iso_path: two images can
        share a disc ID and its package folder, and the build reads this one. A whole path
        would add 2 MB to a queue of NK_MAX_GAMES entries. 0, for Rebuild all and old
-       entries without an image, is the first card with the disc ID. */
+       entries without an image, is the first card with the disc ID.
+       PLAYER_REBUILD_IMAGE_NO_CARD is no card's: Rebuild all found that the package says of
+       every image here that it was not built from it, so it is left alone, skipped as for a
+       missing disc, and every card of the disc ID shows that note. */
     uint64_t image;
     /* This session's library.json did not load, and the game is not in the one that took its
        place: it waits here until it is added again, or until the next start, instead of being
@@ -1766,6 +1771,11 @@ struct PlayerApp {
     PlayerGameIdentity saves_pick_game;
     bool saves_pick_ready;
     char saves_picked[NK_MAX_PATH];
+    /* How far the last player_app_restore_saves got when it stopped after it had restored some
+       of the saves, which only a restore onto the shared stick does: how many it restored, and
+       how many it was to restore. Both 0 after any other restore. */
+    size_t saves_restore_written;
+    size_t saves_restore_to_write;
     /* The library card requests a package-status worker retry through this
        flag; worker creation and queue ownership stay on the main event loop. */
     bool request_package_status_retry;
@@ -2748,6 +2758,10 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
                                            const char *backup_path, const char *stamp,
                                            char *kept, size_t kept_size, char *error,
                                            size_t error_size);
+/* The title of the card for the last restore, which did not return DONE: "Your saves were not
+ * restored", or how many it restored ("Saves restored: 1 of 2.") when it stopped after it had
+ * restored some of them, since the usual title is false then. */
+void player_app_restore_failed_title(const PlayerApp *app, char *title, size_t title_size);
 /* Copies the save folder the user picked (a SAVEDATA/<ID> folder holding PARAM.SFO) into the
  * title's PSP/SAVEDATA. A save of that name already there is replaced only when `replace`
  * is true, after a backup (BEFORE_ADD); otherwise EXISTS and nothing changes. `added` gets
@@ -2782,7 +2796,7 @@ typedef struct {
     PlayerSavesResult result;
     char kept[NK_MAX_PATH];
     char added[72];
-    char error[NK_MAX_PATH + 160];
+    char error[PLAYER_ERROR_DETAILS_MAX]; /* a restore names the saves it left alone, and all fit */
 } PlayerSavesWork;
 /* False: nothing to run, and work->error says why. `path` is NULL for a backup. */
 bool player_app_saves_work_begin(PlayerApp *app, int game_index, PlayerSavesJob job,
@@ -3784,7 +3798,10 @@ bool player_app_game_is_running(const PlayerApp *app, int index);
    so this card's are in use too. */
 bool player_app_other_image_is_live(const PlayerApp *app, int index);
 /* The card an error card is about (subject_disc_id, and subject_iso_path when
-   the card set it), by player_app_find_built_game's rule; -1 for none, or when
+   the card set it): the card with that file, and no other card with the disc ID,
+   so Restart game, Play anyway and Try again never reach another image. A file
+   that moved is the card's again once the library has taken the new file for
+   the same image. -1 for none, when the named image left the library, or when
    two images share the disc ID and the card does not name its image. */
 int player_app_error_subject_index(const PlayerApp *app, const ErrorState *error);
 /* The card a package check of game is for: the same package and image, or else
@@ -4602,13 +4619,17 @@ bool player_app_build_queue_held(const PlayerApp *app);
 bool player_app_rebuild_queue_paused_path(const PlayerApp *app, char *out, size_t out_size);
 /* The game's place in the queue, from 1 (the one building, or the next), and
    the number of games waiting or building in *out_total; 0 when it is not
-   waiting or building. */
+   waiting or building. Both count the games the queue screen lists and no
+   others (player_app_build_queue_entry_game): a waiting game that left the
+   library, or is still to be added again, has no place and is not counted.
+   While the library did not load, every game that waits is counted. */
 int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int *out_total);
-/* The library's queue line has something to show: games wait or build. */
+/* The library's queue line has something to show: games it counts wait or build
+   (player_app_build_queue_place), or the queue waits for games to be added again. */
 bool player_app_build_queue_has_waiting(const PlayerApp *app);
-/* The library's queue line offers Queue: games wait or build, and the queue screen has one
-   to list. It has none while the library is not loaded, or while only games to be added
-   again wait. */
+/* The library's queue line offers Queue: the queue screen has a game to list, the ones
+   player_app_build_queue_place counts. It has none while the library is not loaded, or
+   while only games that are not in the library wait. */
 bool player_app_build_queue_offers_screen(const PlayerApp *app);
 /* The library index of the game of queue entry `entry` while the queue still builds it: the
    one building or one that waits, whose game is in the library; else -1. The queue screen
@@ -4774,9 +4795,9 @@ void player_app_prereq_cancel(PlayerApp *app);
 void player_app_prereq_finish_cancel(PlayerApp *app);
 bool player_app_prereq_take_resume(PlayerApp *app);
 /* The card the tools download was started for, found again by the image recorded at
-   player_app_prereq_begin (player_app_find_built_game's rule), so a title added or removed
-   during the download does not move the build to another game; -1 when that title is no
-   longer in the library. */
+   player_app_prereq_begin (its file, as player_app_error_subject_index), so a title added or
+   removed during the download does not move the build to another game or another image of
+   its disc ID; -1 when that image is no longer in the library. */
 int player_app_prereq_resume_game(const PlayerApp *app);
 /* After the tools download: starts the package build of the title it was started for, or,
    when that title has left the library, opens the PREREQUISITE_TITLE_GONE card. False when

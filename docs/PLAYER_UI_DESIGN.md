@@ -801,7 +801,10 @@ aside; one that can't be read at that moment waits for the next start. Without t
 library, and no game starts.
 
 A failure shows the error card ("Your saves were not backed up", "Your saves were not restored" or "The
-save was not added") with the reason in plain words, and BACK returns to the card. While the game starts or runs, every
+save was not added") with the reason in plain words, and BACK returns to the card. A restore onto the shared Memory
+Stick that stopped after it had restored some of the saves is titled with how many instead ("Saves restored: 1 of
+2."). A restore that finished says in the card's status line which saves it left alone and which it restored but
+the page does not list, and that line is shown whole. While the game starts or runs, every
 button that changes the saves is off and a `warning` line says "Stop the game first: it uses its save folder while it
 runs." The save folder is `<saves>/<DISC_ID>`, the game's Memory Stick; backups are store-only ZIP files in
 `<user data>/titles/<DISC_ID>/save-backups`, named `<DISC_ID>-saves-<date>-<time>.zip` with a `-before-restore`,

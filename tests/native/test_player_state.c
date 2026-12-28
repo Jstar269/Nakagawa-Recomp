@@ -12740,6 +12740,26 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     assert(player_app_rebuild_packages(app, NULL, NULL));
     assert(queue->count == 1 && queue->entries[0].pinned &&
            player_app_build_queue_entry_game(app, 0) == second);
+    /* Review 2026-12-27, finding 8: the page's request stands before a game that waits to be
+       added again (awaits_game). The request leaves its place and the pinned one takes the slot
+       the other game just left, and with it that game's mark. Failing before: the card that is
+       in the library waited "to be added again", and the library offered no Queue. */
+    memset(queue, 0, sizeof(*queue));
+    assert(player_app_build_queue_add(app, second) && !queue->entries[0].pinned);
+    queue->entries[1] = queue->entries[0];
+    snprintf(queue->entries[1].disc_id, sizeof(queue->entries[1].disc_id), "TEST00404");
+    queue->entries[1].image = 0u;
+    queue->entries[1].awaits_game = true;
+    queue->count = 2;
+    assert(player_app_rebuild_packages(app, NULL, NULL));
+    assert(queue->count == 2 && strcmp(queue->entries[0].disc_id, "TEST00404") == 0 &&
+           queue->entries[0].awaits_game);
+    printf("[PLAYER_STATE_TEST] Rebuild all old versions before a game to add again: "
+           "awaits_game=%d, Queue offered=%d, expected 0 and 1\n",
+           queue->entries[1].awaits_game, player_app_build_queue_offers_screen(app));
+    assert(queue->entries[1].pinned && !queue->entries[1].awaits_game);
+    assert(player_app_build_queue_entry_game(app, 1) == second &&
+           player_app_build_queue_offers_screen(app));
     /* The first card's disc holds another executable: the package was built from the second. */
     memset(queue, 0, sizeof(*queue));
     write_player_package_preflight_iso(isos[0], disc, "Rebuild fixture", false);
@@ -12749,6 +12769,46 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     assert(player_app_rebuild_all(app));
     assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
     printf("[PLAYER_STATE_TEST] Rebuild all takes the image the package was built from, once PASS\n");
+
+    /* Review 2026-12-27, finding 1: both discs are there, and the package says of each that it
+       was not built from it (files replaced in place). Neither is used: the package is left
+       alone, and both cards say that its disc is missing, also after the next scan.
+       Failing before: it was queued, and rebuilt, from the first card's disc. */
+    static const char needs_disc[] = "Built by an older Nakagawa, and its disc image is missing. "
+                                     "Add the disc again to rebuild it.";
+    write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", false);
+    for (int all = 0; all < 2; all++) {
+        memset(queue, 0, sizeof(*queue));
+        bool started = all ? player_app_rebuild_all(app)
+                           : player_app_rebuild_packages(app, NULL, NULL);
+        int waiting = 0;
+        for (int i = 0; i < queue->count; i++) {
+            if (queue->entries[i].state == PLAYER_REBUILD_PENDING ||
+                queue->entries[i].state == PLAYER_REBUILD_ACTIVE) waiting++;
+        }
+        printf("[PLAYER_STATE_TEST] %s with two images the package rejects: started=%d, "
+               "waiting=%d, expected 0 and 0\n",
+               all ? "Rebuild all" : "Rebuild all old versions", started, waiting);
+        assert(!started && !queue->active && waiting == 0);
+        for (int scanned = 0; scanned < 2; scanned++) {
+            player_app_rebuild_queue_step(app);
+            assert(!app->build_session.is_building);
+            for (int i = 0; i < 2; i++) {
+                assert(player_app_rebuild_card(app, &app->games[i ? second : 0], &card));
+                assert(strcmp(card.word, "Disc missing") == 0 && !card.can_rebuild &&
+                       strcmp(card.detail, needs_disc) == 0);
+            }
+            scan_outdated(app, "9.9.9-test");
+        }
+    }
+    /* The second card's file is the package's disc again: asked again, it is taken. */
+    write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", true);
+    assert(player_app_rebuild_all(app));
+    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
+    assert(player_app_rebuild_card(app, &app->games[0], &card) &&
+           strcmp(card.word, "Queued") == 0);
+    printf("[PLAYER_STATE_TEST] Rebuild all leaves a package alone when no disc here is its own "
+           "PASS\n");
 
     /* The package's own disc is gone (the first card's) and the other is another image: it is
        not used. The queue skips the game, and only the first card says its disc is missing. */
@@ -12771,14 +12831,36 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     /* The same scan again: the second card's disc does not bring the skipped one back. */
     scan_outdated(app, "9.9.9-test");
     assert(queue->count == 1 && queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
-    /* The library knows the two files as one image: the one that is there is used. */
+    /* The library's stored checksums call the two files one image, but the file that is there
+       holds another executable now, and the package says so: what the package reads from the
+       disc counts, not the checksums (review 2026-12-27, finding 1). Failing before: it was
+       queued from the second card's file. */
     memset(queue, 0, sizeof(*queue));
     snprintf(app->games[0].content_sha1, sizeof(app->games[0].content_sha1),
              "0123456789012345678901234567890123456789");
     memcpy(app->games[second].content_sha1, app->games[0].content_sha1,
            sizeof(app->games[0].content_sha1));
     assert(player_app_rebuild_packages(app, NULL, NULL));
+    printf("[PLAYER_STATE_TEST] equal checksums beside a disc the package rejects: image index "
+           "%d, expected 0\n", player_app_build_queue_entry_game(app, 0));
+    assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == 0);
+    player_app_rebuild_queue_step(app);
+    assert(!app->build_session.is_building && queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
+    /* A package that does not say what it was built from: the library knows the two files as
+       one image, and the one that is there is used. */
+    memset(queue, 0, sizeof(*queue));
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(
+        user_root, disc, saved.title_id, SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe",
+        FIXTURE_SHA256, NULL, NULL);
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_rebuild_packages(app, NULL, NULL));
     assert(queue->count == 1 && player_app_build_queue_entry_game(app, 0) == second);
+    write_runtime_package_fixture_with_source_media(
+        user_root, disc, saved.title_id, SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe",
+        FIXTURE_SHA256, NULL, source_media_json);
+    g_fixture_build_identity = NULL;
+    player_app_runtime_package_cache_invalidate(app);
     printf("[PLAYER_STATE_TEST] a missing disc is replaced only by the same image PASS\n");
 
     /* The second card's page, with the first card's file still gone. */
@@ -14501,6 +14583,209 @@ static void test_queue_case_second_image_moved(const char *root) {
     puts("[PLAYER_STATE_TEST] a second image that moved leaves the queued one alone PASS");
 }
 
+/* The card of a start that was refused: Restart game, with what the start was told. */
+static void queue_case_open_stop_card(PlayerApp *app, int index, ErrorState *card) {
+    const GameRecord *game = &app->games[index];
+    snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s",
+             game->disc_id);
+    snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s", game->iso_path);
+    player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0u, 1, 9000u, game->disc_id,
+                                   NULL);
+    app->last_error.launch_choices.without_pack = true;
+    assert(app->active_view == VIEW_ERROR &&
+           app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME &&
+           player_app_error_subject_index(app, &app->last_error) == index);
+    *card = app->last_error;
+}
+
+static bool queue_case_card_is_open(const PlayerApp *app, const ErrorState *card) {
+    return app->active_view == VIEW_ERROR && memcmp(card, &app->last_error, sizeof(*card)) == 0;
+}
+
+/* Review 2026-12-27, finding 2: a card with a choice is open (a start that was refused, with
+   Restart game and what that start was told), and the queue's next game cannot start because
+   the build tools folder is blocked. The queue's own card took the open card's place, and
+   Restart game and its choices were gone. Now the queue starts nothing while a card is open.
+   A build that runs goes on, and what it has to say waits for the open card: the next game,
+   the card of a build that failed, and the check of one that finished. */
+static void test_queue_case_open_card(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 3);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    ErrorState *card = malloc(sizeof(*card));
+    char tools[NATIVE_TEST_PATH_MAX], checked[MAX_DISC_ID_LEN] = "";
+    uint64_t generation = 0;
+    int check_game = -1;
+    assert(card);
+    snprintf(tools, sizeof(tools), "%s%cprerequisites", root, nk_platform_path_separator());
+    write_tree_file(root, "assets/prereq_manifest.json", queue_case_manifest);
+    write_text_file(tools, "a file where the tools folder belongs");
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_test_download_available = true;
+#endif
+    assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
+    /* Behind it waits a game whose disc is gone: passing it opens no card. */
+    const GameRecord gone = app->games[queue_case_game(app, 2)];
+    assert(player_app_build_queue_add(app, queue_case_game(app, 2)));
+    assert(nk_remove_utf8(gone.iso_path) == 0);
+    queue_case_open_stop_card(app, queue_case_game(app, 1), card);
+    for (int frame = 0; frame < 3; ++frame) player_app_rebuild_queue_step(app);
+    printf("[PLAYER_STATE_TEST] a queued start behind an open card: card %s, queue paused %d, "
+           "expected RUNTIME_ERROR_EXIT and 0\n", app->last_error.error_code, queue->paused);
+    assert(queue_case_card_is_open(app, card));
+    assert(!queue->paused && queue->entries[0].state == PLAYER_REBUILD_PENDING &&
+           !app->build_session.is_building && !queue->deferred_start_error.error_code[0]);
+    assert(queue->count == 2 && queue->entries[1].state == PLAYER_REBUILD_NO_DISC);
+    write_player_package_preflight_iso(gone.iso_path, gone.disc_id, gone.title_name, false);
+    /* The card is closed: the queue goes on, and now its own card says why it cannot. */
+    player_app_error_recover(app);
+    assert(app->active_view == VIEW_LIBRARY);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_ERROR && queue->paused &&
+           strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+    assert(nk_remove_utf8(tools) == 0);
+    write_tree_file(root, "assets/prereq_manifest.json", "{}");
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_test_download_available = false;
+#endif
+
+    /* The queue's build runs when a card opens: it goes on and ends, and the next game waits
+       for the card. The PC is not kept awake for a queue that waits for the person. */
+    assert(player_app_retry_from_error(app) && !queue->paused);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    count_keep_awake_from_zero();
+#endif
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    player_app_update_build_awake(app);
+    assert(player_app_build_queue_add(app, queue_case_game(app, 2)));
+    queue_case_open_stop_card(app, queue_case_game(app, 1), card);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0) && queue_case_card_is_open(app, card));
+    queue_case_finish_build(app, true);
+    assert(queue->active && queue->entries[0].state == PLAYER_REBUILD_DONE);
+    for (int frame = 0; frame < 3; ++frame) {
+        player_app_rebuild_queue_step(app);
+        player_app_update_build_awake(app);
+    }
+    assert(queue_case_card_is_open(app, card) && !app->build_session.is_building &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    assert(awake_counts(1u, 1u));
+    g_player_state_test_keep_awake = nk_platform_keep_awake;
+#endif
+    player_app_error_recover(app);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 2) && app->active_view == VIEW_LIBRARY);
+    queue_case_finish_build(app, true);
+    assert(!queue->active);
+
+    /* A build from a game's page fails behind an open card: its card comes when that one is
+       closed, with its own Try again. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "failure");
+    assert(player_app_start_package_build(app, queue_case_game(app, 0)));
+    player_app_set_view(app, VIEW_LIBRARY);
+    queue_case_open_stop_card(app, queue_case_game(app, 1), card);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_failed && !player_app_rebuild_queue_owns_build(app));
+    bool applied = player_app_apply_build_outcome(app);
+    printf("[PLAYER_STATE_TEST] a page build that failed behind an open card: applied %d, card "
+           "%s, expected 0 and RUNTIME_ERROR_EXIT\n", applied, app->last_error.error_code);
+    assert(!applied && queue_case_card_is_open(app, card));
+    player_app_error_recover(app);
+    assert(player_app_apply_build_outcome(app) && app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0 &&
+           app->last_error.retry == PLAYER_ERROR_RETRY_BUILD &&
+           player_app_error_subject_index(app, &app->last_error) == queue_case_game(app, 0));
+    assert(!player_app_apply_build_outcome(app));
+    player_app_error_recover(app);
+
+    /* One that finished: its check, and the page that follows it, wait for the card too. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    assert(player_app_start_package_build(app, queue_case_game(app, 0)));
+    player_app_set_view(app, VIEW_LIBRARY);
+    queue_case_open_stop_card(app, queue_case_game(app, 1), card);
+    poll_player_package_build_to_terminal(app);
+    assert(player_app_build_ready_for_check(app));
+    bool taken = player_app_take_build_check(app, checked, &generation, &check_game);
+    printf("[PLAYER_STATE_TEST] a page build that finished behind an open card: check taken "
+           "%d, expected 0\n", taken);
+    assert(!taken && queue_case_card_is_open(app, card) && !checked[0] && generation == 0);
+    player_app_error_recover(app);
+    assert(player_app_take_build_check(app, checked, &generation, &check_game) &&
+           check_game == queue_case_game(app, 0));
+    player_app_build_check_reported(app);
+    free(card);
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] an open card keeps its place while the queue and builds wait PASS");
+}
+
+/* The games the queue screen lists: the rule player_ui_nk.c's player_ui_queue_list uses. */
+static int queue_case_rows(const PlayerApp *app) {
+    int rows = 0;
+    for (int i = 0; i < app->rebuild_queue.count; ++i) {
+        if (player_app_build_queue_entry_game(app, i) >= 0) rows++;
+    }
+    return rows;
+}
+
+/* Review 2026-12-27, finding 4: the queue is paused, and a game that waits leaves the library.
+   A paused queue keeps the entry (the same file added again is built), but the library's line
+   counted it, Queue led to a screen with no game and no Resume, and the game behind it stood
+   at "2 of 2". The line's count, the screen's rows, a game's place and Queue now come from
+   one rule: a game that builds or waits and is in the library. */
+static void test_queue_case_paused_line(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 2);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    const GameRecord first = app->games[queue_case_game(app, 0)];
+    char text[96];
+    bool offers = true;
+    int total = -1, place;
+    for (int i = 0; i < 2; ++i) assert(player_app_build_queue_add(app, queue_case_game(app, i)));
+    assert(player_app_build_queue_pause(app));
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "The build queue is paused. 2 games are waiting.") == 0 &&
+           queue_case_rows(app) == 2 && player_app_build_queue_offers_screen(app));
+
+    /* The first one leaves the library: one game waits, and it is the first of one. */
+    assert(player_app_remove_game(app, queue_case_game(app, 0)));
+    player_app_rebuild_queue_step(app);
+    assert(queue->count == 2);   /* kept for the same file */
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    place = player_app_build_queue_place(app, queue_check_ids[1], &total);
+    printf("[PLAYER_STATE_TEST] paused, one of two queued games removed: line \"%s\", rows %d, "
+           "place %d of %d, expected 1 game, 1 row, 1 of 1\n", text, queue_case_rows(app), place,
+           total);
+    assert(strcmp(text, "The build queue is paused. 1 game is waiting.") == 0 && !offers);
+    assert(queue_case_rows(app) == 1 && place == 1 && total == 1);
+    assert(player_app_rebuild_banner_visible(app) && player_app_build_queue_offers_screen(app));
+
+    /* The other one leaves too: nothing is shown as waiting, so no line and no Queue. */
+    assert(player_app_remove_game(app, queue_case_game(app, 1)));
+    player_app_rebuild_queue_step(app);
+    place = player_app_build_queue_place(app, queue_check_ids[1], &total);
+    printf("[PLAYER_STATE_TEST] paused, every queued game removed: line shown %d, Queue offered "
+           "%d, rows %d, total %d, expected 0 0 0 0\n", player_app_rebuild_banner_visible(app),
+           player_app_build_queue_offers_screen(app), queue_case_rows(app), total);
+    assert(!player_app_rebuild_banner_visible(app) && !player_app_build_queue_offers_screen(app));
+    assert(!player_app_build_queue_has_waiting(app) && queue_case_rows(app) == 0 && place == 0 &&
+           total == 0);
+
+    /* The first file is added again: it waits as before, and Resume builds it. */
+    assert(queue->active && queue->count == 2 && player_app_add_game(app, &first));
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "The build queue is paused. 1 game is waiting.") == 0);
+    assert(player_app_rebuild_banner_visible(app) && player_app_build_queue_offers_screen(app) &&
+           queue_case_rows(app) == 1 &&
+           player_app_build_queue_place(app, queue_check_ids[0], &total) == 1 && total == 1);
+    assert(player_app_build_queue_resume(app));
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    queue_case_finish_build(app, true);
+    assert(!queue->active);
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] a paused queue counts and lists the same games PASS");
+}
+
 static void test_queue_case_moved_disc(const char *root, QueueMoveCase scenario) {
     static const char sha1[] = "0123456789012345678901234567890123456789";
     static const char other_sha1[] = "9876543210987654321098765432109876543210";
@@ -14645,6 +14930,8 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_other_version_while_building(root);
     test_queue_case_removed_game(root);
     test_queue_case_second_image_moved(root);
+    test_queue_case_open_card(root);
+    test_queue_case_paused_line(root);
     for (int scenario = MOVED_UNHASHED; scenario <= MOVED_OTHER_IMAGE; ++scenario)
         test_queue_case_moved_disc(root, (QueueMoveCase)scenario);
     restore_environment_value("PATH", old_path, had_path);
@@ -19064,6 +19351,22 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(nk_zip_test_calls(NK_ZIP_SEAM_SYNC_FAIL) == 1u);
     assert(saves_test_backups(app) == before);
     assert(saves_test_entries_containing(backups, ".part") == 0u);
+    /* What could not be written is the backup, so the advice is the one for writing, on a PC and
+       on Android. */
+    for (int phone = 0; phone < 2; ++phone) {
+        const NkHostKind here = nk_platform_host_kind();
+        const NkHostKind host = phone ? NK_HOST_ANDROID : here;
+        nk_zip_test_fail(NK_ZIP_SEAM_SYNC_FAIL, 1u);
+        nk_platform_test_set_host_kind(host);
+        const PlayerSavesResult unwritten = player_app_back_up_saves(
+            app, 0, "20261105-100150", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
+            sizeof(error));
+        nk_platform_test_set_host_kind(here);
+        assert(unwritten == PLAYER_SAVES_FAILED);
+        assert(strstr(error, player_saves_step(host, PLAYER_SAVES_STEP_WRITE)) != NULL);
+        assert(strstr(error, player_saves_step(host, PLAYER_SAVES_STEP_READ)) == NULL);
+        assert(saves_test_backups(app) == before);
+    }
     nk_zip_test_fail(NK_ZIP_SEAM_SYNC_FAIL, 1u);
     assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                             sizeof(error)));
@@ -19106,6 +19409,26 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                             sizeof(error)));
     assert(saves_test_has_text(data_bin, "changed bytes") && app->game_count == 2);
+    /* Review of the joined tree, finding 6: what could not be read is the save folder, so the
+       advice is the one for reading, on a PC and on Android. Failing before: the one for writing,
+       which on Android says to check the free space. */
+    for (int phone = 0; phone < 2; ++phone) {
+        const NkHostKind here = nk_platform_host_kind();
+        const NkHostKind host = phone ? NK_HOST_ANDROID : here;
+        nk_platform_test_set_host_kind(host);
+        const PlayerSavesResult unread = player_app_back_up_saves(
+            app, 0, "20261105-100520", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
+            sizeof(error));
+        nk_platform_test_set_host_kind(here);
+        assert(unread == PLAYER_SAVES_FAILED);
+        if (!strstr(error, player_saves_step(host, PLAYER_SAVES_STEP_READ)))
+            fprintf(stderr, "a save folder that can't be read: %s\n", error);
+        assert(strstr(error, "The saves could not be backed up.") != NULL);
+        assert(strstr(error, player_saves_step(host, PLAYER_SAVES_STEP_READ)) != NULL);
+        assert(strstr(error, player_saves_step(host, PLAYER_SAVES_STEP_WRITE)) == NULL);
+        assert(saves_test_has_text(data_bin, "changed bytes"));
+        assert(saves_test_backups(app) == before);
+    }
     nk_zip_test_fail(NK_ZIP_SEAM_LIST_FAIL, 0u);
 
     /* #5900: a file that appears or goes during the backup is a change as well, by name. */
@@ -25510,6 +25833,7 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     char source[NK_MAX_PATH * 2];
     char own_data[96];
     char new_data[96];
+    char title[sizeof(((ErrorState *)0)->title)];
     stick_fixture_make(&s, "SVR02744");
     snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
     snprintf(new_data, sizeof(new_data), "%s/DATA.BIN", s.own_new);
@@ -25532,6 +25856,10 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     assert(strstr(error, "Saves restored: 1 of 2. What it replaced is in "
                          "Kept copies/SVR02744-restore-20261129-110100: SVR02744DATA00. "
                          "The newest backup also has SVR02744DATA00.") != NULL);
+    /* Review of the joined tree, finding 5: one of the two saves is restored, so the card is not
+       titled "Your saves were not restored". Failing before: every failed restore had that title. */
+    player_app_restore_failed_title(s.app, title, sizeof(title));
+    assert(strcmp(title, "Saves restored: 1 of 2.") == 0);
     assert(stick_test_has_text(s.paths.stick, own_data, "restored own"));
     assert(stick_test_missing(s.paths.stick, s.own_new));
     assert(saves_test_entries_named(s.f.saves_root, ".SVR02744-restore-") == 0u);
@@ -25548,6 +25876,9 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
         assert(strlen(error) > strlen(end) &&
                strcmp(error + strlen(error) - strlen(end), end) == 0);
     }
+    /* None was restored, and the restore before this one does not count. */
+    player_app_restore_failed_title(s.app, title, sizeof(title));
+    assert(strcmp(title, NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE)) == 0);
     assert(stick_test_has_text(s.paths.stick, own_data, "changed own"));
 
     /* From the third rename on every one fails, so the own save cannot go back either. */
@@ -25588,6 +25919,8 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     assert(strstr(error, "It is as it was. Saves restored: 2 of 3. What it replaced is in "
                          "Kept copies/SVR02744-restore-20261129-110500: SVR02744DATA00, STRAY00001. "
                          "The newest backup also has SVR02744DATA00.") != NULL);
+    player_app_restore_failed_title(s.app, title, sizeof(title));
+    assert(strcmp(title, "Saves restored: 2 of 3.") == 0);
     assert(stick_test_has_text(kept, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's"));
     assert(player_app_list_save_backups(s.app, 0, list, 16u, &total) >= 1u);
     assert(strcmp(list[0].stamp, "20261129-110500") == 0 &&
@@ -26131,6 +26464,94 @@ static void test_error_card_names_its_own_image(void) {
     assert(player_app_error_subject_index(app, &app->last_error) == -1);
     free(app);
     printf("[PLAYER_STATE_TEST] an error card names its own image PASS\n");
+}
+
+/* Review 2026-12-27, finding 3: a translation's start was refused after "Play without the
+ * pack", and its card offers Restart game. The translation then leaves the library, and the
+ * original, with the same disc ID, stays. Restart game is the translation's: it starts
+ * nothing. A file that moved is still the card's game once the library has taken the new
+ * file for the same image, and only then.
+ *
+ * Failing before: Restart game started the original, the one card left with the disc ID,
+ * with the translation's choice. */
+static void test_retry_keeps_to_the_named_image(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: Retry keeps to the image its card named\n");
+    const char sep = nk_platform_path_separator();
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    int n = snprintf(app->library.library_path, sizeof(app->library.library_path),
+                     "%s%cretry-image-library.json", native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(app->library.library_path));
+    NkGameEntry retail, translation, moved;
+    seed_entry(&retail, "TEST00071", "Synthetic Retail");
+    n = snprintf(retail.iso_path, sizeof(retail.iso_path), "%s%cretry-retail.iso",
+                 native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(retail.iso_path));
+    seed_entry(&translation, "TEST00071", "Synthetic Translation");
+    n = snprintf(translation.iso_path, sizeof(translation.iso_path),
+                 "%s%cretry-translation.iso", native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(translation.iso_path));
+    write_text_file(retail.iso_path, "retail");
+    write_text_file(translation.iso_path, "translation");
+    assert(nk_library_add_or_update(&app->library, &retail) == NK_OK);
+    assert(nk_library_add_or_update(&app->library, &translation) == NK_OK);
+    assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+    player_app_sync_library(app);
+    assert(app->game_count == 2);
+
+    int index = player_app_find_game_by_image(app, "TEST00071", translation.iso_path);
+    assert(index >= 0);
+    snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "TEST00071");
+    snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s", translation.iso_path);
+    player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0u, 1, 9000u, "TEST00071",
+                                   NULL);
+    app->last_error.launch_choices.without_pack = true;
+    assert(player_app_error_subject_index(app, &app->last_error) == index);
+    assert(player_app_remove_game(app, index) && app->game_count == 1);
+    assert(strcmp(app->games[0].iso_path, retail.iso_path) == 0);
+    int subject = player_app_error_subject_index(app, &app->last_error);
+    bool retried = player_app_retry_from_error(app);
+    printf("[PLAYER_STATE_TEST] Restart game after its image left: subject %d, retried %d, "
+           "start asked %d, pack choice kept %d, expected -1 0 0 0\n", subject, retried,
+           app->request_launch, app->launch_without_pack[0] != '\0');
+    assert(subject == -1 && !retried && !app->request_launch && !app->launch_without_pack[0]);
+    assert(strcmp(app->last_error.error_code, "LIBRARY_TITLE_NOT_FOUND") == 0);
+
+    /* The original's own card, and its file moves: added again from the new place, the
+       library takes it for the same image, and Restart game is still its own. */
+    player_app_set_view(app, VIEW_LIBRARY);
+    snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s", retail.iso_path);
+    player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0u, 1, 9000u, "TEST00071",
+                                   NULL);
+    app->last_error.launch_choices.without_pack = true;
+    moved = retail;
+    n = snprintf(moved.iso_path, sizeof(moved.iso_path), "%s%cretry-retail-moved.iso",
+                 native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(moved.iso_path));
+    assert(nk_rename_utf8(retail.iso_path, moved.iso_path) == 0);
+    assert(player_app_add_game(app, &moved) && app->game_count == 1);
+    assert(strcmp(app->last_error.subject_iso_path, moved.iso_path) == 0);
+    assert(player_app_error_subject_index(app, &app->last_error) == 0);
+    assert(player_app_retry_from_error(app) && app->request_launch &&
+           app->request_launch_index == 0 && app->launch_without_pack[0]);
+    player_app_discard_launch_request(app);
+
+    /* Another image takes its place, with nothing that says it is the same one: the card of
+       the first is nobody's. */
+    snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s", moved.iso_path);
+    player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0u, 1, 9000u, "TEST00071",
+                                   NULL);
+    assert(player_app_error_subject_index(app, &app->last_error) == 0);
+    assert(player_app_remove_game(app, 0) && app->game_count == 0);
+    assert(player_app_add_game(app, &translation) && app->game_count == 1);
+    assert(player_app_error_subject_index(app, &app->last_error) == -1);
+    assert(!player_app_retry_from_error(app) && !app->request_launch);
+
+    assert(nk_remove_utf8(moved.iso_path) == 0 && nk_remove_utf8(translation.iso_path) == 0);
+    (void)nk_remove_utf8(app->library.library_path);
+    free(app);
+    printf("[PLAYER_STATE_TEST] Retry keeps to the image its card named PASS\n");
 }
 
 /* #5911: a game and its fan translation share a disc ID. The one that is played starts and
@@ -28864,11 +29285,142 @@ static void test_waiting_games_outlive_a_damaged_library(PlayerApp *app) {
     assert(queue->active && queue->count == 1 &&
            strcmp(queue->entries[0].disc_id, "TEST55841") == 0 && queue->entries[0].awaits_game);
 
+    /* Review 2026-12-27, finding 4: the library did not load, only the second game is added
+       again, and the queue is paused. One game is there to build: the line counts one, and it
+       is the first of one. Failing before: "2 games are waiting", and it stood at 2 of 2. */
+    damaged_library_with_a_queue(app, path, bak, queued, queue_path, sizeof(queue_path));
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "The build queue is paused. 2 games are waiting.") == 0);
+    seed_entry(&entry, "TEST55842", "Synthetic Second");
+    assert(player_app_add_game(app, &entry) && !app->library_not_loaded);
+    assert(player_app_build_queue_pause(app));
+    int total = -1;
+    int place = player_app_build_queue_place(app, "TEST55842", &total);
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    printf("[PLAYER_STATE_TEST] paused, one of two games added again: line \"%s\", place %d of "
+           "%d, expected 1 game and 1 of 1\n", text, place, total);
+    assert(strcmp(text, "The build queue is paused. 1 game is waiting.") == 0 && !offers);
+    assert(place == 1 && total == 1 && player_app_build_queue_offers_screen(app));
+    assert(player_app_build_queue_entry_game(app, 0) < 0 &&
+           player_app_build_queue_entry_game(app, 1) >= 0);
+    /* It is removed while the queue is paused: only the game to add again is left, and the
+       line says what the queue waits for. Failing before: "2 games are waiting", and Queue
+       led to a screen with no game and no Resume. */
+    second = player_app_find_game_by_disc_id(app, "TEST55842");
+    assert(second >= 0 && player_app_remove_game(app, second));
+    player_app_rebuild_queue_step(app);
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    printf("[PLAYER_STATE_TEST] paused, that game removed again: line \"%s\", Queue offered %d, "
+           "expected the line about games not in the library and 0\n", text,
+           player_app_build_queue_offers_screen(app));
+    assert(strcmp(text, NK_UI_STR(ADAPTER_BUILD_QUEUE_AWAITS_GAMES)) == 0 && !offers);
+    assert(player_app_rebuild_banner_visible(app) && !player_app_build_queue_offers_screen(app));
+    assert(player_app_build_queue_place(app, "TEST55842", &total) == 0 && total == 0);
+    assert(queue->count == 2 && player_app_build_queue_resume(app));
+
     versioned_remove(queue_path);
     versioned_remove(path);
     versioned_remove(bak);
     memset(app, 0, sizeof(*app));
     printf("[PLAYER_STATE_TEST] waiting games outlive a damaged library PASS\n");
+}
+
+/* A queue entry's image, as its file holds it: FNV-1a of the image's path. */
+static uint64_t queued_image(const char *path) {
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (; *path; path++) hash = (hash ^ (unsigned char)*path) * 0x100000001b3ULL;
+    return hash;
+}
+
+/* #5983: two images of one disc ID, an original and a fan translation, wait for a rebuild each
+ * while library.json and its backup are damaged. Adding one again lets go of that one alone.
+ *
+ * Failing before: the other image left the queue at the next step, though it was not back. */
+static void test_images_of_one_disc_id_come_back_one_by_one(PlayerApp *app) {
+    char first[NK_MAX_PATH - 1], second[NK_MAX_PATH - 1], third[NK_MAX_PATH - 1];
+    char path[NATIVE_TEST_PATH_MAX + 64], bak[NATIVE_TEST_PATH_MAX + 64];
+    char queue_path[MAX_PATH_LEN];
+    char queued[512];
+    NkGameEntry entry;
+    const PlayerRebuildQueue *queue = &app->rebuild_queue;
+    versioned_path(path, sizeof(path), "library.json");
+    versioned_path(bak, sizeof(bak), "library.json.bak");
+    versioned_path(first, sizeof(first), "first-image.iso");
+    versioned_path(second, sizeof(second), "second-image.iso");
+    versioned_path(third, sizeof(third), "third-image.iso");
+    write_text_file(first, "first");
+    write_text_file(second, "second");
+    write_text_file(third, "third");
+    seed_entry(&entry, "TEST55983", "Synthetic Disc");
+    snprintf(queued, sizeof(queued),
+             "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":4,\"titles\":["
+             "{\"disc_id\":\"TEST55983\",\"kind\":\"rebuild\",\"state\":\"pending\","
+             "\"variant\":\"one\",\"image\":\"%016llx\"},"
+             "{\"disc_id\":\"TEST55983\",\"kind\":\"rebuild\",\"state\":\"pending\","
+             "\"variant\":\"two\",\"image\":\"%016llx\"}]}\n",
+             (unsigned long long)queued_image(first), (unsigned long long)queued_image(second));
+    for (int again = 0; again < 2; again++) {
+        /* The second time the images come back in the other order. */
+        const char *back = again ? second : first, *waits = again ? first : second;
+        damaged_library_with_a_queue(app, path, bak, queued, queue_path, sizeof(queue_path));
+        const uint64_t waiting = queued_image(waits);
+        const int at = again ? 0 : 1;
+        snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", back);
+        assert(player_app_add_game(app, &entry));
+        assert(!queue->entries[1 - at].awaits_game && queue->entries[at].awaits_game);
+        player_app_rebuild_queue_step(app);
+        player_app_rebuild_queue_step(app);
+        assert(queue->active && queue->count == 2 && queue->entries[at].image == waiting &&
+               queue->entries[1 - at].state == PLAYER_REBUILD_FAILED &&   /* no such package */
+               queue->entries[at].state == PLAYER_REBUILD_PENDING &&
+               queue->entries[at].awaits_game);
+        assert(queue_file_has(queue_path, "\"pending\""));
+
+        /* The same file once more, and another game, after the first one left the queue: still
+           nothing has come back for the other image. */
+        memmove(&app->rebuild_queue.entries[0], &app->rebuild_queue.entries[at],
+                sizeof(app->rebuild_queue.entries[0]));
+        app->rebuild_queue.count = 1;
+        assert(player_app_add_game(app, &entry));
+        NkGameEntry other;
+        seed_entry(&other, "TEST55984", "Synthetic Other");
+        assert(player_app_add_game(app, &other));
+        player_app_rebuild_queue_step(app);
+        assert(queue->active && queue->count == 1 && queue->entries[0].image == waiting &&
+               queue->entries[0].awaits_game);
+
+        /* Then the other image is back too, and its turn comes. */
+        snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", waits);
+        assert(player_app_add_game(app, &entry));
+        assert(!queue->entries[0].awaits_game);
+        player_app_rebuild_queue_step(app);
+        assert(!queue->active && queue->entries[0].state == PLAYER_REBUILD_FAILED);
+        assert(player_app_count_games_with_disc_id(app, "TEST55983") == 2);
+    }
+
+    /* A file that is neither image: nothing tells which one it stands for, so both go, as one
+       game added again from another file does. */
+    damaged_library_with_a_queue(app, path, bak, queued, queue_path, sizeof(queue_path));
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", third);
+    assert(player_app_add_game(app, &entry));
+    player_app_rebuild_queue_step(app);
+    assert(queue->count == 0);
+
+    /* An entry without an image, from Rebuild all, builds the first card of the disc ID, so that
+       file is its own, and the other image is still waited for. */
+    damaged_library_with_a_queue(app, path, bak, queued, queue_path, sizeof(queue_path));
+    app->rebuild_queue.entries[0].image = 0u;
+    assert(player_app_add_game(app, &entry));
+    assert(!queue->entries[0].awaits_game && queue->entries[1].awaits_game);
+
+    versioned_remove(first);
+    versioned_remove(second);
+    versioned_remove(third);
+    versioned_remove(queue_path);
+    versioned_remove(path);
+    versioned_remove(bak);
+    memset(app, 0, sizeof(*app));
+    printf("[PLAYER_STATE_TEST] images of one disc ID come back one by one PASS\n");
 }
 
 static void test_versioned_user_data(void) {
@@ -28894,6 +29446,7 @@ static void test_versioned_user_data(void) {
     test_versioned_library(app);
     test_unreadable_library_says_so_and_keeps_the_queue(app);
     test_waiting_games_outlive_a_damaged_library(app);
+    test_images_of_one_disc_id_come_back_one_by_one(app);
     free(app);
     test_news_consent();
 }
@@ -43716,6 +44269,18 @@ static void test_prerequisite_resume_follows_the_title(void) {
     app->game_count = 4;
     assert(player_app_prereq_resume_game(app) == 2);
 
+    /* Review 2026-12-27, finding 3: its own image left the library and the other one stays.
+       Failing before: the resume built the translation, the one card left with the disc ID. */
+    const GameRecord own = app->games[2];
+    app->games[2] = app->games[3];
+    app->game_count = 3;
+    printf("[PLAYER_STATE_TEST] the build after the tools, its image gone and another left: "
+           "game %d, expected -1\n", player_app_prereq_resume_game(app));
+    assert(player_app_prereq_resume_game(app) == -1);
+    app->games[2] = own;
+    app->game_count = 4;
+    assert(player_app_prereq_resume_game(app) == 2);
+
     /* Both images removed: no card, and the resume says so by name and builds nothing. */
     app->game_count = 2;
     assert(player_app_prereq_resume_game(app) == -1);
@@ -45282,7 +45847,9 @@ static bool older_saves_seam(void *context) {
 
 /* The folder of the `i`th game. */
 static void older_saves_many_slot(char out[16], int i) {
-    snprintf(out, 16, "OLD%05d", (i * 7) % OLDER_SAVES_MANY + 1); /* not in name order */
+    /* Disc IDs as games have them, four letters and five digits: a start's choices are kept by
+       that key. Not in name order. */
+    snprintf(out, 16, "OLDS%05d", (i * 7) % OLDER_SAVES_MANY + 1);
 }
 
 /* #5919: forty games' old folders hold a save newer than the move, and the launcher finds them
@@ -45407,12 +45974,30 @@ static void test_older_saves_found_after_the_window(void) {
     }
     assert(nk_platform_remove_tree(fresh, NULL));
 
-    /* PLAY before there is an answer: the launch looks in this game's folder alone. */
+    /* PLAY before there is an answer, for a game whose texture pack is gone: the pack's card
+       comes first, and its "Play without the pack" is the start that looks in this game's
+       folder alone (review 2026-12-27, finding 9: the choice was set on the worker by hand
+       here, so a start that lost it on the way would have passed). */
+    char pack[NK_MAX_PATH], ini[NK_MAX_PATH + 32];
+    const PlayerPlayMode library_mode = app->settings.enhanced.library;
+    app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+    snprintf(pack, sizeof(pack), "%s%colder-save-pack", native_test_get_root(),
+             nk_platform_path_separator());
+    assert(nk_platform_mkdir_p(pack));
+    snprintf(ini, sizeof(ini), "%s%ctextures.ini", pack, nk_platform_path_separator());
+    write_text_file(ini, "[options]\nhash = quick\n");
+    assert(player_app_set_title_pack(app, 5, pack));
+    assert(nk_platform_remove_tree(pack, NULL)); /* its drive is gone */
     PlayerLaunchWork *work = (PlayerLaunchWork *)malloc(sizeof(*work));
-    assert(work && player_app_launch_begin(app, 5, work));
+    assert(work && !player_app_launch_begin(app, 5, work));
+    assert(!strcmp(app->last_error.error_code, "TEXTURE_PACK_REFUSED") &&
+           !strcmp(player_error_retry_label(&app->last_error), "Play without the pack"));
+    assert(player_app_retry_from_error(app) && app->request_launch &&
+           app->request_launch_index == 5);
+    assert(player_app_launch_begin(app, 5, work));
     assert(work->check_older_save && work->hold_for_older_save &&
            !strcmp(work->older_save.slot, slots[5]));
-    work->without_pack = true; /* an earlier card of this start had "Play without the pack" */
+    assert(work->without_pack); /* the pack's card had "Play without the pack" */
     seam = (OlderSavesSeam){0u, 0u};
     work->older_save.stop = older_saves_seam;
     work->older_save.stop_context = &seam;
@@ -45431,8 +46016,18 @@ static void test_older_saves_found_after_the_window(void) {
     assert(app->last_error.launch_choices.without_pack);
     assert(player_app_retry_from_error(app) && app->request_launch &&
            app->request_launch_index == 5);
-    assert(player_app_launch_begin(app, 5, work) && !work->check_older_save);
+    /* The start Play anyway asked for has that answer: begun without it, it would be refused
+       for the pack again, and the player would be back at the card already answered. */
+    bool begun = player_app_launch_begin(app, 5, work);
+    printf("[PLAYER_STATE_TEST] Play anyway after Play without the pack: begun %d, without "
+           "pack %d, looks for an older save %d (%s), expected 1 1 0\n", begun,
+           begun && work->without_pack, begun && work->check_older_save,
+           begun ? "no card" : app->last_error.error_code);
+    assert(begun && !work->check_older_save);
+    assert(work->without_pack);
     player_launch_work_release(work);
+    player_app_clear_title_pack(app, 5);
+    app->settings.enhanced.library = library_mode;
     /* The launcher closes during the look: no start, no card, no claim. */
     player_app_set_view(app, VIEW_LIBRARY);
     app->last_error.error_code[0] = '\0';
@@ -48713,6 +49308,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_removal_of_many_files_stops_and_resumes();
     test_removal_without_a_library_file_deletes_nothing();
     test_error_card_names_its_own_image();
+    test_retry_keeps_to_the_named_image();
     test_only_the_played_image_runs();
     test_boot_event_file_is_deleted_under_non_ascii_folder();
     test_bring_in_problem_names_a_step();

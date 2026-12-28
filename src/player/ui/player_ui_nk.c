@@ -199,6 +199,9 @@ typedef struct {
     char name[NK_MAX_PATH]; /* what the card names: the save or the backup's date */
 } PlayerUiSavesJob;
 
+/* Room for the words a saves action puts before player_state.c's own in the Saves page's status. */
+#define PLAYER_UI_SAVES_STATUS_LEAD_MAX 1024u
+
 struct PlayerUiNk {
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
     bool clock_held;        /* frames are drawn at held_clock_s, not the time of day (#2124) */
@@ -486,10 +489,14 @@ struct PlayerUiNk {
     char saves_bring_in_question[NK_MAX_PATH + 160];
     char saves_bring_in_note[320];
     char saves_bring_in_problem[256];
-    char saves_status[NK_MAX_PATH + 200];
+    /* What a saves action says first (PLAYER_UI_SAVES_STATUS_LEAD_MAX, which each action checks
+       its own words against), then all that player_state.c left in the action's `error`, a
+       buffer of PLAYER_ERROR_DETAILS_MAX. So no status is cut: a restore's ends with the saves
+       this page does not show. */
+    char saves_status[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     PlayerUiNoteKind saves_status_kind;
     /* What is said of it until the new list is there, when the line also speaks of the list; else "". */
-    char saves_status_now[NK_MAX_PATH + 200];
+    char saves_status_now[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     /* Cheats (#2639): the title the panel is for, its list (cheat_db.h), the page shown and
        why the last change was refused. The title page's button counts the cheats a launch
        applies; that count is read when the page shows another game or the panel was opened,
@@ -3057,9 +3064,11 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         }
         model.now_s = player_app_reduce_motion(app) ? 0.0 : now_s;
         {
+            /* The games the queue screen lists behind this build, by its rule. */
             int waiting = 0;
             for (int i = 0; app->rebuild_queue.active && i < app->rebuild_queue.count; ++i) {
-                if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING) waiting++;
+                if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING &&
+                    player_app_build_queue_entry_game(app, i) >= 0) waiting++;
             }
             if (waiting > 0) {
                 if (waiting == 1) {
@@ -4735,6 +4744,9 @@ static void player_ui_bring_in_show(PlayerUiNk *player, PlayerApp *app,
     const int page = player_ui_saves_page_of(player, app, work->disc_id);
     PlayerUiNoteKind kind = PLAYER_UI_NOTE_WARNING;
     char text[sizeof(player->saves_status)];
+    _Static_assert(sizeof(NK_UI_STR(REMOVE_SAVES_BRING_IN_KEPT)) + sizeof(NK_UI_STR(REMOVE_SAVES_BRING_IN_ALREADY)) +
+                   sizeof(NK_UI_STR(REMOVE_SAVES_BRING_IN_DONE)) + sizeof(unit->name) <= sizeof(text),
+                   "the status holds what Bring in says with the save's whole name");
     if (result == NK_MEMSTICK_COLLISION_COPIED) {
         kind = PLAYER_UI_NOTE_DONE;
         (void)snprintf(text, sizeof(text),
@@ -4775,6 +4787,16 @@ static void player_ui_saves_done_line(const PlayerSavesWork *work, const char *n
                                       bool list, char *out, size_t size) {
     const char *more = work->error[0] != '\0' ? " " : "";
     size_t used;
+    _Static_assert(sizeof(NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS)) + sizeof(NK_UI_STR(ADAPTER_SAVES_BACKUP_IN_LIST)) <=
+                       PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
+                   sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT)) + sizeof(((PlayerUiSavesJob *)0)->name) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)) <= PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
+                   sizeof(NK_UI_STR(ADAPTER_SAVES_ADD_RESULT)) + sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACED)) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_ADDED)) + sizeof(work->added) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP)) <= PLAYER_UI_SAVES_STATUS_LEAD_MAX,
+                   "what a job on the saves says first fits its part of the status");
     if (work->job == PLAYER_SAVES_JOB_BACK_UP) {
         (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS),
                        list ? NK_UI_STR(ADAPTER_SAVES_BACKUP_IN_LIST) : "", more);
@@ -4806,6 +4828,9 @@ static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
     PlayerUiNoteKind kind = error[0] != '\0' ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_DONE;
     char text[sizeof(player->saves_status)] = "";
     char now[sizeof(player->saves_status_now)] = ""; /* the same without what it says of the list */
+    _Static_assert(PLAYER_UI_SAVES_STATUS_LEAD_MAX + sizeof(work->error) <= sizeof(text) &&
+                   sizeof(now) == sizeof(text),
+                   "the status holds what a job says first and all of the state's own text");
     player_ui_nk_request_present(player);
     if (page >= 0 && (result == PLAYER_SAVES_EXISTS || result == PLAYER_SAVES_ASK_NAME)) {
         (void)snprintf(player->saves_ask_path, sizeof(player->saves_ask_path), "%s", work->path);
@@ -4846,8 +4871,10 @@ static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
                                        error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR),
                                        back, VIEW_LIBRARY);
         } else if (work->job == PLAYER_SAVES_JOB_RESTORE) {
-            player_app_set_saves_error(app, "SAVES_RESTORE_FAILED",
-                                       NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE),
+            /* Not "Your saves were not restored" when some of them were. */
+            char title[sizeof(app->last_error.title)];
+            player_app_restore_failed_title(app, title, sizeof(title));
+            player_app_set_saves_error(app, "SAVES_RESTORE_FAILED", title,
                                        error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR),
                                        back, VIEW_LIBRARY);
         } else {
@@ -5031,8 +5058,12 @@ static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
 /* Set this save aside, confirmed: the save saves_ask_name (#4850). */
 static void player_ui_saves_set_aside(PlayerUiNk *player, PlayerApp *app, int index) {
     char stamp[24];
-    char error[NK_MAX_PATH + 160];
+    char error[sizeof(app->last_error.message)];
     char text[sizeof(player->saves_status)];
+    _Static_assert(sizeof(NK_UI_STR(REMOVE_SAVES_ASIDE_DONE_FORMAT)) + sizeof(player->saves_ask_name) <=
+                   PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
+                   sizeof(error) + PLAYER_UI_SAVES_STATUS_LEAD_MAX <= sizeof(text),
+                   "the status holds what Set aside says and all of the state's own text");
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     player_app_save_stamp_now(stamp, sizeof(stamp));
     player_ui_nk_stop_older_saves(player); /* it reads in the old folder the save can be in */
