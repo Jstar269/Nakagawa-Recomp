@@ -2683,7 +2683,7 @@ typedef enum {
 } PackageBuildLockProblem;
 
 typedef struct {
-    const char *locks_dir;
+    char locks_dir[NK_MAX_PATH];
     bool held;
     PackageBuildLockProblem problem; /* the first one; a held lock still wins */
     bool problem_is_file;            /* problem_path is the lock itself, not its folder */
@@ -2830,6 +2830,21 @@ static bool package_build_lock_visit(const char *name, bool is_dir, void *ctx) {
     return false;
 }
 
+static PackageBuildLockScan package_build_scan_locks(const char *data_root) {
+    PackageBuildLockScan scan = {0};
+    int n = snprintf(scan.locks_dir, sizeof(scan.locks_dir), "%s%clocks", data_root,
+                     nk_platform_path_separator());
+    if (n < 0 || (size_t)n >= sizeof(scan.locks_dir)) {
+        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, data_root, false);
+    } else if (!nk_platform_list_dir_report_skipped(scan.locks_dir, package_build_lock_visit,
+                                                   package_build_lock_skipped, &scan) &&
+               !scan.held && !nk_platform_path_missing(scan.locks_dir)) {
+        /* An incomplete listing may miss a held lock. No folder means no build has run. */
+        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, scan.locks_dir, false);
+    }
+    return scan;
+}
+
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size) {
@@ -2871,20 +2886,7 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
                      "Only the link was removed. Nakagawa couldn't find the build tools folder.");
         }
     }
-    char locks_dir[NK_MAX_PATH];
-    n = snprintf(locks_dir, sizeof(locks_dir), "%s%clocks", data_root, sep);
-    PackageBuildLockScan scan;
-    memset(&scan, 0, sizeof(scan));
-    scan.locks_dir = locks_dir;
-    if (n < 0 || (size_t)n >= sizeof(locks_dir)) {
-        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, data_root, false);
-    } else if (!nk_platform_list_dir_report_skipped(locks_dir, package_build_lock_visit,
-                                                   package_build_lock_skipped, &scan) &&
-               !scan.held && !nk_platform_path_missing(locks_dir)) {
-        /* The strict walk: a listing that stops on a read error, not at its normal end,
-           may have missed a held lock. No locks folder means no build has run. */
-        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, locks_dir, false);
-    }
+    PackageBuildLockScan scan = package_build_scan_locks(data_root);
     /* What the probe measured is that something holds the lock, not who: a package build
        holds it while it runs, so one may be running, and the card says no more. */
     if (scan.held) {
@@ -4600,9 +4602,8 @@ NkResult package_builder_start(
     safe_str_copy(session->data_volume_path, sizeof(session->data_volume_path),
                   user_data_root && user_data_root[0] ? user_data_root : ldir);
 
-    /* The longest command line: 10 fixed, 2 for the data root, 1 for the shared libraries,
-       2 for the enhancement flags or 4 for the Android target (never both), 2 for the image,
-       and the NULL: 22. */
+    /* At most 10 fixed, 2 for the data root, 1 for shared libraries, 1 for an idle player,
+       2 enhancement flags or 4 Android arguments, 2 for the image and the NULL. */
     const char *argv[24];
     int argc = 0;
     argv[argc++] = python_path;
@@ -4611,6 +4612,11 @@ NkResult package_builder_start(
     argv[argc++] = session->disc_id;
     argv[argc++] = "--build-speed";
     argv[argc++] = package_build_speed_key(session->build_speed);
+    if (session->idle_player && session->build_speed == PACKAGE_BUILD_SPEED_BALANCED &&
+        user_data_root && user_data_root[0]) {
+        PackageBuildLockScan scan = package_build_scan_locks(user_data_root);
+        if (!scan.held && scan.problem == PACKAGE_LOCK_SCAN_CLEAR) argv[argc++] = "--idle-player";
+    }
     argv[argc++] = "--progress-json";
     argv[argc++] = session->progress_file_path;
     argv[argc++] = "--log-file";

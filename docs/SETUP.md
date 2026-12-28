@@ -79,8 +79,11 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   slower. Keep the player's data folder on an SSD if you can.
 - **Processor.** Settings > Build tools and cache > Build speed helps size the compile job count. With known
   memory and CPU counts and no job override, Balanced, the default, caps the plan at eight jobs, Background at two,
-  and Fastest uses the CPU and memory limits alone. Background also requests low priority. The planner selects at least one
-  job even if none fit beside the memory reserve. Without a memory reading it selects two jobs, or one if
+  and Fastest uses the CPU and memory limits alone. For a game's first build, the player uses Fastest
+  in place of Balanced if no game is running or starting in that window and no build holds a lock
+  in the same data folder. Your setting stays the same. Background also requests low priority.
+  The planner selects at least one job even if none fit beside the memory reserve.
+  Without a memory reading it selects two jobs, or one if
   the logical CPU count is one or unknown. An unknown CPU count gives one job even when memory is known.
   Set `NK_PACKAGE_JOBS` before starting the player to override those job limits. The planner clamps an integer
   override to 1–8. `nk_cli.py build-package` accepts the same speeds with `--build-speed`.
