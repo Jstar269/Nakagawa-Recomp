@@ -42116,6 +42116,82 @@ static void memstick_move_waits_for_an_open_file(const NkGameEntry *game, const 
 }
 #endif
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* #5900: the first move's two renames of a folder, on every host and without waiting
+   (nk_platform.h). A program holds a file in it until `until`, so it can't get the name `to`. */
+static struct {
+    char to[128];
+    uint64_t until;
+    unsigned tries;
+} s_stick_rename;
+
+static bool memstick_rename_held(const char *from, const char *to, uint64_t now_ms) {
+    const char *name = strrchr(to, nk_platform_path_separator());
+    (void)from;
+    if (!name || strcmp(name + 1, s_stick_rename.to) != 0 || now_ms >= s_stick_rename.until)
+        return false;
+    ++s_stick_rename.tries;
+    return true;
+}
+
+static NkResult memstick_start_rename_held(NkLaunchSession *session, const NkGameEntry *game,
+                                           const char *root, uint64_t until) {
+    s_stick_rename.until = until;
+    s_stick_rename.tries = 0u;
+    memstick_stock_prepare(session, game, root);
+    memstick_stock_steps(0u);
+    g_nk_platform_test_move_clock_ms = 0u;
+    g_nk_platform_test_move_held = memstick_rename_held;
+    NkResult result = nk_launch_start(session);
+    g_nk_platform_test_move_held = NULL;
+    return result;
+}
+
+/* A save folder's copy gets its name, and at the end the whole stick does. Held for a moment, the
+   start goes on. Held for good, it is refused by name after three seconds, with the old saves whole
+   and nothing on the stick, and the next start finishes the move. */
+static void memstick_move_waits_for_a_held_folder(const NkGameEntry *game, const char *root,
+                                                  const char *saves,
+                                                  const NkMemstickPaths *paths) {
+    char own[NK_MAX_PATH + 32], retired[NK_MAX_PATH + 32], save[96];
+    MemstickOldFile old[3];
+    NkLaunchSession session;
+    snprintf(save, sizeof(save), "PSP/SAVEDATA/%sSAVE01", game->disc_id);
+    for (int whole = 0; whole < 2; ++whole) {
+        snprintf(s_stick_rename.to, sizeof(s_stick_rename.to), "%s",
+                 whole ? strrchr(paths->stick, nk_platform_path_separator()) + 1
+                       : strrchr(save, '/') + 1);
+        memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+        NkResult started = memstick_start_rename_held(&session, game, root, 700u);
+        if (started != NK_OK) fprintf(stderr, "held folder %d: %s\n", whole, session.last_error);
+        assert(started == NK_OK);
+        assert(s_stick_rename.tries == 14u && g_nk_platform_test_move_clock_ms == 700u);
+        memstick_assert_ready(saves);
+        memstick_restart_end(&session, paths);
+        memstick_old_files_unchanged(old, 3u);
+
+        memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+        assert(memstick_start_rename_held(&session, game, root, UINT64_MAX) != NK_OK);
+        assert(g_nk_platform_test_move_clock_ms == 3000u);
+        const char *expected = whole ? "MIGRATION_PROMOTION_IO"
+                                     : "SAVES_NOT_MOVED: MIGRATION_COPY_INCOMPLETE";
+        if (strcmp(session.last_error, expected) != 0)
+            fprintf(stderr, "held folder %d: %s\n", whole, session.last_error);
+        assert(strcmp(session.last_error, expected) == 0);
+        assert(!session.shared_stick_lock.held && nk_platform_path_missing(paths->stick));
+        assert(memstick_staged(paths, "LOOSE.BIN") && memstick_staged(paths, save) == (whole != 0));
+        memstick_old_files_unchanged(old, 3u);
+        memstick_stock_prepare(&session, game, root);
+        memstick_stock_steps(0u);
+        assert(nk_launch_start(&session) == NK_OK);
+        memstick_assert_ready(saves);
+        memstick_restart_end(&session, paths);
+        memstick_old_files_unchanged(old, 3u);
+    }
+    puts("[PLAYER_STATE_TEST] a folder held open for a moment doesn't stop the first move PASS");
+}
+#endif
+
 #if defined(NK_SAVES_TEST_SEAMS)
 /* Every file under a folder as "relative path<TAB>SHA-256" lines, sorted: two listings are equal
    when the same files hold the same bytes, none missing and none twice. */
@@ -42418,6 +42494,11 @@ static void test_memstick_stock_restart(const char *self) {
     MemstickOldFile old[3], added;
     NkLaunchSession session;
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    memstick_move_waits_for_a_held_folder(&game, root, saves, &paths);
+#else
+    note_case_left_out("a folder of the first move held open", "NK_PLAYER_STATE_TEST_SEAMS");
+#endif
 #if defined(_WIN32) || defined(_WIN64)
     memstick_move_waits_for_an_open_record(&game, root, saves, &paths);
     memstick_move_waits_for_an_open_file(&game, root, saves, &paths);
