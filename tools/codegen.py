@@ -4913,6 +4913,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
         return owner is not None and start not in (owner, target_pc)
 
     def leave_body(owner, next_pc):
+        if next_pc == owner + 4 and is_control(read32(elf, owner) or 0):
+            return  # a labelled slot that holds a transfer: the emitter refuses the body
         previous = continuations.setdefault(owner, next_pc)
         if previous != next_pc:
             raise AssertionError(

@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from pathlib import Path
+import random
 import re
 import sys
 import unittest
@@ -1318,6 +1319,53 @@ class RunOffTheNamedCodeTests(unittest.TestCase):
         self.assertEqual(continuations, {})
         self.assertIn(0x1010, labels)
         self.assertEqual(insns, set(range(0x1000, 0x101C, 4)))
+
+    def test_a_transfer_in_a_slot_there_is_refused_by_name(self):
+        # 0x100C is the slot of the branch before it and an entry of its own. The walk gave it two
+        # words to go on at, which stopped the whole build.
+        named = [0, 0, bne(9, 10, 0x1008, 0x100C), beql(9, 10, 0x100C, 0x1008)]
+        elf = SectionedElf([*named, 0, *self.LEAF], len(named))
+        for name, ranges, known in (
+                ("nothing owned there", [(0x1000, elf.end)], {0x100C}),
+                ("two entries there", [(0x1000, elf.end + 16)], {0x100C, elf.end, elf.end + 4})):
+            for threshold in (None, 0):
+                with (self.subTest(name, threshold=threshold),
+                      region_split_threshold(threshold) as options,
+                      self.assertRaisesRegex(codegen.Unsupported, "control in delay slot at 0x0000100c")):
+                    codegen.emit_function(elf, 0x100C, ranges, known, options=options)
+
+    def test_random_walks_that_entries_share_keep_every_exit(self):
+        # The separate walk is the reference for each entry's flow and C, wherever .text ends (#3462).
+        def emission(*args, **kwargs):
+            try:
+                return codegen.emit_function(*args, **kwargs)
+            except codegen.Unsupported as refusal:
+                return str(refusal)
+
+        rng, shared_exits = random.Random(5961), 0
+        for case in range(400):
+            size, words = rng.randint(14, 24), []
+            for here in range(0x1000, 0x1000 + 4 * size, 4):
+                target = 0x1000 + 4 * rng.randrange(size)
+                words.append(rng.choice((
+                    0, 0, 0x0000000D, 0x24420001, 0x27BDFFF0, 0x27BD0010, 0x8C9D0000, JR_RA,
+                    j(target), jal(target), bne(9, 10, here, target), beql(9, 10, here, target))))
+            elf = SectionedElf(words, rng.randint(8, size - 1))
+            behind = {elf.end} if case % 2 else set()      # else a guest module's view of its words
+            ranges = [(0x1000, 0x1000 + 4 * size if behind else elf.end)]
+            known = behind | {rng.randrange(*ranges[0], 4) for _ in range(5)}
+            options = codegen.CodegenOptions(region_split_threshold=rng.choice((None, 0, 8)))
+            flows, bodies = codegen._Regions(), codegen._Regions()
+            for start in sorted(known):
+                with self.subTest(case=case, start=hex(start)):
+                    args = elf, start, ranges, known
+                    insns, labels, exits = codegen.function_flow(*args, options=options, regions=flows)
+                    self.assertEqual((set(insns), labels, exits), codegen.function_flow(*args, options=options))
+                    self.assertEqual(emission(*args, options=options, regions=bodies),
+                                     emission(*args, options=options))
+                    shared_exits += (isinstance(insns, codegen._RegionWords)
+                                     and max(exits.values(), default=0) >= elf.end)
+        self.assertGreater(shared_exits, 50)
 
     def test_a_branch_inside_the_named_code_keeps_both_ways_native(self):
         # The word after the slot, 0x1008, is an entry too, but no section ends before it.
