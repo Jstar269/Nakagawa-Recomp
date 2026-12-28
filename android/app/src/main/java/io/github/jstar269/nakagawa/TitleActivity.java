@@ -5,6 +5,7 @@ package io.github.jstar269.nakagawa;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.os.FileObserver;
 import android.os.Bundle;
 import android.os.Process;
@@ -56,6 +57,34 @@ public class TitleActivity extends SDLActivity {
     private String mLibraryName = "";
     private String mLibraryPath = "";
     private String[] mArgs = new String[0];
+
+    /**
+     * The same activity on a handheld held one way up (#6103). Android turns the screen to the
+     * orientation of an activity's manifest entry before the activity's process exists, so
+     * holdHandheldLandscape in onCreate comes too late: the sensor's landscape could show first,
+     * upside down. These two entries name the one landscape itself.
+     */
+    public static final class Landscape extends TitleActivity {
+    }
+
+    /** {@link Landscape} for a screen mounted the other way. */
+    public static final class ReverseLandscape extends TitleActivity {
+    }
+
+    /**
+     * The entry the launcher starts, for its own NakagawaHost.deviceLandscape. A running title
+     * covers the launcher in their one task, so no other entry starts beside it.
+     */
+    static Class<? extends TitleActivity> entry(int landscape) {
+        switch (landscape) {
+            case ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE:
+                return Landscape.class;
+            case ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE:
+                return ReverseLandscape.class;
+            default:
+                return TitleActivity.class;   // turns with the sensor
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
