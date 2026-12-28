@@ -579,6 +579,7 @@
     "src/player/ui/scr_shared.h",
     "src/player/ui/scr_stop.c",
     "src/player/ui/scr_title.c",
+    "src/player/ui/scr_welcome.c",
     "src/player/ui/scr_wizard.c",
     "src/player/ui/ui_keyboard.c",
     "src/player/ui/ui_keyboard.h",
@@ -2314,6 +2315,7 @@
     "tools/vulkan_sdk.ps1",
     "tools/vulkan_sdk.py",
     "tools/waits_census.py",
-    "tools/xb_probe.py"
+    "tools/xb_probe.py",
+    "tools/xmb_menu_check.py"
   ]
 }
