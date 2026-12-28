@@ -19729,6 +19729,24 @@ static void test_saves_own_folder_beside_a_big_install(void) {
     /* Restore from it: the save goes back, and the install and a later save stay. */
     stick_test_file(f.saves, save, "second");
     stick_test_file(f.saves, other, "made later");
+    /* A refused save of that name in another game's own folder stays in the notice, and the game's own
+       does not. */
+    app->save_noted = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])calloc(1u, sizeof(*app->save_noted));
+    assert(app->save_noted);
+    snprintf(app->save_noted[0], sizeof(app->save_noted[0]), "SVA05625S1");
+    app->save_noted_count = 1u;
+    for (unsigned own = 0u; own < 2u; ++own) {
+        snprintf(app->save_noted_disc_id, sizeof(app->save_noted_disc_id), "%s",
+                 own ? "SVA05625" : "OTHER0001");
+        snprintf(app->save_refused_notice, sizeof(app->save_refused_notice), "a refused save");
+        assert(player_app_restore_saves(app, 0, part, own ? "20261228-120130" : "20261228-120120", kept,
+                                        sizeof(kept), error, sizeof(error)) == PLAYER_SAVES_DONE);
+        assert((app->save_refused_notice[0] == '\0') == (own == 1u));
+    }
+    free(app->save_noted);
+    app->save_noted = NULL;
+    stick_test_remove_beside(f.saves_root, "SVA05625-aside-");
+    stick_test_file(f.saves, save, "second");
     result = player_app_restore_saves(app, 0, part, "20261228-120200", kept, sizeof(kept), error,
                                       sizeof(error));
     if (result != PLAYER_SAVES_DONE) fprintf(stderr, "own folder restore: %s\n", error);

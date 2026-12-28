@@ -19851,7 +19851,9 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         ++written;
         player_refused_unit_settled(app, game->disc_id, unit->stick_path);
         unit->written = true;
-        if (player_name_begins(unit->stick_path, "PSP/SAVEDATA/"))
+        /* A save of that name in another game's own folder is another save. */
+        if (player_name_begins(unit->stick_path, "PSP/SAVEDATA/") &&
+            (!own_folder || strcmp(app->save_noted_disc_id, game->disc_id) == 0))
             player_save_refused_settle(app, stick.paths.stick, unit->stick_path + strlen("PSP/SAVEDATA/"));
         if (!player_path_parent_folder(to, parent, sizeof(parent)) ||
             !player_saves_sync_dir(parent)) {
