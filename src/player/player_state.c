@@ -11279,8 +11279,10 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     const bool late_stop = app->active_view == VIEW_ERROR &&
                            strcmp(app->last_error.error_code, "GAME_STOP_FAILED") == 0;
     /* The run failed before its first frame without a stop event: its last diagnostic names why.
-       It does not name an end that came from that stop. */
-    if (runtime_failed && !late_stop && !app->startup_stop[0] && app->startup_reason[0]) {
+       It does not name an end that came from a stop the player asked for. After a stop by the
+       start limit it still does: nobody asked for that end. */
+    if (runtime_failed && !(late_stop && !app->child_start_stop_failed) && !app->startup_stop[0] &&
+        app->startup_reason[0]) {
         memcpy(app->startup_stop, app->startup_reason, sizeof(app->startup_stop));
         player_keep_startup_stop(app);
     }

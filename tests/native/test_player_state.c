@@ -2614,7 +2614,14 @@ static int repeat_launch_child_mode(void) {
         /* A child that runs but never reaches the runtime's first boot event
            (#1290): it writes none and stays alive until the player stops it.
            The 60 s bound only keeps a failed test from leaving it behind. */
+        const char *release_path = getenv("NK_REPEAT_LAUNCH_RELEASE_FILE");
         for (int i = 0; i < 600; i++) {
+            /* The test lets it end by itself, with code 0, by making this file. */
+            FILE *release = release_path && *release_path ? fopen(release_path, "rb") : NULL;
+            if (release) {
+                fclose(release);
+                return 0;
+            }
 #if defined(_WIN32) || defined(_WIN64)
             Sleep(100);
 #else
@@ -44167,12 +44174,21 @@ int main(int argc, char **argv) {
         }
         set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
 
-        /* The start limit could not stop a game either, and the game then wrote only a
-           diagnostic: that line proves it started late, as a boot event does, so its end is that
-           of any game the player was told to quit. Failing before: "Game didn't start". */
+        /* The start limit, not the player, asked for a stop that failed, and the game then wrote
+           only a diagnostic. Nobody asked for its end.
+           Ending with a code that is not 0, it failed: the card names the diagnostic and the
+           game's page keeps it. Failing when the copy of the diagnostic is left out for every
+           late stop, not only for the player's: the game goes back to the library without a word.
+           Ending with code 0, it started late, as a boot event proves too: back to the library,
+           nothing kept. Failing when the diagnostic is not taken as proof of a start: the card
+           RUNTIME_START_TIMEOUT. */
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "hold-without-boot-event");
-        {
+        for (int clean = 0; clean < 2; ++clean) {
             NkProcessHandle real;
+            char release_path[sizeof(scratch) + 32];
+            snprintf(release_path, sizeof(release_path), "%s%crelease-late-start.txt", scratch, sep);
+            (void)nk_remove_utf8(release_path);
+            set_environment_value("NK_REPEAT_LAUNCH_RELEASE_FILE", clean ? release_path : "");
             assert(player_app_launch_game(rep, first_index));
             rep->launch_time_ms = 20000;
             native_test_make_unstoppable(&rep->launch_session.process, &real);
@@ -44182,13 +44198,28 @@ int main(int argc, char **argv) {
                                         "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: x\n"));
             native_test_make_stoppable(&rep->launch_session.process, &real);
             rep->launch_session.is_running = true;
-            nk_platform_terminate_process(&rep->launch_session.process);
+            if (clean) {
+                FILE *release = nk_fopen_utf8(release_path, "wb");
+                assert(release != NULL && fclose(release) == 0);
+                assert(nk_launch_wait(&rep->launch_session, 10000) == 0);
+            } else {
+                nk_platform_terminate_process(&rep->launch_session.process);
+            }
             assert(player_app_monitor_game_session(rep, 36000));
             assert(raised && !rep->is_game_running);
-            assert(strcmp(rep->last_error.error_code, "RUNTIME_START_TIMEOUT") != 0);
-            assert(rep->active_view == VIEW_LIBRARY);
-            assert(rep->games[first_index].last_startup_stop[0] == '\0');
+            if (clean) {
+                assert(rep->active_view == VIEW_LIBRARY);
+                assert(rep->games[first_index].last_startup_stop[0] == '\0');
+            } else {
+                assert(rep->active_view == VIEW_ERROR);
+                assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
+                assert(strstr(rep->last_error.boundary_text, "PGD_SETUP_UNAVAILABLE") != NULL);
+                assert(strcmp(rep->games[first_index].last_startup_stop,
+                              "PGD_SETUP_UNAVAILABLE") == 0);
+            }
+            (void)nk_remove_utf8(release_path);
         }
+        set_environment_value("NK_REPEAT_LAUNCH_RELEASE_FILE", "");
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
         /* #1289: a live synthetic runtime presents, then stops presenting.
