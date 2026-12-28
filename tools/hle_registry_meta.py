@@ -1084,8 +1084,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/adhoc/ctlinit.expected (e37443a6, recorded on a PSP): a second request while one is in flight 0x80410B10",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-create)",
             "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_switch_off",
         ],
-        "limitation": "a lone console's results and event are reproduced, the event's time within the recorded range; online play and Local play go through the project's own transport, whose timing is not a PSP's; the WLAN-off run measured results only, and its events are not modeled from it",
+        "limitation": "a lone console's results and event are reproduced, the event's time within the recorded range; online play and Local play go through the project's own transport, whose timing is not a PSP's; with the WLAN switch off the results are that run's and the error event is an earlier capture's (boot 315)",
     },
     "h_NetAdhocctlConnect": {
         "status": "partial",
@@ -1094,8 +1095,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/adhoc/abandon.expected (e37443a6, recorded on a PSP): a disconnect right after it 0x80410B10, and the connect still completes",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-connect)",
             "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_switch_off",
         ],
-        "limitation": "a lone console's results and event are reproduced; joining another console goes through the project's own transport, whose timing is not a PSP's; the WLAN-off run measured results only, and its events are not modeled from it",
+        "limitation": "a lone console's results and event are reproduced; joining another console goes through the project's own transport, whose timing is not a PSP's; with the WLAN switch off the results are that run's and the error event is an earlier capture's (boot 315)",
     },
     "h_NetAdhocctlScan": {
         "status": "partial",
@@ -1104,8 +1106,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): state 2 until the event, 772 to 781 ms after the call",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-scan)",
             "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
+            "tests/native/hle_thread_selftest.c:test_adhocctl_switch_off",
         ],
-        "limitation": "an empty scan's results, states and event are reproduced; found groups come from the project's own transport and are not measured; the WLAN-off run measured results only, and its events are not modeled from it",
+        "limitation": "an empty scan's results, states and event are reproduced; found groups come from the project's own transport and are not measured; with the WLAN switch off the results are that run's and the error event is an earlier capture's (boot 315)",
     },
     "h_NetAdhocctlDisconnect": {
         "status": "partial",
@@ -1115,7 +1118,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-create-leave, adhocsw-connect-leave)",
             "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
         ],
-        "limitation": "the recorded results are reproduced; how long the event takes out of a group is known only as under 500 ms; the WLAN-off run measured results only, and its events are not modeled from it",
+        "limitation": "the recorded results are reproduced; how long the event takes out of a group is known only as under 500 ms; with the WLAN switch off its result is that run's, and whether it then has an event is not measured",
     },
     "h_NetAdhocctlGetScanInfo": {
         "status": "partial",
