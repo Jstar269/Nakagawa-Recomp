@@ -1253,6 +1253,7 @@ STOPS_WITHOUT_EVENT = {
     },
     "a gap: the launcher shows this stop without its name once a frame was drawn": {
         "DISPATCH_TABLE_FULL", "ENHANCEMENT_DATA_MISMATCH", "GE_CALL_GUEST", "GE_CALL_GUEST_RV",
+        "GE_THREAD",   # after one of the two VRAM stops below, when the GE thread made it
         "GUEST_MEMORY_CHANNEL_UNAVAILABLE", "HLE_REGISTRY_FULL",
         "LOAD_EXEC_ARGUMENT_STAGE_REFUSED", "LOAD_EXEC_SCHEDULER_RESET_REFUSED", "MPEG_CALL_GUEST",
         "SR_CPU_FATAL",
