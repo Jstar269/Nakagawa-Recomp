@@ -721,6 +721,78 @@ class TestImportedHelperSelection(unittest.TestCase):
                 """), encoding="utf-8")
             self.assertIn("tools.test_user", contrib_check._source_tests_for_paths(["src/rt/other.c"], root))
 
+    def test_an_import_is_found_however_it_is_written(self) -> None:
+        for written in ("from tools import (  # shared fixtures\n    test_shared,\n)\n",
+                        "from tools import (\n    other,  # one (or two)\n    test_shared)\n",
+                        "from tools import \\\n    test_shared\n",
+                        "if True: from tools import test_shared\n",
+                        "import os; from tools import test_shared\n",
+                        "MARK = '#'; from tools import test_shared\n",
+                        "MARK = '#'; from tools import \\\n    test_shared\n",
+                        "MARK = '#'; from tools import (  # shared fixtures\n    test_shared,\n)\n",
+                        "from tools import(test_shared,)\n",
+                        # A string that starts like an import must not take the real one with it.
+                        'HINT = "Usage: from tools import ("\nfrom tools import test_shared\n\n'
+                        'class Variant(test_shared.TestShared):\n    pass\n'):
+            with self.subTest(written=written):
+                wanted = ["other", "test_shared"] if "other" in written else ["test_shared"]
+                self.assertIn(("tools", wanted), contrib_check._imported_names(written))
+                real = contrib_check._real_imports(written)
+                assert real is not None
+                self.assertEqual([names for module, names in real if module == "tools"], [tuple(wanted)])
+        # Code that a test hands to another Python counts too.
+        for written in ("CODE = \"import sys; sys.path.insert(0, 'tools'); import maker; print(maker.answer)\"\n",
+                        'CODE = """\nimport sys\nimport maker\n"""\n',
+                        "CODE = 'import sys\\nimport maker\\nprint(maker.answer)'\n",
+                        'CODE = dedent("""\n    from tools import maker\n    print({value} {value})\n    """)\n'):
+            with self.subTest(written=written):
+                self.assertIn("maker", [name for _, names in contrib_check._imported_names(written) for name in names])
+                self.assertNotIn("maker", str(contrib_check._real_imports(written)))
+        self.assertIsNone(contrib_check._real_imports("not Python: import maker\n"))
+        # The quick search never misses a statement that the parser finds.
+        for module in sorted((ROOT / "tools").glob("*.py"))[::9]:
+            text = module.read_text(encoding="utf-8")
+            quick = {(source, name) for source, names in contrib_check._imported_names(text) for name in names}
+            self.assertEqual([(source, name) for source, names in contrib_check._real_imports(text) or ()
+                              for name in names if (source, name) not in quick], [], module.name)
+        reader = ROOT / "tools" / "test_app_identity.py"
+        self.assertIn(str(ROOT / "tools" / "build_installer.py"), contrib_check._import_targets(
+            ROOT / "tools", reader, reader.read_text(encoding="utf-8")))
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._root(scratch)
+            (root / "tools/test_shared.py").write_text(dedent("""\
+                import unittest
+                helper = True
+                class TestShared(unittest.TestCase):
+                    def test_read(self):
+                        open("src/rt/other.c")
+                """), encoding="utf-8")
+            (root / "tools/test_user.py").write_text(dedent("""\
+                from tools.test_shared import helper
+                if helper: from tools.test_shared import *
+                """), encoding="utf-8")
+            self.assertIn("tools.test_user", contrib_check._source_tests_for_paths(["src/rt/other.c"], root))
+
+    def test_an_import_in_a_string_adds_a_test_and_replaces_none(self) -> None:
+        """A string with an import can be code for another Python or only an example, so the test that
+        imports the tool through another one stays selected beside it."""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._root(scratch)
+            for name, text in {
+                "maker.py": "answer = 41\n",
+                "wrap.py": "from tools.maker import answer\n",
+                "test_read.py": "from tools import wrap\n",
+                "test_syntax.py": "import ast\nTREE = ast.parse('import maker')\n",
+            }.items():
+                (root / "tools" / name).write_text(text, encoding="utf-8")
+            self.assertEqual(contrib_check._tool_users("tools/maker.py", root),
+                             {"tools.test_read", "tools.test_syntax"})
+            (root / "tools" / "test_direct_user.py").write_text("from tools import maker\n", encoding="utf-8")
+            for cached in (contrib_check._test_module_texts, contrib_check._imported_helpers):
+                getattr(cached, "cache_clear", lambda: None)()
+            self.assertEqual(contrib_check._tool_users("tools/maker.py", root),
+                             {"tools.test_direct_user", "tools.test_syntax"})
+
     def test_importing_a_fixture_does_not_run_unrelated_test_methods(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = self._root(scratch)

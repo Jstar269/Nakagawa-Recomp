@@ -259,6 +259,7 @@ Do not rename, remove or rewrite modules in the original image.
 | Code | Where | Meaning |
 | --- | --- | --- |
 | `ANDROID_EXPORT_STOCK_ONLY` | player | Build for Android makes the stock package only: the app imports no enhanced or Ace package. |
+| `ANDROID_MODULE_NAME_TOO_LONG` | player | Build for Android: one of the game's own modules has a file name longer than the 64 characters that the exported file allows. The message names it. |
 | `BUILD_PACKAGE_FAILED` | report | The package could not be assembled. |
 | `ENHANCEMENT_UNAVAILABLE` | player | 60 FPS game logic is on for the game, but its enhancement package is missing or not valid. |
 | `N3DS_CODE_WINDOW_EXCEEDED` | route | Build for 3DS: the compiled game is bigger than the 63 MiB a 3DS program can have. No files are written for the SD card. |

@@ -64928,9 +64928,9 @@ static void test_at3_refusals(void) {
         tk_close(id);
     }
     /* Inferred: a partial first frame needs the same priming once the rest arrives. */
-    for (int bad = 0; bad < 2; bad++) {
+    for (int bad = 0; bad < 3; bad++) {
         td1096_build_at3_frames(TK_FILE, 0x270, 10, 6000, 1024);
-        if (bad) MEM_W8(TK_FILE + TD1096_HEADER, 0);
+        if (bad) MEM_W8(TK_FILE + TD1096_HEADER + (bad - 1) * TD1096_FRAME, 0);
         const uint32_t cut = TD1096_HEADER + 1;
         memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], cut);
         uint32_t id = tk_call(TK_HALFWAY, TK_RING, cut, size - 2 * TD1096_FRAME, 0);

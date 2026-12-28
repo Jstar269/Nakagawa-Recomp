@@ -354,7 +354,8 @@ int main(int argc, char **argv) {
              * prefix tests exercise their recorded cells and random-unit controls. */
             if (top == 0x34) {
                 const uint32_t jump = (w >> 21) & 0x1Fu, sel = (w >> 16) & 0x1Fu;
-                if (jump >= 24u || (jump == 1u && (sel == 2u || sel == 3u || sel == 19u || sel == 24u)) ||
+                if (w == 0xd03a8008u ||  /* vus2i.t is recorded without a prefix only */
+                    jump >= 24u || (jump == 1u && (sel == 2u || sel == 3u || sel == 19u || sel == 24u)) ||
                     (jump == 2u && sel == 5u)) {
                     s0.vfpuCtrl[0] = 0xe4; s0.vfpuCtrl[1] = 0xe4; s0.vfpuCtrl[2] = 0;
                 }

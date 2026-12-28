@@ -647,13 +647,16 @@ static inline void nk_sha256_update(NkSha256 *ctx, const uint8_t *data, size_t l
 
 static inline void nk_sha256_finish(NkSha256 *ctx, uint8_t digest[32]) {
     uint64_t bits = ctx->bit_count;
-    ctx->block[ctx->block_len++] = 0x80;
-    if (ctx->block_len > 56) {
-        memset(ctx->block + ctx->block_len, 0, sizeof(ctx->block) - ctx->block_len);
+    /* nk_sha256_update leaves less than a whole block here. GCC 14 can't see that at -O3 and warns
+     * of a write past the block (-Warray-bounds), so the limit is written out. */
+    size_t used = ctx->block_len % sizeof(ctx->block);
+    ctx->block[used++] = 0x80;
+    if (used > 56) {
+        memset(ctx->block + used, 0, sizeof(ctx->block) - used);
         nk_sha256_transform(ctx, ctx->block);
-        ctx->block_len = 0;
+        used = 0;
     }
-    memset(ctx->block + ctx->block_len, 0, 56 - ctx->block_len);
+    memset(ctx->block + used, 0, 56 - used);
     for (size_t i = 0; i < 8; i++) {
         ctx->block[63 - i] = (uint8_t)(bits >> (i * 8));
     }
