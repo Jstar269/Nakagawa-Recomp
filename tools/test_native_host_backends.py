@@ -189,7 +189,9 @@ def _run_harness(
     so a test that drives this with a real command covers the delegation that carries the
     contract to the real harnesses.
     """
-    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    # The limit ends a hang only: test_player_state, with every saves case, took 397 s on a busy
+    # Windows 11 PC (2026-12-27).
+    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=1200)
     return _finish_harness_run(test_case, run, argv, env, label, profile, extra_runs,
                                passed_marker)
 
