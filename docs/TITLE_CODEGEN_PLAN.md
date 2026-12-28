@@ -69,7 +69,7 @@ Use an empty output folder. Keep the file and the build private. Start the resul
 with `SR_CHEATS=1`. The patch counts as one cheat for the whole run. Use the original package
 to play without it. The player refuses a patched package in the authentic folder.
 
-Put `# sha256 ` and the 64 lowercase hex digits of the decrypted ELF's SHA-256 on line one.
+Start line one with `# sha256`, a space and the 64 lowercase hex digits of the decrypted ELF's SHA-256.
 Follow it with one `_C1 name` and its CWCheat `_L 0xAAAAAAAA 0xBBBBBBBB` lines. Type C checks
 a stock word for equality. Type 2 replaces a word. The low 28 address bits count from
 `0x08800000`. All checks read the original loaded words. A mismatch, button condition,
