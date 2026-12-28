@@ -14642,8 +14642,8 @@ class NativePlayerUiTests(unittest.TestCase):
         build waits. Failing before: Choose APK looked usable and did nothing."""
         apk = str(ROOT / "build" / "synthetic-nakagawa.apk")
         run = self.next_ui_run(
-            "library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
-                        "KEY_DOWN", "WAIT_MS=80", "KEY_RETURN", "WAIT_MS=200",
+            "library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_ANDROID,
+                        "KEY_RETURN", "WAIT_MS=200",
                         "START_OTHER_PACKAGE_BUILD", "WAIT_MS=100", f"PICK_FILE={apk}",
                         "KEY_RETURN", "WAIT_MS=300"),
             wait_background=True, library_titles=1, timeout=120.0)
