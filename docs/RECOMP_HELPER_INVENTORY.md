@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **648** (declared in `recomp.h`: 559)
-- reach class: emitter-reached 114, production-runtime-only 491, selftest-only 0, address-only 6, none 37
-- provenance class of the home definition: declared-only 2, project_authored_attested 95, upstream_derived 551
+- helpers: **651** (declared in `recomp.h`: 562)
+- reach class: emitter-reached 117, production-runtime-only 491, selftest-only 0, address-only 6, none 37
+- provenance class of the home definition: declared-only 2, project_authored_attested 95, upstream_derived 554
 
 ## Helpers
 
@@ -572,6 +572,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_slice_tick` | `rt/recomp.h` | yes | emitter-reached (via `SR_YIELD`, via `SR_YIELD_PARK`) | `rt/recomp.h`: upstream_derived |
 | `sr_sp_may_be_away` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_sp_set_away` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
+| `sr_sp_set_away_in` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_sp_sum_from` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_sqrt_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_stack_census_begin` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
@@ -593,11 +594,13 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_syscall` | `rt/hle.c`, `rt/snapshot_runner.c`, `rt/verify_harness.c` | yes | emitter-reached (direct) | `rt/hle.c`: upstream_derived; `rt/snapshot_runner.c`: project_authored_attested; `rt/verify_harness.c`: project_authored_attested |
 | `sr_tail_assert_empty` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_tail_drain` | `rt/guest_interp.c` | yes | emitter-reached (via `SR_TAIL_DRAIN`) | `rt/guest_interp.c`: project_authored_attested |
-| `sr_tail_drain_segment` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |
+| `sr_tail_drain_within` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |
 | `sr_tail_fatal` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |
+| `sr_tail_hand_on` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_tail_note_exit` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_tail_record` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_tail_release_bound` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
+| `sr_tail_take` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_thread_ctrl_init` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_thread_dispatch_callbacks` | `rt/hle.c` | yes | production-runtime-only | `rt/hle.c`: upstream_derived |
 | `sr_thread_has_pending_callbacks` | `rt/hle.c` | yes | production-runtime-only | `rt/hle.c`: upstream_derived |

@@ -163,7 +163,8 @@ assertions.
 
 Kept in C, with the reason recorded: scalar FPU and VFPU instructions and their branches,
 COP0 and `eret`, `--lle-cpu` (its synchronous exception lowering), enhancement-package
-rewrite sites, runtime-placed modules (their addresses are relocatable expressions), and
+rewrite sites, runtime-placed modules (their addresses are relocatable expressions), the bodies of a
+chain that share their `$sp` ([tail transfers](ARCHITECTURE.md#dispatch)), and
 any HST profile address in a codegen table (`hst_emission_sites`: `GUEST_PATCHES` and `_SV_SPECIAL`,
 both empty since #363). A test re-derives every HST-profile address site from
 `emit_function` and requires that none remains.

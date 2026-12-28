@@ -35,7 +35,7 @@ import time
 import types
 import unittest
 import unittest.mock
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
@@ -1050,29 +1050,11 @@ def _image_of(shapes: dict[str, Shape], base: int = boundary._PROBE_BASE
             tuple(labels[label] for label in firsts), tuple(labels[label] for label in others))
 
 
-@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated depth probe")
-class StackShapeTests(unittest.TestCase):
-    """Each shape of _stack_shapes, translated and in the interpreter.
-
-    With every F and every other entry in the interpreter nothing but the guest's own
-    instructions sets $sp, so that run is what a PSP does. What it ends with is also what the
-    calling convention says: a function gives $sp back as it got it, unless it left for another
-    stack for good. Every mix of translated and interpreted bodies has to end like it.
-    """
+class _ShapeRuns(unittest.TestCase):
+    """Runs of one image that holds every shape of a class (_image_of)."""
 
     shapes: dict[str, Shape]
     words: tuple[int, ...]
-    functions: tuple[int, ...]
-    firsts: tuple[int, ...]
-    others: tuple[int, ...]
-    but_the_first: tuple[int, ...]
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.shapes = _stack_shapes()
-        cls.words, cls.functions, cls.firsts, cls.others = _image_of(cls.shapes)
-        cls.but_the_first = tuple(entry for entry in (*cls.functions, *cls.others)
-                                  if entry not in cls.firsts)
 
     def _runs(self, omitted: tuple[int, ...] = (), extra: tuple[str, ...] = (),
               mutate: dict[str, tuple[str, str]] | None = None,
@@ -1092,6 +1074,29 @@ class StackShapeTests(unittest.TestCase):
                     results[name, a0] = {field: fields[field] for field in
                                          ("interp", "hi", "lo", *(f"r{r}" for r in range(32)))}
         return results
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated depth probe")
+class StackShapeTests(_ShapeRuns):
+    """Each shape of _stack_shapes, translated and in the interpreter.
+
+    With every F and every other entry in the interpreter nothing but the guest's own
+    instructions sets $sp, so that run is what a PSP does. What it ends with is also what the
+    calling convention says: a function gives $sp back as it got it, unless it left for another
+    stack for good. Every mix of translated and interpreted bodies has to end like it.
+    """
+
+    functions: tuple[int, ...]
+    firsts: tuple[int, ...]
+    others: tuple[int, ...]
+    but_the_first: tuple[int, ...]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.shapes = _stack_shapes()
+        cls.words, cls.functions, cls.firsts, cls.others = _image_of(cls.shapes)
+        cls.but_the_first = tuple(entry for entry in (*cls.functions, *cls.others)
+                                  if entry not in cls.firsts)
 
     def test_every_mix_of_translated_and_interpreted_code_ends_alike(self) -> None:
         every = (*self.functions, *self.others)
@@ -1258,7 +1263,8 @@ def _cut_shapes() -> dict[str, Shape]:
                 boundary._lw(_A1, 0x10, _S1)]
         move, call = [boundary._addu(_SP, _A1, 0)], [_jal("G"), _NOP]
         leaf = [boundary._lw(_RA, 0x1C, _S1), boundary._jr(_RA), boundary._addiu(_V0, _V0, 0x3A)]
-        codes = {f"{where}, for good": ((load, move, call, leaf), offset - 0x20)}
+        codes: dict[str, tuple[tuple[Sequence[Item], ...], int]] = {
+            f"{where}, for good": ((load, move, call, leaf), offset - 0x20)}
         for back, by in ((boundary._addu(_SP, _S0, 0), "a register"), (boundary._lw(_SP, 0x14, _S1), "memory")):
             codes[f"{where} and back by {by}"] = ((load, [*move, *call], [back], _epilogue(0x20, 0x3A)), 0)
         for name, (parts, moved) in codes.items():
@@ -1407,19 +1413,15 @@ def _chain_shapes() -> dict[str, Shape]:
 
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated depth probe")
-class ChainTests(unittest.TestCase):
+class ChainTests(_ShapeRuns):
     """The bodies that a jump joins judge $sp as one body would (handed_sp_state in tools/codegen.py,
     sr_tail_hand_on and sr_tail_take in src/rt/recomp.h). As for StackShapeTests, the run with every
     body in the interpreter is what a PSP does, and every tier has to end like it."""
 
-    shapes: dict[str, Shape]
-    words: tuple[int, ...]
     functions: tuple[int, ...]
     others: tuple[int, ...]
     #: The address of each other entry by its label, over all the shapes that have it.
     labels: dict[str, tuple[int, ...]]
-
-    _runs = StackShapeTests._runs
 
     @classmethod
     def setUpClass(cls) -> None:
