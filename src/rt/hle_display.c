@@ -677,7 +677,7 @@ invalid:
 /* Called right after display_present_active() with its answer. PASS must only ever mean a
  * presented frame, and only the presenter knows whether it took this one: it may decline
  * after every check made here (an output slot already used in this scanout, a busy display),
- * which happens to most guest flips on the deterministic clock (#3650). So the capture is
+ * which can drop most flips on the deterministic clock without a recording (#3650). The capture is
  * written only for a present the presenter accepted, from the framebuffer it was handed; no
  * guest code has run since. Every present counts, a repeat of a changed static scanout too: it
  * can take the vblank's slot, and the guest's own flip is then declined. A selected vblank with
