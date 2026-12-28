@@ -403,10 +403,18 @@ void input_settings_pad_glyph(const InputSettingsState *state, int control_idx,
     if (extra) glyph_set_legend(out, INPUT_GLYPH_PAD_LEGEND, extra);
 }
 
+/* The mappings a player without a controls file has. A TV has no touch screen, so the on-screen
+ * touch pad starts off there (#5109); the Controls page turns it on, and a saved file decides
+ * from then on. */
+static void default_mappings(NkInputProfileFile *file) {
+    nk_input_profile_file_init_default(file);
+    file->global.touch_pad_off = nk_platform_device_form() == NK_DEVICE_TV;
+}
+
 void input_settings_init(InputSettingsState *state) {
     if (!state) return;
     memset(state, 0, sizeof(*state));
-    nk_input_profile_file_init_default(&state->file);
+    default_mappings(&state->file);
     state->profile = state->file.global;
     state->profile_path[0] = '\0';
     nk_input_profile_resolve_path(state->profile_path, sizeof(state->profile_path));
@@ -877,7 +885,7 @@ NkResult input_settings_load(InputSettingsState *state, const char *custom_path)
                                               state->load_diagnostic,
                                               sizeof(state->load_diagnostic));
     if (res != NK_OK) {
-        nk_input_profile_file_init_default(&state->file);
+        default_mappings(&state->file);
         state->has_load_diagnostic = true;
         /* A newer player's file is never replaced (the writer refuses it); any other
            file that did not load is kept before the defaults are first saved over it. */

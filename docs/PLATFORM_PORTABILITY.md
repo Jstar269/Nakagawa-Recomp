@@ -65,19 +65,20 @@ Beside the host kind, `nk_platform_device_form()` says what kind of device the p
 phone or tablet, TV, or unknown. A Steam Deck is a Linux PC to the host kind, and a phone and a TV box are both
 Android. The answer is decided once, from what the system reports locally: on Linux the DMI board vendor and
 product name in `/sys/devices/virtual/dmi/id/` (Valve's `Jupiter` and `Galileo` are the Steam Deck), and Steam's
-own `SteamDeck=1` on any desktop system; on Android `NK_ANDROID_DEVICE_FORM` from the launcher (`tv`), else a phone
-or tablet. Nothing is sent anywhere. The rule is `nk_device_form_from`, inline in `nk_platform.h`, so it compiles and
-is tested on every host (`shared-helpers-selftest`). Unknown keeps today's behaviour.
+own `SteamDeck=1` on any desktop system; on Android `NK_ANDROID_DEVICE_FORM`, which the app sets to `tv` when
+`UiModeManager` reports a TV or the device has a TV home screen (leanback), else a phone or tablet. Nothing is sent
+anywhere. The rule is `nk_device_form_from`, inline in `nk_platform.h`, so it compiles and is tested on every host
+(`shared-helpers-selftest`). Unknown keeps today's behaviour.
 
 Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`), picks the
 launcher's words ("this PC" on a desktop, "this device" elsewhere: `nk_device_is_pc`), and lets a handheld's own
-buttons lead the launcher's prompts until a key is pressed. What the host can do, such as build a game, never goes by
-the form. The plan, one small change at a time:
+buttons lead the launcher's prompts until a key is pressed. A first start on a handheld or a TV uses Large text (125),
+and a TV starts with the on-screen touch pad off; Settings and the Controls page change both. What the host can do,
+such as build a game, never goes by the form. The plan, one small change at a time:
 
-1. the Android launcher sets `NK_ANDROID_DEVICE_FORM=tv` from `UiModeManager` (leanback devices);
-2. Windows handhelds from their SMBIOS strings, read by the Windows backend;
-3. defaults by form: UI scale and whether touch controls show;
-4. the updater's choice of release file, where a form needs its own.
+1. Windows handhelds from their SMBIOS strings, read by the Windows backend;
+2. Android gaming handhelds, which count as a phone today;
+3. the updater's choice of release file, where a form needs its own.
 
 ## Port steps and status
 

@@ -50788,6 +50788,73 @@ static int run_player_state_test(int argc, char **argv) {
         assert(cfg.master_volume == 55);
     }
 
+    /* 9b2. What a first start takes from the device it runs on (#5109). */
+    printf("[PLAYER_STATE_TEST] Subtest 9b2: a first start on a handheld and a TV\n");
+    fflush(stdout);
+    for (int form = NK_DEVICE_UNKNOWN; form <= NK_DEVICE_TV; ++form) {
+        const bool tv = form == NK_DEVICE_TV;
+        const bool large = tv || form == NK_DEVICE_HANDHELD;
+        nk_platform_test_set_device_form(form);
+        PlayerApp *first = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(first != NULL);
+        char settings[NK_MAX_PATH], controls[NK_MAX_PATH];
+        snprintf(settings, sizeof(settings), "%s/first_start_settings.json", run_scratch_root());
+        snprintf(controls, sizeof(controls), "%s/first_start_controls.json", run_scratch_root());
+        remove(settings);
+        remove(controls);
+        assert(player_app_load_settings(first, settings) == NK_OK);
+        assert(first->settings.text_size_pct == (large ? 125 : 100));
+        /* A choice is kept, and a file without the key is an update's, not a first start. */
+        first->settings.text_size_pct = 100;
+        assert(player_app_save_settings(first, settings) == NK_OK);
+        assert(player_app_load_settings(first, settings) == NK_OK);
+        assert(first->settings.text_size_pct == 100);
+        FILE *old = fopen(settings, "wb");
+        assert(old != NULL && fputs("{\"schema_version\": 2}\n", old) >= 0 && fclose(old) == 0);
+        assert(player_app_load_settings(first, settings) == NK_OK);
+        assert(first->settings.text_size_pct == 100);
+
+        GameRecord game;
+        memset(&game, 0, sizeof(game));
+        snprintf(game.disc_id, sizeof(game.disc_id), "TEST80002");
+        char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+        NkInputProfile handed;
+        const char *profile = first->launch_session.config.input_profile_path;
+        assert(input_settings_load(&first->input_settings, controls) == NK_OK);
+        assert(first->input_settings.profile.touch_pad_off == tv);
+        /* The game hears of it although no controls file was ever saved. */
+        assert(player_app_apply_input_profile_to_session(first, &game) == NK_OK);
+        assert((strcmp(profile, controls) == 0) == !tv);
+        if (tv) {
+            assert(nk_input_profile_load(&handed, profile, diag, sizeof(diag)) == NK_OK);
+            assert(handed.touch_pad_off);
+            remove(profile);
+        }
+        /* Off in a saved file: the game reads that file itself. */
+        first->input_settings.profile.touch_pad_off = true;
+        assert(input_settings_save(&first->input_settings, NULL) == NK_OK);
+        assert(player_app_apply_input_profile_to_session(first, &game) == NK_OK);
+        assert(strcmp(profile, controls) == 0);
+        /* Turned on, it stays on, for the game and for the next start. */
+        first->input_settings.profile.touch_pad_off = false;
+        assert(input_settings_save(&first->input_settings, NULL) == NK_OK);
+        assert(player_app_apply_input_profile_to_session(first, &game) == NK_OK);
+        assert(strcmp(profile, controls) == 0);
+        assert(nk_input_profile_load(&handed, controls, diag, sizeof(diag)) == NK_OK);
+        assert(!handed.touch_pad_off);
+        assert(input_settings_load(&first->input_settings, controls) == NK_OK);
+        assert(!first->input_settings.profile.touch_pad_off);
+        /* A controls file that can't be read leaves a TV on a TV's defaults. */
+        old = fopen(controls, "wb");
+        assert(old != NULL && fputs("{", old) >= 0 && fclose(old) == 0);
+        assert(input_settings_load(&first->input_settings, controls) != NK_OK);
+        assert(first->input_settings.profile.touch_pad_off == tv);
+        remove(settings);
+        remove(controls);
+        free(first);
+    }
+    nk_platform_test_set_device_form(-1);
+
     /* 9c. The host input mapping the launched runtime receives is the one the
      * selected disc asked for: its own per-title mapping when it has one, the
      * global profile otherwise (#520). */

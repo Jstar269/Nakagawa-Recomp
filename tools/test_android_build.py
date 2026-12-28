@@ -1637,6 +1637,13 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertLess(launcher.index(f'NakagawaHost.setenv("{name}", NakagawaHost.vulkanAnswer(this));'),
                         launcher.index("super.onCreate(savedInstanceState);"))
         self.assertIn(f'getenv("{name}")', (ROOT / "src/player/main.c").read_text(encoding="utf-8"))
+        # #5109: a TV is told apart in both processes, by its mode or its TV home screen.
+        self.assertRegex(_java_method(host, "    static String deviceForm(int uiMode, boolean leanback)"),
+                         r'uiMode == Configuration\.UI_MODE_TYPE_TELEVISION \|\| leanback \? "tv" : "touch";')
+        self.assertRegex(_java_method(host, "    static void prepare(Context context)"),
+                         r'setenv\("NK_ANDROID_DEVICE_FORM", deviceForm\(\s*modes == null \? Configuration\.'
+                         r"UI_MODE_TYPE_UNDEFINED : modes\.getCurrentModeType\(\),\s*context\.getPackageManager\(\)"
+                         r"\.hasSystemFeature\(PackageManager\.FEATURE_LEANBACK\)\)\);")
         checks = set(re.findall(r'Refused\("([a-z-]+)"', launcher))
         checks |= set(re.findall(r'failed\("unreadable:([a-z-]+)"\)', launcher)) - {"read"}
         body = state[state.index("void player_app_save_copy_failed("):]

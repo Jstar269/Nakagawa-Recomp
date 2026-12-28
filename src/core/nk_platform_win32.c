@@ -2937,9 +2937,14 @@ const char *nk_platform_android_package_inbox(void) {
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
 static int s_test_host_kind = -1;
+static int s_test_device_form = -1;
 
 void nk_platform_test_set_host_kind(NkHostKind host) {
     s_test_host_kind = (int)host;
+}
+
+void nk_platform_test_set_device_form(int form) {
+    s_test_device_form = form;
 }
 #endif
 
@@ -2956,6 +2961,9 @@ bool nk_platform_folder_is_read_only(const char *path) {
 }
 
 NkDeviceForm nk_platform_device_form(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+    if (s_test_device_form >= 0) return (NkDeviceForm)s_test_device_form;
+#endif
     /* Windows handhelds report themselves only through SMBIOS strings this backend does not
        read yet (#5109); the rule then calls the machine a desktop, today's behaviour. */
     NkDeviceFacts facts = {NK_HOST_WINDOWS, NULL, NULL, getenv("SteamDeck"), NULL};

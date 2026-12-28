@@ -4,6 +4,7 @@
 package io.github.jstar269.nakagawa;
 
 import android.app.Activity;
+import android.app.UiModeManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -11,6 +12,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.AssetManager;
+import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.hardware.Sensor;
 import android.os.Build;
@@ -344,6 +346,14 @@ final class NakagawaHost {
     }
 
     /**
+     * What nk_platform_device_form() is told (#5109): "tv" on a TV, by the mode it runs in or, for
+     * a box that doesn't report the mode, by its TV home screen, else "touch".
+     */
+    static String deviceForm(int uiMode, boolean leanback) {
+        return uiMode == Configuration.UI_MODE_TYPE_TELEVISION || leanback ? "tv" : "touch";
+    }
+
+    /**
      * Sets the environment and unpacks the bundled app files when this APK version has not yet.
      * The toolchain is not unpacked here, on the UI thread: the launcher starts that
      * ({@link #startToolchain}) and its variables are set once it is complete.
@@ -362,6 +372,10 @@ final class NakagawaHost {
         setenv("NK_ANDROID_DATA_DIR", data.getAbsolutePath());
         setenv("NK_ANDROID_APP_DIR", app.getAbsolutePath());
         setenv("NK_ANDROID_NATIVE_LIB_DIR", context.getApplicationInfo().nativeLibraryDir);
+        UiModeManager modes = context.getSystemService(UiModeManager.class);
+        setenv("NK_ANDROID_DEVICE_FORM", deviceForm(
+                modes == null ? Configuration.UI_MODE_TYPE_UNDEFINED : modes.getCurrentModeType(),
+                context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)));
         String apk = apkStamp(context);
         String stamp = apk != null ? apk : "unknown";
         File stampFile = new File(app, ".unpacked");

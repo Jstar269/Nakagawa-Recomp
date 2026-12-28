@@ -2746,6 +2746,10 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
 
     if (!nk_platform_file_exists(target)) {
         player_app_settings_init_default(&app->settings);
+        /* A first start: Large text where the screen is small or far away (#5109). A file that is
+           there keeps its own size, Standard when it has none, so an update changes nothing. */
+        const NkDeviceForm form = nk_platform_device_form();
+        if (form == NK_DEVICE_HANDHELD || form == NK_DEVICE_TV) app->settings.text_size_pct = 125;
         app->settings_notice[0] = '\0';
         return NK_OK;
     }
@@ -12296,8 +12300,13 @@ static NkResult player_resolve_input_profile(PlayerApp *app, const GameRecord *g
         if (app->input_settings.profile_path[0]) {
             snprintf(out, out_size, "%s", app->input_settings.profile_path);
         }
-        if (!input_settings_file_newer_than_mapping(&app->input_settings)) return NK_OK;
-        /* That file is of a schema only the newest games read, and this mapping does not need
+        /* Without that file the game starts on its own defaults, which have the touch pad on. A
+         * TV's start with it off (#5109), so its disc gets a file of its own that says so. */
+        const bool says_pad_off = app->input_settings.file.global.touch_pad_off &&
+                                  app->input_settings.profile_path[0] &&
+                                  !nk_platform_file_exists(app->input_settings.profile_path);
+        if (!says_pad_off && !input_settings_file_newer_than_mapping(&app->input_settings)) return NK_OK;
+        /* Or that file is of a schema only the newest games read, and this mapping does not need
          * it: the disc gets a file of its own, which an older game reads too (#5727). */
     }
 
