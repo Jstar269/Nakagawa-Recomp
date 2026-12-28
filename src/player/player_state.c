@@ -24789,7 +24789,8 @@ static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
    named before, 0 for a new record. The entries of a disc that moved follow it, when the
    library says that it is the same image (#5910). Another image of that disc ID is never
    taken: an entry that waits, or was skipped, for an image that left the library goes, so
-   the new card shows no place or note that is not its own. A game the queue skipped for its
+   the new card shows no place or note that is not its own. One that a damaged library lost
+   (awaits_game) is still waited for (#5983). A game the queue skipped for its
    missing disc waits again, behind the rest, while the queue runs; a finished queue forgets
    the skip, so the card no longer asks for the disc (#5910). */
 static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game,
@@ -24805,8 +24806,9 @@ static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *ga
         if (same_disc_id && old_image && entry->image == old_image) {
             entry->image = image;
             changed = true;
-        } else if (same_disc_id && (entry->state == PLAYER_REBUILD_PENDING ||
-                                    entry->state == PLAYER_REBUILD_NO_DISC) &&
+        } else if (same_disc_id && !entry->awaits_game &&
+                   (entry->state == PLAYER_REBUILD_PENDING ||
+                    entry->state == PLAYER_REBUILD_NO_DISC) &&
                    player_rebuild_entry_game(app, entry) < 0) {
             player_dev_log_add(app, "rebuild", "%s: its image left the library; left the queue",
                                entry->disc_id);
