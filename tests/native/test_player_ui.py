@@ -5208,6 +5208,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 texts = self.page_texts(run, "8")
                 self.assertIn(unit, texts[-1])
                 self.assertEqual(self.UNREAD_SAVES in texts[-1], pipe is not None, texts[-1])
+                self.assertIn(f"{unit} · " + ("—" if pipe else "0 bytes"), texts[-1])
                 self.assertEqual("Saves and game data use" in texts[-1], pipe is None, texts[-1])
                 self.assertNotIn(self.NO_SAVES, " ".join(texts))
 
@@ -5246,7 +5247,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "record": ({"Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"on the stick"},
                        "The file nakagawa-saves.json is missing from your saves."),
             "stick": ({"nakagawa-saves.json": self.ready_stick_bring_in_fixture()["nakagawa-saves.json"]},
-                      "The folder Memory Stick is missing from your saves."),
+                      "The Memory Stick folder is missing from your saves."),
             "both": ({".nakagawa-migration/psp-savedata/promotion.json": b"{}"},
                      "The file nakagawa-saves.json is missing from your saves."),
         }

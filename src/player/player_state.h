@@ -2290,6 +2290,7 @@ typedef enum {
 typedef struct {
     char path[NK_MAX_PATH];  /* relative to the stick, with '/': "PSP/SAVEDATA/ULUS99999DATA00" */
     uint64_t bytes;
+    bool unread;
     bool shared;             /* another library game claims it too */
 } PlayerSaveUnit;
 

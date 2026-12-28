@@ -3639,7 +3639,8 @@ static void player_ui_saves_fill(PlayerUiNk *player, const PlayerSavesPage *page
     if (summary->place == PLAYER_SAVES_SHARED_STICK) {
         for (size_t i = 0u; i < listed; ++i) {
             char size[24];
-            player_ui_saves_bytes(size, sizeof(size), units[i].bytes);
+            if (units[i].unread) snprintf(size, sizeof(size), "—");
+            else player_ui_saves_bytes(size, sizeof(size), units[i].bytes);
             char *text = player->saves_unit_text[i];
             size_t cap = sizeof(player->saves_unit_text[i]);
             int written = snprintf(text, cap, NK_UI_STR(REMOVE_SAVES_UNIT_FORMAT), units[i].path,

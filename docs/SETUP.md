@@ -346,9 +346,9 @@ change it either. A stopped game holds the stick until its program has really en
 
 **Copying your saves to another computer.** Copy the whole `saves` folder, not only `Memory Stick`. When
 `nakagawa-saves.json` or `Memory Stick` is missing from it, moved or renamed for example, no game starts and the
-Saves page changes nothing: both name the folder it belongs in. No game starts either when the files belong to
-another user of the computer, as they can after a restore from a backup: the card names the folder and opens it with
-**Open save folder**.
+Saves page changes nothing: both name the folder it belongs in. A game also needs permission to read and change
+your saves. After copying them from another account, check the permissions on the folder named on the
+error card. On desktop, **Open save folder** opens that folder.
 
 **The first start copies your saves.** The first time a built game starts, Nakagawa copies the saves
 from the old per-game folders onto the shared stick before the game starts. The start screen shows
@@ -544,8 +544,10 @@ Before play, Nakagawa backs up the game's saves if they changed since the last a
 On the shared Memory Stick these are only this game's saves, so another game's saves never start or
 fill one. Files that a disc game installed in `PSP/GAME` are not in it: the game can copy them from its
 disc again. The same goes for installed data that you copied from a PSP, which keeps it beside the saves
-in `PSP/SAVEDATA`. Nakagawa tells it from a save by the game's disc image: apart from `PARAM.SFO`, every
-file in the folder is also in the disc's `PSP_GAME/INSDIR`, with the same name and size.
+in `PSP/SAVEDATA`. Nakagawa checks for a folder with `PARAM.SFO`, game data besides the
+pictures and sound, and no subfolders. It treats it as installed data only if every file except
+`PARAM.SFO` matches a file in the disc's `PSP_GAME/INSDIR` by name, size and contents.
+If the comparison fails, Nakagawa treats the folder as a save.
 A homebrew program's own folder in `PSP/GAME` is in the backup, because it holds the program's saves;
 when it is too big for one, the library says that the automatic backup failed.
 A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's installed data
