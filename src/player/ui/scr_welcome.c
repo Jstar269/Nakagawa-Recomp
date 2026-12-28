@@ -32,7 +32,8 @@ static float ease(double time, float a, float b) {
     float lo = 0, hi = 1;
     while (hi - lo > 0.000001f) {
         float t = (lo + hi) / 2, u = 1 - t;
-        if (t * (3 * u * (u * a + t * b) + t * t) < time) lo = t;
+        float x = t * (3 * u * (u * a + t * b) + t * t);
+        if (x < time) lo = t;
         else hi = t;
     }
     return hi * hi * (3 - 2 * hi);

@@ -63602,7 +63602,7 @@ static void short_wait_guest(CpuState *cpu) {
     if (short_wait_us) {
         for (unsigned i = 1; i <= 76; i++) {
             cpu->r[4] = 10u;
-            expect(sr_syscall(cpu, NID_CNW_DELAY_THREAD) == 0u && s_vtime_us == i * short_wait_us,
+            expect(sr_syscall(cpu, NID_CNW_DELAY_THREAD) == 0u && s_vtime_us == (uint64_t)i * short_wait_us,
                    "#6101 each 10 us delay resumes at its fitted deadline");
         }
     } else {
