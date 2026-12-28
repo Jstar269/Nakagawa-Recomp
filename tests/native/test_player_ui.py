@@ -6831,8 +6831,10 @@ class NativePlayerUiTests(unittest.TestCase):
         which shows no focus, it is empty until a row is touched and then stays with it."""
         catalog = (ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
         rows = dict(re.findall(r'^#define NK_UI_EN_SETTINGS_HELP_(\w+) "(.*)"$', catalog, re.M))
-        self.assertEqual(len(set(rows.values())), len(rows), "no two rows share a sentence")
         self.assertGreaterEqual(len(rows), 15)
+        # Play mode uses the current mode's description. The library starts in Authentic.
+        rows["PLAY_MODE"] = "The original game, as close to a real PSP as possible."
+        self.assertEqual(len(set(rows.values())), len(rows), "no two rows share a sentence")
         focus = self.SETTINGS_FOCUS
         run = self.next_ui_run("settings", (
             "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_MS=60", "PAD_DPAD_DOWN", "WAIT_MS=60",
@@ -10381,9 +10383,8 @@ class NativePlayerUiTests(unittest.TestCase):
             wait = ("WAIT_MS=150",)
             def press(*keys: str) -> tuple[str, ...]:
                 return tuple(event for name in keys for event in (name, "WAIT_MS=150"))
-            # From the library: the game's page, Add to Steam (left of Build for Android), Find
-            # artwork (right of Add to Steam), and its Search, which has the focus.
-            to_find = (("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS) +
+            # From Play mode, Down reaches Report a problem. Add to Steam is on its left.
+            to_find = (("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.TO_PLAY_MODE) +
                        press("KEY_DOWN", "KEY_LEFT", "KEY_RETURN", "KEY_RIGHT", "KEY_RETURN"))
             off = self.run_player("library", to_find + press("KEY_RETURN"), wait_background=True,
                                   library_titles=1, env_extra=env, timeout=120.0)
@@ -11265,6 +11266,8 @@ class NativePlayerUiTests(unittest.TestCase):
     # from it Calibrate stick.
     TO_STICK = ("KEY_RIGHT", "KEY_RIGHT")
     TO_CALIBRATE = TO_STICK + ("KEY_DOWN", "KEY_DOWN", "KEY_DOWN")
+    # Calibration and pad setup sample one second of rest, at most 100 ms per frame (main.c).
+    PAD_REST = ("WAIT_MS=100",) * 10
 
     @staticmethod
     def saved_profile(run: dict[str, object]) -> dict[str, object]:
@@ -11480,7 +11483,7 @@ class NativePlayerUiTests(unittest.TestCase):
                                for step in (f"PAD_{side}_X{value}", "WAIT_MS=40",
                                             f"PAD_{side}_Y{value}", "WAIT_MS=40"))
                 start = ("WAIT_MS=100", "VIRTUAL_PAD=1", "WAIT_MS=200", *choose, "WAIT_MS=50")
-                calibrate = start + ("KEY_DOWN",) * 3 + ("KEY_RETURN", "WAIT_MS=1500")
+                calibrate = start + ("KEY_DOWN",) * 3 + ("KEY_RETURN", *self.PAD_REST)
                 live = self.next_ui_run(
                     "controller", (*start, f"PAD_{side}_X=50", f"PAD_{side}_Y=-25",
                                    "WAIT_MS=100"), env_extra=text)
@@ -11641,7 +11644,7 @@ class NativePlayerUiTests(unittest.TestCase):
         steps += self.joy_push(3, 32767) + self.joy_push(4, 32767)
         run = self.next_ui_run(
             "controller", ("JOY_PLUG=1", "JOY_AXIS=2:-32768", "JOY_AXIS=5:-32768") +
-            self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1400") + steps +
+            self.TO_PAD_SETUP + ("KEY_RETURN", *self.PAD_REST) + steps +
             ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN",
              "WAIT_MS=200",
              # It is a controller now: its hat moves the focus, and its right button, held, goes back.
@@ -11685,7 +11688,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def known_pad(self) -> dict[str, str]:
         """gamecontrollerdb.txt with a layout for the made-up controller, whose GUID SDL makes."""
-        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1400")
+        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", *self.PAD_REST)
         run = self.next_ui_run("controller", begin + self.joy_press(1) + self.joy_press(2) +
                                ("KEY_RIGHT",) + ("KEY_RETURN", "WAIT_MS=40") * 19 + ("WAIT_MS=100",))
         fields = str(run["pad_mappings"]).strip().split(",")
@@ -11699,7 +11702,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # The same way as TO_PAD_SETUP, and the press on "Set up again", with the controller alone.
     JOY_SET_UP_AGAIN = ("JOY_PLUG=1", "WAIT_MS=100", "JOY_HAT=1", "JOY_HAT=0", "JOY_HAT=2", "JOY_HAT=0",
                         "JOY_HAT=2", "JOY_HAT=0", "WAIT_MS=60", "JOY_DOWN=1", "JOY_UP=1",
-                        "WAIT_MS=1400")
+                        *PAD_REST)
     # From wherever the focus is to the first binding, which the bottom button then waits for.
     JOY_BIND_FIRST = ("WAIT_MS=200", "JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=60", "JOY_DOWN=1", "JOY_UP=1",
                       "WAIT_MS=100")
@@ -11749,7 +11752,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """#2576: Esc, a click on another page and unplugging the controller each end the setup,
         and nothing is written. Without such a controller there is no offer, and without a file
         nothing about one in the log."""
-        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1200")
+        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", *self.PAD_REST)
         begin += self.joy_press(1)
         for end, view in ((("KEY_ESCAPE",), "controller"), (("JOY_PLUG=0",), "controller"),
                           (("KEY_Q",), "about"), (("KEY_RETURN",), "controller")):
@@ -12072,7 +12075,7 @@ class NativePlayerUiTests(unittest.TestCase):
                         press(1, "dpdown") + press(1, "dpdown"))
         start = (("WAIT_MS=100", "VPAD_AXIS=2:leftx:-16000") + to_calibrate +
                  ("VPAD_AXIS=1:leftx:1200+AXIS=1:lefty:-800",) + press(1, "a") +
-                 ("WAIT_MS=1300",))
+                 self.PAD_REST)
 
         def extreme(axis: str, rest: int, level: int) -> tuple[str, ...]:
             # Short of halfway, so the stick does not move the page's focus.
@@ -12156,7 +12159,7 @@ class NativePlayerUiTests(unittest.TestCase):
             ("WAIT_MS=100",) + press(1, "dpdown") + press(1, "a") + press(1, "x") +
             ("WAIT_MS=50",) + to_calibrate +
             ("VPAD_AXIS=1:leftx:1200+AXIS=1:lefty:-800",) + press(1, "a") +
-            ("WAIT_MS=1300",) + extremes + press(1, "a") + ("WAIT_MS=50",) + press(1, "a") +
+            self.PAD_REST + extremes + press(1, "a") + ("WAIT_MS=50",) + press(1, "a") +
             ("WAIT_MS=100",),
             env_extra=self.vpads("xbox"),
         )
@@ -16598,7 +16601,7 @@ class NativePlayerUiTests(unittest.TestCase):
                          ("online_settings", str(0x455D)))
 
     def test_focus_goes_to_choose_after_remove_texture_pack(self) -> None:
-        """#5914: Remove texture pack leaves the focus on Choose, the row over it. Failing
+        """#5914: Remove texture pack leaves focus on the .zip picker just above it. Failing
         before: it went to Graphics preset, and one more press changed it for every game."""
         focus = self.SETTINGS_FOCUS
         steps = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
@@ -16618,7 +16621,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     run, again = self.after_action(
                         device, "library", steps, settings=saved, wait_background=True)
                     trail = self.focus_trail(run)
-                    self.assertEqual(trail[-2:], [focus["texpack_remove"], focus["texpack_choose"]],
+                    self.assertEqual(trail[-2:], [focus["texpack_remove"], focus["texpack_zip"]],
                                      trail)
                     settings = run["settings"]
                     assert isinstance(settings, dict)
@@ -18131,9 +18134,10 @@ class NativePlayerUiTests(unittest.TestCase):
         # "Play mode", with no sentence under it.
         for settings, mode in (({}, "PLAY MODE"), (own, "PLAY MODE"), (enhanced, "PLAY MODE: ENHANCED")):
             with self.subTest("mods", settings=settings):
-                run = self.next_ui_run("library", (*self.OPEN_FIRST, "WAIT_MS=200"), wait_background=True,
-                                       settings=settings,
-                                       env_extra={"SR_MODS": "better text", "NK_UI_TEST_PAGE_TEXT": "1"})
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_FIRST, "KEY_PAGEDOWN", "WAIT_MS=200"),
+                    wait_background=True, settings=settings,
+                    env_extra={"SR_MODS": "better text", "NK_UI_TEST_PAGE_TEXT": "1"})
                 shown = [line for line in str(run["stdout"]).splitlines()
                          if line.startswith("[PLAYER_UI_TEST] page_text ")]
                 self.assertTrue(shown, run["stdout"])
@@ -19069,7 +19073,7 @@ class NativePlayerUiTests(unittest.TestCase):
         question was there again."""
         run = self.next_ui_run(
             "library", ("WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=100",
-                        "BUILD_RUNNING_CARD=pc", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+                        "ASK_ADD_BUILD=card-over", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
             library_titles=4)
         self.assertEqual(self.screens(run)[:2], [("library", "1"), self.LEAVE_VIEW])
         self.assertEqual(self.screens(run)[-2:], [("error", "1"), ("library", "1")])
