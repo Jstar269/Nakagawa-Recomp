@@ -3150,7 +3150,8 @@ bool player_ui_test_drop_worker_event(void) {
     return s_ui_test_drop_worker_event;
 }
 
-static void player_ui_test_delay_worker(const char *delay_text, bool (*closing)(void *user)) {
+void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
+    const char *delay_text = getenv("NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS");
     if (delay_text && delay_text[0]) {
         char *end = NULL;
         unsigned long delay = strtoul(delay_text, &end, 10);
@@ -3165,12 +3166,14 @@ static void player_ui_test_delay_worker(const char *delay_text, bool (*closing)(
     }
 }
 
-void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
-    player_ui_test_delay_worker(getenv("NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS"), closing);
-}
-
-void player_ui_test_delay_storage_worker(bool (*closing)(void *user)) {
-    player_ui_test_delay_worker(getenv("NK_UI_TEST_STORAGE_WORKER_DELAY_MS"), closing);
+void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel) {
+    const char *delay_text = getenv("NK_UI_TEST_STORAGE_WORKER_DELAY_MS");
+    if (!delay_text || !delay_text[0]) return;
+    unsigned long delay = strtoul(delay_text, NULL, 10);
+    for (unsigned long waited = 0; waited < delay && !SDL_GetAtomicInt(cancel); waited += 10u)
+        SDL_Delay(10);
+    printf("[PLAYER_UI_TEST] storage_measure ended cancelled=%d\n", SDL_GetAtomicInt(cancel));
+    fflush(stdout);
 }
 
 void player_ui_test_package_gate_wait(const GameRecord *game) {

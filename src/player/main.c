@@ -5311,9 +5311,9 @@ static void player_storage_measure(PlayerStorageJob *job, const char *root, cons
 static int SDLCALL player_storage_worker(void *context) {
     PlayerStorageJob *job = context;
     char data[NK_MAX_PATH], root[NK_MAX_PATH];
+    player_ui_test_delay_storage_worker(&job->cancel);
     bool have_data = nk_platform_resolve_app_data_dir(data, sizeof(data)) &&
                      nk_platform_real_path(data, root, sizeof(root));
-    player_ui_test_delay_storage_worker(player_closing);
     if (job->covers && have_data)
         player_storage_measure(job, root, "cache/cover-art", job->cover_size);
     /* Clear and remove honour the runtime root. Covers always use the data folder. */
