@@ -18205,9 +18205,9 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(line.startswith(self.ENHANCED_IS + "Enhanced for this game:"), line)
         # Mods (#6047) take the name away as well. No words are decided for them, so the button is just
         # "Play mode", with no sentence under it. The walk down brings the row into view.
-        for settings, mode, down in ((  # type: ignore[assignment]
-                {}, "PLAY MODE", self.DOWN_PAST_FONTS), (own, "PLAY MODE", self.DOWN_PAST_FONTS),
-                (enhanced, "PLAY MODE: ENHANCED", self.DOWN_TO_PLAY_MODE)):
+        for settings, mode, down in (({}, "PLAY MODE", self.DOWN_PAST_FONTS),
+                                     (own, "PLAY MODE", self.DOWN_PAST_FONTS),
+                                     (enhanced, "PLAY MODE: ENHANCED", self.DOWN_TO_PLAY_MODE)):
             with self.subTest("mods", settings=settings):
                 run = self.next_ui_run(
                     "library", (*self.OPEN_FIRST, *down, "WAIT_MS=200"),
