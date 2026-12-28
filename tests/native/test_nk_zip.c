@@ -377,6 +377,26 @@ static void test_writer_refusals(const char *root) {
     }
     nk_zip_writer_discard(w);
     CHECK(!nk_platform_file_exists(zip), "discard deletes the partial file");
+
+    /* A ZIP_IO about the archive's own file is told from one about a file that goes into it
+       (#5807), also by the calls after it. */
+    {
+        char missing[1024];
+        char inside[1100];
+        path_join(missing, sizeof(missing), root, "not-there");
+        path_join(inside, sizeof(inside), missing, "out.zip");
+        CHECK(nk_zip_writer_open(&w, inside, 0u, 0u, &err) == NK_ZIP_ERR_IO && w == NULL &&
+                  err.output == NK_ZIP_OUTPUT_FAILED,
+              "an archive that cannot be made is the writer's own failure");
+        CHECK(nk_zip_writer_open(&w, zip, 0u, 0u, &err) == NK_ZIP_OK &&
+                  err.output == NK_ZIP_OUTPUT_OK, "writer opens a fourth time");
+        CHECK(nk_zip_writer_add_file(w, "SAVE.BIN", missing, &err) == NK_ZIP_ERR_IO &&
+                  err.output == NK_ZIP_OUTPUT_OK,
+              "a file that cannot be read is not");
+        err.output = NK_ZIP_OUTPUT_FULL;
+        CHECK(nk_zip_writer_finish(w, &err) == NK_ZIP_ERR_IO && err.output == NK_ZIP_OUTPUT_OK,
+              "finish repeats whose failure it was");
+    }
     printf("PASS: nk_zip writer refuses what the reader would refuse\n");
 }
 
