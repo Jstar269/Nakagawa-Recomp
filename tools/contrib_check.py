@@ -3045,6 +3045,13 @@ def python_test_modules(paths: list[str]) -> list[str]:
     return sorted(entry for entry in modules if entry.count(".") == 1 or entry.rpartition(".")[0] not in modules)
 
 
+# The class that compares the screens' and the in-game menu's numbers reads these sources.  It stands among the
+# window tests, so a change here selects the class alone (review of #6145).
+_UI_NUMBER_TESTS = "tests.native.test_player_ui.PlayerUiIdSourceTests"
+_UI_NUMBER_SOURCES = ("src/player/ui/*.c", "src/player/ui/scr_*.h", "src/rt/overlay/*.c", "src/rt/overlay/*.h",
+                      "src/player/player_ui_test.h", "src/player/ui/player_ui_nk.h", "src/ui/nk_ui.h")
+
+
 def _python_test_modules_without_sources(paths: list[str], *, documents: bool = True) -> list[str]:
     """Every rule of ``python_test_modules`` but the ``src/`` and ``tests/native/`` reader scan,
     and without the document readers when *documents* is false (``python_test_selection`` narrows
@@ -3056,6 +3063,8 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
         name = PurePosixPath(path).name
         # A shared or differently named module outside tools/ still selects its tests.
         modules.update(SHARED_TOOL_TESTS.get(path, ()))
+        if any(_tree_reader_key_matches(key, path) for key in _UI_NUMBER_SOURCES):
+            modules.add(_UI_NUMBER_TESTS)
         for doc, doc_modules in DOC_TESTS.items():
             if fnmatch.fnmatchcase(path, doc):
                 modules.update(doc_modules)
