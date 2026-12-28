@@ -725,6 +725,30 @@ class RuntimeModuleBoundaries(unittest.TestCase):
         library = (out.parent / f"nk_lib_{codegen.fnv1a64(data):016x}.c").read_text(encoding="ascii")
         self.assertIn(f"void l{codegen.fnv1a64(data):016x}_{FIXED_LINK:08x}(CpuState *s)", library)
 
+    def test_code_that_runs_off_a_module_leaves_by_address(self):
+        # A line that runs off the module's end, and the padding there when the module calls it.
+        # Padding that nothing runs returns as before.
+        load, jr = 0x24020007, 0x03E00008
+        call = 0x0C000000 | (FIXED_LINK + 0x10) >> 2
+        for name, words, entry, leaves in (
+                ("line", (load, 0), 0, True), ("called padding", (call, 0, jr, 0, 0, 0), 0x10, True),
+                ("padding", (load, jr, 0, 0, 0), 0x0C, False)):
+            path = self.root / f"{name}.prx"
+            path.write_bytes(basic_fixed_image(words)[0])
+            for place in ("runtime", f"0x{FIXED_LINK:x}"):
+                with self.subTest(name, place=place):
+                    out = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "g_recomp.c"
+                    status, _out, err = run_codegen([
+                        str(self.main), str(out), "--base=0x08940000", f"--extra-elf={path}@{place}"])
+                    self.assertEqual(status, 0, err)
+                    text = "\n".join(c.read_text(encoding="ascii") for c in out.parent.glob("*.c"))
+                    body = re.search(rf"(?ms)^void \w+_{FIXED_LINK + entry:08x}\(CpuState \*s\) "
+                                     r"\{.*?^\}", text)
+                    self.assertIsNotNone(body, "the entry has no body")
+                    end = FIXED_LINK + 4 * len(words)
+                    self.assertEqual(leaves, re.search(
+                        rf"_t = \(?(\w+ \+ )?0x{end:08x}u\)?; sr_tail_record\(s, _t, NULL, ",
+                        body.group(0)) is not None, body.group(0))
 
     def test_code_overlay_translates_at_its_load_address_and_carries_its_identity(self):
         data, entry, ctor, memsz = basic_code_overlay()
@@ -1401,9 +1425,8 @@ def basic_code_overlay(*, constructors_after_data=False):
 FIXED_LINK = 0x08B00000
 
 
-def basic_fixed_image():
-    """A fixed-address (ELF type 2) image: addiu v0, zero, 7 ; jr ra ; nop."""
-    words = [0x24020007, 0x03E00008, 0x00000000]
+def basic_fixed_image(words=(0x24020007, 0x03E00008, 0x00000000)):
+    """A fixed-address (ELF type 2) image of ``words``: addiu v0, zero, 7 ; jr ra ; nop."""
     code = b"".join(struct.pack("<I", w) for w in words)
     phoff = 52
     body = phoff + 32

@@ -1093,13 +1093,10 @@ class BodyWalkDifferentialTest(unittest.TestCase):
             evidence = analyze._non_code_evidence(elf, ranges, {})
             verdicts = walk.reserved(sorted(known), evidence)
             for start in sorted(known):
-                try:
-                    unsplit = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
-                                                 False, None)[0]
-                    split = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
-                                               True, None)[0]
-                except AssertionError:
-                    continue   # conflicting continuations: the generator refuses the image
+                unsplit = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
+                                             False, None)[0]
+                split = codegen._walk_body(elf, start, index, known, {}, set(withdrawn),
+                                           True, None)[0]
                 bodies += 1
                 where = f"start 0x{start:08x}, words {[f'{w:08x}' for w in words]}"
                 # Every form of the generated body lies in the reach that protects it.

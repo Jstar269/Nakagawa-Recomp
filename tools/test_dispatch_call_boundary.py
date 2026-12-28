@@ -75,12 +75,15 @@ def _overran_the_window(rc: int, output: str) -> bool:
 def _write_minimal_elf(
     path: Path, words: tuple[int, ...], *, base: int = 0x1000,
     exported_entries: tuple[int, ...] = (), text_words: int | None = None,
+    data: tuple[int, int] | None = None,
 ) -> None:
     """Write a source-owned ELF32 fixture, optionally declaring external entry points.
 
-    ``text_words`` is how many of ``words`` the .text section of such a fixture names; the rest
-    are executable bytes that no section names."""
+    ``text_words`` is how many of ``words`` the .text section of such a fixture names, and
+    ``data`` the first word and the word count of a .rodata section behind it; the rest are
+    executable bytes that no section names."""
     phnum = 2 if exported_entries else 1
+    shnum = 0 if not exported_entries else 4 if data is None else 5
     payload_off = 52 + 32 * phnum
     filesz = len(words) * 4
     metadata = b""
@@ -93,16 +96,16 @@ def _write_minimal_elf(
         metadata = struct.pack("<IHHBBHI", 0, 0, 0, 4, 0, len(exported_entries), metadata_addr + 16)
         metadata += b"".join(struct.pack("<I", i) for i in range(len(exported_entries)))
         metadata += b"".join(struct.pack("<I", addr) for addr in exported_entries)
-        names = b"\0.text\0.lib.ent\0.shstrtab\0"
+        names = b"\0.text\0.lib.ent\0.shstrtab\0" + (b"" if data is None else b".rodata\0")
         names_off = end + len(metadata)
         shoff = (names_off + len(names) + 3) & ~3
-        end = shoff + 4 * 40
+        end = shoff + shnum * 40
     blob = bytearray(end)
     blob[:8] = b"\x7fELF\x01\x01\x01\x00"
     struct.pack_into(
         "<HHIIIIIHHHHHH", blob, 16,
         2, 8, 1, base, 52, shoff, 0, 52, 32, phnum,
-        40 if exported_entries else 0, 4 if exported_entries else 0, 3 if exported_entries else 0,
+        40 if shnum else 0, shnum, 3 if shnum else 0,
     )
     struct.pack_into(
         "<8I", blob, 52,
@@ -123,6 +126,10 @@ def _write_minimal_elf(
                          names.index(b".lib.ent"), 1, 2, metadata_addr, metadata_off, 16, 0, 0, 4, 0)
         struct.pack_into("<10I", blob, shoff + 120,
                          names.index(b".shstrtab"), 3, 0, 0, names_off, len(names), 0, 0, 1, 0)
+        if data is not None:
+            struct.pack_into("<10I", blob, shoff + 160,
+                             names.index(b".rodata"), 1, 2, base + 4 * data[0],
+                             payload_off + 4 * data[0], 4 * data[1], 0, 0, 4, 0)
     path.write_bytes(blob)
 
 
@@ -2295,7 +2302,7 @@ def _build_depth_probe(
     words: tuple[int, ...], work: Path, *, codegen_args: tuple[str, ...] = (),
     mutate: dict[str, tuple[str, str]] | None = None, vector: int | None = None,
     runtime_module: tuple[int, int, tuple[int, ...]] | None = None,
-    text_words: int | None = None,
+    text_words: int | None = None, data: tuple[int, int] | None = None,
 ) -> tuple[Path | None, str]:
     """Translate a source-owned fixture and link it into the depth-probe harness.
 
@@ -2304,7 +2311,8 @@ def _build_depth_probe(
     replacement applied to a scratch copy, so a mutant is generated, compiled and run
     through the same production path as the unmutated build. ``vector`` points every LLE
     exception vector at that guest address. ``text_words`` ends the .text section after that
-    many words (_write_minimal_elf), in an image that exports its first word.
+    many words and ``data`` names .rodata (_write_minimal_elf), in an image that exports its
+    first word.
     """
     assert CC is not None
     mutate = mutate or {}
@@ -2317,7 +2325,8 @@ def _build_depth_probe(
     elf = work / "fixture.elf"
     _write_minimal_elf(elf, words, base=_PROBE_BASE,
                        exported_entries=(vector,) if vector is not None else
-                       (_PROBE_BASE,) if text_words is not None else (), text_words=text_words)
+                       (_PROBE_BASE,) if text_words is not None else (), text_words=text_words,
+                       data=data)
     generated = work / "probe.c"
     codegen_tool = _mutated_copy(CODEGEN_TOOL, work, mutate.get("codegen.py"))
     analysis = [name for name in ("analyze.py", "entry_frame_balance.py") if name in mutate]
@@ -2646,8 +2655,10 @@ class StackCensusPipelineTests(unittest.TestCase):
         self.assertIn("mismatches=1", run_output)
 
     def test_generated_fallthrough_stack_leak_reports_failure(self):
+        # The entry calls B at 0x1014, then lowers $sp and runs on into B, which returns.
         compile_rc, compile_output, run_rc, run_output = _build_and_run_stack_census(
-            (0x27BDFFF0, 0x00000000),
+            (_addu(_T9, _RA, 0), _jal(0x1014), _NOP, _addu(_RA, _T9, 0), _addiu(_SP, _SP, -16),
+             _jr(_RA), _NOP),
             "SR_STACK_CENSUS_FAILED",
         )
         self.assertEqual(compile_rc, 0, compile_output)

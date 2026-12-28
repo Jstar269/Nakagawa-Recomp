@@ -884,6 +884,11 @@ class _SpanIndex:
         i = bisect.bisect_right(self.starts, addr) - 1
         return i >= 0 and addr < self.ends[i]
 
+    def end_of(self, addr):
+        """The end of the interval that holds ``addr``, or ``None``."""
+        i = bisect.bisect_right(self.starts, addr) - 1
+        return self.ends[i] if i >= 0 and addr < self.ends[i] else None
+
 
 def span_index(ranges):
     """``ranges`` (a span list or a :class:`_SpanIndex`) as a :class:`_SpanIndex`.
@@ -1005,6 +1010,23 @@ def _padding_end(elf, address, ranges):
             break
         address += 4
     return address
+
+
+def ends_in_padding(elf, address, ranges):
+    """Whether nothing but padding stands from ``address`` to the end of its span of ``ranges``."""
+    end = span_index(ranges).end_of(address)
+    if end is None:
+        return False
+    starts = getattr(elf, "_end_padding", None)
+    if starts is None:
+        starts = elf._end_padding = {}
+    if end not in starts:  # read once per span: many entries may lie in one long tail
+        start = end
+        while (raw := elf.read_at_vaddr(start - 4, 4)) is not None and len(raw) == 4 \
+                and is_padding_word(int.from_bytes(raw, "little")):
+            start -= 4
+        starts[end] = start
+    return address >= starts[end]
 
 
 def runs_on_into_code(elf, pc):
@@ -1400,7 +1422,7 @@ def called_pointer_array_entries(elf, covered, relocated=None):
 
 
 def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unrelocated=None,
-                   stops=None):
+                   stops=None, run_off=None):
     # Recursive descent over one function's intra-procedural control flow from `start`.
     # Adds every instruction address reached to `covered`, and every direct-call target (jal,
     # or a linking branch to a callable, #968) to `calls`. Returns newly found targets so
@@ -1429,10 +1451,15 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
     # path, as the dispatch boundary code generation keeps there ends every body. No kept
     # body ran through one when it was withdrawn (a withdrawal spares an address a kept body
     # reaches), so this ends no path of code that stays.
+    # `run_off`, when the caller passes a set, receives each end of the ranges that a path runs
+    # off or comes to in the padding before it, and the end of the padding behind it. Such padding
+    # may be an entry (a pointer names it, or it follows a return); a trace that starts there says
+    # nothing about whether code comes to it.
     relocated = _relocated_jumps(elf)
     ranges = span_index(ranges)
     file_exec_ranges = span_index(_file_backed_exec_ranges(elf))
     stub = elf.sec(".sceStub.text")
+    from_padding = ends_in_padding(elf, start, ranges)
     stack = [start]
     local = set()
     new_calls = []
@@ -1600,6 +1627,10 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
             if not in_ranges(pc, ranges) and pc not in calls and runs_on_into_code(elf, pc):
                 calls.add(pc)
                 new_calls.append(pc)
+        if run_off is not None and not from_padding:
+            end = ranges.end_of(pc) if ends_in_padding(elf, pc, ranges) else pc
+            if end not in run_off and not in_ranges(end, ranges):
+                run_off.update((end, _padding_end(elf, end, file_exec_ranges)))
     return new_calls
 
 
@@ -2205,6 +2236,7 @@ class _Discovery:
         self.covered = set()
         self.calls = set()
         self.functions = set()
+        self.run_off = set()  # the ends of code that traced code runs off (trace_function)
         # Words expanded by earlier traces, one set per range list (see trace_function's
         # `walked`). Traces share a set only when their ranges are equal, so a word expanded
         # under one range list is never skipped under another.
@@ -2236,7 +2268,7 @@ class _Discovery:
             walked = self.walked_by_ranges.setdefault(tuple(entry_ranges), set())
         return trace_function(
             self.elf, entry, entry_ranges, self.covered, self.calls, self.hc, walked=walked,
-            stops=self.non_code,
+            stops=self.non_code, run_off=self.run_off,
         )
 
     def callable_target(self, addr):
@@ -2896,12 +2928,6 @@ def _entry_after_padding(d, gap):
     return entry
 
 
-def _section_end_padding(d, gap):
-    """The words from ``gap`` to the end of its section when every one is padding, else none."""
-    end = _padding_end(d.elf, gap, d.ranges)
-    return () if in_ranges(end, d.ranges) else range(gap, end, 4)
-
-
 def _fill_gaps(d, pending_tail_calls):
     elf, ranges, noisy, covered, functions = d.elf, d.ranges, d.noisy, d.covered, d.functions
     callable_target, trace, trace_ranges_for_entry = d.callable_target, d.trace, d.trace_ranges_for_entry
@@ -2948,11 +2974,10 @@ def _fill_gaps(d, pending_tail_calls):
                 functions.add(c)
                 if after_padding is not None:
                     functions.add(after_padding)
-                padding = _section_end_padding(d, c)
-                if padding:
+                if ends_in_padding(elf, c, ranges):
                     # Nothing reaches the padding that ends a section, so it is not traced: it
                     # would run on (trace_function) and name what follows as code.
-                    covered.update(padding)
+                    covered.update(range(c, span_index(ranges).end_of(c), 4))
                 else:
                     drain_calls(trace(c, ranges))
                 changed = True
@@ -2990,6 +3015,15 @@ def _owned_spans(d):
         else:
             merged_ranges.append((lo, hi))
     return merged_ranges
+
+
+def _run_off_ends(d, owned):
+    """The ends of the image's code, named or owned, that traced code runs off, by a line or by a
+    call or a jump to the padding before one."""
+    ends = set(d.run_off)
+    for spans in (span_index(d.ranges), span_index(owned)):
+        ends.update(spans.end_of(a) for a in d.calls if ends_in_padding(d.elf, a, spans))
+    return ends
 
 
 def _keep_prologue_seeds(d):
@@ -3106,15 +3140,16 @@ def _register_jump(d, site):
 def _discovery_state(d):
     """A copy of what d.discover() changes, for _restore_discovery."""
     walked = d.walked_by_ranges
-    return (set(d.covered), set(d.calls), set(d.hc), set(d.functions), list(d.proven_spans),
+    return (set(d.covered), set(d.calls), set(d.hc), set(d.functions), set(d.run_off),
+            list(d.proven_spans),
             None if walked is None else {key: set(words) for key, words in walked.items()})
 
 
 def _restore_discovery(d, state):
     """Return the discovery, in place, to a _discovery_state copy."""
-    covered, calls, hc, functions, proven_spans, walked = state
+    covered, calls, hc, functions, run_off, proven_spans, walked = state
     for live, saved in ((d.covered, covered), (d.calls, calls), (d.hc, hc),
-                        (d.functions, functions)):
+                        (d.functions, functions), (d.run_off, run_off)):
         live.clear()
         live.update(saved)
     d.proven_spans[:] = proven_spans
@@ -3318,7 +3353,8 @@ def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
     # why a seed added off that floor is not proven an entry.
     # `report` also receives non_code ({withdrawn address: (first reserved word, why)}) and
     # non_code_words, the words proven non-code (the void): both empty unless the image has
-    # no relocation evidence (_non_code_entries).
+    # no relocation evidence (_non_code_entries). And it receives run_off, by which code
+    # generation tells the padding that something runs from the rest (_run_off_ends).
     non_code, void, shadow, kept, evidence_cache = {}, frozenset(), frozenset(), frozenset(), {}
     while True:
         d, structural, code_candidates, materialized_code_work = _discover(
@@ -3340,6 +3376,7 @@ def _analyze(elf, extra_spans, cfg_gate, trace_memo, report, entry_hints,
     merged_ranges = _owned_spans(d)
     if report is not None:
         report.update(covered=d.covered, calls=d.calls, hc=d.hc,
+                      run_off=_run_off_ends(d, merged_ranges),
                       code_candidates=code_candidates - d.covered - d.functions,
                       materialized_code_work=materialized_code_work,
                       non_code=dict(non_code), non_code_words=frozenset(void))
