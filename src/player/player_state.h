@@ -4520,11 +4520,11 @@ bool player_app_request_replace_and_play(PlayerApp *app, int index);
    without a request. The answer Add requests that launch; Cancel changes nothing. */
 bool player_app_add_build_ask_first(PlayerApp *app, int index);
 /* On Android (`android`), two kinds of log lines once the launcher has drawn its first frame:
-   ANDROID_START, the page it opens on, how many games are in the library and how many of the user's
-   own have their build installed, and ANDROID_GAME for each of the others, what the package inbox
+   ANDROID_START, the page it opens on (`welcome`: the very first start's page is over the
+   library), how many games are in the library and how many of the user's own have their build installed, and ANDROID_GAME for each of the others, what the package inbox
    holds for it. A log then tells a game that is missing from a build that cannot be read, and both
    from an app that Android gave no folder ("no_folder"). */
-void player_app_report_android_start(const PlayerApp *app, bool android);
+void player_app_report_android_start(const PlayerApp *app, bool android, bool welcome);
 void player_app_ask_add_build(PlayerApp *app, int index, bool replace);
 bool player_app_add_build_asked(const PlayerApp *app);
 void player_app_add_build_answer(PlayerApp *app, bool add);

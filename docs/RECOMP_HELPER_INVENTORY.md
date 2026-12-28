@@ -38,7 +38,7 @@ does not make this file stale. `--details` prints them to stdout.
 
 - helpers: **648** (declared in `recomp.h`: 559)
 - reach class: emitter-reached 114, production-runtime-only 491, selftest-only 0, address-only 6, none 37
-- provenance class of the home definition: declared-only 7, project_authored_attested 95, upstream_derived 546
+- provenance class of the home definition: declared-only 2, project_authored_attested 95, upstream_derived 551
 
 ## Helpers
 
@@ -366,7 +366,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_display_note_gpu_present` | `rt/hle_display.c` | yes | production-runtime-only | `rt/hle_display.c`: upstream_derived |
 | `sr_display_vcount` | `rt/gui.c`, `rt/hle_route.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/hle_route.c`: upstream_derived |
 | `sr_end_impl` | `rt/recomp.c` | yes | emitter-reached (via `sr_end`) | `rt/recomp.c`: upstream_derived |
-| `sr_enhancement_file_register` | none | yes | emitter-reached (direct) | declared-only (no definition under `src/`) |
+| `sr_enhancement_file_register` | `rt/hle_data.c` | yes | emitter-reached (direct) | `rt/hle_data.c`: upstream_derived |
 | `sr_enhancement_logic_slowed` | `rt/hle_route.c` | yes | address-only | `rt/hle_route.c`: upstream_derived |
 | `sr_enhancement_pad_press` | `rt/hle_route.c` | yes | emitter-reached (direct) | `rt/hle_route.c`: upstream_derived |
 | `sr_enhancement_pad_press_handed` | `rt/hle_route.c` | yes | production-runtime-only | `rt/hle_route.c`: upstream_derived |
@@ -385,8 +385,8 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_exit_request_stop_due` | `rt/gui.c`, `rt/hle.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/hle.c`: upstream_derived |
 | `sr_exp2_approx` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_exp2_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
-| `sr_file_patch_register` | none | yes | emitter-reached (direct) | declared-only (no definition under `src/`) |
-| `sr_file_patches_start` | none | yes | production-runtime-only | declared-only (no definition under `src/`) |
+| `sr_file_patch_register` | `rt/hle_data.c` | yes | emitter-reached (direct) | `rt/hle_data.c`: upstream_derived |
+| `sr_file_patches_start` | `rt/hle_data.c` | yes | production-runtime-only | `rt/hle_data.c`: upstream_derived |
 | `sr_fixed_var_imports_register` | `rt/hle_kernel_module.c` | yes | emitter-reached (direct) | `rt/hle_kernel_module.c`: upstream_derived |
 | `sr_ge_vram_read_prepare` | `rt/ge.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
 | `sr_ge_vram_write_commit` | `rt/ge.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
@@ -463,8 +463,8 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_hle_sas_set_band_limited` | `rt/hle_audio.c` | yes | production-runtime-only | `rt/hle_audio.c`: upstream_derived |
 | `sr_hle_sas_set_wide_mix` | `rt/hle_audio.c` | yes | production-runtime-only | `rt/hle_audio.c`: upstream_derived |
 | `sr_host_address` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
-| `sr_host_data_entry_count` | none | yes | production-runtime-only | declared-only (no definition under `src/`) |
-| `sr_host_data_prepare` | none | yes | production-runtime-only | declared-only (no definition under `src/`) |
+| `sr_host_data_entry_count` | `rt/hle_data.c` | yes | production-runtime-only | `rt/hle_data.c`: upstream_derived |
+| `sr_host_data_prepare` | `rt/hle_data.c` | yes | production-runtime-only | `rt/hle_data.c`: upstream_derived |
 | `sr_host_stack_entry_slow` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_host_stack_window_clear` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_inrange` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |

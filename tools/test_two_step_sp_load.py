@@ -692,6 +692,21 @@ class RareShapeTests(unittest.TestCase):
                 words, text_words, x = _runs_off_the_named_code(way)
                 self._assert_as_interpreted(words, (x,), v0, _PROBE_SP, a0=1, text_words=text_words)
 
+    def test_an_entry_that_ends_text_in_a_branch_to_shared_words_goes_on(self) -> None:
+        # F calls G, whose first line ends .text with a branch that a0 = 0 does not take. The words
+        # it would go to come from a walk that entries share (#3462), which does not know G's exit.
+        g, x = 0x103C, 0x1048
+        words = boundary._probe_program([
+            boundary._addu(_T9, _RA, 0), boundary._jal(g), _NOP,                             # 0x1010 F
+            boundary._addu(_RA, _T9, 0), boundary._jr(_RA), _NOP,
+            boundary._addiu(_V0, 0, 0x7F), boundary._jr(_RA), _NOP, boundary._jr(_RA), _NOP,  # 0x1028
+            boundary._addiu(_V0, 0, 0x20), boundary._i(0x05, 4, 0, (0x1028 - g - 8) >> 2), _NOP,
+            boundary._addiu(_V0, _V0, 0x3A), boundary._jr(_RA), _NOP])
+        for a0, v0 in ((0, 0x5A), (1, 0x7F)):
+            with self.subTest(a0=a0):
+                self._assert_as_interpreted(words, (g, x), v0, _PROBE_SP, a0=a0,
+                                            text_words=(x - boundary._PROBE_BASE) // 4)
+
     def test_code_that_runs_off_the_named_sections_into_no_code_stops_by_name(self) -> None:
         # The words after .text hold a reserved encoding, so the analysis withdraws them. The
         # translated body used to return to its caller there.

@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **827** (dedicated **792**, fake_success **2**, controlled_unsupported **33**).
-Semantic handler census: **766** handlers across **33** API families, covering **796** handler-associated NID registrations.
+Registered NIDs: **832** (dedicated **797**, fake_success **2**, controlled_unsupported **33**).
+Semantic handler census: **771** handlers across **33** API families, covering **801** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 25 |
-| `partial` | 726 | 743 |
+| `partial` | 731 | 748 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 4 |
 | `unreviewed` | 22 | 23 |
@@ -84,7 +84,7 @@ Semantic handler census: **766** handlers across **33** API families, covering *
 | `scePower` | 0 | 20 | 0 | 0 | 0 | 20 | 25 |
 | `scePsmf` | 0 | 18 | 0 | 0 | 0 | 18 | 18 |
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
-| `sceRtc` | 5 | 30 | 0 | 0 | 0 | 35 | 35 |
+| `sceRtc` | 5 | 35 | 0 | 0 | 0 | 40 | 40 |
 | `sceSas` | 0 | 28 | 0 | 1 | 2 | 31 | 32 |
 | `sceSsl` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceUmd` | 0 | 13 | 1 | 0 | 0 | 14 | 14 |
@@ -92,7 +92,7 @@ Semantic handler census: **766** handlers across **33** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **726** | **1** | **3** | **22** | **766** | **796** |
+| **Total** | **14** | **731** | **1** | **3** | **22** | **771** | **801** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -401,8 +401,9 @@ Semantic handler census: **766** handlers across **33** API families, covering *
   - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): an unreserved channel with a bad length answers 0x80260006
   - Evidence: tests/native/hle_thread_selftest.c:test_audio_regular_contract_safety
 - **`h_AudiocodecCheckNeedMem`** (`sceAudiocodec`): `sceAudiocodecCheckNeedMem` (0x9d3f790c)
-  - Limitation: codec 0x1000 (ATRAC3plus) only; the wrapper checks follow uofw, except that an in-range codec other than 0x1000 (0x1001-0x1005) is refused with 0x80000004, a project-chosen synthetic code (uofw goes on; the W-LLE-1 read returned 0 for 0x1001 and 0x1002, synthetic); every call writes +0 = 0x05100601 as uofw does; the words are synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture, for the three halfwords at +40 it was given: 0x5C28 (+16 = 0x7BC0, +52 = 44100, +60 = 2, +64 = 0x2E8), 0x5C5C (+16 = 0x1F6C0, +52 = 48000, +60 = 7, +64 = 0x2E8), and 0 (0x807F00FD; +8 = 0x20F, +52 = 0x7D00, +64 = 8); any other halfword is refused
+  - Limitation: PSP-VCODEC-001 boot 414 (captured only) gives +16 = 0x3de0 for 0x1001 and 0x3b68 for 0x1002. Later calls for both are refused. For 0x1000 the three recorded halfwords at +40 are 0x5C28, 0x5C5C and 0. Other values and codecs are refused
   - Evidence: tests/native/videocodec_selftest.c:test_audiocodec
+  - Evidence: tests/native/hle_thread_selftest.c:test_codec_setup_words
 - **`h_AudiocodecDecode`** (`sceAudiocodec`): `sceAudiocodecDecode` (0x70a703f8)
   - Limitation: codec 0x1000 only, PSMF frames with the 0x0FD0 header only; mono or stereo input into one stereo 16-bit block of 2048 samples (JPCSP's sceAudiocodecInit output; a mono frame is duplicated); uofw's +56/+72 size rule is written at +36 and does not choose the layout; synchronous decode; the +28 and +36 words and the refusal code are synthetic pending W-LLE-1
   - Evidence: tests/native/videocodec_selftest.c:test_audiocodec
@@ -2802,6 +2803,10 @@ Semantic handler census: **766** handlers across **33** API families, covering *
 - **`h_RtcFormatRFC3339Local`** (`sceRtc`): `sceRtcFormatRFC3339LocalTime` (0x27f98543)
   - Limitation: the RFC 3339 text with the system profile's offset; PPSSPP-derived, not PSP-measured, and logged once per run for an offset other than 0
   - Evidence: src/rt/hle_rtc.c:rtc_format
+- **`h_RtcGetAlarmTick`** (`sceRtc`): `sceRtcGetAlarmTick` (0xc2ddbeb5)
+  - Limitation: only the zero tick with no alarm is measured. An invalid pointer follows the other tick writers
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm
+  - Evidence: #5334, hle-rtc-callback, boot 456 (menu, no alarm set)
 - **`h_RtcGetCurrentClockLocal`** (`sceRtc`): `sceRtcGetCurrentClockLocalTime` (0xe7c27d1b)
   - Limitation: applies the time zone and daylight saving of the system profile, the registry keys sceUtilityGetSystemParamInt reports; on the first run the setting starts from the host's local time zone (SR_HOST_TIME_ZONE) and is retained, else the seed is the oracle console's measured setting, not a factory default; the 60-minute daylight-saving shift is the setting's meaning, not measured (#1382, #341)
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_local_time_follows_the_system_profile
@@ -2832,6 +2837,10 @@ Semantic handler census: **766** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
 - **`h_RtcGetWin32FileTime`** (`sceRtc`): `sceRtcGetWin32FileTime` (0xcf561893)
   - Limitation: cold-first-call error reporting may differ from firmware (PSPAutotests convert.c notes errors report properly only after a prior error and that the rules are hard to determine); component bounds beyond the measured year/epoch/day-carry cases stay fail-closed rather than measured (#341)
+- **`h_RtcIsAlarmed`** (`sceRtc`): `sceRtcIsAlarmed` (0x81fcda34)
+  - Limitation: only the no-alarm state is measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm
+  - Evidence: #5334, hle-rtc-callback, boot 456 (menu, no alarm set)
 - **`h_RtcIsLeapYear`** (`sceRtc`): `sceRtcIsLeapYear` (0x42307a17)
   - Limitation: years 1 to 9999 by the Gregorian rule; twelve years recorded; any other year is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
@@ -2841,6 +2850,14 @@ Semantic handler census: **766** handlers across **33** API families, covering *
   - Limitation: a fraction other than .00, an RFC 2822 zone other than +0000 and a first word that is no weekday are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, rtcParseRFC3339 and rtcParseRFC2822), and logged once per run; a zone is taken as it stands, +99:99 as well, which is inferred; a date that does not exist and a NULL pointer stop the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_parse_date_time_autotest
   - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): fourteen texts
+- **`h_RtcRegisterCallback`** (`sceRtc`): `sceRtcRegisterCallback` (0xfb3b18cd)
+  - Limitation: boot 456 found a taken slot. One free slot in a game and release on callback deletion are inferred. No alarm delivery
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm
+  - Evidence: #5334, hle-rtc-callback, boot 456 (menu, no alarm set)
+- **`h_RtcSetAlarmTick`** (`sceRtc`): `sceRtcSetAlarmTick` (0x7d1fbed3)
+  - Limitation: setting an alarm and delivery are unmeasured and stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm
+  - Evidence: #5334, hle-rtc-callback, boot 456 (menu, no alarm set)
 - **`h_RtcSetDosTime`** (`sceRtc`): `sceRtcSetDosTime` (0xf006f264)
   - Limitation: the MS-DOS fields as they stand, month 0, day 0 and hour 24 included (recorded); a NULL or unmapped pointer is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
@@ -2895,6 +2912,10 @@ Semantic handler census: **766** handlers across **33** API families, covering *
   - Evidence: PSPAutotests tests/rtc/arithmetic.expected (2ed7c9c5, recorded on a PSP): checkRtcTickAddYears
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-addyears-y10000-plus-0, rtc-addyears-y10000-plus-1, rtc-addyears-y10000-minus-1, rtc-addyears-y10001-minus-2)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
+- **`h_RtcUnregisterCallback`** (`sceRtc`): `sceRtcUnregisterCallback` (0x6a676d2d)
+  - Limitation: compares the UID only. Successful removal without cancelling a notification is inferred. No alarm delivery
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm
+  - Evidence: #5334, hle-rtc-callback, boot 456 (menu, no alarm set)
 - **`h_SasConcatenateATRAC3`** (`sceSas`): `__sceSasConcatenateATRAC3` (0x7497ea85)
   - Limitation: Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)
@@ -3317,12 +3338,13 @@ Semantic handler census: **766** handlers across **33** API families, covering *
   - Limitation: synthetic context word from JPCSP pending W-LLE-1 (JPCSP cites its own JpcspTrace record); writes context +4 = 0x78 and returns 0; codec type 0 only
   - Evidence: tests/native/videocodec_selftest.c:test_version_sei
 - **`h_VideocodecInit`** (`sceVideocodec`): `sceVideocodecInit` (0x17099f0a)
-  - Limitation: words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0): writes +12 = +20 and +8 = 0 and nothing else
+  - Limitation: PSP-VCODEC-001 boot 414 (captured only) clears +8 and writes +12 from +20, adding eight for type 1. No type 1 picture was decoded
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
 - **`h_VideocodecOpen`** (`sceVideocodec`): `sceVideocodecOpen` (0xc01ec829)
-  - Limitation: words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and the later calls on a type 1 context are refused; other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures
+  - Limitation: words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and retains the setup context. Type 1 decode, version, SEI and reopen are unmeasured. Other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
   - Evidence: tests/native/videocodec_selftest.c:test_reopen_after_release
+  - Evidence: tests/native/hle_thread_selftest.c:test_codec_setup_words
 - **`h_VideocodecReleaseEDRAM`** (`sceVideocodec`): `sceVideocodecReleaseEDRAM` (0x4f160bf4)
   - Limitation: clears +20 and +92 and leaves +12, the rule synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0), and frees the host ME RAM allocation
   - Evidence: tests/native/videocodec_selftest.c:test_teardown
@@ -3330,7 +3352,7 @@ Semantic handler census: **766** handlers across **33** API families, covering *
   - Limitation: accepts the call and writes nothing; no context word changed in that read either (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0, zeroed +64..+76); the meaning of words +64..+76 is not modelled
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
 - **`h_VideocodecStop`** (`sceVideocodec`): `sceVideocodecStop` (0xa2f0564e)
-  - Limitation: before any decode returns 0x806201FE and changes nothing (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0); after a decode drops the host decoder and returns 0 (JPCSP, synthetic pending W-LLE-1); whether the PSP drains pending pictures is not measured
+  - Limitation: before decode, boot 414 captured 0x806201FE for type 0 and 0 for type 1. After decode, dropping the host decoder is synthetic (JPCSP). Draining pictures is unmeasured
   - Evidence: tests/native/videocodec_selftest.c:test_teardown
 - **`h_WlanGetEtherAddr`** (`sceWlan`): `sceWlanGetEtherAddr` (0x0c622081)
   - Limitation: answers 0 with the profile address. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is unmeasured.

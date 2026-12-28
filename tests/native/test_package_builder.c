@@ -6156,6 +6156,7 @@ static void test_prerequisite_fetch_refuses_a_running_session(void) {
 static void test_native_http(unsigned short port, unsigned short closed) {
     const char *url = "https://one.invalid/file";
     const char *hosts = "one.invalid;two.invalid";
+    char plain[32]; /* the same address without the s */
     PackageHttpOptions options = {"NakagawaRecomp/Test", package_http_cancel_create()};
     PackageHttpResponse r;
     unsigned char data[8];
@@ -6166,8 +6167,8 @@ static void test_native_http(unsigned short port, unsigned short closed) {
     assert(r.failure && !r.refused);
     package_builder_test_http_loopback(port);
     assert(!package_builder_native_transport_request(&options, url, "two.invalid", "GET", NULL, NULL, 0, &r));
-    assert(!package_builder_native_transport_request(&options, "http://one.invalid/file", hosts,
-                                                      "GET", NULL, NULL, 0, &r));
+    snprintf(plain, sizeof plain, "%.4s%s", url, url + strlen("https"));
+    assert(!package_builder_native_transport_request(&options, plain, hosts, "GET", NULL, NULL, 0, &r));
 #if defined(__linux__)
     assert(!package_builder_native_transport_request(&options, url, hosts, "POST",
                                                       "application/x-www-form-urlencoded", "a=b", 3, &r));

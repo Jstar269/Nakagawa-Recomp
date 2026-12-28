@@ -27397,7 +27397,6 @@ static void test_setup_names_the_computer_before_the_copy(void) {
         viewport.text_size_pct = text_sizes[i / 6u];
         nk_ui_set_viewport(ui, &viewport);
         wizard.host = library.host = NK_HOST_ANDROID;
-        library.form = NK_DEVICE_PHONE_OR_TABLET;
         wizard.build_unavailable = library.build_unavailable = !can_build;
         wizard.logical_width = library.logical_width = scale.logical_w;
         wizard.logical_height = library.logical_height = scale.logical_h;
@@ -27430,86 +27429,81 @@ static void test_setup_names_the_computer_before_the_copy(void) {
     }
 }
 
-/* #5109, #4319: every line says "this device", whatever the host and the form: a Steam Deck is a
-   Linux PC to the host kind, but the person holds a handheld. What the host can do (build, take a
-   dropped file, look for a PSP by USB) stays.
+/* #5109, #4319: every line says "this device": a Steam Deck is a Linux PC to the host kind, but
+   the person holds a handheld. What the host can do (build, take a dropped file, look for a PSP
+   by USB) stays.
    Failing before: a desktop's lines said "this PC". */
-static void test_device_words_by_form(void) {
-    static const NkDeviceForm cases[] = {NK_DEVICE_HANDHELD, NK_DEVICE_TV, NK_DEVICE_DESKTOP,
-                                         NK_DEVICE_UNKNOWN};
+static void test_device_words(void) {
     NkUiTextBackend text = screen_test_text_backend();
     NkUiConfig config;
     static char dump[CASE_DUMP_CAP];
     memset(&config, 0, sizeof(config));
     config.host = NK_UI_HOST_LAUNCHER;
     config.text = &text;
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        NkUi *ui = screen_ui_create(&config);
-        PlayerUiLibraryModel library = {0};
-        PlayerUiWizardModel wizard = {0};
-        PlayerUiTitleModel title = {0};
-        PlayerUiQueueModel queue = {0};
-        PlayerUiSettingsModel settings = {0};
-        CHECK(ui != NULL, "create a UI for the device's words");
-        if (ui == NULL) return;
-        set_test_viewport(ui, 1280, 800);
-        library.host = wizard.host = title.host = queue.host = settings.host = NK_HOST_LINUX;
-        library.form = title.form = queue.form = settings.form = cases[i];
-        library.logical_width = wizard.logical_width = title.logical_width = queue.logical_width =
-            settings.logical_width = 1280.0f;
-        library.logical_height = wizard.logical_height = title.logical_height =
-            queue.logical_height = settings.logical_height = 800.0f;
+    NkUi *ui = screen_ui_create(&config);
+    PlayerUiLibraryModel library = {0};
+    PlayerUiWizardModel wizard = {0};
+    PlayerUiTitleModel title = {0};
+    PlayerUiQueueModel queue = {0};
+    PlayerUiSettingsModel settings = {0};
+    CHECK(ui != NULL, "create a UI for the device's words");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    library.host = wizard.host = title.host = queue.host = settings.host = NK_HOST_LINUX;
+    library.logical_width = wizard.logical_width = title.logical_width = queue.logical_width =
+        settings.logical_width = 1280.0f;
+    library.logical_height = wizard.logical_height = title.logical_height =
+        queue.logical_height = settings.logical_height = 800.0f;
 
-        library.titles = k_demo_only_titles;
-        library.title_count = sizeof(k_demo_only_titles) / sizeof(k_demo_only_titles[0]);
-        library.page_size = player_ui_library_page_size_with_demos(1280.0f, 800.0f, 2u,
-                                                                   &library.columns);
-        (void)library_frame_dump(ui, &library, NULL);
-        const char *frame = library_frame_dump(ui, &library, NULL);
-        CHECK(strstr(frame, "\"TEST THIS DEVICE\"") != NULL && strstr(frame, "THIS PC") == NULL,
-              "the empty library's demos name the device");
-        CHECK(strstr(frame, "Or drop a disc image onto this window.") != NULL,
-              "the drop goes by the host, whatever the form");
+    library.titles = k_demo_only_titles;
+    library.title_count = sizeof(k_demo_only_titles) / sizeof(k_demo_only_titles[0]);
+    library.page_size = player_ui_library_page_size_with_demos(1280.0f, 800.0f, 2u,
+                                                               &library.columns);
+    (void)library_frame_dump(ui, &library, NULL);
+    const char *frame = library_frame_dump(ui, &library, NULL);
+    CHECK(strstr(frame, "\"TEST THIS DEVICE\"") != NULL && strstr(frame, "THIS PC") == NULL,
+          "the empty library's demos name the device");
+    CHECK(strstr(frame, "Or drop a disc image onto this window.") != NULL,
+          "the drop goes by the host, whatever the form");
 
-        wizard.step = WIZARD_STEP_SELECT_GAME;
-        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
-        CHECK(dump_says(dump, NK_UI_EN_WIZARD_DROP_DISC_HINT), "the drop hint goes by the host");
-        settings.page = PLAYER_UI_SETTINGS_PAGE_FONTS;
-        settings.font_own_count = NK_FONT_PSP_FONT_COUNT;
-        nk_ui_begin(ui, 0.0);
-        (void)player_ui_screen_settings(ui, &settings);
-        (void)end_frame(ui);
-        (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(dump_says(dump, NK_UI_EN_SETTINGS_PSP_FONTS_OWN), "Settings reports a full set of PSP fonts");
-        CHECK(strstr(dump, "\"GET FONTS FROM MY PSP\"") != NULL, "the USB search goes by the host");
+    wizard.step = WIZARD_STEP_SELECT_GAME;
+    (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+    CHECK(dump_says(dump, NK_UI_EN_WIZARD_DROP_DISC_HINT), "the drop hint goes by the host");
+    settings.page = PLAYER_UI_SETTINGS_PAGE_FONTS;
+    settings.font_own_count = NK_FONT_PSP_FONT_COUNT;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_settings(ui, &settings);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, NK_UI_EN_SETTINGS_PSP_FONTS_OWN), "Settings reports a full set of PSP fonts");
+    CHECK(strstr(dump, "\"GET FONTS FROM MY PSP\"") != NULL, "the USB search goes by the host");
 
-        title.title = &k_titles[0];
-        (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
-        CHECK(dump_says(dump, NK_UI_EN_TITLE_PACKAGE_READY), "a ready package is built for this device");
+    title.title = &k_titles[0];
+    (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+    CHECK(dump_says(dump, NK_UI_EN_TITLE_PACKAGE_READY), "a ready package is built for this device");
 
-        nk_ui_begin(ui, 0.0);
-        (void)player_ui_screen_queue(ui, &queue);
-        (void)end_frame(ui);
-        (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(dump_says(dump, NK_UI_EN_BUILD_QUEUE_FOOTER_RUNNING),
-              "the build queue's hint names the device");
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_queue(ui, &queue);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, NK_UI_EN_BUILD_QUEUE_FOOTER_RUNNING),
+          "the build queue's hint names the device");
 
-        settings.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
-        nk_ui_begin(ui, 0.0);
-        (void)player_ui_screen_settings(ui, &settings);
-        (void)end_frame(ui);
-        (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(dump_says(dump, NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS),
-              "the notices page names the device");
-        settings.page = PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD;
-        nk_ui_begin(ui, 0.0);
-        (void)player_ui_screen_settings(ui, &settings);
-        (void)end_frame(ui);
-        (void)dump_frame(ui, dump, sizeof(dump));
-        CHECK(dump_says(dump, NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA),
-              "the achievements consent names the device");
-        nk_ui_destroy(ui);
-    }
+    settings.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_settings(ui, &settings);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS),
+          "the notices page names the device");
+    settings.page = PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_settings(ui, &settings);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA),
+          "the achievements consent names the device");
+    nk_ui_destroy(ui);
 }
 
 /* With touch, the top bar's chip says TOUCH and the library's prompt bar offers FIND and
@@ -29365,7 +29359,7 @@ int main(int argc, char **argv) {
     test_android_exported_file_page();
     test_android_inbox_folder_needs_developer_mode();
     test_host_words_on_android();
-    test_device_words_by_form();
+    test_device_words();
     test_setup_names_the_computer_before_the_copy();
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();

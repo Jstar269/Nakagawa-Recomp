@@ -1327,38 +1327,68 @@ class RunOffTheNamedCodeTests(unittest.TestCase):
             elf, 0x1000, [(0x1000, 0x1020)], {0x1000, 0x1008})
         self.assertEqual((insns, continuations), (set(range(0x1000, 0x1020, 4)), {}))
 
-    def test_a_shared_region_keeps_every_exit_of_the_section(self):
-        # Bodies that meet in one region share its walk (#3462). The walk run every time is the
-        # reference: the end of the section may lie in the head of a body or in the region, and
-        # the region may be nothing but the padding before that end.
-        rng = random.Random(6153)
-        plain = (self.LOAD, 0, 0, 0x0000000D, 0x03E00008, 0x0080F809)  # nop, break, jr ra, jalr ra
+    def test_a_transfer_in_a_slot_there_is_refused_by_name(self):
+        # 0x100C is the slot of the branch before it and an entry of its own. The walk gave it two
+        # words to go on at, which stopped the whole build.
+        named = [0, 0, bne(9, 10, 0x1008, 0x100C), beql(9, 10, 0x100C, 0x1008)]
+        elf = SectionedElf([*named, 0, *self.LEAF], len(named))
+        for name, ranges, known in (
+                ("nothing owned there", [(0x1000, elf.end)], {0x100C}),
+                ("two entries there", [(0x1000, elf.end + 16)], {0x100C, elf.end, elf.end + 4})):
+            for threshold in (None, 0):
+                with (self.subTest(name, threshold=threshold),
+                      region_split_threshold(threshold) as options,
+                      self.assertRaisesRegex(codegen.Unsupported, "control in delay slot at 0x0000100c")):
+                    codegen.emit_function(elf, 0x100C, ranges, known, options=options)
+
+    def test_random_walks_that_entries_share_keep_every_exit(self):
+        # The separate walk is the reference for each entry's flow and C, wherever .text ends (#3462).
+        def emission(*args, **kwargs):
+            try:
+                return codegen.emit_function(*args, **kwargs)
+            except codegen.Unsupported as refusal:
+                return str(refusal)
+
+        rng, shared_exits = random.Random(5961), 0
         for case in range(400):
-            size = rng.randint(6, 16)
-            named = []
-            for i in range(size):
-                pc, target = 0x1000 + 4 * i, 0x1000 + 4 * rng.randrange(size)
-                named.append(rng.choice((*plain, bne(4, 0, pc, target), 0x10000000 | bne(0, 0, pc, target) & 0xFFFF,
-                                         jal(target), jal(target) - 0x04000000)))  # b; j
-            if case % 2:  # two bodies that branch to one target, the second at the end of .text
-                target = 0x1000 + 4 * rng.randrange(3, size)
-                named[:2] = bne(4, 0, 0x1000, target), 0
-                named += [bne(4, 0, 0x1000 + 4 * size, target), 0]
-            after = rng.choice((self.LEAF, (0, *self.LEAF), (0x00000005,), (0,), ()))
-            elf = SectionedElf([*named, *after], len(named))
-            owned = bool(after) and rng.random() < 0.5
-            ranges = [(0x1000, elf.end + (4 * len(after) if owned else 0))]
-            starts = {0x1000, elf.end - 8, *(0x1000 + 4 * rng.randrange(size) for _ in range(2))}
-            known = starts | ({elf.end} if owned else set())
-            options = codegen.CodegenOptions(region_split_threshold=rng.choice((None, 0, 6)))
-            for reverse in (False, True):
-                regions = codegen._Regions()
-                for start in sorted(starts, reverse=reverse):
-                    with self.subTest(case=case, reverse=reverse, start=hex(start)):
-                        insns, labels, exits = codegen.function_flow(elf, start, ranges, known, options=options,
-                                                                     regions=regions)
-                        self.assertEqual((set(insns), labels, exits),
-                                         codegen.function_flow(elf, start, ranges, known, options=options))
+            size, words = rng.randint(14, 24), []
+            for here in range(0x1000, 0x1000 + 4 * size, 4):
+                target = 0x1000 + 4 * rng.randrange(size)
+                words.append(rng.choice((
+                    0, 0, 0x0000000D, 0x24420001, 0x27BDFFF0, 0x27BD0010, 0x8C9D0000, JR_RA,
+                    j(target), jal(target), bne(9, 10, here, target), beql(9, 10, here, target))))
+            elf = SectionedElf(words, rng.randint(8, size - 1))
+            behind = {elf.end} if case % 2 else set()      # else a guest module's view of its words
+            ranges = [(0x1000, 0x1000 + 4 * size if behind else elf.end)]
+            known = behind | {rng.randrange(*ranges[0], 4) for _ in range(5)}
+            options = codegen.CodegenOptions(region_split_threshold=rng.choice((None, 0, 8)))
+            flows, bodies = codegen._Regions(), codegen._Regions()
+            for start in sorted(known):
+                with self.subTest(case=case, start=hex(start)):
+                    args = elf, start, ranges, known
+                    insns, labels, exits = codegen.function_flow(*args, options=options, regions=flows)
+                    self.assertEqual((set(insns), labels, exits), codegen.function_flow(*args, options=options))
+                    self.assertEqual(emission(*args, options=options, regions=bodies),
+                                     emission(*args, options=options))
+                    shared_exits += (isinstance(insns, codegen._RegionWords)
+                                     and max(exits.values(), default=0) >= elf.end)
+        self.assertGreater(shared_exits, 50)
+
+    def test_entries_that_share_a_walk_keep_every_exit(self):
+        # Words that several entries reach are walked once, without an entry (#3462). That walk
+        # knows neither a branch that ended .text before it, nor that a transfer led to padding.
+        for name, named, start, owned, exits in (
+                ("a branch that ends .text", (*self.LEAF, JR_RA, 0, self.LOAD, bne(4, 0, 0x1018, 0x1000), 0),
+                 0x1014, True, {0x1018: 0x1020}),
+                ("a jump to the padding", (self.LOAD, b(0x1004, 0x1014), 0, JR_RA, 0, 0, 0),
+                 0x1000, False, {0x1018: 0x101C})):
+            with self.subTest(name):
+                elf = SectionedElf([*named, *self.LEAF], len(named))
+                ranges = [(0x1000, elf.end + (4 * len(self.LEAF) if owned else 0))]
+                args = elf, start, ranges, {start, elf.end} if owned else {start}
+                insns, labels, continuations = codegen.function_flow(*args, regions=codegen._Regions())
+                self.assertEqual(continuations, exits)
+                self.assertEqual((set(insns), labels, continuations), codegen.function_flow(*args))
 
     def test_a_line_that_runs_off_into_no_code_keeps_its_text(self):
         # The end of the segment, a data section, padding before either, or a body of nothing but

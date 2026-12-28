@@ -359,7 +359,8 @@ void ge_thread_gate_slow(GeThreadWait why) {{ (void)why; }}
 void ge_capture_exit_set_deferred(int deferred) {{ (void)deferred; }}
 /* No GE, so no texture dump to finish where the run ends (ge.c, ge_shared.h). */
 void sr_texdump_exit_finish(void) {{}}
-/* No cheat file is loaded (sr_cheats_init is gui.c's), so the run's end has no hold counts. */
+/* No cheat file is loaded (sr_cheats_init is gui.c's): nothing to translate, and no hold counts at the end. */
+bool sr_cheats_patch_ready(void) {{ return true; }}
 void sr_cheats_run_end(void) {{}}
 void sr_mods_start(void) {{}}
 int (*sr_sched_stop_requested)(void) = NULL;

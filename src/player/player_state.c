@@ -12265,9 +12265,10 @@ bool player_app_add_build_ask_first(PlayerApp *app, int index) {
     return true;
 }
 
-static const char *player_android_start_page(const PlayerApp *app) {
+static const char *player_android_start_page(const PlayerApp *app, bool welcome) {
     if (app->active_view == VIEW_SETUP_WIZARD) return "setup";
     if (!player_view_shows_library(app->active_view)) return "other";
+    if (welcome) return "welcome";
     if (player_app_nickname_prompt_visible(app)) return "nickname_question";
     return player_app_update_question_visible(app) ? "update_question" : "library";
 }
@@ -12304,13 +12305,13 @@ static const char *player_android_build_state(const PlayerApp *app, const GameRe
     return copies[copy];
 }
 
-void player_app_report_android_start(const PlayerApp *app, bool android) {
+void player_app_report_android_start(const PlayerApp *app, bool android, bool welcome) {
     int installed = 0;
     if (!app || !android) return;
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 1)
-            printf("[PLAYER] ANDROID_START page=%s games=%d installed=%d\n", player_android_start_page(app),
-                   app->game_count, installed);
+            printf("[PLAYER] ANDROID_START page=%s games=%d installed=%d\n",
+                   player_android_start_page(app, welcome), app->game_count, installed);
         for (int i = 0; i < app->game_count; i++) {
             const GameRecord *game = &app->games[i];
             if (game->is_sample || player_game_is_showcase(game)) continue;

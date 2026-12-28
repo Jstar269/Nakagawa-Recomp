@@ -10757,14 +10757,15 @@ static bool android_staging_count_entry(const char *name, bool is_dir, void *ctx
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* The lines player_app_report_android_start prints, or "". */
-static void android_start_lines(const PlayerApp *app, bool android, char *out, size_t out_size) {
+static void android_start_lines(const PlayerApp *app, bool android, bool welcome, char *out,
+                                size_t out_size) {
     char path[NK_MAX_PATH * 2];
     snprintf(path, sizeof(path), "%s/android-start.log", native_test_get_root());
     FILE *log = nk_fopen_utf8(path, "wb");
     assert(log && fflush(stdout) == 0);
     const int console = test_dup(test_fileno(stdout));
     assert(console >= 0 && test_dup2(test_fileno(log), test_fileno(stdout)) >= 0);
-    player_app_report_android_start(app, android);
+    player_app_report_android_start(app, android, welcome);
     assert(fflush(stdout) == 0 && test_dup2(console, test_fileno(stdout)) >= 0);
     assert(test_close(console) == 0 && fclose(log) == 0);
     log = nk_fopen_utf8(path, "rb");
@@ -11138,37 +11139,40 @@ static void test_android_inbox_replace_and_play(void) {
         char text[512], wanted[128], empty_root[NK_MAX_PATH + 32], blocked[NK_MAX_PATH + 64];
         app->settings.nickname_asked = app->settings.update_question_asked = true;
         app->active_view = VIEW_LIBRARY;
-        android_start_lines(app, true, text, sizeof(text));
+        android_start_lines(app, true, false, text, sizeof(text));
         /* The game whose build is installed is counted, not named. */
         assert(strcmp(text, "[PLAYER] ANDROID_START page=library games=2 installed=1\n"
                             "[PLAYER] ANDROID_GAME disc_id=ULUS99997 build=empty\n") == 0);
         app->settings.nickname_asked = false;
-        android_start_lines(app, true, text, sizeof(text));
+        android_start_lines(app, true, false, text, sizeof(text));
         assert(strncmp(text, "[PLAYER] ANDROID_START page=nickname_question games=2 ", 54u) == 0);
+        /* The very first start's page is over the library and asks before any question does. */
+        android_start_lines(app, true, true, text, sizeof(text));
+        assert(strncmp(text, "[PLAYER] ANDROID_START page=welcome games=2 ", 44u) == 0);
         app->settings.nickname_asked = true;
         app->active_view = VIEW_SETUP_WIZARD;
-        android_start_lines(app, true, text, sizeof(text));
+        android_start_lines(app, true, false, text, sizeof(text));
         assert(strncmp(text, "[PLAYER] ANDROID_START page=setup games=2 ", 42u) == 0);
         app->active_view = VIEW_LIBRARY;
         /* In a data folder without the installed build, the inbox's one is ready. */
         snprintf(empty_root, sizeof(empty_root), "%s/replace-empty", root);
         assert(nk_platform_mkdir_p(empty_root));
         player_app_set_runtime_root(app, empty_root);
-        android_start_lines(app, true, text, sizeof(text));
+        android_start_lines(app, true, false, text, sizeof(text));
         snprintf(wanted, sizeof(wanted), "[PLAYER] ANDROID_GAME disc_id=%s build=ready\n", disc);
         assert(strstr(text, wanted));
         /* Something is there that the app can't use as the game's folder, as one it may not enter. */
         snprintf(blocked, sizeof(blocked), "%s/packages/ULUS99997", inbox);
         write_text_file(blocked, "not a folder");
-        android_start_lines(app, true, text, sizeof(text));
+        android_start_lines(app, true, false, text, sizeof(text));
         assert(strstr(text, "[PLAYER] ANDROID_GAME disc_id=ULUS99997 build=unreadable\n"));
         assert(nk_remove_utf8(blocked) == 0);
         /* Android gave the app no folder: the launcher still says that it has started. */
         g_player_state_test_android_inbox = NULL;
-        android_start_lines(app, true, text, sizeof(text));
+        android_start_lines(app, true, false, text, sizeof(text));
         assert(strstr(text, "[PLAYER] ANDROID_START page=library games=2 installed=0\n") == text &&
                strstr(text, "[PLAYER] ANDROID_GAME disc_id=ULUS99997 build=no_folder\n"));
-        android_start_lines(app, false, text, sizeof(text));
+        android_start_lines(app, false, false, text, sizeof(text));
         assert(!text[0]); /* another host says nothing */
         g_player_state_test_android_inbox = inbox;
         player_app_set_runtime_root(app, destination);
@@ -31558,7 +31562,7 @@ static void test_remove_tools_waits_for_package_build(void) {
                   "A package build you cancelled has not stopped yet, so it may still be "
                   "using the build tools. Wait a moment, then try again. If it does not "
                   "stop, end process 4242 in your system's task manager or restart the "
-                  "computer, then remove the build tools.") == 0);
+                  "device, then remove the build tools.") == 0);
     assert(app->last_error.return_view == VIEW_SETTINGS);
     assert(!app->settings_notice[0]);
     assert(app->build_session.stop_pending);
