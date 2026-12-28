@@ -11,10 +11,11 @@
 | ``platform.svg`` | the Download column of the support tiers in ``docs/PLATFORMS.md`` |
 | ``hst-decomp.svg`` | ``docs/images/badges/hst-decomp.json``: a figure of another repository, with its commit and date |
 
-Between two releases the player's version on ``main`` is not the released one, so the release badge does not show
+Between two releases the player's version on ``main`` is not the released one, so the local release badge does not show
 it. The two must agree all the same: a plain X.Y.Z is the current release, and X.Y.Z-dev or X.Y.Z-rc.N comes after it.
 
-    python tools/gen_badges.py                       # rewrite the badges and their alt texts in README.md
+    python tools/gen_badges.py                       # redraw the SVGs and update the current README row
+    python tools/gen_badges.py --row live            # use Shields in the header, or --row local to switch back
     python tools/gen_badges.py --check               # exit 1 when a badge or an alt text is stale; write nothing
     python tools/gen_badges.py --out-dir D           # write the badges alone into D
     python tools/gen_badges.py --refresh-hst-decomp  # read the hst-decomp figure again (network), then rewrite
@@ -35,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 from typing import NamedTuple
+from urllib.parse import quote
 from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,6 +50,20 @@ HST_RECORD = BADGE_DIR / "hst-decomp.json"
 HST_REPOSITORY = "https://github.com/Jstar269/hst-decomp"
 HST_REPORT = "docs/objdiff-report.json"
 PLATFORMS = Path("docs/PLATFORMS.md")
+
+REPO = "Jstar269/Nakagawa-Recomp"
+GITHUB = f"https://github.com/{REPO}"
+RELEASES = f"{GITHUB}/releases"
+CI = f"{GITHUB}/actions/workflows/ci.yml"
+SHIELDS = "https://img.shields.io"
+BLUE = "labelColor=1c2430&color=2f6fdb"
+LIVE_STATUS = (
+    ("Latest release", f"{SHIELDS}/github/v/release/{REPO}?style=flat&label=release&{BLUE}", RELEASES),
+    ("Downloads", f"{SHIELDS}/github/downloads/{REPO}/total?style=flat&label=downloads&{BLUE}", RELEASES),
+    ("Stars on GitHub", f"{SHIELDS}/github/stars/{REPO}?style=flat&label=stars&{BLUE}", f"{GITHUB}/stargazers"),
+    ("Tests on main", f"{SHIELDS}/github/actions/workflow/status/{REPO}/ci.yml"
+                      "?branch=main&style=flat&label=tests&labelColor=1c2430", CI),
+)
 
 LABEL_COLOUR = "#3B4350"
 VALUE_COLOUR = "#2F6FD0"  # the brand blue of docs/images/brand/
@@ -197,15 +213,46 @@ def generate(root: Path = ROOT) -> dict[str, Badge]:
     return {name: build(root) for name, build in BADGES.items()}
 
 
-def with_alt_texts(readme: str, badges: dict[str, Badge]) -> str:
-    """README text with each badge's title as its alt text. Every badge must be there exactly once."""
-    for name, badge in badges.items():
-        source = f"{BADGE_DIR.as_posix()}/{name}.svg"
-        shown = list(re.finditer(rf"!\[[^\]]*\]\({re.escape(source)}\)", readme))
-        if len(shown) != 1:
-            raise BadgeError(f"README.md shows {source} {len(shown)} times, not once")
-        readme = f"{readme[:shown[0].start()]}![{badge.title}]({source}){readme[shown[0].end():]}"
-    return readme
+def static_shield(badge: Badge) -> str:
+    # Shields doubles literal hyphens and underscores in a static badge.
+    value = quote(badge.value, safe="").replace("-", "--").replace("_", "__")
+    return f"{SHIELDS}/badge/{badge.label}-{value}-2f6fdb?style=flat&labelColor=1c2430"
+
+
+def badge_row(badges: dict[str, Badge], live: bool, newline: str) -> str:
+    def local(name: str) -> str:
+        return f"{BADGE_DIR.as_posix()}/{name}.svg"
+
+    links = list(LIVE_STATUS) if live else [
+        (badges["release"].title, local("release"), RELEASES),
+        ("CI", f"{CI}/badge.svg?branch=main", CI),
+    ]
+    for name, target in (("license", "LICENSE"), ("platform", "docs/SETUP.md")):
+        badge = badges[name]
+        links.append((badge.title, static_shield(badge) if live else local(name), target))
+    return newline.join(f"[![{alt}]({url})]({target})" for alt, url, target in links)
+
+
+def updated_readme(readme: str, badges: dict[str, Badge], row: str | None = None) -> str:
+    """Replace the linked images in the centred header. The hst-decomp badge lives further down."""
+    header = readme.partition("</div>")[0]
+    rows = list(re.finditer(r"^\[!\[[^\r\n]*(?:\r?\n\[!\[[^\r\n]*)*", header, re.MULTILINE))
+    if len(rows) != 1 or '<div align="center">' not in header[:rows[0].start()]:
+        raise BadgeError("README.md needs one badge row in the centred header")
+    shown_row = rows[0]
+    live = SHIELDS in shown_row[0] if row is None else row == "live"
+    newline = "\r\n" if "\r\n" in shown_row[0] else "\n"
+    replacement = badge_row(badges, live, newline)
+    if row is None:
+        for name, badge in badges.items():
+            source = f"{BADGE_DIR.as_posix()}/{name}.svg"
+            shown = list(re.finditer(rf"!\[[^\]]*\]\({re.escape(source)}\)", readme))
+            expected = 0 if live and name != "hst-decomp" else 1
+            if len(shown) != expected:
+                raise BadgeError(f"README.md shows {source} {len(shown)} times, expected {expected}")
+            if name == "hst-decomp":
+                readme = f"{readme[:shown[0].start()]}![{badge.title}]({source}){readme[shown[0].end():]}"
+    return readme[:shown_row.start()] + replacement + readme[shown_row.end():]
 
 
 def refresh_hst_record(path: Path, repository: str = HST_REPOSITORY) -> None:
@@ -233,6 +280,7 @@ def refresh_hst_record(path: Path, repository: str = HST_REPOSITORY) -> None:
 def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--row", choices=("live", "local"), help="switch the README header to Shields or local drawings")
     mode.add_argument("--check", action="store_true", help="exit 1 when a badge or its alt text is stale")
     mode.add_argument("--out-dir", type=Path, help="write only the badges, into this folder")
     mode.add_argument("--refresh-hst-decomp", action="store_true",
@@ -246,7 +294,7 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
         wanted = {folder / f"{name}.svg": draw(badge).encode("utf-8") for name, badge in badges.items()}
         if args.out_dir is None:
             readme = root / "README.md"
-            wanted[readme] = with_alt_texts(readme.read_text(encoding="utf-8"), badges).encode("utf-8")
+            wanted[readme] = updated_readme(readme.read_bytes().decode("utf-8"), badges, args.row).encode("utf-8")
     except (BadgeError, make_app_icon.ResourceError, KeyError, ValueError, OSError) as exc:
         print(f"gen_badges: {exc}", file=sys.stderr)
         return 1
