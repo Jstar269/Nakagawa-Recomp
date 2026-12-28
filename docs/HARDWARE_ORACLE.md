@@ -2047,6 +2047,23 @@ One console is one data point; see §11. Nothing here closes issue #70
     and too large gave identical playback.
   - After a replacement returns `0x80630008`, the previous track is at position 0 and the
     next decode gives 955 samples. The state of a SAS-bound ID on refusal is unmeasured.
+- **Maintainer report from PSP-3000 boot 461, `ge-signal-handlers`** (`PSP-GE-SIGNAL-002`, #2397). These
+  observations from 27 December come from the menu context: 38 display lists, 154 records and the done record, all
+  PASS. They do not change the formal campaign status below.
+  - 0x01 (suspend): the signal handler gets the SIGNAL's 16 bits, `signal_arg` and the address after its END. Nothing
+    after the END runs until it returns. 0x02 (continue) gives the same call, but the commands after the END have run
+    when the handler starts, and the GE waits at the next SIGNAL or FINISH until the handler is back.
+  - 0x03 (pause): the list runs on to its next FINISH and END and stops there. Only then comes the signal handler, with
+    the address after the FINISH's END. No finish callback comes, and the list's state is 4 until `sceGeContinue`.
+  - 0x08 (sync): no handler, and the next FINISH and END do not end the list. 0x00 and 0x04 stop at the SIGNAL for good.
+  - The finish callback's third argument is the address after the list's last END. A program compiled for SDK 2.00 gets
+    0 there, in both callbacks.
+  - In the handler of 0x01, for its own list: `sceGeListUpdateStallAddr` returns 0 and the list goes on to the new
+    address, `sceGeListEnQueue` puts a list behind this one, `sceGeListEnQueueHead` returns `0x800001FE`,
+    `sceGeListDeQueue` `0x80000021` and `sceGeContinue` `0x80000020`.
+  - While interrupts are suspended no handler runs. Both calls come after the resume, and none is lost.
+  - Not measured: `sceGeBreak`, `sceGeSetCallback` and `sceGeUnsetCallback` inside a handler, and `sceGeListSync` and
+    `sceGeDrawSync` with 0 there. The unaligned jumps were left out, because they stalled the console before.
 - **PSP-3000 run of `hle-unload-armed` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 459, case 246
   in `tests/fixtures/psp_oracle/probe_kernel_semantics.c` at `63ee5522b914`. Complete and acceptance-eligible: 7
   records and the done record, all PASS. The raw log stays private.

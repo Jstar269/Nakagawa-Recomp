@@ -2711,7 +2711,7 @@ unsigned sr_hle_test_ge_finish_reports(int reset) {
 }
 #endif
 
-/* PSP-GE-SIGNAL-HANDLERS-001: an unset SDK uses the modern callback ABI. */
+/* PSP-GE-SIGNAL-002: an unset SDK uses the modern callback ABI. */
 static int ge_old_sdk(void) {
     const uint32_t sdk = sr_sdkver_get(&g_sdk_version);
     return sdk != 0u && sdk <= 0x02000010u;
@@ -3031,7 +3031,7 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
     run->active = 0;
 }
 
-/* PSP-GE-SIGNAL-HANDLERS-001: signal_func(id, signal_arg, after_end).
+/* PSP-GE-SIGNAL-002: signal_func(id, signal_arg, after_end).
  * The PSP runs the handler in the GE interrupt, and a thread it readies runs only after the
  * interrupt: uofw f7b06231 (MIT, reference only, UNMEASURED) calls the signal function from the GE
  * interrupt (src/kd/ge/ge.c _sceGeListInterrupt, sceKernelCallSubIntrHandler), and its interrupt

@@ -10335,7 +10335,7 @@ static int ge_signal_fail(const char *name, uint32_t signal_pc, const char *why)
  * A JUMP or CALL to an address that is not word-aligned or not readable, a CALL with the
  * list's stack full and a RET with it empty return -1 with the fault recorded: the GE
  * driver reports each, and stops the game on an SDK 2.00 or later title, so the list stops
- * at the SIGNAL. PSP-GE-SIGNAL-HANDLERS-001: SUSPEND stops after this END,
+ * at the SIGNAL. PSP-GE-SIGNAL-002: SUSPEND stops after this END,
  * CONTINUE before the next SIGNAL, FINISH or END. PAUSE and SYNC act at the next
  * FINISH's END, even if this run ends at a stall first. */
 static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, uint32_t *next) {
@@ -10369,7 +10369,7 @@ static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, u
             if (!reported[behavior]) {
                 reported[behavior] = 1;
                 fprintf(stderr, "GE: SIGNAL %s at 0x%08" PRIx32 " with no signal callback runs on "
-                        "after its END (PSP-GE-SIGNAL-HANDLERS-001) [reported once]\n",
+                        "after its END (PSP-GE-SIGNAL-002) [reported once]\n",
                         handlers[behavior - 1u], signal_pc);
             }
             return 0;

@@ -608,7 +608,7 @@ static int ge_list_after_run(CpuState *s, GeListInfo *l, uint64_t order, uint32_
         return GE_RUN_AS_RETURNED;
     }
     if (run->dispatches) {
-        /* PSP-GE-SIGNAL-HANDLERS-001: the next SIGNAL or FINISH waits for this call. */
+        /* PSP-GE-SIGNAL-002: the next SIGNAL or FINISH waits for this call. */
         const GeSignalDispatch *d = &run->dispatch[0];
         l->current_pc = run->next;
         if (d->behaviour == 3u) {
@@ -930,7 +930,7 @@ static uint32_t h_GeListEnQueue(CpuState *s) {
     return list_id;
 }
 
-/* PSP-GE-SIGNAL-HANDLERS-001: a busy head refuses insertion. Ordering
+/* PSP-GE-SIGNAL-002: a busy head refuses insertion. Ordering
  * ahead of a paused list remains unmeasured. */
 static uint32_t h_GeListEnQueueHead(CpuState *s) {
     ge_lists_finish_stopped(s);
@@ -1372,7 +1372,7 @@ static uint32_t h_GeContinue(CpuState *s) {
         }
     }
     if (paused_slot == -1) {
-        /* PSP-GE-CONTROL-001: idle. PSP-GE-SIGNAL-HANDLERS-001: still busy. */
+        /* PSP-GE-CONTROL-001: idle. PSP-GE-SIGNAL-002: still busy. */
         return ge_queue_head() < 0 && !s_ge_timing_drawing ? 0u : GE_ERROR_NO_ACTIVE_LIST;
     }
 

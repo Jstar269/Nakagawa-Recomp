@@ -61686,7 +61686,7 @@ static void test_ge_signal_jump_call_ret(void) {
     expect(sr_hle_test_unmodelled_stops() == stops + 1u,
            "a SIGNAL RET with an empty stack stops the run by name");
 
-    /* PSP-GE-SIGNAL-HANDLERS-001: 0x00 and 0x04 hang. Keep the named stop. */
+    /* PSP-GE-SIGNAL-002: 0x00 and 0x04 hang. Keep the named stop. */
     const uint32_t hl = 0x08927800u, cb_with = 0x08927a00u, cb_none = 0x08927a10u;
     MEM_W32(cb_with, 0x08a00000u);              /* signal_func: never called, the run stops */
     MEM_W32(cb_with + 4u, 0u);
@@ -61726,7 +61726,7 @@ static void test_ge_signal_jump_call_ret(void) {
         }
     }
     expect(handler_stops_ok,
-           "PSP-GE-SIGNAL-HANDLERS-001: 0x00 and 0x04 stop at the SIGNAL until reset");
+           "PSP-GE-SIGNAL-002: 0x00 and 0x04 stop at the SIGNAL until reset");
 
     static const unsigned no_handler[] = {0x01u, 0x02u};
     int no_handler_runs_on = 1;
@@ -61752,14 +61752,14 @@ static void test_ge_signal_jump_call_ret(void) {
     }
     expect(no_handler_runs_on,
            "a SIGNAL 0x01 or 0x02 whose list has no signal callback (id -1, or a NULL signal "
-           "function) runs on after its END to the list's END (PSP-GE-SIGNAL-HANDLERS-001)");
+           "function) runs on after its END to the list's END (PSP-GE-SIGNAL-002)");
     (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, id_with, 0u, 0u, 0u);
     (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, id_none, 0u, 0u, 0u);
     sr_hle_test_set_compiled_sdk_version(0u);
     sr_hle_test_ge_lists_reset();
 }
 
-/* PSP-GE-SIGNAL-HANDLERS-001 (boot 461). Each cell starts with slot zero. */
+/* PSP-GE-SIGNAL-002 (boot 461). Each cell starts with slot zero. */
 #define GSH_QID 0x35000000u
 #define GSH_SIG_FN   0x08949000u
 #define GSH_FIN_FN   0x08949010u
@@ -61877,7 +61877,7 @@ static void test_ge_signal_handler_dispatch(void) {
     expect(s_gsh_cbid < 16u, "GE signal dispatch: the signal and finish callbacks register");
     char msg[256];
 
-    /* PSP-GE-SIGNAL-HANDLERS-001: suspend and continue, including SDK 2.00. */
+    /* PSP-GE-SIGNAL-002: suspend and continue, including SDK 2.00. */
     static const uint32_t sdks[] = {0x06060110u, 0u, 0x02000010u};
     for (size_t v = 0; v < sizeof sdks / sizeof sdks[0]; v++) {
         sr_hle_test_set_compiled_sdk_version(sdks[v]);
@@ -61943,7 +61943,7 @@ static void test_ge_signal_handler_dispatch(void) {
         }
     }
 
-    /* PSP-GE-SIGNAL-HANDLERS-001: pause at FINISH, or skip it for sync. */
+    /* PSP-GE-SIGNAL-002: pause at FINISH, or skip it for sync. */
     const uint32_t null_cb = gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB_NULL, 0u, 0u, 0u);
     const uint32_t args = GSH_CB_NULL + 16u;
     memset(SR_HOST(args), 0, 16u);
@@ -61962,7 +61962,7 @@ static void test_ge_signal_handler_dispatch(void) {
         const uint32_t q = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST + 16u, cb, args);
         expect(gsw_call(NID_SCE_GE_LIST_SYNC, q, 1u, 0u, 0u) == 3u && !s_gsh_sig_calls &&
                    gsw_call(NID_SCE_GE_CONTINUE, 0u, 0u, 0u, 0u) == 0x80000020u,
-               "PSP-GE-SIGNAL-HANDLERS-001: a stall before FINISH holds the list");
+               "PSP-GE-SIGNAL-002: a stall before FINISH holds the list");
         (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, q, 0u, 0u, 0u);
         if (!sync) {
             expect(gsw_call(NID_SCE_GE_LIST_SYNC, q, 1u, 0u, 0u) == 4u && !s_gsh_fin_calls &&
@@ -61971,14 +61971,14 @@ static void test_ge_signal_handler_dispatch(void) {
                        (!handler || (s_gsh_before == 4u && s_gsh_id[0] == 0x1234u &&
                         s_gsh_arg == GSH_SIG_ARG && s_gsh_a2 == (old ? 0u : GSH_LIST + 24u))) &&
                        gsw_call(NID_SCE_GE_CONTINUE, 0u, 0u, 0u, 0u) == 0u,
-                   "PSP-GE-SIGNAL-HANDLERS-001: only the signal handler sees the pause");
+                   "PSP-GE-SIGNAL-002: only the signal handler sees the pause");
         }
         expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == (handler && !sync) &&
                    gsw_call(NID_SCE_GE_LIST_SYNC, q, 1u, 0u, 0u) == 0u &&
                    gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd0000ccu &&
                    s_gsh_fin_calls == (unsigned)handler && (!handler || (s_gsh_fin_id == 0xabcdu &&
                    s_gsh_fin_pc == (old ? 0u : GSH_LIST + 36u))),
-               "PSP-GE-SIGNAL-HANDLERS-001: only the last FINISH completes pause or sync");
+               "PSP-GE-SIGNAL-002: only the last FINISH completes pause or sync");
     }
     (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, null_cb, 0u, 0u, 0u);
 
@@ -61990,7 +61990,7 @@ static void test_ge_signal_handler_dispatch(void) {
                gsw_call(NID_SCE_GE_LIST_SYNC, paused, 1u, 0u, 0u) == 0x80000100u && !s_gsh_fin_calls,
            "reset discards a SIGNAL pause without finishing it (runtime queue rule)");
 
-    /* PSP-GE-SIGNAL-HANDLERS-001: each CONTINUE waits at the next SIGNAL. */
+    /* PSP-GE-SIGNAL-002: each CONTINUE waits at the next SIGNAL. */
     sr_hle_test_set_compiled_sdk_version(0x06060110u);
     gsh_reset_counts();
     for (uint32_t i = 0; i < 20u; i++) {
@@ -62013,7 +62013,7 @@ static void test_ge_signal_handler_dispatch(void) {
                "twenty CONTINUE handlers run in order and finish comes last");
     }
 
-    /* PSP-GE-SIGNAL-HANDLERS-001: list calls in SUSPEND and Continue in PAUSE. */
+    /* PSP-GE-SIGNAL-002: list calls in SUSPEND and Continue in PAUSE. */
     static const char *const apis[] = {
         "", "sceGeListEnQueue", "sceGeListEnQueueHead", "sceGeListUpdateStallAddr", "sceGeListSync",
         "sceGeDrawSync", "sceGeBreak", "sceGeContinue", "sceGeListDeQueue", "sceGeSetCallback",
@@ -62039,9 +62039,9 @@ static void test_ge_signal_handler_dispatch(void) {
                        gsw_call(NID_SCE_GE_LIST_SYNC, q, 1u, 0u, 0u) == 3u &&
                        gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd0000bbu &&
                        gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, q, 0u, 0u, 0u) == 0u,
-                   "PSP-GE-SIGNAL-HANDLERS-001: the new stall takes effect after return");
+                   "PSP-GE-SIGNAL-002: the new stall takes effect after return");
         if (pause || (mode <= 8 && mode != 6)) {
-            snprintf(msg, sizeof msg, "PSP-GE-SIGNAL-HANDLERS-001: %s in %s", apis[s_gsh_mode],
+            snprintf(msg, sizeof msg, "PSP-GE-SIGNAL-002: %s in %s", apis[s_gsh_mode],
                      pause ? "pause" : "suspend");
             expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
                        s_gsh_result == (pause ? 0u : answers[mode]) && s_gsh_after == 2u &&
@@ -62070,7 +62070,7 @@ static void test_ge_signal_handler_dispatch(void) {
                "a CONTINUE handler's new stall address moves on a list that stands at the old one");
     }
 
-    /* PSP-GE-SIGNAL-HANDLERS-001: both calls wait for resume. */
+    /* PSP-GE-SIGNAL-002: both calls wait for resume. */
     gsh_reset_counts();
     gsh_write_list(GSH_LIST, 1u);
     {
@@ -62082,7 +62082,7 @@ static void test_ge_signal_handler_dispatch(void) {
         expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
                    s_gsh_fin_calls == 1u && s_gsh_fin_seq > s_gsh_last_sig_seq &&
                    s_gsh_a2 == GSH_LIST + 12u && s_gsh_fin_pc == GSH_LIST + 24u,
-               "PSP-GE-SIGNAL-HANDLERS-001: resume delivers signal before finish");
+               "PSP-GE-SIGNAL-002: resume delivers signal before finish");
     }
     gsh_reset_counts();
     gsh_write_list(GSH_LIST, 2u);
@@ -62110,7 +62110,7 @@ static void test_ge_signal_handler_dispatch(void) {
         (void)gsw_call(NID_SCE_KERNEL_CPU_RESUME_INTR, flags, 0u, 0u, 0u);
         expect(s_gsh_sig_calls == 1u && s_gsh_last_sig_seq == 1u && s_gsh_fin_calls == 2u &&
                    s_gsh_first_pc == GSH_LIST2 + 8u && s_gsh_fin_pc == GSH_LIST + 24u,
-               "PSP-GE-SIGNAL-HANDLERS-001: the signal precedes waiting finishes");
+               "PSP-GE-SIGNAL-002: the signal precedes waiting finishes");
     }
     gsh_reset_counts();
     MEM_W32(GSH_LIST, 0x0f000000u);             /* FINISH, END: the finish callback enqueues LIST2 */
@@ -62853,7 +62853,7 @@ static void test_kernel_import_sweep_ge_head(void) {
     uint32_t head_stops = sr_hle_test_unmodelled_stops();
     expect(sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE_HEAD) == 0x800001feu &&
                sr_hle_test_unmodelled_stops() == head_stops,
-           "PSP-GE-SIGNAL-HANDLERS-001: EnQueueHead refuses a head that is not paused");
+           "PSP-GE-SIGNAL-002: EnQueueHead refuses a head that is not paused");
 
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = stalled_id;
@@ -64010,7 +64010,7 @@ static void test_ge_finish_callback_waits_for_interrupts(void) {
                s_gm.ids[1] == ge_tim_finish_id(ge_chain_list(1)),
            "GE finish masked: the resume runs both waiting callbacks, in completion order");
     expect(s_gm.after_end[0] == ge_chain_list(0) + 8u && s_gm.after_end[1] == ge_chain_list(1) + 8u,
-           "PSP-GE-SIGNAL-HANDLERS-001: each waiting finish keeps its own END address");
+           "PSP-GE-SIGNAL-002: each waiting finish keeps its own END address");
     expect(s_gm.masked_callbacks == 0u,
            "GE finish masked: they run with interrupts enabled");
     expect(s_gm.enqueues == 2u, "GE finish masked: the callbacks find the queue already consumed");
