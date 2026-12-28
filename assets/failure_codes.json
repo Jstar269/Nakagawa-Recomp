@@ -855,6 +855,12 @@
         "player"
       ]
     },
+    "PACKAGE_CHEAT_REFUSED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_CODE_CAPTURE_INVALID": {
       "stage": "package",
       "in": [

@@ -387,9 +387,9 @@ static void dmac_copy_through_bounce(uint32_t dst, uint32_t src, uint32_t n) {
     if (g_sr_heap_watch) sr_heap_note_bulk_write(dst, n, 0u);
 }
 
-/* The source is brought up to date here, at the copy, not only at validation: a blocking
- * call can wait for the channel first, and a guest thread that runs in that wait can render
- * into a VRAM source (the bounce path's sr_guest_copy_in does the same per piece). */
+/* Read back only the bytes we copy. A busy Try can skip the body, and a blocking
+ * call can wait while another thread renders into the source. The bounce path
+ * does the same per piece in sr_guest_copy_in. */
 static void dmac_copy(uint32_t dst, uint32_t src, uint32_t n) {
     if (n == 0u) return;
     if (dmac_src_crosses_vram_mirror(dst, src, n)) {
@@ -425,7 +425,7 @@ static uint32_t dmac_transfer(CpuState *s, int try_only) {
     }
     const uint32_t effective = n;
     if (!(dmac_src_crosses_vram_mirror(dst, src, effective) ||
-          sr_guest_span_readable_current(src, effective)) ||
+          sr_guest_span_readable(src, effective)) ||
         !sr_guest_span_writable(dst, effective)) {
         if (!sr_guest_span_writable(dst, effective)) sr_oor(dst, 0u, 1);
         if (!sr_guest_span_readable(src, effective)) sr_oor(src, 0u, 0);

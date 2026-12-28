@@ -441,19 +441,21 @@ unsigned s_dlg_work_started, s_dlg_work_done;
  * by the Update that takes the answer, before the operation runs: a chosen SAVE can hand the
  * CPU to a stronger thread (savedata_preempt_point), and that thread's Update must find a
  * dialog whose work is in flight, not a list to poll again. Written under dialog_lock. */
-static unsigned s_dlg_list_waiting;
+static unsigned s_dlg_list_waiting;     /* mode of the open list, or zero */
 static SaveListEntry s_dlg_list_rows[SAVELIST_ROWS_MAX];
 
-/* Open the in-window list for a LISTLOAD, LISTSAVE or LISTDELETE dialog. Returns
- * SAVEDATA_LIST_OPEN when a person can now choose a row; SAVEDATA_LIST_NONE when the operation
- * should run as it always has (no person, no list, no row: sr_savedata_list_rows); and
- * SAVEDATA_LIST_UNSEEN when a person is there but the host cannot show them the list (the window
- * or device draws no dialogs, or drawing failed): nobody chose a row, so the dialog is cancelled
- * and nothing is loaded, saved or deleted on the row the cursor starts on. */
+/* Open the in-window list for a LISTLOAD, LISTSAVE, LISTDELETE or LISTALLDELETE dialog. Returns
+ * SAVEDATA_LIST_OPEN, with the dialog's mode in *shown, when a person can now choose a row;
+ * SAVEDATA_LIST_NONE when the operation should run as it always has (no person, no list, no row:
+ * sr_savedata_list_rows); and SAVEDATA_LIST_UNSEEN when a person is there but the host cannot show
+ * them the list (the window or device draws no dialogs, or drawing failed): nobody chose a row, so
+ * the dialog is cancelled and nothing is loaded, saved or deleted on the row the cursor starts on.
+ * *shown is zero unless a list opened. */
 enum { SAVEDATA_LIST_NONE = 0, SAVEDATA_LIST_OPEN, SAVEDATA_LIST_UNSEEN };
-static int savedata_list_open(uint32_t param, uint32_t size) {
+static int savedata_list_open(uint32_t param, uint32_t size, unsigned *shown) {
     uint32_t mode = 0;
     int focus = 0;
+    *shown = 0u;
     if (!dialog_ui_host()) {
         if (!s_dialog_draw_failed) return SAVEDATA_LIST_NONE;
         return sr_savedata_list_rows(param, size, &mode, s_dlg_list_rows, SAVELIST_ROWS_MAX, &focus) > 0
@@ -464,8 +466,10 @@ static int savedata_list_open(uint32_t param, uint32_t size) {
     if (count <= 0) return sr_replay_dialog_opened(0);
     const SaveListMode list_mode = mode == 4u ? SAVELIST_MODE_LOAD
                                  : mode == 5u ? SAVELIST_MODE_SAVE : SAVELIST_MODE_DELETE;
-    return sr_replay_dialog_opened(sr_replay_dialog_served() ||
-                                   sr_savelist_overlay_open_request(list_mode, s_dlg_list_rows, count, focus));
+    const int opened = sr_replay_dialog_opened(
+        sr_replay_dialog_served() || sr_savelist_overlay_open_request(list_mode, s_dlg_list_rows, count, focus));
+    if (opened) *shown = mode;
+    return opened;
 }
 static uint32_t h_SavedataInitStart(CpuState *s) {
     /* The block's first word is its size: the 0x5c8, 0x5dc and 0x600-byte versions are
@@ -580,10 +584,10 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
         const int answer = dialog_poll(name, (int)sizeof(name), dialog_list_poll_live);
         if (answer == SR_DIALOG_PENDING) return 0;      /* still choosing */
         dialog_lock();
-        const int taken = generation == s_dlg_generation && s_dlg_list_waiting;
-        if (taken) s_dlg_list_waiting = 0;
+        const unsigned mode = generation == s_dlg_generation ? s_dlg_list_waiting : 0u;
+        if (mode) s_dlg_list_waiting = 0;
         dialog_unlock();
-        if (!taken) return 0;
+        if (!mode) return 0;
         /* The row the person chose, with any overwrite or delete confirmed on the list, carried
          * out from the list as it was opened (savedata.c). An already-open list that went away
          * without an answer (for example, abandoned after a dialog draw failure, #3507) finishes
@@ -594,10 +598,15 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
         const bool writes = answer == 1 && savedata_claims_name(param, game_name);
         const uint32_t result = sr_savedata_execute_list_choice(param, size, answer == 1 ? name : NULL);
         if (writes && result == 0u) sr_saves_claims_game_name(game_name);
+        /* Mode 7 returns to a fresh list after each confirmed delete. Circle cancels and
+         * deleting the last save finishes the operation. PSP results are UNMEASURED. */
+        unsigned reopened = 0u;
+        if (mode == 7u && result == 0u) (void)savedata_list_open(param, size, &reopened);
         dialog_lock();
         if (generation == s_dlg_generation) {
             s_dlg_result = result;
-            s_dlg_work_done = 1;
+            s_dlg_list_waiting = reopened;
+            s_dlg_work_done = !reopened;
         }
         dialog_unlock();
         return 0;
@@ -605,10 +614,11 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
     if (param) {
         /* A list-mode dialog with a person at the window: the list opens and the operation
          * waits for their choice. Any other dialog runs its operation now. */
-        const int list = savedata_list_open(param, size);
+        unsigned mode = 0u;
+        const int list = savedata_list_open(param, size, &mode);
         if (list == SAVEDATA_LIST_OPEN) {
             dialog_lock();
-            if (generation == s_dlg_generation) s_dlg_list_waiting = 1;
+            if (generation == s_dlg_generation) s_dlg_list_waiting = mode;
             dialog_unlock();
             return 0;
         }

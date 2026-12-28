@@ -1020,6 +1020,7 @@ have_image:;
         use_sched = 1;
     }
 
+    if (!sr_cheats_patch_ready()) return 2;
     if (gui_headless_acceptance_requested() &&
         (!gui_requested || !gui_headless_acceptance_ready())) {
         sr_driver_boot_event("BOOT_EVENT phase=headless_acceptance status=FAIL reason=window_presenter_unavailable");

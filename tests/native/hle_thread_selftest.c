@@ -17609,6 +17609,381 @@ static int adh_audit_members_are(int32_t mid, const uint8_t (*want)[6], int n) {
     return 1;
 }
 
+/* #3681 stage 3. PSPSDK pspnet_adhoc.h and pspnet_adhocmatching.h give the calls.
+ * The timers and queue limits come from the online HLE in hle_network.c. The workload
+ * and intervals come from #3681 section 4. One tick is 1/30 s on the fixture clock.
+ *
+ * There is one HLE lobby per process. Give each player its own pair of guest ports
+ * and map them to common ports on separate loopnet consoles. All players then use
+ * real PDP sockets, Matching threads and callbacks on the same guest clock. */
+enum { TIM_STATE = 0x3100, TIM_MATCH = TIM_STATE + 4, TIM_TICKS = 42 * 30 };
+typedef struct {
+    int delay, jitter, nth, loss, reorder, period, state_only;
+} TimFault;
+typedef struct {
+    NkAdhocTransport *net;
+    int handle;
+    uint32_t seed;
+    int sent, next;
+    uint64_t ping, previous;
+} TimSocket;
+typedef struct {
+    int due, h;
+    uint8_t mac[6], data[32];
+    uint32_t len;
+    uint16_t port;
+} TimPacket;
+typedef struct {
+    int pdp, mid, established, timeout;
+    int last[4], latest[4], states[4], echoes[4];
+} TimPlayer;
+static struct {
+    TimFault fault;
+    int count, tick, age, gone, drops, done;
+    uint8_t mac[4][6];
+    TimPlayer player[4];
+    TimSocket sock[8];
+    TimPacket pending[4096]; /* in flight at the end of a run does not mean lost */
+    int queued;
+    int order[8], rtt[8];
+} s_tim;
+
+static int tim_open(NkAdhocTransport *t, uint16_t port) {
+    (void)t;
+    const int h = port - TIM_STATE;
+    if (h < 0 || h >= 8) return NK_NET_BAD_ARG;
+    TimSocket *s = &s_tim.sock[h];
+    s->net = nk_loopnet_console(s_adh_p2_net, h % 4);
+    s->handle = s->net->ops->pdp_open(s->net, h < 4 ? TIM_STATE : TIM_MATCH);
+    s->seed = 1u + (unsigned)h;
+    return s->handle < 0 ? s->handle : h;
+}
+
+static void tim_deliver(void) {
+    int keep = 0;
+    for (int k = 0; k < s_tim.queued; k++) {
+        TimPacket *p = &s_tim.pending[k];
+        if (p->due > s_tim.tick) {
+            s_tim.pending[keep++] = *p;
+            continue;
+        }
+        TimSocket *s = &s_tim.sock[p->h];
+        expect(s->net->ops->pdp_send(s->net, s->handle, p->mac, p->port, p->data, p->len) == NK_NET_OK,
+               "timing: deliver queued packet");
+    }
+    s_tim.queued = keep;
+}
+
+static int tim_send(NkAdhocTransport *t, int h, const uint8_t mac[6], uint16_t port,
+                    const void *data, uint32_t len) {
+    (void)t;
+    TimSocket *s = &s_tim.sock[h];
+    if (port == TIM_MATCH + h % 4) port = TIM_MATCH; /* HELLO and sibling PING */
+    const TimFault f = s_tim.fault;
+    const int now = s_tim.tick;
+    int due = now;
+    /* Player 1 sends a state every period ticks and a ping every 10 times
+     * period seconds. Echoes go out on its read turns. */
+    if (f.period && !f.state_only && h == 5 && len == 1 && !*(const uint8_t *)data) {
+        if (due < s->next) due = s->next;
+        s->next = due + 300 * f.period;
+    }
+    if (now) {
+        if (f.period && h == 1 && len == 8 && !((const uint8_t *)data)[4]) {
+            if (now < s->next) return NK_NET_AGAIN;
+            s->next = now + f.period;
+        }
+        s->sent++;
+        s->seed = s->seed * 1664525u + 1013904223u;
+        int draw = (int)(s->seed >> 16);
+        if ((f.nth && s->sent % f.nth == 0) || draw % 100 < f.loss) return NK_NET_OK;
+        due += f.delay + draw % (f.jitter + 1);
+        if (f.reorder && s->sent % 2) due += 2;
+    }
+    if (due == now) return s->net->ops->pdp_send(s->net, s->handle, mac, port, data, len);
+    if ((size_t)s_tim.queued == sizeof(s_tim.pending) / sizeof(TimPacket) || len > sizeof(s_tim.pending[0].data)) {
+        expect(0, "timing: injector overflow");
+        return NK_NET_NO_SLOT;
+    }
+    TimPacket *p = &s_tim.pending[s_tim.queued++];
+    *p = (TimPacket){.due = due, .h = h, .port = port, .len = len};
+    memcpy(p->mac, mac, 6);
+    memcpy(p->data, data, len);
+    return NK_NET_OK;
+}
+
+static int tim_recv(NkAdhocTransport *t, int h, uint8_t mac[6], uint16_t *port,
+                    void *buf, uint32_t cap, uint32_t *len) {
+    (void)t;
+    TimSocket *s = &s_tim.sock[h];
+    int rc = s->net->ops->pdp_recv(s->net, s->handle, mac, port, buf, cap, len);
+    if (rc == NK_NET_OK && h >= 4 && *len == 1 && !*(uint8_t *)buf) {
+        s->previous = s->ping;
+        s->ping = sched_vtime_us();
+    }
+    return rc;
+}
+
+static uint32_t tim_peek(NkAdhocTransport *t, int h) {
+    (void)t;
+    TimSocket *s = &s_tim.sock[h];
+    return s->net->ops->pdp_peek(s->net, s->handle);
+}
+
+static int tim_close(NkAdhocTransport *t, int h) {
+    (void)t;
+    TimSocket *s = &s_tim.sock[h];
+    return s->net->ops->pdp_close(s->net, s->handle);
+}
+
+static int tim_login(NkAdhocTransport *t, const uint8_t mac[6], const char *nick, const char *product) {
+    /* Keep every wire address distinct from the HLE's local delivery address. */
+    for (int i = 0; i < s_tim.count; i++) {
+        s_tim.mac[i][0] = 2;
+        s_tim.mac[i][1] = mac[1] ^ 1u;
+        s_tim.mac[i][5] = (uint8_t)i;
+        NkAdhocTransport *net = nk_loopnet_console(s_adh_p2_net, i);
+        int rc = net->ops->login(net, s_tim.mac[i], nick, product);
+        if (rc != NK_NET_OK) return rc;
+        if (i && (rc = net->ops->connect(net, (const uint8_t *)"NKTIMING")) != NK_NET_OK) return rc;
+    }
+    (void)t;
+    return NK_NET_OK;
+}
+
+static void tim_callback(CpuState *cpu) {
+    int i = (int)cpu->r[4] - 1;
+    expect(i >= 0 && i < s_tim.count, "timing: known Matching context");
+    if (i < 0 || i >= s_tim.count) return;
+    TimPlayer *p = &s_tim.player[i];
+    switch (cpu->r[5]) {
+    case 1: /* HELLO */
+    case 2: /* REQUEST */
+        if (s_tim.tick) break; /* no rematch */
+        expect(adh_call5(0x5e3d4b79u, cpu->r[4], cpu->r[6], 0, 0, 0) == 0, "timing: SelectTarget");
+        break;
+    case 6: break; /* ACCEPT */
+    case 7: p->established++; break;
+    case 8: {
+        /* matching_thread_body pumps into the socket, checks expiry, then reads it.
+         * A ping queued on the deadline can still be waiting in that socket. */
+        TimSocket *s = &s_tim.sock[4 + i];
+        uint64_t silence = sched_vtime_us() - s->ping;
+        if (!silence) silence = sched_vtime_us() - s->previous;
+        expect(silence >= 30500000u && silence < 30505000u, "timing: 30.5 s Matching timeout");
+        p->timeout = s_tim.tick;
+        break;
+    }
+    default: expect(0, "timing: unexpected Matching event");
+    }
+    cpu->r[2] = 0;
+}
+
+static uint32_t tim_write(int i, int j, uint32_t seq, uint32_t echo) {
+    for (unsigned b = 0; b < 6; b++) MEM_W8(ADH_P2_PEER_MAC + b, s_tim.mac[j][b]);
+    MEM_W32(ADH_P2_BUF, seq);
+    MEM_W32(ADH_P2_BUF + 4, echo);
+    return adh_call_full(0xabed3790u /* PdpSend */, 0, s_tim.player[i].pdp, ADH_P2_PEER_MAC,
+                         TIM_STATE, ADH_P2_BUF, 8, 0, 1, 0);
+}
+
+static void tim_read(int i) {
+    TimPlayer *p = &s_tim.player[i];
+    for (;;) {
+        MEM_W32(ADH_P2_LEN, 8);
+        uint32_t rc = adh_call_full(0xdfe53e03u /* PdpRecv */, 0, p->pdp, ADH_P2_PEER_MAC, ADH_P2_PORT,
+                                    ADH_P2_BUF, ADH_P2_LEN, 0, 1, 0);
+        if (rc == 0x80410709u) break; /* WOULD_BLOCK */
+        int j = MEM_R8(ADH_P2_PEER_MAC + 5);
+        int seq = (int)MEM_R32(ADH_P2_BUF);
+        if (rc || MEM_R32(ADH_P2_LEN) != 8 || MEM_R16(ADH_P2_PORT) != TIM_STATE ||
+            j >= s_tim.count || j == i || seq < 1 || seq > s_tim.tick) {
+            expect(0, "timing: invalid PdpRecv result");
+            break;
+        }
+        if (MEM_R32(ADH_P2_BUF + 4)) {
+            p->echoes[j]++;
+            if (!i && j == 1 && seq <= 8) s_tim.rtt[seq - 1] = s_tim.tick - seq;
+        } else {
+            if (!i && j == 1 && p->states[j] < 8) s_tim.order[p->states[j]] = seq;
+            if (!i && s_tim.fault.nth == 3)
+                expect(seq == 2 * p->states[j] + 1, "timing: exact periodic gaps");
+            p->states[j]++;
+            p->last[j] = s_tim.tick;
+            if (seq > p->latest[j]) p->latest[j] = seq;
+            expect(tim_write(i, j, seq, 1) == 0, "timing: echo");
+        }
+    }
+}
+
+static void tim_main(CpuState *cpu) {
+    extern int sr_hle_test_adhoc_pdp_counts(int, uint32_t *, uint32_t *, uint32_t *);
+    expect(adh_startup() && adh(ADH_NID_CONNECT, adh_name(0, "NKTIMING"), 0, 0) == 0,
+           "timing: join the group");
+    adh_delay_until(cpu, sched_vtime_us() + 1000000u);
+    expect(adh_state() == 1 && s_adh_events == 1 && adh(0x0c622081u, ADH_P2_SELF_MAC, 0, 0) == 0 &&
+           adh(0xe1d621d7u, 0, 0, 0) == 0 && adh(0x2a2a1e07u, 0x20000, 0, 0) == 0,
+           "timing: AdhocInit and MatchingInit");
+    sr_test_register_guest_fn(ADH_P2_MATCH_CB, tim_callback);
+    for (int i = 0; i < s_tim.count; i++) {
+        TimPlayer *p = &s_tim.player[i];
+        p->pdp = (int)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, TIM_STATE + i, 64);
+        uint32_t saved = MEM_R32(cpu->r[29]);
+        MEM_W32(cpu->r[29], ADH_P2_MATCH_CB);
+        p->mid = (int)adh_call_full(0xca5eda6fu /* MatchingCreate */, cpu->r[29], i ? 2 : 1, s_tim.count,
+                                    TIM_MATCH + i, 4096, 5000000, 10000000, 3, 50000);
+        MEM_W32(cpu->r[29], saved);
+        expect(p->pdp > 0 && p->mid == i + 1 &&
+               adh_call_full(0x93ef3843u /* MatchingStart */, cpu->r[29], p->mid, 0x30, 8192, 0x30, 8192, 0, 0, 0) == 0,
+               "timing: PdpCreate and MatchingCreate/Start");
+    }
+    /* Start after one clean keepalive. Tick zero is the shared initial state. */
+    adh_delay_until(cpu, sched_vtime_us() + 10100000u);
+    for (int i = 0; i < s_tim.count; i++)
+        expect(s_tim.sock[i + 4].ping && s_tim.player[i].established == (i ? 1 : s_tim.count - 1),
+               "timing: established and heard a ping");
+    uint64_t start = sched_vtime_us();
+    for (int tick = 1; tick <= TIM_TICKS; tick++) {
+        s_tim.tick = tick;
+        adh_delay_until(cpu, start + tick * 1000000ull / 30);
+        tim_deliver();
+        int limited = s_tim.fault.period && (tick - 1) % s_tim.fault.period;
+        for (int i = 0; i < s_tim.count; i++)
+            for (int j = 0; j < s_tim.count; j++)
+                if (i != j) {
+                    uint32_t rc = tim_write(i, j, tick, 0);
+                    expect(rc == (i == 1 && limited ? 0x80410709u : 0u), "timing: send rate");
+                }
+        /* Drain once for states and once for same-tick echoes. */
+        for (int pass = 0; pass < 2; pass++)
+            for (int i = 0; i < s_tim.count; i++)
+                if (i != 1 || !limited) tim_read(i);
+        for (int i = 0; i < s_tim.count; i++)
+            for (int j = 0; j < s_tim.count; j++) {
+                if (i != j && tick - s_tim.player[i].last[j] >= 300) s_tim.gone = 1;
+                int age = tick - s_tim.player[i].latest[j];
+                if (i != j && age > s_tim.age) s_tim.age = age;
+            }
+    }
+    for (int i = 0; i < s_tim.count; i++) {
+        TimPlayer *p = &s_tim.player[i];
+        uint32_t arrived = 0, full = 0, slots = 0;
+        NkAdhocTransport *net = s_tim.sock[i].net;
+        expect(net && !net->ops->pdp_dropped(net), "timing: no loss in loopnet");
+        int read = 0;
+        for (int j = 0; j < s_tim.count; j++) read += p->states[j] + p->echoes[j];
+        expect(sr_hle_test_adhoc_pdp_counts(p->pdp, &arrived, &full, &slots) && !slots &&
+               arrived >= full + (unsigned)read, "timing: PDP counters");
+        s_tim.drops += full + slots;
+        MEM_W32(ADH_P2_LEN, 0);
+        expect(adh(0xc58bcd9eu, p->mid, ADH_P2_LEN, 0) == 0 &&
+               MEM_R32(ADH_P2_LEN) == 12u * (s_tim.count - !!p->timeout), "timing: GetMembers");
+    }
+    expect(adh_audit_peer_list_is(s_tim.mac + 1, s_tim.count - 1), "timing: lobby still lists peers");
+    s_tim.tick = 0;
+    expect(adh(0x7945ecdau, 0, 0, 0) == 0 && adh(0xa62c6f57u, 0, 0, 0) == 0 &&
+           adh(ADH_NID_TERM, 0, 0, 0) == 0 && adh(ADH_NID_NET_TERM, 0, 0, 0) == 0, "timing: term");
+    s_tim.done = 1;
+}
+
+static void tim_run(int count, TimFault fault) {
+    extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *);
+    NkAdhocTransportOps ops = s_adh_shim_ops;
+    ops.login = tim_login;
+    ops.pdp_open = tim_open;
+    ops.pdp_send = tim_send;
+    ops.pdp_recv = tim_recv;
+    ops.pdp_peek = tim_peek;
+    ops.pdp_close = tim_close;
+    memset(&s_tim, 0, sizeof(s_tim));
+    for (int i = 0; i < 8; i++) s_tim.rtt[i] = -1;
+    s_tim.count = count;
+    s_tim.fault = fault;
+    s_adh_p2_net = nk_loopnet_create();
+    expect(s_adh_p2_net != NULL, "timing: loopnet");
+    if (!s_adh_p2_net) return;
+    AdhAuditShim shim = {0};
+    shim.base.ops = &ops;
+    shim.inner = nk_loopnet_console(s_adh_p2_net, 0);
+    uint32_t end = adh_fixture_begin();
+    sr_hle_test_set_adhoc_transport(&shim.base);
+    adh_run(ADH_P2_MAIN, tim_main);
+    expect(s_tim.done, "timing: completed");
+    hle_net_reset();
+    sr_hle_test_set_adhoc_transport(NULL);
+    adh_fixture_end(end);
+    nk_loopnet_destroy(s_adh_p2_net);
+    s_adh_p2_net = NULL;
+}
+
+static void test_adhoc_timing(void) {
+    /* First setting to cross each limit in ONLINE_FEATURES.md. Zero means none. */
+    static const struct {
+        const char *name;
+        int steps[16], want[7];
+    } sweep[] = {
+        {"Delay (ticks)", {1, 2, 3, 4, 10, 11, 30, 31, 299, 300, 613, 614, 615}, {614, 300, 0, 2, 4, 11, 31}},
+        {"Jitter (ticks)", {1, 2, 3, 4, 5, 6, 7, 10, 15, 30, 60, 120, 300, 600, 1200}, {1200, 0, 7, 2, 4, 15, 120}},
+        {"Loss (%)", {1, 5, 10, 20, 30, 50, 75, 90, 99, 100}, {30, 99, 0, 1, 20, 75, 90}},
+        {"Slowdown", {1, 2, 3, 4, 5, 7, 8, 9, 10, 19, 20, 30, 300, 301}, {4, 301, 8, 3, 5, 10, 20}},
+    };
+    int result[4][7] = {0};
+    for (int k = 0; k < 4; k++) {
+        int *first = result[k];
+        for (int j = 0; sweep[k].steps[j]; j++) {
+            int n = sweep[k].steps[j];
+            tim_run(2, (TimFault){.delay = k == 0 ? n : 0, .jitter = k == 1 ? n : 0,
+                                  .loss = k == 2 ? n : 0, .period = k == 3 ? n : 0});
+            TimPlayer *a = &s_tim.player[0], *b = &s_tim.player[1];
+            int hit[] = {a->timeout || b->timeout, s_tim.gone, s_tim.drops,
+                         s_tim.age > 1, s_tim.age > 3, s_tim.age > 10, s_tim.age > 30};
+            for (int m = 0; m < 7; m++)
+                if (hit[m] && !first[m]) first[m] = n;
+            if (k == 0)
+                expect(s_tim.rtt[0] == 2 * n && s_tim.age == n && a->states[1] == TIM_TICKS - n &&
+                       a->echoes[1] == TIM_TICKS - 2 * n, "timing: fixed delay and RTT");
+            if (k == 1 && n == 2)
+                expect(!memcmp(s_tim.rtt, (int[]){3, 4, 3, 4, 1, 2, 4, 0}, sizeof(s_tim.rtt)),
+                       "timing: seeded jitter RTTs");
+            if (k == 2 && n == 30)
+                expect(a->states[1] == 895 &&
+                       !memcmp(s_tim.order, (int[]){2, 4, 5, 7, 8, 9, 13, 14}, sizeof(s_tim.order)),
+                       "timing: seeded loss gaps");
+            if (k == 3 && n == 8)
+                expect(s_tim.drops == (TIM_TICKS - 1) / 8, "timing: one excess packet per slow read");
+            if (k == 3)
+                expect(a->states[1] == 1 + (TIM_TICKS - 1) / n && !!a->timeout == (n >= 4) &&
+                       !b->timeout, "timing: only the fast side expires the slow peer");
+        }
+        expect(!memcmp(first, sweep[k].want, sizeof(result[k])), sweep[k].name);
+    }
+    tim_run(2, (TimFault){.period = 4, .state_only = 1});
+    expect(!s_tim.player[0].timeout && !s_tim.player[1].timeout, "timing: normal heartbeats keep both peers");
+    tim_run(2, (TimFault){.nth = 3});
+    expect(s_tim.player[0].states[1] == TIM_TICKS / 2 &&
+           !memcmp(s_tim.order, (int[]){1, 3, 5, 7, 9, 11, 13, 15}, sizeof(s_tim.order)),
+           "timing: every third datagram including echoes");
+    tim_run(2, (TimFault){.reorder = 1});
+    expect(s_tim.player[0].states[1] == TIM_TICKS &&
+           !memcmp(s_tim.order, (int[]){2, 1, 3, 5, 4, 6, 8, 7}, sizeof(s_tim.order)),
+           "timing: reordering without loss");
+    tim_run(4, (TimFault){0});
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            if (i != j) expect(s_tim.player[i].states[j] == TIM_TICKS &&
+                               s_tim.player[i].echoes[j] == TIM_TICKS, "timing: four-way exchange");
+
+    fprintf(stderr, "| Setting | Matching | Gone | Buffer | >1 | >3 | >10 | >30 |\n");
+    for (int k = 0; k < 4; k++) {
+        fprintf(stderr, "| %s |", sweep[k].name);
+        for (int m = 0; m < 7; m++) {
+            if (result[k][m]) fprintf(stderr, " %d |", result[k][m]);
+            else fprintf(stderr, " - |");
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
 static int s_adh_audit_done;
 
 static void adh_audit_main_fn(CpuState *cpu) {
@@ -29299,12 +29674,9 @@ static void test_savedata_kept_copies_stay(void) {
     sdt_root_end(root, old);
 }
 
-/* #5869: savedata mode 7 (LISTALLDELETE) opens the PSP's own screen for deleting saves, which is not
- * there yet. The call is taken, shows and deletes nothing, and finishes CANCELLED (result 1, as the
- * other list modes; UNMEASURED), with or without a person at the window. saveName names a save, so a
- * mode 7 treated as a delete would remove it.
- * MUTANT: leave mode 7 to savedata_dispatch's refusal -- the result is 0x80110300. */
-static void test_savedata_delete_screen_cancels(void) {
+/* #5869: PSPSDK psputility_savedata.h names mode 7. The screen and its results are
+ * project choices, UNMEASURED on PSP. Even a supplied saveName never authorizes a delete. */
+static void test_savedata_delete_screen(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_savedata_delete_screen";
     static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
     char *old = sdt_root_begin(root);
@@ -29317,16 +29689,72 @@ static void test_savedata_delete_screen_cancels(void) {
                sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
                sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000) && sd_ui_stick_intact(root),
            "three dated list saves can be planted");
-    for (int person = 0; person < 2; person++) {
-        s_test_dialog_host = person;
-        sdt_list(7u /* LISTALLDELETE */, 1u, "SLOT1", listed);
-        expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && !sr_msgdialog_overlay_active(),
-               "the screen for deleting saves (mode 7) is taken and shows nothing");
-        (void)sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT);
-        expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
-               "it finishes CANCELLED, as when a player leaves it, and no save is deleted");
-        sr_hle_test_osk_slot_reset();
-    }
+    const SaveListOverlay *view = sr_savelist_overlay_view();
+    char path[600], text[64];
+    /* NKOTHR is as long as NKLIST: taken for this game's, its save would be a second SLOT1 row. */
+    expect(sdt_plant(root, "OTHERSLOT1", "DATA.BIN", "OTHER") &&
+               sdt_plant(root, "NKOTHRSLOT1", "DATA.BIN", "NKOTHR"), "two other games have a save too");
+    /* 21 characters, one more than a saveName holds: cut short, the row could name another save. */
+    expect(sdt_plant(root, "NKLIST" "SLOT1LONGERTHANAPSPS1", "DATA.BIN", "LONG"),
+           "a save whose name does not fit can be planted");
+    s_test_dialog_host = 0;
+    sdt_list(7u /* LISTALLDELETE */, 1u, "SLOT1", listed);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && !sr_msgdialog_overlay_active() &&
+               sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+           "unattended mode 7 shows nothing and cancels without deleting");
+    sr_hle_test_osk_slot_reset();
+    hle_test_setenv("SR_SAVEDATA_LIST_SELECT", "SLOT1");
+    sdt_list(7u, 1u, "SLOT1", listed);
+    expect(sd_ui_open(&cpu) == 2u && sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+           "SR_SAVEDATA_LIST_SELECT chooses no save for mode 7 to delete");
+    hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
+    sr_hle_test_osk_slot_reset();
+    s_test_dialog_host = 1;
+    sdt_list(7u, 1u, "SLOT1", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active() && view->count == 3 &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && sd_ui_finished_cancelled(&cpu) &&
+               sd_ui_stick_intact(root), "mode 7 lists this game's saves and Circle leaves them alone");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(7u, 1u, "", NULL);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active(), "mode 7 needs no saveNameList");
+    fd_guest_copy(SDT_PARAM + 0x3cu, "OTHER", 6u);
+    sd_ui_choose_yes(&cpu);
+    expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+           "a changed game name cancels the confirmed delete");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(7u, 1u, "", NULL);
+    expect(sd_ui_open(&cpu) == 2u && view->mode == SAVELIST_MODE_DELETE && view->count == 3 &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_DOWN_BIT) == 2u && !strcmp(view->rows[view->cursor].name, "SLOT2") &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && view->status == SAVELIST_OVERLAY_CONFIRM &&
+               view->confirm.cursor == 1 && sd_ui_stick_intact(root), "mode 7 asks first and starts on No");
+    snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKLISTSLOT2", root);
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_LEFT_BIT) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               nk_platform_path_missing(path) &&
+               view->status == SAVELIST_OVERLAY_OPEN && view->count == 2 &&
+               !strcmp(view->rows[0].name, "SLOT1") && !strcmp(view->rows[1].name, "SLOT3"),
+           "Yes deletes SLOT2 and returns to the two remaining saves");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && sd_ui_finished_cancelled(&cpu) &&
+               nk_platform_path_missing(path), "leaving the list keeps the confirmed deletion");
+    snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", root);
+    expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "ONE"), "SLOT1 is intact");
+    snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKLISTSLOT3/DATA.BIN", root);
+    expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "THREE"), "SLOT3 is intact");
+    snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/OTHERSLOT1/DATA.BIN", root);
+    expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "OTHER"), "the other game's save is intact");
+    sr_hle_test_osk_slot_reset();
+    sdt_param(7u, "OTHER", "", "");
+    expect(sd_ui_open(&cpu) == 2u && view->count == 1, "one save remains for OTHER");
+    sd_ui_choose_yes(&cpu);
+    expect(!sr_savelist_overlay_active() && nk_platform_path_missing(path) &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "deleting the last save finishes mode 7");
+    sr_hle_test_osk_slot_reset();
+    sdt_param(7u, "OTHER", "", "");
+    expect(sd_ui_open(&cpu) == 2u && sd_ui_finished_cancelled(&cpu), "an empty list cancels");
+    sr_hle_test_osk_slot_reset();
+    sdt_param(7u, "", "", "");
+    expect(sd_ui_open(&cpu) == 2u && sd_ui_finished_cancelled(&cpu), "no game name lists no game's saves");
+    sr_hle_test_osk_slot_reset();
     s_test_dialog_host = 0;
     sdt_root_end(root, old);
 }
@@ -60086,6 +60514,33 @@ static uint32_t claims_test_rename(const char *from, const char *to) {
     return sr_hle_test_io_rename(&cpu);
 }
 
+/* #5891: write on the player test's isolated stick through the guest handlers.
+ * PSP-3000 hle-io-names (#5620): only the last part of the new name counts. */
+static void write_renamed_save(const char *stick, const char *record) {
+    static const char temp[] = "ms0:/PSP/COMMON/SAVE.TMP";
+    CpuState cpu;
+    char paths[1024];
+    sr_hle_init();
+    if (!hle_test_setenv("SR_MEMSTICK", stick) || !hle_test_setenv("SR_SAVES_CLAIMS", record)) {
+        expect(0, "the runtime uses the player test's stick and record");
+        return;
+    }
+    sr_hle_test_saves_claims_reset();
+    fd_set_path(&cpu, CLAIMS_PATH_ADDR, temp);
+    cpu.r[5] = 0xa02u; /* create exclusively */
+    const uint32_t fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 0x80000000u, "the game creates SAVE.TMP");
+    if (fd >= 0x80000000u) return;
+    fd_guest_copy(CLAIMS_DATA_ADDR, "progress", 8u);
+    fd_set_write(&cpu, fd, CLAIMS_DATA_ADDR, 8u);
+    expect(sr_hle_test_io_write(&cpu) == 8u, "the game writes its progress");
+    cpu.r[4] = fd;
+    expect(sr_hle_test_io_close(&cpu) == 0u &&
+               !strcmp(claims_test_paths(record, paths), "PSP/COMMON/SAVE.TMP"),
+           "the record names the temporary file");
+    expect(claims_test_rename(temp, "ms0:/NODIR/SAVE.DAT") == 0u, "the game renames its save");
+}
+
 /* #5891: the record follows a rename, so that Back up, which asks nk_memstick_read_game_units what
  * is the game's, takes the file along under its new name.
  *
@@ -60363,7 +60818,7 @@ static void test_savedata_list_choice_parked_save_and_a_second_thread(void) {
  *   takes guest time. MUTANT: drop the on_umd test -- the Memory Stick read takes guest time.
  * MUTANT: hle_io_umd_read_us charges a sector count as bytes -- the long read takes the minimum.
  * MUTANT: io_async_complete_fd calls h_IoRead -- the waited queued read takes the drive's time.
- * The idle clock's own cases (a wait the slice reaches, a deadline before the VBLANK, a due
+ * The idle clock's own cases (a wait no longer than a slice, a deadline before the VBLANK, a due
  * source) are sched_selftest's: test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank. */
 enum {
     URW_MAIN_ENTRY = 0x08a71000u,
@@ -62576,6 +63031,284 @@ static void ge_tim_set_clock(uint32_t pll, uint32_t cpu_mhz, uint32_t bus) {
     cpu.r[5] = cpu_mhz;
     cpu.r[6] = bus;
     expect(sr_syscall(&cpu, NID_SCE_POWER_SET_CLOCK) == 0u, "GE timing: scePowerSetClockFrequency accepted");
+}
+
+/* PSP-3000 medians (#6101). Absolute durations from PSP-WAIT-KINDS-001
+ * (f80526efb170, boot 426). Relative shape from PSP-THREAD-COSTS-001
+ * (ba5ee0973e03, boot 400, CAPTURED only). */
+extern void sr_hle_test_wait_timing(int on);
+typedef struct { uint32_t asked, delay_222, timeout_222, delay_333, timeout_333; } ShortWait;
+static const ShortWait k_short_waits[] = {{10u, 231u, 245u, 220u, 230u}, {500u, 525u, 540u, 517u, 525u}},
+k_short_shape[] = {
+    {5u, 253u, 273u, 236u, 245u},       {10u, 254u, 276u, 234u, 245u},     {20u, 253u, 276u, 237u, 245u},
+    {50u, 258u, 269u, 234u, 247u},      {100u, 258u, 277u, 234u, 245u},    {150u, 253u, 275u, 236u, 245u},
+    {200u, 255u, 274u, 235u, 246u},     {210u, 255u, 273u, 238u, 249u},    {250u, 292u, 315u, 278u, 290u},
+    {300u, 347u, 360u, 327u, 338u},     {400u, 442u, 461u, 427u, 439u},    {500u, 546u, 563u, 530u, 538u},
+    {700u, 742u, 761u, 729u, 740u},     {1000u, 1046u, 1064u, 1027u, 1040u},
+};
+
+/* Ends the newest fixture thread and gives its slot back: the rows make more threads than the table holds. */
+static void short_wait_end(TCB *w) {
+    rv_end(w);
+    if (w == &s_tcb[s_ntcb - 1]) s_ntcb--;
+}
+
+/* Makes the call on a thread of its own at guest time 5000 and answers how far ahead its wait ends. */
+static uint64_t short_wait_length(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2) {
+    RvCall c = { nid, { a0, a1, a2, 0u }, 0u, 0 };
+    s_vtime_us = 5000u;
+    TCB *w = rv_spawn(&c, 0x1f7u, 40);
+    const int waits = !c.returned && (w->state == TH_WAIT_DELAY || w->state == TH_WAIT_OBJ);
+    const uint64_t length = waits ? w->wake - 5000u : UINT64_MAX;
+    short_wait_end(w);
+    return length;
+}
+
+static void short_wait_own_body(void *arg) {
+    (void)arg;
+    sched_delay_current(10u);
+    s_rv_parks++;
+    selftest_park_on_scheduler();
+}
+
+static uint32_t short_wait_psp(const ShortWait *row, int mhz, int timed) {
+    if (mhz == 222) return timed ? row->timeout_222 : row->delay_222;
+    return timed ? row->timeout_333 : row->delay_333;
+}
+
+static uint64_t short_wait_now(uint32_t sema, uint32_t asked, int timed, int on) {
+    sr_hle_test_wait_timing(on);
+    MEM_W32(RV_TIMEOUT_PTR, asked);
+    return timed ? short_wait_length(NID_CNW_WAIT_SEMA, sema, 1u, RV_TIMEOUT_PTR)
+                 : short_wait_length(NID_CNW_DELAY_THREAD, asked, 0u, 0u);
+}
+
+/* Through sched_run and the registered NIDs. Observe the return inside the guest,
+ * before the scheduler checks whether the finished root left anything to run. */
+static unsigned short_wait_us;
+static uint64_t short_wait_edge;
+static uint32_t short_wait_sema;
+static void short_wait_vblank(CpuState *cpu) {
+    short_wait_edge = s_vtime_us;
+    const uint32_t limit = RV_TIMEOUT_PTR + 8u;
+    MEM_W32(limit, 10u);
+    expect(wsv_wait(NID_CNW_DELAY_THREAD, 10u, 0u, 0u) == 0x80020064u &&
+           wsv_wait(NID_CNW_WAIT_SEMA, short_wait_sema, 1u, limit) == 0x80020064u &&
+           MEM_R32(limit) == 10u, "#6101 interrupt refusal precedes timing");
+    cpu->r[2] = 0u;
+}
+
+static void short_wait_guest(CpuState *cpu) {
+    /* The HLE registry survives reset_fixture. Retire the previous test handler. */
+    (void)b1_call(NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, 0u, 0u, 0u);
+    short_wait_sema = wsv_create(0, 1);
+    expect(b1_call(NID_SCE_KERNEL_REGISTER_SUBINTR, 30u, 0u, DELAY_ZERO_LOOP_PEER_ENTRY, 0u) == 0u &&
+           b1_call(NID_SCE_KERNEL_ENABLE_SUBINTR, 30u, 0u, 0u, 0u) == 0u,
+           "#6101 register VBLANK handler");
+    if (short_wait_us) {
+        for (unsigned i = 1; i <= 76; i++) {
+            cpu->r[4] = 10u;
+            expect(sr_syscall(cpu, NID_CNW_DELAY_THREAD) == 0u && s_vtime_us == i * short_wait_us,
+                   "#6101 each 10 us delay resumes at its fitted deadline");
+        }
+    } else {
+        uint32_t flag = b1_call(NID_B1_CREATE_EVF, WSV_NAMEBUF, 0u, 0u, 0u);
+        MEM_W32(RV_TIMEOUT_PTR, 16684u);
+        cpu->r[4] = flag;
+        cpu->r[5] = 1u;
+        cpu->r[6] = cpu->r[7] = 0u;
+        cpu->r[8] = RV_TIMEOUT_PTR;
+        expect(sr_syscall(cpu, NID_CNW_WAIT_EVF) == 0x800201a8u &&
+               !MEM_R32(RV_TIMEOUT_PTR) && s_vtime_us == 16684u,
+               "#6101 event flag times out one us after VBLANK with timing off");
+        (void)b1_call(NID_B1_DELETE_EVF, flag, 0u, 0u, 0u);
+    }
+    expect(s_vbl_count == 1u && short_wait_edge == 16683u,
+           "#6101 one VBLANK delivered at the edge before the wait returns");
+    /* Let the blocking audio producer set the pace across the next edge.
+     * The second output waits for the first block's remaining 960 frames. */
+    CpuState audio;
+    const uint64_t start = s_vtime_us;
+    sr_hle_test_audio_wait_reset();
+    expect(audio_dispatch(&audio, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u,
+           "#6101 reserve audio channel");
+    for (unsigned i = 0; i < 2; i++)
+        expect(audio_dispatch(&audio, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u,
+                              AUDIO_SIM_BUF) == 1024u, "#6101 blocking output");
+    expect(s_vtime_us - start == sr_hle_test_audio_wait_total_us() &&
+           s_vbl_count == 2u && short_wait_edge == 33366u,
+           "#6101 audio wait crosses one edge without an extra period");
+    (void)b1_call(NID_SCE_KERNEL_DISABLE_SUBINTR, 30u, 0u, 0u, 0u);
+    (void)b1_call(NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, 0u, 0u, 0u);
+    wsv_delete(short_wait_sema);
+    cpu->r[2] = 0u;
+}
+
+static void test_short_waits_cross_vblank(void) {
+    static const unsigned clocks[] = {0, 222, 333};   /* 0 selects the event flag case */
+    for (unsigned i = 0; i < 3; i++) {
+        unsigned mhz = clocks[i];
+        reset_fixture();
+        sr_hle_init();
+        sr_test_guest_fn_reset();
+        sr_test_register_guest_fn(DELAY_ZERO_LOOP_ENTRY, short_wait_guest);
+        g_worker_uid = SR_ROLE_UID_NONE;
+        s_det_clock = 1;
+        s_det_slice_us = 100u;
+        s_vbl_next_us = 16683u;
+        s_vbl_event_period_rem = 20000u;
+        short_wait_edge = 0;
+        sr_test_register_guest_fn(DELAY_ZERO_LOOP_PEER_ENTRY, short_wait_vblank);
+        sr_hle_test_wait_timing(mhz != 0);
+        if (mhz) ge_tim_set_clock(mhz, mhz, mhz / 2);
+        short_wait_us = mhz == 222 ? 231u : mhz == 333 ? 220u : 0u;
+        expect(sched_run(DELAY_ZERO_LOOP_ENTRY, 0u, 0u) == 0 && short_wait_edge,
+               "#6101 short-wait guest ran to completion");
+    }
+    sr_test_guest_fn_reset();
+    sr_hle_test_power_reset();
+    sr_hle_test_wait_timing(0);
+    s_det_clock = 0;
+    s_det_slice_us = SCHED_DET_SLICE_US_DEFAULT;
+}
+
+static void test_short_wait_deadlines(void) {
+    char msg[200];
+    const uint32_t timeout = RV_TIMEOUT_PTR, clock = RV_TIMEOUT_PTR + 8u;
+    (void)wsv_begin();
+    const uint32_t sema = wsv_create(0, 1);
+    for (int mhz = 222; mhz <= 333; mhz += 111) {
+        ge_tim_set_clock((uint32_t)mhz, (uint32_t)mhz, mhz == 222 ? 111u : 166u);
+        for (int timed = 0; timed <= 1; timed++) {
+            const char *kind = timed ? "timeout" : "delay";
+            uint64_t ten = 0u;
+            for (size_t i = 0; i < sizeof k_short_waits / sizeof k_short_waits[0]; i++) {
+                const uint32_t asked = k_short_waits[i].asked, psp = short_wait_psp(&k_short_waits[i], mhz, timed);
+                const uint64_t got = short_wait_now(sema, asked, timed, 1);
+                if (asked == 10u) ten = got;
+                snprintf(msg, sizeof msg, "#6101 a %s of %u us at %d MHz takes %llu us, a PSP %u", kind, asked, mhz,
+                         (unsigned long long)got, psp);
+                expect(got + 2u >= psp && got <= psp + 2u, msg);
+            }
+            for (size_t i = 0; i < sizeof k_short_shape / sizeof k_short_shape[0]; i++) {
+                const uint32_t asked = k_short_shape[i].asked;
+                const int64_t psp = (int64_t)short_wait_psp(&k_short_shape[i], mhz, timed) -
+                                    short_wait_psp(&k_short_shape[1], mhz, timed);
+                const int64_t got = (int64_t)(short_wait_now(sema, asked, timed, 1) - ten);
+                snprintf(msg, sizeof msg, "#6101 a %s of %u us at %d MHz takes %lld us more than one of 10, a PSP %lld",
+                         kind, asked, mhz, (long long)got, (long long)psp);
+                expect(got - psp <= 10 && psp - got <= 10, msg);
+                snprintf(msg, sizeof msg, "#6101 with the switch off a %s of %u us is as asked", kind, asked);
+                expect(short_wait_now(sema, asked, timed, 0) == asked, msg);
+            }
+        }
+    }
+    sr_hle_test_wait_timing(1);
+
+    /* Calls outside the model and a runtime wait keep their deadlines. */
+    static const struct { const char *name; int sema; } others[] = {
+        {"sceKernelDelayThreadCB", 0}, {"sceKernelDelaySysClockThread", 0},
+        {"sceKernelDelaySysClockThreadCB", 0}, {"sceKernelWaitSemaCB", 1},
+    };
+    for (size_t i = 0; i < sizeof others / sizeof others[0]; i++) {
+        MEM_W32(timeout, 10u);
+        MEM_W32(clock, 10u);
+        MEM_W32(clock + 4u, 0u);
+        const uint64_t got = short_wait_length(hle_selftest_nid(others[i].name),
+                                               others[i].sema ? sema : i == 0u ? 10u : clock, 1u, timeout);
+        snprintf(msg, sizeof msg, "#6101 %s of 10 us doesn't follow yet and stays %llu us", others[i].name,
+                 (unsigned long long)got);
+        expect(got == 10u, msg);
+    }
+    {
+        TCB *w = fixture_thread(0x1f8u, TH_READY, 40);
+        w->started = 1;
+        w->coro = sr_coro_create(short_wait_own_body, NULL, (size_t)1 << 20);
+        s_vtime_us = 5000u;
+        if (w->coro) rv_resume(w);
+        expect(w->state == TH_WAIT_DELAY && w->wake == 5010u, "#6101 a wait of the runtime's own keeps its length");
+        short_wait_end(w);
+    }
+
+    /* No wait at all, and the longest one. */
+    RvCall none = { NID_CNW_DELAY_THREAD, { 0u, 0u, 0u, 0u }, 0u, 0 };
+    TCB *w = rv_spawn(&none, 0x1f9u, 40);
+    expect(none.returned && none.ret == 0u, "#6101 a delay of 0 still returns at once");
+    short_wait_end(w);
+    MEM_W32(timeout, 0u);
+    expect(short_wait_length(NID_CNW_WAIT_SEMA, sema, 1u, timeout) == 1u, "#6101 a limit of 0 is as before");
+    expect(short_wait_length(NID_CNW_DELAY_THREAD, 0xffffffffu, 0u, 0u) == 0xffffffffull + 17u,
+           "#6101 the longest delay doesn't wrap");
+    MEM_W32(timeout, 0xffffffffu);
+    expect(short_wait_length(NID_CNW_WAIT_SEMA, sema, 1u, timeout) == 0xffffffffull,
+           "#6101 the longest limit doesn't wrap");
+
+    /* Unmeasured policy: a signal can win throughout the fitted 230 us window. */
+    static const struct { uint32_t after, left; } signals[] = {{30u, 70u}, {99u, 1u}, {100u, 0u}, {200u, 0u}};
+    for (size_t i = 0; i < sizeof signals / sizeof signals[0]; i++) {
+        MEM_W32(timeout, 100u);
+        RvCall c = { NID_CNW_WAIT_SEMA, { sema, 1u, timeout, 0u }, 0u, 0 };
+        s_vtime_us = 5000u;
+        w = rv_spawn(&c, 0x1fau, 40);
+        const uint64_t end = w->wake;
+        /* Woken without its count, it waits on to the same end. */
+        s_vtime_us = 5010u;
+        (void)sched_wake(sema);
+        rv_resume(w);
+        expect(!c.returned && w->state == TH_WAIT_OBJ && w->wake == end && end == 5230u,
+               "#6101 a wait that goes on keeps its end: the 200 us aren't added again");
+        s_vtime_us = 5000u + signals[i].after;
+        expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u) == 0u, "#6101 the count is signalled");
+        rv_resume(w);
+        snprintf(msg, sizeof msg, "#6101 signalled after %u of 100 us: 0x%08x, %u us left", signals[i].after, c.ret,
+                 MEM_R32(timeout));
+        expect(c.returned && c.ret == 0u && MEM_R32(timeout) == signals[i].left, msg);
+        short_wait_end(w);
+    }
+
+    MEM_W32(timeout, 100u);
+    RvCall expired = {NID_CNW_WAIT_SEMA, {sema, 1u, timeout, 0u}, 0u, 0};
+    s_vtime_us = 5000u;
+    w = rv_spawn(&expired, 0x1fau, 40);
+    s_vtime_us = 5229u;
+    sched_promote_expired_waits();
+    expect(w->state == TH_WAIT_OBJ, "#6101 still waiting");
+    s_vtime_us = 5230u;
+    sched_promote_expired_waits();
+    expect(w->state == TH_READY, "#6101 expired");
+    rv_resume(w);
+    expect(expired.returned && expired.ret == 0x800201a8u && !MEM_R32(timeout), "#6101 timeout result and zero");
+    short_wait_end(w);
+    /* A count arriving between a retry wake and dispatch takes the fallback path. */
+    MEM_W32(timeout, 100u);
+    expired.returned = 0;
+    s_vtime_us = 5000u;
+    w = rv_spawn(&expired, 0x1fau, 40);
+    s_vtime_us = 5030u;
+    (void)sched_wake(sema);
+    (void)wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u);
+    rv_resume(w);
+    expect(expired.returned && expired.ret == 0u && MEM_R32(timeout) == 70u, "#6101 count acquired on retry");
+    short_wait_end(w);
+    ge_tim_set_clock(333u, 222u, 111u);
+    expect(short_wait_now(sema, 10u, 0, 1) == 231u, "#6101 CPU differs from PLL");
+    expect(short_wait_now(sema, 1u, 0, 1) == 231u && short_wait_now(sema, 2u, 1, 1) == 245u, "#6101 model of 1 and 2");
+    sr_hle_test_power_reset();   /* 222 MHz */
+    /* Only "1" turns it on. */
+    static const struct { const char *value; uint64_t length; } switches[] = {
+        {NULL, 10u}, {"", 10u}, {"0", 10u}, {"on", 10u}, {"01", 10u}, {"1x", 10u}, {"1", 231u}};
+    char *saved = hle_test_env_save("SR_WAIT_TIMING");
+    for (size_t i = 0; i < sizeof switches / sizeof switches[0]; i++) {
+        hle_test_setenv("SR_WAIT_TIMING", switches[i].value);
+        sr_hle_test_wait_timing(-1);
+        snprintf(msg, sizeof msg, "#6101 SR_WAIT_TIMING=%s", switches[i].value ? switches[i].value : "(unset)");
+        expect(short_wait_length(NID_CNW_DELAY_THREAD, 10u, 0u, 0u) == switches[i].length, msg);
+    }
+    hle_test_setenv("SR_WAIT_TIMING", saved);
+    free(saved);
+    sr_hle_test_wait_timing(0);
+    wsv_delete(sema);
+    s_cur = -1;
 }
 
 static void ge_tim_setup(void) {
@@ -66364,7 +67097,25 @@ static unsigned s_dmac_vr_reads;       /* readbacks that covered the rendered sp
 static uint32_t s_dmac_vr_first_ret, s_dmac_vr_main_ret, s_dmac_vr_first_uid;
 static int s_dmac_vr_first_rendered, s_dmac_vr_main_finished;
 
+/* Keep other pixels pending so each read and write preparation reaches the renderer. */
+static int s_dmac_vr_recording;
+static struct {
+    uint32_t addr, bytes;
+    char kind;
+} s_dmac_vr_notices[6];   /* read, prepare and dirty for both head and tail */
+static unsigned s_dmac_vr_count;
+
+static void dmac_vr_notice(char kind, uint32_t addr, uint32_t bytes) {
+    if (!s_dmac_vr_recording) return;
+    unsigned i = s_dmac_vr_count++;
+    if (i >= sizeof s_dmac_vr_notices / sizeof s_dmac_vr_notices[0]) return;
+    s_dmac_vr_notices[i].kind = kind;
+    s_dmac_vr_notices[i].addr = addr;
+    s_dmac_vr_notices[i].bytes = bytes;
+}
+
 static int dmac_vr_vram_read(uint32_t addr, uint32_t bytes) {
+    dmac_vr_notice('R', addr, bytes);
     if (s_dmac_vr_render_pending && bytes != 0u && addr < DMAC_VR_VRAM_SRC + DMAC_VR_SIZE &&
         DMAC_VR_VRAM_SRC < addr + bytes) {
         memset(SR_HOST_LINEAR(DMAC_VR_VRAM_SRC), 0xc3, DMAC_VR_SIZE);
@@ -66374,10 +67125,19 @@ static int dmac_vr_vram_read(uint32_t addr, uint32_t bytes) {
     return 1;
 }
 
-static int dmac_vr_vram_pending(void) { return s_dmac_vr_render_pending; }
+static int dmac_vr_prepare(uint32_t addr, uint32_t bytes) {
+    dmac_vr_notice('P', addr, bytes);
+    return 1;
+}
+
+static void dmac_vr_dirty(uint32_t addr, uint32_t bytes) { dmac_vr_notice('D', addr, bytes); }
+
+static int dmac_vr_vram_pending(void) { return s_dmac_vr_recording || s_dmac_vr_render_pending; }
 
 static const GeGpuHooks s_dmac_vr_gpu_hooks = {
     .vram_read = dmac_vr_vram_read,
+    .vram_write_prepare = dmac_vr_prepare,
+    .vram_dirty = dmac_vr_dirty,
     .vram_pending = dmac_vr_vram_pending,
 };
 
@@ -66642,6 +67402,68 @@ static void test_dmac_transfer_time_follows_the_bus_clock(void) {
            "PSP-DMAC-003: at a 166 MHz bus a 0x10000-byte transfer takes 111/166 of its 583 us");
     expect(s_dch[1].deadline_us == s_dch[1].enter_us + 583u,
            "PSP-DMAC-003: back at 222/111 MHz it takes 583 us again");
+}
+
+static int dmac_vr_has(unsigned i, char kind, uint32_t addr, uint32_t bytes) {
+    return i < s_dmac_vr_count && s_dmac_vr_notices[i].kind == kind &&
+           s_dmac_vr_notices[i].addr == addr && s_dmac_vr_notices[i].bytes == bytes;
+}
+
+static int dmac_vr_piece(unsigned i, uint32_t dst, uint32_t src, uint32_t bytes) {
+    return dmac_vr_has(i, 'R', sr_vram_cpu_address(src), bytes) &&
+           dmac_vr_has(i + 1, 'P', sr_vram_cpu_address(dst), bytes) &&
+           dmac_vr_has(i + 2, 'D', dst, bytes);
+}
+
+static uint32_t dmac_vr_call(uint32_t nid, uint32_t dst, uint32_t src, uint32_t n) {
+    const GeGpuHooks *saved = ge_get_gpu_hooks();
+    const int pending = g_sr_vram_read_pending;
+    s_dmac_vr_count = 0;
+    s_dmac_vr_recording = 1;
+    ge_set_gpu_hooks(&s_dmac_vr_gpu_hooks);
+    sr_vram_mark_renderer_pending();
+    uint32_t ret = dch_call(nid, dst, src, n);
+    ge_set_gpu_hooks(saved);
+    s_dmac_vr_recording = 0;
+    g_sr_vram_read_pending = pending;
+    return ret;
+}
+
+/* PSP-DMAC-001 and PSP-DMAC-002 c4 (docs/HARDWARE_ORACLE.md) give the copied bytes.
+ * The renderer notices and the refusal past the arena are runtime rules. */
+static void dch_scenario_vram_notices(void) {
+    const uint32_t src = 0x44100004u, dst = 0x44000004u, n = 0xc001u;
+    const uint32_t nids[] = {NID_SCE_DMAC_MEMCPY, NID_SCE_DMAC_TRY_MEMCPY};
+    dmac_fill(src, n);
+    for (unsigned i = 0; i < 2; i++) {
+        uint32_t nid = nids[i];
+        dmac_clear(dst, n, 0u);
+        expect(dmac_vr_call(nid, dst, src, n) == 0u && dmac_span_matches(dst, n, 0u),
+               "DMA copies the full VRAM span through both aliases");
+        expect(s_dmac_vr_count == 3 && dmac_vr_piece(0, dst, src, n),
+               "DMA reports the exact VRAM source and destination once");
+        expect(dmac_vr_call(nid, dst, src, 0u) == SCE_DMAC_ILLEGAL_SIZE && !s_dmac_vr_count,
+               "a zero-size DMA sends no renderer notices");
+        expect(dmac_vr_call(nid, SR_GUEST_RAM_END - 16u, src, 17u) == SCE_DMAC_ILLEGAL_ADDR &&
+                   !s_dmac_vr_count, "an invalid destination leaves the VRAM source alone");
+        expect(dmac_vr_call(nid, dst, SR_GUEST_RAM_END - 16u, 17u) == SCE_DMAC_ILLEGAL_ADDR &&
+                   !s_dmac_vr_count, "an invalid source leaves the VRAM destination alone");
+        expect(dmac_vr_call(nid, 0x041ffff0u, src, 17u) == SCE_DMAC_ILLEGAL_ADDR &&
+                   !s_dmac_vr_count, "a refused mirror destination sends no renderer notices");
+    }
+
+    dmac_clear(dst, 0x200u, 0u);
+    dch_job(0, NID_SCE_DMAC_MEMCPY, DCH_DST0, DCH_SRC, 0x10000u);
+    dch_start(0, 0x10u);
+    expect(dmac_vr_call(NID_SCE_DMAC_TRY_MEMCPY, dst, src, 0x200u) == SCE_DMAC_BUSY &&
+               dmac_span_matches(dst, 12u, 0u) && dmac_span_is(dst + 12u, 0x1f0u, 0u) &&
+               dmac_span_matches(dst + 0x1fcu, 4u, 0x1fcu),
+           "a busy VRAM Try copies only the 12-byte head and 4-byte tail");
+    expect(s_dmac_vr_count == 6 && dmac_vr_piece(0, dst, src, 12u) &&
+               dmac_vr_piece(3, dst + 0x1fcu, src + 0x1fcu, 4u),
+           "a busy VRAM Try reports only the head and tail");
+    expect(dmac_vr_call(NID_SCE_DMAC_TRY_MEMCPY, dst, src + 1u, 0x200u) == SCE_DMAC_BUSY &&
+               !s_dmac_vr_count, "a busy Try across phases sends no renderer notices");
 }
 
 static void dch_scenario_busy_bytes(void) {
@@ -106418,6 +107240,31 @@ static void test_cheats_every_code_type_at_vblank(void) {
     cheats_end(path);
 }
 
+/* CWCheat writes and PSP address base as in src/core/nk_cheats.h. */
+static void test_cheats_pause(void) {
+    char path[MAX_PATH];
+    NkCheatInfo info;
+    reset_fixture();
+    expect(cheats_file_write(path, sizeof(path), "pause",
+           "_C0 Live\n_L 0x00000230 0x00000066\n_C0 Code\n_L 0x20004010 0x00000000\n"),
+           "pause cheats: file written");
+    expect(sr_exec_span_register(CHEAT_BASE + 0x4000u, CHEAT_BASE + 0x4100u), "pause cheats: code");
+    cheats_start("1", path);
+    expect(sr_cheats_count() == 2 && sr_cheats_info(1, &info) && info.refused_line == 4 &&
+           strstr(info.reason, "translated") && !sr_cheats_toggle(1), "pause cheats: code refused by line");
+    sr_cheats_set_hardcore(1);
+    expect(!sr_cheats_toggle(0), "pause cheats: hardcore blocks changes");
+    sr_cheats_set_hardcore(0);
+    expect(sr_cheats_toggle(0) && cheats_marker_is("Cheats on: 1"), "pause cheats: first on");
+    cheats_tick(1);
+    expect(MEM_R8(CHEAT_BASE + 0x230u) == 0x66u, "pause cheats: applies next frame");
+    expect(sr_cheats_toggle(0) && cheats_marker_is(NULL), "pause cheats: last off");
+    MEM_W8(CHEAT_BASE + 0x230u, 0u);
+    cheats_tick(1);
+    expect(!MEM_R8(CHEAT_BASE + 0x230u) && sr_cheats_used(), "pause cheats: stopped, evidence stays");
+    cheats_end(path);
+}
+
 static void test_cheats_refuse_code_writes_and_bad_lines_by_name(void) {
     static const char text[] =
         "_C1 Patch the game's code\n"                 /* line 1 */
@@ -107433,6 +108280,9 @@ static void test_cheats_bounds_and_late_code(void) {
     expect(cheats_log_count("CHEATS: cheat \"Over late code\" is held: line 3: its write at 0x088060FE is inside "
                             "code the recompiler translated") == 1u,
            "cheats bounds: and the hold names the cheat, the line and the address");
+    NkCheatInfo info;
+    expect(sr_cheats_info(0, &info) && info.held && info.held_line == 3 &&
+           strstr(info.reason, "translated"), "pause cheats: last frame's hold has a line and reason");
     sr_module_code_unbind(&s_cheat_late_code);
     expect(!sr_exec_span_overlaps(CHEAT_BASE + 0x6100u, 1u), "cheats bounds: unbound, its spans are not code");
     /* Static spans that overlap one another: a write is asked against all of them. */
@@ -109200,6 +110050,11 @@ static int hle_selftest_main(int argc, char **argv) {
         return s_failures ? 1 : 0;
     }
 
+    if (argc == 4 && strcmp(argv[1], "--write-renamed-save") == 0) {
+        write_renamed_save(argv[2], argv[3]);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--savedata-encrypted") == 0) {
         test_savedata_encrypted_save_refused();
         fprintf(stderr, "savedata-encrypted: %d checks, %d failures\n", s_checks, s_failures);
@@ -109313,6 +110168,10 @@ static int hle_selftest_main(int argc, char **argv) {
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--adhoc-timing") == 0) {
+        test_adhoc_timing();
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--adhocctl") == 0) {
         test_adhocctl_lone_console();
         test_adhocctl_teardown();
@@ -109324,6 +110183,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_online_loopnet_e2e();
         test_adhoc_pdp_limits();
         test_adhoc_pdp_drops_logged_at_exit(argv[0]);
+        test_adhoc_timing();
         test_netconf_adhoc_dialog();
         test_adhoc_audit_20261117_shim();
         test_adhoc_audit_20261117_u02();
@@ -109602,6 +110462,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_online_loopnet_e2e();
     test_adhoc_pdp_limits();
     test_adhoc_pdp_drops_logged_at_exit(argc > 0 ? argv[0] : NULL);
+    test_adhoc_timing();
     test_netconf_adhoc_dialog();
     test_adhoc_audit_20261117_shim();
     test_adhoc_audit_20261117_u02();
@@ -109710,7 +110571,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_list_unavailable_row_keeps_the_save();
     test_savedata_kept_copies_stay();
-    test_savedata_delete_screen_cancels();
+    test_savedata_delete_screen();
     test_savedata_listing_times();
     test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
@@ -109896,6 +110757,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dmac_copy_after_wait_reads_current_vram();
     test_dmac_small_body_bypasses_the_channel();
     test_dmac_transfer_time_follows_the_bus_clock();
+    dch_setup(dch_scenario_vram_notices);
     test_dmac_refused_try_copies_head_and_tail();
     test_dmac_queued_callers_are_served_in_arrival_order();
     test_dmac_fifo_whatever_the_inherited_clock_phase();
@@ -110050,6 +110912,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_terminate_interrupted_thread_from_its_handler();
     test_terminate_delete_waiter_from_interrupt_leaves_nothing();
     test_sema_timed_wait_writes_time_left();
+    test_short_wait_deadlines();
+    test_short_waits_cross_vblank();
     test_lwmutex_waiter_order();
     test_lwmutex_delete_schedules_released_waiter(18); /* stronger */
     test_lwmutex_delete_schedules_released_waiter(32); /* equal */
@@ -110329,6 +111193,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ctrl_late_refresh();
     test_ctrl_tap_survives_a_stutter();
     test_cheats_are_off_unless_switched_on();
+    test_cheats_pause();
     test_cheats_every_code_type_at_vblank();
     test_cheats_refuse_code_writes_and_bad_lines_by_name();
     test_cheats_refused_for_the_whole_run();

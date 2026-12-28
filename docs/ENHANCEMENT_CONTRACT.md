@@ -1694,15 +1694,17 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   framebuffer under a scissor as wide as the screen, shifted by whole pixels so it rasterizes as it would on a wider
   screen: a triangle and a sprite after the 28.4 snap, so each covers the pixel centres inside its corners. Of the
   through-mode (2D) draws, only clear-mode sprites that reach a screen edge (`sceGuClear`'s strips) and untextured
-  whole-screen sprites (fades) are stretched across the wings; every other 2D draw stays in the centre. A fade may also
-  come in strips, each with a scissor of its own (#5870): full-height strips drawn one after the other with the same
+  whole-screen sprites (fades) are stretched across the wings. A fade must cover all 272 rows after clipping, even
+  when drawn as one sprite. A menu clipped to fewer rows stays in the centre. A fade may also come in strips, each
+  with a scissor of its own (#5870). Full-height strips drawn one after the other with the same
   state, each beginning where the last one ended, count as one effect. The wings get it once, when the strips reach from
   one side of the screen to the other, each wing from the strip next to it. Until then nothing shows whether an edge
-  strip is a fade's or a panel's, so a panel, a split screen's half or strips that stop short reach no wing. A textured
-  whole-screen effect (a blur or a glow) stays in the centre: it samples the picture, which has no pixels beyond its
-  edges. CPU writes (movies), block transfers, lines and points do not reach the wings. On Vulkan a primitive whose
-  state the backend draws in software is dropped from the wings, counted, and named once on stderr (`gegpu: Fill dropped
-  a wing primitive`).
+  strip is a fade's or a panel's, so a panel, a split screen's half or strips that stop short reach no wing.
+  Full-screen blurs and glows stay in the centre for now. They sample the PSP picture, which has no pixels beyond
+  its edges. [#5870](https://github.com/Jstar269/Nakagawa-Recomp/issues/5870#issuecomment-8146475455) stays open
+  until these effects reach both wings. Other 2D draws, CPU writes (movies), block transfers, lines and points do
+  not reach the wings. On Vulkan a primitive whose state the backend draws in software is dropped from the wings,
+  counted, and named once on stderr (`gegpu: Fill dropped a wing primitive`).
 - **Never a stale wing.** The first triangle or sprite drawn into a framebuffer after it was shown (`ge_wide_shown`)
   begins a new frame there and clears its canvas, so a canvas holds only the wings of the frame in its framebuffer,
   whatever the game clears with, and a frame presented again with no draw in between (a 30 FPS frame on a 60 Hz VBLANK)

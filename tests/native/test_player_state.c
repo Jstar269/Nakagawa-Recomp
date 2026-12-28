@@ -23831,6 +23831,31 @@ static void test_backup_open_save_names_in_use(void) {
     stick_fixture_free(&s);
 }
 #endif
+/* #5891: use the runtime's record, then read the finished manual backup. */
+static void test_renamed_save_backup(const char *hle) {
+    StickFixture s;
+    NkMemstickClaims claims;
+    NkProcessHandle child;
+    char folder[NK_MAX_PATH * 2], record[NK_MAX_PATH], backup[NK_MAX_PATH], error[512];
+    stick_fixture_make(&s, "SVR05891");
+    stick_test_path(folder, sizeof(folder), s.paths.stick, "PSP/COMMON");
+    assert(nk_platform_mkdir_p(folder));
+    assert(nk_memstick_claims_file(s.paths.saves, "SVR05891", record));
+    const char *args[] = {hle, "--write-renamed-save", s.paths.stick, record, NULL};
+    assert(nk_platform_spawn_process(hle, args, NULL, NULL, NULL, &child));
+    int code = nk_platform_wait_process(&child, 300000);
+    nk_platform_close_process(&child);
+    assert(code == 0 && stick_test_has_text(s.paths.stick, "PSP/COMMON/SAVE.DAT", "progress"));
+    assert(nk_memstick_claims_read_file(record, &claims, NULL, 0u) == NK_MEMSTICK_CLAIMS_OK);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-100000", PLAYER_SAVE_BACKUP_MANUAL,
+                                    backup, sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_zip_text(backup, "PSP/COMMON/SAVE.DAT", "progress"));
+    assert(stick_test_zip_count(backup, "PSP/COMMON/SAVE.TMP") == 0u);
+    assert(claims.path_count == 1u && !strcmp(claims.paths[0], "PSP/COMMON/SAVE.DAT"));
+    nk_memstick_claims_free(&claims);
+    stick_fixture_free(&s);
+    puts("PASS: Back up saves includes the file the game renamed (#5891)");
+}
 
 /* #4886: every Bring in result but success says what to do, on a PC and on Android, where there is
    no folder to open and no drive to connect. The code is in the sentence only where the step is
@@ -45654,6 +45679,16 @@ static void test_enhanced_package_variants(void) {
     assert(nk_launch_validate_runtime_package(root, &stock, &info, reason,
                                               sizeof(reason)) == NK_RUNTIME_PACKAGE_STALE);
     assert(strstr(reason, "authentic package folder is an enhanced build") != NULL);
+    /* So is a build with a private code patch (#2639). */
+    g_fixture_codegen_options_written = "{\"cheat_stock_sha256\":\"00\"}";
+    g_fixture_codegen_options_canonical = g_fixture_codegen_options_written;
+    write_runtime_package_fixture_variant(
+        root, disc_id, "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
+        "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL, NULL, 0, false, NULL, NULL);
+    g_fixture_codegen_options_written = g_fixture_codegen_options_canonical = NULL;
+    assert(nk_launch_validate_runtime_package(root, &stock, &info, reason,
+                                              sizeof(reason)) == NK_RUNTIME_PACKAGE_STALE);
+    assert(strstr(reason, "authentic package folder is an enhanced build") != NULL);
     write_runtime_package_fixture_variant(
         root, disc_id, "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
         "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL, NULL, 0, false,
@@ -46188,6 +46223,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_VBLANK_Q_US", "a log's limit; the clock doesn't use it"},
     {"SR_GE_THREAD", "a paced run can draw display lists on a separate host thread (#4276)"},
     {"SR_GE_TIMING", "the PSP's measured drawing time, closer to the PSP than without"},
+    {"SR_WAIT_TIMING", "the PSP's measured waits, closer to the PSP than without"},
     /* The PC. */
     {"SR_AUDIO_*", "the PC's sound output"}, {"SR_HEADLESS", "no window and no sound"},
     {"NK_ANDROID_*", "Android's own folders and names; the app sets them"},
@@ -56566,6 +56602,14 @@ static int run_player_state_test(int argc, char **argv) {
         test_queue_removed_during_check(self);
         return 0;
     }
+    if (argc == 3 && strcmp(argv[1], "--renamed-save-backup") == 0) {
+        char hle[NK_MAX_PATH];
+        assert(nk_platform_absolute_path(argv[2], hle, sizeof(hle)));
+        native_test_create_root("renamed-save-backup");
+        native_test_isolate_user_data_roots();
+        test_renamed_save_backup(hle);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--automatic-save-backups") == 0) {
         native_test_create_root("automatic-save-backups");
         native_test_isolate_user_data_roots();
@@ -65115,6 +65159,34 @@ static int run_player_state_test(int argc, char **argv) {
         assert(run_log_contains(run_log_prev, "synthetic runtime stdout marker_present=0"));
         /* The pre-existing per-disc slot survives both launches. */
         assert(nk_platform_file_exists(slot_sentinel));
+
+        /* #4178: a run file that cannot be written is named in the developer log and on stderr. */
+        {
+            NkLaunchTestFileFault fault = {NK_RUN_WRITE, 1, ENOSPC, 0, 0, 0};
+            char expected[NK_MAX_PATH + 128], line[NK_MAX_PATH + 256];
+            unsigned count = 0;
+            nk_launch_test_file_fault = &fault;
+            assert(player_app_launch_game(rep, 0));
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 0);
+            snprintf(expected, sizeof(expected), "game output could not all be written to %s "
+                     "(OS error %d)", rep->boot_event_file_path, ENOSPC);
+            FILE *said = tmpfile();
+            const int errors = test_dup(test_fileno(stderr));
+            assert(said && errors >= 0 && fflush(stderr) == 0);
+            assert(test_dup2(test_fileno(said), test_fileno(stderr)) >= 0);
+            rep->launch_time_ms = 3000;
+            const bool changed = player_app_monitor_game_session(rep, 3500);
+            assert(fflush(stderr) == 0 && test_dup2(errors, test_fileno(stderr)) >= 0);
+            assert(test_close(errors) == 0);
+            nk_launch_test_file_fault = NULL;
+            assert(changed);
+            rewind(said);
+            while (fgets(line, sizeof(line), said)) count += strstr(line, expected) != NULL;
+            assert(fclose(said) == 0 && count == 1);
+            snprintf(expected, sizeof(expected), "game output could not all be written to the "
+                     "run file (OS error %d)", ENOSPC);
+            assert(dev_log_count(rep, expected) == 1u);
+        }
 
         /* #4450: a game that ends on its own while its output cannot be kept in the logs
            folder (a folder that is not empty at the -last name here) keeps its cache file,

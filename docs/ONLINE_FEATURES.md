@@ -934,6 +934,33 @@ Each feature has 20 seconds. **CANCEL**, leaving the page and closing Nakagawa e
 request. A failure is one sentence that says what to do, with its code small under it. While
 [**Go offline**](#go-offline) is on, the page says so, **CHECK NOW** is off and each feature that is on reads
 **Offline**. Discord status and Local play are not on the page: neither uses a server on the internet.
+### Offline timing test
+
+Run `hle_thread_selftest.exe --adhoc-timing` for [#3681](https://github.com/Jstar269/nakagawa-recomp/issues/3681).
+Two players share one guest clock on loopnet. A four-player run checks every pair without faults.
+After a clean join and ping, each sends an 8-byte state per peer per tick (30 Hz) and echoes received
+states for 42 seconds. Each cell is the first tested setting that triggered the column on either side.
+A dash means none. Loss and jitter use fixed seeds and can give different results at higher settings.
+
+| Setting | Matching | Gone | Buffer | >1 | >3 | >10 | >30 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Delay (ticks) | 614 | 300 | - | 2 | 4 | 11 | 31 |
+| Jitter (ticks) | 1200 | - | 7 | 2 | 4 | 15 | 120 |
+| Loss (%) | 30 | 99 | - | 1 | 20 | 75 | 90 |
+| Slowdown | 4 | 301 | 8 | 3 | 5 | 10 | 20 |
+
+Delay is one way. Jitter adds zero to the listed ticks per packet. At slowdown N one player sends and
+reads every N ticks and spaces its pings N times farther apart. At 4 the fast player alone dropped the
+slow one. With normal pings at the same slowdown neither did. The lobby still listed the peer in every run.
+
+**Library rules.** In `src/rt/hle_network.c`, `h_NetAdhocMatchingCreate` and `matching_thread_body`
+give a 30.5 s guest timeout (10 s keepalive times three plus 0.5 s, with a 5 s discovery hello).
+Expiry precedes reading queued pings. At 614 ticks (20.47 s), a delayed ping met that deadline.
+Buffer counts drops by `adhoc_pdp_queue_datagram` beyond the requested 64 bytes. Loopnet lost none.
+
+**Test rules.** Gone means 300 ticks without receiving state. The last four columns use the greatest
+age in ticks of the newest state seen, starting with a shared state at tick zero. These are synthetic
+results. They do not measure a game, hardware, a TCP relay or the LAN host's separate lobby idle timer.
 
 ## Testing online features
 

@@ -608,7 +608,6 @@ static void reset_sched(void) {
     s_clock_epoch_ns = 0;
     s_vbl_next_ns = 0;
     s_vbl_period_rem = 0;
-    s_vtime_period_rem = 0;
 #ifdef SR_SCHED_LIVENESS_TEST
     sched_liveness_reset();
 #endif
@@ -633,7 +632,6 @@ static void begin_clock_fixture(int paced, uint64_t host_us_now) {
     s_clock_epoch_ns = 0;
     s_vbl_next_ns = 0;
     s_vbl_period_rem = 0;
-    s_vtime_period_rem = 0;
     s_vbl_event_period_rem = 0;
     s_vbl_next_us = 0;
     s_vtime_us = 0;
@@ -4548,6 +4546,7 @@ static void test_vblank_runs_every_enabled_subintr(void) {
 static void test_idle_wait_runs_a_wait_that_came_due(void) {
     reset_sched();
     begin_clock_fixture(1, 0u);
+    s_vbl_next_us = 16683u;
     s_vbl_next_ns = 16683333u;                /* the next vblank, 16.7 ms out */
     int waiter = mk(0x234u, TH_WAIT_DELAY, 16);
     s_tcb[waiter].wake = 1000u;
@@ -4562,6 +4561,7 @@ static void test_idle_wait_runs_a_wait_that_came_due(void) {
     /* A suspended thread's due deadline cannot be run, so the idle wait still waits. */
     reset_sched();
     begin_clock_fixture(1, 0u);
+    s_vbl_next_us = 16683u;
     s_vbl_next_ns = 16683333u;
     int held = mk(0x235u, TH_WAIT_DELAY, 16);
     s_tcb[held].wake = 1000u;
@@ -4575,6 +4575,7 @@ static void test_idle_wait_runs_a_wait_that_came_due(void) {
     /* A deadline ahead of the vblank keeps its precise sleep. */
     reset_sched();
     begin_clock_fixture(1, 0u);
+    s_vbl_next_us = 16683u;
     s_vbl_next_ns = 16683333u;
     int sleeper = mk(0x236u, TH_WAIT_DELAY, 16);
     s_tcb[sleeper].wake = 5000u;
@@ -4589,8 +4590,7 @@ static void test_idle_wait_runs_a_wait_that_came_due(void) {
 /* #1296: a virtual clock with nothing to run goes to a deadline that comes before the next
  * VBLANK, as the paced clock sleeps to it. It used to add a whole display period, so a thread
  * that waited 100 us for the UMD drive woke up to 16.7 ms late whenever it was the only one.
- * MUTANT: without the virtual-clock branch in sched_idle_wait, the first check reads 16783 us
- * (the slice and a display period), not 300. A deadline past the next VBLANK keeps the step. */
+ * A later deadline stops first at the VBLANK. */
 static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) {
     reset_sched();
     begin_clock_fixture(0, 0u);
@@ -4608,10 +4608,7 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     expect(pick_next() == waiter && s_tcb[waiter].state == TH_READY,
            "idle wait, deterministic clock: the thread whose wait ended runs next");
 
-    /* A deadline the slice itself reaches: the thread runs, with no display-period step. On
-     * turbo the slice is 10 ms.
-     * MUTANT: the due-waiter return in sched_idle_wait stays paced-only -- 16783 us, and a
-     *   vblank, where 100 us pass; on turbo 26683 us where 10 ms pass. */
+    /* No idle slice, even when the running quantum would cover the wait. */
     reset_sched();
     begin_clock_fixture(0, 0u);
     s_det_clock = 1;
@@ -4622,7 +4619,7 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_cur = -1;
     sched_idle_wait();
     expect(s_vtime_us == 100u && s_pending_vblanks == 0u && pick_next() == brief,
-           "idle wait, deterministic clock: a wait the slice reaches runs with no display-period step");
+           "idle wait, deterministic clock: a wait due before the VBLANK runs with no display-period step");
     reset_sched();
     begin_clock_fixture(0, 0u);
     s_det_clock = 0;
@@ -4631,16 +4628,10 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_tcb[turbo_brief].wake = 5000u;
     s_cur = -1;
     sched_idle_wait();
-    expect(s_vtime_us == 10000u && pick_next() == turbo_brief,
-           "idle wait, turbo clock: a wait the 10 ms slice reaches runs with no display-period step");
+    expect(s_vtime_us == 5000u && pick_next() == turbo_brief,
+           "idle wait, turbo clock: a 5 ms wait costs no 10 ms running slice");
 
-    /* A deadline that is not a thread's to run (a transfer window's end) and that the slice
-     * reached: the idle wait returns with the clock at the slice, for its caller to serve it,
-     * and the thread still waiting is reached exactly on the next pass. The window is ended
-     * here by hand (sched_transfer_reset), standing in for the caller's pick_next, whose
-     * sched_transfer_window_step ends it in a run; the window has no owner thread in this cell.
-     * MUTANT: delete `if (source_due) return;` in sched_idle_wait -- the first pass goes on to
-     *   300 us, and the second to 400. */
+    /* The transfer window ends first. Stand in for pick_next by retiring it. */
     reset_sched();
     begin_clock_fixture(0, 0u);
     s_det_clock = 1;
@@ -4654,14 +4645,14 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_xfer_deadline = 50u;
     s_cur = -1;
     sched_idle_wait();
-    expect(s_vtime_us == 100u && s_pending_vblanks == 0u,
+    expect(s_vtime_us == 50u && s_pending_vblanks == 0u,
            "idle wait, deterministic clock: a due source that is not a thread's is left to the caller, with no step");
     sched_transfer_reset();
     sched_idle_wait();
     expect(s_vtime_us == 300u && pick_next() == behind,
            "idle wait, deterministic clock: the thread still waiting is then reached exactly");
 
-    /* A deadline after the next vblank: the clock steps one display period, as before. */
+    /* A deadline after the next vblank: stop at the edge. */
     reset_sched();
     begin_clock_fixture(0, 0u);
     s_det_clock = 1;
@@ -4671,8 +4662,8 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_tcb[late].wake = 20000u;
     s_cur = -1;
     sched_idle_wait();
-    expect(s_vtime_us == 100u + 16683u && s_tcb[late].state == TH_WAIT_DELAY,
-           "idle wait, deterministic clock: a deadline past the vblank keeps the display-period step");
+    expect(s_vtime_us == 16683u && s_tcb[late].state == TH_WAIT_DELAY,
+           "idle wait, deterministic clock: a deadline past the vblank stops at its edge");
 
     /* A deadline already behind the clock (its thread is suspended) does not hold it. */
     reset_sched();
@@ -4681,12 +4672,13 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_det_slice_us = 100u;
     s_vbl_next_us = 16683u;
     int held = mk(0x239u, TH_WAIT_DELAY, 16);
+    s_vtime_us = 100u;
     s_tcb[held].wake = 50u;
     s_tcb[held].suspended = 1;
     s_cur = -1;
     sched_idle_wait();
-    expect(s_vtime_us == 100u + 16683u,
-           "idle wait, deterministic clock: a deadline already passed leaves the display-period step");
+    expect(s_vtime_us == 16683u,
+           "idle wait, deterministic clock: a past deadline permits the step to the edge");
 
     /* The same suspended thread does not hide a later deadline: that one is reached exactly. */
     reset_sched();
@@ -4695,6 +4687,7 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_det_slice_us = 100u;
     s_vbl_next_us = 16683u;
     int stale = mk(0x23du, TH_WAIT_DELAY, 16);
+    s_vtime_us = 100u;
     s_tcb[stale].wake = 50u;
     s_tcb[stale].suspended = 1;
     int next = mk(0x23eu, TH_WAIT_DELAY, 16);
@@ -9998,6 +9991,77 @@ static void ff_reset(void) {
     if (ace_ff_requested()) ace_ff_toggle();
 }
 
+/* The second thread has higher priority. It must not steal the first wake
+ * when the two deadlines straddle the edge by less than a dispatch slice. */
+static void test_idle_edge_order(void) {
+    for (int det = 0; det <= 1; det++) {
+        reset_sched();
+        begin_clock_fixture(0, 0);
+        s_det_clock = det;
+        s_det_slice_us = 100u;
+        s_vtime_us = 16600u;
+        s_vbl_next_us = 16683u;
+        int early = mk(0x234u, TH_WAIT_DELAY, 32);
+        int late = mk(0x235u, TH_WAIT_DELAY, 16);
+        s_tcb[early].wake = 16682u;
+        s_tcb[late].wake = 16684u;
+        s_cur = -1;
+        sched_idle_wait();
+        scheduler_service_pending();
+        expect(pick_next() == early && s_vtime_us == 16682u && !s_vbl_count,
+               "#6101 weaker thread alone is due one us before the edge");
+        s_tcb[early].state = TH_DORMANT;
+        sched_idle_wait();
+        scheduler_service_pending();
+        expect(pick_next() < 0 && s_vtime_us == 16683u && s_vbl_count == 1u,
+               "#6101 edge runs before the stronger thread");
+        sched_idle_wait();
+        scheduler_service_pending();
+        expect(pick_next() == late && s_vtime_us == 16684u && s_vbl_count == 1u,
+               "#6101 stronger thread runs one us later");
+    }
+    s_det_clock = 0;
+    s_host_ns_fn = NULL;
+}
+
+static void edge_guest(CpuState *cpu) {
+    sched_delay_current(16683u);
+    expect(s_vtime_us == 16683u && s_vbl_count == 1u && g_test_vcount == 1u,
+           "#6101 VBLANK delivered once before an equal deadline resumes");
+    /* Some work before the two-period wait. The paced clock samples
+     * the controlled host, even in fast forward. */
+    g_test_host_ns += 1000000u;
+    sr_yield(cpu);
+    expect(s_vtime_us > 16683u && s_vtime_us < 33366u, "#6101 work consumes part of a period");
+    sched_delay_current(50051u - s_vtime_us);
+    expect(s_vtime_us == 50051u && s_vbl_count == 3u && g_test_vcount == 3u &&
+           s_vbl_next_us == 66733u && !s_pending_vblanks,
+           "#6101 two more periods including carry, then one us to the deadline");
+}
+
+static void test_idle_edge_cadence(void) {
+    for (int mode = 0; mode < 4; mode++) {
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(mode >= 2, 0u);
+        s_det_clock = mode == 1;
+        s_vbl_next_ns = 16683333u;
+        s_vbl_next_us = 16683u;
+        s_vbl_event_period_rem = s_vbl_period_rem = 20000u;
+        int saved = g_ace_on;
+        g_ace_on = mode == 3;
+        ace_ff_hold(g_ace_on);
+        g_test_body = edge_guest;
+        expect(sched_run(END_ENTRY, 0u, 0u) == 0 && s_vbl_count >= 3u,
+               "#6101 edge guest completed");
+        if (mode == 3) expect(sched_fast_forward_on(), "#6101 paced fast forward active");
+        g_ace_on = saved;
+    }
+    ff_reset();
+    s_det_clock = 0;
+    s_host_ns_fn = NULL;
+}
+
 /* The keys change nothing in an Authentic run or on the turbo clock. In an Enhanced or Ace run
  * on the paced clock, guest time runs SCHED_FAST_FORWARD_SPEED times the host clock from the
  * VBLANK that applies it, continuous across each change, VBLANK waits take that share of host
@@ -10037,7 +10101,7 @@ static void test_fast_forward_paces_the_guest_clock(void) {
     expect(s_ff_pace_anchor_ns == host_at_switch,
            "fast forward: guest time is continuous where it starts");
     expect(g_test_host_ns - host_at_switch ==
-               (deadline - host_at_switch) / SCHED_FAST_FORWARD_SPEED,
+               1u + (deadline - host_at_switch - 1u) / SCHED_FAST_FORWARD_SPEED,
            "fast forward: the VBLANK wait takes the fast-forward share of host time");
     const uint64_t p0 = pace_ns();
     const uint64_t h0 = g_test_host_ns;
@@ -11784,6 +11848,8 @@ int main(int argc, char **argv) {
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();
     test_paced_vtime_is_host_anchored();
+    test_idle_edge_order();
+    test_idle_edge_cadence();
     test_fast_forward_paces_the_guest_clock();
     test_fast_forward_speed_is_a_setting();
     test_pace_follows_a_screen_near_the_psps_rate();

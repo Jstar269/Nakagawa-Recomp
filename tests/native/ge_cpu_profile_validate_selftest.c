@@ -2925,7 +2925,8 @@ static void test_ge_wide_fill(void) {
  * leaves it, blended once; a case with none must leave both wings as the background clear did, or,
  * where the frame was shown between two strips (SM_SHOWN), black: a new frame has begun. */
 #define STRIP_C 0x80c08040u   /* half transparent, so an effect drawn twice shows */
-enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16, SM_MASK = 32, SM_TRI = 64, SM_XFORM = 128, SM_SHOWN = 256 };
+enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16, SM_MASK = 32, SM_TRI = 64, SM_XFORM = 128, SM_SHOWN = 256,
+       SM_LOW = 512 };
 typedef struct { float x0, x1; int s0, s1; uint32_t c; int mode; } WideStrip;   /* s0..s1: its clip columns */
 typedef struct { const char *name; uint32_t left, right; int n; WideStrip s[8]; } WideStripCase;
 static const WideStripCase k_wide_strip_cases[] = {
@@ -3001,6 +3002,16 @@ static const WideStripCase k_wide_strip_cases[] = {
     { "a menu's clip area",
       0u, 0u, 1, {
       { 0.0f, 480.0f, 100, 163, STRIP_C, SM_SHORT } } },
+    /* Fill rules in ENHANCEMENT_CONTRACT.md section 10.8 (#5870). */
+    { "a full-width menu clipped to part of the screen height",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_SHORT } } },
+    { "a full-width menu clipped to the lower part of the screen",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_LOW } } },
+    { "one textured whole-screen sprite",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_TEX } } },
     { "a panel over the left edge, full height",
       0u, 0u, 1, {
       { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
@@ -3155,7 +3166,7 @@ static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, 
         W(0x21, 1u);
         W(0xDF, (s[i].mode & SM_ADD) ? 0xA2u : 0x32u);          /* source alpha, then 1 - alpha or FIX */
         W(0x1E, (s[i].mode & SM_TEX) ? 1u : 0u);
-        W(0xD4, (uint32_t)s[i].s0);
+        W(0xD4, ((s[i].mode & SM_LOW) ? 72u << 10 : 0u) | (uint32_t)s[i].s0);
         W(0xD5, ((s[i].mode & SM_SHORT) ? 200u << 10 : 271u << 10) | (uint32_t)s[i].s1);
         at = s_wide_vc;
         wide_vtx(s[i].c, s[i].x0, 0.0f);

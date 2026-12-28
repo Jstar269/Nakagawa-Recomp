@@ -161,6 +161,54 @@ static uint32_t h_ExitDeleteThread(CpuState *s) {
     s_exit_delete_request = 1;
     return h_ExitThread(s);
 }
+/* SR_WAIT_TIMING=1 (#6101). Fit max(request, 200 + settle/MHz) + back/MHz
+ * to PSP-WAIT-KINDS-001 (PSP-3000 median, 10 and 500 us at 222 and 333 MHz).
+ * These are fitted cycle counts. PSP-THREAD-COSTS-001 corroborates the shape
+ * only (CAPTURED). Other inputs are extrapolations, including 1 and 2 us,
+ * for which the PSP sometimes returned immediately. Only the two plain
+ * syscalls below use the fit. Runtime delays keep their own deadlines. */
+#define WAIT_TIMING_FLOOR_US 200u
+#define WAIT_TIMING_DELAY_SETTLE 1200u     /* CPU cycles */
+#define WAIT_TIMING_DELAY_BACK 5600u
+#define WAIT_TIMING_TIMEOUT_SETTLE 1300u
+#define WAIT_TIMING_TIMEOUT_BACK 8700u
+
+static int s_wait_timing = -1;              /* -1 until SR_WAIT_TIMING is read */
+int wait_timing_on(void) {
+    if (s_wait_timing < 0) {
+        const char *on = getenv("SR_WAIT_TIMING");
+        s_wait_timing = on && strcmp(on, "1") == 0;
+        if (s_wait_timing)
+            fprintf(stderr, "WAIT_TIMING: on, fitted DelayThread and WaitSema deadlines "
+                            "(PSP-WAIT-KINDS-001), CPU clock %u MHz\n",
+                    (unsigned)sr_power_cpu_clock_mhz());
+    }
+    return s_wait_timing;
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+/* 1 or 0, or -1 to read SR_WAIT_TIMING again. */
+void sr_hle_test_wait_timing(int on) { s_wait_timing = on; }
+#endif
+
+static uint64_t wait_timing_us(uint64_t usec, uint32_t settle, uint32_t back) {
+    if (usec == 0u || !wait_timing_on()) return usec;
+    uint32_t mhz = sr_power_cpu_clock_mhz();
+    if (mhz == 0u) mhz = SR_POWER_BOOT_CPU_MHZ;
+    /* In cycles, so that the two fractions are rounded once, together. */
+    const uint64_t floor_cycles = (uint64_t)WAIT_TIMING_FLOOR_US * mhz + settle;
+    if (usec > floor_cycles / mhz) {
+        const uint64_t way_back = ((uint64_t)back + mhz / 2u) / mhz;
+        return usec > UINT64_MAX - way_back ? UINT64_MAX : usec + way_back;
+    }
+    return (floor_cycles + back + mhz / 2u) / mhz;
+}
+uint64_t wait_timing_delay_us(uint64_t usec) {
+    return wait_timing_us(usec, WAIT_TIMING_DELAY_SETTLE, WAIT_TIMING_DELAY_BACK);
+}
+uint64_t wait_timing_timeout_us(uint64_t usec) {
+    return wait_timing_us(usec, WAIT_TIMING_TIMEOUT_SETTLE, WAIT_TIMING_TIMEOUT_BACK);
+}
+
 /* The delay of DelayThread and DelaySysClockThread: 0 when it runs its course, or the result a
  * sceKernelReleaseWaitThread ended it with (sched_release_thread_delay). */
 static uint32_t delay_thread_for_usec(uint64_t usec) {
@@ -175,7 +223,7 @@ static uint32_t h_DelayThread(CpuState *s) {
     const uint32_t refused = hle_wait_refused();
     if (refused) return refused;
     if (A0 == 0) return 0;
-    return delay_thread_for_usec(A0);
+    return delay_thread_for_usec(wait_timing_delay_us(A0));
 }
 /* sceKernelDelayThreadCB: delays the calling thread while servicing callbacks.
  * PSP-3001 6.6.1 hardware measurement (#340): sceKernelDelayThreadCB(0) returns 0

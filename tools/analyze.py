@@ -701,7 +701,7 @@ EXTRA_SPAN_ENV = "TITLE_EXTRA_SPANS"
 
 
 def parse_extra_spans(text, source=EXTRA_SPAN_ENV):
-    """Parse one explicit ``"lo,hi"`` executable span into ``[(lo, hi)]``.
+    """Parse colon-separated lo,hi pairs in guest address order.
 
     An empty/whitespace-only string means *no* extra span. `source` only names the
     origin in error messages (an environment variable or a command-line option), so
@@ -713,6 +713,16 @@ def parse_extra_spans(text, source=EXTRA_SPAN_ENV):
     text = text.strip()
     if not text:
         return None
+    spans = []
+    for pair in text.split(":"):
+        lo, hi = _extra_span(pair, source)
+        if spans and lo < spans[-1][1]:
+            raise RuntimeError(f"{source} spans must be ordered and disjoint")
+        spans.append((lo, hi))
+    return spans
+
+
+def _extra_span(text, source):
     parts = [part.strip() for part in text.split(",")]
     if len(parts) != 2:
         raise RuntimeError("%s must look like 'lo,hi' (got %r)" % (source, text))
@@ -728,7 +738,7 @@ def parse_extra_spans(text, source=EXTRA_SPAN_ENV):
         raise RuntimeError("%s requires hi > lo (got %r)" % (source, text))
     if hi > UINT32_END_MAX:
         raise RuntimeError("%s exceeds the 32-bit guest address space (got %r)" % (source, text))
-    return [(lo, hi)]
+    return lo, hi
 
 
 def analyzer_span_from_env(environ=None):

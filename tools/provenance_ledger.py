@@ -972,18 +972,205 @@ def rule_admits_doc_file(path: str, blobs: dict[str, bytes]) -> bool:
     return rule_refusal_for_doc_file(path, blobs) is None
 
 
+# Issue forms, game descriptions and Ace packages (owner decision 2026-12-28, #5197).
+_FORM_PATH = re.compile(r"\.github/ISSUE_TEMPLATE/[a-z]+(?:_[a-z]+)*\.yml")
+_DECLARATIONS = {
+    ".github/ISSUE_TEMPLATE/": "issue form",
+    "assets/titles/": "title",
+    "assets/enhancements/": "Ace",
+}
+
+
+def new_file_rule(path: str) -> str:
+    for prefix, rule in _DECLARATIONS.items():
+        if path.startswith(prefix):
+            return rule
+    return "documentation" if path.startswith("docs/") else "test-file"
+
+
+def _form_yaml(text: str) -> Any:
+    """Read the forms' two-space block mappings, lists and literal text. Refuse other YAML."""
+    lines = [(len(line) - len(line.lstrip(" ")), line.strip()) for line in reversed(text.split("\n"))
+             if line.strip() and not line.lstrip().startswith("#")]
+
+    def block(indent: int) -> Any:
+        if not lines or lines[-1][0] != indent:
+            raise ValueError("missing YAML value or wrong indentation")
+        sequence = lines[-1][1].startswith("- ")
+        result: Any = [] if sequence else {}
+        while lines and lines[-1][0] >= indent:
+            level, item = lines.pop()
+            if level != indent or sequence != item.startswith("- "):
+                raise ValueError("mixed YAML blocks or wrong indentation")
+            if sequence:
+                value = item[2:]
+                if re.match(r"[a-z_]+:(?: |$)", value):
+                    lines.append((indent + 2, value))
+                    result.append(block(indent + 2))
+                    continue
+            else:
+                key, sep, value = item.partition(":")
+                if not sep or not re.fullmatch("[a-z_]+", key) or (value and not value.startswith(" ")):
+                    raise ValueError("invalid YAML key")
+                if key in result:
+                    raise ValueError("duplicate YAML key")
+                value = value.lstrip()
+                if not value:
+                    result[key] = block(indent + 2)
+                    continue
+                if key in ("labels", "assignees", "projects") and value.startswith("[") and value.endswith("]"):
+                    items = [part.strip() for part in value[1:-1].split(",")]
+                    if not all(re.fullmatch(r'("[\w./-]+"|[\w./-]+)', part) for part in items):
+                        raise ValueError("unsupported YAML list")
+                    result[key] = items
+                    continue
+                if value in ("|", "|-"):
+                    if not lines or lines[-1][0] != indent + 2:
+                        raise ValueError("wrong literal indentation")
+                    while lines and lines[-1][0] >= indent + 2:
+                        lines.pop()
+                    result[key] = "|"
+                    continue
+            if re.fullmatch(r"'(?:[^']|'')*'|\"[^\"\\]*\"", value):
+                value = value[1:-1]
+            elif not value or value[0] in "-?:,[]{}#&*!|>'\"%@\x60" or re.search(r":(?: |$)| #", value):
+                raise ValueError("unsupported YAML scalar")
+            if sequence:
+                result.append(value)
+            else:
+                result[key] = value
+        return result
+
+    return block(0)
+
+
+def _form_refusal(data: bytes) -> str | None:
+    reason = _doc_content_refusal(data)
+    if reason:
+        return reason
+    text = data.decode("utf-8")
+    if re.search(r"[\t\u2028\u2029]", text):
+        return "unsupported YAML whitespace"
+    try:
+        form = _form_yaml(text)
+    except (ValueError, RecursionError) as error:
+        return f"invalid issue form YAML: {error}"
+    keys = {"name", "description", "title", "labels", "assignees", "projects", "type", "body"}
+    if not isinstance(form, dict) or form.keys() - keys:
+        return "the form must be a mapping with only issue form keys"
+    if not all(isinstance(form.get(key), str) and form[key] for key in ("name", "description")):
+        return "the form needs a name and description"
+    if not isinstance(form.get("body"), list) or not form["body"]:
+        return "the form needs a nonempty body list"
+    for item in form["body"]:
+        if not isinstance(item, dict) or item.get("type") not in (
+            "markdown", "textarea", "input", "dropdown", "checkboxes",
+        ):
+            return "each body item needs a supported type"
+    # Permit plain repository URLs and Markdown links to them. Reject ambiguous link syntax.
+    local = r"https://github\.com/jstar269/nakagawa-recomp(?:/(?!\.\.)[a-z0-9_.-]+)*/?(?:#[a-z0-9_-]+)?"
+    screened = re.sub(r"\]\(" + local + r"\)", "", text, flags=re.I | re.ASCII)
+    screened = re.sub(r"(?<!\S)" + local + r"(?=\s|$)", "", screened, flags=re.I | re.ASCII)
+    if re.search(r"(?i)//|www\.|[\w+.-]+:\S|\]\s*[(\[:]|[<>\\&@]|\w+/\w+#", screened):
+        return "the form may link outside this repository"
+    return None
+
+
+def _json_refusal(name: str, data: bytes, *, title: bool) -> str | None:
+    # Like the rule itself, validators and schemas come from the trusted checkout, never blobs.
+    if __package__:
+        from . import enhancement_package, json_schema_subset, title_manifest
+    else:
+        import enhancement_package  # type: ignore[no-redef]
+        import json_schema_subset  # type: ignore[no-redef]
+        import title_manifest  # type: ignore[no-redef]
+
+    stem = name.removesuffix(".json")
+    if not name.endswith(".json") or not (
+        title_manifest.DISC_ID_RE.fullmatch(stem) if title else re.fullmatch(enhancement_package.PACKAGE_FILE_STEM, stem)
+    ):
+        return "the name must use a disc ID for a title or a lowercase disc ID and kind for an Ace package"
+    try:
+        text = data.decode("utf-8")
+        document = title_manifest.loads_manifest(text)
+        decoded = json.dumps(document, ensure_ascii=False, allow_nan=False)
+    except UnicodeDecodeError:
+        return "the file is not UTF-8 text"
+    except (ValueError, RecursionError):
+        return "invalid JSON, duplicate keys or excessive nesting"
+    pending: list[Any] = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str) and len(value) > 512:
+            return "a JSON string exceeds 512 characters"
+    reason = _data_refusal(text) or _data_refusal(decoded)
+    if reason:
+        return reason
+    schema = "title_manifest" if title else "enhancement_package"
+    try:
+        raw = (ROOT / "assets" / f"{schema}.schema.json").read_bytes()
+        json_schema_subset.DeclarationValidator(json.loads(raw)).validate(document)
+    except (OSError, ValueError, RecursionError, json_schema_subset.SchemaDefinitionError):
+        return f"the file did not pass the trusted {schema} schema"
+    try:
+        if title:
+            title_manifest.validate_manifest(document)
+            if document.get("disc", {}).get("id") != stem:
+                return "the name does not match the title's disc ID"
+        else:
+            enhancement_package.validate_package(document)
+            if document.get("status") == "experimental":
+                # The audit passes over an Experimental package, so only the lane's own fields qualify here:
+                # a site's plain digest gives its instruction away, and a file patch carries bytes.
+                site_data = enhancement_package.TIMING_PACKAGE_KEYS | enhancement_package.OPTIONAL_TIMING_PACKAGE_KEYS
+                if document.keys() & (site_data - {"executable_sha256"}):
+                    return "an Experimental package with sites, data files or file patches needs a maintainer"
+                for where, value in enhancement_package._published_strings(document, "$"):
+                    if not where.endswith(".address") and any(
+                            pattern.search(value) for pattern, _ in enhancement_package._PUBLISHED_TEXT_REFUSED):
+                        return "the text of an Experimental package holds an address, an instruction or encoded bytes"
+            else:
+                if enhancement_package.published_package_findings(document):
+                    return "the package must pass the published package checks"
+                if not name.startswith(document["disc_id"].lower() + "-"):
+                    return "the name does not match the package's disc ID"
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return f"the trusted {schema} validator refused the file"
+    return None
+
+
 def rule_admits_new_file(path: str, blobs: dict[str, bytes]) -> bool:
-    """True when a class rule (test file or documentation page) admits ``path`` as a new public path."""
-    if is_rule_doc_path(path):
-        return rule_admits_doc_file(path, blobs)
-    return rule_admits_test_file(path, blobs)
+    """True when a class rule admits this new public path."""
+    return rule_refusal_for_new_file(path, blobs) is None
 
 
 def rule_refusal_for_new_file(path: str, blobs: dict[str, bytes]) -> str | None:
-    """The refusal of the class rule whose shape ``path`` has (the test-file rule for any other path)."""
-    if is_rule_doc_path(path) or path.startswith("docs/"):
+    """The refusal of the class rule whose shape the path has."""
+    rule = new_file_rule(path)
+    if rule == "documentation":
         return rule_refusal_for_doc_file(path, blobs)
-    return rule_refusal_for_test_file(path, blobs)
+    if rule == "test-file":
+        return rule_refusal_for_test_file(path, blobs)
+    name = path.split("/", 2)[2]
+    if any(p.search(path) for p in TEST_RULE_HIGH_RISK_NAMES):
+        return "the name is one policy_sync.py --apply never adds on its own"
+    if path not in blobs:
+        return "the candidate tree does not carry the file"
+    if len(blobs[path]) > 65536:
+        return "the file is larger than 65536 bytes"
+    folded = _fold(path)
+    if any(other != path and _fold(other) == folded for other in blobs):
+        return "the path collides with another under case and Unicode folding"
+    if rule == "issue form":
+        if name == "config.yml" or not _FORM_PATH.fullmatch(path):
+            return "the name must be lowercase words joined by underscores, never config.yml"
+        return _form_refusal(blobs[path])
+    return _json_refusal(name, blobs[path], title=rule == "title")
 
 
 _RULE_ENTRIES: list[tuple[bytes, frozenset[str]]] = []
@@ -1064,8 +1251,8 @@ def split_rule_test_files(
 
     Returns ``(residual candidate profile, rule-added paths, rule-removed paths)``. A path the
     candidate profile adds is a rule's when it is new to the base tree, the base profile does
-    not classify it, the candidate profile includes it and the test-file or the documentation
-    class rule admits its bytes (``rule_admits_new_file``). Only a test is ever removed by a rule:
+    not classify it, the candidate profile includes it and a trusted class rule admits its bytes
+    (``rule_admits_new_file``). Only a test is ever removed by a rule:
     a removed page still needs an authority. A path the
     candidate profile drops is the rule's when the base ledger lists it under the rule (it has
     no path-specific record), the candidate tree no longer carries it and the candidate profile
@@ -2209,7 +2396,9 @@ def _class_for(path: str, record: dict | None, blobs: dict[str, bytes] | None = 
         return "synthetic_fixture", dict(TEST_RULE_EVIDENCE)
     # The root ``fixtures/`` prefix stays while a trusted base can still carry the tree there:
     # a refresh classes the base's entries with this rule too.
-    if path.startswith(("fixtures/", "tests/fixtures/")) or "/test_" in path or path.startswith("tools/test_"):
+    if path.startswith(("fixtures/", "tests/fixtures/")) or (
+        "/test_" in path and not _FORM_PATH.fullmatch(path)
+    ):
         return "synthetic_fixture", {"source": "path-reviewed fixture/test census",
                                       "statement": "fixture or test data is synthetic and contains no retail bytes"}
     if path.startswith("docs/") or path.endswith(DOCUMENTATION_SUFFIXES) or path in DOCUMENTATION_NAMES:

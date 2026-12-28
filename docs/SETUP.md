@@ -2102,9 +2102,14 @@ your own cheat file and one for the database, and your cheat file is never rewri
   start it with cheats on and choices saved, and says to rebuild the package.
 - `--cheats-file=<path>` reads the file you name as it is written; choices do not apply to it.
 
-The panel checks each cheat for a PSP's memory layout. Two refusals are known only to a running
-game and appear in its window's marker and its log, not in the panel: a write into code the
-recompiler translated, and an address in a game whose image is not where a PSP has it.
+**While playing.** Start with Cheats on and a file for this game. Pause and choose **Cheats**.
+Use **Next** and **Previous** to check each entry. The page shows the line and reason for a
+refusal or a write held on the last frame, including writes into translated code. The library
+cannot check those addresses before launch. A file refused as a whole has no list. Check the log.
+
+**Turn on** and **Turn off** change the next frame and last until you close the game. Turning a
+cheat off stops further writes. It cannot undo earlier changes to the game or its saves. Use the
+library to save choices for later starts. The menu has no Cheats page during online play.
 
 **Turning them on.** Either of:
 
@@ -2232,9 +2237,8 @@ The other cheats in the file still run.
 | Code lines past the 262,144 the reader keeps for one disc; cheats past the first 4,096 for one disc are not read and are counted | a file cannot make the game start with gigabytes of cheat records (the bound is about 20 MiB at the peak of reading a file and about 17 MiB after it, beside the file's own text; a file over 64 MiB is refused whole) |
 | A write that lands in the game's code (a "code write") | a recompiled game runs the code translated when its package was built and does not read its code from memory again, so the write could not change what the game does |
 
-The last row is the difference from an emulator that matters most: cheats that patch instructions
-(many "60 FPS" and "widescreen" codes) cannot work here, and are refused instead of doing nothing
-quietly. Cheats that write values (health, money, items, timers the game stores as data) work.
+Instruction changes need a separate build. See [Private code patches](TITLE_CODEGEN_PLAN.md#private-code-patches).
+The pause menu changes data writes only.
 
 **Runs that refuse every cheat**, each with a `CHEATS:` line saying so:
 

@@ -1692,6 +1692,10 @@ int ge_timing_on(void);
  * something to do about the list in flight (0: now, UINT64_MAX: nothing), and doing it. */
 uint64_t ge_async_next_deadline_us(void);
 void ge_async_service_due(CpuState *s);
+/* Fitted deadlines (#6101). Off preserves the request, zero stays zero. */
+int wait_timing_on(void);
+uint64_t wait_timing_delay_us(uint64_t usec);
+uint64_t wait_timing_timeout_us(uint64_t usec);
 void hle_sas_guest_reset(void);
 extern MsgPipe s_msg_pipes[MSG_PIPE_MAX];
 MsgPipe *msg_pipe_find(uint32_t uid);

@@ -4039,7 +4039,9 @@ class GateCodeTests(unittest.TestCase):
 
     def test_a_change_to_the_audit_needs_the_approval(self) -> None:
         for path in ("tools/publish_audit.py", "tools/policy_sync.py", "tools/publication_policy.py",
-                     "tools/nk_core/git_isolation.py", ".gitattributes"):
+                     "tools/nk_core/git_isolation.py", ".gitattributes",
+                     # What the title and Ace class rules judge a new file by (tools/provenance_ledger.py).
+                     "assets/title_manifest.schema.json", "assets/enhancement_package.schema.json"):
             with self.subTest(path=path):
                 trusted = {path: "1"}
                 candidate = {path: "2"}

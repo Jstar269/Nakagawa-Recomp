@@ -5904,7 +5904,7 @@ static bool package_validate_variant(const JsonNode *package,
     if (!enhancement_package_id || !enhancement_package_id[0]) {
         if (recorded || recorded_hook || declaration || hook_declaration ||
             symbol_map || hook_symbol_map || explicit_symbol_map || explicit_map_digest ||
-            obj_get(options, "enhancement_package_epoch")) {
+            obj_get(options, "cheat_stock_sha256") || obj_get(options, "enhancement_package_epoch")) {
             snprintf(error, error_size,
                      "The package in the authentic package folder is an enhanced build.");
             return false;

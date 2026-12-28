@@ -337,6 +337,7 @@
     X("SR_VRAMDUMP_DIR", "path", "unset (VRAM dump refused)", "hle_display.c", "Existing output directory required when SR_VRAMDUMP selects VRAM dumps.") \
     X("SR_VSYNC", "number", "1 (vsync on)", "gpu_sdl3vk/sdl3vk.c", "Set to 0 to request presenting without vsync; unset or non-zero keeps vsync.") \
     X("SR_VULKAN_VALIDATION", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c", "Enables Vulkan validation layers when the value parses as a nonzero integer.") \
+    X("SR_WAIT_TIMING", "string", "off (enabled only when exactly \"1\")", "hle_kernel_thread.c", "Use fitted DelayThread and timed WaitSema deadlines in any mode.") \
     X("SR_WAKELOG", "flag-presence", "off", "debug.h,hle.c,sched.c", "When set, logs thread wakeups to stderr and enables the misc debug category.") \
     X("SR_WATCH", "string", "unset (no watch)", "flight_recorder.c", "Memory watch region given as ADDR:LEN.") \
     X("SR_WATCHDOG_EXIT", "number", "0 (disabled)", "hle_display.c", "Aborts after this many vblanks with no new frame when above zero.") \

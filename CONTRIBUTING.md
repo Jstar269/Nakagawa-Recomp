@@ -46,7 +46,8 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    `PUBLIC_EXPORT.json`, `assets/public_provenance_ledger.json` and `assets/public_source_profile.json`. A new test file the [test-file class rule](#new-test-files) covers,
    or a deleted one the ledger lists under that rule, needs nothing more: the tool publishes it (or drops it) and
    stages the profile and the ledger. So does a new page the [documentation class rule](#new-documentation-pages)
-   covers. Adding or removing any other file is a new public path: the tool refuses it,
+   covers and a qualifying [issue form, title or Ace package](#new-forms-titles-and-ace-packages).
+   The tool refuses other additions and removals,
    so say so in the pull request and a maintainer admits it. The table below lists each refusal.
 7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by:` line per tool
    ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
@@ -87,7 +88,8 @@ note), credited in `CREDITS.md`, and admitted.
 Run `make contrib-refresh`, or leave this to a maintainer. Never edit the three provenance controls by hand. Two of
 them, `PUBLIC_EXPORT.json` and `assets/public_provenance_ledger.json`, are generated from a private trusted ledger
 that contributors don't have; the third, `assets/public_source_profile.json`, changes only through an admission or the
-[test-file](#new-test-files) and [documentation](#new-documentation-pages) class rules. For each published file, the
+[test-file](#new-test-files), [documentation](#new-documentation-pages),
+[form, title and Ace](#new-forms-titles-and-ace-packages) class rules. For each published file, the
 ledger records where it came from and the evidence for that (its classification and evidence). It
 carries no content hash: the maintainer's **Trusted provenance attestation** regenerates every file's
 SHA-256 from the private authority at landing and compares the committed claims with it, so editing an
@@ -186,15 +188,21 @@ public path, which a maintainer admits. A page the rule refuses (one that discus
 from, for example) keeps the per-path route, and `contrib-refresh` names the reason. The
 [full rule](docs/PUBLICATION_READINESS.md#the-documentation-class-rule) lists each condition exactly.
 
+### New forms, titles and Ace packages
+
+Stage the new file and run `make contrib-refresh`. A qualifying issue form, game description or Ace package
+needs no admission. The [rules](docs/PUBLICATION_READINESS.md#issue-forms-title-manifests-and-ace-packages)
+give the file names, formats and limits. Deleting or renaming a file still needs a maintainer.
+
 **If the tool refuses, say so in the pull request.** It exits non-zero, prints a code, and writes
 nothing. A maintainer then admits, withdraws or resolves the path; you never need to work around the
 refusal.
 
 | Refusal | What it means | What to put in the pull request |
 | --- | --- | --- |
-| `NEW_PUBLIC_PATH` | Your change adds a path with no public entry that neither the [test-file class rule](#new-test-files) nor the [documentation class rule](#new-documentation-pages) covers; the message says why. | Where the file came from: written by you, or derived from which project, at which revision, and under which license. |
+| `NEW_PUBLIC_PATH` | No class rule covers the new path. The message says why. | Where the file came from: written by you, or derived from which project, at which revision, and under which license. |
 | `REMOVED_PUBLIC_PATH` | Your change deletes a path that has a public entry other than a test the ledger lists under the rule (one with no record of its own). | That the path is gone and why; a maintainer withdraws the record. |
-| `POLICY_CHANGED` | The source policy profile itself changed (`assets/public_source_profile.json`) beyond the tests and pages the rules cover. | That you changed the profile and why; profile edits are a maintainer decision. |
+| `POLICY_CHANGED` | The source policy profile (`assets/public_source_profile.json`) changed beyond what the class rules cover. | That you changed the profile and why; profile edits are a maintainer decision. |
 | `UNRESOLVED_ENTRY` | A changed path's public entry still carries no resolved claim. | Which path it is; a maintainer resolves the record. |
 | `CHANGED_PATH_NOT_PUBLIC` | A changed path has no committed public entry in either direction. | Which path it is and where its content came from. |
 
@@ -627,8 +635,9 @@ a pass.
 ### What admission means for your pull request
 
 A new file is a new public path, and only the maintainer can admit one: the provenance record that covers it is
-private. The exceptions are a test the [test-file class rule](#new-test-files) covers and a page the
-[documentation class rule](#new-documentation-pages) covers, which need no admission. In your pull request, say who wrote each new file (and with which AI tool, if any) or, for code from
+private. Qualifying [tests](#new-test-files), [pages](#new-documentation-pages),
+[issue forms, titles and Ace packages](#new-forms-titles-and-ace-packages) need no admission.
+In your pull request, say who wrote each new file (and with which AI tool, if any) or, for code from
 another project, the project, exact revision and licence. List the new files in the pull request; do not edit `PUBLIC_EXPORT.json` or the ledger to make the check pass. The maintainer admits each new
 file's origin: its class and, for imported code, the upstream project, revision and licence. Your later edits to
 a file you wrote need no new admission, as long as that claim still holds. The exception is a file imported

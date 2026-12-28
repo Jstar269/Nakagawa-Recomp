@@ -268,23 +268,19 @@ proposals. Each claim covers only the exact fixture named:
   release rule. The `sceAudioSRC*` handlers (`h_AudioSRCChReserve`, `h_AudioSRCChRelease` and
   `h_AudioSRCOutputBlocking`, #339) share its slot and implement the 2026-10-15 SRC measurements.
 - **DMAC alignment and overlap cells** (issue #303; `CASE=dma-cells`):
-  `NOT_RUN`. The source-owned buffer matrix covers both APIs, unaligned source
+  93 records passed. The source-owned buffer matrix covers both APIs, unaligned source
   and destination residues, paired unaligned addresses, and overlap in both
   directions. It records cache-disciplined copy observations and owned-buffer
   guards; the previously measured size matrix is not repeated. The Tier S
   invalid-tail cells below were measured on 2026-11-03 and the Tier B cells on
   2026-11-06. Both tiers exercise only
   zero-length pointer validation and bounded copies wholly inside owned RAM.
-  Kernel validation of an actually invalid span, including the K3/K4 atomicity
-  distinction, remains in the works under #303.
 
 **DMA invalid-tail cells (issue #303).**
 
 The old destination-tail shape issued a DMA write beyond probe ownership and
 therefore remains `SKIP`. The new `dma-invalid-tail-s0` and four existing
-`dma-invalid-tail-*` launch names use two bounded tiers. Their results are
-`NOT_RUN` until a physical PSP run is recorded. These are oracle measurements,
-not claims about the emulator or runtime.
+`dma-invalid-tail-*` launch names use the two bounded tiers measured below.
 
 Each launch obtains one page-aligned partition-2 block from sysmem's
 HighAligned type (4, alignment `0x1000`) with `sceKernelAllocPartitionMemory`.
@@ -382,8 +378,10 @@ overrun; it cannot distinguish K3 from K4 and does not make the declared
 payload end an invalid physical address. No cell sends a destination tail
 outside ownership, enters VRAM (`0x04000000..0x041FFFFF`), targets kernel/MMIO
 memory, uses an assumed top-of-RAM address, or re-enables the 1 MiB invalid-tail
-variant (`PSP_LARGE_MEMORY=0` remains in force). An actually invalid-span probe
-and its K3/K4 result remain in the works under #303.
+variant (`PSP_LARGE_MEMORY=0` remains in force). On 2026-12-28 the maintainer
+ruled out running a copy past the end of memory on a PSP because it can hang
+the console (#303). K3 versus K4 stays unmeasured. The runtime refuses the
+whole request without copying any bytes or notifying the renderer.
 
 - **Zero-duration thread yield and callback behavior** (scheduler work tracked
   by #340, related to #290; `CASE=delay-zero`; exact cells
@@ -5489,7 +5487,7 @@ S, T and D are the words `vpfxs`, `vpfxt` and `vpfxd` leave pending.
 | --- | --- | --- |
 | `vrcp`, `vrsq`, `vsin`, `vcos`, `vexp2`, `vlog2`, `vsqrt`, `vasin`, `vnrcp`, `vnsin`, `vrexp2`, `vdiv` | A prefix acts on the last lane only, by the fields of lane 0, as on `.s` | `prefix_sat`, `prefix_consume` |
 | `vadd.s/.p/.t` and the last lane above | A swizzle that names a lane past the width writes +0 | `prefix_ctrl`, `prefix_sat` |
-| `vscl` | T applies, with every lane's swizzle read as `x`, a constant's index too | `prefix_consume`, `prefixes` |
+| `vscl` | T applies, but its swizzle is the scalar's own row, a constant's index too (the rows have a scalar in row 0) | `prefix_consume`, `prefixes` |
 | `vcrs.t` | The S swizzle is ignored and the negate applies | `prefix_consume` |
 | `vneg`, `vabs` | A negated lane stays negated; `vabs` takes the absolute value under the negate | `prefix_consume` |
 | `vone`, `vidt` | The S negate applies to the constant | `prefix_consume` |
@@ -5503,21 +5501,37 @@ sine and zero lanes first and takes the cosine of what that register then holds 
 destination overlaps S writes z, then y, then x, each reading S as it is by then (`overlap_vcrsp`). A product
 below the smallest normal is a zero of its sign even where rounding would reach the smallest normal (`fcr31`).
 
-Refused by name in both lanes, because one line per form does not fix a rule. These need a PSP read:
+`PSP-VFPU-PREFIX-002` (69 forms, most at `.q`) and `PSP-VFPU-PREFIX-003` (64 more, the pair, triple and matrix
+widths) fix the rules of the other forms; `check_vfpu_prefix_forms_measured` holds their rows as digests. What no row
+covers is refused, or extended by a rule and listed here.
 
-- `vcrsp.t`, `vqmul.q`, `vtfm` and `vhtfm` under any prefix (only the last result lane changes);
-- `vmmov` under an S or D prefix and `vmscl` under any prefix (the first column is unchanged, the others are not recorded);
-- `vrot` under an S prefix (the sine lanes change, the cosine does not);
-- lane 0's write mask on a last-lane form wider than `.s`;
-- an integer unpack whose S swizzle leaves the width (it replays an earlier word of the prefix unit);
-- `vcrsp.t` with its destination on T.
+Refused by name in both lanes. These need a PSP read:
 
-Extended by rule and not recorded: the +0 lane for `vsub`, `vmul` and `vscl`; `vcrs.t` with a constant or a partly
-negated operand; a T negate on `vfad`, `vavg` and `vbfy`; the T prefix of `vbfy2`, whose one row fits either reading;
-an absolute value or a constant in S on `vc2i.s`, `vus2i` and `vs2i` (recorded on `vuc2i.s` only); a constant lane
-under `vabs`, which keeps its own abs bit; the D write mask on `vsat1`. Unchanged and not recorded: a swizzle past the
-width on `vmin`, `vmax`, the compares, `vmov` and the dot forms, a swizzle in a lane past the width, `vzero` under a
-negate, and `vmmul`, `vmidt`, `vmzero` and `vmone` under a prefix past the first column.
+- a prefix on `vmscl` or `vmmov` whose destination holds a lane of the source or the scalar, because the order of the
+  writes is not recorded, and a prefix on the second encoding of `vmscl`;
+- a prefix on a size no assembler writes: `vmmov.s`, `vmscl.s`, and a transform of a size other than its own two;
+- an integer unpack or a pair pack whose S swizzle leaves the width (it replays an earlier word of the prefix unit).
+
+Extended by rule and not recorded. `check_lane_past_width_is_zero`, `check_prefix_constants_a_form_selects` and
+`check_transform_lane_past_width` pin the first three in both lanes:
+
+- the +0 of a lane past the width in `vsub` and `vmul`; in `vscl` and `vmscl` where 0 times the scalar is -0 or a NaN;
+  in `vmov`, `vabs`, `vneg`, `vsat0`, `vsat1`, `vmin`, `vmax`, the compares and `vcmovt` at `.s` and `.p`; in `vcmovf`,
+  and `vcmovt` under a condition other than 1 and 6; and under a negate bit anywhere but in `vadd` and `vneg.t`, the
+  last column of `vmmov` included;
+- `vabs` of a constant, which takes the constant the abs bit selects, at a width other than `.t`;
+- a lane past the width that both operands of `vtfm2.p`, `vtfm3.t`, `vhtfm2.p` or `vhtfm3.t` fill: it joins the sum,
+  as in `vdot`;
+- `vqmul.q`, and `vcrsp.t` on T, with a destination that overlaps an operand without being it.
+
+PPSSPP-derived, not PSP-measured: a constant in T of `vscl`, or of the last column of `vmscl`, with the scalar in rows
+1 to 3 (hrydgard/ppsspp `bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0`, `Int_VScl` and `Int_Vmscl`; its message names a
+game that needs it). The first use is logged once per run.
+
+PPSSPP `e454d4986d547aa8d6ac6a52cd858a0d49ff00c9` is no second source for these recorded cells, where it gives another
+result: a lane past the width in `vneg` (-0), a `vcmov` lane where only the operand it does not take is past the width
+(it takes the other one), a negate on `y` of T in `vdet` (it cancels the form's own), an infinity facing a lane past
+the width in `vdet`, `vtfm` and `vhtfm` (a NaN), and `vcrsp.t` or `vqmul.q` onto an operand (all operands read first).
 
 ### VFPU prefix forms
 
@@ -5526,7 +5540,7 @@ negate, and `vmmul`, `vmidt`, `vmzero` and `vmone` under a prefix past the first
 `vpfxt` and eight `vpfxd` or combined words over two of them (rows `s0` to `d1`).
 `check_vfpu_prefix_forms_measured` in `tests/native/vfpu_interp_selftest.c` lists the exact words and row digests.
 The digests omit the `stop_s` and `stop_d` cells where a swizzle outside the width replays an earlier prefix-unit
-word. Both execution paths refuse those cells. Case 293 supplies no measurement for `vfpu-prefix-widths` (298).
+word. Both execution paths refuse those cells.
 
 ```text
 prefixes-st prefixes-d operands-float operands-compare operands-word
@@ -5600,6 +5614,82 @@ vmidt-q-n vmidt-q-s0 vmidt-q-s1 vmidt-q-t0 vmidt-q-t1 vmidt-q-d0 vmidt-q-d1
 vmscl-q-n vmscl-q-s0 vmscl-q-s1 vmscl-q-t0 vmscl-q-t1 vmscl-q-d0 vmscl-q-d1
 vmmul-q-n vmmul-q-s0 vmmul-q-s1 vmmul-q-t0 vmmul-q-t1 vmmul-q-d0 vmmul-q-d1
 vfpu-prefix-forms-done
+```
+
+`PSP-VFPU-PREFIX-003` (PSP-3000, 2026-12-28 UTC, probe case `vfpu-prefix-widths`, the same issues) measured 66 more
+words the same way: the pair, triple and matrix widths of these forms, the forms with no earlier record under a
+prefix, and `vcrsp.t` and `vqmul.q` written over an operand. The same test holds the rows of 64 of them; `vsbz.s` and
+`vlgb.s` still stop by name.
+
+```text
+prefixes-st prefixes-d operands-float operands-compare operands-word
+vdiv-t-n vdiv-t-s0 vdiv-t-s1 vdiv-t-t0 vdiv-t-t1 vdiv-t-d0 vdiv-t-d1
+vscl-t-n vscl-t-s0 vscl-t-s1 vscl-t-t0 vscl-t-t1 vscl-t-d0 vscl-t-d1
+vhdp-p-n vhdp-p-s0 vhdp-p-s1 vhdp-p-t0 vhdp-p-t1 vhdp-p-d0 vhdp-p-d1
+vhdp-t-n vhdp-t-s0 vhdp-t-s1 vhdp-t-t0 vhdp-t-t1 vhdp-t-d0 vhdp-t-d1
+vdet-t-n vdet-t-s0 vdet-t-s1 vdet-t-t0 vdet-t-t1 vdet-t-d0 vdet-t-d1
+vdet-q-n vdet-q-s0 vdet-q-s1 vdet-q-t0 vdet-q-t1 vdet-q-d0 vdet-q-d1
+vdot-p-n vdot-p-s0 vdot-p-s1 vdot-p-t0 vdot-p-t1 vdot-p-d0 vdot-p-d1
+vdot-t-n vdot-t-s0 vdot-t-s1 vdot-t-t0 vdot-t-t1 vdot-t-d0 vdot-t-d1
+vsge-t-n vsge-t-s0 vsge-t-s1 vsge-t-t0 vsge-t-t1 vsge-t-d0 vsge-t-d1
+vslt-t-n vslt-t-s0 vslt-t-s1 vslt-t-t0 vslt-t-t1 vslt-t-d0 vslt-t-d1
+vscmp-t-n vscmp-t-s0 vscmp-t-s1 vscmp-t-t0 vscmp-t-t1 vscmp-t-d0 vscmp-t-d1
+vmin-t-n vmin-t-s0 vmin-t-s1 vmin-t-t0 vmin-t-t1 vmin-t-d0 vmin-t-d1
+vmax-t-n vmax-t-s0 vmax-t-s1 vmax-t-t0 vmax-t-t1 vmax-t-d0 vmax-t-d1
+vsbn-s-word-n vsbn-s-word-s0 vsbn-s-word-s1 vsbn-s-word-t0 vsbn-s-word-t1 vsbn-s-word-d0 vsbn-s-word-d1
+vmov-t-n vmov-t-s0 vmov-t-s1 vmov-t-t0 vmov-t-t1 vmov-t-d0 vmov-t-d1
+vabs-t-n vabs-t-s0 vabs-t-s1 vabs-t-t0 vabs-t-t1 vabs-t-d0 vabs-t-d1
+vneg-t-n vneg-t-s0 vneg-t-s1 vneg-t-t0 vneg-t-t1 vneg-t-d0 vneg-t-d1
+vsat0-t-n vsat0-t-s0 vsat0-t-s1 vsat0-t-t0 vsat0-t-t1 vsat0-t-d0 vsat0-t-d1
+vsat1-t-n vsat1-t-s0 vsat1-t-s1 vsat1-t-t0 vsat1-t-t1 vsat1-t-d0 vsat1-t-d1
+vidt-p-n vidt-p-s0 vidt-p-s1 vidt-p-t0 vidt-p-t1 vidt-p-d0 vidt-p-d1
+vidt-q-n vidt-q-s0 vidt-q-s1 vidt-q-t0 vidt-q-t1 vidt-q-d0 vidt-q-d1
+vzero-q-n vzero-q-s0 vzero-q-s1 vzero-q-t0 vzero-q-t1 vzero-q-d0 vzero-q-d1
+vone-q-n vone-q-s0 vone-q-s1 vone-q-t0 vone-q-t1 vone-q-d0 vone-q-d1
+vrcp-p-n vrcp-p-s0 vrcp-p-s1 vrcp-p-t0 vrcp-p-t1 vrcp-p-d0 vrcp-p-d1
+vrcp-t-n vrcp-t-s0 vrcp-t-s1 vrcp-t-t0 vrcp-t-t1 vrcp-t-d0 vrcp-t-d1
+vnrcp-t-n vnrcp-t-s0 vnrcp-t-s1 vnrcp-t-t0 vnrcp-t-t1 vnrcp-t-d0 vnrcp-t-d1
+vnsin-q-n vnsin-q-s0 vnsin-q-s1 vnsin-q-t0 vnsin-q-t1 vnsin-q-d0 vnsin-q-d1
+vrexp2-t-n vrexp2-t-s0 vrexp2-t-s1 vrexp2-t-t0 vrexp2-t-t1 vrexp2-t-d0 vrexp2-t-d1
+vsgn-p-n vsgn-p-s0 vsgn-p-s1 vsgn-p-t0 vsgn-p-t1 vsgn-p-d0 vsgn-p-d1
+vsgn-t-n vsgn-t-s0 vsgn-t-s1 vsgn-t-t0 vsgn-t-t1 vsgn-t-d0 vsgn-t-d1
+vocp-t-n vocp-t-s0 vocp-t-s1 vocp-t-t0 vocp-t-t1 vocp-t-d0 vocp-t-d1
+vf2iz-t-n vf2iz-t-s0 vf2iz-t-s1 vf2iz-t-t0 vf2iz-t-t1 vf2iz-t-d0 vf2iz-t-d1
+vi2f-t-n vi2f-t-s0 vi2f-t-s1 vi2f-t-t0 vi2f-t-t1 vi2f-t-d0 vi2f-t-d1
+vcmovt-t-1-n vcmovt-t-1-s0 vcmovt-t-1-s1 vcmovt-t-1-t0 vcmovt-t-1-t1 vcmovt-t-1-d0 vcmovt-t-1-d1
+vcmovt-t-6-n vcmovt-t-6-s0 vcmovt-t-6-s1 vcmovt-t-6-t0 vcmovt-t-6-t1 vcmovt-t-6-d0 vcmovt-t-6-d1
+vrndi-p-n vrndi-p-s0 vrndi-p-s1 vrndi-p-t0 vrndi-p-t1 vrndi-p-d0 vrndi-p-d1
+vrndi-t-n vrndi-t-s0 vrndi-t-s1 vrndi-t-t0 vrndi-t-t1 vrndi-t-d0 vrndi-t-d1
+vrndf1-p-n vrndf1-p-s0 vrndf1-p-s1 vrndf1-p-t0 vrndf1-p-t1 vrndf1-p-d0 vrndf1-p-d1
+vrndf1-t-n vrndf1-t-s0 vrndf1-t-s1 vrndf1-t-t0 vrndf1-t-t1 vrndf1-t-d0 vrndf1-t-d1
+vrndf2-s-n vrndf2-s-s0 vrndf2-s-s1 vrndf2-s-t0 vrndf2-s-t1 vrndf2-s-d0 vrndf2-s-d1
+vsbz-s-n vsbz-s-s0 vsbz-s-s1 vsbz-s-t0 vsbz-s-t1 vsbz-s-d0 vsbz-s-d1
+vlgb-s-n vlgb-s-s0 vlgb-s-s1 vlgb-s-t0 vlgb-s-t1 vlgb-s-d0 vlgb-s-d1
+vcst-t-n vcst-t-s0 vcst-t-s1 vcst-t-t0 vcst-t-t1 vcst-t-d0 vcst-t-d1
+vcst-q-n vcst-q-s0 vcst-q-s1 vcst-q-t0 vcst-q-t1 vcst-q-d0 vcst-q-d1
+vrot-p-n vrot-p-s0 vrot-p-s1 vrot-p-t0 vrot-p-t1 vrot-p-d0 vrot-p-d1
+vrot-t-n vrot-t-s0 vrot-t-s1 vrot-t-t0 vrot-t-t1 vrot-t-d0 vrot-t-d1
+vtfm2-p-n vtfm2-p-s0 vtfm2-p-s1 vtfm2-p-t0 vtfm2-p-t1 vtfm2-p-d0 vtfm2-p-d1
+vhtfm2-p-n vhtfm2-p-s0 vhtfm2-p-s1 vhtfm2-p-t0 vhtfm2-p-t1 vhtfm2-p-d0 vhtfm2-p-d1
+vtfm3-t-n vtfm3-t-s0 vtfm3-t-s1 vtfm3-t-t0 vtfm3-t-t1 vtfm3-t-d0 vtfm3-t-d1
+vhtfm3-t-n vhtfm3-t-s0 vhtfm3-t-s1 vhtfm3-t-t0 vhtfm3-t-t1 vhtfm3-t-d0 vhtfm3-t-d1
+vcrsp-t-ds-n vcrsp-t-ds-s0 vcrsp-t-ds-s1 vcrsp-t-ds-t0 vcrsp-t-ds-t1 vcrsp-t-ds-d0 vcrsp-t-ds-d1
+vcrsp-t-dt-n vcrsp-t-dt-s0 vcrsp-t-dt-s1 vcrsp-t-dt-t0 vcrsp-t-dt-t1 vcrsp-t-dt-d0 vcrsp-t-dt-d1
+vqmul-q-ds-n vqmul-q-ds-s0 vqmul-q-ds-s1 vqmul-q-ds-t0 vqmul-q-ds-t1 vqmul-q-ds-d0 vqmul-q-ds-d1
+vqmul-q-dt-n vqmul-q-dt-s0 vqmul-q-dt-s1 vqmul-q-dt-t0 vqmul-q-dt-t1 vqmul-q-dt-d0 vqmul-q-dt-d1
+vmmov-p-n vmmov-p-s0 vmmov-p-s1 vmmov-p-t0 vmmov-p-t1 vmmov-p-d0 vmmov-p-d1
+vmmov-t-n vmmov-t-s0 vmmov-t-s1 vmmov-t-t0 vmmov-t-t1 vmmov-t-d0 vmmov-t-d1
+vmidt-p-n vmidt-p-s0 vmidt-p-s1 vmidt-p-t0 vmidt-p-t1 vmidt-p-d0 vmidt-p-d1
+vmidt-t-n vmidt-t-s0 vmidt-t-s1 vmidt-t-t0 vmidt-t-t1 vmidt-t-d0 vmidt-t-d1
+vmzero-t-n vmzero-t-s0 vmzero-t-s1 vmzero-t-t0 vmzero-t-t1 vmzero-t-d0 vmzero-t-d1
+vmzero-q-n vmzero-q-s0 vmzero-q-s1 vmzero-q-t0 vmzero-q-t1 vmzero-q-d0 vmzero-q-d1
+vmone-p-n vmone-p-s0 vmone-p-s1 vmone-p-t0 vmone-p-t1 vmone-p-d0 vmone-p-d1
+vmone-q-n vmone-q-s0 vmone-q-s1 vmone-q-t0 vmone-q-t1 vmone-q-d0 vmone-q-d1
+vmscl-p-n vmscl-p-s0 vmscl-p-s1 vmscl-p-t0 vmscl-p-t1 vmscl-p-d0 vmscl-p-d1
+vmscl-t-n vmscl-t-s0 vmscl-t-s1 vmscl-t-t0 vmscl-t-t1 vmscl-t-d0 vmscl-t-d1
+vmmul-p-n vmmul-p-s0 vmmul-p-s1 vmmul-p-t0 vmmul-p-t1 vmmul-p-d0 vmmul-p-d1
+vmmul-t-n vmmul-t-s0 vmmul-t-s1 vmmul-t-t0 vmmul-t-t1 vmmul-t-d0 vmmul-t-d1
+vfpu-prefix-widths-done
 ```
 
 ## Pending PSP-3000 measurement campaign
@@ -5778,7 +5868,7 @@ not expected PSP values.
 | `vfpu-wider-ops` | `PSP-VFPU-WIDEROPS-001` | `MEASURED` (2026-11-10, PSP-3000, boot 176, `9426722a`; 223 records) | #326: vdiv.p/.t/.q, vsin/vcos/vrcp .p/.t/.q, vrsq.q, vsqrt.q, vocp.s/.q, the .p/.t dot and matrix forms over finite order-sensitive, NaN, inf and denormal cells, and vidt.q/.p into every column and row register of one matrix. |
 | `vfpu-reserved-widths` | `PSP-VFPU-RESERVED-001` | `MEASURED` (2026-11-10, PSP-3000, boot 182, `c6abab53`; 9 records; POWER RISK: reserved encodings; owner present) | #326: hand-encoded vus2i.t/.q and vs2i.t/.q words (refused by psp-as) over a sentinel image, M200 and C000 recorded. No word raised an exception; at .t and .q each form wrote what its .p form writes, four lanes from two source words. |
 | `vfpu-prefix-forms` | `PSP-VFPU-PREFIX-002` | `MEASURED` (2026-12-27, PSP-3000) | #326: 69 VFPU forms that `vfpu-prefix-state` left out (sorts, butterflies, averages, conversions, colour packing, the random unit, cross and matrix products, conditional moves), each under eight `vpfxs`, eight `vpfxt` and eight `vpfxd` or combined cells. Case 293, 488 records and the done record. |
-| `vfpu-prefix-widths` | `PSP-VFPU-PREFIX-003` | `NOT_RUN` | #326: the cells of `vfpu-prefix-forms` for 66 more words: the pair, triple and matrix widths of the forms of `vfpu-prefix-forms`, the forms that no record had with a prefix (`vsbz.s`, `vlgb.s`, `vdet.t`, `vdet.q`, `vcst`), and `vcrsp.t` and `vqmul.q` written over an operand. Case 298, 467 records and the done record. |
+| `vfpu-prefix-widths` | `PSP-VFPU-PREFIX-003` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 463, `749df4a373fb`) | #326: the cells of `vfpu-prefix-forms` for 66 more words: the pair, triple and matrix widths of the forms of `vfpu-prefix-forms`, the forms that no record had with a prefix (`vsbz.s`, `vlgb.s`, `vdet.t`, `vdet.q`, `vcst`), and `vcrsp.t` and `vqmul.q` written over an operand. Case 298, 467 records and the done record. |
 | `mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `NOT_RUN` (not registered; captured three times, PSP-3000, firmware 6.6.1: 2026-11-07 boot 145, 2026-11-08 boot 152 and 2026-11-12 boot 202 in the game context; rerun required; the probe prints `test_id=PSP-MPEG-001` and the cell is registered here as `PSP-MPEG-YCBCR-001`) | Each mode begins from a fresh stream, ringbuffer and MPEG context. The capture measured mode 2 (query 128, a 128-byte header after a decode, a CSC of zero pixels), the CSC y and h refusals and the 16-bit CSC output (#302). Mode 3's second decode never returned on boot 145 and again on boot 152 (the first returned 0 and left a 16-byte header over a black 4:2:0 frame); the probe now bounds each mode 2 and 3 decode with a 3 s helper thread and stops making MPEG calls after a block. On boot 202, at `3872796c` with that bound, mode 3's first decode returned 0 and the second again did not return: the bound recorded `0x800201a8`, and the CSC and decode-stop cells were not called. That envelope is not acceptance-eligible either: the probe still prints the earlier `RC` status, its completion contract is unregistered and its module was not proven unloaded. The console powered off during the Nakagawa Link reset that followed it. |
 
 ### Reading the safe-scalar TLS rows

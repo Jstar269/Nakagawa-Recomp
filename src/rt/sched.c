@@ -1862,7 +1862,6 @@ static uint64_t s_det_slice_us = SCHED_DET_SLICE_US_DEFAULT;
 static uint64_t s_clock_epoch_ns;
 static uint64_t s_vbl_next_ns;       /* absolute SDL monotonic deadline */
 static uint32_t s_vbl_period_rem;    /* rational-period remainder, denominator 60000 */
-static uint32_t s_vtime_period_rem;  /* turbo-mode microsecond remainder, denominator 60000 */
 static uint64_t s_vbl_next_us = 0;   /* guest-time deadline for the next VBLANK source event */
 static uint32_t s_vbl_event_period_rem; /* 59.94 Hz event period carry, denominator 60000 */
 
@@ -2610,7 +2609,6 @@ static void pace_setup(void) {
     if (epoch_raw_ns > s_away_floor_ns) s_away_floor_ns = epoch_raw_ns;
     s_vbl_next_ns = s_clock_epoch_ns;
     s_vbl_period_rem = 0;
-    s_vtime_period_rem = 0;
     s_vbl_next_us = 0;
     s_vbl_event_period_rem = 0;
 }
@@ -2974,12 +2972,10 @@ static void sleep_until_us(uint64_t target_us) {
 static void vblank_pace(void) {
     pace_setup();
     if (!s_pace_on) {
-        scheduler_add_time(SR_DISPLAY_PERIOD_US);
-        s_vtime_period_rem += 20000u;
-        if (s_vtime_period_rem >= 60000u) {
-            scheduler_add_time(1u);
-            s_vtime_period_rem -= 60000u;
-        }
+        /* The source owns the fractional carry. A partial period may already
+         * have elapsed while the guest computed or waited for another event. */
+        if (s_vbl_next_us != UINT64_MAX && s_vbl_next_us > s_vtime_us)
+            s_vtime_us = s_vbl_next_us;
         return;
     }
     /* Fast forward (recomp.h): an Enhanced or Ace run on this paced clock, outside the pause. */
@@ -2994,11 +2990,18 @@ static void vblank_pace(void) {
         uint64_t wait_started = sr_perf_now_ns();
         uint64_t exec_wait_started = sr_exec_now_ns();
         sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
-        sched_host_delay_ns(pace_to_host_ns(s_vbl_next_ns - now));
+        /* Round up: at 3x, one nanosecond short on the host can leave
+         * the source unlatched while the pacer advances a whole frame. */
+        const uint64_t left = s_vbl_next_ns - now;
+        sched_host_delay_ns(1u + pace_to_host_ns(left - 1u));
         sr_perf_guest_idle_wait(wait_started);
         sr_exec_idle(exec_wait_started);
         sr_rt_phase = SR_RT_PHASE_SCHED;
         now = pace_ns();
+        if (now < s_vbl_next_ns) {
+            vtime_refresh();
+            return;
+        }
     }
     /* 59.94 Hz is 60000/1001 Hz. Carry the fractional nanoseconds so the
      * accumulated deadline has no floating-point or per-frame rounding drift. */
@@ -3087,15 +3090,6 @@ static void sched_pump_host_window(void) {
     sched_host_pump_leave();
     if (sr_sched_pause_host && sr_sched_pause_host->menu_frame && !sched_backgrounded())
         sr_sched_pause_host->menu_frame();
-}
-
-/* Microseconds of virtual time until the next vblank is due (0 when overdue). */
-static uint64_t vblank_due_us(void) {
-    pace_setup();
-    if (!s_pace_on) return 0;
-    uint64_t now = pace_ns();
-    if (now >= s_vbl_next_ns) return 0;
-    return (s_vbl_next_ns - now) / 1000u;
 }
 
 /* Interrupt handlers run guest code on the fiber that was interrupted. Give
@@ -4775,68 +4769,34 @@ static void sched_promote_expired_waits(void) {
  * pick promotes it. Sending it to the vblank branch instead held it until the next vblank,
  * up to a whole period late (#1296: the audio thread's release from a blocking output, its
  * host queue running dry meanwhile). Only a non-suspended thread counts, since the pick
- * then always runs it; a due alarm or GE deadline keeps the waits below. */
+ * then always runs it. A due timer also returns immediately for service. */
 static void sched_idle_wait(void) {
     if (s_auto_load_running) (void)sched_auto_load_manual_requested();
-    uint64_t soonest = (uint64_t)-1;
-    uint64_t soonest_runnable = (uint64_t)-1;
-    int any_waiting = 0;   /* a ready but suspended thread waits for a resume (sched_classify_idle) */
-    for (int i = 0; i < s_ntcb; i++)
-        if (s_tcb[i].state == TH_READY && s_tcb[i].suspended) any_waiting = 1;
-        else if (s_tcb[i].state == TH_WAIT_DELAY || s_tcb[i].state == TH_WAIT_OBJ) {
-            any_waiting = 1;
-            if (s_tcb[i].wake < soonest) soonest = s_tcb[i].wake;
-            if (!s_tcb[i].suspended && s_tcb[i].wake < soonest_runnable)
-                soonest_runnable = s_tcb[i].wake;
-        }
-    /* An armed alarm (or another timed source) is a timed wake like a delay, while someone
-     * is waiting for it. */
-    if (any_waiting) {
-        const uint64_t source = sched_timed_source_soonest();
-        if (source < soonest) soonest = source;
+    /* A virtual idle pass executes no guest slice. Charging one here can
+     * cross both an edge and a deadline before the first pick (#6101). */
+    s_dispatches_since_time = 0;   /* end the uninterrupted run of dispatches */
+    vtime_refresh();
+    if (s_interrupts_enabled && s_pending_vblanks) return;
+    uint64_t soonest = SCHED_WAIT_FOREVER;
+    int any_waiting = 0;
+    for (int i = 0; i < s_ntcb; i++) {
+        const TCB *t = &s_tcb[i];
+        if (t->state == TH_READY && t->suspended) any_waiting = 1;
+        if (t->state != TH_WAIT_DELAY && t->state != TH_WAIT_OBJ) continue;
+        any_waiting = 1;
+        if (t->suspended && t->wake <= s_vtime_us) continue;
+        if (t->wake < soonest) soonest = t->wake;
     }
-    scheduler_progress_time();
-    /* A wait that came due, by the host clock or by the slice just charged, runs now, on every
-     * clock. On a virtual clock it must not fall into the display-period step below, where a
-     * wait no longer than a slice (100 us on the deterministic clock) would cost 16.7 ms and a
-     * VBLANK whenever its thread is the only one (#1296). */
-    if (soonest_runnable != SCHED_WAIT_FOREVER && soonest_runnable <= s_vtime_us)
-        return;
-    if (s_pace_on && soonest != (uint64_t)-1 && soonest > s_vtime_us &&
-        soonest - s_vtime_us < vblank_due_us())
-        { sleep_until_us(soonest); scheduler_progress_time(); }
-    else if (!s_pace_on) {
-        /* A virtual clock with nothing to run (#1296). A deadline the slice reached that is
-         * not a thread's to run (an alarm, a GE completion, a VTimer, a transfer window's end)
-         * is the caller's to serve now. Otherwise the clock goes to the next deadline still
-         * ahead when that comes before the next VBLANK, and no VBLANK comes due on the way; a
-         * suspended thread's deadline already behind the clock holds nothing. Only when the
-         * next deadline is at or past the next VBLANK does the clock step a display period:
-         * stepping one every time would make a load of a thousand disc reads, each waiting
-         * for the drive, take a thousand VBLANKs under the deterministic clock. */
-        uint64_t ahead = SCHED_WAIT_FOREVER;
-        int source_due = 0;
-        for (int i = 0; i < s_ntcb; i++)
-            if ((s_tcb[i].state == TH_WAIT_DELAY || s_tcb[i].state == TH_WAIT_OBJ) &&
-                s_tcb[i].wake > s_vtime_us && s_tcb[i].wake < ahead)
-                ahead = s_tcb[i].wake;
-        if (any_waiting) {
-            /* Read after the time charged above, which the due test compares with. */
-            uint64_t sources[SCHED_TIMED_SOURCES];
-            sched_timed_source_deadlines(sources);
-            for (int i = 0; i < SCHED_TIMED_SOURCES; i++) {
-                if (sources[i] <= s_vtime_us) source_due = 1;
-                else if (sources[i] < ahead) ahead = sources[i];
-            }
-        }
-        if (source_due) return;
-        if (ahead < s_vbl_next_us) s_vtime_us = ahead;
-        else {
-            vblank_pace();
-            scheduler_latch_due_events();
-        }
-    }
-    else {
+    if (!any_waiting) return;
+    const uint64_t source = sched_timed_source_soonest();
+    if (source < soonest) soonest = source;
+    if (soonest != SCHED_WAIT_FOREVER && soonest <= s_vtime_us) return;
+    /* At equality latch the edge. sched_run services it before picking
+     * threads, then re-reads deadlines a handler may have changed. */
+    if (soonest < s_vbl_next_us) {
+        if (s_pace_on) sleep_until_us(soonest);
+        else s_vtime_us = soonest;
+    } else {
         vblank_pace();
         scheduler_latch_due_events();
     }
@@ -5844,7 +5804,7 @@ void sched_delay_current(uint64_t usec) {
  * lower-priority thread the caller waits for would not run. The hold covers that one decision's
  * promotion only; from the next one on the wait ends at its deadline as sched_delay_current's.
  * With no other thread ready, the waiter resumes at the next decision, after the idle path has
- * found its deadline due (on the virtual clock that path charges its own quantum first). Ace's load skip
+ * found its deadline due or gone to it. Ace's load skip
  * (nk_ace_load_skip_wait, ENHANCEMENT_CONTRACT.md section 11.3.10) promises that ready threads of
  * any priority run while it blocks; sceKernelDelayThread keeps sched_delay_current. */
 void sched_delay_current_dispatching(uint64_t usec) {
@@ -7971,6 +7931,9 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                 if (soonest == SCHED_WAIT_FOREVER && idle.vblank_can_wake) {
                     sched_turbo_advance_to_vblank();
                 } else if (soonest > s_vtime_us) {
+                    /* A long wait may span more edges. Let the next idle
+                     * pass deliver each one before advancing past it. */
+                    if (soonest >= s_vbl_next_us) continue;
                     s_vtime_us = soonest;
                 }
                 /* The jump may have reached an alarm, GE or VTimer deadline (the timer sources
@@ -7982,7 +7945,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                 /* A deadline reached need not ready anyone: a timer's handler that only counts,
                  * or a wait of a suspended thread (#4083). The next pass waits for what is still
                  * ahead, gives an enabled VBLANK handler its limit (#5926), or
-                 * names the end when nothing is; each pass charges guest time. */
+                 * names the end when nothing is. */
                 idx = pick_next();
                 if (idx < 0) continue;
             } else {

@@ -62,7 +62,7 @@ def _compiler() -> Optional[str]:
 
 
 def find_or_build_tool(root: Union[Path, str],
-                       user_data_root: Union[Path, str, None] = None) -> Path:
+                       user_data_root: Union[Path, str, None] = None, *, failed: Path | None = None) -> Path:
     """Return the built ``nk_decrypt`` binary, building it when its sources change.
 
     It is built below ``user_data_root``, or in ``root``'s ``build`` folder without one.
@@ -100,7 +100,7 @@ def find_or_build_tool(root: Union[Path, str],
             )
 
     return package_cache.find_or_build_helper_tool(
-        "nk_decrypt", digest.hexdigest(), root, user_data_root, build)
+        "nk_decrypt", digest.hexdigest(), root, user_data_root, build, failed=failed)
 
 
 #: nk_decrypt's exit codes and the status word each one prints (print_diagnostic in
@@ -132,18 +132,21 @@ def status_code(status: int) -> str | None:
     return EXIT_STATUS_CODES.get(status, "INTERNAL_ERROR")
 
 
-def _run_tool_member(tool: Path, iso: Path, member: str, destination: Path) -> tuple[int, str]:
+def _run_tool_member(tool: Path, iso: Path, member: str, destination: Path,
+                     user_data_root: Path | str) -> tuple[int, str]:
     """Decrypt one file of a disc image, which ``nk_decrypt`` reads out of the image itself.
 
     The engine, not this caller, establishes where the bytes came from: that is what lets it
     open the library modules a game ships on its own disc and still refuse the same bytes as a
     loose file (``nk_container_decrypt_disc_member``, src/core/nk_psp_container.h).
     """
-    proc = subprocess.run(
-        [str(tool), "disc-member", "--iso", str(iso), "--member", member,
-         "--out", str(destination)],
-        capture_output=True, text=True, errors="replace",
-    )
+    args = ["disc-member", "--iso", str(iso), "--member", member, "--out", str(destination)]
+    if tool.stem == "nk_decrypt" and tool.parent.name.startswith("nk_decrypt-"):
+        proc = package_cache.run_helper_tool(
+            tool, args, lambda: find_or_build_tool(Path(__file__).resolve().parents[2],
+                                                    user_data_root, failed=tool), errors="replace")
+    else:
+        proc = subprocess.run([str(tool), *args], capture_output=True, text=True, errors="replace")
     lines = (proc.stdout + proc.stderr).strip().splitlines()
     return proc.returncode, lines[-1][-300:] if lines else ""
 
@@ -338,7 +341,7 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
                            destination: Path) -> tuple[int, str]:
             if not resolved:
                 resolved.append(Path(engine() if callable(engine) else engine))
-            return _run_tool_member(resolved[0], iso, member, destination)
+            return _run_tool_member(resolved[0], iso, member, destination, user_data_root)
     else:
         staged_runner = runner
 

@@ -166,6 +166,11 @@ removes or renames an analyzer fact. `export-annotations` writes the analyzer's 
 same format, and importing it back gives only agreements. `explain <address>` prints why a word is
 owned, how control reaches it and what annotations say about it.
 
+The main image's function imports and named library function exports travel with the ownership
+map. The IR joins stub addresses to the [public prototype table](DECOMPME_INTEGRATION.md#the-exporter--toolsdecompme_exportpy)
+by library and NID. Older reports lack these lists. Rebuild them to inspect imports.
+The optional [pseudocode view](GHIDRA_WORKFLOW.md#3-build-the-analysis-ir) reads only the IR.
+
 ### Native title recognition projection
 
 `python tools/title_manifest.py --print-public-catalog` emits an immutable C99
@@ -1211,25 +1216,22 @@ At a PSP import/HLE boundary:
 Do not infer PSP correctness merely because a handler returns zero or because a route advances.
 Behavioral side effects, waits, wakeups, callbacks, outputs, and error values are part of the ABI.
 
-The source-owned PSP DMAC matrix also keeps the copy boundary explicit. Fully valid RAM/VRAM
-requests are copied at their requested size through 1 MiB; the measured `0xC000` prefix is an
-allocator-boundary observation, not an API-wide size cap. A source or destination span that runs
-past the end of the guest arena, or wraps, is refused whole with nothing copied; that is a runtime
-safety boundary, since the PSP's answer past the end of RAM is unmeasured. A guest thread
-that starts a channel transfer stays blocked in the call for the transfer's measured duration
-(a timing table by size and by main-RAM/VRAM source and destination, with surcharges when source
-and destination differ modulo 16); meanwhile another thread's `sceDmacTryMemcpy` returns BUSY
-(`0x80000021`) and its blocking `sceDmacMemcpy` queues, and queued callers get the channel in
-arrival order. A body of at most 0x100 bytes whose source and destination share their phase
-modulo 16 bypasses the channel. A copy into VRAM tells the GPU about every byte it writes: one dirty
-notification covers the whole destination range, whatever the size (the selftest pins this for
-RAM-to-VRAM copies of `0xC001`, `0x10000` and `0x100000` bytes; other directions are pinned at 64
-bytes). A VRAM-source copy that crosses the end of VRAM goes through a 4 KiB bounce buffer and
-dirties its destination one piece at a time instead. All of this was measured on a PSP-3000 (#303,
-`PSP-DMAC-001` and `PSP-DMAC-002`); the unmeasured choices are listed above the DMAC handlers in
-`src/rt/hle_cache_dma.c`. `make dmac-mutants` shows the selftest is load-bearing: it builds
-`hle-thread-selftest` against copies of that file with one defect each (a `0xC000` ceiling, a clamped
-dirty range, a wrong BUSY copy, ...) and requires every one to fail the assertion it names.
+On a PSP-3000 both DMA calls copied valid spans in full through 1 MiB in RAM and VRAM and
+through 8 MiB in main RAM (#303, `PSP-DMAC-001` to `PSP-DMAC-003`). There is no `0xC000` cap.
+The caller blocks for the transfer. The runtime models its duration by size, memory pair,
+alignment and bus clock. Blocking callers queue in arrival order. When the addresses match
+modulo 16, a body of at most `0x100` bytes bypasses the channel. Otherwise a competing
+`sceDmacTryMemcpy` returns BUSY (`0x80000021`). It copies only the head and tail outside
+the whole 16-byte blocks when the addresses match modulo 16, and nothing when they differ.
+
+The runtime checks both spans without asking the renderer for pixels. A span that wraps or
+leaves the arena fails in full. The PSP result there is unmeasured. At copy time, each piece
+reads back pending VRAM and prepares the destination in physical VRAM. The dirty notice keeps
+the destination's guest address. A direct copy sends one dirty notice, a partial BUSY copy
+one per nonempty piece, and a rejected request that moves no bytes sends none. A source
+crossing into a VRAM mirror uses a 4 KiB bounce buffer and reports each piece separately.
+`make dmac-mutants` builds `hle-thread-selftest` against copies of `src/rt/hle_cache_dma.c`
+with one defect each and checks that each fails its named assertion.
 
 ### Scheduler / coroutines
 
@@ -1476,11 +1478,10 @@ turbo virtual clock charged at the rate of the guest's work: a scheduler boundar
 `SR_DETERMINISTIC_SLICE_US` (default 100 µs, 1000 yield points at 10 million yield points per
 second; an estimate of about 33 cycles per yield point, not a measurement, and it decides guest
 results), a sleeper's deadline is reached by that work, an idle scheduler (no thread can run)
-charges its slice, runs a sleeper that charge reaches (or serves an alarm, GE completion, VTimer or
-transfer window it reaches, while some thread waits), and otherwise goes to the earliest deadline
-still ahead when it comes before the next VBLANK or advances one display period when it does not,
-as turbo's does, so a sleeper whose deadline is at or past the next VBLANK can wake up to 16.7 ms
-late but identically on every run, and no vblank watchdog reads the host clock. The
+charges nothing and goes to the earliest deadline still ahead (a sleeper's or, while some thread
+waits, an alarm's, a GE completion's, a VTimer's or a transfer window's) or to the next VBLANK,
+whichever comes first and the VBLANK when they are equal, as turbo's does, so a wait that ends
+while no thread runs ends at its own deadline, and no vblank watchdog reads the host clock. The
 RTC starts at 2012-01-01 00:00:00 UTC instead of the host's date, and the audio queue the guest
 paces against (`sceAudioOutput*Blocking`, `sceAudioGetChannelRestLength`, the PSMF player's audio
 lead) is a model that plays 44100 frames a second of guest time from the first push, not the host

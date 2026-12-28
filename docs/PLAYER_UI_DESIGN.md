@@ -1590,6 +1590,8 @@ and the control in focus whole at every step.
   problem report can list the mark: not in a one-game Lite build or on Android. In developer mode (the library's
   setting, passed to the runtime as `SR_DEVELOPER_MODE`) VRAM VIEWER and PROFILE come before QUIT TO LIBRARY. Prompts: MOVE,
   SELECT, RESUME.
+- Cheats (640 px) follows CONTROLS when the paused game has a cheat list. One entry per page
+  leaves room for the file line and reason. Changes last for this run. The library saves choices.
 - Settings (640 px, or 880 px with shorter rows when the window is under 720 px high): Settings rows as in C6, in
   this order. Fullscreen is a toggle, shown only when the game window can change mode. Game scaling is a segmented
   control (SHARP, INTEGER, SMOOTH; left and right step it, Confirm cycles it). Render scale is a segmented control

@@ -2837,14 +2837,14 @@ struct NkOutputRelay {
 
     unsigned char read_buffer[LAUNCH_RELAY_CHUNK_BYTES];
     unsigned char copy_buffer[LAUNCH_RELAY_CHUNK_BYTES];
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
     NkMutex *test_feed;
     char test_path[NK_MAX_PATH];
     NkOutputRelay *test_next;
 #endif
 };
 
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
 static NkOutputRelay *s_test_live_relays;
 #endif
 
@@ -2867,6 +2867,25 @@ static const LaunchEventLine *launch_ring_at(const LaunchEventRing *ring, unsign
     return &ring->lines[(ring->first + index) % NK_LAUNCH_RUN_LOG_GAP_EVENTS];
 }
 
+#if defined(NK_RELAY_TEST_SEAMS)
+NkLaunchTestFileFault *nk_launch_test_file_fault;
+
+static bool launch_test_fail(unsigned operation) {
+    NkLaunchTestFileFault *fault = nk_launch_test_file_fault;
+    if (!fault) return false;
+    if (operation == NK_RUN_OPEN) fault->opens++;
+    if (fault->calls >= fault->nth) fault->after_failure++;
+    if (operation != (unsigned)fault->operation || ++fault->calls != fault->nth) return false;
+    errno = fault->error;
+    return true;
+}
+
+#define nk_platform_run_file_open(path) \
+    (launch_test_fail(NK_RUN_OPEN) ? NULL : nk_platform_run_file_open(path))
+#else
+#define launch_test_fail(operation) false
+#endif
+
 static void launch_relay_write_failed(NkOutputRelay *relay) {
     if (relay->write_error == 0) relay->write_error = errno != 0 ? errno : EIO;
 }
@@ -2876,8 +2895,8 @@ static bool launch_relay_write_at(NkOutputRelay *relay, uint64_t at, const void 
     if (relay->write_error != 0) return false;
     if (length == 0u) return true;
     errno = 0;
-    if (nk_fseek64(relay->file, (int64_t)at, SEEK_SET) != 0 ||
-        fwrite(data, 1u, length, relay->file) != length) {
+    if (launch_test_fail(NK_RUN_SEEK) || nk_fseek64(relay->file, (int64_t)at, SEEK_SET) != 0 ||
+        launch_test_fail(NK_RUN_WRITE) || fwrite(data, 1u, length, relay->file) != length) {
         launch_relay_write_failed(relay);
         return false;
     }
@@ -2886,7 +2905,7 @@ static bool launch_relay_write_at(NkOutputRelay *relay, uint64_t at, const void 
 
 static bool launch_relay_read_at(NkOutputRelay *relay, uint64_t at, void *data, size_t length) {
     errno = 0;
-    if (nk_fseek64(relay->file, (int64_t)at, SEEK_SET) != 0 ||
+    if (launch_test_fail(NK_RUN_SEEK) || nk_fseek64(relay->file, (int64_t)at, SEEK_SET) != 0 ||
         fread(data, 1u, length, relay->file) != length) {
         launch_relay_write_failed(relay);
         return false;
@@ -3035,7 +3054,7 @@ static bool launch_relay_cut(NkOutputRelay *relay) {
         at += piece;
     }
     errno = 0;
-    if (!nk_platform_file_truncate(relay->file, at)) {
+    if (launch_test_fail(NK_RUN_TRUNCATE) || !nk_platform_file_truncate(relay->file, at)) {
         launch_relay_write_failed(relay);
         return false;
     }
@@ -3111,7 +3130,7 @@ static void launch_relay_line_done(NkOutputRelay *relay) {
 }
 
 static void launch_relay_feed(NkOutputRelay *relay, const unsigned char *data, size_t length) {
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
     /* The child can have exited while the pipe still holds its last lines. Serialize
        those with test input, independently of the lock the reader needs to drain. */
     nk_platform_mutex_lock(relay->test_feed);
@@ -3129,7 +3148,7 @@ static void launch_relay_feed(NkOutputRelay *relay, const unsigned char *data, s
         }
     }
     launch_relay_write(relay, data, length);
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
     nk_platform_mutex_unlock(relay->test_feed);
 #endif
 }
@@ -3210,7 +3229,7 @@ static NkOutputRelay *launch_relay_create(const char *path, char *error, size_t 
     relay->write_error = 0;
     relay->stream = (uint64_t)existing;
     relay->file_size = (uint64_t)existing;
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
     relay->test_feed = nk_platform_mutex_create();
     if (!relay->test_feed) {
         snprintf(error, error_size, "No memory for the game's output relay.");
@@ -3226,7 +3245,14 @@ static NkOutputRelay *launch_relay_create(const char *path, char *error, size_t 
     return relay;
 }
 
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
+#undef nk_platform_run_file_open
+
+void nk_launch_test_join_output(NkLaunchSession *session) {
+    nk_platform_thread_join(session->output_relay->thread);
+    session->output_relay->thread = NULL;
+}
+
 bool nk_launch_test_feed_output(const char *run_file_path, const char *bytes, size_t length) {
     for (NkOutputRelay *relay = s_test_live_relays; relay; relay = relay->test_next) {
         if (run_file_path && strcmp(relay->test_path, run_file_path) == 0) {
@@ -3240,7 +3266,7 @@ bool nk_launch_test_feed_output(const char *run_file_path, const char *bytes, si
 
 static void launch_relay_free(NkOutputRelay *relay) {
     if (!relay) return;
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
     nk_platform_mutex_destroy(relay->test_feed);
     for (NkOutputRelay **link = &s_test_live_relays; *link; link = &(*link)->test_next) {
         if (*link == relay) {

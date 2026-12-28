@@ -68,6 +68,7 @@ static uint32_t s_pll_freq = SR_POWER_BOOT_PLL_MHZ, s_cpu_freq = SR_POWER_BOOT_C
                 s_bus_freq = SR_POWER_BOOT_BUS_MHZ;
 
 uint32_t sr_power_bus_clock_mhz(void) { return s_bus_freq; }
+uint32_t sr_power_cpu_clock_mhz(void) { return s_cpu_freq; }
 
 /* The CPU clock cycles that have gone by, as 32 bits that wrap: guest time in microseconds times
  * the CPU clock in MHz, plus what the clock's changes left. COP0 Count follows it
