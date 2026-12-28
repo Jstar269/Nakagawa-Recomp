@@ -1024,7 +1024,7 @@ class CompilerCompareTests(unittest.TestCase):
         b = compiler_compare._semantic_digest([("production-smoke", second)], compiler_compare.ROOT / "build" / "b")
         self.assertEqual(a, b)
 
-    def test_semantic_hash_ignores_what_the_host_paces_and_what_names_the_toolchain(self) -> None:
+    def test_semantic_hash_ignores_what_the_host_paces_and_the_profile_stamps(self) -> None:
         def digest(*lines: str) -> str:
             return cast(str, compiler_compare._semantic_digest(
                 [("display-smoke-run", "\n".join(lines) + "\n")], compiler_compare.ROOT / "build" / "a"))
@@ -1032,16 +1032,16 @@ class CompilerCompareTests(unittest.TestCase):
         # glibc's %p writes the second 0x.
         first = digest("generated profile: 609696887adb1391dc23", "runtime profile: d886ad43cb169dd53c54",
                        "codegen profile: 1ebe48943d553170628d", "vaddr=0x08804000 SR_HOST=0x0x7fa4538ff010",
-                       "DISPLAY_FLIGHT_SMOKE ge=4 set_framebuf=60 host_present=32,32 pixels=EXACT",
+                       "DISPLAY_FLIGHT_SMOKE set_framebuf=60 host_present=32,32 pixel_frames=0,0 pixels=EXACT",
                        "DISPLAY_SMOKE_VRAMDUMP first_present_vblank=2 png_pixels=IDENTICAL")
         same = ("generated profile: efac1144a5cf136a6b88", "runtime profile: e06e5327a52a29cf7dc0",
-                "codegen profile: 1ebe48943d553170628d", "vaddr=0x08804000 SR_HOST=0x0x7ff5c30ff010",
-                "DISPLAY_FLIGHT_SMOKE ge=4 set_framebuf=60 host_present=39,38 pixels=EXACT",
+                "codegen profile: 3bea15100cd4b1eb8957", "vaddr=0x08804000 SR_HOST=0x0x7ff5c30ff010",
+                "DISPLAY_FLIGHT_SMOKE set_framebuf=60 host_present=39,38 pixel_frames=0,1 pixels=EXACT",
                 "DISPLAY_SMOKE_VRAMDUMP first_present_vblank=5 png_pixels=IDENTICAL")
         self.assertEqual(first, digest(*same))
-        # The guest's own counts, its addresses and the generated C's inputs still count.
+        # The guest's own counts and addresses still count.
         for old, new in (("set_framebuf=60", "set_framebuf=61"), ("vaddr=0x08804000", "vaddr=0x08804004"),
-                         ("codegen profile: 1ebe", "codegen profile: 2ebe"), ("pixels=EXACT", "pixels=OFF")):
+                         ("pixels=EXACT", "pixels=OFF")):
             self.assertNotEqual(first, digest(*(line.replace(old, new) for line in same)), new)
 
     def _make_trial(self, root: Path, outputs: list[tuple[str, str]]) -> dict[str, Any]:

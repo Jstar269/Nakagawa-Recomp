@@ -346,8 +346,8 @@ so that its compile-time and memory results are not biased by that tracking flag
 keep their current default.
 The hash covers what the programs print. A compiler's own warnings go to the trial's
 `compiler_events.jsonl` instead, and the normalization drops build roots, host addresses, host
-times, the counts the host's clock paces and the profile stamps that name the toolchain, so two
-compilers can match.
+times, the counts the host's clock paces and the profile stamps, which hash the compiler and the
+trial's own paths. So two repeats match, and so can two compilers.
 The harness does not acquire the machine RAM lock, change the default compiler, or apply a
 compiler-specific guest-semantics workaround. Callers running builds must wrap it in the
 machine's RAM lock.

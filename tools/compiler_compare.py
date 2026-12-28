@@ -525,12 +525,14 @@ _TIMING_FIELD_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*_ms|fps)=\d+(?:\.\d+)?",
 # recomp.c prints this pointer as "0x%p", and glibc's %p writes a 0x of its own.
 _SR_HOST_RE = re.compile(r"\bSR_HOST=(?:0x)+[0-9a-fA-F]+")
 # What the display smoke counts on the host's clock, so a busy machine changes it: the frames the
-# host presented, which that gate checks against its own bounds, and the vblank it presented first
-# (tests/fixtures/display_smoke/generate.py: _require_flight_event_counts, vramdump_capture_failure).
-_HOST_PACED_FIELD_RE = re.compile(r"\b(host_present|first_present_vblank)=\d+(?:,\d+)*")
-# The profile stamps' names (mk/pipeline.mk) hash the compiler and its flags, so they name the
-# toolchain. The codegen profile does not, and stays: it is the same when the inputs are.
-_TOOLCHAIN_PROFILE_RE = re.compile(r"(?m)^(generated|runtime) profile: [0-9a-f]+$")
+# host presented, the guest frame the first of them shows and the vblank it was presented in. That
+# gate checks each itself (tests/fixtures/display_smoke/generate.py: _require_flight_event_counts,
+# _require_exact_present_pixels, vramdump_capture_failure).
+_HOST_PACED_FIELD_RE = re.compile(
+    r"\b(host_present|pixel_frames|first_present_vblank)=\d+(?:,\d+)*")
+# A profile stamp's name (mk/pipeline.mk) hashes the compiler and its flags, or the inputs of the
+# generator by path: display-smoke-timing names its package in the trial's own folder.
+_PROFILE_STAMP_RE = re.compile(r"(?m)^(generated|runtime|codegen) profile: [0-9a-f]+$")
 
 _EQ_FIELD_RE = re.compile(
     r'(?<![A-Za-z0-9_.\-=])([A-Za-z_][A-Za-z0-9_.-]*)='
@@ -667,7 +669,7 @@ def _normalise_semantic_output(text: str, build_root: Path) -> str:
     result = _CALL_ADDR_RE.sub(r"\1<HOST_ADDR>", result)
     result = _TIMING_FIELD_RE.sub(r"\1=<HOST_TIME>", result)
     result = _HOST_PACED_FIELD_RE.sub(r"\1=<HOST_PACED>", result)
-    result = _TOOLCHAIN_PROFILE_RE.sub(r"\1 profile: <TOOLCHAIN>", result)
+    result = _PROFILE_STAMP_RE.sub(r"\1 profile: <PROFILE>", result)
     return result.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -1647,7 +1649,7 @@ def compare(compilers: list[str], linkers: list[str], *, make: str, python: str,
             "link_wall_time": "sum of serial compiler-driver wall times for link invocations under each isolated trial root",
             "runtime_workloads": "existing #282 run_perf_benchmarks matrix after the complete veto, sequential, under the row's own BUILD_ROOT and with its compiler/linker flags; each time includes the target's own build",
             "time_spread": f"(max - min) / median of the repeats; above {TIME_SPREAD_LIMIT:.0%} the summary gives the spread, not a time",
-            "semantic_hash": "SHA-256 of combined stdout/stderr from repeated fixture targets, without compiler and linker diagnostics, after normalizing build roots, host addresses, host timing fields, host-paced counts and the toolchain's profile hashes",
+            "semantic_hash": "SHA-256 of combined stdout/stderr from repeated fixture targets, without compiler and linker diagnostics, after normalizing build roots, host addresses, host timing fields, host-paced counts and profile stamps",
             "inputs": "clears ambient game, title, codegen, SR and NK overrides; uses only pinned source-owned fixtures and toolchain paths",
         },
         "toolchains": records,
