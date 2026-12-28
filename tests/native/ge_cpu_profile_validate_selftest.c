@@ -3001,6 +3001,13 @@ static const WideStripCase k_wide_strip_cases[] = {
     { "a menu's clip area",
       0u, 0u, 1, {
       { 0.0f, 480.0f, 100, 163, STRIP_C, SM_SHORT } } },
+    /* Fill rules in ENHANCEMENT_CONTRACT.md section 10.8 (#5870). */
+    { "a full-width menu clipped to part of the screen height",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_SHORT } } },
+    { "one textured whole-screen sprite",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_TEX } } },
     { "a panel over the left edge, full height",
       0u, 0u, 1, {
       { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },

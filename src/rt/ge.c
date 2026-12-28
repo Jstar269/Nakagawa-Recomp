@@ -7042,15 +7042,15 @@ static void wide_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         }
         return;
     }
-    const int rows = ya <= 0 && yb >= 272;
-    if (w && (ge.clear || (!ge.tex_enable && rows && xa <= 0 && xb >= 480))) {
+    const int full_height = ya <= 0 && yb >= 272 && ge.scis_y1 <= 0 && ge.scis_y2 >= 271;
+    if (w && (ge.clear || (!ge.tex_enable && full_height && xa <= 0 && xb >= 480))) {
         s_wide_run.open = 0;
         if (xa <= 0) wide_stretch(w, p0, p1, 0);
         if (xb >= 480) wide_stretch(w, p0, p1, 1);
         return;
     }
     w = wide_slot_for(ge_fb_addr());
-    if (w && rows && ge.scis_y1 <= 0 && ge.scis_y2 >= 271 && (ge.clear || !ge.tex_enable))
+    if (w && full_height && (ge.clear || !ge.tex_enable))
         wide_strip(w, p0, p1, xa, xb);
     else
         s_wide_run.open = 0;
