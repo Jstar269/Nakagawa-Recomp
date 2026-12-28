@@ -246,6 +246,18 @@ osk-text-entry-selftest:
 		tests/native/osk_text_entry_selftest.c src/rt/osk_text_entry.c src/rt/osk_overlay.c
 	$(BUILD_DIR)/osk_text_entry_selftest$(EXE_EXT)
 
+# savecrypt-selftest - reading a save a PSP encrypted (src/core/nk_psp_savecrypt.c, #2577): the
+# published AES, CBC and CMAC vectors, the KIRK passes 4 and 7, a round trip per mode, PARAM.SFO's
+# hashes, hostile sizes and missing keys. The keys are made up in the test; the encrypting side is in
+# the test only. With the address and undefined-behaviour checks where the toolchain has them.
+native-core-tests: savecrypt-selftest
+savecrypt-selftest:
+	@$(call nk_mkdir,$(BUILD_ROOT))
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(FUZZ_SAN_FLAGS) -Isrc/core \
+		-o $(BUILD_ROOT)/savecrypt_selftest$(EXE_EXT) tests/native/savecrypt_selftest.c \
+		src/core/nk_psp_savecrypt.c $(PGD_CRYPTO_SRCS) src/core/nk_json.c src/core/nk_shared_helpers.c
+	$(BUILD_ROOT_RUN)/savecrypt_selftest$(EXE_EXT)
+
 # ace-selftest - Ace Mode's CPU-only cells (src/rt/ace.c): the SR_ACE line fails closed, the
 # 30 Hz detector's classes, hysteresis and feed, the speed readout's definitions, the per-run
 # report and an off run's silence. Built from ace.c and its test alone: a reference from ace.c
@@ -888,6 +900,8 @@ psmf-producer-selftest:
 # checked-in bitstream), so this target needs nothing but a compiler and, on Windows, the
 # Media Foundation libraries the runtime already links.  Off Windows h264_null.c supplies the
 # seam, the decode half reports SKIP, and the demux half still runs.
+# With FFmpeg the whole set runs a second time with a decoder that holds a group of pictures back,
+# as Media Foundation does (--hold-groups), so a rule that counts on a picture at once fails here too.
 ifeq ($(OS),Windows_NT)
 PSMF_MEDIA_LIBS := -lmfplat -lole32
 else
@@ -916,6 +930,7 @@ psmf-media-selftest: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_TITLE_CONFI
 		$(HLE_SRCS) @$(BUILD_DIR)/psmf_media_selftest.rsp \
 		$(PSMF_MEDIA_LIBS) $(LDFLAGS) $(LIBS) $(LD_GC_SECTIONS)
 	$(BUILD_DIR)/psmf_media_selftest.exe $(if $(MEDIA_FUZZ_ITERS),--fuzz-iters $(MEDIA_FUZZ_ITERS),)
+	$(if $(filter 1,$(H264_FFMPEG)),$(BUILD_DIR)/psmf_media_selftest.exe --hold-groups)
 
 # Prove the guest pixel assertion detects a Csc implementation that returns success but writes
 # nothing. The mutation is compiled only into this synthetic fixture translation unit.
