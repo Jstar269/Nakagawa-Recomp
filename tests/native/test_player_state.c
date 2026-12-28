@@ -9638,6 +9638,23 @@ static void test_android_demo_packages_use_the_desktop_discovery(void) {
     snprintf(expected, sizeof(expected), "%s%c%s", absolute, sep, ANDROID_DEMO_IMAGE);
     assert(strcmp(session->image_path, expected) == 0);
     assert(strcmp(session->working_directory, absolute) == 0);
+#if !defined(__ANDROID__)
+    /* The demos share one set of fonts (#5987): the demos folder's, else the player's beside it. */
+    char program[NK_MAX_PATH];
+    char player_font[NK_MAX_PATH + 8];
+    assert(nk_platform_get_executable_path(program, sizeof(program)) && strrchr(program, sep));
+    snprintf(player_font, sizeof(player_font), "%.*sfont", (int)(strrchr(program, sep) - program + 1), program);
+    bool had_player_font = nk_platform_dir_exists(player_font);
+    assert(had_player_font || (session->font_dir[0] == '\0' && nk_platform_mkdir_p(player_font)));
+    assert(nk_launch_prepare_session(session, game, player_app_package_root(app, game)) == NK_OK);
+    assert(strcmp(session->font_dir, player_font) == 0);
+    assert(nk_platform_absolute_path("demos", absolute, sizeof(absolute)));
+    snprintf(expected, sizeof(expected), "%s%cfont", absolute, sep);
+    assert(nk_platform_mkdir_p(expected));
+    assert(nk_launch_prepare_session(session, game, player_app_package_root(app, game)) == NK_OK);
+    assert(strcmp(session->font_dir, expected) == 0);
+    if (!had_player_font) assert(nk_platform_remove_tree(player_font, NULL));
+#endif
     free(session);
     free(app);
     assert(nk_ps_chdir(saved_cwd) == 0);

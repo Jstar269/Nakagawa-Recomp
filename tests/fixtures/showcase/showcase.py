@@ -828,7 +828,32 @@ def package_game_name(demo: dict[str, object]) -> str:
     return str(title_codegen_plan._package_game_name(manifest, None))
 
 
-def trim_to_runtime_package(package_dir: Path, game_name: str) -> int:
+def font_folder(package_dir: Path) -> Path:
+    """The folder of a demo's fonts: its own (an Android package), else the one the launcher names for every
+    demo (nk_launch_project_font_root): in the demos folder, or beside the player."""
+    demos = package_dir.parent.parent
+    return next((folder for folder in (package_dir / "font", demos / "font") if folder.is_dir()),
+                demos.parent / "font")
+
+
+def _share_fonts(package_dir: Path) -> None:
+    """Leave a demo's fonts to one copy for every demo (#5987): the player's own beside it when it has the same
+    files, as the Windows release does, else one in the demos folder."""
+    own, demos = package_dir / "font", package_dir.parent.parent
+    fonts = {path.name: path.read_bytes() for path in own.iterdir()}
+
+    def holds_them(folder: Path) -> bool:
+        return all((folder / name).is_file() and (folder / name).read_bytes() == data for name, data in fonts.items())
+
+    if holds_them(demos.parent / "font"):
+        _clear_owned(demos / "font", demos)  # the launcher would look there first
+    elif not holds_them(demos / "font"):
+        _clear_owned(demos / "font", demos)
+        shutil.copytree(own, demos / "font")
+    shutil.rmtree(own)
+
+
+def trim_to_runtime_package(package_dir: Path, game_name: str, *, for_desktop: bool = False) -> int:
     """Drop the build's own files from a package folder, as `nk_cli build-package` does (#306).
 
     The planner leaves the build's files beside the runtime: dependency files, objects, the
@@ -840,8 +865,9 @@ def trim_to_runtime_package(package_dir: Path, game_name: str) -> int:
     remains. This does the same, then runs the full package check on the result, so the
     manifest still lists every remaining file and its digest, and a damaged package is
     refused before and after. The generated C that the title runtime route compiles stays
-    (title_runtime_sources). Call it on the copy that is installed, never on the build
-    folder. Returns how many files were removed.
+    (title_runtime_sources), except ``for_desktop``: nothing on a PC reads it there, and the
+    fonts then go to the one copy the demos share. Call it on the copy that is installed, never
+    on the build folder. Returns how many files were removed.
     """
     import nk_cli  # imported here: the module is large and the build route needs it only once
 
@@ -859,8 +885,10 @@ def trim_to_runtime_package(package_dir: Path, game_name: str) -> int:
     if key is None:
         raise ShowcaseError("the package carries no cache key")
     outputs = nk_cli._package_build_output_paths(package_dir)
-    kept = title_runtime_sources({name for name in outputs if "/" not in name})
+    kept = set() if for_desktop else title_runtime_sources({name for name in outputs if "/" not in name})
     removed, _ = nk_cli._remove_package_build_outputs(package_dir, game_name, outputs - kept)
+    if for_desktop:
+        _share_fonts(package_dir)
     for folder in sorted((p for p in package_dir.rglob("*") if p.is_dir()), reverse=True):
         if not any(folder.iterdir()):
             folder.rmdir()
@@ -924,7 +952,7 @@ def _build_one(demo: dict[str, object], license_notice: bytes,
     release_dir.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(package_stage, release_dir)
     # Only the installed copy loses the build's files; the build folder stays whole.
-    trim_to_runtime_package(release_dir, package_game_name(demo))
+    trim_to_runtime_package(release_dir, package_game_name(demo), for_desktop=target == "host")
     image = DEMO_ROOT / "images" / f"{demo['disc_id']}.iso"
     image.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(iso_path, image)
@@ -985,9 +1013,8 @@ def _runtime_command(demo: dict[str, object], padscript: Path | None,
     env = os.environ.copy()
     env.pop("SR_PAUSE_SCRIPT", None)
     env.pop("SR_PADSCRIPT", None)
-    # The package's own fonts, as for a player: the runtime finds them beside its executable.
-    env.pop("SR_FONTDIR", None)
     env.update({
+        "SR_FONTDIR": str(font_folder(package_dir).resolve()),  # as the launcher names it
         "SR_AUDIOSTAT": "1",
         "SR_AUDIO_BACKEND": "sdl",
         "SR_GESTAT": "1",
@@ -1108,7 +1135,7 @@ def check_system_fonts(disc_id: str, output: str, package_dir: Path) -> None:
     """Fail unless the runtime served every PSP system font, and the package ships each project one.
 
     The runtime names the file behind each of the 18 fonts when it builds the guest's font list. A
-    project font must come from the package's own ``font/`` folder, with its licence text beside it.
+    project font must come from the demo's ``font_folder``, with its licence text beside it.
     """
     served = {int(index): (backing, source)
               for index, backing, source in _FONT_SOURCE_RE.findall(output)}
@@ -1117,7 +1144,7 @@ def check_system_fonts(disc_id: str, output: str, package_dir: Path) -> None:
     if missing:
         raise ShowcaseError(f"{disc_id} runs without system fonts: no file for registry index "
                             f"{', '.join(map(str, missing))}")
-    font_dir = package_dir / "font"
+    font_dir = font_folder(package_dir)
     for backing, source in served.values():
         if source != "project":
             continue  # an import of the user's own font, on a machine that has one
@@ -1571,6 +1598,7 @@ def _smoke_restart(demo: dict[str, object], smoke_dir: Path) -> int:
     (demos / "images").mkdir()
     shutil.copyfile(DEMO_ROOT / "images" / f"{disc_id}.iso", demos / "images" / f"{disc_id}.iso")
     (demos / "data" / str(demo["id"])).mkdir(parents=True)
+    shutil.copytree(font_folder(DEMO_ROOT / "packages" / disc_id), demos / "font")
     for file in (PLAYER, *PLAYER.parent.glob("*.dll")):
         shutil.copy2(file, root / "bin" / file.name)
     saves = root / "user" / "saves"
@@ -1600,6 +1628,10 @@ def _smoke_restart(demo: dict[str, object], smoke_dir: Path) -> int:
         game_log = kept.read_text(encoding="utf-8", errors="replace")
         with log_path.open("a", encoding="utf-8") as log:
             log.write(game_log)
+        try:
+            check_system_fonts(disc_id, game_log, package)
+        except ShowcaseError as exc:
+            raise ShowcaseError(f"started from the launcher, {exc}; see {log_path}") from exc
         frame = smoke_dir / f"restart-{name}.ppm"
         shutil.copyfile(first_frame_checkpoint(demo, game_log, package, log_path)[1], frame)
         return frame
@@ -1610,6 +1642,7 @@ def _smoke_restart(demo: dict[str, object], smoke_dir: Path) -> int:
     if saved <= 10:
         raise ShowcaseError(f"Breakout saved {saved}, too low to tell from a new game's own score; "
                             f"see {smoke_dir / 'runtime-restart-save.log'}")
+    (demos / "font").rename(root / "bin" / "font")  # beside the player, as in a Windows release
     check_restart_frame(start("again", RESTART_LOAD_PRESS), saved, f"{disc_id} started again")
     if breakout_saved_score(stick) != saved:
         raise ShowcaseError(f"{disc_id} started again saved {breakout_saved_score(stick)} over {saved}")

@@ -337,6 +337,13 @@ static bool launch_parent_directory(const char *path, char *out_path, size_t out
     return true;
 }
 
+/* The folder this program is in. A release keeps the fonts there that its demos share (#5987). */
+static bool launch_program_folder(char *out_path, size_t out_size) {
+    char program[NK_MAX_PATH];
+    return nk_platform_get_executable_path(program, sizeof(program)) &&
+           launch_parent_directory(program, out_path, out_size);
+}
+
 /* Resolve validated roots relative to the parent of SR_DATAROOT and encode the
  * narrow process transport consumed by HLE. The bounded tab-delimited row is
  * host path, mount, precedence, primary-root skip flag, exclusion count, then
@@ -1904,7 +1911,8 @@ NkResult nk_launch_prepare_session_with_declarations(
 
     /* 5. Resolve the project font directory: <asset_root>/font, else the app's bundled
        <files>/font (Android, #4012: the APK's project fonts are unpacked there, and a package
-       launch's asset root, the per-user data folder, holds none). The user-imported cache is not
+       launch's asset root, the per-user data folder, holds none), else for a bundled demo the
+       fonts beside the player: its asset root is the demos folder. The user-imported cache is not
        named here: SR_USER_DATA_ROOT carries that root to the runtime, which reads the import through
        it. Naming the cache as SR_FONTDIR would make the runtime refuse the project source, so a
        partial import would drop the slots it does not cover. */
@@ -1913,7 +1921,8 @@ NkResult nk_launch_prepare_session_with_declarations(
         char font_root[NK_MAX_PATH];
         char cand_font[NK_MAX_PATH * 2];
         int fw = -1;
-        if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root))) {
+        if (!nk_platform_get_bundled_files_dir(bundled_root, sizeof(bundled_root)) &&
+            !(session->showcase_package && launch_program_folder(bundled_root, sizeof(bundled_root)))) {
             bundled_root[0] = '\0';
         }
         if (nk_launch_project_font_root(asset_root, bundled_root, font_root, sizeof(font_root))) {
