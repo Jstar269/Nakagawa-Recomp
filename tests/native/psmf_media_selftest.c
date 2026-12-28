@@ -3955,7 +3955,7 @@ done:
     mpeg_finish();
     (void)sr_h264_select_backend_object(NULL);
 #if defined(SR_H264_FFMPEG)
-    CHECK(sr_h264_select_backend("ffmpeg"), "held-back: the FFmpeg backend is selected again");
+    CHECK(select_platform_backend(), "held-back: the FFmpeg backend is selected again");
 #endif
 }
 
