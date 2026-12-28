@@ -5365,6 +5365,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-CPU-COSTS-001", "PSP-WAIT-KINDS-001",
                 # The 2026-12-28 (UTC) hle-libc-pointers run of ff69de1c469a (#6094, boot 451, XMB context).
                 "PSP-HLE-LIBC-PTR-001",
+                # The 2026-12-28 (UTC) hle-unload-armed run of 63ee5522b914 (#5333, boot 459, XMB context).
+                "PSP-HLE-UNLOAD-ARMED-001",
                 # The 2026-12-28 (UTC) hle-rtc-callback run of 63ee5522b914 (#5334, boot 456, XMB context).
                 "PSP-HLE-RTC-CALLBACK-001",
                 # The 2026-12-28 (UTC) hle-module-self-live run of 94a60f5f683f (#5656, #2397, boot 454, XMB context).
@@ -5426,6 +5428,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # 2026-12-26: vcodec-words (a45e344a5, boot 414, game context): complete, but the decoder refused
                 # the made-up pictures, so 881 of its 977 records are SKIP.
                 "PSP-VCODEC-001",
+                # 2026-12-28: at3-starts (68858000bf8a, boot 458, XMB context): complete, with rows that skip in the menu.
+                "PSP-AT3-005",
                 # 2026-12-28: ge-depth-views (32809c9d22d0, boot 457, XMB context): complete, with rows that skip in the menu.
                 "PSP-GE-DEPTHMAP-001",
                 # 2026-12-26: hle-font-faults (a5d6c0abb, boot 408, game context): 25 records, then the
@@ -8556,8 +8560,9 @@ class HleMeasureProbeTests(unittest.TestCase):
                           # hle-user-misc: the two files it made in its own ms0:/NKRENAME1, one of them under
                           # the name the last rename left it.
                           "HLE_MISC_D", "HLE_MISC_C", "HLE_MISC_B"])
+        # In the other probe file: io-times' own file on ms0:.
         issues = probe_source(self.fixture / "probe_hle_issues.c")
-        self.assertNotRegex(issues, r"\bsceIoRemove\s*\(")
+        self.assertEqual(re.findall(r"\bsceIoRemove\s*\(([^)]*)\)", issues), ["IO_FILE"])
 
     def test_probe_emits_the_protocol_lines_and_the_log_the_runner_reads(self) -> None:
         for marker in ("NAKAGAWA_PSP_META schema=1", "NAKAGAWA_PSP_STEP schema=1 case_id=",
@@ -24948,7 +24953,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-off", "PSP-SAS-007", "NOT_RUN"),
             ("sas-rest", "PSP-SAS-008", "NOT_RUN"),
             ("at3-calls", "PSP-AT3-004", "NOT_RUN"),
-            ("at3-starts", "PSP-AT3-005", "NOT_RUN"),
+            ("at3-starts", "PSP-AT3-005", "CAPTURED"),
             ("at3-refusals", "PSP-AT3-006", "NOT_RUN"),
             ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "NOT_RUN"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "NOT_RUN"),
@@ -25008,7 +25013,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-thread-time-calls-sdk6", "PSP-HLE-THREAD-TIME-002", "NOT_RUN"),
             ("hle-module-calls-sdk6", "PSP-HLE-MODULE-CALLS-003", "NOT_RUN"),
             ("hle-module-self-live", "PSP-HLE-MODULE-SELF-001", "MEASURED"),
-            ("hle-unload-armed", "PSP-HLE-UNLOAD-ARMED-001", "NOT_RUN"),
+            ("hle-unload-armed", "PSP-HLE-UNLOAD-ARMED-001", "MEASURED"),
             ("hle-rtc-callback", "PSP-HLE-RTC-CALLBACK-001", "MEASURED"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}

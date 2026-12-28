@@ -10272,8 +10272,8 @@
     {
       "id": "PSP-AT3-005",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 295: which samples an ATRAC track starts and loops with, for each shape of its fact chunk, on tracks built in RAM. No hardware run is cited.",
+      "hardware_evidence": "CAPTURED",
+      "evidence_note": "Built as case 295: which samples an ATRAC track starts and loops with, for each shape of its fact chunk, on tracks built in RAM. Captured by one 2026-12-28 (UTC) PSP-3000 launch (boot 458, XMB context) of commit 68858000bf8a, case at3-starts: 434 records, 359 PASS and 75 SKIP, the ATRAC3plus rows, whose module loads only in the game context, so the run is not acceptance-eligible. An ATRAC3 track starts at decoded sample D + 69: D is the third word of a fact chunk of 12 bytes or more, the second of one with 8, and 1024 where it is 0 or missing. The sample count, a seek and a loop follow the same D. docs/HARDWARE_ORACLE.md has the values.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
@@ -11279,8 +11279,10 @@
     {
       "id": "PSP-HLE-UNLOAD-ARMED-001",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 246 for #5333. Never run on a console; no hardware run is cited.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["ua-alarm", "ua-timer", "ua-vblank", "ua-alarm-start-refused", "ua-alarm-own", "ua-timer-own", "ua-vblank-own", "hle-unload-armed-done"],
+      "measurement_note": "Measured by one 2026-12-28 (UTC) PSP-3000 launch (boot 459, XMB context) of commit 63ee5522b914, case hle-unload-armed: 7 records and the done record, all PASS, acceptance-eligible. One console. Stopping and unloading a module cancels nothing it armed: an alarm, a VTimer handler and a VBLANK handler whose code stays all run at their time, also after a module_start that was refused. docs/HARDWARE_ORACLE.md has the values.",
       "group": "kernel",
       "source": "tests/fixtures/psp_oracle/probe_kernel_semantics.c",
       "prx": "hle_unload_armed.prx",

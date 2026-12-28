@@ -1970,6 +1970,44 @@ One console is one data point; see §11. Nothing here closes issue #70
     reached.
   - With 4 MiB switched on (`sceGeEdramGetSize` 0x400000) the views lie elsewhere, for the CPU and the GE alike:
     `0x04400000` is the first 2 MiB with `^ 0x2040`, and `0x04200000` and `0x04600000` reach the second 2 MiB.
+- **PSP-3000 run of `at3-starts` (2026-12-28 UTC), captured, not measured**: one PSP-3000, XMB context, one launch on
+  boot 458, case 295 in `tests/fixtures/psp_oracle/probe.c` at `68858000bf8a`. Complete, 359 records PASS and 75 SKIP:
+  the ATRAC3plus rows, whose module loads only in the game context. The skipped rows make the run not
+  acceptance-eligible. The raw log stays private.
+
+  Every sample of the ATRAC3 tracks was found in the reference play, and none differs. For every shape of the fact
+  chunk (#5634, #5685), with D as the start offset of the file:
+
+  | What | On the PSP |
+  | --- | --- |
+  | D | the third word of a fact chunk of 12 or 16 bytes, the second of one with 8; 0, a chunk of 4 bytes and no chunk count as 1024 |
+  | the first sample returned | decoded sample D + 69 of the file; the first call gives 1024 - ((D + 69) mod 1024) samples, every later one 1024, the last one the rest with the end flag |
+  | `sceAtracResetPlayPosition` to sample 3000 | goes on exactly there: decoded sample 3000 + D + 69 |
+  | loop points | count from D in the file. The frame with the loop end is returned whole, then playback goes on at the loop start |
+  | the most samples `sceAtracSetData` takes | frames x 1024 - D - 69; one more is refused with `0x80630008` |
+  | the length without a fact chunk | the same number |
+  | a streamed track whose loop ends before its last sample | every decode answers `0x80630012` until a second buffer is set |
+
+  D was 500, 1024, 1208 and 2500. An offset of 500 decodes here; `at3-delay-sweep`, on one other stream, had every
+  offset from 1 to 954 refused at the first decode.
+- **PSP-3000 run of `hle-unload-armed` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 459, case 246
+  in `tests/fixtures/psp_oracle/probe_kernel_semantics.c` at `63ee5522b914`. Complete and acceptance-eligible: 7
+  records and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-UNLOAD-ARMED-001` | `ua-alarm`, `ua-timer`, `ua-vblank`, `ua-alarm-start-refused`, `ua-alarm-own`, `ua-timer-own`, `ua-vblank-own`, `hle-unload-armed-done` (boot 459) | a handler that runs in the memory of a module that is gone; the game context; another console | MEASURED: 7 records and the done record, all PASS |
+
+  What it establishes (#5333): `sceKernelStopModule` and `sceKernelUnloadModule` cancel nothing that the module's
+  `module_start` armed.
+
+  | Armed for 150 ms by a module that was gone after 3 ms | Afterwards |
+  | --- | --- |
+  | an alarm whose handler is in code that stays | runs once, 150,055 us after it was set, and is then unknown (`0x8002019f`) |
+  | a VTimer handler in code that stays | runs once at 150,080 us; the timer still counts, stops and can be deleted |
+  | a VBLANK handler in code that stays | runs at every VBLANK until it is disabled and released |
+  | the same three with the handler in the module itself | still there after the unload: cancel, stop, disable and release answer as for a live one. The module's memory was already changed, so the probe took them out before their time |
+  | an alarm set by a `module_start` that returned 1 | the module goes by itself (stop and unload answer `0x8002012e`), and the alarm runs at 150,082 us |
 - **PSP-3000 run of `hle-user-misc` (2026-12-26 UTC)**: one PSP-3000, game context, one launch on boot 436, case 231 in
   `tests/fixtures/psp_oracle/probe_hle_measure.c` at `1c031aa9cda5`. Complete and acceptance-eligible: 5 records and the
   done record, all PASS; the probe's folder on the Memory Stick was gone afterwards. The raw envelope and host0 log stay
@@ -5081,7 +5119,7 @@ not expected PSP values.
 | `hle-thread-time-calls-sdk6` | `PSP-HLE-THREAD-TIME-002` | `NOT_RUN` | #6094: the cells of `hle-thread-time-calls` by a program that first declares SDK 6.06 (`sceKernelSetCompiledSdkVersion606`), because several answers depend on the declared version. Case 244, 59 records and the done record. |
 | `hle-module-calls-sdk6` | `PSP-HLE-MODULE-CALLS-003` | `NOT_RUN` | #6094: the cells of `hle-module-calls` by a program that first declares SDK 6.06 (`sceKernelSetCompiledSdkVersion606`), because several answers depend on the declared version. Case 245, 57 records and the done record. It loads the helper module of case 242. |
 | `hle-module-self-live` | `PSP-HLE-MODULE-SELF-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 454, XMB context, `94a60f5f683f`; 8 records and the done record, all PASS, acceptance-eligible) | #5656, #2397: the helper module ends itself, with `sceKernelStopUnloadSelfModuleWithStatus` and with `sceKernelSelfStopUnloadModule`, while a second thread of its own sleeps; the status its thread ends with; what `module_stop` is given; and a `module_stop` that refuses. Case 292, 8 records and the done record. It loads the helper module of case 242. The values are under [Measured to date](#measured-to-date-index-exact-cells-only-do-not-generalize). |
-| `hle-unload-armed` | `PSP-HLE-UNLOAD-ARMED-001` | `NOT_RUN` | #5333: the helper module is stopped and unloaded while an alarm, a timer or a VBLANK handler that its `module_start` set is still to come: does the handler run, is the object still there, and can another module end it? With the handler in the probe's code, in the unloaded module's own code, and after a `module_start` that returns 1. Case 246, 7 records and the done record. It loads the helper module of case 242. |
+| `hle-unload-armed` | `PSP-HLE-UNLOAD-ARMED-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 459, XMB context, `63ee5522b914`; 7 records and the done record, all PASS, acceptance-eligible) | #5333: the helper module is stopped and unloaded while an alarm, a timer or a VBLANK handler that its `module_start` set is still to come: does the handler run, is the object still there, and can another module end it? With the handler in the probe's code, in the unloaded module's own code, and after a `module_start` that returns 1. Case 246, 7 records and the done record. It loads the helper module of case 242. The values are under [Measured to date](#measured-to-date-index-exact-cells-only-do-not-generalize). |
 | `hle-rtc-callback` | `PSP-HLE-RTC-CALLBACK-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 456, XMB context, `63ee5522b914`; 11 records and the done record, all PASS, acceptance-eligible) | #5334: `sceRtcRegisterCallback` and `sceRtcUnregisterCallback`: twice, for four callbacks, for other objects, for another thread's callback and for a deleted one, and whether a waiting notification stays when its callback is taken out. No alarm is set and the clock is not changed, so what the clock itself delivers stays open. Case 247, 11 records and the done record. The values are under [Measured to date](#measured-to-date-index-exact-cells-only-do-not-generalize). |
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |
@@ -5108,7 +5146,7 @@ not expected PSP values.
 | `sas-next` | `PSP-SAS-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 376, game context, `3cac63e9f808`; 12 of 12 records, acceptance-eligible) | #5651, #6062: what comes after a VAG set over a playing VAG: the first sound plays on to its end or round its loop, and the next key-on starts the new one. See [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26). |
 | `sas-off` | `PSP-SAS-007` | `NOT_RUN` | #5651: what a key-off answers on a voice that was never keyed on, that a PCM sound stopped, that is in its release, that is paused, or that was keyed on without a sound. The runtime infers `0x80420016` for the first two and answers 0 for the others; no hardware result is claimed. |
 | `sas-rest` | `PSP-SAS-008` | `NOT_RUN` | #6094, #5864: SAS noise at ten roughness values, pause, pitch limits, a click through the nine effect types, and argument limits; no hardware result is claimed. |
-| `at3-starts` | `PSP-AT3-005` | `NOT_RUN` | #5634, #5685: which samples of an ATRAC track come first, after a loop and after a seek, for a fact chunk of 4, 8 and 12 bytes and without one; no hardware result is claimed. |
+| `at3-starts` | `PSP-AT3-005` | `CAPTURED` (2026-12-28 UTC, PSP-3000, boot 458, XMB context, `68858000bf8a`; 434 records, 359 PASS and 75 SKIP, the ATRAC3plus rows, whose module loads only in the game context, not acceptance-eligible) | #5634, #5685: which samples of an ATRAC track come first, after a loop and after a seek, for a fact chunk of 4, 8 and 12 bytes and without one. The values are under [Measured to date](#measured-to-date-index-exact-cells-only-do-not-generalize). |
 | `at3-refusals` | `PSP-AT3-006` | `NOT_RUN` | #5930, #5634, #5685: what an ATRAC3 track does whose first piece ends inside its header, whose RIFF or data size is wrong, or which has a frame without sound units; what a refused `sceAtracSetData` leaves of the track before; the second buffer of a track that loops in its middle; a loop count set late. The tracks are built in RAM; no hardware result is claimed. |
 | `at3-calls` | `PSP-AT3-004` | `NOT_RUN` | #6094: the sceAtrac calls a game streams and loops with, and `sceAtracReinit`; no hardware result is claimed. |
 | `audio-chan` | `PSP-HLE-AUDIO-CHAN-001` | `NOT_RUN` | #6094: format, volume and length changes of a regular audio channel; no hardware result is claimed. |
