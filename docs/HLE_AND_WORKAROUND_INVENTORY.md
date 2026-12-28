@@ -47,7 +47,7 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 ### HLE Semantic Status Census
 
 Registered NIDs: **739** (dedicated **691**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **666** handlers across **30** API families, covering **698** handler-associated NID registrations.
+Semantic handler census: **666** handlers across **29** API families, covering **698** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
@@ -59,8 +59,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `newlib` | 0 | 0 | 0 | 0 | 1 | 1 | 1 |
-| `other` | 1 | 2 | 0 | 0 | 0 | 3 | 3 |
+| `other` | 1 | 2 | 0 | 0 | 1 | 4 | 4 |
 | `sceAtrac` | 0 | 25 | 0 | 0 | 9 | 34 | 35 |
 | `sceAudio` | 0 | 18 | 0 | 0 | 1 | 19 | 20 |
 | `sceAudiocodec` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
@@ -365,7 +364,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): an unreserved channel with a bad length answers 0x80260006
   - Evidence: tests/native/hle_thread_selftest.c:test_audio_regular_contract_safety
 - **`h_AudiocodecCheckNeedMem`** (`sceAudiocodec`): `sceAudiocodecCheckNeedMem` (0x9d3f790c)
-  - Limitation: codec 0x1000 (ATRAC3plus) only; the wrapper checks follow uofw, except that an in-range codec other than 0x1000 (0x1001-0x1005) is refused with 0x80000004, a project-chosen synthetic code (uofw goes on; the W-LLE-1 read returned 0 for 0x1001 and 0x1002, synthetic); every call writes +0 = 0x05100601 as uofw does; the words are synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet, for the three halfwords at +40 it was given: 0x5C28 (+16 = 0x7BC0, +52 = 44100, +60 = 2, +64 = 0x2E8), 0x5C5C (+16 = 0x1F6C0, +52 = 48000, +60 = 7, +64 = 0x2E8), and 0 (0x807F00FD; +8 = 0x20F, +52 = 0x7D00, +64 = 8); any other halfword is refused
+  - Limitation: codec 0x1000 (ATRAC3plus) only; the wrapper checks follow uofw, except that an in-range codec other than 0x1000 (0x1001-0x1005) is refused with 0x80000004, a project-chosen synthetic code (uofw goes on; the W-LLE-1 read returned 0 for 0x1001 and 0x1002, synthetic); every call writes +0 = 0x05100601 as uofw does; the words are synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture, for the three halfwords at +40 it was given: 0x5C28 (+16 = 0x7BC0, +52 = 44100, +60 = 2, +64 = 0x2E8), 0x5C5C (+16 = 0x1F6C0, +52 = 48000, +60 = 7, +64 = 0x2E8), and 0 (0x807F00FD; +8 = 0x20F, +52 = 0x7D00, +64 = 8); any other halfword is refused
   - Evidence: tests/native/videocodec_selftest.c:test_audiocodec
 - **`h_AudiocodecDecode`** (`sceAudiocodec`): `sceAudiocodecDecode` (0x70a703f8)
   - Limitation: codec 0x1000 only, PSMF frames with the 0x0FD0 header only; mono or stereo input into one stereo 16-bit block of 2048 samples (JPCSP's sceAudiocodecInit output; a mono frame is duplicated); uofw's +56/+72 size rule is written at +36 and does not choose the layout; synchronous decode; the +28 and +36 words and the refusal code are synthetic pending W-LLE-1
@@ -1189,14 +1188,18 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
   - Evidence: tests/native/hle_thread_selftest.c:test_delay_advances_unified_timeline
 - **`h_LibcGettimeofday`** (`sceKernel`): `sceKernelLibcGettimeofday` (0x71ec4271)
-  - Limitation: no PSP measurement: the seconds and microseconds come from the RTC clock, the timezone record's shape and the refusal of an unwritable span are the runtime's own
+  - Limitation: plain, uncached and kernel addresses of both records follow a PSP; the values are not from one: the seconds and microseconds come from the RTC clock, and the timezone record's shape and the refusal of an unwritable span in the lower half are the runtime's own
   - Evidence: public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-day, libcptr-zone)
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
+  - Evidence: tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses
   - Evidence: tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free
 - **`h_LibcTime`** (`sceKernel`): `sceKernelLibcTime` (0x27cc57f0)
-  - Limitation: NULL and valid pointers follow the recording; an invalid pointer answers 0x80000103 here where the PSP recorded 0
+  - Limitation: NULL, plain, uncached and kernel addresses follow the recordings; an address in the lower half that is no memory answers 0 here, which is not measured
   - Evidence: PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-time)
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
+  - Evidence: tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses
 - **`h_LoadModule`** (`sceKernel`): `sceKernelLoadModule` (0x977de386)
   - Limitation: a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)
@@ -1674,16 +1677,17 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Limitation: decodes the frame the last sceMpegGetAtracAu held with the project's ATRAC3+ bridge into 2048 stereo s16 samples (a mono stream duplicated); refuses with no held frame or an undecodable frame, with unmeasured error values; not measured on this project's PSP
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_atrac_au_decode
 - **`h_MpegAvcCopyYCbCr`** (`sceMpeg`): `sceMpegAvcCopyYCbCr` (0x0558b075)
-  - Limitation: copies the decoded share of every plane and words 0 and 1 through both headers; not measured on the PSP, and overlapping planes are refused (#302)
+  - Limitation: copies the decoded share of every plane and words 0 and 1 through both headers; not measured on the PSP; overlapping planes, and a copy from or into a mode-2 buffer, are refused by name (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
 - **`h_MpegAvcCsc`** (`sceMpeg`): `sceMpegAvcCsc` (0x31bd0272)
-  - Limitation: converts the guest planes, read through the header's pointers, with the MEASURED PSP matrix and gives the MEASURED range refusals (including the y and h cells: y 1, 161, 200 and an odd h are invalid values); the destination is written from its first pixel with rows from the top of the picture (y never selects rows); the 16-bit modes use the MEASURED packing with alpha 0 and 32-pixel blocks 64 pixels apart (block origin at x 0 only measured, and only a 64-pixel-wide range at stride 512 was captured: a wider 16-bit range, or one whose block spacing passes the stride, is refused as not measured); a mode-2 buffer converts to zero pixels in 8888 (MEASURED) and is refused in 16-bit; that y must be a multiple of 16 is inferred from three refused values (#302)
+  - Limitation: converts the guest planes, read through the header's pointers, with the MEASURED PSP matrix and gives the MEASURED range refusals (including the y and h cells: y 1, 161, 200 and an odd h are invalid values); the destination is written from its first pixel with rows from the top of the picture (y never selects rows); the 16-bit modes use the MEASURED packing with alpha 0 and 32-pixel blocks 64 pixels apart (block origin at x 0 only measured, and only a 64-pixel-wide range at stride 512 was captured: a wider 16-bit range, or one whose block spacing passes the stride, is refused as not measured); a mode-2 buffer converts to its decoded picture in 8888 (MEASURED by probe case 262, boot 416), is refused in 16-bit as not measured, and is refused when its header names a picture that was not decoded into it; that y must be a multiple of 16 is inferred from three refused values (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_csc_swizzled_vram_mirrors
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_csc_measured_range_and_16bit
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_modes_2_and_3
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_recorded_colours
 - **`h_MpegAvcDecodeDetail`** (`sceMpeg`): `sceMpegAvcDecodeDetail` (0x0f6c18d7)
   - Limitation: the 13 words MEASURED on a PSP-3000 (PSP-MPEG-001): word 0 is 0, words 2 and 3 the header's frame width and height, words 4-7 zero, word 8 the last decode's frame status; word 1 is written as the pictures decoded, which the PSP's is not (0 after 240 pictures), and words 9-12 as 0, one of which holds an unidentified pointer on the PSP (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_avc_decode_detail
@@ -1701,15 +1705,16 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_restart_after_stop
 - **`h_MpegAvcDecodeYCbCr`** (`sceMpeg`): `sceMpegAvcDecodeYCbCr` (0xf0eb1125)
-  - Limitation: runs one access unit behind as MEASURED (PSP-MPEG-001: the first call returns 0 with init 0 and no picture, each later call the picture of the unit before it); writes the decoder's samples into the MEASURED mode-1 strip layout through the header's plane pointers and sets words 0 and 1, or, into a mode-2 buffer, only the MEASURED 128-byte header (a mode-2 buffer holds no picture); a decode into a mode-3 buffer is refused (the PSP's first call returned 0 and wrote a 16-byte {h/16, w/16, 0, 0} header over a black 4:2:0 frame, its second call never returned, PSP-MPEG-001 boots 145 and 152, so the picture layout stays unmeasured); a picture larger than its InitYCbCr allocation or than 480x272 is refused as not measured, and the strip length from the decoded height rests on one measured geometry (#302)
+  - Limitation: runs one access unit behind as MEASURED (PSP-MPEG-001: the first call returns 0 with init 0 and no picture, each later call the picture of the unit before it); a host decoder that holds pictures back for longer (Media Foundation gives a group when the next one begins, unless the stream shows that it reorders no picture) gives them late, one for each call and in order, none left out; writes the decoder's samples into the MEASURED mode-1 strip layout through the header's plane pointers and sets words 0 and 1, or, into a mode-2 buffer, only the MEASURED 128-byte header, with the picture kept by the runtime for sceMpegAvcCsc (one for each buffer; whether a PSP keeps more than the last one is unmeasured); a decode into a mode-3 buffer is refused (the PSP's first call returned 0 with no picture and its second never returned, PSP-MPEG-001 boots 145 and 152, so the picture layout stays unmeasured); a picture larger than its InitYCbCr allocation or than 480x272 is refused as not measured, and the strip length from the decoded height rests on one measured geometry (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_mode2_decode
 - **`h_MpegAvcInitYCbCr`** (`sceMpeg`): `sceMpegAvcInitYCbCr` (0x67179b1b)
-  - Limitation: writes the MEASURED mode-1 header (eight plane pointers into the buffer) and leaves the planes; mode 2 returns 0 for the measured 128-byte buffer (its bytes before a decode are zeroed, unmeasured) and mode 3 returns 0 and writes nothing (its effect is unmeasured); an odd number of 16-pixel strips is refused as not measured, and the query's mode-1 limits stand in for Init's own, applied to modes 2 and 3 too (only 480x272 was passed to Init there) (#302)
+  - Limitation: writes the MEASURED mode-1 header (eight plane pointers into the buffer) and leaves the planes; mode 2 writes the 128-byte buffer MEASURED by probe case 262 (boot 416: 2 in words 4 to 11, 0 in the others listed) and mode 3 the black frame MEASURED there (Y 0x10, then 0x80); an odd number of 16-pixel strips is refused as not measured, and the query's mode-1 limits stand in for Init's own, applied to modes 2 and 3 too (only 480x272 was passed to Init there) (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_modes_2_and_3
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_recorded_colours
 - **`h_MpegAvcQueryYCbCrSize`** (`sceMpeg`): `sceMpegAvcQueryYCbCrSize` (0x211a057c)
   - Limitation: the sizes and refusals MEASURED for modes 0-4 and -1 (PSP-MPEG-001); a mode-3 size wider than 480, which does not follow 1.5 w h on the PSP, is refused as not modeled (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
@@ -2682,7 +2687,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Limitation: synthetic context words from JPCSP pending W-LLE-1; frees the decoder and ME memory and closes the context; returns at once (JPCSP notes about 40 ms on a PSP)
   - Evidence: tests/native/videocodec_selftest.c:test_teardown
 - **`h_VideocodecGetEDRAM`** (`sceVideocodec`): `sceVideocodecGetEDRAM` (0x2d31f5b1)
-  - Limitation: writes +92 = the raw ME address and +20 = it aligned to 64 bytes, the rule synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (type 0); allocates ((+24) + 63) | 0x3F bytes of a host 2 MiB ME RAM model, low-first, first 0x10000 reserved, so the addresses themselves differ from the PSP's
+  - Limitation: writes +92 = the raw ME address and +20 = it aligned to 64 bytes, the rule synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0); allocates ((+24) + 63) | 0x3F bytes of a host 2 MiB ME RAM model, low-first, first 0x10000 reserved, so the addresses themselves differ from the PSP's
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
 - **`h_VideocodecGetSEI`** (`sceVideocodec`): `sceVideocodecGetSEI` (0x627b7d42)
   - Limitation: synthetic word from JPCSP pending W-LLE-1; clears word +28 of the SEI block named by context +80 and nothing else; a context without a writable SEI block is refused
@@ -2691,20 +2696,20 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Limitation: synthetic context word from JPCSP pending W-LLE-1 (JPCSP cites its own JpcspTrace record); writes context +4 = 0x78 and returns 0; codec type 0 only
   - Evidence: tests/native/videocodec_selftest.c:test_version_sei
 - **`h_VideocodecInit`** (`sceVideocodec`): `sceVideocodecInit` (0x17099f0a)
-  - Limitation: words synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (type 0): writes +12 = +20 and +8 = 0 and nothing else
+  - Limitation: words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0): writes +12 = +20 and +8 = 0 and nothing else
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
 - **`h_VideocodecOpen`** (`sceVideocodec`): `sceVideocodecOpen` (0xc01ec829)
-  - Limitation: words synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and the later calls on a type 1 context are refused; other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures
+  - Limitation: words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and the later calls on a type 1 context are refused; other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
   - Evidence: tests/native/videocodec_selftest.c:test_reopen_after_release
 - **`h_VideocodecReleaseEDRAM`** (`sceVideocodec`): `sceVideocodecReleaseEDRAM` (0x4f160bf4)
-  - Limitation: clears +20 and +92 and leaves +12, the rule synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (type 0), and frees the host ME RAM allocation
+  - Limitation: clears +20 and +92 and leaves +12, the rule synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0), and frees the host ME RAM allocation
   - Evidence: tests/native/videocodec_selftest.c:test_teardown
 - **`h_VideocodecSetMemory`** (`sceVideocodec`): `sceVideocodecSetMemory` (0x745a7b7a)
-  - Limitation: accepts the call and writes nothing; no context word changed in that read either (synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet; type 0, zeroed +64..+76); the meaning of words +64..+76 is not modelled
+  - Limitation: accepts the call and writes nothing; no context word changed in that read either (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0, zeroed +64..+76); the meaning of words +64..+76 is not modelled
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
 - **`h_VideocodecStop`** (`sceVideocodec`): `sceVideocodecStop` (0xa2f0564e)
-  - Limitation: before any decode returns 0x806201FE and changes nothing (synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet; type 0); after a decode drops the host decoder and returns 0 (JPCSP, synthetic pending W-LLE-1); whether the PSP drains pending pictures is not measured
+  - Limitation: before any decode returns 0x806201FE and changes nothing (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0); after a decode drops the host decoder and returns 0 (JPCSP, synthetic pending W-LLE-1); whether the PSP drains pending pictures is not measured
   - Evidence: tests/native/videocodec_selftest.c:test_teardown
 - **`h_WlanGetEtherAddr`** (`sceWlan`): `sceWlanGetEtherAddr` (0x0c622081)
   - Limitation: answers 0 with the address of the console profile, never a real one's; the refusal of NULL or an unwritable output is not measured

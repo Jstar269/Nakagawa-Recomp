@@ -3507,26 +3507,29 @@ class EvidenceTierTests(unittest.TestCase):
         self.assertEqual(
             sorted(t["id"] for t in document["tests"] if t.get("hardware_evidence") == "MEASURED"),
             [
-                "PSP-ALARM-001", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-EDGES-001",
+                "PSP-ALARM-001", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-COSTS-001", "PSP-CPU-EDGES-001",
                 "PSP-CPU-TIMING-001",
                 "PSP-DISPLAY-001",
                 "PSP-DISPLAY-002", "PSP-DISPLAY-003", "PSP-DISPLAY-004", "PSP-DMAC-001",
                 "PSP-DMAC-002",
                 "PSP-EXCEPTION-001", "PSP-FPU-001", "PSP-FPU-CC-001", "PSP-GE-001",
-                "PSP-GE-CONTROL-001", "PSP-GE-EXACT-001", "PSP-GE-EXACT-002", "PSP-GE-EXACT-006", "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
+                "PSP-GE-CONTROL-001", "PSP-GE-EXACT-001", "PSP-GE-EXACT-002", "PSP-GE-EXACT-006",
+                "PSP-GE-EXACT-008", "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
                 "PSP-GE-OVERLAP-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",
                 "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-RTT-001",
                 "PSP-GE-SAMPLE-001",
                 "PSP-GE-SYNC-001", "PSP-GE-TEXCACHE-001", "PSP-GE-TEXCACHE-002", "PSP-GE-THROUGHZ-001", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
                 "PSP-GE-XFER-MIRROR-001",
-                "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-SRC-001",
+                "PSP-HLE-ADHOCCTL-SWITCH-001",
+                "PSP-HLE-ASYNC-POOLS-001", "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-SRC-001",
                 "PSP-HLE-CTRL-LATCH-001",
                 "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-HPRM-002", "PSP-HLE-INTR-001",
                 "PSP-HLE-IO-OPEN-001",
                 "PSP-HLE-IO-SEEK-001", "PSP-HLE-IO-SEEK-002", "PSP-HLE-IO-TRUNC-001", "PSP-HLE-ISSUES-001",
-                "PSP-HLE-KERNEL-STATUS-001", "PSP-HLE-KERNEL-STATUS-002", "PSP-HLE-MODULE-NOSTART-001",
+                "PSP-HLE-KERNEL-STATUS-001", "PSP-HLE-KERNEL-STATUS-002", "PSP-HLE-LIBC-PTR-001",
+                "PSP-HLE-MODULE-NOSTART-001", "PSP-HLE-MODULE-SELF-001",
                 "PSP-HLE-NICKNAME-001",
-                "PSP-HLE-POWER-001", "PSP-HLE-POWER-002", "PSP-HLE-SAVEDATA-GETSIZE-001",
+                "PSP-HLE-POWER-001", "PSP-HLE-POWER-002", "PSP-HLE-RTC-CALLBACK-001", "PSP-HLE-SAVEDATA-GETSIZE-001",
                 "PSP-HLE-SELFSTOP-001", "PSP-HLE-STDIO-001", "PSP-HLE-SYSPARAM-001",
                 "PSP-HLE-TIMER-ORDER-001", "PSP-HLE-USER-MISC-001",
                 "PSP-HLE-UTILITY-NONE-001", "PSP-HLE-VTIMER-001", "PSP-HLE-VTIMER-002",
@@ -3536,7 +3539,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-KERNEL-STATUS-001",
                 "PSP-LLSC-001",
                 "PSP-MODULE-START-001", "PSP-MPEG-YCBCR-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
-                "PSP-SAS-005", "PSP-SAS-006",
+                "PSP-SAS-005", "PSP-SAS-006", "PSP-SAS-009", "PSP-SAS-010", "PSP-SAS-012",
                 "PSP-SMOKE-001", "PSP-SYSTEM-001",
                 "PSP-THREAD-003", "PSP-THREAD-EXIT-001", "PSP-TRACE-001", "PSP-TRANSPORT-001",
                 "PSP-UMDIO-001", "PSP-VFPU-BASICARITH-001", "PSP-VFPU-CCCMOV-001", "PSP-VFPU-CMP-001",
@@ -3544,7 +3547,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-VFPU-FORMS2-001", "PSP-VFPU-FUNNEL-001", "PSP-VFPU-MFVMTV-001", "PSP-VFPU-PREFIX-001",
                 "PSP-VFPU-QUADWB-001", "PSP-VFPU-RESERVED-001", "PSP-VFPU-ROUNDSEP-001", "PSP-VFPU-SORT-001",
                 "PSP-VFPU-TRANSCENDENTAL-001", "PSP-VFPU-UNMODELED-001", "PSP-VFPU-VUS2I-001", "PSP-VFPU-WIDEDOT-001",
-                "PSP-VFPU-WIDEROPS-001", "PSP-VRAM-MIRROR-001", "PSP-WAIT-001",
+                "PSP-VFPU-WIDEROPS-001", "PSP-VRAM-MIRROR-001", "PSP-WAIT-001", "PSP-WAIT-KINDS-001",
             ],
         )
         self.assertIn("sceDmacTryMemcpy", promoted)
@@ -3833,7 +3836,8 @@ class ModuleBucketTests(unittest.TestCase):
         self.assertEqual(hle_manifest.derive_module("_sceAtracGetContextAddress"), "sceAtrac")
 
     def test_newlib_and_unknown_shapes_are_named_not_guessed(self) -> None:
-        self.assertEqual(hle_manifest.derive_module("newlibModuleStreamWrite"), "newlib")
+        self.assertEqual(hle_manifest.derive_module("newlibSomeCall"), "newlib")
+        self.assertEqual(hle_manifest.derive_module("moduleLogPrint"), "other")
         self.assertEqual(hle_manifest.derive_module("SomethingElse"), "other")
         # sceMpegBase* calls belong to the sceMpegbase library, not sceMpeg (#286).
         self.assertEqual(hle_manifest.derive_module("sceMpegBaseCscAvc"), "sceMpegbase")

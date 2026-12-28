@@ -318,6 +318,18 @@ change neither file changes. Stage your own changes first: it refuses unstaged e
 `make contrib-refresh` (`mingw32-make contrib-refresh` on Windows) runs it. `contrib_refresh.py` is a contributor
 convenience, not provenance authorization; external trusted attestation still decides acceptance.
 
+For an existing path, the refresh compares the staged class and evidence and the base tip's claim
+with their common ancestor. It keeps a branch change, takes a change made only on the base, and
+stops with `CLAIM_CONFLICT` if both changed the claim differently. During `regen_all.py --resolve-merge`,
+the branch side of a ledger conflict is HEAD. A maintainer resolves competing claims with
+`tools/provenance_refresh.py --trusted-ledger`. A successful refresh or `regen_all.py --check` gives
+no approval. The hosted attestation rejects any claim the trusted records do not support.
+
+For a change of class, open the pull request carrying the regenerated claim first. Publish the
+maintainer's record when that pull request is ready for attestation, then rerun the check before
+landing. Alternatively, publish both together and refresh every open head at the same time.
+Once the record changes, heads with the old claim fail attestation until refreshed.
+
 The lower-level exact-path API remains available for narrowly scoped refresh
 operations and is useful for testing the underlying path checks. It is a legacy
 route that writes the hashed trusted form with its `refresh` block (usable as a
@@ -1059,14 +1071,20 @@ if the batch later fails; it grants nothing a component did not already grant.
 
 A branch that adds a public path can be committed and pushed before the maintainer admits the path, so its pull
 request can open first. This is the maintainer's decision of 2026-12-01. The commit and push hooks run
-`tools/policy_sync.py` and `tools/publish_audit.py` with `--admission-pending-base origin/main`. A path is new when
+`tools/policy_sync.py`, `tools/publish_audit.py` and `tools/provenance_record_gap.py --check` with
+`--admission-pending-base origin/main`. A path is new when
 `merge-base(HEAD, origin/main)` does not carry it. For a new path, the findings that only say it is not admitted
 yet print as an `ADMISSION_PENDING` warning that names the path, and the hook passes. pre-commit shows a passing
-hook's output only when the hook sets `verbose: true`, so both hooks set it: the warning, and each hook's OK line,
+hook's output only when the hook sets `verbose: true`, so all three set it: the warning, and each hook's OK line,
 print on every `git commit`, `git push` and `python -m pre_commit run`. Those findings are:
 
 * `POLICY_UNCLASSIFIED`, and the `UNRESOLVED_PUBLIC` it causes: the profile does not list the path yet;
-* `PROVENANCE_MISSING`: step 1 added the path to the profile, and the ledger has no entry for it yet.
+* `PROVENANCE_MISSING`: step 1 added the path to the profile, and the ledger has no entry for it yet;
+* a production path without a disposition in `docs/INDEPENDENCE_CAMPAIGN.md`, while no ledger entry speaks for it. A
+  path that the ledger calls upstream-derived needs one before the push, new or not. So does a renamed or copied
+  one, also when only capitals changed: the hook compares the branch with `merge-base(HEAD, origin/main)` as
+  `git diff --find-renames --find-copies-harder` does, fails for such a path and names both. Git calls two files
+  alike when at least half of their content is the same; a file changed more than that prints as a new one.
 
 Everything else still fails the hook:
 

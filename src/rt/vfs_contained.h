@@ -39,8 +39,11 @@
  *                         (guest-I/O extension)
  *   sr_cd_rename_file    rename one regular file between root-relative paths
  *                         (POSIX guest-I/O extension)
+ *   sr_cd_rename_dir     give one directory another name inside its own parent
+ *                         (POSIX guest-I/O extension)
  *   sr_cd_delete_file    delete one regular file; reject directories, links,
  *                         and special files (POSIX guest-I/O extension)
+ *   sr_cd_spell          how the host spells an existing object (POSIX extension)
  *   sr_cd_root_close      release the binding
  *
  * TWO SEPARATE GUARANTEES
@@ -101,6 +104,13 @@
  *
  * Every layer fails closed. A name rejected by any of them reaches no host
  * destructive primitive at all.
+ *
+ * LETTER CASE
+ * -----------
+ * A PSP's Memory Stick compares names without regard to letter case, and so do the
+ * Windows and SDMC backends' file systems. The POSIX backend applies the same rule
+ * itself: the exact name first, then a name that differs only in ASCII case, and a
+ * create never adds a second such name (sr_cd__at_find).
  *
  * STRICT-ISO NOTE
  * ---------------
@@ -844,6 +854,79 @@ static inline int sr_cd__at_open_dir(int parent, const char *comp) {
     return openat(parent, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
+/* ASCII letters only, whatever the process locale: no PSP record covers other letters. */
+static inline int sr_cd__ascii_ci_equal(const char *a, const char *b) {
+    for (;; a++, b++) {
+        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x + ('a' - 'A'));
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y + ('a' - 'A'));
+        if (x != y) return 0;
+        if (x == '\0') return 1;
+    }
+}
+
+/* The Memory Stick's case rule: list the directory `dir_fd` already names and put into `name`
+ * (SR_CD_NAME_MAX bytes) the entry that answers to it. The exact name wins; otherwise the entry
+ * that differs only in case, and of several such entries the first in byte order (so upper case
+ * before lower), never the first the host happens to list. Returns 1 when there is one, else 0
+ * with errno ENOENT, or EIO when the listing could not be read in full.
+ *
+ * It yields a NAME and decides nothing else: the caller still opens or removes that name relative
+ * to the same descriptor, without following a link. The cost is one directory listing, so a call
+ * that creates nothing tries the exact name first and comes here only for ENOENT. */
+static inline int sr_cd__at_find(int dir_fd, char *name) {
+    int enum_fd = openat(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *d = enum_fd < 0 ? NULL : fdopendir(enum_fd);
+    if (!d) {
+        if (enum_fd >= 0) close(enum_fd);
+        errno = EIO;
+        return 0;
+    }
+    char best[SR_CD_NAME_MAX];
+    int found = 0, exact = 0, failed = 0;
+    while (!exact) {
+        errno = 0;
+        struct dirent *de = readdir(d);
+        if (!de) {
+            failed = errno != 0;
+            break;
+        }
+        if (!sr_cd__ascii_ci_equal(de->d_name, name)) continue; /* so it fits `best` too */
+        exact = strcmp(de->d_name, name) == 0;
+        if (exact || !found || strcmp(de->d_name, best) < 0)
+            memcpy(best, de->d_name, strlen(de->d_name) + 1u);
+        found = 1;
+    }
+    closedir(d);
+    if (failed || !found) {
+        errno = failed ? EIO : ENOENT;
+        return 0;
+    }
+    memcpy(name, best, strlen(best) + 1u);
+    return 1;
+}
+
+/* Directly after a refused call on `name`: 1 when the refusal was ENOENT and `name` now holds
+ * another spelling to try the call with once more. Otherwise 0, with errno set. */
+static inline int sr_cd__at_respell(int dir_fd, char *name) {
+    return errno == ENOENT && sr_cd__at_find(dir_fd, name);
+}
+
+/* sr_cd__at_open_dir with the case rule. `comp` (SR_CD_NAME_MAX bytes) then holds the host's
+ * spelling. */
+static inline int sr_cd__at_enter_dir(int parent, char *comp) {
+    int fd = sr_cd__at_open_dir(parent, comp);
+    if (fd < 0 && sr_cd__at_respell(parent, comp)) fd = sr_cd__at_open_dir(parent, comp);
+    return fd;
+}
+
+/* unlinkat with the case rule; `name` as above. */
+static inline int sr_cd__at_unlinkat(int dir_fd, char *name, int flags) {
+    int rc = unlinkat(dir_fd, name, flags);
+    if (rc != 0 && sr_cd__at_respell(dir_fd, name)) rc = unlinkat(dir_fd, name, flags);
+    return rc;
+}
+
 static inline sr_cd_status sr_cd__at_open_fail(void) {
     switch (errno) {
         case ENOENT: return SR_CD_NOT_FOUND;
@@ -861,11 +944,14 @@ static inline sr_cd_status sr_cd__at_open_fail(void) {
  * re-entered from the top and no ancestor is ever re-resolved. An empty
  * relative path yields the root itself -- the caller has already applied the
  * canonical grammar, so the empty string reaches here only as the parent of a
- * single-component path. */
-static inline sr_cd_status sr_cd__at_walk(int root_fd, const char *rel, int *out_fd) {
+ * single-component path. `spelled`, when not NULL, has room for `rel` and gets
+ * the host's spelling of it: a name that differs only in ASCII case is as long. */
+static inline sr_cd_status sr_cd__at_walk_spelled(int root_fd, const char *rel, char *spelled,
+                                                  int *out_fd) {
     int cur = dup(root_fd);
     if (cur < 0) return SR_CD_IO_ERROR;
     const char *p = rel ? rel : "";
+    if (spelled) memcpy(spelled, p, strlen(p) + 1u);
     while (*p) {
         const char *start = p;
         while (*p && *p != '/') p++;
@@ -877,18 +963,23 @@ static inline sr_cd_status sr_cd__at_walk(int root_fd, const char *rel, int *out
         }
         memcpy(comp, start, len);
         comp[len] = '\0';
-        int next = sr_cd__at_open_dir(cur, comp);
+        int next = sr_cd__at_enter_dir(cur, comp);
         if (next < 0) {
             sr_cd_status st = sr_cd__at_open_fail();
             close(cur);
             return st;
         }
+        if (spelled) memcpy(spelled + (start - rel), comp, len);
         close(cur);
         cur = next;
         if (*p == '/') p++;
     }
     *out_fd = cur;
     return SR_CD_OK;
+}
+
+static inline sr_cd_status sr_cd__at_walk(int root_fd, const char *rel, int *out_fd) {
+    return sr_cd__at_walk_spelled(root_fd, rel, NULL, out_fd);
 }
 
 /* Create a canonical root-relative directory tree while retaining the same
@@ -916,7 +1007,7 @@ static inline sr_cd_status sr_cd_mkdirs(const sr_cd_root *root, const char *rel)
         memcpy(comp, start, len);
         comp[len] = '\0';
 
-        int next = sr_cd__at_open_dir(cur, comp);
+        int next = sr_cd__at_enter_dir(cur, comp);
         if (next < 0) {
             if (errno != ENOENT) {
                 sr_cd_status st = sr_cd__at_open_fail();
@@ -955,6 +1046,25 @@ static inline sr_cd_status sr_cd_dir_is_contained(const sr_cd_root *root, const 
     sr_cd_status st = sr_cd__at_walk(root->fd, rel, &fd);
     if (st == SR_CD_OK) close(fd);
     return st;
+}
+
+/* The host's spelling of an existing object of any type, a link included, into `out`
+ * (SR_CD_REL_MAX bytes): two paths name one object exactly when they spell the same. */
+static inline sr_cd_status sr_cd_spell(const sr_cd_root *root, const char *rel, char *out) {
+    char parent_rel[SR_CD_REL_MAX], leaf[SR_CD_NAME_MAX];
+    if (!root || root->fd < 0) return SR_CD_NOT_CONTAINED;
+    if (!out || !sr_cd_rel_split(rel, parent_rel, sizeof(parent_rel), leaf, sizeof(leaf)))
+        return SR_CD_INVALID_PATH;
+    int parent_fd = -1;
+    sr_cd_status st = sr_cd__at_walk_spelled(root->fd, parent_rel, out, &parent_fd);
+    if (st != SR_CD_OK) return st;
+    if (!sr_cd__at_find(parent_fd, leaf)) st = sr_cd__at_open_fail();
+    close(parent_fd);
+    if (st != SR_CD_OK) return st;
+    size_t at = strlen(parent_rel);
+    if (at) out[at++] = '/';
+    memcpy(out + at, leaf, strlen(leaf) + 1u);
+    return SR_CD_OK;
 }
 
 /* Open one regular file relative to a retained root descriptor.  Every
@@ -1021,7 +1131,18 @@ static inline sr_cd_status sr_cd_open_file(const sr_cd_root *root, const char *r
         return SR_CD_INVALID_PATH;
     }
 
-    int fd = openat(dir_fd, leaf, flags, 0666);
+    /* The case rule. A creating mode lists the folder first, so that it opens (or, exclusive,
+     * refuses) a name that differs only in case instead of adding a second one; any other mode
+     * lists only when the exact name is missing. POSIX has no create that ignores case, so a name
+     * another program adds between the listing and the create is not seen; the runtime itself
+     * writes here from one guest thread at a time. */
+    char name[SR_CD_NAME_MAX];
+    memcpy(name, leaf, strlen(leaf) + 1u);
+    int fd = -1;
+    if (!(flags & O_CREAT) || sr_cd__at_find(dir_fd, name) || errno == ENOENT)
+        fd = openat(dir_fd, name, flags, 0666);
+    if (fd < 0 && !(flags & O_CREAT) && sr_cd__at_respell(dir_fd, name))
+        fd = openat(dir_fd, name, flags, 0666);
     if (fd < 0) {
         /* O_EXCL refuses any existing name, a planted link included, without following it. */
         st = (flags & O_EXCL) && errno == EEXIST ? SR_CD_ALREADY_EXISTS : sr_cd__at_open_fail();
@@ -1115,7 +1236,9 @@ static inline sr_cd_status sr_cd_delete_leaf(const sr_cd_root *root, const char 
      * unlinkat removes the link object and never touches its target. Leaf
      * deletion is therefore DIRECTORY bound, not object bound -- see the
      * guarantee table at the top of this header. */
-    if (unlinkat(dir_fd, leaf, 0) != 0) st = sr_cd__at_unlink_fail(dir_fd, leaf);
+    char name[SR_CD_NAME_MAX];
+    memcpy(name, leaf, strlen(leaf) + 1u);
+    if (sr_cd__at_unlinkat(dir_fd, name, 0) != 0) st = sr_cd__at_unlink_fail(dir_fd, name);
     close(dir_fd);
     return st;
 }
@@ -1132,6 +1255,11 @@ static inline sr_cd_status sr_cd_mkdir_leaf(const sr_cd_root *root, const char *
     int parent_fd = -1;
     sr_cd_status st = sr_cd__at_walk(root->fd, parent_rel, &parent_fd);
     if (st != SR_CD_OK) return st;
+    /* An existing name that differs only in case makes mkdirat answer EEXIST below. */
+    if (!sr_cd__at_find(parent_fd, leaf) && errno != ENOENT) {
+        close(parent_fd);
+        return SR_CD_IO_ERROR;
+    }
     if (mkdirat(parent_fd, leaf, 0777) == 0) {
         close(parent_fd);
         return SR_CD_OK;
@@ -1186,7 +1314,9 @@ static inline sr_cd_status sr_cd_rename_file_ex(const sr_cd_root *root, const ch
     }
 
     struct stat info;
-    if (fstatat(old_dir_fd, old_leaf, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (fstatat(old_dir_fd, old_leaf, &info, AT_SYMLINK_NOFOLLOW) != 0 &&
+        !(sr_cd__at_respell(old_dir_fd, old_leaf) &&
+          fstatat(old_dir_fd, old_leaf, &info, AT_SYMLINK_NOFOLLOW) == 0)) {
         st = sr_cd__at_open_fail();
         goto done;
     }
@@ -1201,6 +1331,25 @@ static inline sr_cd_status sr_cd_rename_file_ex(const sr_cd_root *root, const ch
     if (!S_ISREG(info.st_mode)) {
         st = SR_CD_NOT_CONTAINED;
         goto done;
+    }
+
+    /* A destination that exists in other case is that same destination. The source itself in other
+     * case is not one: the rename then only changes its case, so the new spelling is kept. */
+    char taken[SR_CD_NAME_MAX];
+    struct stat old_dir, new_dir;
+    if (fstat(old_dir_fd, &old_dir) != 0 || fstat(new_dir_fd, &new_dir) != 0) {
+        st = SR_CD_IO_ERROR;
+        goto done;
+    }
+    memcpy(taken, new_leaf, strlen(new_leaf) + 1u);
+    if (!sr_cd__at_find(new_dir_fd, taken)) {
+        if (errno != ENOENT) {
+            st = SR_CD_IO_ERROR;
+            goto done;
+        }
+    } else if (strcmp(taken, old_leaf) != 0 || old_dir.st_dev != new_dir.st_dev ||
+               old_dir.st_ino != new_dir.st_ino) {
+        memcpy(new_leaf, taken, strlen(taken) + 1u);
     }
 
     if (fstatat(new_dir_fd, new_leaf, &info, AT_SYMLINK_NOFOLLOW) == 0) {
@@ -1247,6 +1396,36 @@ static inline sr_cd_status sr_cd_rename_file(const sr_cd_root *root,
                                              const char *old_rel,
                                              const char *new_rel) {
     return sr_cd_rename_file_ex(root, old_rel, new_rel, 1);
+}
+
+/* Give one directory another name inside the parent it is in, open files and all. This is what a
+ * PSP's sceIoRename does with a folder (PSP-HLE-IO-NAMES-001 io-rename-dir, -dir-back and
+ * -dir-self): only the last part of a new name counts, so there is no destination directory and no
+ * way to move a folder into itself. A name an entry of that parent already has, in any case and
+ * its own name included, is SR_CD_ALREADY_EXISTS. Checked and then renamed, as above. */
+static inline sr_cd_status sr_cd_rename_dir(const sr_cd_root *root, const char *rel,
+                                            const char *new_name) {
+    char parent_rel[SR_CD_REL_MAX], leaf[SR_CD_NAME_MAX], taken[SR_CD_NAME_MAX];
+    if (!root || root->fd < 0) return SR_CD_NOT_CONTAINED;
+    if (!sr_cd_rel_split(rel, parent_rel, sizeof(parent_rel), leaf, sizeof(leaf)) ||
+        !new_name || !sr_cd_name_is_acceptable(new_name, strlen(new_name)))
+        return SR_CD_INVALID_PATH;
+    int parent_fd = -1;
+    sr_cd_status st = sr_cd__at_walk(root->fd, parent_rel, &parent_fd);
+    if (st != SR_CD_OK) return st;
+    int dir_fd = sr_cd__at_enter_dir(parent_fd, leaf); /* a directory, and never through a link */
+    if (dir_fd < 0) {
+        st = sr_cd__at_open_fail();
+        close(parent_fd);
+        return st;
+    }
+    close(dir_fd);
+    memcpy(taken, new_name, strlen(new_name) + 1u);
+    if (sr_cd__at_find(parent_fd, taken)) st = SR_CD_ALREADY_EXISTS;
+    else if (errno != ENOENT) st = SR_CD_IO_ERROR;
+    else if (renameat(parent_fd, leaf, parent_fd, new_name) != 0) st = sr_cd__at_open_fail();
+    close(parent_fd);
+    return st;
 }
 
 /* Ask the host to make a root-relative directory's entries durable (fsync on its descriptor,
@@ -1309,7 +1488,9 @@ static inline sr_cd_status sr_cd_delete_file(const sr_cd_root *root,
     sr_cd_status st = sr_cd__at_walk(root->fd, parent_rel, &parent_fd);
     if (st != SR_CD_OK) return st;
     struct stat info;
-    if (fstatat(parent_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (fstatat(parent_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) != 0 &&
+        !(sr_cd__at_respell(parent_fd, leaf) &&
+          fstatat(parent_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0)) {
         st = sr_cd__at_open_fail();
     } else if (S_ISLNK(info.st_mode) || !S_ISREG(info.st_mode)) {
         st = S_ISDIR(info.st_mode) ? SR_CD_IS_DIRECTORY : SR_CD_NOT_CONTAINED;
@@ -1365,7 +1546,7 @@ static inline sr_cd_status sr_cd_delete_dir_shallow(const sr_cd_root *root, cons
     sr_cd_status st = sr_cd__at_walk(root->fd, parent_rel, &parent_fd);
     if (st != SR_CD_OK) return st;
 
-    int dir_fd = sr_cd__at_open_dir(parent_fd, last);
+    int dir_fd = sr_cd__at_enter_dir(parent_fd, last); /* `last` is the host's spelling now */
     if (dir_fd < 0) {
         st = sr_cd__at_open_fail();
         close(parent_fd);
@@ -1485,7 +1666,7 @@ static inline sr_cd_status sr_cd_remove_dir_empty(const sr_cd_root *root,
     int parent_fd = -1;
     sr_cd_status status = sr_cd__at_walk(root->fd, parent_rel, &parent_fd);
     if (status != SR_CD_OK) return status;
-    if (unlinkat(parent_fd, leaf, AT_REMOVEDIR) == 0) {
+    if (sr_cd__at_unlinkat(parent_fd, leaf, AT_REMOVEDIR) == 0) {
         status = SR_CD_OK;
     } else {
         switch (errno) {
@@ -1523,6 +1704,8 @@ static inline sr_cd_status sr_cd_set_mode(const sr_cd_root *root, const char *re
      * The directory test names S_IFMT/S_IFDIR directly so the post-refusal
      * type diagnosis above stays the only one of its kind. */
     int fd = openat(parent_fd, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0 && sr_cd__at_respell(parent_fd, leaf))
+        fd = openat(parent_fd, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0 && errno == EACCES)
         fd = openat(parent_fd, leaf, O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {

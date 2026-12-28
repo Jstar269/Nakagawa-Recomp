@@ -50,6 +50,7 @@ from host_stubs import HST_SIMPLE_STUBS
 import codegen_llvm
 import compat_overrides
 import enhancement_package
+import timing_package
 import entry_frame_balance
 import miss_seeds
 from imports import ImportTableError, format_boundary
@@ -202,6 +203,10 @@ ENHANCEMENT_APPLIED: set[int] = set()
 # The verified address of the package's update_boundary (where one logic update
 # begins), or None. Gated sites count logic updates there.
 ENHANCEMENT_UPDATE_BOUNDARY: int | None = None
+# The stock interval k of a version 2 package this run planned at its own rate (contract section
+# 9.11): its gates run one update in k, counted by nk_enhancement_phase. None for a version 1
+# package, and for a version 2 one resolved through its version 1 form, whose output is version 1's.
+ENHANCEMENT_STOCK_INTERVAL: int | None = None
 # Verified executable data sites: (C guest address, stock bytes, rescaled bytes, id).
 ENHANCEMENT_DATA_PATCHES: list[tuple[str, bytes, bytes, str]] = []
 # Verified disc data files: (disc path, stock sha256, rewritten bytes, id).
@@ -232,6 +237,8 @@ GUEST_SP_ENTRIES: set[int] = set()
 # their run-time verdict (_sp_load_check, #1935, #3576); delay_slot_lines reads it, so its many
 # call sites stay as they are.
 _BODY_SP_CHECKS: set[int] = set()
+# That body's _SpNotes while one of its $sp writes needs more than the verdict (#5961), or None.
+_BODY_SP_NOTES: "_SpNotes | None" = None
 
 
 def _enhancement_rewrite(addr: int) -> dict | None:
@@ -333,16 +340,35 @@ def _scaled_store_line(rw: dict, stock_line: str) -> str:
             f"{stock.replace(stored, '_nk_bits')} }}")
 
 
-def _mapped_factor_stmt(mapping: str, cell: str, site_id: str, addr: int) -> str:
-    """Map a per-update factor just loaded into ``cell``. It is known only at run time:
-    inside (0, 1) it is mapped; outside it keeps its stock value, reported once per site.
-    Decay uses k / (1 + sqrt(1 - k)), equal to 1 - sqrt(1 - k) without its cancellation
-    for small k, in double and rounded once, as the lui path does; sqrtf is already exact."""
-    expr = {"decay": f"(float)((double){cell} / (1.0 + sqrt(1.0 - (double){cell})))",
-            "retention": f"sqrtf({cell})"}[mapping]
+def _mapped_factor_stmt(mapping: str, cell: str, site_id: str, addr: int, root: int = 2) -> str:
+    """Map a per-update factor just loaded into ``cell`` to its ``root``-th root's form. It is known
+    only at run time: inside (0, 1) it is mapped; outside it keeps its stock value, reported once
+    per site. Decay uses k / (1 + sqrt(1 - k)), equal to 1 - sqrt(1 - k) without its cancellation
+    for small k, in double and rounded once, as the lui path does; sqrtf is already exact. A root
+    of 4 or 8 repeats the square root in double, which every host rounds alike; any other root
+    goes through the C library, whose last bit may differ between hosts (contract section 9.11)."""
+    if root == 2:
+        expr = {"decay": f"(float)((double){cell} / (1.0 + sqrt(1.0 - (double){cell})))",
+                "retention": f"sqrtf({cell})"}[mapping]
+    elif root in (4, 8):
+        expr = f"(double){cell}"
+        for _ in range(root.bit_length() - 1):
+            expr = f"nk_enh_decay2({expr})" if mapping == "decay" else f"sqrt({expr})"
+        expr = f"(float){expr}"
+    else:
+        expr = {"decay": f"(float)-expm1(log1p(-(double){cell}) / {root}.0)",
+                "retention": f"(float)pow((double){cell}, 1.0 / {root}.0)"}[mapping]
     return (f"if ({cell} > 0.0f && {cell} < 1.0f) {{ {cell} = {expr}; }} "
             f"else {{ static int nk_kept; "
             f'nk_enhancement_factor_kept(&nk_kept, "{site_id}", 0x{addr:08x}u, {cell}); }}')
+
+
+def _gate_expr(rw: dict) -> str:
+    """Whether a gated site runs in this update: a version 1 gate on every other update, a version 2
+    gate on the one update in k its phase names (contract section 9.11)."""
+    if "period" not in rw:
+        return "nk_enhancement_gate_30hz()"
+    return f"nk_enhancement_phase == {rw['phase']}u"
 
 
 def _guest_word_read(var: str, address: str, addr: int, lle_cpu: bool) -> str:
@@ -423,10 +449,16 @@ def _launch_from_rest_lines(rw: dict, addr: int, lle_cpu: bool, ready: str) -> t
     return before, after
 
 
+def _float_cell(rw: dict) -> str:
+    """The FPR or VFPU register a one-register float rewrite changes."""
+    return f"s->f[{rw['reg']}]" if "reg" in rw else f"s->v[{vreg_indices(rw['vreg'], 1)[0]}]"
+
+
 def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: str, addr: int,
-                   lle_cpu: bool = False) -> str:
+                   lle_cpu: bool = False, split_lines: tuple[str, ...] = ()) -> str:
     """Both forms of one rewritten site: the stock statement runs unless the
-    experimental toggle is on at run time (nk_enhancement_on())."""
+    experimental toggle is on at run time (nk_enhancement_on()). ``split_lines`` are the emitted
+    lines of a ``split`` rewrite's words, one per update of a block."""
     kind = rw["kind"]
     if kind == "word":
         if word_line is None:
@@ -444,9 +476,28 @@ def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: st
         enh = (f"{{ uint32_t _nk_count = s->r[{rw['reg']}]; {word_line.strip()} "
                f"if ({odd}) {{ s->r[{rw['rt']}] = 0u; }} }}")
     elif kind == "gate":
-        enh = f"if (nk_enhancement_gate_30hz()) {{ {stock_line.strip()} }}"
+        enh = f"if ({_gate_expr(rw)}) {{ {stock_line.strip()} }}"
+    elif kind == "split":
+        # Version 2: the updates of a block add their own share of the stock step.
+        arms = [f"if (nk_enhancement_phase == {phase}u) {{ {line.strip()} }}"
+                for phase, line in enumerate(split_lines[:-1])]
+        enh = " else ".join([*arms, f"{{ {split_lines[-1].strip()} }}"])
+    elif kind == "set_gpr":
+        enh = f"{stock_line.strip()} s->r[{rw['reg']}] = 0x{rw['value']:08x}u;"
+    elif kind == "scale_int_reg" and "factor" in rw:
+        cell = f"s->r[{rw['reg']}]"
+        enh = f"{stock_line.strip()} {cell} = {cell} * {rw['factor']}u + {rw['add']}u;"
     elif kind == "scale_int_reg":
         enh = f"{stock_line.strip()} s->r[{rw['reg']}] <<= 1;"
+    elif kind in ("scale_f_reg", "scale_v_reg") and "add" in rw:
+        cell = _float_cell(rw)
+        enh = f"{stock_line.strip()} {cell} = (float)((double){cell} * {rw['factor']}.0 + {rw['add']}.0);"
+    elif kind in ("div_f_reg", "div_v_reg"):
+        enh = f"{stock_line.strip()} {_float_cell(rw)} /= {rw['divisor']}.0f;"
+    elif kind == "div_f_addend":
+        r = rw["reg"]
+        enh = (f"{{ float _nk_keep = s->f[{r}]; s->f[{r}] /= {rw['divisor']}.0f; "
+               f"{stock_line.strip()} s->f[{r}] = _nk_keep; }}")
     elif kind == "scale_int_args":
         enh = " ".join([stock_line.strip()] + [f"s->r[{r}] <<= 1;" for r in rw["regs"]])
     elif kind == "scale_f_reg":
@@ -454,14 +505,14 @@ def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: st
         enh = f"{stock_line.strip()} {_scale_stmt(cell, rw['factor'])}"
     elif kind == "map_f_reg":
         cell = f"s->f[{rw['reg']}]"
-        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], cell, site_id, addr)}"
+        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], cell, site_id, addr, rw.get('root', 2))}"
     elif kind == "scale_v_reg":
         v = vreg_indices(rw["vreg"], 1)[0]
         cell = f"s->v[{v}]"
         enh = f"{stock_line.strip()} {_scale_stmt(cell, rw['factor'])}"
     elif kind == "map_v_reg":
         v = vreg_indices(rw["vreg"], 1)[0]
-        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], f's->v[{v}]', site_id, addr)}"
+        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], f's->v[{v}]', site_id, addr, rw.get('root', 2))}"
     elif kind == "scale_vq_reg":
         scaled = " ".join(_scale_stmt(f"s->v[{v}]", rw["factor"]) for v in vreg_indices(rw["vreg"], 4))
         enh = f"{stock_line.strip()} {scaled}"
@@ -1558,6 +1609,10 @@ def write_funcs_header(path, emitted, resume_owners=None, runtime_modules=(), re
             f.write("extern uint32_t nk_enhancement_updates;\n")
             f.write("static inline int nk_enhancement_gate_30hz(void) "
                     "{ return (nk_enhancement_updates & 1u) == 0u; }\n")
+            if ENHANCEMENT_STOCK_INTERVAL is not None:
+                # A version 2 package: the update's place in its block of k, 0 to k - 1.
+                f.write("extern uint32_t nk_enhancement_phase;\n")
+                f.write("static inline double nk_enh_decay2(double k) { return k / (1.0 + sqrt(1.0 - k)); }\n")
             f.write("void nk_enhancement_factor_kept(int *reported, const char *site, uint32_t pc, "
                     "float value);\n")
             if ENHANCEMENT_PHASE_STEPS:
@@ -1596,6 +1651,14 @@ _KNOWN = 0x100
 #: (`move sp, a1`, `addiu sp, a1, imm`) is a load of $sp in two steps, as a context switch that
 #: reads the other stack's pointer from a global makes it.
 _LOADED = 64
+#: _UNLOADED + r: a pseudo-register the walk keeps, for the registers a move into $sp can read
+#: (_sp_move_sources), while on no path to a word GPR r holds such a loaded word. With neither
+#: this nor _LOADED + r, some ways to the word loaded one and others did not, or r holds a copy
+#: of $sp that may be another stack's (#5961). Only the walk's third pass (_sp_notes) keeps it.
+_UNLOADED = 128
+#: A pseudo-register _sp_notes keeps while $sp stood at the entry $sp whenever a path to a word
+#: left the frame: such a body kept no frame of its own that a later write could come back to.
+_NO_FRAME = -3
 
 
 def _moves_into_sp(w):
@@ -1608,6 +1671,35 @@ def _moves_into_sp(w):
         return rt(w) == 29 and rs(w) not in (0, 29)
     return (op == 0 and fn in (0x21, 0x25) and rd(w) == 29 and 0 in (rs(w), rt(w))
             and (rs(w) or rt(w)) not in (0, 29))
+
+
+def _copy_source(w):
+    """The register ``w`` copies, with or without an offset, into the one it writes: the source
+    of an `addiu` or `addi`, or of an `addu` or `or` with $zero. 0 when it copies none."""
+    op, fn = w >> 26, w & 0x3F
+    if op in (0x08, 0x09):
+        return rs(w)
+    return rs(w) or rt(w) if op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w)) else 0
+
+
+def _moves_sp_by_a_constant(w):
+    """How far ``w`` moves $sp when it is `addiu sp, sp, imm` (or `addi`), else 0."""
+    return s16(w) if w is not None and w >> 26 in (0x08, 0x09) and rs(w) == rt(w) == 29 else 0
+
+
+def _sp_move_sources(elf, insns):
+    """The registers whose loaded word can reach $sp through copies: the source of each move
+    into $sp in the body, and of each copy into one of those. Empty when the body loads no word
+    into any of them and has no way to another stack whose $sp it could copy, so no two ways can
+    differ (#5961)."""
+    words = [w for w in (read32(elf, addr) for addr in insns) if w is not None]
+    sources = {_copy_source(w) for w in words if _moves_into_sp(w)}
+    copies = [((rd(w) if w >> 26 == 0 else rt(w)), _copy_source(w)) for w in words
+              if sources and _copy_source(w) not in (0, 29)]
+    while found := {source for target, source in copies if target in sources} - sources:
+        sources |= found
+    return frozenset(sources if any(w >> 26 == 0x23 and rt(w) in sources | {29}
+                                    or _writes_sp_from_registers(w) for w in words) else ())
 
 
 def _writes_sp_from_registers(w, regs=None):
@@ -1679,6 +1771,21 @@ def _adjusts_sp_by_register(w):
             and 29 in (rs(w), rt(w)))
 
 
+def _walk_writes(w):
+    """The GPRs ``w`` writes, as the frame walk counts them."""
+    written = _gpr_writes(w)
+    if written is None:
+        # A transfer the walk does not model: bltzall/bgezall, which is_control() leaves out, or
+        # any transfer stepped as a delay slot. effect() refuses each by name later; here no
+        # register value survives it.
+        return frozenset(range(32))
+    if written == "unknown":
+        op = w >> 26
+        return (frozenset({rt(w)}) if op == 0x12 else
+                frozenset() if op in _VFPU_OPCODES else frozenset(range(32)))
+    return written
+
+
 def _frame_step(w, regs, slots, before=None):
     """One non-control word's effect on the values known as offsets from the entry $sp, and on
     the known values of GPRs (_KNOWN).
@@ -1728,15 +1835,7 @@ def _frame_step(w, regs, slots, before=None):
             del slots[slot]
         if op == 0x2B and rt(w) in regs:
             slots[offset] = regs[rt(w)]
-    written = _gpr_writes(w)
-    if written is None:
-        # A transfer the walk does not model: bltzall/bgezall, which is_control() leaves out, or
-        # any transfer stepped as a delay slot. effect() refuses each by name later; here no
-        # register value survives it.
-        written = frozenset(range(32))
-    elif written == "unknown":
-        written = (frozenset({rt(w)}) if op == 0x12 else
-                   frozenset() if op in _VFPU_OPCODES else frozenset(range(32)))
+    written = _walk_writes(w)
     for reg in written:
         regs.pop(reg, None)
         regs.pop(_KNOWN + reg, None)
@@ -1766,6 +1865,37 @@ def _loads_foreign_sp(w, regs, slots):
     body loaded into $sp (_frame_step's test)."""
     return (w is not None and (w >> 26 == 0x23 and rt(w) == 29 or _moves_into_sp(w))
             and _OWN_SP not in _frame_step(w, {**regs, _OWN_SP: 0}, slots)[0])
+
+
+@dataclass
+class _SpNotes:
+    """What a body's emission needs beyond the sets of _sp_exit_walk, for the two shapes that
+    only the run decides (#5961). ``again`` and ``mixed`` are empty for every other body.
+
+    ``again`` holds the loads of $sp and moves into it that a path reaches after one that may
+    have left the frame: such a word may bring the body back into it. ``mixed`` holds the moves
+    into $sp of a register that holds a loaded word on some ways to it and not on others.
+    ``sources`` are the registers such a word can come from, and ``loads`` the words that load
+    one of them. ``copies`` are the copies of $sp into one of them that a path reaches after it
+    may have left the frame: on another stack such a copy counts as a loaded word, since moving
+    it into $sp from the frame leaves the frame again. ``links`` maps a transfer that links in one to it, and ``calls`` are the calls.
+    ``foreign`` is _sp_exit_walk's third set. The walk's own pass puts in ``mixed`` every move
+    that may belong there, and _sp_notes those that do.
+    """
+    again: set = dataclass_field(default_factory=set)
+    mixed: set = dataclass_field(default_factory=set)
+    loads: set = dataclass_field(default_factory=set)
+    copies: set = dataclass_field(default_factory=set)
+    links: dict = dataclass_field(default_factory=dict)
+    calls: set = dataclass_field(default_factory=set)
+    sources: frozenset = frozenset()
+    foreign: frozenset = frozenset()
+
+    def words(self, elf, insns):
+        """The words whose emission carries a check or a mark of this body (_sp_checked_line)."""
+        marked = (addr for addr in insns if (w := read32(elf, addr)) is not None
+                  and not self.sources.isdisjoint(_walk_writes(w))) if self.mixed else ()
+        return frozenset({*self.foreign, *self.again, *marked})
 
 
 def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
@@ -1824,6 +1954,9 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     the GPR values known before each word, and the second decides every write of $sp from
     those, so the answer does not depend on the order paths are walked in (review of #3873).
     The known values depend on nothing the second pass decides. `work` counts the second.
+
+    A move into $sp of a register that only some ways to it loaded is such a load too, checked
+    when it runs with what the way taken left in the register (_sp_notes).
     """
     explicit_sp_write = any(
         ((w := read32(elf, addr)) or 0) >> 26 == 0x23 and rt(w) == 29
@@ -1835,17 +1968,12 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
             or _may_raise_sp_by_a_known_register(elf, insns)):
         return frozenset(), frozenset(), frozenset()
     may_raise = _may_raise_sp_by_a_known_register(elf, insns)
-    known = ({}, {})
-    if may_raise:
-        words, slots = _sp_walk_pass(elf, start, insns, labels, ranges, None, None)[3]
-        # A word that is both a delay slot and reached on its own (a branch into a slot) is
-        # one address, checked or not as a whole: it keeps only what both ways agree on.
-        for addr, before in slots.items():
-            if addr + 4 in words:
-                met = {k: v for k, v in before.items() if words[addr + 4].get(k) == v}
-                slots[addr] = words[addr + 4] = met
-        known = (words, slots)
-    guest, exits, foreign = _sp_walk_pass(elf, start, insns, labels, ranges, known, work)[:3]
+    known = _sp_known_values(elf, start, insns, labels, ranges) if may_raise else ({}, {})
+    maybe = _SpNotes()
+    guest, exits, foreign = _sp_walk_pass(elf, start, insns, labels, ranges, known, work, maybe)[:3]
+    if maybe.mixed and (mixed := _sp_notes(elf, start, insns, labels, ranges, known).mixed):
+        guest, exits, foreign = _sp_walk_pass(elf, start, insns, labels, ranges, known, None,
+                                              mixed=mixed)[:3]
     # A body whose only $sp writes are moves that load nothing gets the answer it had before
     # #3700: none. A body that may raise $sp by a subu keeps the walk's answer (#3858).
     if not (explicit_sp_write or may_raise or foreign):
@@ -1853,12 +1981,49 @@ def _sp_exit_walk(elf, start, insns, labels, work=None, *, ranges):
     return guest, exits, foreign
 
 
-def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
+def _sp_known_values(elf, start, insns, labels, ranges):
+    """The GPR values known before each word and each delay slot of a body that may raise $sp by
+    one of them (_may_raise_sp_by_a_known_register): the first pass of _sp_exit_walk."""
+    words, slots = _sp_walk_pass(elf, start, insns, labels, ranges, None, None)[3]
+    # A word that is both a delay slot and reached on its own (a branch into a slot) is
+    # one address, checked or not as a whole: it keeps only what both ways agree on.
+    for addr, before in slots.items():
+        if addr + 4 in words:
+            met = {k: v for k, v in before.items() if words[addr + 4].get(k) == v}
+            slots[addr] = words[addr + 4] = met
+    return words, slots
+
+
+def _sp_notes(elf, start, insns, labels, ranges, known=None, foreign=frozenset()):
+    """The _SpNotes of a body, by a pass of its own (#5961). ``foreign`` is what _sp_exit_walk
+    answered for it.
+
+    The walk lets a computed jump land on every label. That is safe for its answer, but here it
+    would join the state of an epilogue's `jr t9`, a tail call with the frame gone, with that of
+    the code in the frame, and give an ordinary alloca body checks it does not need. So in a
+    body that lowers $sp, a computed jump that frees the frame in its slot, or is made at the
+    entry $sp, only leaves the body.
+    """
+    if known is None:
+        known = (_sp_known_values(elf, start, insns, labels, ranges)
+                 if _may_raise_sp_by_a_known_register(elf, insns) else ({}, {}))
+    notes = _SpNotes(sources=_sp_move_sources(elf, insns), foreign=foreign)
+    lowers = any(_moves_sp_by_a_constant(read32(elf, addr)) < 0 for addr in insns)
+    _sp_walk_pass(elf, start, insns, labels, ranges, known, None, notes, exact=True,
+                  epilogues_leave=lowers)
+    return notes
+
+
+def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
+                  mixed=frozenset(), *, exact=False, epilogues_leave=False):
     """One pass of _sp_exit_walk: its three sets, and the GPR values known before each word
     and before each delay slot (by its transfer's address) once every path has met.
 
     ``known`` is those values from a first pass, by which a ``subu sp, sp, reg`` may raise
-    $sp; None makes this the first pass, in which none does."""
+    $sp; None makes this the first pass, in which none does. ``notes`` receives what _SpNotes
+    names, ``exact`` and ``epilogues_leave`` make this _sp_notes's pass, and ``mixed`` are the
+    moves it found to load $sp on some ways only."""
+    notes = _SpNotes() if notes is None else notes
     states, pending, guest, exits, foreign = {}, [], set(), set(), set()
     counts = {"reach": 0, "fanouts": 0, "skipped": 0}
     found = ({}, {})
@@ -1869,6 +2034,42 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
             found[which][addr] = {k: v for k, v in regs.items() if k >= _KNOWN}
             return None
         return known[which].get(addr, {})
+
+    def undecided(regs, reg):
+        return _LOADED + reg not in regs and _UNLOADED + reg not in regs
+
+    def step(addr, w, regs, slots, before):
+        # One word's effect (_frame_step), with what it adds to the notes and their keys.
+        after, kept = _frame_step(w, regs, slots, before)
+        moves, source = _moves_into_sp(w), _copy_source(w)
+        left = _OWN_SP not in regs and _NO_FRAME not in regs
+        if left and (moves or (w >> 26 == 0x23 and rt(w) == 29)):
+            notes.again.add(addr)
+        # A register at a known offset holds no loaded word, but it may hold another stack's $sp.
+        if moves and undecided(regs, source) and (left or source not in regs):
+            if not exact or source in notes.sources:
+                notes.mixed.add(addr)
+            if addr in (notes.mixed if exact else mixed):
+                foreign.add(addr)
+                after.pop(_OWN_SP, None)
+        if not exact:
+            return after, kept
+        if _OWN_SP in regs and _OWN_SP not in after and regs.get(29) != 0:
+            after.pop(_NO_FRAME, None)
+        # The meet of two ways leaves a register with neither mark, and so does a copy of $sp
+        # where only the run knows which stack it is on: a copy hands that on.
+        copies_mixed = source in notes.sources and undecided(regs, source)
+        if left and source == 29 and notes.sources & _walk_writes(w):
+            notes.copies.add(addr)
+            copies_mixed = True
+        for reg in notes.sources & _walk_writes(w):
+            after.pop(_UNLOADED + reg, None)
+            if _LOADED + reg in after:
+                if w >> 26 == 0x23:
+                    notes.loads.add(addr)
+            elif not copies_mixed:
+                after[_UNLOADED + reg] = 0
+        return after, kept
 
     def leave(addr, regs):
         exits.add(addr)
@@ -1896,7 +2097,9 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
     # guest-owned too when _OWN_SP or _HELD_SP (each always 0 while present) is missing, since
     # then it was missing from a state fanned out before.
     hub = None
-    reach(start, {29: 0, _OWN_SP: 0, _HELD_SP: 0}, {})
+    reach(start, {29: 0, _OWN_SP: 0, _HELD_SP: 0,
+                  **({_NO_FRAME: 0} if exact else {}),
+                  **{_UNLOADED + reg: 0 for reg in notes.sources}}, {})
     while pending:
         addr = pending.pop()
         regs, slots = states[addr]
@@ -1907,7 +2110,7 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
             before = fixed(0, addr, regs)
             if _loads_foreign_sp(w, regs, slots) or _writes_sp_from_registers(w, before):
                 foreign.add(addr)
-            reach(addr + 4, *_frame_step(w, regs, slots, before))
+            reach(addr + 4, *step(addr, w, regs, slots, before))
             continue
         op, fn = w >> 26, w & 0x3F
         pc_read = is_jal_pc_read(addr, w) and not ADDRESS_SPACE.unrelocated_jump(addr)
@@ -1918,6 +2121,9 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
         if link_reg and _LOADED + link_reg in regs:
             # The link overwrites the loaded word before any read in the slot.
             regs = {reg: offset for reg, offset in regs.items() if reg != _LOADED + link_reg}
+        if link_reg in notes.sources:
+            regs = {**regs, _UNLOADED + link_reg: 0}
+            notes.links[addr] = link_reg
         if (pc_read or linked_branch) and (31 in regs or _KNOWN + 31 in regs):
             # The link write precedes any read in the slot.
             regs = {reg: offset for reg, offset in regs.items() if reg not in (31, _KNOWN + 31)}
@@ -1925,12 +2131,13 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
         before = fixed(1, addr, regs)
         if _loads_foreign_sp(slot, regs, slots) or _writes_sp_from_registers(slot, before):
             foreign.add(addr + 4)
-        after = _frame_step(slot, regs, slots, before) if slot is not None else (regs, slots)
+        after = step(addr + 4, slot, regs, slots, before) if slot is not None else (regs, slots)
         if op == 2:
             reach(jump_target(addr, w), *after, exit_at=addr)
         elif (op == 0 and fn in (0x08, 0x09) and (fn == 0x08 or rd(w) == 0)):
             leave(addr, after[0])
-            if rs(w) != 31:
+            if rs(w) != 31 and not (epilogues_leave and (
+                    after[0].get(29) == 0 or _moves_sp_by_a_constant(slot) > 0)):
                 if (hub is not None
                         and all(after[0].get(k) == v for k, v in hub[0].items())
                         and all(after[1].get(k) == v for k, v in hub[1].items())):
@@ -1946,8 +2153,14 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
             reach(addr + 8, *after)
         elif op == 3 or (op == 0 and fn == 0x09) or (is_link(w) and not linked_branch):
             kept = {k: v for k, v in after[0].items()
-                    if k in _CALL_SAVED_GPRS or k in (_OWN_SP, _HELD_SP)
+                    if k in _CALL_SAVED_GPRS or k in (_OWN_SP, _HELD_SP, _NO_FRAME)
                     or k - _LOADED in _CALL_SAVED_GPRS}
+            notes.calls.add(addr)
+            for reg in notes.sources:
+                # The callee may leave any other register changed: it holds no loaded word.
+                if _LOADED + reg not in kept and (
+                        reg not in _CALL_SAVED_GPRS or not undecided(after[0], reg)):
+                    kept[_UNLOADED + reg] = 0
             reach(addr + 8, kept, after[1])
         else:
             reach(branch_target(addr, w), *after, exit_at=addr)
@@ -2063,7 +2276,50 @@ def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, co
     return f"sr_tail_record(s, {target_expr}, {fn}, _sp_entry, 1u); return;{suffix}"
 
 
-def _sp_load_check(line, indent="    ", *, adjust=False):
+def _sp_mark(addr, w, notes):
+    """The statement that keeps ``_sp_loaded`` true after ``w``, or "": bit r says GPR r holds a
+    word the body loaded, a copy of one, or a copy of $sp taken on another stack (``_sp_left``
+    below the entry $sp), as the interpreter's SrLoadedWords does."""
+    written = notes.sources & _walk_writes(w)
+    if not notes.mixed or not written:
+        return ""
+    mask = sum(1 << reg for reg in written)
+    if addr in notes.loads:
+        return f"_sp_loaded |= 0x{mask:x}u;"
+    clear = f"_sp_loaded &= ~0x{mask:x}u;"
+    if notes.again and addr in notes.copies:
+        return f"{clear} if (_sp_left != _sp_entry) _sp_loaded |= 0x{mask:x}u;"
+    source = _copy_source(w)
+    if source not in notes.sources:
+        return clear
+    return f"{{ uint32_t _held = _sp_loaded >> {source} & 1u; {clear} _sp_loaded |= _held * 0x{mask:x}u; }}"
+
+
+def _sp_checked_line(addr, w, line, indent="    "):
+    """``line``, the emission of a word in _BODY_SP_CHECKS, with the verdict it needs
+    (_sp_load_check) and, for the shapes of _SpNotes, the return into the frame and the mark
+    (#5961)."""
+    notes = _BODY_SP_NOTES
+    adjust = _adjusts_sp_by_register(w)
+    if notes is None:
+        return _sp_load_check(line, indent, adjust=adjust)
+    if addr in notes.foreign:
+        line = _sp_load_check(line, indent, adjust=adjust, returns=bool(notes.again),
+                              source=_copy_source(w) if addr in notes.mixed else None)
+    elif addr in notes.again:
+        line = f"{line}\n{indent}{_SP_RETURNS}"
+    mark = _sp_mark(addr, w, notes)
+    return f"{line}\n{indent}{mark}" if mark else line
+
+
+#: A write that brings $sp back into the part of the frame the body kept when it left it for a
+#: lower address, ``_sp_left`` up to its entry $sp: the body is on its own stack again and owes
+#: its restore as if it had never left. The interpreter's sp_returns_to_frame is the same rule.
+_SP_RETURNS = ("if (s->r[29] >= _sp_left && s->r[29] < _sp_entry) { _sp_kept = SR_TAIL_OWES; "
+               "_sp_named = _sp_left = _sp_entry; }")
+
+
+def _sp_load_check(line, indent="    ", *, adjust=False, returns=False, source=None):
     """``line``, a $sp load the frame walk does not own, and the run-time verdict on it (#1935).
 
     A write of $sp from registers (_writes_sp_from_registers, #3576) gets the same verdict, so
@@ -2083,7 +2339,24 @@ def _sp_load_check(line, indent="    ", *, adjust=False):
     release's bound (sr_tail_release_bound): a load above the entry $sp leaves only the frames
     whose restore is at or below it, so a piece's load into a frame that an earlier body of
     the chain handed on keeps that body's restore.
+
+    ``returns`` is a body with a later $sp write that may bring it back (_SpNotes.again): the
+    check notes where the body left its frame (``_sp_left``) and takes a write back into it as
+    the return (_SP_RETURNS). ``source`` is the register of a move that is a load only on some
+    ways to it: the verdict holds only when that register holds a loaded word (_sp_mark).
     """
+    if returns or source is not None:
+        leaves = ("s->r[29] >= _sp_entry" if adjust else
+                  "s->r[29] < _sp_load || s->r[29] >= _sp_entry")
+        if source is not None:
+            leaves = f"(_sp_loaded >> {source} & 1u) && ({leaves})"
+        left = ("\n" + f"{indent}    _sp_left = s->r[29] >= _sp_entry ? _sp_entry : "
+                "_sp_kept == SR_TAIL_OWES ? _sp_load : _sp_left;") if returns else ""
+        back = f"{indent}  {_SP_RETURNS} else\n" if returns else ""
+        before = "s->r[29]" if adjust else "_sp_load"
+        return (f"{indent}{{ uint32_t _sp_load = s->r[29]; (void)_sp_load;\n{line}\n{back}"
+                f"{indent}  if ({leaves}) {{{left}\n{indent}    _sp_kept = SR_TAIL_RELEASES;\n"
+                f"{indent}    _sp_named = sr_tail_release_bound(_sp_named, {before}, s->r[29]); }} }}")
     if adjust:
         return (f"{indent}{{ {line}\n"
                 f"{indent}  if (s->r[29] >= _sp_entry) {{ _sp_kept = SR_TAIL_RELEASES;\n"
@@ -2869,6 +3142,12 @@ def effect(addr, w, lle_cpu=None, delay_branch_pc=None, *, options=None):
         return _lle_access_stmt(addr, w, op, delay_branch_pc)
     handler = _EFFECT_OPCODE_FORMS.get(op)
     if handler is None:
+        if options.lle_cpu and (w & 0xFFE007FD) == 0x70000024:
+            # The interrupt-enable word, one state with Status.IE. The default lane keeps the
+            # plain text below, so its output for a body that reached data does not change.
+            name = "mtic" if w & 2 else "mfic"
+            raise Unsupported(f"{name} (interrupt-enable word; measured by PSP-CPU-EDGES-001, "
+                              f"not modelled, #5476) at 0x{addr:08x}")
         raise Unsupported(f"opcode 0x{op:02x} at 0x{addr:08x}")
     return handler(addr, w, options, delay_branch_pc)
 
@@ -4643,7 +4922,9 @@ def normal_line(addr, w, lle_cpu=None, delay_branch_pc=None, options=None):
             line = f"    nk_ace_load_update();\n{line}"
         # Late pad sampling's hook (pad=late, docs/ENHANCEMENT_CONTRACT.md section 11.3.9) runs inside
         # the same toggle; it returns at once unless the run's line asks for pad=late.
-        line = (f"    if (nk_enhancement_on()) {{ nk_enhancement_updates++; sr_enhancement_update_begin(); }}\n"
+        phase = ("" if ENHANCEMENT_STOCK_INTERVAL is None else
+                 f"nk_enhancement_phase = (nk_enhancement_phase + 1u) % {ENHANCEMENT_STOCK_INTERVAL}u; ")
+        line = (f"    if (nk_enhancement_on()) {{ nk_enhancement_updates++; {phase}sr_enhancement_update_begin(); }}\n"
                 f"{line}")
     rw = _enhancement_rewrite(addr) if w is not None else None
     if rw is None:
@@ -4653,8 +4934,10 @@ def normal_line(addr, w, lle_cpu=None, delay_branch_pc=None, options=None):
         # The trace hook keeps the stock word: guest memory still holds it.
         word_line = _plain_line(addr, rw["word"], w, delay_branch_pc=delay_branch_pc,
                                 options=options)
+    split_lines = tuple(_plain_line(addr, word, w, delay_branch_pc=delay_branch_pc, options=options)
+                        for word in rw.get("words", ()))
     return _enhanced_line(rw, line, word_line, ENHANCEMENT_SITES[addr]["id"], addr,
-                          lle_cpu=bool(options.lle_cpu))
+                          lle_cpu=bool(options.lle_cpu), split_lines=split_lines)
 
 class _PromotedLine:
     """GPRs one instruction reads and writes while it is translated with promotion."""
@@ -4772,6 +5055,25 @@ def _flow_return():
 
 def delay_slot_lines(ds, dsw, branch_pc, lle_cpu=None,
                      resumable=False, indent="    ", options=None):
+    """_delay_slot_word_lines, and between them what the transfer at ``branch_pc`` does to the
+    marks of its body (_sp_mark): its link replaces a loaded word before the slot reads it, and a
+    callee may change every register it need not preserve (#5961)."""
+    lines = _delay_slot_word_lines(ds, dsw, branch_pc, lle_cpu, resumable, indent, options)
+    notes = _BODY_SP_NOTES
+    if notes is None or not notes.mixed:
+        return lines
+    if branch_pc in notes.links:
+        lines.insert(0, f"{indent}_sp_loaded &= ~0x{1 << notes.links[branch_pc]:x}u;")
+    if _is_cop0_move(dsw) and (mark := _sp_mark(ds, dsw, notes)):
+        lines.append(f"{indent}{mark}")
+    clobbered = sum(1 << reg for reg in notes.sources - _CALL_SAVED_GPRS)
+    if branch_pc in notes.calls and clobbered:
+        lines.append(f"{indent}_sp_loaded &= ~0x{clobbered:x}u;")
+    return lines
+
+
+def _delay_slot_word_lines(ds, dsw, branch_pc, lle_cpu=None,
+                           resumable=False, indent="    ", options=None):
     """Emission for one branch delay slot (spec 3.4).
 
     Ordinary words emit exactly as before. A delay-slot SYSCALL/BREAK in LLE
@@ -4814,8 +5116,7 @@ def delay_slot_lines(ds, dsw, branch_pc, lle_cpu=None,
     line = normal_line(ds, dsw, delay_branch_pc=branch_pc if lle_cpu else None,
                        options=options)
     # A $sp load the frame walk does not own carries its run-time verdict (#1935).
-    return [_sp_load_check(line, indent, adjust=_adjusts_sp_by_register(dsw))
-            if ds in _BODY_SP_CHECKS else line]
+    return [_sp_checked_line(ds, dsw, line, indent) if ds in _BODY_SP_CHECKS else line]
 
 # ---------------------------------------------------------------------------
 # Offline static verification trace simulation (--static-verify).
@@ -5165,8 +5466,7 @@ def _emit_non_control_word(ctx, out, addr, w, sv_points):
     """One word that is not a control transfer, with its static checks and continuation edge."""
     continuations = ctx.continuations
     line = normal_line(addr, w, options=ctx.options)
-    out.append(_sp_load_check(line, adjust=_adjusts_sp_by_register(w))
-               if addr in ctx.sp_checks else line)
+    out.append(_sp_checked_line(addr, w, line) if addr in ctx.sp_checks else line)
     if _is_cop0_move(w):
         # MFC0/MTC0 can raise (privilege/reserved encoding): propagate
         # the resulting flow before any native continuation (spec 3.4).
@@ -5360,12 +5660,12 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
             _lines.append("    } }")
             out.extend(_lines)
         elif "press" in _jal_rw:
-            out.append(f"    {{ int _nk_run = !nk_enhancement_on(){_ready} || nk_enhancement_gate_30hz();")
+            out.append(f"    {{ int _nk_run = !nk_enhancement_on(){_ready} || {_gate_expr(_jal_rw)};")
             out.extend(_press_open_lines(_jal_rw, addr, bool(lle_cpu), "!_nk_run"))
             out.append(f"    if (_nk_run || _nk_press) {{\n{_call_stmt}\n    }} }}")
         else:
             out.append(
-                f"    if (!nk_enhancement_on(){_ready} || nk_enhancement_gate_30hz()) {{\n"
+                f"    if (!nk_enhancement_on(){_ready} || {_gate_expr(_jal_rw)}) {{\n"
                 f"{_call_stmt}\n"
                 f"    }}{_held}"
             )
@@ -5677,6 +5977,7 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     the caller already walked it (the walk is most of the cost); it is read, never
     changed.
     """
+    global _BODY_SP_NOTES
     options = _options_for_call(options, lle_cpu=lle_cpu)
     hst_profile = profile == "hst"
     lle_cpu = options.lle_cpu
@@ -5694,6 +5995,8 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
         (frozenset(), frozenset(), frozenset())
         if resumable or _frame_walk_discarded(elf, insns, options, stack_census)
         else _sp_exit_walk(elf, start, insns, labels, ranges=ranges))
+    notes = (_sp_notes(elf, start, insns, labels, ranges, foreign=foreign_loads) if guest_exits
+             else _SpNotes())
     # Whether a $sp load, or a register write of $sp (#3576), left the frame is known only
     # when it runs (#1935): a body with guest-owned exits keeps its entry $sp and checks each.
     # A TAIL record owes the restore exactly when every one it ran was an alloca free, and
@@ -5717,6 +6020,9 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
         else:
             # The census leaves such a body unwrapped, so its other exits keep their restore.
             stack_census = False
+    # Only the run tells whether a body of _SpNotes came back, or loaded what it moved (#5961),
+    # so the census keeps the run-time verdict there too.
+    sp_kept = sp_kept or bool(notes.again or notes.mixed)
     if start in labels:
         _refuse_argument_site_on_a_loop(start)
     _check_delay_slot_labels(elf, start, insns, labels, continuations, ranges)
@@ -5744,13 +6050,18 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     if sp_kept:
         out.append("    uint32_t _sp_kept = 1u; (void)_sp_kept;")
         out.append("    uint32_t _sp_named = _sp_entry; (void)_sp_named;")
+        if notes.again:
+            out.append("    uint32_t _sp_left = _sp_entry; (void)_sp_left;")
+        if notes.mixed:
+            out.append("    uint32_t _sp_loaded = 0u; (void)_sp_loaded;")
     if entry_label:
         out.append(f"    goto L_{start:08x};")
     ctx = _BodyContext(elf, ranges, known, resume_owners, dispatch_boundaries, labels, continuations,
                        dup_slot_skips, hst_profile, lle_cpu, resumable, stack_census, start, guest_exits,
-                       sp_kept, foreign_loads if sp_kept else frozenset(), options=options)
+                       sp_kept, notes.words(elf, insns) if sp_kept else frozenset(), options=options)
     _BODY_SP_CHECKS.clear()
     _BODY_SP_CHECKS.update(ctx.sp_checks)
+    _BODY_SP_NOTES = notes if sp_kept and (notes.again or notes.mixed) else None
     # Cleared however the body ends: an Unsupported raised mid-body must not leave its
     # checks for delay_slot_lines' callers outside emit_function (form_sweep, tests).
     try:
@@ -5821,6 +6132,7 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                 if out is before:
                     STATE_RESUME_STATS["plain_bodies"] += 1
     finally:
+        _BODY_SP_NOTES = None
         _BODY_SP_CHECKS.clear()
     if guest_sp_entry:
         GUEST_SP_ENTRIES.add(start)
@@ -7512,7 +7824,7 @@ def _package_symbol_map(elf, pkg_validated, pkg_path, symbols, symbol_map_path, 
         if sidecar.is_file():
             sidecar_symbols, map_digest = enhancement_package.load_symbol_map_with_digest(sidecar)
             sym_map.update(sidecar_symbols)
-    return pkg_validated, sym_map, map_digest
+    return pkg_validated, timing_package.package_symbols(pkg_validated, sym_map), map_digest
 
 
 def _refuse_uncallable_control_sites(sites):
@@ -7638,7 +7950,7 @@ def _reset_enhancement_tables() -> None:
     process (an in-process caller of ``main``, then ``emit_function`` and the like).
     """
     global ENHANCEMENT_SITES, ENHANCEMENT_PKG_META, ENHANCEMENT_UPDATE_BOUNDARY, ENHANCEMENT_STORE_KEY
-    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY
+    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY, ENHANCEMENT_STOCK_INTERVAL
     ENHANCEMENT_SITES = {}
     ENHANCEMENT_ACE_SITES = {}
     ENHANCEMENT_STORE_KEY = None
@@ -7647,6 +7959,7 @@ def _reset_enhancement_tables() -> None:
     ENHANCEMENT_PKG_META = None
     ENHANCEMENT_HOOK_META = None
     ENHANCEMENT_UPDATE_BOUNDARY = None
+    ENHANCEMENT_STOCK_INTERVAL = None
     ENHANCEMENT_APPLIED.clear()
     ENHANCEMENT_DATA_PATCHES.clear()
     ENHANCEMENT_DATA_FILES.clear()
@@ -7664,7 +7977,7 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
     verification refuses the run (fail closed).
     """
     global ENHANCEMENT_SITES, ENHANCEMENT_PKG_META, ENHANCEMENT_UPDATE_BOUNDARY, ENHANCEMENT_STORE_KEY
-    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY
+    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY, ENHANCEMENT_STOCK_INTERVAL
     _reset_enhancement_tables()
     if enhancement_pkg_path is not None:
         import hashlib
@@ -7682,14 +7995,32 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                 enhancement_data_root, _read_words, _read_loaded_data,
                 explicit_map_digest=explicit_map_digest)
 
-            ENHANCEMENT_SITES = enhancement_package.verify_and_resolve_sites(
-                pkg_validated,
-                executable_sha256=elf_sha256,
-                symbol_to_addr=sym_map,
-                read_words_fn=_read_words,
-                known_functions=sorted(known),
-                read_const_fn=enhancement_package.elf_constant_reader(elf),
-            )
+            declared = pkg_validated
+            plan = None
+            if declared["schema_version"] == timing_package.SCHEMA_VERSION:
+                plan = timing_package.resolve_package(
+                    declared, executable_sha256=elf_sha256, symbol_to_addr=sym_map,
+                    read_words_fn=_read_words, known_functions=sorted(known),
+                    imports=timing_package.import_names(primary_import_map(elf)),
+                    read_data_fn=_read_loaded_data,
+                    read_const_fn=enhancement_package.elf_constant_reader(elf))
+                if plan["delegated"]:
+                    # A stock interval of 2 whose every site has a version 1 form: from here on the
+                    # package is that version 1 declaration, so its code is version 1's.
+                    pkg_validated = enhancement_package.validate_package(plan["version_1"])
+                    plan = None
+            if plan is not None:
+                ENHANCEMENT_STOCK_INTERVAL = plan["rate"]
+                ENHANCEMENT_SITES = plan["sites"]
+            else:
+                ENHANCEMENT_SITES = enhancement_package.verify_and_resolve_sites(
+                    pkg_validated,
+                    executable_sha256=elf_sha256,
+                    symbol_to_addr=sym_map,
+                    read_words_fn=_read_words,
+                    known_functions=sorted(known),
+                    read_const_fn=enhancement_package.elf_constant_reader(elf),
+                )
             # A value_reference site pins a stock value for other sites and rewrites nothing:
             # it is resolved and checked above, and no statement is emitted for it.
             ENHANCEMENT_SITES = {a: site for a, site in ENHANCEMENT_SITES.items()
@@ -7699,7 +8030,7 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
             _number_enhancement_store_sites()
             if any(row["digests"] for row in ENHANCEMENT_STORE_SITES):
                 ENHANCEMENT_STORE_KEY = enhancement_package.published_digest_key(elf.data)
-            boundary = enhancement_package.verify_and_resolve_update_boundary(
+            boundary = plan["boundary"] if plan is not None else enhancement_package.verify_and_resolve_update_boundary(
                 pkg_validated,
                 symbol_to_addr=sym_map,
                 read_words_fn=_read_words,
@@ -7716,8 +8047,9 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                         "update_boundary: the boundary is also a rewritten site (fail-closed refusal)"
                     )
                 ENHANCEMENT_UPDATE_BOUNDARY = boundary["site_addr"]
-            ENHANCEMENT_ACE_SITES = _verified_ace_part_sites(elf, pkg_validated, sym_map, _read_words, known,
-                                                             boundary)
+            # A plan at another rate has refused every Ace part already.
+            ENHANCEMENT_ACE_SITES = {} if plan is not None else _verified_ace_part_sites(
+                elf, pkg_validated, sym_map, _read_words, known, boundary)
             # Soft-shadow textures are matched at run time, by a digest keyed by this executable.
             for texture in enhancement_package.soft_shadow_textures(pkg_validated):
                 ENHANCEMENT_SOFT_SHADOWS.append(
@@ -7725,7 +8057,7 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
             if ENHANCEMENT_SOFT_SHADOWS:
                 ENHANCEMENT_SOFT_SHADOW_KEY = enhancement_package.published_digest_key(elf.data)
 
-            for patch in enhancement_package.verify_and_resolve_data_sites(
+            for patch in plan["data_sites"] if plan is not None else enhancement_package.verify_and_resolve_data_sites(
                 pkg_validated, symbol_to_addr=sym_map, read_data_fn=_read_loaded_data,
             ):
                 ENHANCEMENT_DATA_PATCHES.append(
@@ -7740,12 +8072,14 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                 stock = enhancement_package.find_data_file(entry, enhancement_data_root)
                 ENHANCEMENT_DATA_FILES.append((
                     entry["path"], entry["sha256"],
+                    timing_package.rescale_binary_file(entry, stock, plan["rate"]) if plan is not None else
                     enhancement_package.transform_data_file(entry, stock), entry["id"]))
             ENHANCEMENT_PKG_META = {
                 "id": pkg_validated["id"],
                 "version": pkg_validated["version"],
-                "epoch": enhancement_package.AOT_ENHANCEMENT_PACKAGE_EPOCH,
-                "digest": enhancement_package.compute_package_digest(pkg_validated),
+                "epoch": (plan["epoch"] if plan is not None
+                          else enhancement_package.AOT_ENHANCEMENT_PACKAGE_EPOCH),
+                "digest": enhancement_package.compute_package_digest(declared),
                 "declaration_digest": declaration_digest,
                 "disc_id": declaration_disc_id,
                 "game_version": pkg_validated.get("game_version"),
@@ -7950,6 +8284,7 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
             "    return on;",
             "}",
             "uint32_t nk_enhancement_updates;",
+            *(["uint32_t nk_enhancement_phase;"] if ENHANCEMENT_STOCK_INTERVAL is not None else []),
             "void nk_enhancement_factor_kept(int *reported, const char *site, uint32_t pc, float value) {",
             "    if (*reported) return;",
             "    *reported = 1;",

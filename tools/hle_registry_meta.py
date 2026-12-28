@@ -1759,8 +1759,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract",
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode",
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_modes_2_and_3",
+            "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_recorded_colours",
         ],
-        "limitation": "writes the MEASURED mode-1 header (eight plane pointers into the buffer) and leaves the planes; mode 2 returns 0 for the measured 128-byte buffer (its bytes before a decode are zeroed, unmeasured) and mode 3 returns 0 and writes nothing (its effect is unmeasured); an odd number of 16-pixel strips is refused as not measured, and the query's mode-1 limits stand in for Init's own, applied to modes 2 and 3 too (only 480x272 was passed to Init there) (#302)",
+        "limitation": "writes the MEASURED mode-1 header (eight plane pointers into the buffer) and leaves the planes; mode 2 writes the 128-byte buffer MEASURED by probe case 262 (boot 416: 2 in words 4 to 11, 0 in the others listed) and mode 3 the black frame MEASURED there (Y 0x10, then 0x80); an odd number of 16-pixel strips is refused as not measured, and the query's mode-1 limits stand in for Init's own, applied to modes 2 and 3 too (only 480x272 was passed to Init there) (#302)",
     },
     "h_MpegAvcDecodeYCbCr": {
         "status": "partial",
@@ -1769,7 +1770,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode",
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_mode2_decode",
         ],
-        "limitation": "runs one access unit behind as MEASURED (PSP-MPEG-001: the first call returns 0 with init 0 and no picture, each later call the picture of the unit before it); writes the decoder's samples into the MEASURED mode-1 strip layout through the header's plane pointers and sets words 0 and 1, or, into a mode-2 buffer, only the MEASURED 128-byte header (a mode-2 buffer holds no picture); a decode into a mode-3 buffer is refused (the PSP's first call returned 0 and wrote a 16-byte {h/16, w/16, 0, 0} header over a black 4:2:0 frame, its second call never returned, PSP-MPEG-001 boots 145 and 152, so the picture layout stays unmeasured); a picture larger than its InitYCbCr allocation or than 480x272 is refused as not measured, and the strip length from the decoded height rests on one measured geometry (#302)",
+        "limitation": "runs one access unit behind as MEASURED (PSP-MPEG-001: the first call returns 0 with init 0 and no picture, each later call the picture of the unit before it); a host decoder that holds pictures back for longer (Media Foundation gives a group when the next one begins, unless the stream shows that it reorders no picture) gives them late, one for each call and in order, none left out; writes the decoder's samples into the MEASURED mode-1 strip layout through the header's plane pointers and sets words 0 and 1, or, into a mode-2 buffer, only the MEASURED 128-byte header, with the picture kept by the runtime for sceMpegAvcCsc (one for each buffer; whether a PSP keeps more than the last one is unmeasured); a decode into a mode-3 buffer is refused (the PSP's first call returned 0 with no picture and its second never returned, PSP-MPEG-001 boots 145 and 152, so the picture layout stays unmeasured); a picture larger than its InitYCbCr allocation or than 480x272 is refused as not measured, and the strip length from the decoded height rests on one measured geometry (#302)",
     },
     "h_MpegAvcDecodeStopYCbCr": {
         "status": "partial",
@@ -1786,7 +1787,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract",
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode",
         ],
-        "limitation": "copies the decoded share of every plane and words 0 and 1 through both headers; not measured on the PSP, and overlapping planes are refused (#302)",
+        "limitation": "copies the decoded share of every plane and words 0 and 1 through both headers; not measured on the PSP; overlapping planes, and a copy from or into a mode-2 buffer, are refused by name (#302)",
     },
     "h_MpegAvcCsc": {
         "status": "partial",
@@ -1796,8 +1797,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/psmf_media_selftest.c:test_mpeg_csc_swizzled_vram_mirrors",
             "tests/native/psmf_media_selftest.c:test_mpeg_csc_measured_range_and_16bit",
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_modes_2_and_3",
+            "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_recorded_colours",
         ],
-        "limitation": "converts the guest planes, read through the header's pointers, with the MEASURED PSP matrix and gives the MEASURED range refusals (including the y and h cells: y 1, 161, 200 and an odd h are invalid values); the destination is written from its first pixel with rows from the top of the picture (y never selects rows); the 16-bit modes use the MEASURED packing with alpha 0 and 32-pixel blocks 64 pixels apart (block origin at x 0 only measured, and only a 64-pixel-wide range at stride 512 was captured: a wider 16-bit range, or one whose block spacing passes the stride, is refused as not measured); a mode-2 buffer converts to zero pixels in 8888 (MEASURED) and is refused in 16-bit; that y must be a multiple of 16 is inferred from three refused values (#302)",
+        "limitation": "converts the guest planes, read through the header's pointers, with the MEASURED PSP matrix and gives the MEASURED range refusals (including the y and h cells: y 1, 161, 200 and an odd h are invalid values); the destination is written from its first pixel with rows from the top of the picture (y never selects rows); the 16-bit modes use the MEASURED packing with alpha 0 and 32-pixel blocks 64 pixels apart (block origin at x 0 only measured, and only a 64-pixel-wide range at stride 512 was captured: a wider 16-bit range, or one whose block spacing passes the stride, is refused as not measured); a mode-2 buffer converts to its decoded picture in 8888 (MEASURED by probe case 262, boot 416), is refused in 16-bit as not measured, and is refused when its header names a picture that was not decoded into it; that y must be a multiple of 16 is inferred from three refused values (#302)",
     },
     "h_MpegQueryPcmEsSize": {
         "status": "partial",
@@ -3656,18 +3658,22 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-time)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
+            "tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses",
         ],
-        "limitation": "NULL and valid pointers follow the recording; an invalid pointer answers 0x80000103 here where the PSP recorded 0",
+        "limitation": "NULL, plain, uncached and kernel addresses follow the recordings; an address in the lower half that is no memory answers 0 here, which is not measured",
     },
     "h_LibcGettimeofday": {
         "status": "partial",
         "evidence": [
             "public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-day, libcptr-zone)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
+            "tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses",
             "tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free",
         ],
-        "limitation": "no PSP measurement: the seconds and microseconds come from the RTC clock, the timezone record's shape and the refusal of an unwritable span are the runtime's own",
+        "limitation": "plain, uncached and kernel addresses of both records follow a PSP; the values are not from one: the seconds and microseconds come from the RTC clock, and the timezone record's shape and the refusal of an unwritable span in the lower half are the runtime's own",
     },
     # Interrupt-enable predicate: returns 1 when the CPU interrupt state is enabled. The selftest
     # reads it before and after SuspendIntr/ResumeIntr in the production scheduler path.
@@ -4137,42 +4143,42 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/videocodec_selftest.c:test_context_words",
             "tests/native/videocodec_selftest.c:test_reopen_after_release",
         ],
-        "limitation": "words synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and the later calls on a type 1 context are refused; other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures",
+        "limitation": "words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and the later calls on a type 1 context are refused; other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures",
     },
     "h_VideocodecInit": {
         "status": "partial",
         "evidence": [
             "tests/native/videocodec_selftest.c:test_context_words",
         ],
-        "limitation": "words synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (type 0): writes +12 = +20 and +8 = 0 and nothing else",
+        "limitation": "words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0): writes +12 = +20 and +8 = 0 and nothing else",
     },
     "h_VideocodecGetEDRAM": {
         "status": "partial",
         "evidence": [
             "tests/native/videocodec_selftest.c:test_context_words",
         ],
-        "limitation": "writes +92 = the raw ME address and +20 = it aligned to 64 bytes, the rule synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (type 0); allocates ((+24) + 63) | 0x3F bytes of a host 2 MiB ME RAM model, low-first, first 0x10000 reserved, so the addresses themselves differ from the PSP's",
+        "limitation": "writes +92 = the raw ME address and +20 = it aligned to 64 bytes, the rule synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0); allocates ((+24) + 63) | 0x3F bytes of a host 2 MiB ME RAM model, low-first, first 0x10000 reserved, so the addresses themselves differ from the PSP's",
     },
     "h_VideocodecReleaseEDRAM": {
         "status": "partial",
         "evidence": [
             "tests/native/videocodec_selftest.c:test_teardown",
         ],
-        "limitation": "clears +20 and +92 and leaves +12, the rule synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (type 0), and frees the host ME RAM allocation",
+        "limitation": "clears +20 and +92 and leaves +12, the rule synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0), and frees the host ME RAM allocation",
     },
     "h_VideocodecSetMemory": {
         "status": "partial",
         "evidence": [
             "tests/native/videocodec_selftest.c:test_context_words",
         ],
-        "limitation": "accepts the call and writes nothing; no context word changed in that read either (synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet; type 0, zeroed +64..+76); the meaning of words +64..+76 is not modelled",
+        "limitation": "accepts the call and writes nothing; no context word changed in that read either (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0, zeroed +64..+76); the meaning of words +64..+76 is not modelled",
     },
     "h_VideocodecStop": {
         "status": "partial",
         "evidence": [
             "tests/native/videocodec_selftest.c:test_teardown",
         ],
-        "limitation": "before any decode returns 0x806201FE and changes nothing (synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet; type 0); after a decode drops the host decoder and returns 0 (JPCSP, synthetic pending W-LLE-1); whether the PSP drains pending pictures is not measured",
+        "limitation": "before any decode returns 0x806201FE and changes nothing (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0); after a decode drops the host decoder and returns 0 (JPCSP, synthetic pending W-LLE-1); whether the PSP drains pending pictures is not measured",
     },
     "h_VideocodecDelete": {
         "status": "partial",
@@ -4250,7 +4256,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/videocodec_selftest.c:test_audiocodec",
         ],
-        "limitation": "codec 0x1000 (ATRAC3plus) only; the wrapper checks follow uofw, except that an in-range codec other than 0x1000 (0x1001-0x1005) is refused with 0x80000004, a project-chosen synthetic code (uofw goes on; the W-LLE-1 read returned 0 for 0x1001 and 0x1002, synthetic); every call writes +0 = 0x05100601 as uofw does; the words are synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet, for the three halfwords at +40 it was given: 0x5C28 (+16 = 0x7BC0, +52 = 44100, +60 = 2, +64 = 0x2E8), 0x5C5C (+16 = 0x1F6C0, +52 = 48000, +60 = 7, +64 = 0x2E8), and 0 (0x807F00FD; +8 = 0x20F, +52 = 0x7D00, +64 = 8); any other halfword is refused",
+        "limitation": "codec 0x1000 (ATRAC3plus) only; the wrapper checks follow uofw, except that an in-range codec other than 0x1000 (0x1001-0x1005) is refused with 0x80000004, a project-chosen synthetic code (uofw goes on; the W-LLE-1 read returned 0 for 0x1001 and 0x1002, synthetic); every call writes +0 = 0x05100601 as uofw does; the words are synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture, for the three halfwords at +40 it was given: 0x5C28 (+16 = 0x7BC0, +52 = 44100, +60 = 2, +64 = 0x2E8), 0x5C5C (+16 = 0x1F6C0, +52 = 48000, +60 = 7, +64 = 0x2E8), and 0 (0x807F00FD; +8 = 0x20F, +52 = 0x7D00, +64 = 8); any other halfword is refused",
     },
     "h_AudiocodecGetEDRAM": {
         "status": "partial",
@@ -5200,7 +5206,7 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_KernelPrintf": "the return value, and the result for an unreadable format, need a PSP measurement",
     "h_LoadExec": "the refusals and what the next program receives need a PSP measurement",
     "h_LoadModuleByID": "no recorded cell and no test enters it through its NID; a load by descriptor needs both",
-    "h_ModuleStreamWrite": "#5787 corrects its name and return value",
+    "h_ModuleLogPrint": "one game's own log call, not a PSP function; #5787 checked it against that game, and its status as a stand-in for one title is still to be decided",
     "h_MpegAvcDecode": "its picture and wait come from the host decoder and PPSSPP; the call must be compared with mpeg/basic.expected and avcdetail.expected on a movie the project owns",
     "h_MpegAvcDecodeFlush": "only its 0 is recorded; what the decoder drops needs a PSP measurement",
     "h_MpegFinish": "no recording prints its result; one with a live context needs a PSP measurement",
@@ -5489,7 +5495,7 @@ SUBSYSTEM_BY_PREFIX = {
     "sceKernelUSec2SysClock": "kernel_time",
     # --- kernel: stdio, debug output, GPIO, libc memory/string helpers ---
     "memset": "kernel_utils",
-    "newlibModuleStreamWrite": "kernel_utils",
+    "moduleLogPrint": "kernel_utils",
     "printf": "kernel_utils",
     "snprintf": "kernel_utils",
     "sceKernelGetGPI": "kernel_utils",

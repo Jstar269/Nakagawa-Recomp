@@ -6,6 +6,17 @@
 #define SR_H264_H
 
 #include <stdint.h>
+#include "psmf_producer.h"   /* SrPsmfOpenUnit */
+
+/* mpeg.c feeds a movie to the host decoder in a build that carries one: the SDL3/Vulkan runtime, or
+ * any host built with the FFmpeg subset (#3688). The presenter does not decide it, so a host with
+ * another window or renderer still plays movies. Without it (New 3DS Lite, the portable core) the
+ * access units keep their timestamp model and no picture is decoded. One exception: Media Foundation
+ * is every Windows build's backend (h264_null.c), but a Windows build with neither define does not
+ * feed it. No player in the tree is built that way. */
+#if defined(SR_SDL3VK) || defined(SR_H264_FFMPEG)
+#define SR_MPEG_HOST_DECODER 1
+#endif
 
 #define SR_H264_UNAVAILABLE_BOUNDARY "H.264 backend unavailable; in the works (#283)"
 
@@ -95,7 +106,33 @@ typedef struct {
     int64_t pts;       /* 90 kHz time of the unit: a source PTS the producer normalized, or a
                         * time the player extrapolated for a unit whose packet carried none */
     int has_pts;       /* exactly 0 or 1; zero means the unit has no time at all */
+    int closed_by_end; /* 1: the end of the feed closed this unit, so its rest can be missing */
 } SrH264AccessUnit;
+
+/* What a stream's units say about the order of its pictures, for a decoder that holds pictures back until it knows that
+ * none comes before them.  An SPS can name how many can (max_num_reorder_frames); one that names nothing makes Media
+ * Foundation wait for a whole group.  sr_h264_order_note takes every unit as it is submitted, all zero before the first. */
+typedef struct {
+    int sps_seen, unsure;          /* unsure: more than one kind of SPS, or one that is not read here */
+    uint32_t sps_id, order_type;   /* pic_order_cnt_type */
+    uint32_t frame_num_bits, lsb_bits;
+    int named, no_b;               /* the SPS names a depth; its profile has no B slices */
+    int reorders;                  /* a B slice, or a picture that comes before an earlier one */
+    int whole_group;               /* a group of three or more pictures was seen up to the next IDR picture */
+    uint32_t pictures;             /* in the group so far */
+    int32_t highest, ref_msb, ref_lsb;
+} SrH264Order;
+void sr_h264_order_note(SrH264Order *order, const uint8_t *unit, uint32_t size);
+/* 1 when the SPS names no depth and the stream shows that no picture is reordered: its picture order type is 2; or that
+ * type is 0, no unit so far has a B slice or a picture out of order, and the profile has no B slices or a whole group had
+ * none.  In the last case, and only there, a B slice can still turn up. */
+int sr_h264_order_can_name(const SrH264Order *order);
+#define SR_H264_UNIT_SPS 1
+#define SR_H264_UNIT_IDR 2
+int sr_h264_unit_kinds(const uint8_t *unit, uint32_t size);
+/* A copy of the unit whose SPS names no reordered picture (max_num_reorder_frames 0); the caller frees it.  NULL without
+ * memory, or without an SPS that can be changed. */
+uint8_t *sr_h264_name_no_reorder(const uint8_t *unit, uint32_t size, uint32_t *size_out);
 
 typedef struct SrH264Backend {
     const char *name;
@@ -130,6 +167,14 @@ int sr_h264_drain(int id, const SrH264FrameTarget *target,
                   SrH264FrameInfo *info);
 int sr_h264_frame(int id, int eos, uint32_t buffer, int frameWidth, int pixelMode);
 int sr_h264_au_take(int id, int eos, uint64_t *psConsumed, int64_t *pts);
+/* The access unit still open in the demux, judged by the sizes the stream gives for its units
+ * (SrPsmfOpenUnit); UNKNOWN also after the stream was told it ended. */
+SrPsmfOpenUnit sr_h264_open_unit(int id);
+/* sr_h264_au_take, after closing the open unit when it is whole. The stream has not ended there. */
+int sr_h264_au_take_whole(int id, uint64_t *psConsumed, int64_t *pts);
+/* 0 when the unit taken last came after sr_h264_reopen reset the decoder and refers to a picture from
+ * before it: the decoder is not given such a unit and gives no picture for it. Else 1. */
+int sr_h264_taken_unit_has_picture(int id);
 /* The presentation time of the access unit sr_h264_au_take would hand out next: 1 with *pts
  * (-1 when the unit carries none), 0 when no complete unit is queued. */
 int sr_h264_au_peek_pts(int id, int64_t *pts);
@@ -138,9 +183,10 @@ int sr_h264_au_peek_pts(int id, int64_t *pts);
  * says the fed bytes end at a packet boundary. 0 for an unknown or failed instance. Reads only. */
 uint64_t sr_h264_ps_partial_packet_bytes(int id);
 /* Start a stream that was told it ended over at the bytes fed next, for a movie whose feed goes
- * on after its end (mpeg.c, #3588). The demux starts over. A decoder asked to drain since it was
+ * on after its end (mpeg.c, #3588). The demux starts over, and drops the rest of an access unit the
+ * end cut off (sr_psmf_producer_restart). A decoder asked to drain since it was
  * created or reset is reset too, and the stream's last SPS and PPS of each id, byte for byte as
- * the stream gave them, go to it once, ahead of the next unit (after its access unit delimiter);
+ * the stream gave them, go to it once, ahead of the next unit that refers to no other (after its access unit delimiter);
  * a decoder never asked to drain goes on as it is. Returns 1 when the parameter sets will be
  * sent, 0 when the decoder goes on as it is, -1 when sr_h264_can_reopen is 0 or the reset fails.
  * The caller must have taken every queued unit first (sr_h264_au_peek_pts is 0). */

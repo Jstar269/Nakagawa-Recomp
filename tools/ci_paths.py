@@ -614,7 +614,7 @@ def _is_native_tool(path: str) -> bool:
     )
     if name.startswith(prefixes) or name.endswith("_c.py"):
         return True
-    closure = _codegen_import_closure()
+    closure = _native_tool_import_closure()
     if closure is None:
         return True
     return logical_path in closure or any(
@@ -622,9 +622,10 @@ def _is_native_tool(path: str) -> bool:
     )
 
 
-#: The code generator and the analyzer: every tools module they import, directly or not,
-#: shapes the generated C, so editing it must run the native and Windows gates.
-_CODEGEN_ROOTS = ("codegen", "analyze", "imports")
+#: The code generator and the analyzer, whose modules shape the generated C, and the command
+#: (``nk_cli.py``) that builds a game's package in the native, Windows and Android jobs: editing
+#: one of them, or a tools module one imports, directly or not, must run those gates.
+_NATIVE_TOOL_ROOTS = ("codegen", "analyze", "imports", "nk_cli")
 
 
 def _tools_module_path(name: str) -> str | None:
@@ -638,26 +639,26 @@ def _tools_module_path(name: str) -> str | None:
 
 
 @lru_cache(maxsize=1)
-def _codegen_import_closure() -> frozenset[str] | None:
-    """The tools modules the code generator and the analyzer load, or None when unreadable.
+def _native_tool_import_closure() -> frozenset[str] | None:
+    """The tools modules ``_NATIVE_TOOL_ROOTS`` load, or None when unreadable.
 
     Read from the imports themselves, so a new helper module (``entry_frame_balance``,
     ``elf_bounds``) routes the native gates without a name prefix being added here. A
-    package is named by its folder (``tools/<name>/``). None makes every tools module a
-    native tool.
+    package is named by its folder (``tools/<name>/``) and counts whole, with what each of
+    its modules imports. None makes every tools module a native tool.
     """
 
     found: set[str] = set()
-    pending = [path for path in (_tools_module_path(name) for name in _CODEGEN_ROOTS) if path]
+    pending = [path for path in (_tools_module_path(name) for name in _NATIVE_TOOL_ROOTS) if path]
     try:
         while pending:
             path = pending.pop()
             if path in found:
                 continue
             found.add(path)
-            source = ROOT / (path + "__init__.py" if path.endswith("/") else path)
-            tree = ast.parse(source.read_text(encoding="utf-8"), filename=path)
-            for node in ast.walk(tree):
+            sources = sorted((ROOT / path).rglob("*.py")) if path.endswith("/") else [ROOT / path]
+            trees = [ast.parse(source.read_text(encoding="utf-8"), filename=str(source)) for source in sources]
+            for node in (node for tree in trees for node in ast.walk(tree)):
                 if isinstance(node, ast.Import):
                     names = [alias.name for alias in node.names]
                 elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
@@ -1534,6 +1535,24 @@ def linux_runner(
     return json.dumps(hosted)
 
 
+def _pull_request_base(sha: str, head_sha: object) -> str | None:
+    """The commit of the base branch that GitHub's merge commit ``sha`` was made on, or None.
+
+    That is its first parent, once its second is the pull request's head. None for any other
+    commit, or when the history cannot be read.
+    """
+
+    if not isinstance(head_sha, str) or not head_sha:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "rev-list", "--parents", "-n", "1", sha], cwd=ROOT, check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    commits = result.stdout.split()
+    return commits[1] if len(commits) == 3 and commits[2] == head_sha else None
+
+
 def _diff_endpoints(event_name: str, event: Mapping[str, object]) -> tuple[str, str] | None:
     """Return the ``(left, right)`` revisions this event's change spans, or None.
 
@@ -1541,6 +1560,10 @@ def _diff_endpoints(event_name: str, event: Mapping[str, object]) -> tuple[str, 
     scheduled run, or a push whose ``before`` is absent or all zeros (a new ref).
     A merge group names both ends of its range in the payload, so it never uses
     the push fallback.
+
+    A pull request is what its merge commit adds to the base it was made on, which can be
+    newer than the event's base: diffed against the older one, the merge commit also shows
+    what ``main`` changed since (#4888). The event's base is the fallback, and only widens.
     """
 
     if event_name in {"workflow_dispatch", "schedule"}:
@@ -1549,7 +1572,9 @@ def _diff_endpoints(event_name: str, event: Mapping[str, object]) -> tuple[str, 
     if event_name == "pull_request":
         pull_request = event.get("pull_request")
         base_sha = pull_request.get("base", {}).get("sha") if isinstance(pull_request, dict) else None
-        return str(base_sha or "HEAD^"), sha
+        head = pull_request.get("head") if isinstance(pull_request, dict) else None
+        merged_onto = _pull_request_base(sha, head.get("sha") if isinstance(head, dict) else None)
+        return str(merged_onto or base_sha or "HEAD^"), sha
     if event_name == "merge_group":
         group = event.get("merge_group")
         if not isinstance(group, dict):
