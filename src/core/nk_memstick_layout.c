@@ -5030,7 +5030,7 @@ NkMemstickCollisionResult nk_memstick_bring_in_look(const char *saves_root, cons
                                                     NkMemstickBringLook *look) {
     if (!look) return NK_MEMSTICK_COLLISION_INVALID;
     memset(look, 0, sizeof(*look));
-    UnitWork work = {.watch = watch, .look = {NULL, unit_work_stop, NULL}};
+    UnitWork work = {.watch = watch, .look = {NULL, unit_work_stop, NULL, NULL}};
     work.look.context = &work;
     look->result = bring_offer(saves_root, slot, &look->offer, &work);
     if (look->result == NK_MEMSTICK_COLLISION_COPIED && look->offer.name[0])
@@ -5281,7 +5281,7 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_watched(const char *save
     if (!nk_platform_file_lock_acquire(&lock, paths.lock, 0u))
         return lock.failure == NK_FILE_LOCK_HELD ? NK_MEMSTICK_COLLISION_STICK_IN_USE
                                                  : NK_MEMSTICK_COLLISION_LOCK_IO;
-    UnitWork work = {.watch = watch, .look = {NULL, unit_work_stop, NULL}};
+    UnitWork work = {.watch = watch, .look = {NULL, unit_work_stop, NULL, NULL}};
     work.look.context = &work;
     result = plain ? bring_apply(&paths, slot, offer, &work) : NK_MEMSTICK_COLLISION_LOCK_IO;
     nk_platform_file_lock_release(&lock);

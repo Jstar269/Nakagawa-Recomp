@@ -3642,8 +3642,12 @@ static void test_left_behind_run_files(const char *root, char sep, int dead_pid)
     assert(removed == 1u && in_use == 0u && failed == 0u);
     assert(!relay_test_exists(held_path));
     assert(!nk_launch_remove_left_behind_run_files("", own, &removed, &in_use, &failed));
+    /* A link is refused by name too: on Linux the folder's list leaves links out. */
+    if (file_link) assert(nk_platform_remove_left_behind_file(link_path) == NK_LEFT_BEHIND_NOT_PLAIN);
 
 #if !defined(_WIN32) && !defined(_WIN64)
+    const int free_before = dup(0);
+    assert(free_before >= 0 && close(free_before) == 0);
     /* Every step stays in the folder the path names: here that is the current one, one that is
        not there, and a path that names no file in it. A pipe is no file a launcher left. */
     char here[PATH_MAX];
@@ -3656,6 +3660,9 @@ static void test_left_behind_run_files(const char *root, char sep, int dead_pid)
     assert(mkfifo("pipe.events", 0600) == 0);
     assert(nk_platform_remove_left_behind_file("pipe.events") == NK_LEFT_BEHIND_NOT_PLAIN);
     assert(unlink("pipe.events") == 0 && chdir(here) == 0);
+    /* No folder stays open: the next free descriptor is the one from before. */
+    const int free_after = dup(0);
+    assert(free_after == free_before && close(free_after) == 0);
 #endif
 
     if (file_link) assert(remove(link_path) == 0);
