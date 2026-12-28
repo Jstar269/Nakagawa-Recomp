@@ -16390,6 +16390,100 @@ static void test_idle_player_build(const char *root) {
     queue_case_end(app);
 }
 
+/* What the launcher's package check of game `which` said. */
+static void queue_case_checked(PlayerApp *app, int which, NkRuntimePackageStatus status) {
+    const int index = queue_case_game(app, which);
+    player_app_runtime_package_cache_store(app, index, &app->games[index], false, NULL, status,
+                                           status == NK_RUNTIME_PACKAGE_OK, 0);
+}
+
+/* Settings > Build games when added (#4009): a game just added joins the build queue once its
+   package check says it has no build, seen on its page or not. */
+static void test_queue_case_built_when_added(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 3);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    GameRecord disc[3];
+    for (int i = 0; i < 3; ++i) disc[i] = app->games[queue_case_game(app, i)];
+    app->library.count = 0;
+    assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+    player_app_sync_library(app);
+    assert(app->game_count == 0);
+
+    /* Off: the game waits for BUILD GAME or Add to queue. */
+    app->settings.build_when_added = false;
+    assert(player_app_add_game(app, &disc[0]));
+    queue_case_checked(app, 0, NK_RUNTIME_PACKAGE_MISSING);
+    player_app_rebuild_queue_step(app);
+    assert(!queue->active && queue->count == 0 && !player_app_added_game_waits(app, 0));
+
+    /* On: nothing is queued before the check has ended, and the check goes though the setup
+       wizard hides the game. A game the wizard adds a second time is queued once. */
+    app->settings.build_when_added = true;
+    app->active_view = VIEW_SETUP_WIZARD;
+    assert(player_app_add_game(app, &disc[0]) && player_app_add_game(app, &disc[0]));
+    app->selected_game_index = -1;
+    player_app_runtime_package_cache_invalidate(app);
+    player_app_rebuild_queue_step(app);
+    assert(!queue->active && player_app_added_game_waits(app, queue_case_game(app, 0)));
+    {
+        static bool requested[MAX_LIBRARY_GAMES];
+        static bool forced[MAX_LIBRARY_GAMES];
+        player_app_package_status_requests_rebuild(app, true, 0, 0, requested, forced);
+        assert(player_app_package_status_pick(app, true, NULL, 0, requested, forced) ==
+               queue_case_game(app, 0));
+    }
+    player_app_rebuild_queue_step(app);                            /* the check still runs */
+    assert(!queue->active);
+    queue_case_checked(app, 0, NK_RUNTIME_PACKAGE_MISSING);
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && queue->count == 1 && queue->entries[0].kind == PLAYER_QUEUE_BUILD);
+    assert(queue_case_builds(app, 0) && app->active_view == VIEW_SETUP_WIZARD);
+    assert(!player_app_added_game_waits(app, queue_case_game(app, 0)));
+
+    /* The next one waits its turn. One that has a build already is not queued. */
+    assert(player_app_add_game(app, &disc[1]) && player_app_add_game(app, &disc[2]));
+    queue_case_checked(app, 1, NK_RUNTIME_PACKAGE_MISSING);
+    queue_case_checked(app, 2, NK_RUNTIME_PACKAGE_OK);
+    player_app_rebuild_queue_step(app);
+    assert(queue->count == 2 && strcmp(queue->entries[1].disc_id, disc[1].disc_id) == 0);
+    assert(app->added_game_count == 0);
+    assert(player_app_build_queue_remove(app, disc[1].disc_id));
+
+    /* A queue that waits because its build could not start (the build tools were refused) stays
+       paused: only the person's own Add to queue or Resume goes on with it. */
+    queue_case_finish_build(app, true);
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_build_queue_add(app, queue_case_game(app, 2)));
+    queue->paused = true;
+    assert(player_app_add_game(app, &disc[1]));
+    queue_case_checked(app, 1, NK_RUNTIME_PACKAGE_MISSING);
+    player_app_rebuild_queue_step(app);
+    assert(queue->count == 2 && queue->paused && !app->build_session.is_building);
+    assert(player_app_build_queue_remove(app, disc[1].disc_id));
+    assert(player_app_build_queue_add(app, queue_case_game(app, 1)) && !queue->paused);
+    assert(player_app_build_queue_remove(app, disc[1].disc_id) &&
+           player_app_build_queue_remove(app, disc[2].disc_id) && !queue->active);
+
+    /* Its page would not offer BUILD GAME: its disc image went away before the check ended. It is
+       not queued, so no card says that a build failed. */
+    assert(player_app_add_game(app, &disc[1]));
+    assert(nk_remove_utf8(disc[1].iso_path) == 0);
+    queue_case_checked(app, 1, NK_RUNTIME_PACKAGE_MISSING);
+    player_app_rebuild_queue_step(app);
+    assert(!queue->active && app->added_game_count == 0);
+    assert(!player_app_rebuild_entry(app, &disc[1]));
+    write_player_package_preflight_iso(disc[1].iso_path, disc[1].disc_id, disc[1].title_name, false);
+
+    /* Turned off, or the game left the library, before the check ended. */
+    assert(player_app_add_game(app, &disc[1]));
+    app->settings.build_when_added = false;
+    queue_case_checked(app, 1, NK_RUNTIME_PACKAGE_MISSING);
+    player_app_rebuild_queue_step(app);
+    assert(!queue->active && app->added_game_count == 0);
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] a game just added joins the build queue by itself PASS");
+}
+
 /* The whole queue waited while its next game was played. It goes on with the one behind it,
    comes back when the game ends, and starts and writes nothing while only that game is left. */
 static void test_queue_case_next_game_is_played(const char *root) {
@@ -17273,6 +17367,7 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_download_fails_behind_card(root, false, false, true);
     test_background_cards_newest_per_game(root);
     test_queue_case_paused_line(root);
+    test_queue_case_built_when_added(root);
     for (int scenario = MOVED_UNHASHED; scenario <= MOVED_OTHER_IMAGE; ++scenario)
         test_queue_case_moved_disc(root, (QueueMoveCase)scenario);
     restore_environment_value("PATH", old_path, had_path);
@@ -46191,6 +46286,7 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"launcher_music_volume", "30"}, {"save_backup_keep", "2"}, {"launcher_game_music", "false"},
     {"launcher_theme", "\"walk-theme\""}, {"theme_unlocks", "[\"walk-theme\"]"},
     {"library_sort", "\"name\""}, {"share_system_libraries", "false"}, {"build_speed", "\"fastest\""},
+    {"build_when_added", "false"},
     {"check_updates_at_start", "true"}, {"update_question_asked", "true"}, {"discord_presence", "true"},
     {"achievements_enabled", "true"}, {"download_cover_art", "true"}, {"cheats", "true"},
     {"rebuild_prompt_version", "\"0.1.0\""}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},
@@ -61191,6 +61287,8 @@ static int run_player_state_test(int argc, char **argv) {
         /* #1306: shared system libraries are on by default and persist when turned off. */
         assert(s_app->settings.share_system_libraries == true);
         player_app_toggle_share_system_libraries(s_app);
+        assert(s_app->settings.build_when_added == true);          /* on by default (#4009) */
+        player_app_toggle_build_when_added(s_app);
         /* Settings > Build speed: Balanced by default; the button steps to Fastest. */
         assert(s_app->settings.build_speed == PACKAGE_BUILD_SPEED_BALANCED);
         player_app_cycle_build_speed(s_app);
@@ -61227,6 +61325,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(s_app2->settings.interface_size_pct == 150);
         assert(s_app2->settings.text_size_pct == 150);
         assert(s_app2->settings.share_system_libraries == false);
+        assert(s_app2->settings.build_when_added == false);
         assert(s_app2->settings.build_speed == PACKAGE_BUILD_SPEED_FASTEST);
         assert(s_app2->settings.master_volume == 55);
         assert(s_app2->settings.launcher_music == true);
@@ -62039,6 +62138,7 @@ static int run_player_state_test(int argc, char **argv) {
             /* The booleans that are on in a fresh file, none of which connects anywhere. */
             static const char *const on_by_default[] = {
                 "vsync", "share_system_libraries", "launcher_game_music",
+                "build_when_added",       /* joins the local build queue; a tools download still asks */
                 "authentic_draws_at_1x",   /* what the file is, not a switch (#6091) */
                 "multiplayer_cross_play", /* who may join, once Online play or Local play is on */
             };

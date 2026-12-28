@@ -1299,6 +1299,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     model.host = player_ui_host();
     model.form = nk_platform_device_form();
     model.build_unavailable = !title_page_can_build_here(model.host);
+    model.builds_when_added = !model.build_unavailable && app->settings.build_when_added;
     model.step = (int)app->wizard.step;
     model.logical_width = scale.logical_w;
     model.logical_height = scale.logical_h;
@@ -1407,6 +1408,7 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
     memset(&model, 0, sizeof(model));
     const NkHostKind host = player_ui_host();
     model.build_unavailable = !title_page_can_build_here(host);
+    model.builds_when_added = !model.build_unavailable && app->settings.build_when_added;
     switch (app->active_view) {
         case VIEW_INSPECTING: model.kind = PLAYER_UI_DISC_CHECKING; break;
         case VIEW_SUPPORTED_TITLE: model.kind = PLAYER_UI_DISC_SUPPORTED; break;
@@ -2452,6 +2454,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.build_stopping = player_app_build_stopping_text(app);
     model.reset_waiting = player_app_factory_reset_asked(app);
     model.share_system_libraries = app->settings.share_system_libraries;
+    model.build_when_added = app->settings.build_when_added;
     /* A warning about the settings file or the launcher window shows on every Settings page
        (#4763), and so do settings that could not be saved (#5585). What Clear, Remove or
        Refresh just did comes first, on the page that has those buttons, and goes when the

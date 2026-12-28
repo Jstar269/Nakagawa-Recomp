@@ -315,8 +315,9 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             note = NK_UI_STR(WIZARD_DISC_BLOCKED_NOTE);
             note_tone = theme->error;
         } else if (model->recorded) {
-            note = can_build ? NK_UI_STR(WIZARD_DISC_RECORDED_NOTE)
-                             : NK_UI_STR(DISC_SUPPORTED_DETAILS_DEVICE);
+            note = can_build && !model->builds_when_added
+                       ? NK_UI_STR(WIZARD_DISC_RECORDED_NOTE)
+                       : NK_UI_STR(DISC_SUPPORTED_DETAILS_DEVICE);
         } else if (model->experimental) {
             note = NK_UI_STR(WIZARD_DISC_EXPERIMENTAL_NOTE);
             note_tone = theme->warning;
@@ -572,8 +573,9 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         };
         if (!model->runtime_ready) buttons[0].label = NK_UI_STR(WIZARD_SAVE_TO_LIBRARY);
         wizard_text(ui, 0u, model->runtime_ready ? NK_UI_STR(WIZARD_READY_TO_PLAY)
-                            : can_build ? NK_UI_STR(WIZARD_FILES_STAGED_TITLE)
-                                        : NK_UI_STR(WIZARD_DISC_BADGE_STAGED),
+                            : can_build && !model->builds_when_added
+                                ? NK_UI_STR(WIZARD_FILES_STAGED_TITLE)
+                                : NK_UI_STR(WIZARD_DISC_BADGE_STAGED),
                     NK_UI_TYPE_TITLE_XL, theme->paper);
         if (scr_wizard_box_begin(ui, model->runtime_ready ? theme->ready : theme->warning)) {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
@@ -599,6 +601,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             wizard_text(ui, 3u,
                         model->runtime_ready
                             ? NK_UI_STR(WIZARD_READY_NOTE)
+                            : model->builds_when_added ? NK_UI_STR(WIZARD_FILES_STAGED_NOTE_QUEUED)
                             : can_build ? NK_UI_STR(WIZARD_FILES_STAGED_NOTE)
                                         : NK_UI_STR(SHARED_PACKAGE_TO_PHONE),
                         NK_UI_TYPE_BODY_S, theme->muted);

@@ -5178,10 +5178,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             const WizardRow rows[] = {
                 {NK_UI_STR(SETTINGS_SHARE_LIBRARIES), settings_on_off(model->share_system_libraries),
                  NK_UI_STR(SETTINGS_BUILD_CACHE_SHARE_LIBRARIES_EXPLANATION)},
+                {NK_UI_STR(SETTINGS_BUILD_WHEN_ADDED), settings_on_off(model->build_when_added),
+                 NK_UI_STR(SETTINGS_BUILD_WHEN_ADDED_EXPLANATION)},
                 {NK_UI_STR(SETTINGS_BUILD_SPEED), safe_text(model->build_speed, NK_UI_STR(SETTINGS_BALANCED)),
                  safe_text(model->build_speed_sentence, "")}
             };
-            /* The two buttons line up on one column at every text size. */
+            /* The buttons line up on one column at every text size. */
             WizardColumn column = scr_wizard_column(ui, rows, sizeof(rows) / sizeof(rows[0]),
                                                     inner - 32.0f, false);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES, SET_ID_TEXT + 0xC0u,
@@ -5189,13 +5191,18 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                               model->share_system_libraries, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES);
             }
+            if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED, SET_ID_TEXT + 0xD8u,
+                              rows[1].name, rows[1].sentence,
+                              model->build_when_added, inner - 32.0f, &column)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_BUILD_WHEN_ADDED);
+            }
             /* How much of the PC a game build takes: Background keeps a game smooth. Up and
                Down then walk the three buttons at the right edge in reading order, down to
                Back and up again (#4764). */
             WizardColumn speed_column = column;
             speed_column.down = PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES;
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_BUILD_SPEED, SET_ID_TEXT + 0xC4u,
-                                 rows[1].name, rows[1].value, rows[1].sentence, false,
+                                 rows[2].name, rows[2].value, rows[2].sentence, false,
                                  inner - 32.0f, &speed_column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED);
             }

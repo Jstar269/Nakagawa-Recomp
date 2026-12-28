@@ -1159,7 +1159,7 @@ one that is not its control's in the catalog, and for a row the line pushes out 
 
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
-REMOVE BUILD TOOLS); the online options, the notices, build tools and cache and the removal check are dialog cards.
+REMOVE BUILD TOOLS; #4009: the build games when added switch, on by default); the online options, the notices, build tools and cache and the removal check are dialog cards.
 REMOVE IMPORTED FONTS (#5592), a `DANGER` button on PSP fonts and on the setup wizard's fonts step, opens one shared
 question: what goes, that it can be imported again, and CANCEL (focused) beside REMOVE FONTS. Back is CANCEL. An answer
 returns to the same page or step. The button is disabled while no font is imported.

@@ -776,6 +776,10 @@ typedef struct {
        reuse them for other games with the same library (#1306). On by default; the
        copies never leave this PC. */
     bool share_system_libraries;
+    /* Settings > Build games when added (#4009): a game just added joins the build queue by
+       itself. On by default. "build_when_added" in settings.json, an addition to schema version 2
+       that an older player ignores. */
+    bool build_when_added;
     /* Settings > Build speed: how much of the PC a package build takes (Background,
        Balanced, Fastest). "build_speed" in settings.json, an addition to schema version 2
        as text_size is; a value this build does not know keeps Balanced. */
@@ -2397,6 +2401,10 @@ struct PlayerApp {
     /* Games built by an older Nakagawa, and the Rebuild all queue. */
     PlayerOutdatedState outdated;
     PlayerRebuildQueue rebuild_queue;
+    /* Games just added, in the order their setup ended, until their package check says whether
+       they need a build (Settings > Build games when added, #4009). */
+    PlayerGameIdentity added_games[MAX_LIBRARY_GAMES];
+    int added_game_count;
 
     /* The added images waiting for their disc check, and the one running. */
     PlayerDiscCheckState disc_check;
@@ -4184,6 +4192,9 @@ void player_app_enhanced_page_set_mode(PlayerApp *app, int choice_index);
  * library's. On a title's page whose game is gone, it closes the page instead. */
 void player_app_enhanced_page_cycle_part(PlayerApp *app, int part);
 void player_app_toggle_share_system_libraries(PlayerApp *app);
+/* Settings > Build games when added; saved at once. Off, a game waits for BUILD GAME or Add to
+   queue. A game already in the queue stays there. */
+void player_app_toggle_build_when_added(PlayerApp *app);
 /* Settings > Build speed: Background, Balanced, Fastest, then round; saved at once. The
    next build uses it; a running one keeps the speed it started with. */
 void player_app_cycle_build_speed(PlayerApp *app);
@@ -5217,6 +5228,9 @@ bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id);
    False when it is already waiting or building, or its disc ID is not one the
    queue file can hold. */
 bool player_app_build_queue_add(PlayerApp *app, int game_index);
+/* This game was just added and joins the build queue once its package check has ended, so that
+   check goes even while the game is off screen (#4009). */
+bool player_app_added_game_waits(const PlayerApp *app, int game_index);
 /* Remove from queue: a game that waits leaves the queue (the one building
    stays; Cancel build stops it). The queue ends once nothing waits. */
 bool player_app_build_queue_remove(PlayerApp *app, const char *disc_id);
@@ -5363,7 +5377,8 @@ void player_app_package_status_queue_game(PlayerApp *app, int game_index, bool f
                                           uint64_t now_ms, bool requested[MAX_LIBRARY_GAMES],
                                           bool force_requested[MAX_LIBRARY_GAMES]);
 /* The next queued title to check, or -1: the selected one, then those of `shown` (the titles the
-   launcher draws, when shown_only), then any forced one. A title off screen waits until it is
+   launcher draws, when shown_only), then any forced one or one just added that is to be built
+   (player_app_added_game_waits). Any other title off screen waits until it is
    shown: a full check hashes the disc's executable and modules, and checking every title of a
    large library at every start read every disc. With shown_only false any queued title goes, in
    library order. */

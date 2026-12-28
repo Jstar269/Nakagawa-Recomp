@@ -642,7 +642,12 @@ What the player does (it suggests a rebuild and never forces one):
   card and the queue moves on.
 * The same queue takes first builds: a game with no package offers Add to
   queue beside BUILD GAME on its page, and Remove from queue while it
-  waits. The library line's Queue opens the queue: the game building first,
+  waits. A game just added joins the queue by itself, once its setup has ended and its package
+  check has found no package (Settings > Build tools and cache > **Build games when added**, on by
+  default, #4009; `build_when_added` in `settings.json`). It is not queued when its own files stop the
+  build, which its page explains. The build tools download still asks first, and a
+  queue that paused because it was refused, or that the user paused, stays paused.
+  The library line's Queue opens the queue: the game building first,
   then the ones that wait, each with Up, Down and Remove, and one Pause button
   that becomes Resume while the queue is paused. Pause lets the build that
   runs finish (a build cannot be suspended halfway; Cancel build stops one),

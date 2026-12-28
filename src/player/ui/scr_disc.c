@@ -117,8 +117,9 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             if (model->import_line == NULL) lead = NK_UI_STR(DISC_CHECKING_DETAILS);
             break;
         case PLAYER_UI_DISC_SUPPORTED:
-            lead = model->build_unavailable ? NK_UI_STR(DISC_SUPPORTED_DETAILS_DEVICE)
-                                            : NK_UI_STR(DISC_SUPPORTED_DETAILS);
+            /* Nothing to do after it is added: it builds by itself, or no game is built here. */
+            lead = model->build_unavailable || model->builds_when_added
+                       ? NK_UI_STR(DISC_SUPPORTED_DETAILS_DEVICE) : NK_UI_STR(DISC_SUPPORTED_DETAILS);
             break;
         case PLAYER_UI_DISC_UNTESTED:
             marker = "?";

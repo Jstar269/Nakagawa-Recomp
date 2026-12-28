@@ -1128,6 +1128,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.update_check_available = g_online_play_list_downloadable;
     }
     settings.share_system_libraries = true;
+    settings.build_when_added = true;
     settings.build_speed = "Background";
     settings.build_speed_sentence = "Up to two parts at a time at low priority, so a game you play "
                                     "meanwhile stays smooth. Builds take longer.";
@@ -4240,7 +4241,7 @@ static bool flow_row_sentence_is_beside_button(FlowCase which, NkUiId button_id,
     int saved_text_size_pct = g_flow_text_size_pct;
     NkUi *ui = NULL;
     const NkUiDrawList *draw;
-    const NkUiDrawCmd *button = NULL;
+    NkUiRect button;
     const NkUiDrawCmd *sentence = NULL;
     size_t prefix_length = strlen(sentence_prefix);
     bool beside = false;
@@ -4248,11 +4249,6 @@ static bool flow_row_sentence_is_beside_button(FlowCase which, NkUiId button_id,
     draw = flow_case_layout(which, 1280, 800, &ui);
     for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
         const NkUiDrawCmd *cmd = &draw->cmd[i];
-        /* A button that is on is filled; one that is off has only its border. */
-        if (cmd->element_id == button_id &&
-            (cmd->kind == NK_UI_DRAW_RECTANGLE || cmd->kind == NK_UI_DRAW_BORDER)) {
-            button = cmd;
-        }
         if (cmd->kind == NK_UI_DRAW_TEXT && cmd->custom != NULL) {
             const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
             for (size_t at = 0u; run->text != NULL && at + prefix_length <= run->length; ++at) {
@@ -4263,7 +4259,10 @@ static bool flow_row_sentence_is_beside_button(FlowCase which, NkUiId button_id,
             }
         }
     }
-    if (button != NULL && sentence != NULL) beside = sentence->bounds[0] >= button->bounds[2];
+    /* At this size a layout unit is one pixel. */
+    if (sentence != NULL && nk_ui_element_rect(ui, button_id, &button)) {
+        beside = (float)sentence->bounds[0] >= button.x + button.w;
+    }
     if (ui != NULL) nk_ui_destroy(ui);
     g_flow_text_size_pct = saved_text_size_pct;
     return beside;
@@ -6431,6 +6430,8 @@ static void test_settings_pages(void) {
          "Build tools and cache opens its page"},
         {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES,
          PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES, "the share switch toggles library sharing"},
+        {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED,
+         PLAYER_UI_SETTINGS_TOGGLE_BUILD_WHEN_ADDED, "Build games when added has its own switch"},
         {FLOW_SETTINGS_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
          PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED,
          "the build speed button steps Background, Balanced, Fastest"},
@@ -8637,6 +8638,10 @@ static void test_settings_pages(void) {
                                              PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES,
                                              "Builds keep each compiled library"),
           "Settings > Build cache keeps the Share libraries sentence beside its button at design size");
+    CHECK(flow_row_sentence_is_beside_button(FLOW_SETTINGS_BUILD_CACHE,
+                                             PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED,
+                                             "A game you add goes into the build queue"),
+          "Settings > Build cache keeps the Build games when added sentence beside its button");
     CHECK(flow_case_fits(FLOW_SETTINGS, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"CHECK FOR UPDATES\"") != NULL,
           "Settings has CHECK FOR UPDATES at 960 x 540");
@@ -9298,9 +9303,10 @@ static NkUiId flow_focus_after_moves(FlowCase which, NkUiId from, const NkUiNavD
    position alone Down went from Build speed straight to Back. At 100% and 150% text. */
 static void test_build_cache_up_down_reach_every_control(void) {
     static const NkUiId order[] = {
-        PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES, PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
-        PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
-        PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART, PLAYER_UI_ID_SETTINGS_BACK
+        PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES, PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED,
+        PLAYER_UI_ID_SETTINGS_BUILD_SPEED, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
+        PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
+        PLAYER_UI_ID_SETTINGS_BACK
     };
     static const NkUiNavDir down[] = {NK_UI_DIR_DOWN};
     static const NkUiNavDir up[] = {NK_UI_DIR_UP};
@@ -9319,8 +9325,8 @@ static void test_build_cache_up_down_reach_every_control(void) {
                         (unsigned)order[i + 1u], (unsigned)above);
             }
             CHECK(below == order[i + 1u] && above == order[i],
-                  "Build tools and cache: Up and Down do not walk Share libraries, Build speed, "
-                  "Clear shared library cache, Remove build tools, Refresh cover art and Back "
+                  "Build tools and cache: Up and Down do not walk Share libraries, Build games when "
+                  "added, Build speed, Clear shared library cache, Remove build tools, Refresh cover art and Back "
                   "in order");
         }
     }
@@ -18680,7 +18686,7 @@ static void test_settings_switch_slides(int w, int h, int pct) {
    switch, the developer log and Settings > Enhanced (the library's rows on every tab), each
    switch, and the card it sits in, keeps the top and bottom that origin/main gave the button
    or row there, at four window and text sizes. The numbers are origin/main's own (b903b0e6f):
-   except Build tools and cache, measured on 51a6af322 after #4594 added the size rows, the
+   except Build tools and cache, measured after Build games when added got its row (#4009), the
    Cheats and Achievements rows, measured after #5548 made the Cheats sentence shorter, and
    Settings > Online, whose rows moved down one row when Go offline came first (#4959).
    The probes used this file's flow cases and this selftest's flags (-O2: at -O0 one
@@ -18723,8 +18729,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_UPDATES, -1, 1280, 720, 100, 0x004522u, 304, 437, 524, 481},
     {FLOW_SETTINGS_UPDATES, -1, 1280, 720, 100, 0x60000021u, 260, 149, 1020, 579},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x00451Bu, 204, 278, 435, 322},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x60000021u, 160, 112, 1120, 617},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x00451Bu, 204, 253, 435, 297},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x60000021u, 160, 87, 1120, 642},
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004461u, 308, 288, 428, 332},
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004470u, 871, 458, 958, 492},
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004471u, 879, 496, 958, 530},
@@ -18776,8 +18782,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 100, 0x004522u, 228, 328, 393, 361},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 100, 0x60000021u, 195, 112, 765, 434},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x00451Bu, 153, 208, 332, 241},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x60000021u, 120, 84, 840, 462},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x00451Bu, 153, 189, 332, 222},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x60000021u, 120, 65, 840, 481},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004461u, 231, 216, 324, 249},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004470u, 661, 344, 718, 369},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004471u, 666, 372, 719, 398},
@@ -18882,8 +18888,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x004522u, 152, 304, 296, 326},
     {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x60000021u, 130, 69, 510, 415},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x00451Bu, 102, 167, 272, 189},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x60000021u, 80, 46, 560, 438},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x00451Bu, 102, 161, 272, 183},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x60000021u, 80, 40, 560, 444},
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004461u, 154, 193, 238, 215},
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004470u, 427, 305, 479, 322},
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004471u, 432, 324, 479, 341},
@@ -27016,6 +27022,22 @@ static void test_package_actions_by_host(NkUi *ui) {
         CHECK(dump_says(dump, !can_build ? "\"Files copied\"" : NK_UI_EN_WIZARD_FILES_STAGED_TITLE) &&
                   dump_says(dump, !can_build ? advice : NK_UI_EN_WIZARD_FILES_STAGED_NOTE),
               "the last setup step gives a usable next step");
+        if (can_build) {
+            /* #4009: with Build games when added on, nothing is left to do after the game is added. */
+            wizard.builds_when_added = true;
+            (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+            CHECK(dump_says(dump, "\"Files copied\"") &&
+                      dump_says(dump, NK_UI_EN_WIZARD_FILES_STAGED_NOTE_QUEUED) &&
+                      !dump_says(dump, "BUILD GAME"),
+                  "the last setup step says that the game builds by itself");
+            wizard.step = 3;
+            (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+            CHECK(dump_says(dump, NK_UI_EN_DISC_SUPPORTED_DETAILS_DEVICE) &&
+                      !dump_says(dump, "then build it"),
+                  "Verify does not ask for a build that starts by itself");
+            wizard.step = 5;
+            wizard.builds_when_added = false;
+        }
         if (!can_build) check_phone_setup_text(dump);
 
         nk_ui_begin(ui, 0.0);
