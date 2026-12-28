@@ -2259,9 +2259,11 @@ def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[s
 
 #: An import statement at the start of a line, for text that is not valid Python on its own:
 #: ``import a.b as c, d`` or ``from .a import b, c`` (a parenthesised name list may span lines).
-_IMPORT_LIST = re.compile(r"import\b(?:[ \t]|\\\n)*(\((?:[^()#]|#[^\n]*\n)*\)|(?:[^\n#;\\]|\\\n)+)")
-_IMPORT_SOURCE = re.compile(r"from(?:(?:[ \t]|\\\n)+|(?=\.))(\.*[\w.]*)(?:[ \t]|\\\n)*\Z")
-_IMPORTED_NAME = re.compile(r"\s*([\w.]+|\*)")
+#: Python's names have letters that ``\w`` leaves out, so any character past ASCII counts as one.
+_IMPORT_LIST = re.compile(
+    r"import\b(?:[ \t\f]|\\\n)*((?:\((?:[^()#]|#[^\n]*\n)*\)|\([^)]*\))?(?:\\\n|[^\n#;])*)")
+_IMPORT_SOURCE = re.compile(r"from(?:(?:[ \t\f]|\\\n)+|(?=\.))(\.*[\w.\x80-\U0010ffff]*)(?:[ \t\f]|\\\n)*\Z")
+_IMPORTED_NAME = re.compile(r"\s*([\w.\x80-\U0010ffff]+|\*)")
 #: The start of a line that opens a comment: a ``#`` outside its quotes.
 _COMMENTED = re.compile(r"(?:[^'\"#\\]|\\.|'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")*#")
 
@@ -2270,7 +2272,8 @@ def _imported_names(text: str) -> list[tuple[str, list[str]]]:
     """``(module, names)`` for each import in *text*: ``("", ["a.b", "d"])`` for ``import a.b as c, d``
     and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Every ``import`` outside a comment
     counts, one in a string too, because a test can hand code to another Python: this quick search
-    finds too much rather than too little, and ``_real_imports`` tells the statements apart.  So a line
+    finds too much rather than too little (a word of a comment inside a list, too), and
+    ``_real_imports`` tells the statements apart.  So a line
     that may start inside a string is no comment, and a ``from`` on an earlier line, which can be a
     comment itself, gives the import with and without it."""
     found: list[tuple[str, list[str]]] = []
@@ -2283,7 +2286,7 @@ def _imported_names(text: str) -> list[tuple[str, list[str]]]:
             text.count(quotes, line, at) for quotes in ('"""', "'''"))
         listing = None if in_comment else _IMPORT_LIST.match(text, at)
         if listing is not None:
-            names = [name[1] for item in re.sub(r"#[^\n]*|\\\n", " ", listing[1]).strip(" \t()").split(",")
+            names = [name[1] for item in re.split(r"[,;#\n]", re.sub(r"[()\\]", " ", listing[1]))
                      if (name := _IMPORTED_NAME.match(item)) is not None]
             source = _IMPORT_SOURCE.search(text, start, at)
             if names:

@@ -742,10 +742,22 @@ class TestImportedHelperSelection(unittest.TestCase):
                         'class Variant(test_shared.TestShared):\n    pass\n'):
             with self.subTest(written=written):
                 wanted = ["other", "test_shared"] if "other" in written else ["test_shared"]
-                self.assertIn(("tools", wanted), contrib_check._imported_names(written))
+                quick = {name for source, names in contrib_check._imported_names(written)
+                         if source == "tools" for name in names}
+                self.assertLessEqual(set(wanted), quick)
                 real = contrib_check._real_imports(written)
                 assert real is not None
                 self.assertEqual([names for module, names in real if module == "tools"], [tuple(wanted)])
+        # Python's names have letters that "\\w" leaves out, and a form feed is a space.
+        for written in ("from tools.maker import \u2118\n", "import \u0928\u093e\u092e, ma\u00b7ker as made\n",
+                        "from ma\u00b7ker import \u0928\u093e\u092e\n", "from tools.maker import \f(answer)\n",
+                        "from\ftools.maker\fimport\f(\f# of 6\n  answer\f)\n"):
+            with self.subTest(written=written):
+                quick_pairs = {(source, name) for source, names in contrib_check._imported_names(written)
+                               for name in names}
+                for source, listed in contrib_check._real_imports(written) or ():
+                    self.assertLessEqual({(source, name) for name in listed}, quick_pairs)
+                self.assertTrue(contrib_check._real_imports(written))
         # Code that a test hands to another Python counts too.
         for written in ("CODE = \"import sys; sys.path.insert(0, 'tools'); import maker; print(maker.answer)\"\n",
                         'CODE = """\nimport sys\nimport maker\n"""\n',
