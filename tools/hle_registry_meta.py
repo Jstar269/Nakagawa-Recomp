@@ -5202,7 +5202,7 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_KernelPrintf": "the return value, and the result for an unreadable format, need a PSP measurement",
     "h_LoadExec": "the refusals and what the next program receives need a PSP measurement",
     "h_LoadModuleByID": "no recorded cell and no test enters it through its NID; a load by descriptor needs both",
-    "h_ModuleStreamWrite": "#5787 corrects its name and return value",
+    "h_ModuleLogPrint": "one game's own log call, not a PSP function; #5787 checked it against that game, and its status as a stand-in for one title is still to be decided",
     "h_MpegAvcDecode": "its picture and wait come from the host decoder and PPSSPP; the call must be compared with mpeg/basic.expected and avcdetail.expected on a movie the project owns",
     "h_MpegAvcDecodeFlush": "only its 0 is recorded; what the decoder drops needs a PSP measurement",
     "h_MpegFinish": "no recording prints its result; one with a live context needs a PSP measurement",
@@ -5491,7 +5491,7 @@ SUBSYSTEM_BY_PREFIX = {
     "sceKernelUSec2SysClock": "kernel_time",
     # --- kernel: stdio, debug output, GPIO, libc memory/string helpers ---
     "memset": "kernel_utils",
-    "newlibModuleStreamWrite": "kernel_utils",
+    "moduleLogPrint": "kernel_utils",
     "printf": "kernel_utils",
     "snprintf": "kernel_utils",
     "sceKernelGetGPI": "kernel_utils",
