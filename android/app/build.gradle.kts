@@ -386,6 +386,11 @@ require(File(vfpuTables, "PROVENANCE.json").isFile) {
     "$vfpuTables holds no PROVENANCE.json; the app bundles the runtime's VFPU tables from there"
 }
 
+// The launcher's fonts, music and disc list, which a release package's source/ leaves to its bin/ (#5987).
+require(File(repoRoot, "assets/music/launcher/ChillLofi.ogg").isFile) {
+    "$repoRoot holds no launcher music and fonts; build the app from a Git checkout, not from a release package"
+}
+
 // The project's replacement PSP fonts (#4012), which a game draws its text with when the user has
 // not imported their PSP's own: the 18 PGFs `make project-fonts` generates from the pinned sources
 // (mk/housekeeping.mk), each with its licence text (<name>-OFL.txt) and manifest (<name>.json), as

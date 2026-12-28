@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hle_sources  # noqa: E402
 import package_notices  # noqa: E402
+import stage_install  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 
 
@@ -273,7 +274,7 @@ class TestProjectFontPackageContents(unittest.TestCase):
     def _variable(makefile: str, name: str) -> str:
         match = re.search(rf"^{name} := (.+)$", makefile, re.MULTILINE)
         assert match is not None, name
-        return match.group(1).strip()
+        return match.group(1).strip().replace("$(UI_FONTS)", "assets/fonts/ui")  # what it is in a checkout
 
     def _slot_sources(self) -> dict[str, list[str]]:
         """Each generated PGF and the source font files the Makefile converts into it, fallback first-class."""
@@ -851,6 +852,37 @@ class TestPosixAssetCopyStep(unittest.TestCase):
         result = self._make("$(ASSET_COPY_STEP)")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("nkkr.pgf", result.stderr)
+
+
+class PackagedFontSourceTests(unittest.TestCase):
+    """A release package holds the player's font files once, in bin/ beside its source/ (#5987)."""
+
+    def test_a_game_build_from_the_package_makes_the_checkouts_fonts(self):
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("TOOLCHAIN_MISSING: no Make on PATH")
+        with tempfile.TemporaryDirectory(prefix="nk-packaged-fonts-") as temporary:
+            package = Path(temporary) / "a package"
+            stage_install.export_source(ROOT, package / "source")
+            fonts = Path("assets") / "fonts" / "ui"
+            shutil.copytree(package / "source" / fonts, package / "bin" / fonts)
+            for font in (package / "source" / fonts).rglob("*.ttf"):
+                font.unlink()
+            made: dict[str, dict[str, bytes]] = {}
+            for name, root in (("checkout", ROOT), ("package", package / "source")):
+                build = Path(temporary) / name
+                command = [make, "--no-print-directory", f"PYTHON={Path(sys.executable).as_posix()}", "GAME_NAME=ci",
+                           f"BUILD_ROOT={build.as_posix()}", f"BUILD_DIR={build.as_posix()}/ci"]
+                result = subprocess.run([*command, "project-latin-font"], cwd=root, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                made[name] = {path.name: path.read_bytes() for path in (build / "project-font").iterdir()}
+                # The other fonts find their sources too, the Japanese one among them.
+                dry = subprocess.run([*command, "-n", "project-fonts"], cwd=root, capture_output=True, text=True)
+                self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+                self.assertIn("NotoSansJP-Regular.ttf", dry.stdout)
+                self.assertEqual("../bin/assets/fonts/ui/" in dry.stdout, name == "package")
+        self.assertEqual(sorted(made["package"]), ["nkltn-OFL.txt", "nkltn.json", "nkltn.pgf"])
+        self.assertEqual(made["package"], made["checkout"])
 
 
 class TestHleFontSpecTable(unittest.TestCase):

@@ -1224,23 +1224,28 @@ if(BUILD_PLAYER)
     if(NK_UPDATE_KEY_DEFINITIONS)
         target_compile_definitions(nakagawa_player PRIVATE ${NK_UPDATE_KEY_DEFINITIONS})
     endif()
+    # A release package holds the fonts, the music and the disc list once, in bin/assets beside its source/ (#5987).
+    set(NK_PLAYER_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/assets")
+    if(NOT EXISTS "${NK_PLAYER_ASSETS}/music/launcher/ChillLofi.ogg")
+        set(NK_PLAYER_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/../bin/assets")
+    endif()
     add_custom_command(TARGET nakagawa_player POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/ui"
+            "${NK_PLAYER_ASSETS}/fonts/ui"
             "$<TARGET_FILE_DIR:nakagawa_player>/assets/fonts/ui"
         COMMENT "Staging the bundled UI font assets beside nakagawa_player"
         VERBATIM
     )
     add_custom_command(TARGET nakagawa_player POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/music/launcher/ChillLofi.ogg"
+            "${NK_PLAYER_ASSETS}/music/launcher/ChillLofi.ogg"
             "$<TARGET_FILE_DIR:nakagawa_player>/assets/music/launcher/ChillLofi.ogg"
         COMMENT "Staging the launcher music's track beside nakagawa_player"
         VERBATIM
     )
     add_custom_command(TARGET nakagawa_player POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/redump"
+            "${NK_PLAYER_ASSETS}/redump"
             "$<TARGET_FILE_DIR:nakagawa_player>/assets/redump"
         COMMENT "Staging the bundled Redump PSP list beside nakagawa_player"
         VERBATIM

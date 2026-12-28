@@ -790,6 +790,19 @@ class BundledListTests(unittest.TestCase):
         self.assertIn(pin["fetched_utc"], row)
         self.assertIn("`https://redump.info/datfile/PSP`", row)
 
+    def test_a_release_package_holds_the_list_once_beside_its_player(self) -> None:
+        # Without this the check would say "no list" for a tool run from a package's source/ (#5987).
+        with tempfile.TemporaryDirectory() as temporary:
+            source, player = Path(temporary) / "source", Path(temporary) / "bin"
+            (source / "assets" / "redump").mkdir(parents=True)
+            self.assertEqual(disc_verify.bundled_dat_path(source), source / disc_verify.BUNDLED_DAT_RELATIVE_PATH)
+            packaged = player / disc_verify.BUNDLED_DAT_RELATIVE_PATH
+            packaged.parent.mkdir(parents=True)
+            packaged.write_bytes(b"list")
+            self.assertEqual(disc_verify.bundled_dat_path(source), packaged)
+            (source / disc_verify.BUNDLED_DAT_RELATIVE_PATH).write_bytes(b"list")
+            self.assertEqual(disc_verify.bundled_dat_path(source), source / disc_verify.BUNDLED_DAT_RELATIVE_PATH)
+
     def test_the_bundled_list_loads_with_its_counts_and_a_known_entry_verifies(self) -> None:
         dat = disc_verify.load_dat(disc_verify.bundled_dat_path())
         self.assertEqual((dat.name, dat.version, dat.date),
