@@ -356,6 +356,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-async-pools": 90,              # its watchdog allows 60 s
     "vfpu-prefix-forms": 120,           # 489 records
     "at3-starts": 120,                  # 434 records
+    "at3-refusals": 120,                # 386 records
     "ge-signal-handlers": 120,          # 38 cells of up to half a second
 }
 

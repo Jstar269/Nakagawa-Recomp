@@ -4070,7 +4070,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
-                         | {218, 219, 220, 221, 222, 223, 224, 225, 226, 295}
+                         | {218, 219, 220, 221, 222, 223, 224, 225, 226, 295, 297}
                          | {235}
                          | {250, 251},
                          set(ids))
@@ -4106,7 +4106,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-off"), "220")
         self.assertEqual(routes.get("sas-rest"), "221")
         self.assertEqual((routes.get("at3-calls"), routes.get("audio-chan")), ("222", "223"))
-        self.assertEqual(routes.get("at3-starts"), "295")
+        self.assertEqual((routes.get("at3-starts"), routes.get("at3-refusals")), ("295", "297"))
         self.assertEqual(routes.get("ge-signal-handlers"), "296")
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
         self.assertEqual(routes.get("sas-voice"), "226")
@@ -24856,6 +24856,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-rest", "PSP-SAS-008", "NOT_RUN"),
             ("at3-calls", "PSP-AT3-004", "NOT_RUN"),
             ("at3-starts", "PSP-AT3-005", "NOT_RUN"),
+            ("at3-refusals", "PSP-AT3-006", "NOT_RUN"),
             ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "NOT_RUN"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "NOT_RUN"),
             ("sas-rev", "PSP-SAS-009", "MEASURED"),
@@ -25534,6 +25535,56 @@ class At3StartsProbeTests(unittest.TestCase):
                 # A cell has room for the whole play, its loop included, and one call more.
                 if not name.startswith("k-"):
                     self.assertGreaterEqual(decodes, (samples + (end - start + 1 if end else 0)) // per_frame + 2)
+
+
+class At3RefusalsProbeTests(unittest.TestCase):
+    """CASE=at3-refusals (297, PSP-AT3-006) in probe.c: ATRAC3 tracks that are not quite right."""
+
+    def setUp(self) -> None:
+        probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        self.section = probe[probe.index("#define A3R_RIFF_ONE 1"):probe.index("static void run_at3_refusals(")]
+        table = self.section[self.section.index("k_a3r_plays[] = {"):]
+        table = table[:table.index("\n};")]
+        for name, text in re.findall(r"^#define (A3R_[A-Z]+) (.+)$", self.section, re.M):
+            table = table.replace(f"{name},", f"{text},")
+        table = re.sub(r"A3R_WHOLE\((\d+u), (\d+u)\)", r"{0x1001u, 10u, 0u, 8u, \1, 0u, \2, 0u, 0u}", table)
+        values = {"A3R_NO_SECOND": 0, "A3R_SECOND": 1, "A3R_SECOND_MARKED": 2, "A3R_NO_CHANGE": 9, "A3R_AT_END": 255,
+                  "A3R_RIFF_ONE": 1, "A3C_FRAME / 2u": 152}
+        self.plays = []
+        for name, track, rest in re.findall(r'\{"([a-z0-9-]+)", \{(.+?)\}, (.+?)\},?(?:\n|$)', table.replace(",\n     ", ", ")):
+            words = [values[word] if word in values else int(word.rstrip("u"), 0) for word in rest.split(", ")]
+            self.plays.append((name, [int(word.rstrip("u"), 0) for word in track.split(", ")], words))
+
+    def test_the_registered_cells_are_the_probes(self) -> None:
+        self.assertEqual(tuple((name, words[-1], words[6] != 0) for name, _, words in self.plays),
+                         parse_golden.AT3_REFUSALS_PLAYS)
+        pieces = self.section[self.section.index("k_a3r_pieces[] = {"):]
+        self.assertEqual(tuple(map(int, re.findall(r"\b\d+\b", pieces[pieces.index("{"):pieces.index("}")]))),
+                         parse_golden.AT3_REFUSALS_PIECES)
+        stream = parse_campaign_probe_output(_campaign_stream("at3-refusals"), "at3-refusals")
+        self.assertTrue(stream.complete)
+        self.assertEqual(len(CAMPAIGN_PROBE_CASES["at3-refusals"][0].semantic_cases), 385)
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["at3-refusals"], 120)
+
+    def test_each_track_is_wrong_in_one_place(self) -> None:
+        for name, track, words in self.plays:
+            with self.subTest(cell=name):
+                self.assertEqual(len(words), 10)
+                _codec, frames, silent, fact, offset, offset2, samples, start, end = track
+                buffer, _loops, riff, data, broken, broken_bytes, second, change, after, decodes = words
+                self.assertEqual((silent, fact, offset2), (0, 8, 0))
+                # The sample count fits the frames that the data chunk names, so SetData has no other reason to refuse.
+                self.assertLessEqual(samples + offset + 69, (frames + data // 304) * 1024)
+                self.assertLessEqual((riff != 0) + (data != 0) + (broken >= 0), 1)
+                self.assertEqual(broken_bytes != 0, broken >= 0)
+                self.assertLess(broken, frames)
+                self.assertTrue(buffer in (0, 8) and buffer < frames)
+                self.assertTrue(end < samples + offset - 1 or end == 0)
+                self.assertTrue(second == 0 or (buffer and end))
+                passes = 1 + (max(_loops, change if change != 9 and change > _loops else 0) if end else 0)
+                calls = (samples + (passes - 1) * (end - start + 1)) // 1024 + 2
+                self.assertGreaterEqual(decodes, calls)
+                self.assertTrue(after in (0, 5, 255))
 
 
 @unittest.skipUnless(_HOST_CC, "TOOLCHAIN_MISSING: no host C compiler on PATH")

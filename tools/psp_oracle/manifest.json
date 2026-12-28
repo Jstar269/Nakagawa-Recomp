@@ -9803,6 +9803,51 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-AT3-006",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 297: ATRAC3 tracks with a wrong size, a cut header or a frame without sound units, and the second buffer, on tracks built in RAM. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": [
+        "sceAtracGetAtracID",
+        "sceAtracSetData",
+        "sceAtracSetDataAndGetID",
+        "sceAtracSetHalfwayBuffer",
+        "sceAtracSetHalfwayBufferAndGetID",
+        "sceAtracDecodeData",
+        "sceAtracAddStreamData",
+        "sceAtracGetStreamDataInfo",
+        "sceAtracGetRemainFrame",
+        "sceAtracGetNextSample",
+        "sceAtracGetNextDecodePosition",
+        "sceAtracGetSoundSample",
+        "sceAtracResetPlayPosition",
+        "sceAtracSetLoopNum",
+        "sceAtracGetLoopStatus",
+        "sceAtracIsSecondBufferNeeded",
+        "sceAtracGetSecondBufferInfo",
+        "sceAtracSetSecondBuffer",
+        "sceAtracGetInternalErrorInfo",
+        "sceAtracReleaseAtracID"
+      ],
+      "diagnostic_case_ids": [
+        "at3-refusals"
+      ],
+      "case_ids": [
+        "at3-refusals-*"
+      ],
+      "invariant": "Synthetic ATRAC3 tracks that are wrong in one place each; what every call answers and which samples of a reference play it returns are recorded, and none is asserted as a PSP result.",
+      "issues": [
+        5634,
+        5685,
+        5930
+      ],
+      "risk": "low; synthetic tracks and probe-owned buffers only, every loop bounded; the frames without sound units come last",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-AT3-004",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",

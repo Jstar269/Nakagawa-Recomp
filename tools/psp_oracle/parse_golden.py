@@ -4292,6 +4292,26 @@ _register_campaign_probe(
      **{f"at3-starts-fit-{shape}": 7 for shape in AT3_STARTS_FITS}},
 )
 
+# at3-refusals (297, probe.c): #5930, #5634 and #5685, in run_at3_refusals' order; k_a3r_pieces, then k_a3r_plays'
+# names, decode counts and whether the cell sets a second buffer.
+AT3_REFUSALS_PIECES = (8, 12, 20, 43, 44, 51, 52, 60, 68, 76, 100, 135, 136, 143, 144, 145, 447, 448, 1055, 1056)
+AT3_REFUSALS_PLAYS = (
+    ("r-riff-f1", 12, False), ("r-riff-f3", 12, False), ("r-riff-head", 12, False), ("r-riff-1", 12, False),
+    ("r-riff-more", 12, False), ("r-riff-s", 17, False), ("r-data-f1", 13, False), ("r-data-f1-short", 12, False),
+    ("t-loop", 20, True), ("t-marked", 20, True), ("t-none", 16, False), ("t-lower", 20, True),
+    ("t-raise", 20, True), ("e-loop", 22, False), ("b-none", 9, False), ("b-i0-1024", 9, False),
+    ("b-z0-1024", 9, False), ("b-z0-955", 9, False), ("b-z0-954", 9, False), ("b-z0-500", 9, False),
+    ("b-i0-500", 9, False), ("b-z1-1024", 9, False), ("b-z3-1024", 9, False), ("b-i3-1024", 9, False),
+)
+_register_campaign_probe(
+    "at3-refusals", "PSP-AT3-006",
+    {"at3-refusals-load": 3, "at3-refusals-ref": 7,
+     **{f"at3-refusals-piece-{size}": 8 for size in AT3_REFUSALS_PIECES},
+     "at3-refusals-kept": 16,
+     **{f"at3-refusals-{play}-{part}": (12 if part == "after" else 16) for play, decodes, second in AT3_REFUSALS_PLAYS
+        for part in ("open", *(("second",) if second else ()), *(f"d{n:02d}" for n in range(decodes)), "after")}},
+)
+
 # audio-chan (223, probe.c): #6094, in run_audio_chan's order.
 AUDIO_CHAN_CASES = tuple(f"audio-chan-{cell}" for cell in ("free", "config", "volume", "len", "busy", "time", "end"))
 _register_campaign_probe("audio-chan", "PSP-HLE-AUDIO-CHAN-001", dict.fromkeys(AUDIO_CHAN_CASES, 16))

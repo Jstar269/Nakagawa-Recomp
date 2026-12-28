@@ -178,6 +178,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_AT3_CALLS 222
 /* #5634, #5685: where an ATRAC track starts and loops for each shape of its fact chunk; see run_at3_starts. */
 #define PSP_ORACLE_CASE_AT3_STARTS 295
+/* #5930, #5634: tracks with a wrong size, a cut header or a frame without sound units; see run_at3_refusals. */
+#define PSP_ORACLE_CASE_AT3_REFUSALS 297
 /* #6094: format, volume and length changes of a regular audio channel; see run_audio_chan. */
 #define PSP_ORACLE_CASE_AUDIO_CHAN 223
 /* #3413, #5864: the samples of the SAS effects, whole; see run_sas_rev. */
@@ -455,6 +457,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/at3_calls_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS
 #define PROBE_HOST0_LOG "host0:/at3_starts_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
+#define PROBE_HOST0_LOG "host0:/at3_refusals_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
 #define PROBE_HOST0_LOG "host0:/audio_chan_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV
@@ -15124,7 +15128,8 @@ static void run_sas_rest(int emulated) {
 }
 #endif
 
-#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS || PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS || PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
 #include <psputility_avmodules.h>
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
 /* #6094: the sceAtrac calls Hot Shots Tennis makes, on tracks built in RAM: plain ATRAC3 (format 0x0270, two
@@ -15156,7 +15161,7 @@ static void run_sas_rest(int emulated) {
      for, the error that ends each, and Reinit with one id in use. These cells come last.
    - at3-calls-done (out0: the record count before it). */
 #define A3C_TEST_ID "PSP-AT3-004"
-#else
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS
 /* #5634, #5685: which samples of a track the library returns, first and after a loop or a seek, for each shape of
    the fact chunk: 4 bytes (the sample count alone), 8 (one offset) and 12 (two), and without one. The tracks are
    built in RAM like at3-calls' own; frame n's sound differs from every other's. The reference is one play of 14
@@ -15183,6 +15188,43 @@ static void run_sas_rest(int emulated) {
      many frames, and its answers there, one sample more and at one sample.
    - at3-starts-done (out0: the record count before it). */
 #define A3C_TEST_ID "PSP-AT3-005"
+#define A3S_CASE "at3-starts"
+#else
+/* #5930, #5634, #5685: ATRAC3 tracks that are not quite right, built and looked up as at3-starts does it: a first
+   piece that ends inside the header, a RIFF or data size that is wrong, a frame without sound units, a track that
+   a refused sceAtracSetData meets on its id, a loop count set late, and a streamed track whose loop ends before
+   its last sample, which needs a second buffer. No game data; status SKIP means the library does not answer.
+
+   Records (test_id PSP-AT3-006), the fixed sequence parse_golden registers for at3-refusals:
+   - at3-refusals-load and -ref: as in at3-starts.
+   - at3-refusals-piece-<bytes>: the bytes given of a track of 14 frames with a header of 144 bytes (its data
+     chunk's header begins at 136); the answers of sceAtracSetData, SetDataAndGetID, SetHalfwayBuffer and
+     SetHalfwayBufferAndGetID, the last two with a buffer for the whole track (an id counts as 0); after a
+     SetHalfwayBuffer that worked GetStreamDataInfo's write offset, writable bytes and read offset. The rest of the
+     track stands in the buffer behind the piece, so a library that reads on finds a whole header.
+   - at3-refusals-kept: a track and one decode; SetData on the same id with one sample too many; the seven state
+     words of a decode record; one more decode: its answer, samples, end flag, remaining frames and place.
+   - at3-refusals-<cell>-open and -d<nn>: as in at3-starts; ResetPlayPosition is not called.
+   - at3-refusals-<cell>-second, only for the cells that set one: sceAtracIsSecondBufferNeeded; GetSecondBufferInfo
+     and its two words; a decode without the buffer and its samples; SetSecondBuffer with a byte less than three
+     frames and with three; IsSecondBufferNeeded and GetSecondBufferInfo again; GetStreamDataInfo's three words.
+   - at3-refusals-<cell>-after: sceAtracGetInternalErrorInfo and its word; the late SetLoopNum; for a whole track
+     ResetPlayPosition to sample 4096 and one decode: its answer, samples, end flag and remaining frames; how many
+     sample pairs of a 2048-pair buffer a decode changed behind the ones it returned: in the first call, in the
+     last one that returned samples, and at most; the place of the one decode after ResetPlayPosition.
+     Cells, all but r-riff-s and t- a whole track of 10 frames:
+     r- the RIFF size: one frame and three frames too small, without the data, 1, one frame too large, and one
+        frame too small for a streamed track; the data size: one frame too large, with a sample count that needs
+        the frame and one that does not;
+     t- a buffer of 8 frames, the loop ends in the track's middle: with the second buffer; with frames 1 to 3 in it,
+        so that the place tells what is played from it; no loop to go and no second buffer; SetLoopNum 0 and then
+        1 after five decodes;
+     e- SetLoopNum 1 after the end;
+     b- a frame without sound units (z: all bytes 0, i: only the units' first byte): none, frame 0 with offsets
+        1024, 955, 954 and 500, frame 1, frame 3. These come last.
+   - at3-refusals-done (out0: the record count before it). */
+#define A3C_TEST_ID "PSP-AT3-006"
+#define A3S_CASE "at3-refusals"
 #endif
 #define A3C_FRAME 304u
 #define A3C_PLUS_FRAME 280u
@@ -15224,6 +15266,15 @@ __asm__(
     ".word __executable_start\n\t"
     ".set pop\n\t"
     A3C_STUB(0x0E2A73AB, sceAtracSetData)
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
+    A3C_STUB(0x0FAE370E, sceAtracSetHalfwayBufferAndGetID)
+    A3C_STUB(0x3F6E26B5, sceAtracSetHalfwayBuffer)
+    A3C_STUB(0x7A20E7AF, sceAtracSetDataAndGetID)
+    A3C_STUB(0x83BF7AFD, sceAtracSetSecondBuffer)
+    A3C_STUB(0x83E85EA0, sceAtracGetSecondBufferInfo)
+    A3C_STUB(0xE88F759B, sceAtracGetInternalErrorInfo)
+    A3C_STUB(0xECA32A99, sceAtracIsSecondBufferNeeded)
+#endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
     A3C_STUB(0x132F1ECA, sceAtracReinit)
 #else
@@ -15247,6 +15298,15 @@ int sceAtracReinit(int at3, int at3plus);
 #else
 int sceAtracResetPlayPosition(int id, uint32_t sample, uint32_t first, uint32_t second);
 int sceAtracGetSoundSample(int id, uint32_t *end, uint32_t *loop_start, uint32_t *loop_end);
+#endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
+int sceAtracSetHalfwayBufferAndGetID(void *data, uint32_t bytes, uint32_t buffer_bytes);
+int sceAtracSetHalfwayBuffer(int id, void *data, uint32_t bytes, uint32_t buffer_bytes);
+int sceAtracSetDataAndGetID(void *data, uint32_t bytes);
+int sceAtracSetSecondBuffer(int id, void *data, uint32_t bytes);
+int sceAtracGetSecondBufferInfo(int id, uint32_t *position, uint32_t *bytes);
+int sceAtracGetInternalErrorInfo(int id, uint32_t *error);
+int sceAtracIsSecondBufferNeeded(int id);
 #endif
 int sceAtracGetNextSample(int id, uint32_t *samples);
 int sceAtracGetStreamDataInfo(int id, uint32_t *write, uint32_t *writable, uint32_t *read_offset);
@@ -15752,7 +15812,7 @@ static void a3s_reference(int emulated, int ok) {
     if (ok) {
         const uint32_t bytes = a3c_track(&t, &header);
         sceKernelDcacheWritebackInvalidateAll();
-        probe_step(emulated, "at3-starts", "ref");
+        probe_step(emulated, A3S_CASE, "ref");
         const int id = sceAtracGetAtracID(0x1001u);
         w[0] = id >= 0 ? (uint32_t)sceAtracSetData(id, s_a3c_track, bytes) : (uint32_t)id;
         while (w[0] == 0u && w[4] == 0u && w[5] == 0u && w[1] < A3S_REF_FRAMES + 4u) {
@@ -15769,7 +15829,7 @@ static void a3s_reference(int emulated, int ok) {
         w[6] = a3s_hash(s_a3s_ref, s_a3s_pairs);
         if (id >= 0) (void)sceAtracReleaseAtracID(id);
     }
-    a3c_record(emulated, "at3-starts-ref", ok, w, 7u);
+    a3c_record(emulated, A3S_CASE "-ref", ok, w, 7u);
 }
 
 /* The state words of both records: remaining frames are the caller's; from w[0] on the next samples, the next decode
@@ -15811,6 +15871,7 @@ static void a3s_decode(int id, uint32_t *w) {
     w[15] = a3s_hash(s_a3c_pcm, pairs);
 }
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS
 typedef struct {
     const char *name;
     A3cTrack track;
@@ -15980,6 +16041,262 @@ static void run_at3_starts(int emulated) {
     probe_step(emulated, "at3-starts", "park");
     probe_teardown(emulated);
 }
+#else
+#define A3R_RIFF_ONE 1        /* A3rPlay.riff: the RIFF size is 1 */
+#define A3R_NO_CHANGE 9
+#define A3R_AT_END 0xffu
+#define A3R_SECOND_BYTES (3u * A3C_FRAME)
+static unsigned char s_a3r_second[A3R_SECOND_BYTES] __attribute__((aligned(64)));
+
+enum { A3R_NO_SECOND, A3R_SECOND, A3R_SECOND_MARKED };
+typedef struct {
+    const char *name;
+    A3cTrack track;
+    uint32_t buffer;      /* frames given to SetData; 0: the whole track */
+    int loops;            /* SetLoopNum's argument; not called without a loop in the file */
+    int riff, data;       /* bytes added to the RIFF size and to the data chunk's size */
+    int broken;           /* the frame without sound units, -1 for none */
+    uint32_t broken_bytes;   /* zeroed at the start of each of its two units */
+    uint32_t second;
+    int change;           /* a second SetLoopNum, A3R_NO_CHANGE for none, after `after` decodes or at the end */
+    uint32_t after;
+    uint32_t decodes;
+} A3rPlay;
+#define A3R_WHOLE(offset, samples) {0x1001u, 10u, 0u, 8u, offset, 0u, samples, 0u, 0u}
+#define A3R_LOOPS {0x1001u, 14u, 0u, 8u, 1024u, 0u, 12000u, 5120u, 9215u}
+#define A3R_GOOD -1, 0u
+#define A3R_ONCE A3R_NO_SECOND, A3R_NO_CHANGE, 0u
+static const A3rPlay k_a3r_plays[] = {
+    {"r-riff-f1", A3R_WHOLE(1400u, 8771u), 0u, 0, -304, 0, A3R_GOOD, A3R_ONCE, 12u},
+    {"r-riff-f3", A3R_WHOLE(1400u, 8771u), 0u, 0, -912, 0, A3R_GOOD, A3R_ONCE, 12u},
+    {"r-riff-head", A3R_WHOLE(1400u, 8771u), 0u, 0, -3040, 0, A3R_GOOD, A3R_ONCE, 12u},
+    {"r-riff-1", A3R_WHOLE(1400u, 8771u), 0u, 0, A3R_RIFF_ONE, 0, A3R_GOOD, A3R_ONCE, 12u},
+    {"r-riff-more", A3R_WHOLE(1400u, 8771u), 0u, 0, 304, 0, A3R_GOOD, A3R_ONCE, 12u},
+    {"r-riff-s", {0x1001u, 14u, 0u, 8u, 1400u, 0u, 12867u, 0u, 0u}, 8u, 0, -304, 0, A3R_GOOD, A3R_ONCE, 17u},
+    {"r-data-f1", A3R_WHOLE(1400u, 9795u), 0u, 0, 0, 304, A3R_GOOD, A3R_ONCE, 13u},
+    {"r-data-f1-short", A3R_WHOLE(1400u, 8771u), 0u, 0, 0, 304, A3R_GOOD, A3R_ONCE, 12u},
+    {"t-loop", A3R_LOOPS, 8u, 1, 0, 0, A3R_GOOD, A3R_SECOND, A3R_NO_CHANGE, 0u, 20u},
+    {"t-marked", A3R_LOOPS, 8u, 1, 0, 0, A3R_GOOD, A3R_SECOND_MARKED, A3R_NO_CHANGE, 0u, 20u},
+    {"t-none", A3R_LOOPS, 8u, 0, 0, 0, A3R_GOOD, A3R_ONCE, 16u},
+    {"t-lower", A3R_LOOPS, 8u, 1, 0, 0, A3R_GOOD, A3R_SECOND, 0, 5u, 20u},
+    {"t-raise", A3R_LOOPS, 8u, 0, 0, 0, A3R_GOOD, A3R_SECOND, 1, 5u, 20u},
+    {"e-loop", {0x1001u, 10u, 0u, 8u, 1024u, 0u, 8000u, 3072u, 7167u}, 0u, 0, 0, 0, A3R_GOOD,
+     A3R_NO_SECOND, 1, A3R_AT_END, 22u},
+    {"b-none", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, A3R_GOOD, A3R_ONCE, 9u},
+    {"b-i0-1024", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, 0, 1u, A3R_ONCE, 9u},
+    {"b-z0-1024", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, 0, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-z0-955", A3R_WHOLE(955u, 6000u), 0u, 0, 0, 0, 0, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-z0-954", A3R_WHOLE(954u, 6000u), 0u, 0, 0, 0, 0, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-z0-500", A3R_WHOLE(500u, 6000u), 0u, 0, 0, 0, 0, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-i0-500", A3R_WHOLE(500u, 6000u), 0u, 0, 0, 0, 0, 1u, A3R_ONCE, 9u},
+    {"b-z1-1024", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, 1, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-z3-1024", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, 3, A3C_FRAME / 2u, A3R_ONCE, 9u},
+    {"b-i3-1024", A3R_WHOLE(1024u, 6000u), 0u, 0, 0, 0, 3, 1u, A3R_ONCE, 9u},
+};
+#define A3R_PLAYS (sizeof(k_a3r_plays) / sizeof(k_a3r_plays[0]))
+static const uint16_t k_a3r_pieces[] = {8, 12, 20, 43, 44, 51, 52, 60, 68, 76, 100, 135, 136, 143, 144, 145, 447, 448,
+                                        1055, 1056};
+#define A3R_PIECES (sizeof(k_a3r_pieces) / sizeof(k_a3r_pieces[0]))
+
+/* 0 for an id, which is given back; otherwise the error. */
+static uint32_t a3r_id(int id) {
+    if (id < 0) return (uint32_t)id;
+    (void)sceAtracReleaseAtracID(id);
+    return 0u;
+}
+
+static void a3r_piece(int emulated, int ok, uint32_t size) {
+    static const A3cTrack t = {0x1001u, 14u, 0u, 8u, 1024u, 0u, 12000u, 5120u, 13023u};
+    char case_id[48];
+    uint32_t w[16], header = 0u;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    w[0] = size;
+    (void)snprintf(case_id, sizeof(case_id), "piece-%u", (unsigned int)size);
+    if (ok) {
+        const uint32_t bytes = a3c_track(&t, &header);
+        probe_step(emulated, A3S_CASE, case_id);
+        memcpy(s_a3c_buffer, s_a3c_track, sizeof(s_a3c_buffer));
+        sceKernelDcacheWritebackInvalidateAll();
+        int id = sceAtracGetAtracID(0x1001u);
+        w[1] = (uint32_t)sceAtracSetData(id, s_a3c_buffer, size);
+        (void)a3r_id(id);
+        w[2] = a3r_id(sceAtracSetDataAndGetID(s_a3c_buffer, size));
+        id = sceAtracGetAtracID(0x1001u);
+        w[3] = (uint32_t)sceAtracSetHalfwayBuffer(id, s_a3c_buffer, size, bytes);
+        if (w[3] == 0u) {
+            (void)sceAtracGetStreamDataInfo(id, &w[5], &w[6], &w[7]);
+            w[5] -= (uint32_t)(uintptr_t)s_a3c_buffer;
+        }
+        (void)a3r_id(id);
+        w[4] = a3r_id(sceAtracSetHalfwayBufferAndGetID(s_a3c_buffer, size, bytes));
+    }
+    (void)snprintf(case_id, sizeof(case_id), A3S_CASE "-piece-%u", (unsigned int)size);
+    a3c_record(emulated, case_id, ok, w, 8u);
+}
+
+/* What a refused SetData leaves of the track its id holds. */
+static void a3r_kept(int emulated, int ok) {
+    static const A3cTrack good = A3R_WHOLE(1024u, 6000u), refused = A3R_WHOLE(1024u, 9148u);
+    uint32_t w[16], d[16], header = 0u;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    if (ok) {
+        const uint32_t bytes = a3c_track(&good, &header);
+        probe_step(emulated, A3S_CASE, "kept");
+        memcpy(s_a3c_buffer, s_a3c_track, bytes);
+        sceKernelDcacheWritebackInvalidateAll();
+        const int id = sceAtracGetAtracID(0x1001u);
+        w[0] = (uint32_t)sceAtracSetData(id, s_a3c_buffer, bytes);
+        a3s_decode(id, d);
+        w[1] = d[0];
+        w[2] = d[1];
+        (void)a3c_track(&refused, &header);
+        sceKernelDcacheWritebackInvalidateAll();
+        w[3] = (uint32_t)sceAtracSetData(id, s_a3c_track, bytes);
+        a3s_state(id, &w[4]);
+        a3s_decode(id, d);
+        for (uint32_t i = 0; i < 4u; i++) w[11u + i] = d[i];
+        w[15] = d[11];
+        (void)a3r_id(id);
+    }
+    a3c_record(emulated, A3S_CASE "-kept", ok, w, 16u);
+}
+
+/* The sample pairs behind the first `pairs` that the last decode changed; a3s_decode clears them before. */
+static uint32_t a3r_behind(uint32_t pairs) {
+    uint32_t changed = 0u;
+    for (uint32_t i = pairs <= 2048u ? pairs : 0u; i < 2048u; i++)
+        changed += s_a3c_pcm[2u * i] != 0 || s_a3c_pcm[2u * i + 1u] != 0;
+    return changed;
+}
+
+static void a3r_second(int id, const A3rPlay *c, uint32_t header, uint32_t bytes, uint32_t *w) {
+    uint32_t samples = A3C_UNTOUCHED, end = 0u, remain = 0u;
+    w[0] = (uint32_t)sceAtracIsSecondBufferNeeded(id);
+    w[2] = w[3] = w[10] = w[11] = A3C_UNTOUCHED;
+    w[1] = (uint32_t)sceAtracGetSecondBufferInfo(id, &w[2], &w[3]);
+    w[4] = (uint32_t)sceAtracDecodeData(id, s_a3c_pcm, &samples, &end, &remain);
+    w[5] = samples;
+    const uint32_t from = c->second == A3R_SECOND_MARKED ? header + A3C_FRAME : w[2];
+    memset(s_a3r_second, 0, sizeof(s_a3r_second));
+    if (from < bytes)
+        memcpy(s_a3r_second, s_a3c_track + from, bytes - from < A3R_SECOND_BYTES ? bytes - from : A3R_SECOND_BYTES);
+    sceKernelDcacheWritebackInvalidateAll();
+    w[6] = (uint32_t)sceAtracSetSecondBuffer(id, s_a3r_second, A3R_SECOND_BYTES - 1u);
+    w[7] = (uint32_t)sceAtracSetSecondBuffer(id, s_a3r_second, A3R_SECOND_BYTES);
+    w[8] = (uint32_t)sceAtracIsSecondBufferNeeded(id);
+    w[9] = (uint32_t)sceAtracGetSecondBufferInfo(id, &w[10], &w[11]);
+    (void)sceAtracGetStreamDataInfo(id, &w[12], &w[13], &w[14]);
+    w[12] -= (uint32_t)(uintptr_t)s_a3c_buffer;
+}
+
+static void a3r_play(int emulated, int ok, const A3rPlay *c) {
+    char case_id[48];
+    uint32_t w[16], after[16], d[16], header = 0u, bytes = 0u, late = c->change == A3R_NO_CHANGE;
+    int id = -1, usable = 0, past = 0;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    a3c_fill(after, ok ? A3C_NOT_CALLED : 0u);
+    if (ok) {
+        bytes = a3c_track(&c->track, &header);
+        a3c_put(s_a3c_track + 4, c->riff == A3R_RIFF_ONE ? 1u : bytes - 8u + (uint32_t)c->riff, 4u);
+        a3c_put(s_a3c_track + header - 4u, bytes - header + (uint32_t)c->data, 4u);
+        for (uint32_t unit = 0; c->broken >= 0 && unit < 2u; unit++)
+            memset(s_a3c_track + header + (uint32_t)c->broken * A3C_FRAME + unit * (A3C_FRAME / 2u), 0, c->broken_bytes);
+        const uint32_t given = c->buffer ? header + c->buffer * A3C_FRAME : bytes;
+        memset(s_a3c_buffer, 0, sizeof(s_a3c_buffer));
+        memcpy(s_a3c_buffer, s_a3c_track, given);
+        sceKernelDcacheWritebackInvalidateAll();
+        probe_step(emulated, A3S_CASE, c->name);
+        id = sceAtracGetAtracID(0x1001u);
+        w[0] = (uint32_t)id;
+        if (id >= 0) {
+            w[0] = (uint32_t)sceAtracSetData(id, s_a3c_buffer, given);
+            usable = (int)w[0] >= 0;
+            if (c->track.loop_end != 0u) w[1] = (uint32_t)sceAtracSetLoopNum(id, c->loops);
+            w[4] = w[5] = w[6] = w[7] = A3C_UNTOUCHED;
+            w[3] = (uint32_t)sceAtracGetSoundSample(id, &w[4], &w[5], &w[6]);
+            (void)sceAtracGetRemainFrame(id, &w[7]);
+            a3s_state(id, &w[8]);
+        }
+        w[15] = given;
+    }
+    (void)snprintf(case_id, sizeof(case_id), A3S_CASE "-%s-open", c->name);
+    a3c_record(emulated, case_id, ok, w, 16u);
+    if (c->second != A3R_NO_SECOND) {
+        a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+        if (usable) a3r_second(id, c, header, bytes, w);
+        (void)snprintf(case_id, sizeof(case_id), A3S_CASE "-%s-second", c->name);
+        a3c_record(emulated, case_id, ok, w, 16u);
+    }
+    if (usable) after[10] = 0u;
+    for (uint32_t n = 0; n < c->decodes; n++) {
+        a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+        if (usable && past < 3) {
+            if (!late && (c->after == A3R_AT_END ? past != 0 : n >= c->after)) {
+                after[2] = (uint32_t)sceAtracSetLoopNum(id, c->change);
+                late = 1u;
+                past = 0;
+            }
+            a3s_decode(id, w);
+            const uint32_t behind = a3r_behind(w[1]);
+            if (n == 0u) after[8] = behind;
+            if (w[0] == 0u && w[1] != 0u) after[9] = behind;
+            if (behind > after[10]) after[10] = behind;
+            if (past != 0 || w[0] != 0u || w[2] == 1u) past++;
+            if (past == 0 && w[9] != 0u && w[9] <= sizeof(s_a3c_buffer) && w[8] <= sizeof(s_a3c_buffer) - w[9] &&
+                w[10] < bytes && w[9] <= bytes - w[10]) {
+                memcpy(s_a3c_buffer + w[8], s_a3c_track + w[10], w[9]);
+                sceKernelDcacheWritebackInvalidateAll();
+                (void)sceAtracAddStreamData(id, w[9]);
+            }
+        }
+        (void)snprintf(case_id, sizeof(case_id), A3S_CASE "-%s-d%02u", c->name, (unsigned int)n);
+        a3c_record(emulated, case_id, ok, w, 16u);
+    }
+    if (usable) {
+        after[1] = A3C_UNTOUCHED;
+        after[0] = (uint32_t)sceAtracGetInternalErrorInfo(id, &after[1]);
+        if (c->buffer == 0u) {
+            after[3] = (uint32_t)sceAtracResetPlayPosition(id, 4096u, 0u, 0u);
+            a3s_decode(id, d);
+            for (uint32_t i = 0; i < 4u; i++) after[4u + i] = d[i];
+            after[11] = d[11];
+        }
+    }
+    (void)snprintf(case_id, sizeof(case_id), A3S_CASE "-%s-after", c->name);
+    a3c_record(emulated, case_id, ok, after, 12u);
+    if (id >= 0) (void)sceAtracReleaseAtracID(id);
+}
+
+static void run_at3_refusals(int emulated) {
+    uint32_t load[3];
+    probe_step(emulated, A3S_CASE, "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, A3S_CASE, "load-atrac3plus");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    const int id = sceAtracGetAtracID(0x1001u);
+    if (id >= 0) (void)sceAtracReleaseAtracID(id);
+    load[2] = (uint32_t)id;
+    const int ok = id >= 0;
+    a3c_record(emulated, A3S_CASE "-load", 1, load, 3u);
+    a3s_reference(emulated, ok);
+    for (uint32_t i = 0; i < A3R_PIECES; i++) a3r_piece(emulated, ok, k_a3r_pieces[i]);
+    a3r_kept(emulated, ok);
+    for (uint32_t i = 0; i < A3R_PLAYS; i++) a3r_play(emulated, ok, &k_a3r_plays[i]);
+    const uint32_t done[1] = {s_a3c_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    a3c_record(emulated, A3S_CASE "-done", ok, done, 1u);
+    if (load[1] == 0u) {
+        probe_step(emulated, A3S_CASE, "unload-atrac3plus");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, A3S_CASE, "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, A3S_CASE, "park");
+    probe_teardown(emulated);
+}
+#endif
 #endif
 #endif
 
@@ -18846,6 +19163,8 @@ int main(int argc, char *argv[]) {
     run_at3_calls(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS
     run_at3_starts(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
+    run_at3_refusals(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
     run_audio_chan(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET || \
