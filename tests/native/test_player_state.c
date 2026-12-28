@@ -57355,10 +57355,10 @@ static int run_player_state_test(int argc, char **argv) {
             assert_session_released(&rep->launch_session);
             assert(strcmp(rep->last_error.error_code, error_before) == 0);
         }
-#endif
 
         /* #4179: Copy details names the renderer from this run's window_ready event, which a
-           talkative game pushes out of the kept log. */
+           talkative game pushes out of the kept log: it comes after the log's first part, and 70
+           more events and the latest part follow it (#3750). */
         {
             enum { FLOOD_LINE = 4096, FLOOD_BLOCK = 256 * FLOOD_LINE };
             static char flood[FLOOD_BLOCK];
@@ -57370,22 +57370,23 @@ static int run_player_state_test(int argc, char **argv) {
             snprintf(hold_event_path, sizeof(hold_event_path), "%s", rep->boot_event_file_path);
             rep->launch_time_ms = 52000;
             assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
-            FILE *talk = fopen(hold_event_path, "ab");
-            assert(talk != NULL);
-            assert(fwrite(flood, 1, sizeof(flood), talk) == sizeof(flood));
-            assert(fputs("BOOT_EVENT phase=window_ready backend=vulkan t_ns=1\n", talk) >= 0);
+            assert(nk_launch_test_feed_output(hold_event_path, flood, sizeof(flood)));
+            assert(append_runtime_event(hold_event_path,
+                                        "BOOT_EVENT phase=window_ready backend=vulkan t_ns=1\n"));
             for (int i = 1; i <= 70; ++i) {
-                assert(fprintf(talk, "BOOT_EVENT phase=probe n=%d\n", i) > 0);
+                char probe[48];
+                snprintf(probe, sizeof(probe), "BOOT_EVENT phase=probe n=%d\n", i);
+                assert(append_runtime_event(hold_event_path, probe));
             }
             for (size_t sent = 0; sent <= NK_LAUNCH_RUN_LOG_MAX_BYTES; sent += sizeof(flood)) {
-                assert(fwrite(flood, 1, sizeof(flood), talk) == sizeof(flood));
+                assert(nk_launch_test_feed_output(hold_event_path, flood, sizeof(flood)));
             }
-            assert(fclose(talk) == 0);
             assert(player_app_monitor_game_session(rep, 53000));
             assert(strcmp(rep->last_error.error_code, "RUNTIME_ERROR_EXIT") == 0);
             assert(strcmp(rep->last_error.log_file_path, run_log_last) == 0);
             char *kept = read_text_file(run_log_last);
-            assert(strstr(kept, "phase=window_ready") == NULL);
+            assert(strstr(kept, "phase=window_ready") == NULL &&
+                   strstr(kept, "BOOT_EVENT phase=probe n=70\n") != NULL);
             free(kept);
             assert(player_app_format_error_report(rep, "test", report_text,
                                                   sizeof(report_text)) > 0);
@@ -57401,6 +57402,7 @@ static int run_player_state_test(int argc, char **argv) {
                                                   sizeof(report_text)) > 0);
             assert(strstr(report_text, "Renderer: ") == NULL);
         }
+#endif
 
         /* Two titles in a row. The owner's ModNation Racers report listed
            LocoRoco 2's boot events: the report read them from the developer
