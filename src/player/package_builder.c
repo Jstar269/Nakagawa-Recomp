@@ -2878,17 +2878,6 @@ static void package_build_lock_scan(PackageBuildLockScan *scan, const char *data
 /* What a file takes on the drive beyond its size, at most: the rest of its last cluster. */
 #define UNPACK_CLUSTER_BYTES 4096u
 
-/* The system's own codes for a failure found without a system call, so its card names the reason. */
-#if defined(_WIN32) || defined(_WIN64)
-#define UNPACK_NO_MEMORY ERROR_NOT_ENOUGH_MEMORY
-#define UNPACK_NO_SPACE ERROR_DISK_FULL
-#define UNPACK_NO_FOLDER ERROR_PATH_NOT_FOUND
-#else
-#define UNPACK_NO_MEMORY ENOMEM
-#define UNPACK_NO_SPACE ENOSPC
-#define UNPACK_NO_FOLDER ENOENT
-#endif
-
 static const char k_unpack_action[] = "unpack the build tools";
 static const char *const k_unpack_archives[] = {"source.zip", "prereqs/build-tools.zip"};
 
@@ -3123,6 +3112,13 @@ static bool unpack_fail(UnpackJob *job, int os_error) {
     return false;
 }
 
+/* A failure found without a system call: errno's name for it, in the host's own code. */
+static bool unpack_fail_errno(UnpackJob *job, int error) {
+    nk_platform_clear_stream_error();
+    errno = error;
+    return unpack_fail(job, nk_platform_last_stream_error());
+}
+
 static bool unpack_fail_package(UnpackJob *job, const char *detail, const char *subject) {
     job->result = PACKAGE_UNPACK_FAILED;
     if (job->code && job->code_size) snprintf(job->code, job->code_size, "PREREQUISITE_BUNDLE_INVALID");
@@ -3227,7 +3223,7 @@ static bool unpack_archive(UnpackJob *job, const char *name) {
         }
         unsigned char *data = (unsigned char *)malloc((size_t)entry.size + 1u);
         if (!data) {
-            ok = unpack_fail(job, UNPACK_NO_MEMORY);
+            ok = unpack_fail_errno(job, ENOMEM);
         } else if (nk_zip_reader_read(reader, i, data, entry.size, &error) != NK_ZIP_OK) {
             ok = unpack_fail_package(job, "an archive is damaged", name);
         } else {
@@ -3272,7 +3268,7 @@ static bool unpack_copy(UnpackJob *job, UnpackFile *file) {
     const char *path = unpack_from_bin(job, file, own, bin, sizeof(bin)) ? bin : own;
     NkReadFileStatus status = file->size < SIZE_MAX
         ? nk_read_file_bounded(path, (size_t)file->size + 1u, &data, &size) : NK_READ_FILE_TOO_LARGE;
-    if (status == NK_READ_FILE_OUT_OF_MEMORY) return unpack_fail(job, UNPACK_NO_MEMORY);
+    if (status == NK_READ_FILE_OUT_OF_MEMORY) return unpack_fail_errno(job, ENOMEM);
     if (status == NK_READ_FILE_OPEN_FAILED || status == NK_READ_FILE_READ_FAILED) {
         return unpack_fail_package(job, "a file is missing or cannot be read", file->path);
     }
@@ -3384,7 +3380,7 @@ static bool unpack_has_room(UnpackJob *job, const char *tools) {
     uint64_t needed = job->list->total_bytes +
         (uint64_t)(job->list->count + job->list->folder_count) * UNPACK_CLUSTER_BYTES;
     if (!nk_platform_available_disk_bytes(tools, &available) || available >= needed) return true;
-    return unpack_fail(job, UNPACK_NO_SPACE);
+    return unpack_fail_errno(job, ENOSPC);
 }
 
 static void unpack_locked(UnpackJob *job, const char *data_root, const char *tools) {
@@ -3446,7 +3442,7 @@ PackageUnpackResult package_builder_unpack_tools(const char *install_root, const
         return PACKAGE_UNPACK_FAILED;
     }
     if (!data_root || !data_root[0]) {
-        (void)unpack_fail(job, UNPACK_NO_FOLDER); /* never a folder at the drive's root */
+        (void)unpack_fail_errno(job, ENOENT); /* never a folder at the drive's root */
     } else if (!prereq_make_folder(tools, sizeof(tools), data_root, "tools", k_unpack_action, error_code,
                             error_code_size, error_message, error_message_size) ||
         !prereq_make_folder(locks, sizeof(locks), data_root, "locks", k_unpack_action, error_code,
