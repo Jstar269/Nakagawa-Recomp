@@ -780,8 +780,9 @@ stays on the per-path route.
   `TEST00001` with the manifest's `disc.id` (four uppercase letters and five digits).
 * **Ace package** (`reviewed_configuration`). Use `assets/enhancements/test00001-widget.json` with the
   lowercase disc ID and kind that the publication audit requires. The published package checks apply,
-  including the disc ID match. The audit also allows the validated Experimental format. Private patch
-  declarations stay private.
+  including the disc ID match. The audit passes over an Experimental package, so the rule takes one only with
+  its hooks and declared guest addresses. One with sites, data files or file patches, or with an address, an
+  instruction or encoded bytes in its text, needs an admission. Private patch declarations stay private.
 
 Both JSON rules check keys and values for the 512-character string limit and screen decoded text too.
 Duplicate keys fail. The verifier reads the schema and runs the validator from its own trusted checkout

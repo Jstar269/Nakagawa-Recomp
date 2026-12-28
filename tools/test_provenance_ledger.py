@@ -65,6 +65,7 @@ def assert_committed_control(case: unittest.TestCase, export: dict) -> None:
 
 from build_public_export import public_safe_excluded_paths  # noqa: E402
 from nk_core.git_isolation import isolated_git_env, run_git  # noqa: E402
+import enhancement_package  # noqa: E402
 import provenance_ledger  # noqa: E402
 import publication_policy  # noqa: E402
 LEDGER = ROOT / "docs" / "provenance" / "IMPLEMENTATION_PROVENANCE.json"
@@ -4634,6 +4635,7 @@ class DeclarationRuleTests(unittest.TestCase):
             self.refused(self.FORM.replace("widget_report", name), self.FORM_BYTES, "name")
         self.refused("assets/titles/TEST00002.json", self.TITLE_BYTES, "disc")
         self.refused("assets/titles/widget.json", self.TITLE_BYTES, "name")
+        self.refused("assets/titles/TEST00001", self.TITLE_BYTES, "name")
         self.refused("assets/enhancements/other.json", self.ACE_BYTES, "name")
         self.refused("assets/enhancements/test00002-widget.json", self.ACE_BYTES, "disc")
 
@@ -4659,13 +4661,30 @@ class DeclarationRuleTests(unittest.TestCase):
                 self.refused(self.FORM, self.FORM_BYTES.replace(old, new), reason)
 
     def test_experimental_package(self):
-        raw = json.dumps({
+        package = {
             "schema_version": 1, "id": "widget", "display_name": "Widget", "version": "1.0.0",
             "category": "guest_memory_code_hook", "target_title_id": "widget", "status": "experimental",
             "experimental_reason": "Widget", "executable_sha256": "a" * 64, "capabilities": ["milestone_skip"],
             "hooks": [{"symbol": "widget", "type": "pre_call"}],
-        }).encode()
+            "guest_addresses": [{"address": "0x08801000", "width": 4, "access": "read", "purpose": "Widget"}],
+        }
+        raw = json.dumps(package).encode()
         self.assertTrue(provenance_ledger.rule_admits_new_file(self.ACE, {self.ACE: raw}))
+        # The validator accepts each of these and the audit reads none of them, so the rule must refuse them:
+        # patch bytes, a stock digest anyone can invert, and code or an address written into the text.
+        patch = {"id": "toy", "format": "byte_ranges", "path": "PSP_GAME/USRDIR/toy.bin", "stock_size": 4,
+                 "sha256": "b" * 64, "patched_sha256": "c" * 64, "ranges": [{"offset": 0, "bytes_hex": "27bdffe0"}]}
+        for change, reason in (
+            ({"game_version": "1.00", "sites": [], "hooks": [], "data_files": [patch],
+              "capabilities": ["disc_file_patch"]}, "file patches"),
+            ({"game_version": "1.00", "sites": json.loads(self.ACE_BYTES)["sites"],
+              "capabilities": ["widen_visibility"]}, "sites"),
+            ({"experimental_reason": "Writes 27bdffe0 there"}, "instruction"),
+            ({"guest_addresses": [{**package["guest_addresses"][0], "purpose": "At 0x08801000"}]}, "address"),
+        ):
+            with self.subTest(change=change):
+                enhancement_package.validate_package({**package, **change})
+                self.refused(self.ACE, json.dumps({**package, **change}).encode(), reason)
 
     def test_declaration_schema_constraints(self):
         from json_schema_subset import DeclarationValidator, SchemaViolation

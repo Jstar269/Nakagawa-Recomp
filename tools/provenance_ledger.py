@@ -1124,7 +1124,17 @@ def _json_refusal(name: str, data: bytes, *, title: bool) -> str | None:
                 return "the name does not match the title's disc ID"
         else:
             enhancement_package.validate_package(document)
-            if document.get("status") != "experimental":
+            if document.get("status") == "experimental":
+                # The audit passes over an Experimental package, so only the lane's own fields qualify here:
+                # a site's plain digest gives its instruction away, and a file patch carries bytes.
+                site_data = enhancement_package.TIMING_PACKAGE_KEYS | enhancement_package.OPTIONAL_TIMING_PACKAGE_KEYS
+                if document.keys() & (site_data - {"executable_sha256"}):
+                    return "an Experimental package with sites, data files or file patches needs a maintainer"
+                for where, value in enhancement_package._published_strings(document, "$"):
+                    if not where.endswith(".address") and any(
+                            pattern.search(value) for pattern, _ in enhancement_package._PUBLISHED_TEXT_REFUSED):
+                        return "the text of an Experimental package holds an address, an instruction or encoded bytes"
+            else:
                 if enhancement_package.published_package_findings(document):
                     return "the package must pass the published package checks"
                 if not name.startswith(document["disc_id"].lower() + "-"):
