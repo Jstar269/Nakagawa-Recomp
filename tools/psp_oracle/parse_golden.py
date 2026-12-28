@@ -2998,12 +2998,24 @@ VFPU_PREFIX_FORMS = (
     "vrndi-s", "vrndi-q", "vrndf1-s", "vrndf1-q", "vrndf2-q", "vrnds-s", "vmmov-q", "vmidt-q", "vmscl-q",
     "vmmul-q",
 )
-VFPU_PREFIX_FORMS_ROWS = (
-    ("prefixes-st", 8), ("prefixes-d", 24), ("operands-float", 24), ("operands-compare", 24), ("operands-word", 24),
-    *((f"{form}-{row}", 14 if row == "n" else 34)
-      for form in VFPU_PREFIX_FORMS for row in ("n", "s0", "s1", "t0", "t1", "d0", "d1")),
+# vfpu-prefix-widths (297): the same rows for the other widths, and for two forms written over an operand (-ds, -dt).
+VFPU_PREFIX_WIDTHS = (
+    "vdiv-t", "vscl-t", "vhdp-p", "vhdp-t", "vdet-t", "vdet-q", "vdot-p", "vdot-t", "vsge-t", "vslt-t",
+    "vscmp-t", "vmin-t", "vmax-t", "vsbn-s-word", "vmov-t", "vabs-t", "vneg-t", "vsat0-t", "vsat1-t", "vidt-p",
+    "vidt-q", "vzero-q", "vone-q", "vrcp-p", "vrcp-t", "vnrcp-t", "vnsin-q", "vrexp2-t", "vsgn-p", "vsgn-t",
+    "vocp-t", "vf2iz-t", "vi2f-t", "vcmovt-t-1", "vcmovt-t-6", "vrndi-p", "vrndi-t", "vrndf1-p", "vrndf1-t",
+    "vrndf2-s", "vsbz-s", "vlgb-s", "vcst-t", "vcst-q", "vrot-p", "vrot-t", "vtfm2-p", "vhtfm2-p", "vtfm3-t",
+    "vhtfm3-t", "vcrsp-t-ds", "vcrsp-t-dt", "vqmul-q-ds", "vqmul-q-dt", "vmmov-p", "vmmov-t", "vmidt-p",
+    "vmidt-t", "vmzero-t", "vmzero-q", "vmone-p", "vmone-q", "vmscl-p", "vmscl-t", "vmmul-p", "vmmul-t",
 )
+_VFPU_PREFIX_TABLES = (
+    ("prefixes-st", 8), ("prefixes-d", 24), ("operands-float", 24), ("operands-compare", 24), ("operands-word", 24))
+VFPU_PREFIX_FORMS_ROWS, VFPU_PREFIX_WIDTHS_ROWS = (
+    (*_VFPU_PREFIX_TABLES, *((f"{form}-{row}", 14 if row == "n" else 34)
+                             for form in forms for row in ("n", "s0", "s1", "t0", "t1", "d0", "d1")))
+    for forms in (VFPU_PREFIX_FORMS, VFPU_PREFIX_WIDTHS))
 _register_campaign_probe("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", VFPU_PREFIX_FORMS_ROWS)
+_register_campaign_probe("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", VFPU_PREFIX_WIDTHS_ROWS)
 
 # ge-sample (109, probe_ge_sample.c): the #282 GE texture sample-point cells. Every draw is
 # emitted on every run, so the stream is fixed-shape: per mapping, primitive (triangle pair
@@ -4921,7 +4933,7 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "vfpu-prefix-state",
                                    "vfpu-wider-ops",
                                    "vfpu-reserved-widths",
-                                   "vfpu-prefix-forms"})
+                                   "vfpu-prefix-forms", "vfpu-prefix-widths"})
 
 #: hle-kernel-pool-bounds fixed-pool (create, delete) cell pairs.
 HLE_POOL_BOUNDS_FPL_PAIRS = (
