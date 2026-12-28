@@ -36,15 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-<<<<<<< fa83b718ca76
-- helpers: **600** (declared in `recomp.h`: 514)
-- reach class: emitter-reached 98, production-runtime-only 460, selftest-only 0, address-only 6, none 36
-- provenance class of the home definition: declared-only 1, project_authored_attested 89, upstream_derived 510
-=======
-- helpers: **627** (declared in `recomp.h`: 539)
-- reach class: emitter-reached 110, production-runtime-only 474, selftest-only 0, address-only 8, none 35
-- provenance class of the home definition: declared-only 1, project_authored_attested 86, upstream_derived 540
->>>>>>> 87f2cea77364
+- helpers: **636** (declared in `recomp.h`: 547)
+- reach class: emitter-reached 111, production-runtime-only 483, selftest-only 0, address-only 6, none 36
+- provenance class of the home definition: declared-only 1, project_authored_attested 90, upstream_derived 545
 
 ## Helpers
 

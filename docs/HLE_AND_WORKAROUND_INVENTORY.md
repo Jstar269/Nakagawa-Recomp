@@ -46,22 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-<<<<<<< fa83b718ca76
-Registered NIDs: **825** (dedicated **786**, fake_success **3**, controlled_unsupported **36**).
-Semantic handler census: **759** handlers across **32** API families, covering **793** handler-associated NID registrations.
-=======
 Registered NIDs: **825** (dedicated **789**, fake_success **3**, controlled_unsupported **33**).
 Semantic handler census: **763** handlers across **32** API families, covering **793** handler-associated NID registrations.
->>>>>>> 87f2cea77364
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 25 |
-<<<<<<< fa83b718ca76
-| `partial` | 705 | 722 |
-=======
 | `partial` | 723 | 740 |
->>>>>>> 87f2cea77364
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 4 |
 | `unreviewed` | 22 | 23 |
@@ -81,13 +72,8 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 | `sceHttp` | 0 | 36 | 0 | 0 | 0 | 36 | 36 |
 | `sceHttps` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
 | `sceImpose` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
-<<<<<<< fa83b718ca76
-| `sceIo` | 2 | 31 | 0 | 0 | 1 | 34 | 34 |
-| `sceKernel` | 3 | 197 | 0 | 0 | 7 | 207 | 228 |
-=======
 | `sceIo` | 2 | 32 | 0 | 0 | 0 | 34 | 34 |
 | `sceKernel` | 3 | 198 | 0 | 0 | 6 | 207 | 227 |
->>>>>>> 87f2cea77364
 | `sceMp3` | 0 | 22 | 0 | 0 | 0 | 22 | 22 |
 | `sceMpeg` | 0 | 33 | 0 | 2 | 5 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
@@ -98,22 +84,14 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 | `scePsmf` | 0 | 18 | 0 | 0 | 0 | 18 | 18 |
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
 | `sceRtc` | 5 | 30 | 0 | 0 | 0 | 35 | 35 |
-<<<<<<< fa83b718ca76
-| `sceSas` | 0 | 18 | 0 | 1 | 9 | 28 | 32 |
-=======
 | `sceSas` | 0 | 28 | 0 | 1 | 2 | 31 | 32 |
->>>>>>> 87f2cea77364
 | `sceSsl` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceUmd` | 0 | 13 | 1 | 0 | 0 | 14 | 14 |
 | `sceUtility` | 0 | 40 | 0 | 0 | 0 | 40 | 40 |
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-<<<<<<< fa83b718ca76
-| **Total** | **14** | **705** | **1** | **3** | **36** | **759** | **793** |
-=======
 | **Total** | **14** | **723** | **1** | **3** | **22** | **763** | **793** |
->>>>>>> 87f2cea77364
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -413,15 +391,9 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 - **`h_AudioSRCChRelease`** (`sceAudio`): `sceAudioSRCChRelease` (0x5c37c0ae)
   - Limitation: PSP-HLE-AUDIO-SRC-001 measured 0 after output and 0x80260008 without a reservation. It did not check the queue. With samples queued, release returns 0x80268002 and keeps the slot (PSPAutotests tests/audio/output2/release.expected, 49ed32cd, corroboration only, #5799). Refusing another API's reservation is unmeasured.
 - **`h_AudioSRCChReserve`** (`sceAudio`): `sceAudioSRCChReserve` (0x38553111)
-<<<<<<< fa83b718ca76
-  - Limitation: the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the other channel counts return 0x80000104 as PSPAutotests tests/audio/output2/reserve.expected records (49ed32cd, corroboration only) (#5800); the upper sample-count bound reuses the Output2 range 17..4111, unmeasured (#339); the nine sample rates from 8000 to 48000 Hz, 0 as 44100 Hz, and 0x8026000a for any other rate follow PSPAutotests tests/audio/output2/reserve.expected and frequency.expected (49ed32cd, corroboration only) (#5650)
-- **`h_AudioSRCOutputBlocking`** (`sceAudio`): `sceAudioSRCOutputBlocking` (0xe0727056)
-  - Limitation: returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the unreadable buffer result, which follows the regular output, are both unmeasured; a NULL buffer returns 0 once the queued samples have played, as PSPAutotests tests/audio/sceaudio/output.expected records (49ed32cd, corroboration only) (#5800); the host mixer runs at 44100 Hz, so a block at any other rate passes through a band-limited converter and keeps its source-rate pacing (#339)
-=======
-  - Limitation: PSP-HLE-AUDIO-SRC-001 measured slot checks, counts 0, 65 and 4096, 48000 Hz and formats 1 and 4. PSPAutotests tests/audio/output2/{reserve,frequency}.expected (59f23c04) shows 17..4111 ignoring bit 31, nine rates, 0 as 44100 Hz, 0x8026000a for bad rates and 0x80000104 for invalid formats except 4. Error precedence is unmeasured (#5800)
+  - Limitation: PSP-HLE-AUDIO-SRC-001 measured a busy slot (0x80268002, including Output2), counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz and formats 1 (0x80000104) and 4 (0x80000003). PSPAutotests tests/audio/output2/{reserve,frequency}.expected (59f23c04) shows 17..4111 ignoring bit 31, nine rates, 0 as 44100 Hz, 0x8026000a for bad rates and 0x80000104 for invalid formats except 4. Error precedence is unmeasured (#5800)
 - **`h_AudioSRCOutputBlocking`** (`sceAudio`): `sceAudioSRCOutputBlocking` (0xe0727056)
   - Limitation: PSP-HLE-AUDIO-SRC-001 measured 0x80260008 without a reservation and the sample count for a played block. A NULL buffer drains the queue and returns 0 (PSPAutotests tests/audio/sceaudio/output.expected, 49ed32cd, corroboration only, #5800). The volume bound 0xFFFFF (PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the unreadable buffer result are unmeasured. Other rates use a band-limited converter to the 44100 Hz mixer (#339).
->>>>>>> 87f2cea77364
 - **`h_AudioSetChannelDataLen`** (`sceAudio`): `sceAudioSetChannelDataLen` (0xcb2e439e)
   - Limitation: the recorded codes are reproduced, a bad length on an unreserved channel among them; the order of the other refusals is not measured
   - Evidence: PSPAutotests tests/audio/sceaudio/datalen.expected (e37443a6, recorded on a PSP): multiples of 64 from 64 to 65472 answer 0, other lengths 0x80260006, a bad channel 0x80260003 and an unreserved one 0x80260001
@@ -1048,7 +1020,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Limitation: request completion uses a deterministic synthetic import-boundary scheduler; PSP timing and callback ordering remain unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
 - **`h_IoRename`** (`sceIo`): `sceIoRename` (0x779103a0)
-  - Limitation: Missing sources return 0x80010002. Wildcards return 0x80010016 and ms0 to host0 returns 0x80020322. A folder on Linux and Android follows PSP-HLE-IO-NAMES-001. A file, and a folder on Windows, still moves to the new name's folder and may replace a file or keep its own name (#5620). Combined errors, interrupts and suspended dispatch are unmeasured.
+  - Limitation: Missing sources return 0x80010002. Wildcards return 0x80010016 and ms0 to host0 returns 0x80020322. Files and folders take the last part of the new name in their own folder. An occupied name, including their own, returns 0x80010011 (PSP-HLE-IO-NAMES-001, #5620). Combined errors, interrupts and suspended dispatch are unmeasured.
   - Evidence: PSPAutotests tests/io/file/rename.expected (59f23c04)
   - Evidence: tests/native/hle_thread_selftest.c:test_fd_namespace
 - **`h_IoRmdir`** (`sceIo`): `sceIoRmdir` (0x1117c65f)
@@ -3040,13 +3012,10 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Limitation: this status covers the measured cells only: in PSP-SAS-003 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 3872796c) __sceSasSetVolume sets voice 0 of a fresh core of grain 256, which plays a flat VAG held at the envelope's top, and the probe reads the grain after four warm-up grains; the selftest replays those calls and asserts the published words: with no volume set after the core's init every plane peaks at 0x06fe (output mode 0 and raw mode 1), 0 on all four sides is silent, 0x800 gives 0x037f, (0, 0, 0x1000, 0x1000) in raw mode leaves the dry planes 0 and the send planes at 0x06fe, -0x1000 on any side returns 0 and plays that side inverted, +0x1001 and -0x1001 on any side return 0x80420018 and keep the previous volume (0x800, so 0x037f on every plane), and a second init of the core after it restores 0x06fe; the handler already answered all of these, so #2807 changes no code here; the inverted value is 0xf901, the volume first and then the envelope; other volumes, the core and voice-index refusals, a call on a sounding voice, the XMB context and other consoles are unmeasured and not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003: sas-mix-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_volume_cells
-<<<<<<< fa83b718ca76
-=======
 - **`h_SasUnsetATRAC3`** (`sceSas`): `__sceSasUnsetATRAC3` (0xf6107f00)
   - Limitation: Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
->>>>>>> 87f2cea77364
 - **`h_SslEnd`** (`sceSsl`): `sceSslEnd` (0x191cdeff)
   - Limitation: PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken
   - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network

@@ -2122,12 +2122,6 @@
     "name": "sceHttpsInitWithPath",
     "status": "partial"
   },
-  "0x68ab0f86": {
-    "classification": "dedicated",
-    "handler": "h_HttpsInitWithPath",
-    "name": "sceHttpsInitWithPath",
-    "status": "partial"
-  },
   "0x68da9e36": {
     "classification": "dedicated",
     "handler": "h_DelayThreadCB",
