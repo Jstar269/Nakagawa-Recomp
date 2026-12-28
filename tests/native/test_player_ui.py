@@ -4901,7 +4901,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the check gave the FACTORY_RESET_BUSY card, and the measurement still
         ran when the folders moved."""
         checked = self.run_player(
-            "factory-reset", ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN",
+            "factory-reset", ("WAIT_ONLY_MS=100", "KEY_RIGHT", "WAIT_ONLY_MS=50", "KEY_RETURN",
                               "WAIT_MS=4000"),
             runtime_ready=True,
             env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"},
@@ -4917,7 +4917,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         measured = self.run_player(
             "build-cache",
-            ("WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+            ("WAIT_ONLY_MS=200", "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
              "KEY_DOWN", "WAIT_MS=50", "KEY_RETURN",
              "WAIT_VIEW=confirm_factory_reset,5000", "WAIT_LAID_OUT=5000", "KEY_RIGHT",
              "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=5000"),
@@ -4937,8 +4937,8 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the measurement still ran when the folder was deleted, which Windows
         refuses for a folder being listed."""
         run = self.run_player(
-            "build-cache", ("WAIT_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB",
-                            "KEY_RETURN", "WAIT_MS=300"),
+            "build-cache", ("WAIT_ONLY_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB",
+                            "KEY_RETURN", "WAIT_ONLY_MS=300"),
             env_extra={"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": "20000"},
         )
         stdout = str(run["stdout"])
@@ -14248,7 +14248,7 @@ class NativePlayerUiTests(unittest.TestCase):
         to leave, Return opened the next game, S opened Settings, O the file picker."""
         run = self.next_ui_run(
             "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_ONLY_MS=300",
                         "KEY_RETURN", "KEY_ESCAPE", "KEY_S", "KEY_O", "PAD_SOUTH", "PAD_EAST",
                         self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN", "WAIT_MS=1800"),
             wait_background=True,
@@ -14296,7 +14296,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
                         "KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=120", "KEY_DOWN",
                         "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
-                        "KEY_RETURN", "WAIT_MS=300"),
+                        "KEY_RETURN", "WAIT_ONLY_MS=300"),
             wait_background=True, dedicated_data_root=True, save_fixture=saves,
             env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "60000", "NK_UI_TEST_PAGE_TEXT": "1"})
         self.assertIn("Keep Nakagawa open", str(run["stdout"]), "the removal was running")
@@ -15107,7 +15107,7 @@ class NativePlayerUiTests(unittest.TestCase):
         before the player chooses. The library is then another view and the same page."""
         iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
         run = self.next_ui_run(
-            "ready", ("WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "KEY_O", "WAIT_MS=100",
+            "ready", ("WAIT_ONLY_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "KEY_O", "WAIT_MS=100",
                       "WAIT_VIEW=ready_library,15000", f"PICK_FILE={iso}", "WAIT_MS=400"),
             wait_background=True, build_ready_test=True, timeout=120.0,
             env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "3000"})
