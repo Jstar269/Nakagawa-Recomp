@@ -29674,12 +29674,9 @@ static void test_savedata_kept_copies_stay(void) {
     sdt_root_end(root, old);
 }
 
-/* #5869: savedata mode 7 (LISTALLDELETE) opens the PSP's own screen for deleting saves, which is not
- * there yet. The call is taken, shows and deletes nothing, and finishes CANCELLED (result 1, as the
- * other list modes; UNMEASURED), with or without a person at the window. saveName names a save, so a
- * mode 7 treated as a delete would remove it.
- * MUTANT: leave mode 7 to savedata_dispatch's refusal -- the result is 0x80110300. */
-static void test_savedata_delete_screen_cancels(void) {
+/* #5869: PSPSDK psputility_savedata.h names mode 7. The screen and its results are
+ * project choices, UNMEASURED on PSP. Even a supplied saveName never authorizes a delete. */
+static void test_savedata_delete_screen(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_savedata_delete_screen";
     static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
     char *old = sdt_root_begin(root);
@@ -29692,16 +29689,58 @@ static void test_savedata_delete_screen_cancels(void) {
                sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
                sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000) && sd_ui_stick_intact(root),
            "three dated list saves can be planted");
-    for (int person = 0; person < 2; person++) {
-        s_test_dialog_host = person;
-        sdt_list(7u /* LISTALLDELETE */, 1u, "SLOT1", listed);
-        expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && !sr_msgdialog_overlay_active(),
-               "the screen for deleting saves (mode 7) is taken and shows nothing");
-        (void)sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT);
-        expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
-               "it finishes CANCELLED, as when a player leaves it, and no save is deleted");
-        sr_hle_test_osk_slot_reset();
-    }
+    const SaveListOverlay *view = sr_savelist_overlay_view();
+    char path[600], text[64];
+    expect(sdt_plant(root, "OTHERSLOT1", "DATA.BIN", "OTHER"), "another game has a save too");
+    s_test_dialog_host = 0;
+    sdt_list(7u /* LISTALLDELETE */, 1u, "SLOT1", listed);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && !sr_msgdialog_overlay_active() &&
+               sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+           "unattended mode 7 shows nothing and cancels without deleting");
+    sr_hle_test_osk_slot_reset();
+    s_test_dialog_host = 1;
+    sdt_list(7u, 1u, "SLOT1", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active() && view->count == 3 &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && sd_ui_finished_cancelled(&cpu) &&
+               sd_ui_stick_intact(root), "mode 7 lists this game's saves and Circle leaves them alone");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(7u, 1u, "", NULL);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active(), "mode 7 needs no saveNameList");
+    fd_guest_copy(SDT_PARAM + 0x3cu, "OTHER", 6u);
+    sd_ui_choose_yes(&cpu);
+    expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+           "a changed game name cancels the confirmed delete");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(7u, 1u, "", NULL);
+    expect(sd_ui_open(&cpu) == 2u && view->mode == SAVELIST_MODE_DELETE && view->count == 3 &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_DOWN_BIT) == 2u && !strcmp(view->rows[view->cursor].name, "SLOT2") &&
+               sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && view->status == SAVELIST_OVERLAY_CONFIRM &&
+               view->confirm.cursor == 1 && sd_ui_stick_intact(root), "mode 7 asks first and starts on No");
+    snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKLISTSLOT2", root);
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_LEFT_BIT) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               nk_platform_path_missing(path) &&
+               view->status == SAVELIST_OVERLAY_OPEN && view->count == 2 &&
+               !strcmp(view->rows[0].name, "SLOT1") && !strcmp(view->rows[1].name, "SLOT3"),
+           "Yes deletes SLOT2 and returns to the two remaining saves");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && sd_ui_finished_cancelled(&cpu) &&
+               nk_platform_path_missing(path), "leaving the list keeps the confirmed deletion");
+    snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", root);
+    expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "ONE"), "SLOT1 is intact");
+    snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKLISTSLOT3/DATA.BIN", root);
+    expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "THREE"), "SLOT3 is intact");
+    snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/OTHERSLOT1/DATA.BIN", root);
+    expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "OTHER"), "the other game's save is intact");
+    sr_hle_test_osk_slot_reset();
+    sdt_param(7u, "OTHER", "", "");
+    expect(sd_ui_open(&cpu) == 2u && view->count == 1, "one save remains for OTHER");
+    sd_ui_choose_yes(&cpu);
+    expect(!sr_savelist_overlay_active() && nk_platform_path_missing(path) &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "deleting the last save finishes mode 7");
+    sr_hle_test_osk_slot_reset();
+    sdt_param(7u, "OTHER", "", "");
+    expect(sd_ui_open(&cpu) == 2u && sd_ui_finished_cancelled(&cpu), "an empty list cancels");
+    sr_hle_test_osk_slot_reset();
     s_test_dialog_host = 0;
     sdt_root_end(root, old);
 }
@@ -60459,6 +60498,33 @@ static uint32_t claims_test_rename(const char *from, const char *to) {
     fd_set_path(&cpu, CLAIMS_PATH_ADDR, from);
     cpu.r[5] = CLAIMS_DATA_ADDR;
     return sr_hle_test_io_rename(&cpu);
+}
+
+/* #5891: write on the player test's isolated stick through the guest handlers.
+ * PSP-3000 hle-io-names (#5620): only the last part of the new name counts. */
+static void write_renamed_save(const char *stick, const char *record) {
+    static const char temp[] = "ms0:/PSP/COMMON/SAVE.TMP";
+    CpuState cpu;
+    char paths[1024];
+    sr_hle_init();
+    if (!hle_test_setenv("SR_MEMSTICK", stick) || !hle_test_setenv("SR_SAVES_CLAIMS", record)) {
+        expect(0, "the runtime uses the player test's stick and record");
+        return;
+    }
+    sr_hle_test_saves_claims_reset();
+    fd_set_path(&cpu, CLAIMS_PATH_ADDR, temp);
+    cpu.r[5] = 0xa02u; /* create exclusively */
+    const uint32_t fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 0x80000000u, "the game creates SAVE.TMP");
+    if (fd >= 0x80000000u) return;
+    fd_guest_copy(CLAIMS_DATA_ADDR, "progress", 8u);
+    fd_set_write(&cpu, fd, CLAIMS_DATA_ADDR, 8u);
+    expect(sr_hle_test_io_write(&cpu) == 8u, "the game writes its progress");
+    cpu.r[4] = fd;
+    expect(sr_hle_test_io_close(&cpu) == 0u &&
+               !strcmp(claims_test_paths(record, paths), "PSP/COMMON/SAVE.TMP"),
+           "the record names the temporary file");
+    expect(claims_test_rename(temp, "ms0:/NODIR/SAVE.DAT") == 0u, "the game renames its save");
 }
 
 /* #5891: the record follows a rename, so that Back up, which asks nk_memstick_read_game_units what
@@ -109942,6 +110008,11 @@ static int hle_selftest_main(int argc, char **argv) {
         return s_failures ? 1 : 0;
     }
 
+    if (argc == 4 && strcmp(argv[1], "--write-renamed-save") == 0) {
+        write_renamed_save(argv[2], argv[3]);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--savedata-encrypted") == 0) {
         test_savedata_encrypted_save_refused();
         fprintf(stderr, "savedata-encrypted: %d checks, %d failures\n", s_checks, s_failures);
@@ -110458,7 +110529,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_list_unavailable_row_keeps_the_save();
     test_savedata_kept_copies_stay();
-    test_savedata_delete_screen_cancels();
+    test_savedata_delete_screen();
     test_savedata_listing_times();
     test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();

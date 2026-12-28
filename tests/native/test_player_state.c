@@ -23771,6 +23771,31 @@ static void test_backup_open_save_names_in_use(void) {
     stick_fixture_free(&s);
 }
 #endif
+/* #5891: use the runtime's record, then read the finished manual backup. */
+static void test_renamed_save_backup(const char *hle) {
+    StickFixture s;
+    NkMemstickClaims claims;
+    NkProcessHandle child;
+    char folder[NK_MAX_PATH * 2], record[NK_MAX_PATH], backup[NK_MAX_PATH], error[512];
+    stick_fixture_make(&s, "SVR05891");
+    stick_test_path(folder, sizeof(folder), s.paths.stick, "PSP/COMMON");
+    assert(nk_platform_mkdir_p(folder));
+    assert(nk_memstick_claims_file(s.paths.saves, "SVR05891", record));
+    const char *args[] = {hle, "--write-renamed-save", s.paths.stick, record, NULL};
+    assert(nk_platform_spawn_process(hle, args, NULL, NULL, NULL, &child));
+    int code = nk_platform_wait_process(&child, 300000);
+    nk_platform_close_process(&child);
+    assert(code == 0 && stick_test_has_text(s.paths.stick, "PSP/COMMON/SAVE.DAT", "progress"));
+    assert(nk_memstick_claims_read_file(record, &claims, NULL, 0u) == NK_MEMSTICK_CLAIMS_OK);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-100000", PLAYER_SAVE_BACKUP_MANUAL,
+                                    backup, sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_zip_text(backup, "PSP/COMMON/SAVE.DAT", "progress"));
+    assert(stick_test_zip_count(backup, "PSP/COMMON/SAVE.TMP") == 0u);
+    assert(claims.path_count == 1u && !strcmp(claims.paths[0], "PSP/COMMON/SAVE.DAT"));
+    nk_memstick_claims_free(&claims);
+    stick_fixture_free(&s);
+    puts("PASS: Back up saves includes the file the game renamed (#5891)");
+}
 
 /* #4886: every Bring in result but success says what to do, on a PC and on Android, where there is
    no folder to open and no drive to connect. The code is in the sentence only where the step is
@@ -56504,6 +56529,14 @@ static int run_player_state_test(int argc, char **argv) {
         char self[NK_MAX_PATH];
         assert(nk_platform_get_executable_path(self, sizeof(self)));
         test_queue_removed_during_check(self);
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--renamed-save-backup") == 0) {
+        char hle[NK_MAX_PATH];
+        assert(nk_platform_absolute_path(argv[2], hle, sizeof(hle)));
+        native_test_create_root("renamed-save-backup");
+        native_test_isolate_user_data_roots();
+        test_renamed_save_backup(hle);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--automatic-save-backups") == 0) {

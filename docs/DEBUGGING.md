@@ -1208,7 +1208,7 @@ error and the next poll uses the same host rules.
 ### The message dialog and the save list in the game window
 
 A game's message dialog (`sceUtilityMsgDialog`) and its savedata
-list (`LISTLOAD`, `LISTSAVE`, `LISTDELETE`) are drawn in the game window. On the SDL3/Vulkan
+list (`LISTLOAD`, `LISTSAVE`, `LISTDELETE`, `LISTALLDELETE`) are drawn in the game window. On the SDL3/Vulkan
 presenter they stand over the dimmed frame
 (`src/rt/msgdialog_overlay.c` and `src/rt/dialog_ui.c` for the state, `src/rt/gpu_sdl3vk/ace_ui.c`
 for the drawing), and a person answers them:
@@ -1260,10 +1260,15 @@ for the drawing), and a person answers them:
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. It shows up
   to six rows, fewer in a small window or under the notes at the top. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
-  chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog
-  whose game gave no save list shows the one save it would act on as its only row, so that
+  chosen on the list asks "Delete this save data?"; both questions start on No. In modes 4 to 6,
+  a game that gave no save list sees the one save it would act on as its only row, so that
   delete or overwrite is asked about too. The modes that are not list dialogs (`SAVE`,
   `DELETE` and the rest) show nothing and ask nothing, as before.
+- **Making room (`LISTALLDELETE`, mode 7).** The list shows up to 99 saves in name order under
+  `PSP/SAVEDATA` whose folder names start with the requested `gameName`. It ignores `saveNameList`.
+  Each confirmed deletion refreshes the list. Deleting the last save finishes with result 0.
+  Circle returns 1 and leaves earlier deletions in place. An empty list or an unattended run
+  also returns 1, even with `SR_SAVEDATA_LIST_SELECT`. These results are unmeasured on PSP.
 - **Touch.** On any touch screen, a tap on Yes, No or OK gives that answer, and one tap on a save
   chooses it, as a tap opens a game in the launcher; an overwrite or a delete is still asked about.
   A tap acts as the finger lifts from the thing it went down on, on the picture in the window: a
@@ -3228,6 +3233,11 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
 - **Run one native self-test the way CI does.** `mingw32-make GAME_NAME=ci BUILD_DIR=build/windows-runtime CC=gcc
   hle-thread-selftest` (likewise `psmf-media-selftest`). Each prints a `<name>: N checks, M failures` summary; there is
   no per-test filter, so run the whole target.
+- **Check a renamed save in a backup.** Build `player-state-test-bin` and `hle-thread-selftest-build`.
+  Run `build/test_player_state --renamed-save-backup build/headless/hle_thread_selftest.exe` on Linux
+  with `BUILD_DIR=build/headless`. On Windows use `build/test_player_state.exe` and the HLE executable
+  in your build directory. The game writes a temporary file on a test stick. The check reads the
+  game's record and the ZIP made by **Back up saves**.
 - **Record a video.** `SR_VIDEOREC_DIR=<private folder>` plus `SR_DETERMINISTIC_CLOCK=1`,
   `SR_VIDEOREC_SIZE=3840x2160`, a route
   (`SR_PADSCRIPT`) and `SR_EXIT_AT_VBLANK`; `record.json` says `PASS` and `recording.mkv` holds picture
