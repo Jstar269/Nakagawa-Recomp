@@ -225,9 +225,10 @@ The jobs:
   `repo.msys2.org` and `github.com` (whose downloads redirect to `codeload.github.com`). It then runs
   `TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs`
   (`tools/test_player_package_route.py`) with `NK_RELEASE_PREREQS_REQUIRED=1`: `bin/`, `source/` and
-  that `prereqs/` side by side, checked first by `release_layout_problems`, and the player's BUILD
-  PACKAGE route (`tests/native/test_package_builder.c --build-package`, which takes a valid
-  `prereqs/` beside its install root as the player does) with only the bundle's UCRT64 bin and Python
+  that `prereqs/` side by side, checked first by `release_layout_problems` and then packed as the ZIP
+  packs them (#4266), and the player's BUILD
+  PACKAGE route (`tests/native/test_package_builder.c --build-package`, which unpacks a packed ZIP's
+  tools and takes a valid `prereqs/` as the player does) with only the bundle's UCRT64 bin and Python
   and the Windows system folders on `PATH`. Every DLL in the package that the bundle's UCRT64 bin
   also carries, `SDL3.dll` and `libiconv-2.dll` always among them, must be the bundle's bytes
   (`bundle_dll_mismatches`), and libiconv's notice must carry the bundle record's version.
