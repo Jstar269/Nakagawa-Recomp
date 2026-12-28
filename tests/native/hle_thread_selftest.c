@@ -100723,10 +100723,10 @@ static void test_guest_player_unload_leaves_no_threads_or_queues(void) {
 /* ---- #5333, #5334: a provider's timers and callbacks across stop, unload and reload ----
  *
  * Synthetic modules only: they stand for a system library's lifetime and hold no firmware
- * behaviour. A PSP's own unload keeps a callback (#1106), and nothing measures what it does to
- * an alarm or a VTimer the module left armed, so neither test has the runtime cancel anything
- * by itself: the module's own module_stop does, as the guest player above deletes its own
- * threads. */
+ * behaviour. A PSP's own stop and unload cancel nothing: not a callback (#1106), and not an
+ * alarm, a VTimer or a VBLANK handler (PSP-HLE-UNLOAD-ARMED-001). So the runtime cancels nothing
+ * either: the module's own module_stop does, as the guest player above deletes its own threads,
+ * and what a module leaves armed stays armed. */
 #define PROVIDER_BASE           0x09400000u
 #define PROVIDER_ALARM_OFF      0x90u          /* handlers inside the module's image */
 #define PROVIDER_VTIMER_OFF     0x98u
@@ -100856,6 +100856,126 @@ static void test_provider_unload_leaves_no_timer_or_callback_work(void) {
 
     s_cur = -1;
     remove(path);
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+}
+
+/* What a module leaves armed outlives it (#5333). Measured on a PSP-3000, 2026-12-28 UTC, boot 459
+ * (PSP-HLE-UNLOAD-ARMED-001): the module's start arms one alarm, VTimer or VBLANK handler, its stop
+ * cancels nothing, and it is unloaded before any of them is due.
+ *   - ua-alarm, ua-timer, ua-vblank: the handler is code that stays. The alarm and the timer run
+ *     once, on time, and the VBLANK handler at every VBLANK until it is disabled. The alarm's ID is
+ *     then unknown; the timer is still running (sceKernelStopVTimer returns 1).
+ *   - ua-alarm-own, ua-timer-own, ua-vblank-own: the handler lies in the unloaded module. All three
+ *     are still there: sceKernelCancelAlarm returns 0, sceKernelStopVTimer 1, sceKernelDeleteVTimer,
+ *     sceKernelDisableSubIntr and sceKernelReleaseSubIntrHandler 0. What such a handler would run is
+ *     not measured, so this test takes them out before they are due, as the probe did.
+ * The same file loads again afterwards, under a new ID. */
+#define ARMED_STAYS          (PROVIDER_RUNNER_ENTRY + 0x20u)   /* the program's code, not the module's */
+#define ARMED_VBLANK_SUB     2u
+#define ARMED_WAIT_US        (3u * PROVIDER_DUE_US)
+#define NID_ARMED_STOP_VT    0xd0aeee87u
+#define NID_ARMED_DELETE_VT  0x328f9e52u
+#define NID_ARMED_DISABLE    0x8a389411u
+static int s_armed_own, s_armed_done;
+static uint32_t s_armed_alarm, s_armed_vtimer, s_armed_uid[2];
+static unsigned s_armed_alarm_runs, s_armed_vtimer_runs, s_armed_vblank_runs;
+
+static void armed_start(CpuState *s) {
+    const uint32_t code = s_armed_own ? PROVIDER_BASE + PROVIDER_ALARM_OFF : ARMED_STAYS;
+    s_armed_alarm = late_obj_guest_call(s, NID_SCE_KERNEL_SET_ALARM, PROVIDER_DUE_US, code, 0u, 0u, 0u, 0u);
+    s_armed_vtimer = late_obj_guest_call(s, 0x20fff560u /* CreateVTimer */, PROVIDER_NAME, 0u, 0u, 0u, 0u, 0u);
+    MEM_W32(PROVIDER_SYSCLOCK, PROVIDER_DUE_US);
+    MEM_W32(PROVIDER_SYSCLOCK + 4u, 0u);
+    (void)late_obj_guest_call(s, 0xd8b299aeu /* SetVTimerHandler */, s_armed_vtimer, PROVIDER_SYSCLOCK,
+                              code + 8u, 0u, 0u, 0u);
+    (void)late_obj_guest_call(s, 0xc68d9437u /* StartVTimer */, s_armed_vtimer, 0u, 0u, 0u, 0u, 0u);
+    (void)late_obj_guest_call(s, NID_SCE_KERNEL_REGISTER_SUBINTR, 30u, ARMED_VBLANK_SUB, code + 16u, 0u, 0u, 0u);
+    (void)late_obj_guest_call(s, NID_SCE_KERNEL_ENABLE_SUBINTR, 30u, ARMED_VBLANK_SUB, 0u, 0u, 0u, 0u);
+    s->r[2] = 0u;
+}
+static void armed_alarm(CpuState *s) { s_armed_alarm_runs++; s->r[2] = 0u; }
+static void armed_vtimer(CpuState *s) { s_armed_vtimer_runs++; s->r[2] = 0u; }
+static void armed_vblank(CpuState *s) { s_armed_vblank_runs++; s->r[2] = 0xffffffffu; }
+/* One VBLANK through the scheduler's own delivery; the fixture's clock raises none by itself. */
+static unsigned armed_raise_vblank(void) {
+    const unsigned before = s_armed_vblank_runs;
+    sched_raise_interrupt(SCHED_INTR_VBLANK);
+    scheduler_service_pending();
+    return s_armed_vblank_runs - before;
+}
+
+static void armed_runner(CpuState *s) {
+    for (s_armed_own = 0; s_armed_own < 2; s_armed_own++) {
+        s_armed_alarm_runs = s_armed_vtimer_runs = s_armed_vblank_runs = 0u;
+        const uint32_t uid = sr_hle_test_load_prx_image(s_provider_path, PROVIDER_BASE,
+                                                        LATE_OBJ_EXPORT, LIFECYCLE_PATCH_OFF_A_1);
+        s_armed_uid[s_armed_own] = uid;
+        expect(uid != 0u && late_obj_guest_call(s, LATE_OBJ_START_NID, uid, 0u, 0u, 0u, 0u, 0u) == uid &&
+                   (int32_t)s_armed_alarm > 0 && (int32_t)s_armed_vtimer > 0,
+               "armed at unload: the module starts and arms an alarm, a VTimer and a VBLANK handler");
+        if (uid == 0u) return;
+        expect(late_obj_guest_call(s, LATE_OBJ_STOP_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
+                   (int32_t)late_obj_guest_call(s, LATE_OBJ_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) >= 0 &&
+                   sr_hle_test_image_count() == 0u && s_armed_alarm_runs == 0u &&
+                   s_armed_vtimer_runs == 0u && s_armed_vblank_runs == 0u,
+               "armed at unload: the module is gone before its work is due");
+        if (!s_armed_own) {
+            (void)late_obj_guest_call(s, NID_SCE_KERNEL_DELAY_THREAD, ARMED_WAIT_US, 0u, 0u, 0u, 0u, 0u);
+            expect(s_armed_alarm_runs == 1u && s_armed_vtimer_runs == 1u,
+                   "armed at unload: the alarm and the timer each run once (ua-alarm, ua-timer)");
+            expect(armed_raise_vblank() == 1u && armed_raise_vblank() == 1u && armed_raise_vblank() == 1u,
+                   "armed at unload: the VBLANK handler runs at every VBLANK (ua-vblank)");
+        }
+        expect(late_obj_guest_call(s, NID_SCE_KERNEL_CANCEL_ALARM, s_armed_alarm, 0u, 0u, 0u, 0u, 0u) ==
+                       (s_armed_own ? 0u : 0x8002019fu) &&
+                   late_obj_guest_call(s, NID_ARMED_STOP_VT, s_armed_vtimer, 0u, 0u, 0u, 0u, 0u) == 1u &&
+                   late_obj_guest_call(s, NID_ARMED_DELETE_VT, s_armed_vtimer, 0u, 0u, 0u, 0u, 0u) == 0u &&
+                   late_obj_guest_call(s, NID_ARMED_DISABLE, 30u, ARMED_VBLANK_SUB, 0u, 0u, 0u, 0u) == 0u &&
+                   late_obj_guest_call(s, NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, ARMED_VBLANK_SUB, 0u, 0u, 0u,
+                                       0u) == 0u,
+               s_armed_own ? "armed at unload: a handler in the module's own code is still armed (ua-*-own)"
+                           : "armed at unload: the alarm that ran is unknown, the timer still runs and the "
+                             "VBLANK handler is still registered");
+        s_armed_done++;
+    }
+    (void)late_obj_guest_call(s, NID_SCE_KERNEL_DELAY_THREAD, ARMED_WAIT_US, 0u, 0u, 0u, 0u, 0u);
+    expect(armed_raise_vblank() == 0u && s_armed_alarm_runs == 0u && s_armed_vtimer_runs == 0u,
+           "armed at unload: once taken out, none of them runs");
+    s->r[2] = 0u;
+}
+
+static void test_module_unload_cancels_nothing_it_armed(void) {
+    const char *path = HLE_BUILD_ROOT "/hle_provider_armed.prx";
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+    hle_test_setenv("SR_REAL_MODULE_START", "1");
+
+    expect(write_lifecycle_prx(path, 0x5333bbbbu), "armed at unload: synthetic module image written");
+    s_provider_path = path;
+    s_armed_done = 0;
+    s_armed_uid[0] = s_armed_uid[1] = 0u;
+    sr_test_register_guest_fn(PROVIDER_BASE + LIFECYCLE_START_OFF, armed_start);
+    sr_test_register_guest_fn(PROVIDER_BASE + LIFECYCLE_STOP_OFF, lifecycle_stop_fn);
+    for (int own = 0; own < 2; own++) {
+        const uint32_t code = own ? PROVIDER_BASE + PROVIDER_ALARM_OFF : ARMED_STAYS;
+        sr_test_register_guest_fn(code, armed_alarm);
+        sr_test_register_guest_fn(code + 8u, armed_vtimer);
+        sr_test_register_guest_fn(code + 16u, armed_vblank);
+    }
+    sr_test_register_guest_fn(PROVIDER_RUNNER_ENTRY, armed_runner);
+    title_hle_write_cstr(PROVIDER_NAME, "synthetic-armed");
+
+    sched_run(PROVIDER_RUNNER_ENTRY, 0u, 0u);
+    expect(s_armed_done == 2 && s_armed_uid[0] != s_armed_uid[1],
+           "armed at unload: the same file loads twice, each time under its own ID");
+
+    s_cur = -1;
+    remove(path);
+    sr_hle_test_unregister_late_imports(PROVIDER_BASE, PROVIDER_BASE + LIFECYCLE_IMAGE_SIZE);
     hle_test_setenv("SR_REAL_MODULE_START", "0");
     sr_test_guest_fn_reset();
     sr_hle_test_module_reset();
@@ -114191,6 +114311,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_late_prx_unload_keeps_module_owned_objects();
     test_guest_player_unload_leaves_no_threads_or_queues();
     test_provider_unload_leaves_no_timer_or_callback_work();
+    test_module_unload_cancels_nothing_it_armed();
     test_codec_setup_words();
     test_rtc_callback_and_alarm();
     test_rtc_callback_provider_keeps_pending_notification();
