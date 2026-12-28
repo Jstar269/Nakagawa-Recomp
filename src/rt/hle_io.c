@@ -14,6 +14,8 @@
 #define _GNU_SOURCE /* statx birth time when the host provides it */
 #endif
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: files and the disc (#2146) */
+#include "vfpu_tables.h" /* sr_vfpu_sha256: the runtime's SHA-256 */
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "../core/nk_shared_helpers.h"
 #include "nk_memstick_layout.h" /* the card's size, shared with the launcher (#5716) */
@@ -908,9 +910,18 @@ uint32_t h_IoRead(CpuState *s) {
         (uint64_t)result * (sectors ? IO_UMD_SECTOR_BYTES : 1u));
     sched_vtime_refresh();   /* a paced run: the host time the read itself took counts as waited */
     const uint64_t waited_us = sched_vtime_us() - started;
-    if (waited_us < drive_us) sched_delay_current(drive_us - waited_us);
+    if (waited_us < drive_us) sched_delay_parked(drive_us - waited_us, SR_PARK_IO_READ, result, started);
     if (sr_perf_windows_enabled) sr_perf_window_note_umd_us(started, sched_vtime_us());
     return result;
+}
+/* A direct save state put the thread back into the drive's time, which has just ended. */
+uint32_t hle_io_read_restored(void) {
+    uint64_t words[SR_PARK_WORDS], result;
+    uint32_t released;
+    sched_parked_words(words);
+    (void)sched_finish_parked_delay(&result, &released);
+    if (sr_perf_windows_enabled) sr_perf_window_note_umd_us(words[1], sched_vtime_us());
+    return (uint32_t)result;
 }
 /* sceIoLseek32 and sceIoLseek32Async's completion: the same checks and the same seek rule. */
 static uint32_t io_lseek32(CpuState *s, int synchronous) {
@@ -3930,6 +3941,143 @@ static uint32_t h_IoUnassign(CpuState *s) {
     nk_guest_log("IO_ASSIGN: %s -> 0 (%s: is unmounted; paths on it are NO_SUCH_DEVICE until "
             "it is assigned again)\n", call, alias->name);
     return 0u;
+}
+
+/* ---- direct save states (state_direct.h) ---- */
+
+int hle_io_state_quiet(char *why, size_t cap) {
+    for (int i = 0; i < IO_DISC_FETCH_MAX; i++) {
+        if (!s_io_disc_fetches[i]) continue;
+        snprintf(why, cap, "files: thread 0x%x waits for a disc read of the host", s_io_disc_fetches[i]->owner_uid);
+        return 0;
+    }
+    for (size_t fd = 0; fd < sizeof(s_fds) / sizeof(s_fds[0]); fd++) {
+        const Fd *f = &s_fds[fd];
+        const char *what = s_dirfds[fd].used || f->kind == FD_KIND_DIRECTORY ? "a directory listing" :
+                           !f->used ? NULL : f->pgd ? "an encrypted file (PGD)" :
+                           f->flash0 ? NULL : f->archive_vfs ? "a file of a data archive" :
+                           f->enhancement_data ? "a file of an enhancement" :
+                           f->host || f->truncated_bytes ? "a file of the host" : NULL;
+        if (!what) continue;
+        snprintf(why, cap, "files: descriptor %u is %s, still open: %s", (unsigned)fd, what,
+                 f->guest_path[0] ? f->guest_path : s_dirfds[fd].path ? s_dirfds[fd].path : "?");
+        return 0;
+    }
+    return 1;
+}
+
+
+/* SHA-256 of an open host file. Each read of the guest finds its place itself (Fd.off). */
+static int io_host_file_digest(const Fd *f, uint8_t digest[32]) {
+    uint8_t *bytes = f->host && f->size <= 32u * 1024u * 1024u ? (uint8_t *)malloc(f->size ? f->size : 1u) : NULL;
+    const int whole = bytes && io_host_seek(f->host, 0u) == 0 && fread(bytes, 1, f->size, f->host) == f->size;
+    if (whole) sr_vfpu_sha256(bytes, f->size, digest);
+    free(bytes);
+    return whole;
+}
+
+/* A descriptor of a flash0: font: read only, one of the fonts installed here, found again by its name. */
+static void io_font_fd_state_walk(SrStateIo *io, size_t fd) {
+    Fd v = s_fds[fd];
+    uint8_t digest[32] = {0}, held[32];
+    v.host = NULL;
+    SR_STATE_FIELD(io, v);
+    if (io->loading && !io->failed) {
+        Flash0Sources sources;
+        uint32_t size = 0u;
+        if (v.pgd || v.archive_vfs || v.enhancement_data || v.truncated_bytes || v.kind != FD_KIND_FILE || v.writable ||
+            !v.used || (uint32_t)v.async.state > IO_ASYNC_COMPLETE || v.off > v.size ||
+            memchr(v.guest_path, 0, sizeof v.guest_path) == NULL) {
+            sr_state_fail(io, "descriptor %u is not one of a font file", (unsigned)fd);
+            return;
+        }
+        flash0_font_sources(&sources);
+        if (sr_flash0_font_open(v.guest_path, 1u, &sources, &v.host, &size) != 0u || size != v.size) {
+            if (v.host) fclose(v.host);
+            sr_state_fail(io, "the open font %s is not installed here", v.guest_path);
+            return;
+        }
+        if (s_fds[fd].used) hle_fd_release(&s_fds[fd], 0);
+        s_fds[fd] = v;
+    }
+    if (io->failed) return;
+    if (!io_host_file_digest(&s_fds[fd], digest)) {
+        sr_state_fail(io, "the open font %s cannot be read", s_fds[fd].guest_path);
+        return;
+    }
+    memcpy(held, digest, sizeof held);
+    sr_state_bytes(io, held, sizeof held);
+    if (!io->failed && memcmp(held, digest, sizeof held) != 0)
+        sr_state_fail(io, "the open font %s is another one here", s_fds[fd].guest_path);
+}
+
+/* A descriptor of a disc file. Where the file lies is looked up again on the disc of this process. */
+static void io_fd_state_walk(SrStateIo *io, size_t fd) {
+    uint8_t font = s_fds[fd].used && s_fds[fd].flash0;
+    SR_STATE_FIELD(io, font);
+    if (!io->failed && font) {
+        io_font_fd_state_walk(io, fd);
+        return;
+    }
+    Fd v = s_fds[fd];
+    if (v.used && v.kind == FD_KIND_FILE) v.lba = iso_physical_lba(v.lba);
+    SR_STATE_FIELD(io, v);
+    if (io->failed || !io->loading) return;
+    if (v.host || v.pgd || v.archive_vfs || v.enhancement_data || v.truncated_bytes || v.flash0 ||
+        (uint32_t)v.async.state > IO_ASYNC_COMPLETE || v.kind == FD_KIND_DIRECTORY ||
+        memchr(v.guest_path, 0, sizeof v.guest_path) == NULL) {
+        sr_state_fail(io, "descriptor %u is not one a state holds", (unsigned)fd);
+        return;
+    }
+    if (v.used && v.kind == FD_KIND_FILE) {
+        uint32_t lba = 0u, size = 0u;
+        if (iso_lookup(v.guest_path, &lba, &size) != 0 || size != v.size || iso_physical_lba(lba) != v.lba) {
+            sr_state_fail(io, "the open file %s is not where it was on this disc", v.guest_path);
+            return;
+        }
+        v.lba = lba;
+    }
+    if (s_fds[fd].used) hle_fd_release(&s_fds[fd], 0);
+    s_fds[fd] = v;
+}
+
+void hle_io_state_walk(SrStateIo *io) {
+    static const uint8_t none[32];
+    uint8_t disc[32], mark[32];
+    int ready = iso_digest(io->loading ? ISO_FINISH : ISO_CACHED, disc);
+    if (ready != 1) {
+        sr_state_fail(io, "%s", ready ? "cannot read the disc image" : "disc image digest pending");
+        return;
+    }
+    memcpy(mark, disc, sizeof mark);
+    SR_STATE_FIELD(io, mark);
+    if (!io->failed && memcmp(mark, disc, sizeof mark) != 0) {
+        sr_state_fail(io, memcmp(disc, none, sizeof disc) != 0 ? "the disc image is not the one the state was taken with" :
+                                 "the disc image the state was taken with is not open");
+        return;
+    }
+    for (size_t fd = 0; fd < sizeof(s_fds) / sizeof(s_fds[0]) && !io->failed; fd++) io_fd_state_walk(io, fd);
+    SR_STATE_FIELD(io, s_closed_res);
+    SR_STATE_FIELD(io, s_closed_async_state);
+    SR_STATE_FIELD(io, s_io_async_sequence);
+    SR_STATE_FIELD(io, s_io_cwds);
+    for (size_t i = 0; i < sizeof(s_io_cwds) / sizeof(s_io_cwds[0]) && !io->failed; i++)
+        if (memchr(s_io_cwds[i].path, 0, sizeof(s_io_cwds[i].path)) == NULL)
+            sr_state_fail(io, "a working directory's name does not end");
+    if (io->loading && !io->failed) {   /* the descriptors say it: no import looks for a request it does not count */
+        s_io_async_pending = 0u;
+        for (size_t fd = 0; fd < sizeof(s_fds) / sizeof(s_fds[0]); fd++)
+            s_io_async_pending += s_fds[fd].async.state == IO_ASYNC_PENDING;
+    }
+    io_assign_ensure();
+    SR_STATE_FIELD(io, s_io_aliases);
+    for (size_t i = 0; i < IO_ASSIGN_MAX_ALIASES && !io->failed; i++)
+        if (memchr(s_io_aliases[i].name, 0, sizeof(s_io_aliases[i].name)) == NULL)
+            sr_state_fail(io, "an assigned name does not end");
+    SR_STATE_FIELD(io, s_memstick_callbacks);
+    SR_STATE_FIELD(io, s_memstick_callback_count);
+    if (!io->failed && s_memstick_callback_count > MEMSTICK_CALLBACK_MAX)
+        sr_state_fail(io, "%u Memory Stick callbacks", s_memstick_callback_count);
 }
 
 static int s_iofilemgr_handlers_registered;

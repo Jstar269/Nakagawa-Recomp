@@ -122,7 +122,7 @@ final class TitleLibrary {
                     "SR_ADHOC_OFF_FILE", "SR_ADHOC_ROOM_TAG",
                     "SR_ADHOC_PORT_OFFSET", "SR_ADHOC_SERVER", "SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CHEATS",
                     "SR_CHEATS_CHOICES", "SR_CHEATS_FILE", "SR_CODE_CAPTURE", "SR_CONFIRM_BUTTON", "SR_DATAROOT",
-                    "SR_DEBUG", "SR_DEVELOPER_MODE", "SR_DISC_ID", "SR_EXPERIMENTAL_60HZ",
+                    "SR_DEBUG", "SR_DEVELOPER_MODE", "SR_DISC_DIGEST", "SR_DISC_ID", "SR_EXPERIMENTAL_60HZ",
                     "SR_FAST_FORWARD_SPEED", "SR_FONTDIR", "SR_FPS_CAP", "SR_FSDIR", "SR_FULLSCREEN",
                     "SR_GAME_LANGUAGE", "SR_GAME_TITLE",
                     "SR_GLYPHS", "SR_GPU_GE", "SR_GUEST_MEMORY_CHANNEL",

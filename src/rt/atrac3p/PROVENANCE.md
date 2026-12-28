@@ -135,9 +135,9 @@ Each file below keeps its upstream licence header unchanged and carries, just
 under it, the dated notice `Modified by Nakagawa Recomp contributors, <date>.`
 (LGPL-2.1 section 2(a)); its changes are marked `LOCAL DELTA` in the file. The
 notices were added on 2026-11-17 and date each file's changes: `atrac3.c`
-2026-10-20 (the plain AT3 import, #1109), 2026-11-17 and 2026-11-21, `atrac3plus.c` and `sinewin.c`
-2026-08-11 (the first public release), `atrac3plusdec.c` 2026-08-11 and
-2026-11-17.
+2026-10-20 (the plain AT3 import, #1109), 2026-11-17, 2026-11-21 and 2026-12-26, `atrac3plus.c` and `sinewin.c`
+2026-08-11 (the first public release), `atrac3plusdec.c` 2026-08-11,
+2026-11-17 and 2026-12-26.
 
 ### `libavcodec/atrac3.c`
 
@@ -177,6 +177,10 @@ notices were added on 2026-11-17 and date each file's changes: `atrac3.c`
   `tests/native/atrac3p_selftest.c` decodes one synthetic mono sound unit per
   such subband through `atrac3_decode()`; on the n4.4 line each decodes to
   all-zero PCM. This is FFmpeg's fix, not a PSP measurement.
+
+- 2026-12-26 (new bytes need the maintainer's approval at landing): `atrac3_context_state()`, project-authored, moves
+  the decoder's history for a save state (#2146) and checks the values the next frame indexes by. Upstream has no
+  counterpart; no upstream line changed.
 
 ### `libavcodec/atrac3plus.c`
 
@@ -233,6 +237,9 @@ notices were added on 2026-11-17 and date each file's changes: `atrac3.c`
   `ipqf_ctx`, `wave_synth_hist`, and per-channel `spectrum`,
   `wnd_shape_hist`, `gain_data_hist`, `tones_info_hist`) while keeping the
   transform/DSP contexts and static VLC tables alive.
+- `atrac3p_context_state()` (2026-12-26; new bytes need the maintainer's approval at landing): project-authored, as
+  `atrac3_context_state()` above. A channel unit's pointers into its own two-frame histories are moved as which half is
+  the current one. No upstream line changed.
 - The upstream `AVCodec ff_atrac3p_decoder` / `ff_atrac3pal_decoder`
   registrations are kept in an `#if 0` block; the standalone subset is not a
   registered FFmpeg codec.
@@ -288,6 +295,8 @@ contract:
   low-level exports `atrac3p_context_size/init/decode_frame/flush_context/
   close`. No PSP HLE state, no guest pointers, no C++ exceptions; `create`
   forces `AV_CODEC_FLAG_BITEXACT`.
+- `atrac3p_state()` and `atrac3_state()` (2026-12-26) hand the history of a handle's decoder to a caller piece by piece,
+  or take it, for a save state of the same build.
 - `atrac3p_api.c` — thin C wrapper: handle struct holds the `AVCodecContext`,
   planar float decode buffer, per-channel plane pointers, and a padded
   scratch copy of the input frame; the ATRAC3+ float→s16 conversion is

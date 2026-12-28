@@ -107,6 +107,7 @@ display-smoke-run: display-smoke
 		--fake-ffmpeg $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) videorec --build-dir $(DISPLAY_SMOKE_DIR) --in-place \
 		--fake-ffmpeg $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe
+	$(MAKE) display-smoke-direct-state-run
 	$(MAKE) display-smoke-timing-package
 	$(MAKE) display-smoke-cheats-base0
 	$(MAKE) display-smoke-twin-refusal-run
@@ -223,6 +224,31 @@ display-smoke-scene-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atr
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) -o $(BUILD_DIR)/ge-scene-title$(EXE_EXT) \
 		$(BUILD_DIR)/ge-scene-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
 
+# display-smoke-direct-state builds a guest of its own, translated with
+# --state-resume, and saves it in the middle of a run (SR_DIRECT_STATE=1, #2146, #2172): a fresh
+# process loads the state, replays nothing, and every later checkpoint equals the uninterrupted
+# run's. Each load and each save that must be refused is refused by name, the display-smoke build,
+# which has no resume points, among them. No window, GPU or game is needed, and display-smoke-run
+# runs it, so hosted CI runs it wherever it runs the display smoke.
+display-smoke-direct-state: display-smoke
+	$(MAKE) display-smoke-direct-state-run
+
+display-smoke-direct-state-run:
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) generate-direct --out-dir $(DISPLAY_SMOKE_DIRECT_FIXTURE)
+	$(MAKE) all \
+		GAME_NAME=$(DISPLAY_SMOKE_DIRECT_NAME) \
+		GAME_ELF=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/guest.prx \
+		GAME_BASE=$(DISPLAY_SMOKE_BASE) \
+		GAME_ENTRY=$(DISPLAY_SMOKE_BASE) \
+		GAME_PSP_HEADER=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/guest.psp \
+		GAME_EXTRA_ELFS="$(DISPLAY_SMOKE_DIRECT_FIXTURE)/one.prx@runtime $(DISPLAY_SMOKE_DIRECT_FIXTURE)/two.prx@runtime" \
+		TITLE_MANIFEST=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/title.json \
+		BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR) \
+		FUNCS_PER_CHUNK=1 PUBLIC_SAFE=1 \
+		CODEGEN_USER_ARGS=--state-resume
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) direct-state --build-dir $(DISPLAY_SMOKE_DIRECT_DIR) \
+		--plain-build-dir $(DISPLAY_SMOKE_DIR)
+
 # display-smoke-timing-package builds the same guest with a synthetic timing package (category
 # timing_frame_presentation) and runs the full runtime on the no-window presenter (#3946). A run
 # with the package on (SR_EXPERIMENTAL_60HZ=1) executes rewritten game logic, so it is never
@@ -331,6 +357,7 @@ display-smoke-clean:
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_RECORD_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_BASE0_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_TIMING_DIR) clean
+	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR) clean
 
 # Public title qualification (issue #699). title-qualification validates the checked-in
 # public manifests, input profiles and staging declarations without building or launching.
