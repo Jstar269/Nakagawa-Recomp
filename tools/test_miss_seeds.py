@@ -1679,8 +1679,12 @@ class EndToEndTests(_Fixture):
         _run, fields, _miss, _gen = self.build_and_run("no_census", SR_EXEC_SHARE_JSON=str(json_path))
         self.assertEqual(list(fields)[-1], "entry_points_overflow")
         self.assertEqual(fields["interp_instructions"], "3")
-        self.assertEqual(list(json.loads(json_path.read_text(encoding="ascii")))[-1],
-                         "entry_points_overflow")
+        # docs/DEBUGGING.md: only the JSON has the interpreter entry ranking (#2809).
+        report = json.loads(json_path.read_text(encoding="ascii"))
+        self.assertEqual(list(report)[-2:], ["entry_points_overflow", "ranked_entries"])
+        for key in ("aot_instructions", "interp_instruction_share"):
+            self.assertNotIn(key, fields)
+            self.assertNotIn(key, report)
 
     def test_the_floor_stop_names_the_first_interpreter_entry(self):
         # #3910. The switch ends the run before the floor runs an instruction of TARGET.

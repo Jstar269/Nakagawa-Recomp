@@ -4650,9 +4650,9 @@ class AndroidPackageExportTests(unittest.TestCase):
                 self.assertNotIn(name, os.environ)
             self.assertEqual(os.environ[name], "before")
 
-    def _command_args(self, **overrides: Any) -> mock.Mock:
+    def _command_args(self, **overrides: Any) -> types.SimpleNamespace:
         """A build-package command line, as argparse hands it to cmd_build_package."""
-        args = mock.Mock(
+        args = types.SimpleNamespace(
             disc_id="ULUS99998", user_data_root=self.user, target="android",
             enhancement_package=None, experimental_60hz=False, code_hook_package=None,
             ace_cull=False, build_speed=None, progress_json=None, log_file=None,
