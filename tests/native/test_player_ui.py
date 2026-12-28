@@ -4413,7 +4413,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assert_next_ui_active(run["stdout"])
         self.assertEqual(
             self.library_notices(run["stdout"]),
-            ["Your library could not be read, so your games are not shown. Start Nakagawa again. "
+            ["Your library couldn't be read, so your games aren't shown. Start Nakagawa again. "
              "If this message comes back, the library file may be damaged: add your games again."],
             run["stdout"])
         self.assertEqual(run["library"], {"games": []})
@@ -8055,9 +8055,8 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_next_ui_settings_say_when_they_could_not_be_saved(self) -> None:
         """#5585: a change that could not be saved looked saved. Settings says so once the
         change fails, and after Done the library does too."""
-        warning = ("Your settings could not be saved, so your changes will be lost when Nakagawa "
-                   "closes. Free some disk space and check that your user data folder can be "
-                   "written to. Then choose Done in Settings to save them.")
+        warning = ("Your settings couldn't be saved, so your changes will be lost when Nakagawa "
+                   "closes. Free up some space, then choose Done in Settings to try again.")
         run = self.next_ui_run(
             "settings",
             ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100") + self.TO_SETTINGS_BUTTONS
