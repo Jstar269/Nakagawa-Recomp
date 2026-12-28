@@ -3615,7 +3615,7 @@
           "vmmul-q-n", "vmmul-q-s0", "vmmul-q-s1", "vmmul-q-t0", "vmmul-q-t1", "vmmul-q-d0", "vmmul-q-d1",
           "vfpu-prefix-forms-done"
         ],
-        "measurement_note": "PSP-3000, 2026-12-27, probe case vfpu-prefix-forms (293). The 69 forms and seven rows per form are recorded in check_vfpu_prefix_forms_measured. The digests omit the stop_s and stop_d cells. No other widths are covered.",
+        "measurement_note": "Measured by one PSP-3000 launch on 2026-12-27 (boot 455, XMB context; system software 6.61, PSPLink pspver 6.6.0, custom firmware ARK-5 5.3.1) of commit 087a794175ad, case vfpu-prefix-forms (293): 488 records and the done record, all PASS, acceptance-eligible. One console, one launch. The 69 forms and seven rows per form are recorded in check_vfpu_prefix_forms_measured. The digests omit the stop_s and stop_d cells. No other widths are covered.",
         "group": "cpu",
         "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
         "prx": "vfpu_prefix_forms.prx",
