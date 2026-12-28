@@ -61,14 +61,18 @@ VBLANK_SCRIPT = "12 4000 4\n240 0008 4\n"
 # 2026-11-18: first_frame re-pinned. The GE now reads the VRAM word at 0x04084000 as VRAM, not as
 # the CPU's GE status shim, so pixel (0, 264) of the cleared frame holds the clear colour instead of
 # status bits; that one pixel is the only change (same digest on Windows and hosted Linux).
+# 2026-12-28: result_txt re-pinned. A display step on the virtual clock ends at the next VBLANK. It
+# used to add a whole period to the part that had already passed, which lost a VBLANK now and then
+# (#6101). So the program draws 236 frames, not 232, before the scripted START at VBLANK 240. FRAMES
+# and GE_PRIMITIVES, which repeats it, are the only lines that changed.
 CROSS_HOST_DIGESTS: dict[str, dict[str, str]] = {
     "synthetic-allegrex-v1": {
-        "result_txt": "233610c1d4af4c78d6ae41fb9f9fce9a7564f5b37dc5c0684e7850a4ef7f6b5f",
+        "result_txt": "271ca96e47d979552a2cc1a7890f6cdf58c6031e998d76faca251e3d49fad1b3",
         "save_bin": "52abb30ce3f156d815824a3f06c75fa094dd814c8fef673a0c72319d86581f99",
         "first_frame": "vblank=60 84b48de0710aa8df364ee3e26963d396aaed56d915f1718fef0dc8b067ce8168",
     },
     "synthetic-title2-v1": {
-        "result_txt": "233610c1d4af4c78d6ae41fb9f9fce9a7564f5b37dc5c0684e7850a4ef7f6b5f",
+        "result_txt": "271ca96e47d979552a2cc1a7890f6cdf58c6031e998d76faca251e3d49fad1b3",
         "save_bin": "52abb30ce3f156d815824a3f06c75fa094dd814c8fef673a0c72319d86581f99",
         "first_frame": "vblank=60 84b48de0710aa8df364ee3e26963d396aaed56d915f1718fef0dc8b067ce8168",
     },
