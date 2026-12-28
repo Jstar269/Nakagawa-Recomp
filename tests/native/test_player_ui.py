@@ -8697,9 +8697,10 @@ class NativePlayerUiTests(unittest.TestCase):
                          "and nothing is sent or stored")
 
     @staticmethod
-    def saved_unlock_queue(account: str, achievements: tuple[int, ...]) -> bytes:
-        """unlock-queue.bin (nk_achievements.c ach_queue_encode) with these unlocks of account."""
-        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\n" + account.encode()).hexdigest()
+    def saved_unlock_queue(player: str, achievements: tuple[int, ...]) -> bytes:
+        """unlock-queue.bin (nk_achievements.c ach_queue_encode) with these unlocks of player."""
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\n" + player.encode(),
+                            usedforsecurity=False).hexdigest()
         return (b"NKRAQ001" + struct.pack("<II", 2, len(achievements)) + owner.encode() +
                 b"".join(b"0123456789abcdef" * 2 + struct.pack("<IQ", number, 1_780_000_000)
                          for number in achievements))
