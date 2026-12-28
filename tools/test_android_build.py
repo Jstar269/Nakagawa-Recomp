@@ -2711,6 +2711,15 @@ static jobject s_activity;
 static void *SDL_GetAndroidJNIEnv(void) { return s_env; }
 static void *SDL_GetAndroidActivity(void) { return (*s_env)->NewLocalRef(s_env, s_activity); }
 
+static PlayerApp *s_app;
+// STATUS_LEAD
+#define player_ui_saves_job_step NULL
+typedef struct {
+    bool bring_in;
+    PlayerSavesWork saves;
+    char name[NK_MAX_PATH];
+} PlayerUiSavesJob;
+
 struct PlayerUiNk {
     NkUiRouter *router;
     PlayerGameIdentity title_game;
@@ -2722,15 +2731,19 @@ struct PlayerUiNk {
     char saves_ask_name[72];
     bool saves_ask_other_name;
     PlayerSavesPlace saves_place;
-    char saves_status[NK_MAX_PATH + 200];
+    PlayerUiSavesJob *saves_job;
+    bool saves_unsure, saves_list_due, saves_room_due;
+    char saves_status[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
+    char saves_status_now[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     PlayerUiNoteKind saves_status_kind;
 };
 
-/* The card's list of backups, which no scenario reads. */
-static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int index) {
+/* No drawing or background page reads in the host JVM. */
+void player_ui_nk_request_present(PlayerUiNk *player) { (void)player; }
+static void player_ui_saves_look_forget(PlayerUiNk *player) { (void)player; }
+static void player_ui_saves_list_read(PlayerUiNk *player, PlayerApp *app) {
     (void)player;
     (void)app;
-    (void)index;
 }
 
 /* No scenario starts the search for older saves, so there is none to stop. */
@@ -2755,7 +2768,6 @@ typedef struct {
 #define player_ui_test_answer_picker(callback, pick) (abort(), false)
 #define player_take_save_folder_pick(ui, app) ((void)0)
 
-static PlayerApp *s_app;
 static PlayerUiNk s_ui;
 
 static void frame(void) {
@@ -2894,6 +2906,20 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
             function(ui, "bool player_ui_nk_holds_save_pick("),
             function(ui, "bool player_ui_nk_save_pick_waits("),
             function(ui, "void player_ui_nk_cancel_save_pick("),
+            function(ui, "static int player_ui_saves_page_of("),
+            function(ui, "static void player_ui_saves_say_in_library(PlayerApp *app, const char *text) {"),
+            function(ui, "static void player_ui_saves_done_line("),
+            function(ui, "static void player_ui_saves_work_show("),
+            # Run the real add and completion on this thread before Java takes its snapshot.
+            """static void player_ui_saves_job_start(PlayerUiNk *player, PlayerUiSavesJob *job,
+                                                       const char *name) {
+                PlayerApp *app = s_app;
+                player_saves_work_run(&job->saves);
+                player_ui_saves_work_show(player, app, &job->saves, name,
+                                          player_app_saves_work_finish(app, &job->saves));
+                free(job);
+            }""",
+            function(ui, "static void player_ui_saves_work("),
             function(ui, "static void player_ui_saves_add("),
             _between(main, "static uint64_t s_save_sequence;", "/* A title's Enhanced page"),
             function(main, "static void player_release_save_folder("),
@@ -2901,6 +2927,7 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
         ))
         code = _SAVE_ROUTE_C
         for marker, text in {
+            "// STATUS_LEAD": _between(ui, "#define PLAYER_UI_SAVES_STATUS_LEAD_MAX ", "\n"),
             "// TYPES": _between(header, "typedef enum {\n    PLAYER_SAVE_POLL", "\n\n"),
             "// LAUNCHER": launcher,
             "// REQUESTS": _between(main, "    static unsigned s_test_save_serial;\n", "\n    if (app->android_export"),

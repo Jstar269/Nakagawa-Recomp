@@ -241,6 +241,7 @@ static SDL_AtomicInt s_ui_test_enhancement_arrived;
 static SDL_AtomicInt s_ui_test_start_frames;
 /* The library frames that showed a disc check running, which NK_UI_TEST_DISC_CHECK_HOLD_MS=shown
    waits for, and whether that wait ran out. */
+static SDL_AtomicInt s_ui_test_release_removal;
 static SDL_AtomicInt s_ui_test_disc_check_frames;
 static SDL_AtomicInt s_ui_test_disc_check_unseen;
 
@@ -638,6 +639,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_KEY_DOWN_TO;
         event->user.windowID = (Uint32)id;
         event->user.timestamp = most;
+        return 1;
+    }
+    if (strcmp(token, "PLAYER_UI_TEST_RELEASE_REMOVAL") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL;
         return 1;
     }
     /* WAIT_DISC_CHECK=<timeout ms>: until no disc check runs or waits, and a frame drawn after
@@ -3202,6 +3208,14 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_layout = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL) {
+            if (!player_app_removal_running(app)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] removal ended before the last press\n");
+                t->failed = true;
+                *running = false;
+            }
+            SDL_SetAtomicInt(&s_ui_test_release_removal, 1);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK) {
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
@@ -4054,7 +4068,9 @@ void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
     const char *hold = getenv("NK_UI_TEST_REMOVE_HOLD_MS");
     if (!hold || !hold[0]) return;
     const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(stop)) SDL_Delay(1u);
+    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(stop) &&
+           !SDL_GetAtomicInt(&s_ui_test_release_removal)) SDL_Delay(1u);
+    SDL_SetAtomicInt(&s_ui_test_release_removal, 0);
 }
 
 /* NK_UI_TEST_SCREENSHOT_DELAY_MS waits before --screenshot draws its frame, so a test can
