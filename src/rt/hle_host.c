@@ -15,6 +15,8 @@
 #ifdef __3DS__
 #include <3ds/svc.h>
 #include <sys/time.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
 #endif
 
 /* ---- host primitive seam -------------------------------------------------------
@@ -950,6 +952,27 @@ int sr_wide_module_dir_alloc(wchar_t **out) {
     /* A 3DSX ROMFS is mounted independently of the launching executable.
      * Without an explicit module directory there is no /proc/self/exe. */
     return 0;
+#elif defined(__APPLE__)
+    uint32_t raw_cap = 0;
+    (void)_NSGetExecutablePath(NULL, &raw_cap);
+    if (raw_cap == 0) return 0;
+    char *raw = (char *)malloc(raw_cap);
+    if (!raw) return 0;
+    if (_NSGetExecutablePath(raw, &raw_cap) != 0) {
+        free(raw);
+        return 0;
+    }
+    char *resolved = realpath(raw, NULL);
+    wchar_t *full = NULL;
+    int converted = sr_utf8_to_wide_alloc(resolved ? resolved : raw, &full);
+    free(resolved);
+    free(raw);
+    if (!converted) return 0;
+    wchar_t *dir = NULL;
+    int ok = sr_wide_parent_alloc(full, &dir);
+    free(full);
+    *out = dir;
+    return ok;
 #else
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1u);
@@ -1198,6 +1221,7 @@ int ms0_try_legacy_flat_import(const char *guest_path, const char *host_path) {
     if (ferror(src)) ok = 0;
     fclose(src);
     if (fclose(dst) != 0) ok = 0;
+    io_memstick_changed();
     if (!ok) {
         /* A partial copy left in place would be found by the next open, so the import would never
          * run again and the guest would read a truncated save as a whole one. */

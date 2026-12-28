@@ -76,13 +76,16 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    touched. If the library has two entries for the same disc ID, they share the package and the page offers
    no replacement ([below](#import-a-pc-package-for-a-disc-in-the-library)).
 
-6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
-   face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over.
-   The touch pad hides as long as a game controller recognized by the runtime is connected, even when you are
-   not pressing its buttons. In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it
-   and stop its buttons from responding to touch, for all games or just the game whose mapping you're editing.
+6. **Play and pause.** In the game, use the on-screen pad: L and R above, D-pad and stick on the left,
+   face buttons on the right, and Select and Start below. The stick starts where your thumb lands, on it or
+   beside it, and comes along if the thumb slides past its edge.
+   The touch pad hides when you connect a game controller, press one of its buttons or move its stick. Touch
+   the screen to bring it back: the first touch only shows it, the next one presses. If the controller you are
+   playing with disconnects, the game pauses; if you are playing by touch, it goes on.
+   In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it and stop its buttons from
+   responding to touch, for all games or just the game whose mapping you're editing.
    When a game asks a question or shows its saves, tap the answer or the save. Drag a long list to see the rest.
-   To pause, tap the two bars between L and R. Android’s **Back** button or gesture
+   To pause, tap the two bars between L and R, or beside L on a tablet. Android’s **Back** button or gesture
    also opens the pause menu if it reaches the game. If Back dismisses a keyboard first, use Back again
    after the keyboard closes. A controller's **Guide** button also opens the menu if Android delivers it to
    the game. A controller's **Back** button is PSP Select by default. Choose **Resume** to continue, or save
@@ -182,12 +185,29 @@ at install time. The player still asks you to approve each server. The relay use
 native sockets, so it needs no exception to Android's [cleartext policy](https://developer.android.com/reference/android/security/NetworkSecurityPolicy).
 The manifest keeps `usesCleartextTraffic="false"` for components that enforce it.
 
+**Manual check on a device** ([#4957](https://github.com/Jstar269/Nakagawa-Recomp/issues/4957)).
+This uses a public relay. Both players must agree to send the [data listed on the card](ONLINE_FEATURES.md#online-play)
+over an unencrypted connection.
+
+1. Start a fresh [Android log capture](#what-to-report). On the Android device and a second installation
+   with a different console ID, leave **Local play** off. Open **Settings > Online and developer > Online play**.
+   Check that the card names `socom.cc` on both, then choose **TURN ON**.
+   Android needs only the install-time `INTERNET` permission for this public server.
+2. Start the same version of an ad hoc game on both, with cheats and 60 FPS game logic off. Create a room
+   in the game on one and join it on the other. Check that both screens show the other player and that
+   each player's actions appear on the other screen during play.
+3. Look under `nakagawa-title` for `HLE: online ad hoc stack active`. This shows the game entered the
+   network code. Note any login failure, timeout or lobby disconnect. Quit and turn **Online play** off on both.
+4. Record the model, Android version, launcher and package commits, game, server and observations in #4957.
+   Mark **PASS** only with the log line and play in both directions, **BLOCKED** if the peer, relay or
+   log is unavailable, or **FAIL** with the first failed step. Keep raw logs, names and console IDs private.
+
 ## Prerequisites
 
 Command-line tools from the Android SDK are enough; Android Studio is not needed. The versions
 below are the ones this was built and tested with.
 
-- Android SDK with platform `android-37.2`, build-tools 37.0.0, platform-tools, CMake 4.1.2 and
+- Android SDK with platform `android-37.2`, build-tools 37.0.0, platform-tools, CMake 4.4.5 and
   NDK 30.0.16248370 (`android sdk install` from cmdline-tools 23, or the SDK manager).
 - Gradle 9.9.4 (`android/gradle/wrapper/gradle-wrapper.properties` pins it; run
   `gradle -p android wrapper` once to create a local `gradlew`, which stays untracked).
@@ -196,7 +216,8 @@ below are the ones this was built and tested with.
   from #3683 on the buildscript and Android lint classpaths.
 - A JDK from 17 to 27, the versions
   [Gradle 9.9.4 runs on](https://docs.gradle.org/9.9.4/userguide/compatibility.html) (Android
-  Studio's bundled JBR works).
+  Studio's bundled JBR works). CI runs Gradle on Eclipse Temurin 27.0.1.1+4. The app uses Java 17
+  source and target compatibility.
 - Git, for the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 sources the build fetches into
   `build/android-deps` (the commits hosted CI builds for Linux; `android/app/deps.cmake`), or
   checks there when they are declared ([Dependency sources](#dependency-sources)).
@@ -514,12 +535,21 @@ What keeps the two builds equal:
   (`NK_PLAYER_BUILD_EPOCH` in `CMakeLists.txt`). A build outside a Git checkout with no
   `SOURCE_DATE_EPOCH` has no build date, and its `libmain.so` differs from a checkout's.
 
-Measured on Windows 11 with the versions under [Prerequisites](#prerequisites) and the JDK of
-Android Studio, from two clones at different paths sharing one Gradle cache: the two APKs were
-identical. Not yet measured: builds on two machines, on Linux (F-Droid builds on Debian), with
-another JDK, or with `nk.demos`, `nk.titles`
-or `nk.toolchain`. Compare unsigned APKs: signing adds the signature to the file, so a signed APK
-never equals an unsigned build.
+On Debian 13, two clean clones of v0.1.0 (`0034d3ef5af5c8a0e4ab32487b6939005c21a34c`) built the
+unsigned arm64-v8a APK one after the other with separate Gradle user homes and `--no-build-cache`.
+Both used OpenJDK 21.0.13, Gradle 9.9.4, Android Gradle plugin 9.5.3, Kotlin 2.5.0, Android command-line
+tools 23.0, platform `android-37.2` revision 2, build-tools 37.0.0, platform-tools 37.0.3, NDK
+30.0.16248370, CMake 4.1.2, Git 2.56.1, GNU Make 4.4.1 and Python 3.12.14.
+`package_repro_check.py` reported `IDENTICAL` and `sha256sum` confirmed both hashes.
+
+| Clone relative to `/tmp` | Unsigned APK SHA-256 |
+| --- | --- |
+| `a/nakagawa` | `ba4ccfac40d8262197ea25159a0710cb9c38a07ca053bf2468830cfc03b0427d` |
+| `longer-name/b/nakagawa` | `ba4ccfac40d8262197ea25159a0710cb9c38a07ca053bf2468830cfc03b0427d` |
+
+An earlier Windows 11 check with Android Studio's JDK and a shared Gradle cache also produced two
+identical APKs. Builds across machines or JDKs and builds with `nk.demos`, `nk.titles` or
+`nk.toolchain` remain untested. Compare unsigned APKs because signing changes the file.
 
 ### A title library from the package route
 
@@ -581,7 +611,9 @@ does it copy the file to private storage with the checked copy a picked disc ima
 `files/package-import/`. Import then runs unchanged on what was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
 says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
 cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
-folders are still the export. This route is Experimental, like the rest of the Android build route; the picker round
+folders are still the export. A title manifest allows a guest module name of up to 128 characters, but the exported
+file at most 64. An Android export stops before the build and names the module with `ANDROID_MODULE_NAME_TOO_LONG`.
+This route is Experimental, like the rest of the Android build route; the picker round
 trip on a device is unverified until a device result is recorded here.
 
 The file is read as untrusted input. All integers are little-endian.
@@ -1183,9 +1215,19 @@ system answered once per change (the `nakagawa-title` lines of the capture above
   and the frame rate the system chose.
 - **A performance hint for the game thread.** An `APerformanceHint` session (Android 13) with the
   frame period as its target, reported the thread's CPU time per picture, so the system can place
-  the thread on a larger core and raise its clock when a picture runs long. The log says once
-  whether the session was granted. The scheduler's own raise to high priority also says, once per
-  thread, the nice value it got (`sched: the host granted high priority`).
+  the thread on a larger core and raise its clock when a picture runs long. The period is
+  16.68 ms. It becomes the game's own, with Ace off too (33.37 ms for a game that shows 30 pictures
+  a second), when the rate is steady and most of the last 32 pictures needed less than 16.68 ms. The
+  rate alone is not enough, because a 60 FPS game that is too slow for the phone shows 30 too. The
+  longer period ends when that has not been seen again for 30 seconds, and at once when the game
+  gets faster; after that it comes back 30 seconds later at the earliest. A picture that stands
+  still does not change it. A game that redraws one buffer instead of changing between two counts
+  as such a picture, so with Ace off it keeps 16.68 ms. Not known, because nothing here was measured
+  on a device: what the longer period does to the clocks. A 30 FPS game that always needs more than
+  16.68 ms keeps the shorter period, and a 60 FPS game that waits for the GPU can get the longer
+  one. The log says once whether the session was granted, and names each new period.
+  The scheduler's own raise to high priority also says, once per thread, the nice value it got
+  (`sched: the host granted high priority`).
 
 With `SR_PERF=1` the `PERF_PACING` line (see [`DEBUGGING.md`](DEBUGGING.md)) carries the present's
 acquire, fence and queue time, the VBLANK waits that had a VBLANK owed first, and the core the game
@@ -1214,7 +1256,7 @@ file and `NK_ANDROID_TEST_DIR`, a folder under `/data/local/tmp`:
 
 ```bash
 cmake -S . -B build/android-arm64-ctest -G Ninja \
-  -DCMAKE_MAKE_PROGRAM=$ANDROID_HOME/cmake/4.1.2/bin/ninja.exe \
+  -DCMAKE_MAKE_PROGRAM=$ANDROID_HOME/cmake/4.4.5/bin/ninja.exe \
   -DCMAKE_TOOLCHAIN_FILE=$ANDROID_HOME/ndk/30.0.16248370/build/cmake/android.toolchain.cmake \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DBUILD_PLAYER=OFF \
   -DNK_ANDROID_TEST_DIR=/data/local/tmp/<folder>
@@ -1268,8 +1310,8 @@ section covers building it and putting it in the APK.
      --bionic <bionic clone> --extra <pinned files> \
      --make-tarball <dl>/make-4.4.1.tar.gz \
      --python-tarball <dl>/python-3.15.3-aarch64-linux-android.tar.gz \
-     --sh C:/msys64/usr/bin/sh.exe --cmake <sdk>/cmake/4.1.2/bin/cmake.exe \
-     --ninja <sdk>/cmake/4.1.2/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
+     --sh C:/msys64/usr/bin/sh.exe --cmake <sdk>/cmake/4.4.5/bin/cmake.exe \
+     --ninja <sdk>/cmake/4.4.5/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
    ```
 
    The first build takes about three hours at `--jobs 3`; each stage keeps a `.done` stamp, so an
@@ -1528,7 +1570,7 @@ first download on Android, and vibration with a rumble feature, which no platfor
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the device | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. While the app is in the background the scheduler holds the game: no guest time, VBLANK or alarm passes for the time away, its sound is held once, and a pause menu left open stays open on return. The same holds during text entry or a dialog, and when the background and return events come in one event poll or in two, with SDL holding its event pump until the return. SDL sends these events to event watches only and queues none, so the window's watch takes them ([#5929](https://github.com/Jstar269/nakagawa-recomp/issues/5929)). Closing the title while it is in the background ends the hold, and the game gets its usual time to finish. Losing focus alone does not pause the game. Checked by host selftests only; the scheduler's background hold has not run on a device. |
-| Input | SDL gamepads reach the runtime's ordinary input path. Without a controller the game window draws an on-screen touch pad (#4211): L and R in the top corners with Pause between them, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). While a game controller is open the pad hides and touches on it press nothing (a finger held as the controller connects lets go; touch works again as soon as the last controller disconnects). A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. The host touch and in-game UI selftests cover the pad. Device testing is pending. |
+| Input | SDL gamepads reach the runtime's ordinary input path. The game window draws an on-screen touch pad (#4211) unless a controller is in use: L and R in the top corners (on a tablet lower, at the sides) with Pause between them, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). Notes, the speed readout and the warnings then stand beside the zones instead of in their corners; when no place is free, a note lies over the picture's top middle. The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). Its size is the screen's height, held between 56 and 72 mm on the glass (#5859): the display's scale, SDL's `densityDpi / 160`, times 160 pixels per inch gives the millimetres, and a scale no screen has leaves the screen's share. On a higher screen the pad sits low at the side edges, and from 600 dp on Pause is beside L. The stick is centred where a finger lands in or near its zone and follows a finger past its rim, and is drawn there until the finger lifts; a finger lets go of a button 0.03 pad heights outside its edge, short of the next zone (#5858). With a game controller open, what was used last decides (#5860): connecting it, a button, a trigger or its stick past the dead zone hides the pad, and a finger on the pad lets go; a touch shows the pad again and presses nothing itself. A stick that drifts, or that something holds where it was at that touch, does not hide it. Losing the controller pauses the game only while it was the one in use, and the pad is back once the last controller disconnects. A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. The host touch and in-game UI selftests cover the pad. Device testing is pending. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
 | Devices | The showcase APK results above are from the emulator. Four retail games have started from unchanged PC exports on one phone and reached their first screens ([what was seen](#build-the-package-on-the-pc-experimental)); none was played beyond those screens in that test, so gameplay from an unchanged PC export remains unverified, and the one title screen measured drew 11.6 frames per second. Earlier retail runs on a handheld were made under other conditions (same section). The native test set has run on one physical arm64 Android 16 handheld ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
 

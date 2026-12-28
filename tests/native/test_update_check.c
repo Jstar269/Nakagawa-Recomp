@@ -13,8 +13,10 @@
  * time from a fixed label (test_key below), so no key is stored anywhere: an Ed25519
  * key for the .minisig and an SLH-DSA-SHA2-128s key for the post-quantum .minisig2
  * (NK_SIG_TEST_SIGNER compiles in the TEST-ONLY signer). They are not the
- * update-signing keys and verify nothing outside this test. Real minisign output and
- * NIST's SLH-DSA vectors are checked in tests/native/test_nk_sig.c. */
+ * update-signing keys and verify nothing outside this test. test_published_release checks
+ * what those keys did sign, the published v0.1.0 checksum, with the public keys the build
+ * embeds. Real minisign output and NIST's SLH-DSA vectors are checked in
+ * tests/native/test_nk_sig.c. */
 
 #if defined(__linux__) && !defined(__ANDROID__)
 /* unshare(CLONE_NEWUSER): the Linux install run as a user namespace's root (#5102). */
@@ -1686,6 +1688,257 @@ static void test_download(void) {
     printf("[UPDATE_CHECK_TEST] download verification: PASS\n");
 }
 
+/* ---- The first signed release ----------------------------------------------------- */
+
+/* v0.1.0's Windows checksum file and its two signatures, byte for byte as they stand beside the ZIP
+   on https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0 (#4978). The minisign program
+   made them with the owner's update-signing keys, whose public halves this build embeds. After
+   a key change, the first release signed with the new key takes their place
+   (docs/RELEASE_SIGNING.md). */
+#define V010_ZIP_NAME "nakagawa-recomp-0.1.0-windows-x64.zip"
+#define V010_ZIP_SHA256 "f25c6be089c7c48baaa7e789efab895508dbdeca5c25d2a2d5e44725568b55d4"
+#define V010_TRUSTED_COMMENT "trusted comment: nakagawa-recomp 0.1.0 windows-x64 zip checksum\n"
+static const char k_v010_checksum[] = V010_ZIP_SHA256 "  " V010_ZIP_NAME "\r\n";
+static const char k_v010_minisig[] =
+    "untrusted comment: signature from minisign secret key\n"
+    "RUTf1qM4MZEMRG0rgjOPyY2ewUruCiojD0+7V4h80t4Zxr1lJSqssfXZi8bXVA6u1zX0HdSXcspIP+j51oecm2oD"
+    "+F0oaZFErwo=\n"
+    V010_TRUSTED_COMMENT
+    "XmineJ7o+T2u85zq0FtdWOlYZqwUzCDtYvaf5SOWI+LFrceRMIrmHNJ3y7NqoYMEAFZqxdYXYyyuiRZAewjiAg==\n";
+static const char k_v010_minisig2[] =
+    "untrusted comment: signature from minisign2 secret key\n"
+    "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"
+    "AnxbADF2HQbVA1qw"
+    "\n"
+    V010_TRUSTED_COMMENT;
+
+#if defined(NK_UPDATE_SIGNING_KEY) && defined(NK_UPDATE_SIGNING_KEY_PQ)
+/* The three published texts as the player reads them; an error code, or "" when they are trusted. */
+static const char *v010_verdict(const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
+                                const char *checksum, const char *minisig, const char *minisig2,
+                                char sha[65], NkUpdateError *error) {
+    bool trusted = nk_update_expected_sha256(release, keys, checksum, strlen(checksum), minisig,
+                                             strlen(minisig), minisig2, strlen(minisig2), sha,
+                                             error);
+    assert(trusted == (error->code[0] == '\0') && trusted == (sha[0] != '\0'));
+    return error->code;
+}
+
+/* A copy of text with one character, the one at offset on its line-th line, changed to another
+   base64 character. The caller frees it. */
+static char *with_one_change(const char *text, int line, size_t offset) {
+    char *copy = (char *)malloc(strlen(text) + 1u);
+    char *at = copy;
+    assert(copy);
+    memcpy(copy, text, strlen(text) + 1u);
+    while (line-- > 1) at = strchr(at, '\n') + 1;
+    assert(offset < strcspn(at, "\n"));
+    at[offset] = at[offset] == 'A' ? 'B' : 'A';
+    return copy;
+}
+
+static void test_published_release(void) {
+    static const struct {
+        bool pq;
+        int line;
+        size_t offset;
+    } changes[] = {
+        { false, 2, 40 },     /* .minisig: the signature of the checksum file */
+        { false, 4, 40 },     /* .minisig: the signature of the trusted comment */
+        { true, 2, 20 },      /* .minisig2: the first, a middle and the last part of the signature */
+        { true, 2, 5000 },
+        { true, 2, 10480 },
+    };
+    NkUpdateSigningKeys keys;
+    NkUpdateRelease release = synthetic_release();
+    NkUpdateError error;
+    FakeNet net;
+    char sha[65];
+    char downloads[NATIVE_TEST_PATH_MAX];
+    char zip[NATIVE_TEST_PATH_MAX + 64];
+    char expected_zip[NATIVE_TEST_PATH_MAX + 192];
+    assert(nk_update_builtin_signing_keys(&keys));
+    snprintf(release.tag, sizeof(release.tag), "v0.1.0");
+    snprintf(release.version, sizeof(release.version), "0.1.0");
+    snprintf(release.zip_name, sizeof(release.zip_name), V010_ZIP_NAME);
+    snprintf(release.zip_url, sizeof(release.zip_url), DOWNLOAD "v0.1.0/" V010_ZIP_NAME);
+    snprintf(release.checksum_url, sizeof(release.checksum_url),
+             DOWNLOAD "v0.1.0/" V010_ZIP_NAME ".sha256");
+    snprintf(release.signature_url, sizeof(release.signature_url),
+             DOWNLOAD "v0.1.0/" V010_ZIP_NAME ".sha256.minisig");
+    snprintf(release.signature_pq_url, sizeof(release.signature_pq_url),
+             DOWNLOAD "v0.1.0/" V010_ZIP_NAME ".sha256.minisig2");
+
+    /* The keys in this build trust the release that the owner signed. */
+    assert(strcmp(v010_verdict(&release, &keys, k_v010_checksum, k_v010_minisig, k_v010_minisig2,
+                               sha, &error), "") == 0);
+    assert(strcmp(sha, V010_ZIP_SHA256) == 0);
+
+    /* One changed character in either signature, or in the file they sign: nothing is trusted. */
+    for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+        char *changed = with_one_change(changes[i].pq ? k_v010_minisig2 : k_v010_minisig,
+                                        changes[i].line, changes[i].offset);
+        assert(strcmp(v010_verdict(&release, &keys, k_v010_checksum,
+                                   changes[i].pq ? k_v010_minisig : changed,
+                                   changes[i].pq ? changed : k_v010_minisig2, sha, &error),
+                      "UPDATE_SIGNATURE_INVALID") == 0);
+        free(changed);
+    }
+    {
+        char *changed = with_one_change(k_v010_checksum, 1, 0);
+        assert(strcmp(v010_verdict(&release, &keys, changed, k_v010_minisig, k_v010_minisig2, sha,
+                                   &error), "UPDATE_SIGNATURE_INVALID") == 0);
+        free(changed);
+    }
+
+    /* The player's download takes the published files as they are: it asks for the ZIP, which it
+       does only after both signatures hold, and keeps nothing that is not the ZIP they name. The
+       real ZIP, 283 MB, is not in this test. */
+    snprintf(downloads, sizeof(downloads), "%s%cdownloads", native_test_get_root(),
+             nk_platform_path_separator());
+    snprintf(expected_zip, sizeof(expected_zip), "%s%c%s", downloads,
+             nk_platform_path_separator(), release.zip_name);
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, release.checksum_url, k_v010_checksum, strlen(k_v010_checksum));
+    add_answer(&net, release.signature_url, k_v010_minisig, strlen(k_v010_minisig));
+    add_answer(&net, release.signature_pq_url, k_v010_minisig2, strlen(k_v010_minisig2));
+    add_answer(&net, release.zip_url, "hello", 5);
+    assert(!nk_update_download(fake_open, &net, &release, &keys, downloads, NULL, NULL, zip,
+                               sizeof(zip), NULL, &error));
+    assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0 && net.request_count == 4);
+    assert(zip[0] == '\0');
+    assert_nothing_left(expected_zip);
+    printf("[UPDATE_CHECK_TEST] the published v0.1.0 checksum and its two signatures: PASS\n");
+}
+#else
+static void test_published_release(void) {
+    (void)k_v010_checksum;
+    (void)k_v010_minisig;
+    (void)k_v010_minisig2;
+    printf("[UPDATE_CHECK_TEST] SKIP the published v0.1.0 signatures: this build embeds no "
+           "update-signing keys\n");
+    g_skipped++;
+}
+#endif
+
 /* ---- The download's SHA-256, the same on every host (#5102) ----------------------- */
 
 /* package_builder_download_verified over size bytes served by the fake transport, against
@@ -2200,6 +2453,8 @@ enum {
     T_CURLOPT_WRITEDATA = 10001,
     T_CURLOPT_URL = 10002,
     T_CURLOPT_USERAGENT = 10018,
+    T_CURLOPT_HTTPAUTH = 107,
+    T_CURLOPT_XOAUTH2_BEARER = 10220,
     T_CURLOPT_LOW_SPEED_LIMIT = 19,
     T_CURLOPT_LOW_SPEED_TIME = 20,
     T_CURLOPT_HEADERDATA = 10029,
@@ -2274,6 +2529,8 @@ static struct {
     size_t requests;             /* transfers started */
     char urls[8][3200];
     char user_agent[200];
+    long auth;
+    char bearer[64];
     FakeCurlLong longs[160];
     size_t long_count;
     int easy_inits, easy_cleanups, multi_inits, multi_cleanups, removes;
@@ -2342,6 +2599,8 @@ static int fake_curl_easy_setopt(void *easy, int option, ...) {
                      (const char *)pointer);
         } else if (option == T_CURLOPT_USERAGENT) {
             snprintf(g_curl.user_agent, sizeof(g_curl.user_agent), "%s", (const char *)pointer);
+        } else if (option == T_CURLOPT_XOAUTH2_BEARER) {
+            snprintf(g_curl.bearer, sizeof(g_curl.bearer), "%s", (const char *)pointer);
         } else if (option == T_CURLOPT_PROTOCOLS_STR) {
             g_curl.https_only = strcmp((const char *)pointer, "https") == 0;
         } else if (option == T_CURLOPT_HEADERDATA) {
@@ -2364,6 +2623,7 @@ static int fake_curl_easy_setopt(void *easy, int option, ...) {
             case T_CURLOPT_FOLLOWLOCATION: g_curl.follow = value; break;
             case T_CURLOPT_PROTOCOLS: g_curl.https_only = value == T_CURLPROTO_HTTPS; break;
             case T_CURLOPT_NOSIGNAL: assert(value == 1); break;
+            case T_CURLOPT_HTTPAUTH: g_curl.auth = value; break;
             /* WinHTTP's limits: 15 s to connect, 30 s without a byte. */
             case T_CURLOPT_CONNECTTIMEOUT_MS: assert(value == 15000); break;
             case T_CURLOPT_LOW_SPEED_LIMIT: assert(value == 1); break;
@@ -2980,7 +3240,7 @@ static void test_curl_check(const PackageCurlApi *api) {
 static void test_curl_offline(const PackageCurlApi *api) {
     PackageHttpCancel *cancel = package_http_cancel_create();
     CurlTransport transport = curl_transport(api, cancel);
-    PackageCurlClient client = { api, cancel };
+    PackageCurlClient client = { api, cancel, NULL };
     PackageHttpResponse response;
     PackageHttpHop hop;
     unsigned char part[4];
@@ -3126,6 +3386,7 @@ static bool curl_get(const PackageCurlApi *api, PackageHttpCancel *cancel, const
     PackageCurlClient client;
     client.api = api;
     client.cancel = cancel;
+    client.key = NULL;
     return package_http_curl_get_once(&client, url, user_agent, hop);
 }
 
@@ -3155,6 +3416,42 @@ static void test_curl_answers(const PackageCurlApi *api) {
     size_t got = 0;
     client.api = api;
     client.cancel = NULL;
+    client.key = NULL;
+    /* The keyed GET's client (#2810): the key as libcurl's own bearer option, for that request
+       only, redirects still not followed; a key that is no header value sends nothing. */
+    {
+        static const char *const bad_keys[] = { "", "two words", "a\r\nCookie: b" };
+        fake_curl_reset();
+        (void)fake_curl_answer("HTTP/1.1 302 Found\r\nLocation: https://example.com/a\r\n\r\n", NULL);
+        client.key = "synthetic-key";
+        assert(package_http_open_once(package_http_curl_get_once, &client, &options, url,
+                                      NK_UPDATE_DOWNLOAD_HOSTS, &response));
+        assert(response.http_status == 302 && g_curl.requests == 1 && g_curl.follow == 0);
+        assert(g_curl.auth == 64 && strcmp(g_curl.bearer, "synthetic-key") == 0);
+        assert(strstr(g_curl.urls[0], "synthetic-key") == NULL);
+        response.close(response.context);
+        assert_curl_idle();
+        for (size_t i = 0; i < sizeof(bad_keys) / sizeof(bad_keys[0]); i++) {
+            fake_curl_reset();
+            client.key = bad_keys[i];
+            assert(!package_http_curl_get_once(&client, url, NK_UPDATE_USER_AGENT, &hop));
+            assert(g_curl.requests == 0 && g_curl.bearer[0] == '\0');
+            assert(!package_builder_native_transport_get_with_key(
+                NULL, "https://example.com/", "example.com", bad_keys[i], &response));
+        }
+        client.key = NULL;
+        fake_curl_reset();
+        (void)fake_curl_answer(OK_HEADERS, "hello");
+        assert(package_http_curl_get_once(&client, url, NK_UPDATE_USER_AGENT, &hop));
+        assert(g_curl.auth == 0 && g_curl.bearer[0] == '\0');
+        hop.close(hop.context);
+        assert_curl_idle();
+        /* One host only, and the address must be on it. */
+        assert(!package_builder_native_transport_get_with_key(
+            NULL, "https://example.com/", "example.com;example.org", "k", &response));
+        assert(!package_builder_native_transport_get_with_key(
+            NULL, "https://example.org/", "example.com", "k", &response));
+    }
     /* A redirect's Location, however the server cased and spaced the header. */
     fake_curl_reset();
     (void)fake_curl_answer("HTTP/1.1 302 Found\r\nlOCATION: \t" ASSET_HOST "a  \r\n"
@@ -3167,9 +3464,11 @@ static void test_curl_answers(const PackageCurlApi *api) {
     /* An interim answer's Location is not the answer's. */
     fake_curl_reset();
     (void)fake_curl_answer("HTTP/1.1 103 Early Hints\r\nLocation: https://example.com/early\r\n"
-                           "\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "hello");
+                           "Content-Type: text/html\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
+                           "content-type: application/json; charset=utf-8\r\n\r\n", "hello");
     assert(curl_get(api, NULL, url, NK_UPDATE_USER_AGENT, &hop));
     assert(hop.status == 200 && hop.location == NULL);
+    assert(strcmp(hop.media_type, "application/json; charset=utf-8") == 0);
     assert(hop.has_content_length && hop.content_length == 5u);
     assert(hop.read(hop.context, bytes, sizeof(bytes), &got) && got == 5u);
     assert(memcmp(bytes, "hello", 5u) == 0);
@@ -3254,7 +3553,7 @@ static void test_curl_answers(const PackageCurlApi *api) {
         assert(!package_http_open_following(package_http_curl_get_once, &client, &options,
                                             DOWNLOAD "v0.0.2/a b", UPDATE_HOSTS, &response));
         assert(g_curl.requests == 0 && response.refused != NULL && response.http_status == 0);
-        /* So is a request a cancel ended between two hops, as on Windows. */
+        /* A cancel between hops cannot undo the first request. */
         RedirectThenCancel cancelled;
         memset(&cancelled, 0, sizeof(cancelled));
         cancelled.client = client;
@@ -3263,9 +3562,9 @@ static void test_curl_answers(const PackageCurlApi *api) {
         script_hop(&cancelled.script, 302, ASSET_HOST "a", NULL);
         assert(!package_http_open_following(redirect_then_cancel, &cancelled, &options, url,
                                             UPDATE_HOSTS, &response));
-        assert(g_curl.requests == 0 && response.http_status == 0);
-        assert(response.refused &&
-               strcmp(response.refused, "refused: the request was canceled") == 0);
+        assert(cancelled.script.requests == 1 && g_curl.requests == 0);
+        assert(!response.refused && !response.http_status && !response.read);
+        assert(response.failure && strcmp(response.failure, "the request was cancelled") == 0);
         package_http_cancel_destroy(cancelled.client.cancel);
         assert_curl_idle();
     }
@@ -3502,9 +3801,9 @@ static void test_curl_cancel(const PackageCurlApi *api) {
     fake_curl_answer(OK_HEADERS, "hello")->stall = true;
     assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
     assert(g_curl.requests == 1 && g_curl.polls == 3 && response.read == NULL);
-    /* Refused, as WinHTTP's transport reports it, not a failure of the network (#5168). */
-    assert(response.refused && strcmp(response.refused, "refused: the request was canceled") == 0);
-    assert(response.failure == NULL && response.http_status == 0);
+    /* Named as WinHTTP's transport names it (#5168). It may have been sent, so it is no refusal. */
+    assert(response.failure && strcmp(response.failure, "the request was cancelled") == 0);
+    assert(response.refused == NULL && response.http_status == 0);
     assert_curl_idle();
     /* Once cancelled, nothing more is sent. */
     fake_curl_reset();
@@ -3522,6 +3821,7 @@ static void test_curl_cancel(const PackageCurlApi *api) {
         assert(cancel != NULL);
         client.api = api;
         client.cancel = options.cancel = cancel;
+        client.key = NULL;
         fake_curl_reset();
         g_curl.cancel = cancel;
         g_curl.cancel_at_poll = i < 2 ? 1 : 0;
@@ -3532,9 +3832,8 @@ static void test_curl_cancel(const PackageCurlApi *api) {
                                        UPDATE_HOSTS, &response));
         assert(g_curl.requests == 1 && response.read == NULL);
         if (i < 2) {
-            assert(response.refused &&
-                   strcmp(response.refused, "refused: the request was canceled") == 0);
-            assert(response.failure == NULL);
+            assert(response.failure && strcmp(response.failure, "the request was cancelled") == 0);
+            assert(response.refused == NULL);
         } else {
             assert(response.refused == NULL && response.failure &&
                    strcmp(response.failure, "Timeout was reached") == 0);
@@ -5492,6 +5791,7 @@ int main(int argc, char **argv) {
     test_signatures();
     test_check_failures();
     test_download();
+    test_published_release();
     test_download_hash();
     test_redirect_rule();
     test_linux_transport();

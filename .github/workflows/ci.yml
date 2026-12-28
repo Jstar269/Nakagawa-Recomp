@@ -378,14 +378,24 @@ jobs:
         # markers are ignored. Content over a size limit is skipped with only a
         # warning and exit 0, so the step fails on that warning; the blob limit
         # is raised to GitHub's 100 MiB file limit.
+        # A pull request's commits are scanned twice, with its own exceptions and with
+        # those of its base commit, and both scans must be clean: an exception that the
+        # pull request adds does not excuse its commits (#5382). Every other event has no
+        # base commit here and reads the checkout's file alone.
         run: |
           set -euo pipefail
           revision=HEAD
+          configs=(.betterleaks.toml)
           if [ -n "$BASE_SHA" ]; then
             revision="${BASE_SHA}..HEAD"
+            git show "$BASE_SHA:.betterleaks.toml" > "$RUNNER_TEMP/betterleaks-base.toml"
+            configs+=("$RUNNER_TEMP/betterleaks-base.toml")
           fi
           log="$RUNNER_TEMP/betterleaks-history.log"
-          "$BETTERLEAKS_BIN" git . --config .betterleaks.toml --redact --validate=false --analyze=false --no-allow-signatures --include=merges --git-max-blob-mib=100 --revision="$revision" 2>&1 | tee "$log"
+          for config in "${configs[@]}"; do
+            echo "Scanning $revision with the exceptions in $config"
+            "$BETTERLEAKS_BIN" git . --config "$config" --redact --validate=false --analyze=false --no-allow-signatures --include=merges --git-max-blob-mib=100 --revision="$revision" 2>&1 | tee -a "$log"
+          done
           if grep -F -q 'skipped Git content over a limit' "$log"; then
             echo "::error::Betterleaks skipped Git content over a size limit, so the history scan is incomplete"
             exit 1
@@ -3513,9 +3523,16 @@ jobs:
           # that status would fail the step, so only sdkmanager's own status counts.
           { yes || true; } | "$sdkmanager" --licenses > /dev/null
           "$sdkmanager" --install "platforms;android-37.2" "build-tools;37.0.0" \
-            "ndk;30.0.16248370" "cmake;4.1.2" > /dev/null
+            "ndk;30.0.16248370" "cmake;4.4.5" > /dev/null
           test -d "$ANDROID_HOME/ndk/30.0.16248370"
-          test -x "$ANDROID_HOME/cmake/4.1.2/bin/cmake"
+          test -x "$ANDROID_HOME/cmake/4.4.5/bin/cmake"
+
+      - name: Install Temurin JDK for Gradle
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '27.0.1.1+4'
+          set-default: false
 
       - name: Install the pinned Gradle distribution
         run: |
@@ -3609,7 +3626,7 @@ jobs:
             exit "$status"
         run: |
           set -euo pipefail
-          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export JAVA_HOME="$JAVA_HOME_27_X64"
           # Without its verification metadata Gradle checks nothing, whatever the mode says.
           grep -Fq '<verify-metadata>true</verify-metadata>' android/gradle/verification-metadata.xml
           # The first attempt runs in the Gradle user home the store was restored into.

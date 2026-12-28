@@ -2191,23 +2191,164 @@ static const char *data_loose_key_for_mount(const char *key, const char *mount) 
     return key[mount_len] == '/' ? key + mount_len + 1u : NULL;
 }
 
+/* Open a loose file by the disc's name for it. Setup stores a name outside ASCII in its escaped
+ * form (sr_vfs_host_name_from_disc); a file someone put there under the name itself is still
+ * found, where the host can spell that name. */
+static int data_loose_stored_file_open(const char *root_utf8, const char *key,
+                                       FILE **file_out, uint32_t *size_out) {
+    if (!root_utf8 || !key || !key[0]) return 0;
+    char *stored = NULL;
+    int storable = sr_vfs_host_path_from_disc_alloc(key, &stored);
+    if (storable < 0) return -1;
+    int result = storable ? data_loose_file_open_at(root_utf8, stored, file_out, size_out) : 0;
+    free(stored);
+    if (result == 0 && sr_vfs_has_plain_host_spelling(key))
+        result = data_loose_file_open_at(root_utf8, key, file_out, size_out);
+    return result;
+}
+
 int data_loose_file_open(const char *key, FILE **file_out,
                                 uint32_t *size_out) {
     if (file_out) *file_out = NULL;
     if (size_out) *size_out = 0;
     if (!key || !key[0]) return 0;
-    int primary_result = data_loose_file_open_at(s_data_root_utf8, key,
+    int primary_result = data_loose_stored_file_open(s_data_root_utf8, key,
                                                   file_out, size_out);
     if (primary_result != 0) return primary_result;
     for (size_t i = 0; i < s_data_loose_root_count; i++) {
         const char *relative = data_loose_key_for_mount(key,
                                                         s_data_loose_roots[i].mount);
         if (!relative || !relative[0]) continue;
-        int result = data_loose_file_open_at(s_data_loose_roots[i].host_utf8,
+        int result = data_loose_stored_file_open(s_data_loose_roots[i].host_utf8,
                                              relative, file_out, size_out);
         if (result != 0) return result;
     }
     return 0;
+}
+
+/* The folder stored as `relative` below the primary data root; data_loose_folder_find's results. */
+static int data_loose_folder_find_at(const char *relative, char **path_out, int *fd_out) {
+    static const char outside[] =
+        "host_data: LOOSE_DATA_OUTSIDE_ROOT: a link leads a loose folder's path out of its data root; "
+        "refused\n";
+    char *path = data_loose_path_alloc(s_data_root_utf8, relative);
+    if (!path) return SR_DATA_FOLDER_REFUSED;
+    int result = SR_DATA_FOLDER_FOUND;
+#ifdef _WIN32
+    (void)fd_out;
+    wchar_t *wide = NULL;
+    WIN32_FILE_ATTRIBUTE_DATA attributes;
+    if (!sr_wide_path_alloc(path, &wide)) {
+        result = SR_DATA_FOLDER_REFUSED;
+    } else if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &attributes)) {
+        result = SR_DATA_FOLDER_MISSING;
+    } else if (!(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        result = SR_DATA_FOLDER_NOT_FOLDER;
+    } else if (attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        fputs(outside, stderr);
+        result = SR_DATA_FOLDER_REFUSED;
+    } else {
+        /* The attributes are the last part's; a link in a middle folder shows in the final path. */
+        wchar_t *root = data_root_final_path_alloc(s_data_root_utf8);
+        wchar_t *final = root ? data_root_final_path_alloc(path) : NULL;
+        if (!final) {
+            fputs("host_data: LOOSE_DATA_PATH_UNVERIFIED: the final path of a loose folder or of its "
+                  "data root could not be read; refused\n", stderr);
+            result = SR_DATA_FOLDER_REFUSED;
+        } else if (wcscmp(root, final) != 0 && !data_final_path_inside(root, final)) {
+            fputs(outside, stderr);
+            result = SR_DATA_FOLDER_REFUSED;
+        }
+        free(root);
+        free(final);
+    }
+    free(wide);
+#elif defined(SR_CD_BACKEND_3DS)
+    /* The SD card's FAT has no links. */
+    struct stat st;
+    (void)outside;
+    (void)fd_out;
+    if (stat(path, &st) != 0) result = SR_DATA_FOLDER_MISSING;
+    else if (!S_ISDIR(st.st_mode)) result = SR_DATA_FOLDER_NOT_FOLDER;
+#else
+    /* The root itself may be reached through a link: the operator chose it. */
+    int fd = open(s_data_root_utf8, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) result = errno == ENOENT ? SR_DATA_FOLDER_MISSING : SR_DATA_FOLDER_REFUSED;
+    const char *rest = path + strlen(s_data_root_utf8);
+    while (result == SR_DATA_FOLDER_FOUND && *(rest += strspn(rest, "/"))) {
+        char part[NAME_MAX + 1];
+        const size_t length = strcspn(rest, "/");
+        if (length >= sizeof(part)) {
+            result = SR_DATA_FOLDER_MISSING;
+            break;
+        }
+        memcpy(part, rest, length);
+        part[length] = '\0';
+        rest += length;
+        const int child = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child >= 0) {
+            close(fd);
+            fd = child;
+        } else if (errno == ENOENT) {
+            result = SR_DATA_FOLDER_MISSING;
+        } else if (errno == ELOOP || errno == ENOTDIR) {
+            struct stat st;
+            if (fstatat(fd, part, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)) {
+                fputs(outside, stderr);
+                result = SR_DATA_FOLDER_REFUSED;
+            } else {
+                result = rest[strspn(rest, "/")] ? SR_DATA_FOLDER_MISSING : SR_DATA_FOLDER_NOT_FOLDER;
+            }
+        } else {
+            result = SR_DATA_FOLDER_REFUSED;
+        }
+    }
+    if (result == SR_DATA_FOLDER_FOUND && fd_out) *fd_out = fd;
+    else if (fd >= 0) close(fd);
+#endif
+    if (result == SR_DATA_FOLDER_FOUND && path_out) *path_out = path;
+    else free(path);
+    return result;
+}
+
+/* The folder the guest calls `key` in the primary data root, reached as a loose file is: by its
+ * stored name first, then by the name itself (data_loose_stored_file_open), and a link below the
+ * root is refused, never followed. `path_out` (malloc'd) and `fd_out` may be NULL and are set only
+ * for SR_DATA_FOLDER_FOUND. On POSIX the descriptor is the folder that was checked, for the caller
+ * to read and close; elsewhere it is -1. */
+int data_loose_folder_find(const char *key, char **path_out, int *fd_out) {
+    if (path_out) *path_out = NULL;
+    if (fd_out) *fd_out = -1;
+    if (!key) key = "";
+    char *stored = NULL;
+    const int storable = sr_vfs_host_path_from_disc_alloc(key, &stored);
+    if (storable < 0) return SR_DATA_FOLDER_REFUSED;
+    int found = storable ? data_loose_folder_find_at(stored, path_out, fd_out) : SR_DATA_FOLDER_MISSING;
+    free(stored);
+    if (found == SR_DATA_FOLDER_MISSING && sr_vfs_has_plain_host_spelling(key))
+        found = data_loose_folder_find_at(key, path_out, fd_out);
+    return found;
+}
+
+/* 1 when the unpacked files or the archives have a folder at `path`, looked for where sceIoDopen
+ * lists it and in the same order; 0 when they have none, or a file of that name comes first;
+ * -1 when the folder is refused. The disc and the Memory Stick are the caller's to ask before. */
+int data_guest_folder(const char *path) {
+    if (sr_ms0_device_path(path) ||
+        atomic_load_explicit(&s_data_state, memory_order_acquire) != SR_DATA_STATE_READY) return 0;
+    int variant = -2;
+    char *key = data_normalize_guest_key(path, &variant);
+    if (!key) return 0;
+    const int archives = s_data_archive_mode && data_archive_guest_path_allowed(path);
+    int found = archives ? data_loose_folder_find(key, NULL, NULL) : SR_DATA_FOLDER_MISSING;
+    if (found == SR_DATA_FOLDER_MISSING) {
+        SrArchiveFile file;
+        found = sr_asset_index_has_dir(&s_data_index, key) ||
+                (archives && sr_archive_vfs_has_dir(&s_archive_vfs, key) && !host_data_lookup(path) &&
+                 !sr_archive_vfs_lookup(&s_archive_vfs, key, variant, &file));
+    }
+    free(key);
+    return found == SR_DATA_FOLDER_NOT_FOLDER ? 0 : found;
 }
 
 /* Build the extracted-data index ONCE, before guest execution starts.
@@ -2554,6 +2695,21 @@ void sr_hle_test_data_set_archive_walk_hook(void (*hook)(const wchar_t *dir)) {
 }
 #endif
 
+/* A "." part names the folder it stands in, as the disc reader takes it (iso_resolve). */
+static void data_key_drop_dots(char *key) {
+    char *out = key;
+    for (const char *part = key; *part;) {
+        const size_t length = strcspn(part, "/");
+        const size_t step = length + (part[length] == '/');
+        if (length != 1u || part[0] != '.') {
+            memmove(out, part, step);
+            out += step;
+        }
+        part += step;
+    }
+    *out = '\0';
+}
+
 char *data_normalize_guest_key(const char *guest_path, int *wanted_variant) {
     if (!guest_path || !wanted_variant) return NULL;
     /* Strip device prefix the same way iso_lookup does. */
@@ -2575,6 +2731,8 @@ char *data_normalize_guest_key(const char *guest_path, int *wanted_variant) {
      * property of the PSP path grammar. */
     if (sr_vfs_strnicmp(p, "PSP_GAME/", 9) == 0 || sr_vfs_strnicmp(p, "PSP_GAME\\", 9) == 0) p += 9;
     if (sr_vfs_strnicmp(p, "USRDIR/", 7) == 0 || sr_vfs_strnicmp(p, "USRDIR\\", 7) == 0) p += 7;
+    /* The folder itself, named without a slash at the end. */
+    else if (io_path_equals_ci(p, "USRDIR")) p += 6;
     /* Localized roots are selected by the game itself.  For this build the table is
      * data_00_USE, data_02_FRE, data_03_SPA, ... and the matching archives are .xb0,
      * .xb2, .xb3, ... with internal paths rooted at plain data/. */
@@ -2610,6 +2768,7 @@ char *data_normalize_guest_key(const char *guest_path, int *wanted_variant) {
     /* A Shift-JIS pair keeps its trail byte, so 0x83 0x41 and 0x83 0x61 are two keys
      * (audit 2026-11-17 F-27cbd9cd). */
     sr_vfs_fold_guest_key(key);
+    data_key_drop_dots(key);
     free(localized);
     return key;
 }
@@ -2620,8 +2779,12 @@ char *data_normalize_guest_key(const char *guest_path, int *wanted_variant) {
  * A non-terminal observation means preparation never ran (or has not finished)
  * before guest execution reached a lookup -- the exact early-boot stall this
  * seam exists to prevent. The lookup therefore refuses with ONE bounded
- * diagnostic and never begins, resumes, or waits on a census here. */
+ * diagnostic and never begins, resumes, or waits on a census here.
+ *
+ * The unpacked files stand for the disc's, and the key drops the device name, so a Memory Stick
+ * name is refused first: a missing ms0: file never finds the disc's (#5928). */
 const SrAssetIndexEntry *host_data_lookup(const char *guest_path) {
+    if (sr_ms0_device_path(guest_path)) return NULL;
     int state = atomic_load_explicit(&s_data_state, memory_order_acquire);
     if (state != SR_DATA_STATE_READY) {
         static atomic_int s_data_lookup_warned;
@@ -2691,8 +2854,9 @@ int data_archive_guest_path_allowed(const char *guest_path) {
  * With SR_SAVES_CLAIMS naming <saves>/.nakagawa-claims/<DISC_ID>.json, the runtime records the
  * names this game uses on the shared Memory Stick: each savedata gameName of a save it wrote
  * (hle_utility.c) and each file it creates on ms0: outside PSP/SAVEDATA
- * (h_io_open_path_stock). Names only, never save contents. The record is read once, and rewritten only when a new name appears. Unset or
- * empty, nothing is recorded and nothing is printed.
+ * (h_io_open_path_stock), under its new name once the game renames it or a folder above it
+ * (h_IoRename). Names only, never save contents. The record is read once, and rewritten only when
+ * a name appears or changes. Unset or empty, nothing is recorded and nothing is printed.
  *
  * Nothing here changes what the guest's call returns: every outcome is a note on stderr, printed
  * once per run for each code and never holding a path or a save name. A newer or damaged record
@@ -2728,6 +2892,12 @@ void sr_saves_claims_game_name(const char *game_name) {
 /* Never reached: claims_active() is false here. */
 static void claims_created_file(const char *guest_path) {
     (void)guest_path;
+}
+
+void sr_saves_claims_renamed(const char *old_guest, const char *new_guest) {
+    (void)old_guest;
+    (void)new_guest;
+    (void)claims_active();
 }
 
 void sr_hle_test_saves_claims_reset(void) {
@@ -2839,6 +3009,19 @@ static int claims_active(void) {
     return active;
 }
 
+/* Caller holds s_claims_lock and the record is in use. Write it, or name why it is not. */
+static void claims_write_locked(void) {
+    int os_error = 0;
+    NkMemstickClaimsResult result = nk_memstick_claims_write_file(s_claims_path, &s_claims, &os_error);
+    if (result == NK_MEMSTICK_CLAIMS_NEWER || result == NK_MEMSTICK_CLAIMS_DAMAGED) {
+        /* Another program changed the record since it was read: it stays as it is. */
+        claims_note_result(result, 0);
+        s_claims_state = -1;
+    } else if (result != NK_MEMSTICK_CLAIMS_OK) {
+        claims_note_result(NK_MEMSTICK_CLAIMS_IO, os_error);
+    }
+}
+
 /* Record one name: a game name, or a stick path. */
 static void claims_record(int path, const char *name) {
     while (atomic_flag_test_and_set_explicit(&s_claims_lock, memory_order_acquire)) { }
@@ -2846,19 +3029,8 @@ static void claims_record(int path, const char *name) {
         bool added = false;
         NkMemstickClaimsResult result = path ? nk_memstick_claims_add_path(&s_claims, name, &added)
                                              : nk_memstick_claims_add_game_name(&s_claims, name, &added);
-        if (result != NK_MEMSTICK_CLAIMS_OK) {
-            claims_note_result(result, 0);
-        } else if (added) {
-            int os_error = 0;
-            result = nk_memstick_claims_write_file(s_claims_path, &s_claims, &os_error);
-            if (result == NK_MEMSTICK_CLAIMS_NEWER || result == NK_MEMSTICK_CLAIMS_DAMAGED) {
-                /* Another program changed the record since it was read: it stays as it is. */
-                claims_note_result(result, 0);
-                s_claims_state = -1;
-            } else if (result != NK_MEMSTICK_CLAIMS_OK) {
-                claims_note_result(NK_MEMSTICK_CLAIMS_IO, os_error);
-            }
-        }
+        if (result != NK_MEMSTICK_CLAIMS_OK) claims_note_result(result, 0);
+        else if (added) claims_write_locked();
     }
     atomic_flag_clear_explicit(&s_claims_lock, memory_order_release);
 }
@@ -2868,19 +3040,20 @@ void sr_saves_claims_game_name(const char *game_name) {
     if (game_name && game_name[0]) claims_record(0, game_name);
 }
 
-/* A file the guest just created at `guest_path` (ms0: or fatms0:). Its stick path is the part
- * after the device, with '/' between non-empty components; a file under PSP/SAVEDATA belongs to
- * a save and is not recorded here. */
-static void claims_created_file(const char *guest_path) {
+/* The stick path of `guest_path` (ms0: or fatms0:): the part after the device, with '/' between
+ * non-empty components, and empty when it is too long for the record. 0 when it is on another
+ * device; else 1, or 2 for a path under PSP/SAVEDATA. */
+static int claims_stick_path(const char *guest_path,
+                             char path[NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u]) {
     const char *rel = NULL;
-    if (sr_ms0_classify(guest_path, &rel) != SR_MS0_OWNED || !rel) return;
-    char path[NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u];
+    if (sr_ms0_classify(guest_path, &rel) != SR_MS0_OWNED || !rel) return 0;
+    const size_t capacity = NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u;
     size_t length = 0u, components = 0u;
     int too_long = 0, savedata = 0;
     for (const char *part = rel; *part;) {
         size_t span = strcspn(part, "/\\");
         if (span) {
-            if (length + (length ? 1u : 0u) + span >= sizeof(path)) {
+            if (length + (length ? 1u : 0u) + span >= capacity) {
                 too_long = 1;
                 break;
             }
@@ -2900,9 +3073,30 @@ static void claims_created_file(const char *guest_path) {
         if (*part) part++;
     }
     path[length] = '\0';
-    if (savedata == 2 && components > 2u) return;
-    if (too_long) path[0] = '\0';   /* refused by name below, never cut to another path */
-    claims_record(1, path);
+    if (too_long) path[0] = '\0';   /* the record refuses it by name, never cut to another path */
+    return savedata == 2 && components > 2u ? 2 : 1;
+}
+
+/* A file the guest just created at `guest_path`. One under PSP/SAVEDATA belongs to a save and is
+ * not recorded here. */
+static void claims_created_file(const char *guest_path) {
+    char path[NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u];
+    if (claims_stick_path(guest_path, path) == 1) claims_record(1, path);
+}
+
+/* The guest renamed a file or a folder. What the record lists there moves with it; a file it does
+ * not list is not taken over (nk_memstick_claims_rename_path has the rule). */
+void sr_saves_claims_renamed(const char *old_guest, const char *new_guest) {
+    char from[NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u], to[NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES + 2u];
+    if (!claims_stick_path(old_guest, from) || !claims_stick_path(new_guest, to)) return;
+    while (atomic_flag_test_and_set_explicit(&s_claims_lock, memory_order_acquire)) { }
+    if (claims_ready_locked()) {
+        bool changed = false;
+        NkMemstickClaimsResult result = nk_memstick_claims_rename_path(&s_claims, from, to, &changed);
+        if (result != NK_MEMSTICK_CLAIMS_OK) claims_note_result(result, 0);
+        if (changed) claims_write_locked();
+    }
+    atomic_flag_clear_explicit(&s_claims_lock, memory_order_release);
 }
 
 /* Forget this run's record and notes (the self-test runs several cases in one process). */
@@ -3456,6 +3650,10 @@ int sr_enhancement_file_register(const char *disc_path, const uint8_t stock_sha2
     entry->data = data;
     entry->size = size;
     entry->served = 0;
+    if (!iso_mods_keep_disc_file(entry->key)) {   /* its stock bytes are the disc's */
+        s_enhancement_file_count--;
+        return 0;
+    }
     if (!s_enhancement_report_registered) {
         s_enhancement_report_registered = 1;
         sr_at_process_end(hle_enhancement_report);
@@ -3531,15 +3729,250 @@ static int hle_enhancement_attach(int slot, const char *path, uint32_t flags) {
     return -1;
 }
 
+/* sceIoOpen of a folder of the disc for reading gives a descriptor, and sceIoClose of it 0; the
+ * disc's root gives 0x80010002 (PSP-UMDIO-001, io-open for disc0:/PSP_GAME, its SYSDIR and
+ * disc0:/). A folder that only the unpacked files or the archives have stands for one of the disc.
+ * Nothing else was measured on such a descriptor, so every other call stops at a named boundary
+ * (hle_io_raw_fd_boundary). 1 with the call's result in *rc, 0 when `path` is no such folder. */
+static int io_open_disc_folder(const char *path, uint32_t flags, int forced_slot, uint32_t *rc) {
+    if (flags != 0x00000001u || !io_path_is_disc_device(path) ||
+        io_raw_device_path(path) != IO_RAW_DEVICE_NONE) return 0;
+    const char *name = strchr(path, ':') + 1;
+    if (!name[strspn(name, "/\\")]) return 0;
+    uint32_t lba, size;
+    IsoDirEntry first;
+    if (iso_lookup(path, &lba, &size) == 0 ||
+        (iso_list(path, 0u, &first) < 0 && data_guest_folder(path) <= 0)) return 0;
+    const int slot = forced_slot >= 0 ? forced_slot : hle_fd_allocate();
+    if (slot < 3 || slot >= (int)(sizeof(s_fds) / sizeof(s_fds[0]))) {
+        *rc = SCE_ERROR_KERNEL_TOO_MANY_OPEN_FILES;
+        return 1;
+    }
+    Fd *f = &s_fds[slot];
+    memset(f, 0, sizeof(*f));
+    f->used = 1;
+    f->kind = FD_KIND_RAW_DEVICE;
+    if (strlen(path) < sizeof(f->guest_path)) memcpy(f->guest_path, path, strlen(path) + 1u);
+    s_closed_res[slot] = 0;
+    s_closed_async_state[slot] = IO_ASYNC_IDLE;
+    *rc = (uint32_t)slot;
+    return 1;
+}
+
+/* Sparse file patches (docs/ENHANCEMENT_CONTRACT.md section 9.6.1, recomp.h sr_file_patch_register).
+ * The bytes are laid over the disc image's reads (iso.h iso_set_overlay), so every route to the
+ * file sees them: descriptors, bytes fetched ahead, raw sectors, named extents, fonts and movies. */
+enum { FILE_PATCHES_MAX = 128, FILE_PATCH_RANGES_MAX = 4096 };
+#define FILE_PATCH_ROOT "PSP_GAME/USRDIR/"
+typedef struct {
+    uint64_t at;                 /* position in the disc image */
+    uint32_t size;
+    const uint8_t *bytes;
+    unsigned file;
+} FilePatchSpan;
+static const SrFilePatch *s_file_patches[FILE_PATCHES_MAX];
+static uint32_t s_file_patch_lba[FILE_PATCHES_MAX];
+static atomic_int s_file_patch_served[FILE_PATCHES_MAX];   /* a patched byte reached a read */
+static unsigned s_file_patch_count, s_file_patch_ranges;
+static FilePatchSpan *s_file_patch_spans;                  /* sorted; NULL while nothing is active */
+static size_t s_file_patch_span_count;
+
+static int file_patch_refuse(const SrFilePatch *p, const char *reason) {
+    fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: package=%s file=%s reason=%s\n",
+            p && p->package_id ? p->package_id : "?", p && p->file_id ? p->file_id : "?", reason);
+    return 0;
+}
+
+int sr_file_patch_register(const SrFilePatch *p) {
+    static const char root[] = FILE_PATCH_ROOT;
+    if (!p || !p->package_id || !p->file_id || !p->disc_path || !p->ranges || p->range_count == 0u)
+        return file_patch_refuse(p, "incomplete");
+    const size_t length = strlen(p->disc_path);
+    size_t same = 0;
+    while (same < sizeof(root) - 1u && nk_ascii_lower((unsigned char)p->disc_path[same]) ==
+                                           nk_ascii_lower((unsigned char)root[same]))
+        same++;
+    if (same != sizeof(root) - 1u || length == same || length > 255u || strchr(p->disc_path, ':') ||
+        strchr(p->disc_path, '\\') || strstr(p->disc_path, ".."))
+        return file_patch_refuse(p, "path_not_game_data");
+    if (s_file_patch_count >= FILE_PATCHES_MAX) return file_patch_refuse(p, "too_many_files");
+    if (p->range_count > FILE_PATCH_RANGES_MAX - s_file_patch_ranges)
+        return file_patch_refuse(p, "too_many_ranges");
+    for (unsigned i = 0; i < s_file_patch_count; i++)
+        if (nk_ascii_casecmp(s_file_patches[i]->disc_path, p->disc_path) == 0)
+            return file_patch_refuse(p, "file_patched_twice");
+    uint32_t end = 0u;
+    for (uint32_t i = 0; i < p->range_count; i++) {
+        const SrFilePatchRange *r = &p->ranges[i];
+        if (!r->bytes || r->size == 0u) return file_patch_refuse(p, "range_empty");
+        if (r->offset >= p->stock_size || r->size > p->stock_size - r->offset)
+            return file_patch_refuse(p, "range_past_end");
+        if (r->offset < end) return file_patch_refuse(p, "range_overlaps");
+        end = r->offset + r->size;
+    }
+    s_file_patch_ranges += p->range_count;
+    s_file_patches[s_file_patch_count++] = p;
+    return 1;
+}
+
+/* IsoOverlay: the patched bytes that fall in [at, at + bytes). The spans do not overlap. */
+static void file_patch_overlay(uint64_t at, uint8_t *dst, uint32_t bytes) {
+    const uint64_t end = at + bytes;
+    size_t lo = 0, hi = s_file_patch_span_count;
+    while (lo < hi) {                                  /* the first span that ends past `at` */
+        const size_t mid = lo + (hi - lo) / 2u;
+        if (s_file_patch_spans[mid].at + s_file_patch_spans[mid].size > at) hi = mid;
+        else lo = mid + 1u;
+    }
+    for (; lo < s_file_patch_span_count && s_file_patch_spans[lo].at < end; lo++) {
+        const FilePatchSpan *span = &s_file_patch_spans[lo];
+        const uint64_t from = span->at > at ? span->at : at;
+        const uint64_t to = span->at + span->size < end ? span->at + span->size : end;
+        memcpy(dst + (from - at), span->bytes + (from - span->at), (size_t)(to - from));
+        atomic_store_explicit(&s_file_patch_served[span->file], 1, memory_order_relaxed);
+    }
+}
+
+static int file_patch_span_order(const void *a, const void *b) {
+    const uint64_t x = ((const FilePatchSpan *)a)->at, y = ((const FilePatchSpan *)b)->at;
+    return x < y ? -1 : x > y;
+}
+
+/* Finds one file on the disc image and streams it once: the bytes as they are against
+ * stock_sha256, and with the ranges laid over them against patched_sha256. */
+static int file_patch_verify(const SrFilePatch *p, uint32_t *lba) {
+    char path[300];
+    uint32_t size = 0u;
+    int variant = -2;
+    snprintf(path, sizeof(path), "disc0:/%s", p->disc_path);
+    char *key = data_normalize_guest_key(path, &variant);
+    for (size_t i = 0; key && i < s_enhancement_file_count; i++)
+        if (strcmp(s_enhancement_files[i].key, key) == 0) {
+            free(key);
+            return file_patch_refuse(p, "file_also_replaced_whole");
+        }
+    free(key);
+    if (iso_lookup(path, lba, &size) != 0) return file_patch_refuse(p, "file_not_on_disc");
+    if (iso_physical_lba(*lba) != *lba) return file_patch_refuse(p, "file_in_several_extents");
+    if (size != p->stock_size) return file_patch_refuse(p, "stock_size_mismatch");
+    enum { CHUNK = 65536 };
+    uint8_t *buf = (uint8_t *)malloc(CHUNK);
+    if (!buf) return file_patch_refuse(p, "out_of_memory");
+    NkSha256 stock, patched;
+    uint8_t digest[32];
+    const char *reason = NULL;
+    uint32_t next = 0u;
+    nk_sha256_init(&stock);
+    nk_sha256_init(&patched);
+    for (uint32_t done = 0u; done < size && !reason;) {
+        const uint32_t n = size - done < CHUNK ? size - done : CHUNK;
+        if (iso_read(*lba, done, buf, n) != (int)n) { reason = "read_failed"; break; }
+        /* Code is translated ahead of time and a PGD member carries its own MAC: patching
+         * either could only fail later. */
+        if (done == 0u && n >= 4u &&
+            (memcmp(buf, "\x7f" "ELF", 4) == 0 || memcmp(buf, "~PSP", 4) == 0 ||
+             memcmp(buf, "~SCE", 4) == 0))
+            reason = "file_is_a_program";
+        else if (done == 0u && n >= 4u && memcmp(buf, "\0PGD", 4) == 0)
+            reason = "file_is_encrypted";
+        nk_sha256_update(&stock, buf, n);
+        while (next < p->range_count && p->ranges[next].offset + p->ranges[next].size <= done) next++;
+        for (uint32_t i = next; i < p->range_count && p->ranges[i].offset < done + n; i++) {
+            const SrFilePatchRange *r = &p->ranges[i];
+            const uint32_t from = r->offset > done ? r->offset : done;
+            const uint32_t to = r->offset + r->size < done + n ? r->offset + r->size : done + n;
+            memcpy(buf + (from - done), r->bytes + (from - r->offset), to - from);
+        }
+        nk_sha256_update(&patched, buf, n);
+        done += n;
+    }
+    free(buf);
+    if (reason) return file_patch_refuse(p, reason);
+    nk_sha256_finish(&stock, digest);
+    if (memcmp(digest, p->stock_sha256, sizeof(digest)) != 0)
+        return file_patch_refuse(p, "stock_sha256_mismatch");
+    nk_sha256_finish(&patched, digest);
+    if (memcmp(digest, p->patched_sha256, sizeof(digest)) != 0)
+        return file_patch_refuse(p, "patched_sha256_mismatch");
+    return 1;
+}
+
+static void file_patch_report(void) {
+    unsigned served = 0;
+    for (unsigned i = 0; i < s_file_patch_count; i++) {
+        if (atomic_load_explicit(&s_file_patch_served[i], memory_order_relaxed)) served++;
+        else
+            fprintf(stderr, "FILE_PATCH_NOT_READ: package=%s file=%s: the game read none of its "
+                            "patched bytes\n", s_file_patches[i]->package_id, s_file_patches[i]->file_id);
+    }
+    fprintf(stderr, "FILE_PATCH_REPORT: read=%u/%u\n", served, s_file_patch_count);
+}
+
+int sr_file_patches_start(int wanted) {
+    if (!wanted || s_file_patch_count == 0u || s_file_patch_spans) return 0;
+    /* A mod of one of these files is left out (iso_mods.c), or the check below would find the mod's
+     * bytes and stop the run. Said before the first lookup, which opens the image and reads the mods. */
+    for (unsigned f = 0; f < s_file_patch_count; f++)
+        if (!iso_mods_keep_disc_file(s_file_patches[f]->disc_path + sizeof(FILE_PATCH_ROOT) - 1u)) {
+            file_patch_refuse(s_file_patches[f], "out_of_memory");
+            return -1;
+        }
+    FilePatchSpan *spans = (FilePatchSpan *)malloc(s_file_patch_ranges * sizeof(*spans));
+    size_t count = 0;
+    if (!spans) { file_patch_refuse(s_file_patches[0], "out_of_memory"); return -1; }
+    for (unsigned f = 0; f < s_file_patch_count; f++) {
+        const SrFilePatch *p = s_file_patches[f];
+        if (!file_patch_verify(p, &s_file_patch_lba[f])) { free(spans); return -1; }
+        for (uint32_t i = 0; i < p->range_count; i++)
+            spans[count++] = (FilePatchSpan){(uint64_t)s_file_patch_lba[f] * 2048u + p->ranges[i].offset,
+                                             p->ranges[i].size, p->ranges[i].bytes, f};
+    }
+    qsort(spans, count, sizeof(*spans), file_patch_span_order);
+    for (size_t i = 1; i < count; i++)
+        if (spans[i].at < spans[i - 1].at + spans[i - 1].size) {
+            file_patch_refuse(s_file_patches[spans[i].file], "files_share_disc_sectors");
+            free(spans);
+            return -1;
+        }
+    s_file_patch_spans = spans;
+    s_file_patch_span_count = count;
+    iso_set_overlay(file_patch_overlay);
+    sr_at_process_end(file_patch_report);
+    fprintf(stderr, "FILE_PATCH: %u disc file(s) patched in %u place(s)\n", s_file_patch_count,
+            (unsigned)count);
+    return (int)s_file_patch_count;
+}
+
+/* Whether an open for reading found a patched disc file somewhere other than on the disc image (a
+ * file of the data root or an archive member): its bytes would be the unpatched ones. */
+static int file_patch_bypassed(const Fd *f, const char *path) {
+    uint32_t lba = 0u, size = 0u;
+    if (!s_file_patch_spans || f->kind != FD_KIND_FILE || (!f->host && !f->archive_vfs) ||
+        !f->on_umd || iso_lookup(path, &lba, &size) != 0)
+        return 0;
+    for (unsigned i = 0; i < s_file_patch_count; i++)
+        if (s_file_patch_lba[i] == lba) return 1;
+    return 0;
+}
+
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot) {
+    uint32_t folder_rc;
+    if (io_open_disc_folder(path, flags, forced_slot, &folder_rc)) return folder_rc;
     /* Write access, append, create or truncate (PSP_O_WRONLY 0x2, PSP_O_APPEND 0x100,
      * PSP_O_CREAT 0x200, PSP_O_TRUNC 0x400) can change a user file (save states, #2146). */
     if (flags & 0x0702u) sr_savestate_user_write("sceIoOpen-write");
     uint32_t rc = h_io_open_path_stock(path, flags, forced_slot);
+    if (flags & 0x0400u) io_memstick_changed();   /* a cut file gives its space back */
     if (rc < (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) && s_fds[rc].used &&
         hle_enhancement_attach((int)rc, path, flags) < 0) {
         fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: the run stops here\n");
         sr_run_end(1, "enhancement_data_mismatch", "ENHANCEMENT_DATA_MISMATCH");
+    }
+    if (rc < (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) && s_fds[rc].used &&
+        file_patch_bypassed(&s_fds[rc], path)) {
+        fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: %s is patched, but a file outside the disc image "
+                        "was opened for it; the run stops here\n", path);
+        sr_run_end(1, "file_patch_bypassed", "ENHANCEMENT_DATA_MISMATCH");
     }
     return rc;
 }
@@ -3657,10 +4090,12 @@ static uint32_t pgd_setup_error(SrPgdError cause, int asynchronous) {
  * PPSSPP's __IoIoctl frees the earlier one before it opens the new one (PPSSPP-derived, not
  * PSP-measured): the member then reads as its plain bytes from offset 0, and the game gets the
  * invalid-header error (SCE_ERROR_PGD_INVALID_HEADER, PPSSPP Core/HLE/ErrorCodes.h). A first
- * setup that fails changes nothing. The dropped view is said once per run, by name in the log
+ * setup that fails changes nothing but the start the game set (0x04100002), which goes back to 0
+ * as in PPSSPP. The dropped view is said once per run, by name in the log
  * and on screen (#4939). */
 static uint32_t pgd_setup_failed(Fd *f, SrPgdError cause, int asynchronous) {
     const uint32_t error = pgd_setup_error(cause, asynchronous);
+    f->pgd_start = 0u;
     if (!f->pgd) return error;
     f->size = sr_pgd_member_size(f->pgd);
     sr_pgd_free(f->pgd);
@@ -3682,7 +4117,7 @@ static uint32_t pgd_setup_failed(Fd *f, SrPgdError cause, int asynchronous) {
  * takes the save-read path). Reference semantics: PPSSPP Core/HLE/sceIo.cpp
  * __IoIoctl (pinned sparse clone, optional local reverse-engineering notes).
  * Implements the plain-file
- * command set and PGD setup at the start of a disc member. Unknown commands
+ * command set and PGD setup in a disc member. Unknown commands
  * print one loud line per unique cmd and return FUNCTION_NOT_SUPPORTED
  * (0x80010086) exactly like the reference fallback. */
 uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in,
@@ -3801,11 +4236,13 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
             return pgd_setup_failed(f, SR_PGD_DISC_REQUIRED, asynchronous);
         uint8_t header[0x90], vkey[16];
         uint32_t size = f->pgd ? sr_pgd_member_size(f->pgd) : f->size;
-        if (size < sizeof(header) || iso_read(f->lba, 0, header, sizeof(header)) != sizeof(header))
+        const uint32_t start = f->pgd_start;
+        if (size < sizeof(header) || start > size - (uint32_t)sizeof(header) ||
+            iso_read(f->lba, start, header, sizeof(header)) != sizeof(header))
             return pgd_setup_failed(f, SR_PGD_TRUNCATED, asynchronous);
         for (uint32_t i = 0; i < sizeof(vkey); i++) vkey[i] = (uint8_t)MEM_R8(in + i);
         SrPgdError error;
-        SrPgd *p = sr_pgd_open(header, vkey, size, &error);
+        SrPgd *p = sr_pgd_open(header, vkey, start, size, &error);
         nk_secure_zero(vkey, sizeof(vkey));
         if (!p) return pgd_setup_failed(f, error, asynchronous);
         sr_pgd_free(f->pgd);
@@ -3817,7 +4254,12 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
             fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: disc PGD setup (0x04100001)\n");
         return 0;
     }
-    case 0x04100002:  /* set PGD offset: header is at file offset 0 for this title */
+    case 0x04100002:  /* set where the protected data starts, for the next 0x04100001 */
+        /* PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
+         * 3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceIo.cpp, __IoIoctl): an input of
+         * 4 readable bytes holds the start; any other input is the start itself. The setup reads
+         * the header there, so a start outside the file stops as PGD_TRUNCATED. */
+        f->pgd_start = inlen == 4u && sr_guest_span_readable(in, 4u) ? MEM_R32(in) : in;
         return 0;
     case 0x04100010:  /* get PGD data size */
         return f->pgd ? sr_pgd_data_size(f->pgd) : f->size;
@@ -3864,7 +4306,7 @@ static uint32_t edata_setup_error(SrPgdError cause) {
  * and the call returns 0, and an EDAT needs the game to have set its licensee key first
  * (0x80550901). Unlike PPSSPP, an EDAT that wraps no PGD stops by name instead of being read
  * as plain bytes. The ciphertext comes only from the game's own disc member or a Memory Stick
- * file opened read-only; console-bound PGD stops as EDATA_CONTEXT_REQUIRED. */
+ * file opened read-only. A missing console ID for type 2 gives EDATA_CONTEXT_REQUIRED. */
 uint32_t hle_io_edata_setup(uint32_t fd, int licensee_key_set) {
     uint32_t raw_error = hle_io_raw_fd_boundary(fd, IO_RAW_BOUNDARY_IOCTL, "sceNpDrmEdataSetupKey");
     if (raw_error != 0u) return raw_error;
@@ -4063,6 +4505,14 @@ int sr_hle_test_io_open_enhanced(const char *path, uint32_t *fd) {
     return hle_enhancement_attach((int)rc, path, 1u);
 }
 void sr_hle_test_enhancement_files_reset(void) { s_enhancement_file_count = 0u; }
+void sr_hle_test_file_patches_reset(void) {
+    iso_set_overlay(NULL);
+    free(s_file_patch_spans);
+    s_file_patch_spans = NULL;
+    s_file_patch_span_count = 0u;
+    s_file_patch_count = s_file_patch_ranges = 0u;
+    for (unsigned i = 0; i < FILE_PATCHES_MAX; i++) atomic_store(&s_file_patch_served[i], 0);
+}
 uint32_t sr_hle_test_io_devctl_callback_count(void) {
     return s_memstick_callback_count;
 }

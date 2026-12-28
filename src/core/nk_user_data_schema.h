@@ -20,9 +20,7 @@
  * - a file that is there but cannot be opened or read (a sharing violation, a
  *   read error, no memory to read it into) is never replaced: its version is
  *   unknown, and it may be a newer player's (NK_ERROR_IO);
- * - a file over the size bound is first copied, byte for byte, to
- *   "<file>.unreadable.bak" (a newer player may allow a larger file), and a
- *   failed copy stops the write;
+ * - a file over the reader's bound is never replaced. Its version is unknown;
  * - a file read whole with no readable version (empty, corrupt, not JSON) is
  *   replaced: its reader has already reported it and fallen back.
  *
@@ -99,14 +97,11 @@ static inline long nk_user_data_file_version(const char *path, size_t max_bytes)
     return version;
 }
 
-/* "<path>.v<version>.bak", the name an older file is kept under, and
- * "<path>.unreadable.bak" for NK_USER_DATA_VERSION_OVERSIZE. */
+/* "<path>.v<version>.bak", the name an older file is kept under. */
 static inline bool nk_user_data_backup_path(const char *path, long version, char *out,
                                             size_t out_size) {
-    if (!path || !out || out_size == 0u) return false;
-    int written = version == NK_USER_DATA_VERSION_OVERSIZE
-        ? snprintf(out, out_size, "%s.unreadable.bak", path)
-        : version >= 0 ? snprintf(out, out_size, "%s.v%ld.bak", path, version) : -1;
+    if (!path || !out || out_size == 0u || version < 0) return false;
+    int written = snprintf(out, out_size, "%s.v%ld.bak", path, version);
     return written > 0 && (size_t)written < out_size;
 }
 
@@ -153,10 +148,8 @@ static inline NkResult nk_user_data_prepare_replace(const char *path, long curre
                                                     long *out_found_version) {
     long found = nk_user_data_file_version(path, max_bytes);
     if (out_found_version) *out_found_version = found;
-    if (found == NK_USER_DATA_VERSION_IO_FAILED) return NK_ERROR_IO;
-    if (found == NK_USER_DATA_VERSION_OVERSIZE) {
-        return nk_user_data_backup_version(path, found) ? NK_OK : NK_ERROR_IO;
-    }
+    if (found == NK_USER_DATA_VERSION_IO_FAILED || found == NK_USER_DATA_VERSION_OVERSIZE)
+        return NK_ERROR_IO;
     if (found < 0 || found == current_version) return NK_OK;
     if (found > current_version) return NK_ERROR_NEWER_SCHEMA;
     return nk_user_data_backup_version(path, found) ? NK_OK : NK_ERROR_IO;

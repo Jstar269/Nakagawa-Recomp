@@ -1041,7 +1041,7 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
  * logout_user does; so does an opcode the protocol does not have. */
 static void data_before_leave(NkLanHost *h, int pi, uint64_t now);
 
-static void lobby_process(NkLanHost *h, int pi, uint64_t now) {
+static void lobby_process(NkLanHost *h, int pi, uint64_t now, bool defer_leave) {
     Player *p = &h->players[pi];
     Link *l = &p->link;
     l->rx_need = 0u;
@@ -1071,6 +1071,7 @@ static void lobby_process(NkLanHost *h, int pi, uint64_t now) {
             l->rx_need = need;
             return;
         }
+        if (defer_leave && op == NK_LOBBY_DISCONNECT) return;
         if (op == NK_LOBBY_LOGIN && login_waits(h, pi, link_next(l) + 1)) return;
         if (!link_rate_ok(l, now, h->lim.lobby_packets_per_s, UINT64_MAX, h->lim.flood_ms, need)) return;
         link_rate_count(l, need);
@@ -1952,10 +1953,17 @@ void nk_lan_host_pump(NkLanHost *h) {
         Player *p = &h->players[i];
         if (p->state == LOBBY_FREE) continue;
         link_read(h, &p->link, now);
-        lobby_process(h, (int)i, now);
+        lobby_process(h, (int)i, now, true);
         if (p->link.eof && p->state != LOBBY_PLAYER) link_mark(&p->link, WHY_PEER_CLOSED);
     }
+    /* Bind pending sockets after login, before a leave drains the sender's final datagrams. */
     accept_data(h, now);
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; ++i) {
+        Player *p = &h->players[i];
+        if (p->state == LOBBY_PLAYER && link_unread(&p->link) &&
+            *link_next(&p->link) == NK_LOBBY_DISCONNECT)
+            lobby_process(h, (int)i, now, false);
+    }
     for (unsigned n = 0u; n < NK_LAN_HOST_MAX_DATA; n++) {
         const unsigned i = (first + n) % NK_LAN_HOST_MAX_DATA;
         DataConn *d = &h->data[i];

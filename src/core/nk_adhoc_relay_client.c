@@ -272,6 +272,7 @@ typedef struct RoomPlayer {
 
 struct NkAdhocRelayClient {
     NkAdhocTransport base; /* first so base casts cleanly */
+    int (*off)(void);
     char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
     uint16_t lobby_port;
     uint16_t data_port;
@@ -454,8 +455,13 @@ unsigned nk_relay_client_socket_attempts_for_test(void) {
 }
 #endif
 
-static bool chan_connect_existing_tx(TcpChan *ch, const struct sockaddr *addr, socklen_t len) {
-    if (nk_offline()) {
+void nk_relay_client_set_off_check(NkAdhocRelayClient *c, int (*fn)(void)) {
+    if (c) c->off = fn;
+}
+
+static bool chan_connect_existing_tx(NkAdhocRelayClient *c, TcpChan *ch,
+                                     const struct sockaddr *addr, socklen_t len) {
+    if (nk_offline() || (c && c->off && c->off())) {
         ch->dead = 1;
         return false;
     }
@@ -1182,7 +1188,7 @@ static bool lobby_connect_next(NkAdhocRelayClient *c) {
             c->lobby.connecting = 1;
             return true;
         }
-        if (chan_connect_existing_tx(&c->lobby, (const struct sockaddr *)&c->lobby_addr,
+        if (chan_connect_existing_tx(c, &c->lobby, (const struct sockaddr *)&c->lobby_addr,
                                      c->lobby_addr_len))
             return true;
     }
@@ -1208,7 +1214,7 @@ static bool ensure_data_chan_connected(NkAdhocRelayClient *c, TcpChan *ch) {
         return false;
     }
     if (ch->fd == NK_INVALID_SOCK && !ch->dead && !ch->remote_eof) {
-        if (!chan_connect_existing_tx(ch, (const struct sockaddr *)&c->data_addr,
+        if (!chan_connect_existing_tx(c, ch, (const struct sockaddr *)&c->data_addr,
                                       c->data_addr_len)) {
             return false;
         }
@@ -1320,7 +1326,7 @@ static bool open_data_chan(NkAdhocRelayClient *c, TcpChan *ch, NkRelayInit type,
         return false;
     }
     if (addr_committed(c)) {
-        if (!chan_connect_existing_tx(ch, (const struct sockaddr *)&c->data_addr,
+        if (!chan_connect_existing_tx(c, ch, (const struct sockaddr *)&c->data_addr,
                                       c->data_addr_len)) {
             chan_close(ch);
             ch->dead = 1;
@@ -2092,7 +2098,7 @@ static NkRelayProbe probe_connect(const struct sockaddr_storage *addr, socklen_t
     TcpChan ch;
     NkRelayProbe result = NK_RELAY_PROBE_OK;
     chan_init(&ch);
-    if (!chan_connect_existing_tx(&ch, (const struct sockaddr *)addr, len)) return refused;
+    if (!chan_connect_existing_tx(NULL, &ch, (const struct sockaddr *)addr, len)) return refused;
     for (;;) {
         chan_poll_connect(&ch);
         if (ch.dead) result = refused;

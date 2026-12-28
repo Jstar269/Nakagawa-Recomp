@@ -34,6 +34,7 @@
 #include "prx_loader.h"
 #include "ace.h"
 #include "cheats.h"
+#include "nk_port.h"           /* a port's own code (#3400) */
 #include "ge_shared.h"
 #include "videorec.h"
 #include "nested_frames.h"
@@ -73,6 +74,10 @@ static void driver_peak_stats_to_ace(void) {
     ace_set_peak_stats(pushes, frames, limited, min_gain);
 }
 
+/* The window already waited out the gap between sessions. Drop its pending focus pause
+ * if a new session started since then. A lost lobby cannot accept another room. */
+static int driver_rooms_possible(void) { return !sr_net_rooms_over(); }
+
 /* The window's overlay callbacks join once gui_init has a presenter that can draw it. */
 static SrPauseHost s_driver_pause_host = {
     .audio_enter = sr_audio_pause_enter,
@@ -101,9 +106,11 @@ static int driver_stop_requested(void) {
  * Every return from main after the window or the trace opened comes through here.
  * Returning from main flushes stdio and runs every atexit handler (#1377). */
 static void driver_run_teardown(void) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
     /* Before the window goes. gui_shutdown quits only SDL's subsystems. No SDL_Quit may ever run
-     * before this call: after one, SDL_WaitThread returns at once and the thread would live on. */
+     * before these calls: after one, SDL_WaitThread returns at once and the threads would live on. */
     sched_preempt_timer_stop();
+    sched_host_work_stop();
     sr_perf_shutdown();
     gui_shutdown();
     sr_trace_close();
@@ -112,6 +119,7 @@ static void driver_run_teardown(void) {
 /* An end of main once the guest has run: a recording (#1273) names it and the exit status
  * main is about to return, so record.json tells a clean end from a failed one. */
 static int driver_run_end(int status, const char *how) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
     sr_cheats_run_end();        /* the counts behind the cheats' hold lines (cheats.h) */
     sr_texdump_exit_finish();   /* the texture dump's files land and its exit line prints */
     (void)sr_videorec_finish_status(how, status);
@@ -643,6 +651,9 @@ static void seed_from_init(const char *trace_path, CpuState *s) {
         if (strncmp(buf, "# init", 6) != 0)
             continue;
         found = 1;
+        /* The trace writer names only registers that are not zero (src/ref/interp.cpp), so an
+         * FCR31 it leaves out was 0, not the thread-entry word. */
+        s->fcr31 = 0u;
         char *tok = strtok(buf + 6, " \t\n");
         while (tok) {
             char *eq = strchr(tok, '=');
@@ -736,6 +747,8 @@ int main(int argc, char **argv) {
     const char *ref_trace, *out;
     DriverExpectedU32 expectations[DRIVER_MAX_EXPECT_U32];
     memset(expectations, 0, sizeof(expectations));
+    /* Before any thread: a relayed game outlives a launcher that stops reading (#3750). */
+    nk_shared_output_relay_prepare();
 #ifdef SR_LITE_PROFILE
     /* Nakagawa Lite (#3492): no launcher starts this build, so it fixes the settings an Authentic
      * launch exports (ace.h) before anything below reads one. */
@@ -913,7 +926,7 @@ have_image:;
 
     CpuState s;
     memset(&s, 0, sizeof(s));
-    sr_vfpu_thread_ctrl_init(&s);  /* identity S/T, no D prefix, measured RCX0-7 */
+    sr_thread_ctrl_init(&s);  /* FCR31, identity S/T, no D prefix, measured RCX0-7 */
     /* The direct entry is a host entry (#1375): its $ra is the host return address unless the
      * reference trace recorded one, which then seeds both sides of the comparison (the
      * reference runner, src/ref/run_elf.cpp, starts the same way). */
@@ -926,6 +939,24 @@ have_image:;
     fprintf(stderr, "Calling sr_register_all()...\n");
     sr_register_all();
     fprintf(stderr, "sr_register_all() returned\n");
+    /* files=patch (contract 11.3.15): every patched disc file is checked now, before the guest
+     * runs. A run that asked for the patches never goes on without them: not when one is refused,
+     * and not when the line that asked was (Ace is off for that run). */
+    {
+        const char *line = getenv("SR_ACE");
+        const int wanted = ace_effective()->files;
+        const int patched = sr_file_patches_start(wanted);
+        if (!g_ace_on && line && strstr(line, "files=patch")) {
+            fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: the launch line that asks for files=patch was "
+                            "refused; the run stops here\n");
+            return 1;
+        }
+        if (patched < 0) {
+            fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: the run stops here\n");
+            return 1;
+        }
+        if (patched > 0) ace_confirm(ACE_FEATURE_FILES);
+    }
     sr_driver_boot_event("BOOT_EVENT phase=runtime_registered entry=0x%08x", entry);
     /* "none" as the out path disables tracing -- much faster for HLE bring-up, where the goal
      * is to reach the next unimplemented import rather than diff a trace. */
@@ -1008,6 +1039,7 @@ have_image:;
         driver_run_teardown();
         return driver_run_end(2, "no presenter could open the game window");
     }
+    sr_mods_start();
     /* An acceptance launch ends the scheduler once its requested frames were presented; a
      * quit or a finished GE capture ends it the same way, at a scheduler boundary. */
     if (use_sched) {
@@ -1018,6 +1050,10 @@ have_image:;
         s_driver_pause_host.enter = gui_pause_enter;
         s_driver_pause_host.frame = gui_pause_frame;
         s_driver_pause_host.leave = gui_pause_leave;
+        s_driver_pause_host.game_goes_on = sr_net_in_room;   /* the menu over the running game (#5853) */
+        s_driver_pause_host.menu_open = gui_running_menu_open;
+        s_driver_pause_host.menu_frame = gui_running_menu_frame;
+        s_driver_pause_host.online_session = driver_rooms_possible;
 #ifdef SR_SDL3VK
         s_driver_pause_host.backgrounded = sdl3vk_app_backgrounded;
         s_driver_pause_host.drain = gui_pump;
@@ -1049,6 +1085,14 @@ have_image:;
          * program keeps the open device. A run without the scheduler (below) opens the device
          * at its first audio call. */
         (void)sr_audio_init();
+#ifdef NK_PORT_API
+        /* A port's own code (nk_port.h) starts here, once: every check of the start has passed and the
+         * game's first thread runs next. A replacement program (LoadExec) doesn't start it again. */
+        if (nk_port_run_start() != 0) {
+            driver_run_teardown();
+            return driver_run_end(2, "the port's own code refused to start");
+        }
+#endif
         for (;;) {
             sr_driver_boot_event("BOOT_EVENT phase=guest_start mode=scheduler entry=0x%08x", entry);
             /* No entry thread (the title's module_start parameters refused): nothing ran, so
@@ -1108,7 +1152,7 @@ have_image:;
                 break;
             }
             memset(&s, 0, sizeof(s));
-            sr_vfpu_thread_ctrl_init(&s);
+            sr_thread_ctrl_init(&s);
             if (!sr_driver_seed_loadexec_arguments(&s, &request, next_entry, next_gp)) {
                 sr_hle_loadexec_release(&request);
                 run_refusal = "LoadExec could not pass the replacement its arguments";
@@ -1121,6 +1165,12 @@ have_image:;
             sr_hle_loadexec_release(&request);
         }
     } else {
+#ifdef NK_PORT_API
+        /* A direct run would play the game without its port and say nothing. */
+        nk_port_refuse_direct_run();
+        driver_run_teardown();
+        return driver_run_end(2, "a port's own code needs a run with the scheduler");
+#endif
         const char *boot_path = getenv("SR_BOOT_PATH");
         if (boot_path && boot_path[0]) {
             /* The block begins at r[5]; start the direct entry below it so its

@@ -116,7 +116,8 @@
  *    resolution, like any upscaler: a readback returns the PSP's value where the device
  *    image holds it (a nearest-filtered 1:1 sprite, hook_sprite) and the top-left device
  *    sample elsewhere (ENHANCEMENT_CONTRACT.md, section 10.3). An Enhanced or Ace run can
- *    change the scale while the game is paused (gegpu_set_render_scale, #3391).
+ *    change the scale from its pause menu, in a room while the game goes on
+ *    (gegpu_set_render_scale, #3391, #5853).
  *  - Host twin (32-bit colour, #2050; the launch line's twin=on, with SR_GPU_TWIN_COLOR
  *    as the developer override): every target and depth surface gets a second,
  *    host-only image. The authentic chain (the images guest VRAM is read from and committed
@@ -257,7 +258,7 @@ static const uint32_t k_tnl_vert_spv[] =
 ;
 /* psp_tnl.vert reads GeTnlParams as P_WORDS 32-bit words and GeTnlVtx as the vertex layout
  * pipe_create gives it. */
-_Static_assert(sizeof(GeTnlParams) == 247u * 4u, "psp_tnl.vert P_WORDS");
+_Static_assert(sizeof(GeTnlParams) == 272u * 4u, "psp_tnl.vert P_WORDS");
 _Static_assert(sizeof(GeTnlVtx) == 72u, "psp_tnl.vert vertex layout");
 _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
                GEGPU_PRESENT_SHOWN == 1 && GEGPU_PRESENT_WINDOW_CLOSED == 0,
@@ -268,7 +269,7 @@ _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
  * edge clamp above 1x (uv_edge_box); an axis whose low end exceeds its high end is free. A triangle
  * under F_LODFRAG carries its level of detail there instead (tri_lod_box), so the shaders take the
  * 16 bytes as raw bits. */
-typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba; float box[4]; } GpuVert;
+typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba, highlight; float box[4]; } GpuVert;
 
 /* fragment push constants (must match psp.frag PC block; 128 bytes = the guaranteed
  * VK minimum maxPushConstantsSize) */
@@ -281,8 +282,9 @@ enum { F_TEX = 1, F_RGBA = 2, F_DBL = 4, F_FOG = 8, F_PERSP = 16, F_CLEAR = 32,
        F_HOSTMIP = 8388608 };              /* bit 23: a host-built mip chain is bound (tex_mips.h) */
 #define F_FMT_SHIFT 10                     /* bits 10-11: framebuffer psm for quantization */
 /* bits 17-19 (cfg[0] bits 25-27): the bound texture is a scaled copy (tex_scale.h), factor =
- * value + 1; 0 for every guest texture and render target, so the shader samples exactly as
- * before. Bit 16 is left for the 32-bit colour chain's flag (#2050). */
+ * value + 1 (for a pack's image, the steps nk_texrepl_lattice gives a guest texel); 0 for every
+ * guest texture and render target, so the shader samples exactly as before. Bit 16 is left for the
+ * 32-bit colour chain's flag (#2050). */
 #define F_TSCALE_SHIFT 17
 /* bit 20 (cfg[0] bit 28): the GE color test, bits 21-22 its function; fixa[3] and fixb[3] carry
  * the masked reference and the mask (psp.frag). */
@@ -354,6 +356,13 @@ typedef struct {
     uint32_t multi_clut;                   /* TEXMODE bit 8 on a CLUT4/CLUT8 chain (#2031) */
 } TexMipKey;
 
+/* A replacement's image (texrepl.h, #2580): its own size, whatever the texture's. */
+typedef struct {
+    int w, h, levels;
+    int cover_w, cover_h;                  /* the part of the texture it stands for, in guest texels */
+    int chain;                             /* a one-level texture drawn with the image's own mip levels */
+} XsRepl;
+
 typedef struct {
     uint64_t key, hash;                    /* state key + content hash; 0,0 = empty */
     VkImage img; VkDeviceMemory mem; VkImageView view; VkSampler smp;
@@ -395,8 +404,10 @@ typedef struct {
         uint64_t made_serial, made_hash;   /* the content the scaled copy holds */
         int state;                         /* XS_NONE, XS_QUEUED, XS_READY */
         int factor;                        /* of the scaled image; 0 = none allocated */
-        int repl_factor;                   /* a replacement pack's image of this content is queued or held
-                                            * at this factor; 0 = the copy (if any) is xBRZ's (#1880) */
+        int repl_factor;                   /* a replacement pack's image of this content is queued or held,
+                                            * sampled in this many steps a texel; 0 = the copy (if any) is
+                                            * xBRZ's (#1880) */
+        XsRepl repl;                       /* with repl_factor: the size of that image */
         int soft;                          /* with repl_factor: that image is a soft-shadow copy, not a pack's */
         /* Soft shadows (tex_scale.h): whether this content is a declared shadow texture, decided once
          * per content (serial and hash), so a texture is hashed once, never per draw. */
@@ -837,7 +848,7 @@ static size_t s_hm_cache_bytes;
 static uint64_t s_hm_cache_clock;
 /* The texture-replacement pack in force (texrepl.h), opened once at init: NULL in an authentic run
  * and whenever SR_TEX_REPLACE is unset or names no readable pack. A replacement rides the scaled-
- * copy machinery: it is an image `repl_factor` times the guest texture, held in the entry's xs copy. */
+ * copy machinery: its image, of any size and with its mip levels, is held in the entry's xs copy. */
 static NkTexRepl *s_repl = NULL;
 static uint64_t s_cnt_repl_bound = 0, s_cnt_repl_queued = 0;
 /* Soft shadows (Ace's shadow=soft, tex_scale.h), decided once at init: 0 in an authentic run, in an
@@ -855,6 +866,7 @@ static uint32_t s_soft_px[(NK_TEX_SOFT_MAX_DIM * NK_TEX_SOFT_FACTOR) * (NK_TEX_S
 static uint64_t s_tex_gen = 0;             /* texture cache content generations handed out (TexEnt.gen) */
 static uint64_t s_xs_serial = 0;          /* content generations handed out */
 static int s_tex_bound_scale = 1;          /* factor of the set tex_get last returned */
+static int s_tex_bound_cover[2];           /* the guest texels its image stands for; 0, 0: the texture's size */
 static TexEnt *s_tex_cur;                  /* the cache entry tex_bind_set last handled (glyph_apply checks its set) */
 static int s_glyphs = 0;                   /* sharp game text is on and the render scale is above 1 (#2110) */
 static int s_glyphs_asked = 0;             /* glyphs=on was on this Ace run's line: the exit lines print */
@@ -3040,12 +3052,13 @@ static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPi
     if (rmw) st[1].pSpecializationInfo = &rmw_spec;
 
     VkVertexInputBindingDescription bind = { 0, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
-    VkVertexInputAttributeDescription at[5] = {
+    VkVertexInputAttributeDescription at[6] = {
         { 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
         { 1, 0, VK_FORMAT_R32G32_SFLOAT,       16 },
         { 2, 0, VK_FORMAT_R32_SFLOAT,          24 },
         { 3, 0, VK_FORMAT_R8G8B8A8_UNORM,      28 },
         { 4, 0, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, box) },
+        { 5, 0, VK_FORMAT_R8G8B8A8_UNORM,      (uint32_t)offsetof(GpuVert, highlight) },
     };
     /* GeTnlVtx for psp_tnl.vert */
     VkVertexInputBindingDescription tbind = { 0, sizeof(GeTnlVtx), VK_VERTEX_INPUT_RATE_VERTEX };
@@ -3061,7 +3074,7 @@ static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPi
     VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = k->tnl ? &tbind : &bind;
-    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : 5u;
+    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : 6u;
     vi.pVertexAttributeDescriptions = k->tnl ? tat : at;
 
     VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
@@ -7099,12 +7112,14 @@ static int tex_xs_retire(TexEnt *e) {
  * Returns 0, with `e` unchanged, when the copy could not be retired (tex_xs_retire). */
 static int tex_xs_release(TexEnt *e) {
     const uint64_t serial = e->xs.serial;
-    const int repl_factor = e->xs.repl_factor;   /* a retry sizes its room by it */
+    const int repl_factor = e->xs.repl_factor;   /* a retry sizes its room by them */
+    const XsRepl repl = e->xs.repl;
     const uint64_t soft_serial = e->xs.soft_serial, soft_hash = e->xs.soft_hash;   /* not hashed again */
     const int soft_edge = e->xs.soft_edge;
     if (!tex_xs_retire(e)) return 0;
     e->xs.serial = serial;
     e->xs.repl_factor = repl_factor;
+    e->xs.repl = repl;
     e->xs.soft_serial = soft_serial;
     e->xs.soft_hash = soft_hash;
     e->xs.soft_edge = soft_edge;
@@ -7187,8 +7202,9 @@ static int tex_xs_factor(const TexEnt *e) {
     return nk_tex_scale_factor_for(s_xs_factor, e->w, e->h);
 }
 
-/* Bytes entry `e`'s copy takes at its factor. */
+/* Bytes entry `e`'s copy takes: a replacement's own size, else the texture's at its factor. */
 static uint64_t tex_xs_need(const TexEnt *e) {
+    if (e->xs.repl_factor) return nk_tex_scale_image_bytes(e->xs.repl.w, e->xs.repl.h, e->xs.repl.levels);
     const uint64_t f = (uint64_t)tex_xs_factor(e);
     return (uint64_t)e->w * (uint64_t)e->h * f * f * 4u;
 }
@@ -7561,6 +7577,7 @@ static int tex_hm_objects(TexEnt *e);
 static uint64_t s_hm_flips;
 
 void gegpu_note_guest_flip(void) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     s_hm_flips++;
 }
 
@@ -7939,15 +7956,20 @@ static void tex_mip_targets_readback(const TexMipKey *mip, const uint32_t *level
 }
 
 /* Whether entry `e` (with `levels` mip levels) may be drawn from a scaled copy: texture
- * scaling is on, it has one level, it is not a render target read back through the cache
- * (s_tex_noscale), and no byte of it lies inside a render target, whose contents stay exactly
- * as the GE drew them. Checked when a copy is offered and again whenever one would be bound. */
+ * scaling is on, it has one level or its copy is a pack's image (which has the levels the game
+ * samples), it is not a render target read back through the cache (s_tex_noscale), and no byte of
+ * it lies inside a render target, whose contents stay exactly as the GE drew them. An entry whose
+ * levels do not halve is a sheet (tex_sheet_upload), which psp.frag reads by its own table: no copy
+ * has one. Checked when a copy is offered and again whenever one would be bound. */
 static int tex_vram_meets_target(uint32_t addr, uint32_t bytes);
 
 static int tex_xs_eligible(const TexEnt *e, uint32_t levels) {
-    if (!xs_enabled() || s_tex_noscale || levels != 1u) return 0;
-    if (!tex_xs_factor(e)) return 0;
-    return !tex_vram_meets_target(e->addr, e->bytes);
+    if (!xs_enabled() || s_tex_noscale || (levels != 1u && (!e->xs.repl_factor || e->xs.soft))) return 0;
+    if (e->sheet || !tex_xs_factor(e)) return 0;
+    if (tex_vram_meets_target(e->addr, e->bytes)) return 0;
+    for (uint32_t l = 1; l < levels; l++)
+        if (tex_vram_meets_target(e->mip.addr[l - 1u], e->mip_bytes[l - 1u])) return 0;
+    return 1;
 }
 
 /* The scaled copy is drawn only while it was made from the entry's current content: the same
@@ -7981,12 +8003,6 @@ static void tex_repl_flush_notes(void) {
         fprintf(stderr, "TEX_REPLACE: note: %s\n", line);
 }
 
-/* The replacement pack's image for entry `e`'s current content, if it has one: hashes the guest
- * texture as the pack's own tools do (texrepl.h), looks it up, and accepts an image that is a whole
- * number (2..NK_TEX_SCALE_MAX) times the guest size and fits NK_TEX_SCALE_MAX_DIM (an image of any
- * other shape is counted and left unused: the texture is drawn as the game made it). On 1, `hit` is
- * pinned (give it back with nk_texrepl_unpin) and `*factor` is its factor. Reads guest memory only
- * through tex_source_ptr, so a source it cannot read directly is never replaced. */
 /* The identity a pack names entry `e`'s current content by, hashed with `pack`'s hash kind and
  * ranges (texrepl.h): the GE state is the one the entry was just looked up with. 0 when the
  * texture has none: a size that is not a power of two, a format above 10, or a source
@@ -8013,23 +8029,44 @@ static int tex_repl_identify(const NkTexRepl *pack, const TexEnt *e, NkTexReplId
     return 1;
 }
 
-static int tex_repl_find(const TexEnt *e, NkTexReplHit *hit, int *factor) {
+/* The pack reader's limits are the scaler's: every image it decodes fits a copy. */
+_Static_assert(NK_TEXREPL_MAX_DIM == NK_TEX_SCALE_MAX_DIM && NK_TEXREPL_MAX_LEVELS == NK_TEX_SCALE_MAX_LEVELS,
+               "a texture pack's image limits are tex_scale.h's");
+_Static_assert(NK_TEXREPL_LATTICE_MAX == 8, "psp.frag's scaled-copy factor has three bits");
+
+/* The replacement pack's image for the current content of entry `e`, which has `levels` mip levels:
+ * hashes the guest texture as the pack's own tools do (texrepl.h) and looks it up. On 1, `chain` is
+ * pinned (give it back with nk_texrepl_unpin_chain), and `img` and `repl` say how the image is
+ * stored and drawn, at any size:
+ *   - for a texture the game gives mip levels (#3397), the copy gets as many, so the level of detail
+ *     the game selects picks the same level of the copy. Level 0's name finds the image, and the
+ *     levels it does not bring are made from its last one;
+ *   - for a texture with one level that the game filters linearly when minified, an image that brings
+ *     mip levels is drawn with them, as host mip chains are; otherwise with its level 0 alone.
+ * Reads guest memory only through tex_source_ptr, so a source it cannot read directly is never
+ * replaced. */
+static int tex_repl_find(const TexEnt *e, uint32_t levels, NkTexReplChain *chain, NkTexScaleImage *img, XsRepl *repl) {
 #ifdef NK_TEXREPL_MUTANT_NO_LOOKUP   /* the selftests' stub: no texture is ever found in the pack */
-    (void)hit; (void)factor; (void)e;
+    (void)e; (void)levels; (void)chain; (void)img; (void)repl;
     return 0;
 #endif
     NkTexReplId id;
     if (!tex_repl_identify(s_repl, e, &id)) return 0;
-    const int found = nk_texrepl_lookup(s_repl, &id, hit);
+    const int minified = (tex_filter_variant(s_ge->tex_filter) & 2u) != 0;
+    const int found = nk_texrepl_lookup_chain(s_repl, &id, levels > 1u ? (int)levels : minified ? NK_TEXREPL_MAX_LEVELS : 1,
+                                              chain);
     tex_repl_flush_notes();
     if (!found) return 0;
-    const int f = nk_texrepl_factor(hit, e->w, e->h);
-    if (f < 2 || f > NK_TEX_SCALE_MAX || e->w * f > NK_TEX_SCALE_MAX_DIM || e->h * f > NK_TEX_SCALE_MAX_DIM) {
-        nk_texrepl_note_bad_factor(s_repl);
-        nk_texrepl_unpin(s_repl, hit);
-        return 0;
-    }
-    *factor = f;
+    memset(img, 0, sizeof(*img));
+    img->w = chain->level[0].w;
+    img->h = chain->level[0].h;
+    img->given = img->levels = chain->levels;
+    for (int l = 0; l < chain->levels; l++) img->px[l] = chain->level[l].rgba;
+    /* chain->levels is never more than the image's size has (nk_texrepl_lookup_chain), or no copy could be
+     * made of it. An image smaller than the texture has fewer levels; the sampler then stays on its last. */
+    while (img->levels < (int)levels && (img->w > img->h ? img->w : img->h) >> img->levels) img->levels++;
+    img->factor = nk_texrepl_lattice(img->w, img->h, chain->cover_w, chain->cover_h);
+    *repl = (XsRepl){ img->w, img->h, img->levels, chain->cover_w, chain->cover_h, levels == 1u && img->levels > 1 };
     return 1;
 }
 
@@ -8130,12 +8167,12 @@ static void tex_repl_shutdown(void) {
     nk_texrepl_stats(s_repl, &st);
     fprintf(stderr, "TEX_REPLACE: exit (lookups=%llu, hits=%llu, misses=%llu, left_alone=%llu, "
                     "queued=%llu, bound_draws=%llu, loaded=%llu, load_failed=%llu, skipped=%llu, over_budget=%llu, "
-                    "evicted=%llu, bad_factor=%llu, cache_peak_mb=%llu, decode_ms=%llu)\n",
+                    "evicted=%llu, cache_peak_mb=%llu, decode_ms=%llu)\n",
             (unsigned long long)st.lookups, (unsigned long long)st.hits, (unsigned long long)st.misses,
             (unsigned long long)st.left_alone, (unsigned long long)s_cnt_repl_queued,
             (unsigned long long)s_cnt_repl_bound, (unsigned long long)st.loaded,
             (unsigned long long)st.load_failed, (unsigned long long)st.skipped, (unsigned long long)st.over_budget,
-            (unsigned long long)st.evicted, (unsigned long long)st.bad_factor,
+            (unsigned long long)st.evicted,
             (unsigned long long)(st.cache_peak >> 20), (unsigned long long)(st.decode_ns / 1000000ull));
     nk_texrepl_close(s_repl);
     s_repl = NULL;
@@ -8437,6 +8474,7 @@ int gegpu_texdump_start(const char *dir, char *err, size_t err_cap) {
     char ebuf[200];
     if (!err || !err_cap) { err = ebuf; err_cap = sizeof(ebuf); }
     err[0] = '\0';
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     if (s_dump.on) return 1;
     const char *unavailable = gegpu_texdump_unavailable();
     if (unavailable) {
@@ -8490,9 +8528,10 @@ int gegpu_texdump_start(const char *dir, char *err, size_t err_cap) {
         game[gn] = '\0';
         char text[512];
         int n = snprintf(text, sizeof(text),
-                         "; Written by Nakagawa's texture dump. The PNG files beside it are named for the\n"
-                         "; textures they hold; enlarge them (2 to 6 times) and choose this folder as the\n"
-                         "; game's texture pack.\n[options]\nversion = 1\nhash = quick\n");
+                         "; Made by Nakagawa's texture dump. Each PNG is named after its texture. You can enlarge\n"
+                         "; them up to %d pixels a side. Keep the names, then choose this folder as the game's\n"
+                         "; texture pack.\n"
+                         "[options]\nversion = 1\nhash = quick\n", NK_TEXREPL_MAX_DIM);
         if (n > 0 && n < (int)sizeof(text) && game[0]) n += snprintf(text + n, sizeof(text) - (size_t)n, "[games]\n%s = textures.ini\n", game);
         /* Published whole and never over an ini the player has made meanwhile (read below). */
         if (n <= 0 || n >= (int)sizeof(text) || sr_file_publish_new(ini, text, (size_t)n) == SR_PUBLISH_FAILED) {
@@ -8530,6 +8569,7 @@ int gegpu_texdump_start(const char *dir, char *err, size_t err_cap) {
 }
 
 void gegpu_texdump_stop(void) {
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     tex_dump_collect();   /* what is finished is counted in the line; the rest still lands, counted later */
     if (!s_dump.on) return;
     s_dump.on = 0;
@@ -8555,6 +8595,7 @@ static unsigned long long tex_dump_churn_live(void) {
 }
 
 void gegpu_texdump_status(unsigned long long *saved, unsigned long long *changing, const char **stopped) {
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     tex_dump_collect();
     if (saved) *saved = s_dump.written;
     if (changing) *changing = s_dump.on ? tex_dump_churn_live() : 0u;
@@ -8632,7 +8673,9 @@ static int tex_dump_churning(uint32_t addr) {
  * write each of its `levels` levels that the folder does not hold yet. */
 static void tex_dump_note(TexEnt *e, uint32_t levels) {
     if (!s_dump.on) return;
-    s_dump.owner = SDL_GetCurrentThreadID();
+    /* The GE thread draws only while the runtime thread keeps off the GE, and it has stopped by
+     * the time the end of the run gets here (sr_texdump_exit_finish), so it names no owner. */
+    s_dump.owner = ge_thread_is_current() ? 0 : SDL_GetCurrentThreadID();
     tex_dump_collect();
     const int relook = e->dump_serial == s_dump.serial && e->dump_hash == e->hash;   /* counted once already */
     if (relook) {
@@ -8902,39 +8945,49 @@ static void tex_xs_offer(TexEnt *e, uint64_t hash, uint32_t levels) {
     /* A replacement pack's image for this content comes first (#1880); xBRZ scales what the pack
      * leaves. The lookup decodes the file the first time, so it runs only for a texture that could
      * be drawn from a copy at all. */
-    NkTexReplHit hit;
+    NkTexReplChain chain;
+    NkTexScaleImage img;
+    XsRepl repl;
+    memset(&repl, 0, sizeof(repl));
     int have_hit = 0, repl_f = 0;
-    if (s_repl && levels == 1u && !s_tex_noscale) have_hit = tex_repl_find(e, &hit, &repl_f);
+    if (s_repl && !s_tex_noscale && !e->sheet) have_hit = tex_repl_find(e, levels, &chain, &img, &repl);
+    if (have_hit) repl_f = img.factor;
     /* Without a replacement, a texture the package declares as a shadow takes a softened copy,
      * made here and queued finished, exactly as a replacement is; xBRZ scales what is left. */
     const int soft_edge = have_hit ? 0 : tex_soft_match(e, hash, levels);
-    if (soft_edge) repl_f = NK_TEX_SOFT_FACTOR;
-    if (e->xs.repl_factor != repl_f) {
-        /* The content's replacement changed (or went away): the held copy is the wrong size. */
+    if (soft_edge) {
+        repl_f = NK_TEX_SOFT_FACTOR;
+        repl = (XsRepl){ e->w * repl_f, e->h * repl_f, 1, e->w, e->h, 0 };
+    }
+    if (e->xs.repl_factor != repl_f || memcmp(&e->xs.repl, &repl, sizeof(repl)) != 0) {
+        /* The content's replacement changed (or went away): the held copy is the wrong size. It retires
+         * behind the recordings that may sample it, so a texture that takes images of several sizes in
+         * turn never waits for the GPU. */
         if (e->xs.factor) {
-            if (!submit_pending() || !cmd_drain(GEGPU_BOUNDARY_LIFETIME)) {
-                if (have_hit) nk_texrepl_unpin(s_repl, &hit);
+            const uint64_t serial = e->xs.serial;
+            const uint64_t soft_serial = e->xs.soft_serial, soft_hash = e->xs.soft_hash;
+            if (!submit_pending() || !tex_xs_retire(e)) {
+                if (have_hit) nk_texrepl_unpin_chain(s_repl, &chain);
                 e->xs.retry = XS_RETRY_BUDGET;
                 e->xs.retry_present = xs_now();
                 return;
             }
-            const uint64_t serial = e->xs.serial;
-            const uint64_t soft_serial = e->xs.soft_serial, soft_hash = e->xs.soft_hash;
-            tex_xs_free(e);
             e->xs.serial = serial;
             e->xs.soft_serial = soft_serial;   /* the match just made stays made */
             e->xs.soft_hash = soft_hash;
             e->xs.soft_edge = soft_edge;
         }
         e->xs.repl_factor = repl_f;
+        e->xs.repl = repl;
     }
+    e->xs.soft = 0;
     if (!tex_xs_eligible(e, levels)) {
-        if (have_hit) nk_texrepl_unpin(s_repl, &hit);
+        if (have_hit) nk_texrepl_unpin_chain(s_repl, &chain);
         return;
     }
     const int f = tex_xs_factor(e);
     if (!e->xs.factor && !tex_xs_reclaim(e, tex_xs_need(e))) {
-        if (have_hit) nk_texrepl_unpin(s_repl, &hit);
+        if (have_hit) nk_texrepl_unpin_chain(s_repl, &chain);
         tex_xs_budget_wait(e);
         return;
     }
@@ -8944,10 +8997,9 @@ static void tex_xs_offer(TexEnt *e, uint64_t hash, uint32_t levels) {
     e->xs.clamp_u = s_ge->tex_wrap & 1;
     e->xs.clamp_v = (s_ge->tex_wrap >> 8) & 1;
     int queued;
-    e->xs.soft = 0;
     if (have_hit) {
-        queued = nk_tex_scale_submit_ready(e->xs.serial, hash, hit.rgba, e->w, e->h, f);
-        nk_texrepl_unpin(s_repl, &hit);
+        queued = nk_tex_scale_submit_image(e->xs.serial, hash, e->w, e->h, &img);
+        nk_texrepl_unpin_chain(s_repl, &chain);
         if (queued) s_cnt_repl_queued++;
     } else if (soft_edge) {
         /* The texture's own filter and wrap state (e->xs above) stay the copy's sampler. */
@@ -8968,8 +9020,8 @@ static void tex_xs_offer(TexEnt *e, uint64_t hash, uint32_t levels) {
     }
     e->xs.state = XS_QUEUED;
     /* A replacement or a softened copy is finished work: store it now, so the draw that found it is
-     * the first to show it rather than the next. Scaled copies wait for their worker and arrive on a
-     * later draw. */
+     * the first to show it rather than the next. Scaled copies, and a replacement whose missing mip
+     * levels a worker makes, arrive on a later draw. */
     if (have_hit || soft_edge) tex_xs_collect();
 }
 
@@ -8989,8 +9041,8 @@ static void tex_xs_note_upload(TexEnt *e, uint32_t levels) {
  * rows no larger than that minimum, in order on the one GE queue: the first band moves the image
  * to TRANSFER_DST and the last to SHADER_READ_ONLY, as tex_upload_level does for a mip chain. */
 #define TEX_XS_BAND_BYTES (1u << 20)
-static int tex_xs_upload_bands(VkImage img, const uint32_t *px, uint32_t w, uint32_t h) {
-    VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
+static int tex_xs_upload_bands(VkImage img, VkImageLayout *lay, uint32_t level, int last, const uint32_t *px,
+                               uint32_t w, uint32_t h) {
     uint32_t rows = TEX_XS_BAND_BYTES / (w * 4u);
     if (rows < 1u) rows = 1u;
     for (uint32_t y = 0; y < h; y += rows) {
@@ -8999,42 +9051,55 @@ static int tex_xs_upload_bands(VkImage img, const uint32_t *px, uint32_t w, uint
         UploadReservation upload;
         if (!upload_reserve(bytes, &upload)) return 0;
         memcpy(upload.map, px + (size_t)y * w, (size_t)bytes);
-        if (y == 0u)
-            to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, &lay, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, lay, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkBufferImageCopy bic = {0};
         bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        bic.imageSubresource.mipLevel = level;
         bic.imageSubresource.layerCount = 1;
         bic.imageOffset.y = (int32_t)y;
         bic.imageExtent.width = w; bic.imageExtent.height = n; bic.imageExtent.depth = 1;
         bic.bufferOffset = upload.offset;
         vkCmdCopyBufferToImage(s_cmd, upload.buffer, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-        if (y + n >= h)
-            to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, &lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (last && y + n >= h)
+            to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         if (!upload_finish(&upload, SR_PERF_GE_TEXTURE_UPLOAD)) return 0;
     }
     return 1;
 }
 
-/* Upload a finished scale into entry `e`'s scaled image, made the first time. */
+/* The sampler of entry `e`'s copy: the entry's filters and wrap, and the level of detail the game
+ * selects among a copy's levels as among the texture's own. An image's own mip levels on a one-level
+ * texture are blended by the draw's gradients (F_HOSTMIP), as a host chain's are (tex_hm_objects). */
+static void tex_xs_sampler_info(const TexEnt *e, VkSamplerCreateInfo *sci) {
+    tex_sampler_info(e->xs.min_linear, e->xs.mag_linear, e->xs.clamp_u, e->xs.clamp_v, &e->mip, sci);
+    if (e->xs.repl_factor && e->xs.repl.chain) {
+        sci->mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        sci->minLod = 0.0f;
+        sci->maxLod = (float)(e->xs.repl.levels - 1);
+    }
+}
+
+/* Upload a finished scale or image into entry `e`'s scaled image, made the first time. */
 static int tex_xs_store(TexEnt *e, const NkTexScaleResult *r) {
-    const uint32_t sw = (uint32_t)(r->w * r->factor), sh = (uint32_t)(r->h * r->factor);
-    if (e->xs.factor && e->xs.factor != r->factor) return 0;
+    const uint32_t sw = (uint32_t)r->image_w, sh = (uint32_t)r->image_h, levels = (uint32_t)r->levels;
+    const uint64_t bytes = nk_tex_scale_image_bytes(r->image_w, r->image_h, r->levels);
+    if (e->xs.factor && (e->xs.factor != r->factor || e->xs.bytes != bytes)) return 0;
+    if (e->xs.repl_factor &&
+        (e->xs.repl.w != r->image_w || e->xs.repl.h != r->image_h || e->xs.repl.levels != r->levels))
+        return 0;
     if (!e->xs.factor) {
         /* Other copies may have taken the budget since the offer: free idle ones, or wait. */
-        const uint64_t bytes = (uint64_t)sw * sh * 4u;
         if (!tex_xs_reclaim(e, bytes) || !nk_tex_scale_budget_take(bytes)) {
             tex_xs_budget_wait(e);
             return 0;
         }
         e->xs.bytes = bytes;
         VkSamplerCreateInfo sci;
-        TexMipKey none;
-        memset(&none, 0, sizeof(none));
-        tex_sampler_info(e->xs.min_linear, e->xs.mag_linear, e->xs.clamp_u, e->xs.clamp_v, &none, &sci);
-        if (!make_image_levels(sw, sh, 1u, VK_FORMAT_R8G8B8A8_UNORM,
+        tex_xs_sampler_info(e, &sci);
+        if (!make_image_levels(sw, sh, levels, VK_FORMAT_R8G8B8A8_UNORM,
                                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                &e->xs.img, &e->xs.mem) ||
-            !make_view_levels(e->xs.img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 1u,
+            !make_view_levels(e->xs.img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, levels,
                               &e->xs.view) ||
             vkCreateSampler(s_dev, &sci, NULL, &e->xs.smp) != VK_SUCCESS ||
             !(e->xs.set = make_descriptor(e->xs.view, e->xs.smp, s_dpool_tex))) {
@@ -9045,9 +9110,15 @@ static int tex_xs_store(TexEnt *e, const NkTexScaleResult *r) {
         e->xs.factor = r->factor;
     }
     if (e->pending) submit_pending();   /* recorded batches may sample the copy being replaced */
-    if (!tex_xs_upload_bands(e->xs.img, r->rgba, sw, sh)) {
-        e->xs.state = XS_NONE;
-        return 0;
+    VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    const uint32_t *px = r->rgba;
+    for (uint32_t l = 0; l < levels; l++) {
+        const uint32_t lw = nk_tex_mips_dim(sw, l), lh = nk_tex_mips_dim(sh, l);
+        if (!tex_xs_upload_bands(e->xs.img, &lay, l, l + 1u == levels, px, lw, lh)) {
+            e->xs.state = XS_NONE;
+            return 0;
+        }
+        px += (size_t)lw * lh;
     }
     e->xs.made_serial = r->serial;
     e->xs.made_hash = r->hash;
@@ -9082,7 +9153,7 @@ static void tex_xs_collect(void) {
             if (s_tex[i].xs.state == XS_QUEUED && s_tex[i].xs.serial == r.serial) e = &s_tex[i];
         if (e && e->w == r.w && e->h == r.h && e->hash == r.hash) {
             if (tex_xs_store(e, &r))
-                s_xs_upload_bytes += (uint64_t)r.w * (uint64_t)r.h * (uint64_t)(r.factor * r.factor) * 4u;
+                s_xs_upload_bytes += nk_tex_scale_image_bytes(r.image_w, r.image_h, r.levels);
             else
                 e->xs.state = XS_NONE;
         }
@@ -9309,6 +9380,7 @@ static void tex_hm_shutdown(void) {
 
 static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
     s_tex_bound_scale = 1;
+    s_tex_bound_cover[0] = s_tex_bound_cover[1] = 0;
     s_tex_bound_hm = 0;
     s_tex_cur = e;
     if (!xs_enabled() || color_test_active(s_ge) || !tex_xs_bindable(e) || !tex_xs_eligible(e, levels))
@@ -9318,7 +9390,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
         /* Ace Mode's texture filtering applies to the copy as tex_entry_set applies it. */
         if (!e->xs.set_af) {
             VkSamplerCreateInfo sci;
-            tex_sampler_info(1, e->xs.mag_linear, e->xs.clamp_u, e->xs.clamp_v, &e->mip, &sci);
+            tex_xs_sampler_info(e, &sci);
             sci.anisotropyEnable = VK_TRUE;
             sci.maxAnisotropy = (float)s_ace_af;
             if (vkCreateSampler(s_dev, &sci, NULL, &e->xs.smp_af) == VK_SUCCESS) {
@@ -9338,6 +9410,11 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
      * applies to it, so no plain set is handed on. */
     s_tex_plain_set = e->xs.repl_factor ? VK_NULL_HANDLE : tex_entry_set(e);
     s_tex_bound_scale = e->xs.factor;
+    if (e->xs.repl_factor) {
+        s_tex_bound_cover[0] = e->xs.repl.cover_w;
+        s_tex_bound_cover[1] = e->xs.repl.cover_h;
+        s_tex_bound_hm = e->xs.repl.chain;
+    }
     e->xs.last_bound = xs_now();
     s_cnt_xs_bound++;
     if (e->xs.repl_factor && e->xs.soft) {
@@ -9358,7 +9435,8 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
  * only when the copy could fit with the idle copies freed. */
 static void tex_xs_retry(TexEnt *e, uint32_t levels) {
     if (e->xs.retry == XS_RETRY_NONE ||
-        !nk_tex_scale_can_submit(e->w, e->h, tex_xs_factor(e)))
+        !(e->xs.repl_factor ? nk_tex_scale_can_submit_image(tex_xs_need(e))
+                            : nk_tex_scale_can_submit(e->w, e->h, tex_xs_factor(e))))
         return;
     if (e->xs.retry == XS_RETRY_BUDGET) {
         const uint64_t now = xs_now();
@@ -9616,6 +9694,7 @@ static void tex_capture_cached_read(const TexEnt *e) {
 
 static VkDescriptorSet tex_get(void) {
     s_tex_bound_scale = 1;
+    s_tex_bound_cover[0] = s_tex_bound_cover[1] = 0;
     s_tex_bound_hm = 0;
     s_tex_cur = NULL;
     s_hm_scratch = NULL;
@@ -9885,7 +9964,7 @@ static void tri_lod_box(const GeVtx *A, const GeVtx *B, const GeVtx *C, int pers
 }
 
 static void put_vert(float x, float y, float z, float rw, float u, float v, float fog,
-                     int r, int g, int b, int a) {
+                     int r, int g, int b, int a, uint32_t highlight) {
     GpuVert *o = &s_vcpu[s_nverts++];
     o->x = ge_corner_snap(x, rw); o->y = ge_corner_snap(y, rw); o->z = z; o->rw = rw;
     o->u = u; o->v = v; o->fog = fog;
@@ -9895,6 +9974,7 @@ static void put_vert(float x, float y, float z, float rw, float u, float v, floa
     uint32_t cb = (uint32_t)(b < 0 ? 0 : b > 255 ? 255 : b);
     uint32_t ca = (uint32_t)(a < 0 ? 0 : a > 255 ? 255 : a);
     o->rgba = cr | (cg << 8) | (cb << 16) | (ca << 24);
+    o->highlight = highlight;
     if (s_tvcpu) s_tvcpu[s_nverts - 1u] = *o;
 }
 
@@ -10543,6 +10623,8 @@ static VkDescriptorSet pal_get(const GeState *g) {
     e->used = 1; e->key = key; e->lru = ++s_pal_clock;
     return e->set;
 }
+
+static void batch_exact_texel(Batch *b);
 
 /* The vertices of the primitive a state is asked for: its corners for a sprite. A hook that has no
  * such vertices at hand (T&L, lines, points) passes NULL, which stands for the whole texture. */
@@ -11207,8 +11289,14 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
             if (g_ge_ram_hi && !is_vram(g->tex_addr))
                 (void)hook_ram_prepare(g->tex_addr, tex_span_size(g->tex_bufw, g->tex_w, g->tex_h));
             b->dset = tex_get();
-            /* A host chain (tex_mips.h): psp.frag samples it with gradients per device pixel. */
+            /* A host chain (tex_mips.h), or a pack image's own levels: psp.frag samples it with
+             * gradients per device pixel. */
             if (s_tex_bound_hm) flags |= F_HOSTMIP;
+            /* An image drawn for part of the texture ([hashranges]) spans that part alone. */
+            if (s_tex_bound_cover[0]) {
+                b->pc.texsize[0] = (float)s_tex_bound_cover[0];
+                b->pc.texsize[1] = (float)s_tex_bound_cover[1];
+            }
             /* A scaled copy (tex_scale.h) samples on its own texel lattice in psp.frag. */
             if (s_tex_bound_scale > 1) {
                 flags |= (s_tex_bound_scale - 1) << F_TSCALE_SHIFT;
@@ -11227,6 +11315,11 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
     }
     b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | (cfgx_mid << 3) | ((uint32_t)flags << 8));
+    /* PSP-GE-FAMILY-001 sp-two: truncate MODULATE before adding the highlight. Use the
+     * integer path for nearest base-level textures without changing a direct bind. */
+    if (textured && g->lighting_enable && g->light_mode && !(g->tex_func & 7u) &&
+        (flags & F_NEAREST) && !(flags & F_HOSTMIP) && !ge_tex_mip_active(g) && !b->tsrc && !b->tsnap)
+        batch_exact_texel(b);
     return 1;
 }
 
@@ -11240,7 +11333,7 @@ typedef struct {
     int ztest_enable, zwrite_disable; uint32_t ztest, minz, maxz;
     int cull_enable; uint32_t cull;
     int tex_enable; uint32_t tex_addr, tex_bufw, tex_fmt, tex_wrap, tex_func, tex_env, tex_filter;
-    int tex_w, tex_h; int tex_swizzle;
+    int tex_w, tex_h; int tex_swizzle, separate_highlight;
     /* Mip levels (#1373): every field tex_get keys a chain or its sampler by. */
     uint32_t tex_max_level, tex_level_mode, tex_multi_clut; float tex_lod_bias, tex_lod_slope;
     uint32_t tex_mip_addr[7], tex_mip_bufw[7]; uint8_t tex_mip_wlog2[7], tex_mip_hlog2[7];
@@ -11278,6 +11371,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->tex_enable = g->tex_enable; o->tex_addr = g->tex_addr; o->tex_bufw = g->tex_bufw;
     o->tex_fmt = g->tex_fmt; o->tex_wrap = g->tex_wrap; o->tex_func = g->tex_func;
     o->tex_env = g->tex_env; o->tex_filter = g->tex_filter;
+    o->separate_highlight = g->lighting_enable && g->light_mode;
     o->tex_w = g->tex_w; o->tex_h = g->tex_h; o->tex_swizzle = g->tex_swizzle;
     o->tex_max_level = g->tex_max_level; o->tex_level_mode = g->tex_level_mode;
     o->tex_multi_clut = g->tex_multi_clut;
@@ -11671,9 +11765,8 @@ static void ensure_room(uint32_t verts) {
  * behavioral arbiter: the stencil states below, which read-modify-write destination bits per
  * pixel. The color test reads no destination: psp.frag runs it (F_CTEST). psp.frag also runs every
  * logic op (BL_LOGIC) in every batch that writes colour, and per-bit write masks (BL_WMASK), against
- * the destination it reads. No state gives GEGPU_FALLBACK_LOGIC_OP (#3285) or
- * GEGPU_FALLBACK_WRITE_MASK (#3294); both keep their place in the counts, whose columns and names
- * other tools read. */
+ * the destination it reads. A partial mask can amplify a rounding difference in an interpolated
+ * highlight, so hook_tri leaves that combination to ge.c. */
 
 /* Whether a texture level's bytes meet rows [row0, row1) of the framebuffer the draw writes. */
 static int tex_level_meets_own_fb(uint32_t addr, uint32_t bufw, int w, int h, uint32_t row0, uint32_t row1) {
@@ -11856,7 +11949,8 @@ static int color_test_soft(int interp, int fog_varies, int footprint_varies) {
  * Alpha counts too: an interpolated alpha would reach the blend rounded where ge.c truncates it. */
 static int tri_colours_vary(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
     return A->r != C->r || B->r != C->r || A->g != C->g || B->g != C->g ||
-           A->b != C->b || B->b != C->b || A->a != C->a || B->a != C->a;
+           A->b != C->b || B->b != C->b || A->a != C->a || B->a != C->a ||
+           A->highlight != C->highlight || B->highlight != C->highlight;
 }
 
 /* Software primitives by reason, always counted (gegpu_fallback_counts, #2151), and the
@@ -12587,6 +12681,12 @@ static int tri_project(const GeVtx *in[3], GeVtx out[3]) {
     return -1;
 }
 
+static int highlight_mask_partial(void) {
+    if (!s_ge->mask_rgb || !s_ge->shade_gouraud || s_ge->clear) return 0;
+    const NativeMask m = native_write_mask(s_ge);
+    return write_mask_partial(s_ge, &m);
+}
+
 static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
@@ -12612,7 +12712,11 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     const int ctest_cause = !ctest_on ? -1 : s_wing_dst ? color_test_colour_inexact(vary, fog_varies, rw_varies)
                                                         : color_test_soft(vary, fog_varies, rw_varies);
     const int soft_ctest = ctest_cause >= 0;
-    const int own = soft_ctest || proj_reason >= 0 || s_wing_dst ? -1 : tri_own_forced(A, B, C, persp);
+    int own = -1;
+    if (!soft_ctest && proj_reason < 0 && !s_wing_dst) {
+        const int varying = A->highlight != C->highlight || B->highlight != C->highlight;
+        own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK : tri_own_forced(A, B, C, persp);
+    }
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 0, soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : proj_reason, &prim, &b)) return cpu_profile_hook_leave(1);
     } else if (!soft_ctest && proj_reason < 0 && own < 0 && s_tri_state.valid && s_tri_state.persp == persp && s_cur &&
@@ -12668,9 +12772,9 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     const int lod_box = (((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) != 0;
     if (uv_edge_applies(persp)) tri_uv_edge_box(A, B, C);
     if (lod_box) tri_lod_box(A, B, C, persp, b.sx);
-    put_vert(A->x, A->y, A->z, A->rw, A->u, A->v, A->fog, ca->r, ca->g, ca->b, ca->a);
-    put_vert(B->x, B->y, B->z, B->rw, B->u, B->v, B->fog, cb->r, cb->g, cb->b, cb->a);
-    put_vert(C->x, C->y, C->z, C->rw, C->u, C->v, C->fog, C->r, C->g, C->b, C->a);
+    put_vert(A->x, A->y, A->z, A->rw, A->u, A->v, A->fog, ca->r, ca->g, ca->b, ca->a, ca->highlight);
+    put_vert(B->x, B->y, B->z, B->rw, B->u, B->v, B->fog, cb->r, cb->g, cb->b, cb->a, cb->highlight);
+    put_vert(C->x, C->y, C->z, C->rw, C->u, C->v, C->fog, C->r, C->g, C->b, C->a, C->highlight);
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu && uv_edge_applies_at(s_tscale, persp)) {   /* the twin's range, above 1x */
         tri_uv_edge_box(A, B, C);
@@ -12747,6 +12851,8 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
         }
         return 0;
     }
+    /* Let hook_tri see which triangles interpolate different highlights. */
+    if (p->params->separate && highlight_mask_partial()) return 0;
     const uint32_t nv = p->ntri * 3u;
     if (!nv || nv > MAX_TNL_VERTS) return 0;
     if (!s_tnl_ready && !tnl_alloc()) {
@@ -12819,8 +12925,8 @@ static void sprite_nearest_axis(float *a, float *b, float span) {
 /* One corner of hook_sprite's quad: `across` and `down` are the coordinates at its column and row,
  * v and u on a turned sprite (ge_sprite_turned) and u and v on any other. */
 static void put_sprite_vert(float x, float y, float z, float across, float down, int turned, float fog,
-                            int r, int g, int b, int a) {
-    put_vert(x, y, z, 1.0f, turned ? down : across, turned ? across : down, fog, r, g, b, a);
+                            int r, int g, int b, int a, uint32_t highlight) {
+    put_vert(x, y, z, 1.0f, turned ? down : across, turned ? across : down, fog, r, g, b, a, highlight);
 }
 
 static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
@@ -12956,12 +13062,12 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[by], &s_uv_box[by + 2]);
     }
     if (corners) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
-    put_sprite_vert(sx0, sy0, z, ua, va, turned, fog, r, g, bb_, a);
-    put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a);
-    put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a);
-    put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a);
-    put_sprite_vert(sx1, sy1, z, ub, vb, turned, fog, r, g, bb_, a);
-    put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a);
+    put_sprite_vert(sx0, sy0, z, ua, va, turned, fog, r, g, bb_, a, p1->highlight);
+    put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a, p1->highlight);
+    put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a, p1->highlight);
+    put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a, p1->highlight);
+    put_sprite_vert(sx1, sy1, z, ub, vb, turned, fog, r, g, bb_, a, p1->highlight);
+    put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a, p1->highlight);
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu) {   /* the twin's vertices draw above 1x: its rectangle, alignment and range */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];
@@ -13039,23 +13145,23 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
 static int dst_batch_place(Batch *b, const uint32_t *px, int n);
 static void point_batch_note(const Batch *b);
 
-typedef struct LinePx { int x, y, r, g, b, a; float z, fog, u, v; } LinePx;
+typedef struct LinePx { int x, y, r, g, b, a; uint32_t highlight; float z, fog, u, v; } LinePx;
 
 static void line_put_run(const LinePx *p, int xmajor, int len, int dir) {
     float x0 = (float)p->x, y0 = (float)p->y, x1 = x0 + 1.0f, y1 = y0 + 1.0f;
     if (xmajor) { if (dir < 0) x0 -= (float)(len - 1); else x1 += (float)(len - 1); }
     else        { if (dir < 0) y0 -= (float)(len - 1); else y1 += (float)(len - 1); }
-    put_vert(x0, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x1, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x1, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x0, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x1, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x0, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
+    put_vert(x0, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
+    put_vert(x1, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
+    put_vert(x1, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
+    put_vert(x0, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
+    put_vert(x1, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
+    put_vert(x0, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
 }
 
 static int line_same(const LinePx *a, const LinePx *b) {
     return a->r == b->r && a->g == b->g && a->b == b->b && a->a == b->a && a->z == b->z &&
-           a->fog == b->fog && a->u == b->u && a->v == b->v;
+           a->fog == b->fog && a->u == b->u && a->v == b->v && a->highlight == b->highlight;
 }
 
 /* ge.c draw_line_vtx's DDA for one line: the major axis, its first pixel and direction, and the
@@ -13085,6 +13191,391 @@ static void line_dda(const GeVtx *A, const GeVtx *B, LineDda *d) {
 /* The unclamped parameter of the centre of major-axis pixel `p`. */
 static float line_param(const LineDda *d, int p) {
     return d->d_major != 0.0f ? ((float)p + 0.5f - d->a_major) / d->d_major : 0.0f;
+}
+
+/* ---- smooth lines (the Ace line's lines=smooth, ENHANCEMENT_CONTRACT.md 10.29) ------------------
+ *
+ * Above 1x the squares above are PSP pixels scale device pixels wide, so a sloped line is a stair.
+ * With the part on, a sloped line is one strip instead: two triangles around the segment between its
+ * two ends (on the PSP's 1/16 grid), one PSP pixel wide across it, its values interpolated from end to
+ * end and constant across it. At 1x and with the part off nothing here runs.
+ *
+ * Every device pixel of a chain (a segment that starts where the one before it ended) is drawn once.
+ * The two triangles share an edge, and so do two joined strips: the later segment moves the earlier
+ * one's end corners, still queued in s_vcpu, to the corner's mitre and takes the same two points as
+ * its own start, and the rasteriser gives a pixel on a shared edge to one side. Past a right angle a
+ * mitre would become a spike, so the strips share the inner point alone and a triangle fills the outer
+ * side. A chain that returns to its first point is joined there too. A horizontal or vertical line
+ * keeps its squares, and a strip that meets one leaves out what they cover. Where a corner is sharper than
+ * its segments are long, both ends stay square and overlap, as the segments themselves do. */
+static int s_smooth_lines = 0;             /* the part is on for this run (gegpu_init) */
+static unsigned long s_cnt_line_strips = 0;
+static uint32_t s_strip_id = 0u;           /* the last strip's number, never 0 once one was drawn */
+/* For dst_batch_place: the strip it places, and the one that strip is joined to without an overlap. The
+ * two may share a batch: they touch the same guest pixels at the corner, but no device pixel. 0: none. */
+static uint32_t s_strip_placed = 0u, s_strip_joined = 0u;
+
+enum { LINE_CHAIN_NONE, LINE_CHAIN_EMPTY /* drew no pixel */, LINE_CHAIN_CELLS, LINE_CHAIN_STRIP };
+typedef struct LineSeg {
+    int kind;
+    float ax, ay, bx, by;                  /* the ends, on the 1/16 grid */
+    float len, dx, dy;                     /* the length; STRIP: the unit direction */
+    float inset[2][2];                     /* STRIP: how far corner [end][side] sits inside its end; side 0 is
+                                              along (-dy, dx) */
+    uint32_t id;                           /* STRIP: s_strip_id when it was placed */
+    uint32_t first;                        /* STRIP: its six vertices in s_vcpu; CELLS: its last square's */
+    GeVtx A, B;                            /* the values at its ends; STRIP: as strip_vert interpolates them */
+    float cell[4];                         /* CELLS: the squares' box, x0 y0 x1 y1 */
+} LineSeg;
+
+/* The open chain: its first segment, its last (the same one while last is 0) and the state both were
+ * drawn in. It is open while its last vertex is the last one queued. */
+static struct { LineSeg seg[2]; int last; uint32_t flushgen, nverts; Batch state; } s_line_chain;
+
+/* The segment a line in state `b` from (ax, ay) goes on from, or NULL. */
+static LineSeg *line_chain_tail(const Batch *b, float ax, float ay) {
+    if (s_line_chain.flushgen != s_flushgen || s_line_chain.nverts != s_nverts) return NULL;
+    s_line_chain.state.point = b->point;   /* not state: which run of dst_batch_place it is in */
+    if (!batch_extends(&s_line_chain.state, b, 0u)) return NULL;
+    LineSeg *p = &s_line_chain.seg[s_line_chain.last];
+    return p->kind != LINE_CHAIN_NONE && p->bx == ax && p->by == ay ? p : NULL;
+}
+
+/* The chain's first segment, when a segment that continues the chain ends where that one starts. */
+static LineSeg *line_chain_head(const LineSeg *tail, float bx, float by) {
+    LineSeg *h = &s_line_chain.seg[0];
+    return tail && h->kind != LINE_CHAIN_NONE && h->ax == bx && h->ay == by ? h : NULL;
+}
+
+/* `s` was queued in state `b`; it continued the chain (`tail`) or starts one, and `closed` it or not. */
+static void line_chain_note(const Batch *b, const LineSeg *s, const LineSeg *tail, int closed) {
+    s_line_chain.last = tail != NULL;
+    s_line_chain.seg[s_line_chain.last] = *s;
+    if (closed) s_line_chain.seg[0].kind = s_line_chain.seg[1].kind = LINE_CHAIN_NONE;
+    s_line_chain.flushgen = s_flushgen;
+    s_line_chain.nverts = s_nverts;
+    s_line_chain.state = *b;
+    s_line_chain.state.first = s_line_chain.state.count = 0u;
+}
+
+static float line_grid(float v) { return (float)ge_line_grid32(v) / 32.0f; }
+
+/* A corner's place before any joint: square across the end. */
+static void strip_square_corner(const LineSeg *s, int end, int side, float *x, float *y) {
+    const float h = side ? -0.5f : 0.5f;
+    *x = (end ? s->bx : s->ax) - s->dy * h;
+    *y = (end ? s->by : s->ay) + s->dx * h;
+}
+
+/* Vertex `i` at (x, y) with the strip's values there: they run along it and hold past its ends. The
+ * twin has no vertices of its own above 1x (s_tvcpu). */
+static void strip_vert(const LineSeg *s, uint32_t i, float x, float y) {
+    const GeVtx *A = &s->A, *B = &s->B;
+    const float t = line_clamp01(((x - s->ax) * s->dx + (y - s->ay) * s->dy) / s->len);
+    GpuVert *o = &s_vcpu[i];
+    o->x = x; o->y = y;
+    o->z = A->z + (B->z - A->z) * t;
+    o->rw = A->rw + (B->rw - A->rw) * t;
+    o->u = A->u + (B->u - A->u) * t;
+    o->v = A->v + (B->v - A->v) * t;
+    o->fog = A->fog + (B->fog - A->fog) * t;
+    o->rgba = (uint32_t)(int)((float)A->r + (float)(B->r - A->r) * t) |
+              (uint32_t)(int)((float)A->g + (float)(B->g - A->g) * t) << 8 |
+              (uint32_t)(int)((float)A->b + (float)(B->b - A->b) * t) << 16 |
+              (uint32_t)(int)((float)A->a + (float)(B->a - A->a) * t) << 24;
+}
+
+static float strip_inset(const LineSeg *s, int end, float x, float y) {
+    const float along = (x - s->ax) * s->dx + (y - s->ay) * s->dy;
+    return end ? s->len - along : along;
+}
+
+static void strip_corner(LineSeg *s, int end, int side, float x, float y) {
+    /* Triangles (A0, B0, B1) and (A0, B1, A1): the first and, where it has two, the second vertex. */
+    static const uint8_t at[2][2][2] = { { { 0, 3 }, { 5, 5 } }, { { 1, 1 }, { 2, 4 } } };
+    strip_vert(s, s->first + at[end][side][0], x, y);
+    if (at[end][side][1] != at[end][side][0]) strip_vert(s, s->first + at[end][side][1], x, y);
+    s->inset[end][side] = strip_inset(s, end, x, y);
+}
+
+static int strip_has_room(const LineSeg *s, int end, int side, float inset) {
+    return inset <= s->len - s->inset[!end][side];
+}
+
+/* Join `p`'s end to `n`'s start; 0 when they overlap there instead. The caller has room for three more
+ * vertices. */
+static int strip_join(LineSeg *p, LineSeg *n) {
+    const float c = p->dx * n->dx + p->dy * n->dy, k = p->dx * n->dy - p->dy * n->dx;
+    if (c < -0.999f) return 0;                                 /* straight back */
+    const int inner = k > 0.0f ? 0 : 1, outer = !inner;
+    const float reach = 0.5f * fabsf(k) / (1.0f + c);          /* the inner point's distance from both ends */
+    if (!strip_has_room(p, 1, inner, reach) || !strip_has_room(n, 0, inner, reach)) return 0;
+    /* The mitre: where the two strips' edges on one side cross. */
+    const float m = (inner ? -0.5f : 0.5f) / (1.0f + c);
+    const float mx = -(p->dy + n->dy) * m, my = (p->dx + n->dx) * m;
+    const float ix = n->ax + mx, iy = n->ay + my;
+    float px, py, nx, ny;
+    strip_square_corner(p, 1, outer, &px, &py);
+    strip_square_corner(n, 0, outer, &nx, &ny);
+    strip_corner(p, 1, inner, ix, iy);
+    strip_corner(n, 0, inner, ix, iy);
+    if (c >= 0.0f) {
+        strip_corner(p, 1, outer, n->ax - mx, n->ay - my);
+        strip_corner(n, 0, outer, n->ax - mx, n->ay - my);
+        return 1;
+    }
+    const uint32_t w = s_nverts;
+    for (int i = 0; i < 3; i++) put_vert(0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, 0, 0, 0, 0u);
+    strip_vert(n, w, ix, iy);
+    strip_vert(n, w + 1u, px, py);
+    strip_vert(n, w + 2u, nx, ny);
+    return 1;
+}
+
+#define POLY_MAX 9                         /* a quad cut four times, and room for one more */
+/* Keep the part of the convex polygon (x, y)[0, n) where axis `k` is above `edge` (sign 1) or below it
+ * (sign -1); returns its points. */
+static int poly_keep(float v[][2], int n, int k, float edge, float sign) {
+    float out[POLY_MAX][2];
+    int m = 0;
+    for (int i = 0; i < n && m < POLY_MAX - 1; i++) {
+        const float *a = v[i], *b = v[(i + 1) % n];
+        const float da = (a[k] - edge) * sign, db = (b[k] - edge) * sign;
+        if (da >= 0.0f) { out[m][0] = a[0]; out[m++][1] = a[1]; }
+        if ((da > 0.0f && db < 0.0f) || (da < 0.0f && db > 0.0f)) {
+            out[m][!k] = a[!k] + (b[!k] - a[!k]) * (da / (da - db));
+            out[m++][k] = edge;
+        }
+    }
+    memcpy(v, out, (size_t)m * sizeof out[0]);
+    return m;
+}
+
+/* Take the squares the strip meets at its `end` out of it. Their edges lie between device pixels, so
+ * the pieces need no shared points. The strip is cut along the edge that moves its corners least, and what it
+ * loses beside the squares is queued as triangles: the caller has room for STRIP_CUT_VERTS. */
+#define STRIP_CUT_VERTS 39u               /* two pieces of at most six corners and one of seven */
+#define STRIP_REACH 2.0f                   /* a joint moves no corner farther than this past its end */
+static void strip_cut_at_cells(LineSeg *s, int end, const float cell[4]) {
+    const float dir[2] = { s->dx, s->dy };
+    float best[2][2] = { { 0.0f, 0.0f }, { 0.0f, 0.0f } }, quad[4][2], least = 1e9f;
+    int axis = -1;
+    for (int k = 0; k < 2; k++) {
+        const float edge = cell[k + ((dir[k] > 0.0f) == (end == 0) ? 2 : 0)];   /* the side it leaves them by */
+        float c[2][2], most = 0.0f;
+        if (dir[k] == 0.0f) continue;
+        for (int side = 0; side < 2; side++) {
+            strip_square_corner(s, end, side, &c[side][0], &c[side][1]);
+            const float along = (edge - c[side][k]) / dir[k];
+            c[side][!k] += dir[!k] * along;
+            c[side][k] = edge;
+            const float inset = strip_inset(s, end, c[side][0], c[side][1]);
+            if (!strip_has_room(s, end, side, inset) || inset < -STRIP_REACH) { most = 1e9f; break; }
+            most = fmaxf(most, fabsf(inset));
+        }
+        if (most < least) { least = most; axis = k; memcpy(best, c, sizeof best); }
+    }
+    if (axis < 0) return;                  /* it lies on the squares: they overlap, as the segments do */
+    static const uint8_t at[4] = { 0, 1, 2, 5 };                       /* corners A0, B0, B1, A1 */
+    for (int i = 0; i < 4; i++) { quad[i][0] = s_vcpu[s->first + at[i]].x; quad[i][1] = s_vcpu[s->first + at[i]].y; }
+    for (int side = 0; side < 2; side++) strip_corner(s, end, side, best[side][0], best[side][1]);
+    /* Short of the cut and not on the squares: past either of their sides, or level with them on the
+     * side away from the strip. */
+    const int other = !axis;
+    const float before = (dir[axis] > 0.0f) == (end == 0) ? -1.0f : 1.0f;
+    const float away = cell[axis + (before < 0.0f ? 0 : 2)];
+    for (int piece = 0; piece < 3; piece++) {
+        float v[POLY_MAX][2];
+        memcpy(v, quad, sizeof quad);
+        int n = poly_keep(v, 4, axis, piece == 2 ? away : best[0][axis], before);
+        if (piece != 1) n = poly_keep(v, n, other, cell[other + 2], piece == 0 ? 1.0f : -1.0f);
+        if (piece != 0) n = poly_keep(v, n, other, cell[other], piece == 1 ? -1.0f : 1.0f);
+        for (int i = 1; i + 1 < n; i++) {
+            const uint32_t t = s_nverts;
+            for (int q = 0; q < 3; q++) put_vert(0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, 0, 0, 0, 0u);
+            strip_vert(s, t, v[0][0], v[0][1]);
+            strip_vert(s, t + 1u, v[i][0], v[i][1]);
+            strip_vert(s, t + 2u, v[i + 1][0], v[i + 1][1]);
+        }
+    }
+}
+
+/* The guest pixels a strip can touch, joints included, for dst_batch_place: y * FB_W + x. */
+#define STRIP_PX_MAX (FB_W * 5u)
+static int strip_pixels(const LineSeg *s, uint32_t *at) {
+    const float dx = (s->bx - s->ax) / s->len, dy = (s->by - s->ay) / s->len;
+    const int ymajor = fabsf(dy) > fabsf(dx);
+    const float d = ymajor ? dy : dx, slope = (ymajor ? dx : dy) / d, half = 0.5f / fabsf(d);
+    const float a0 = ymajor ? s->ay : s->ax, a1 = ymajor ? s->by : s->bx, n0 = ymajor ? s->ax : s->ay;
+    const int major_n = (int)(ymajor ? FB_H : FB_W), minor_n = (int)(ymajor ? FB_W : FB_H);
+    int p0 = (int)floorf(fminf(a0, a1) - 0.5f - STRIP_REACH), p1 = (int)floorf(fmaxf(a0, a1) + 0.5f + STRIP_REACH), n = 0;
+    if (p0 < 0) p0 = 0;
+    if (p1 > major_n - 1) p1 = major_n - 1;
+    for (int p = p0; p <= p1; p++) {
+        const float e0 = n0 + slope * ((float)p - a0), e1 = e0 + slope;
+        int q0 = (int)floorf(fminf(e0, e1) - half), q1 = (int)floorf(fmaxf(e0, e1) + half);
+        if (q0 < 0) q0 = 0;
+        if (q1 > minor_n - 1) q1 = minor_n - 1;
+        for (int q = q0; q <= q1 && n < (int)STRIP_PX_MAX; q++)
+            at[n++] = ymajor ? (uint32_t)p * FB_W + (uint32_t)q : (uint32_t)q * FB_W + (uint32_t)p;
+    }
+    return n;
+}
+
+/* Does the state use the line for something other than its picture? Then it keeps the PSP's pixels: a
+ * line that masks colour (into the depth buffer or some channels only, or a blend that keeps the
+ * destination), one that marks or tests a stencil or passes a colour key, and one that copies texels
+ * out of VRAM. A clear-mode or antialiased line is ge.c's (line_forced). */
+static int line_state_exact(int textured) {
+    const GeState *g = s_ge;
+    if (g->clear || g->line_aa || (g->mask_rgb & 0x00FFFFFFu) || g->stencil_enable || color_test_active(g)) return 1;
+    if (g->blend_enable && (g->blend_mode & 0x7FFu) == 0xAAu && !(g->blend_fixa & 0x00FFFFFFu) &&
+        (g->blend_fixb & 0x00FFFFFFu) == 0x00FFFFFFu) return 1;
+    /* Mixed filters: the pick depends on the footprint, which ge.c takes along the line alone. */
+    return textured && (is_vram(g->tex_addr) || ((g->tex_filter ^ (g->tex_filter >> 8)) & 1u));
+}
+
+static void line_seg_ends(LineSeg *s, const GeVtx *A, const GeVtx *B) {
+    memset(s, 0, sizeof *s);
+    s->ax = line_grid(A->x); s->ay = line_grid(A->y); s->bx = line_grid(B->x); s->by = line_grid(B->y);
+    s->len = hypotf(s->bx - s->ax, s->by - s->ay);
+    s->A = *A; s->B = *B;
+}
+
+/* Make `s` a strip. */
+static void strip_shape(LineSeg *s, int persp, int textured) {
+    s->kind = LINE_CHAIN_STRIP;
+    s->dx = (s->bx - s->ax) / s->len; s->dy = (s->by - s->ay) / s->len;
+    if (!s_ge->shade_gouraud) { s->A.r = s->B.r; s->A.g = s->B.g; s->A.b = s->B.b; s->A.a = s->B.a; }
+    GeVtx *ends[2] = { &s->A, &s->B };
+    for (int e = 0; e < 2; e++) {
+        GeVtx *v = ends[e];
+        v->r = v->r < 0 ? 0 : v->r > 255 ? 255 : v->r; v->g = v->g < 0 ? 0 : v->g > 255 ? 255 : v->g;
+        v->b = v->b < 0 ? 0 : v->b > 255 ? 255 : v->b; v->a = v->a < 0 ? 0 : v->a > 255 ? 255 : v->a;
+        v->z = (float)(uint16_t)v->z;      /* the depth ge.c stores at the end */
+        v->fog = persp && s_ge->fog_enable ? line_clamp01(v->fog) : 1.0f;
+        if (!textured) v->u = v->v = 0.0f;
+        if (!textured || !persp) v->rw = 1.0f;
+    }
+}
+
+/* Queue its two triangles, square across both ends. */
+static void strip_put(LineSeg *s) {
+    s->first = s_nverts;
+    for (int i = 0; i < 6; i++) put_vert(0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, 0, 0, 0, 0u);
+    for (int end = 0; end < 2; end++)
+        for (int side = 0; side < 2; side++) {
+            float x, y;
+            strip_square_corner(s, end, side, &x, &y);
+            strip_corner(s, end, side, x, y);
+        }
+}
+
+/* A strip's ends lie within 4096 pixels of the origin, past which a float's step nears a device pixel,
+ * and their depths in 16 bits, to which ge.c clamps each pixel's. */
+static int strip_fits(const LineSeg *s, int perspective) {
+    const float far = 4096.0f;
+    return fabsf(s->ax) <= far && fabsf(s->ay) <= far && fabsf(s->bx) <= far && fabsf(s->by) <= far &&
+           fminf(s->A.z, s->B.z) >= 0.0f && fmaxf(s->A.z, s->B.z) <= 65535.0f &&
+           (!perspective || s->A.rw * s->B.rw > 0.0f);
+}
+
+/* A horizontal or vertical line of a pixel or more: it keeps its squares. A shorter one is a step of a
+ * curve where one goes on. */
+static int line_seg_straight(const LineSeg *s) { return (s->ax == s->bx || s->ay == s->by) && s->len >= 1.0f; }
+
+/* The chain's first segment, when it is its only one and drew one pixel or none. Alone it is a plotted
+ * pixel, or nothing, as on the PSP; a segment that goes on from it shows that it begins a curve, and it is
+ * drawn as a strip then. */
+static LineSeg *line_seg_late(LineSeg *tail) {
+    if (!tail || s_line_chain.last || tail->len == 0.0f || line_seg_straight(tail)) return NULL;
+    const float *c = tail->cell;
+    return tail->kind == LINE_CHAIN_EMPTY ||
+           (tail->kind == LINE_CHAIN_CELLS && c[2] - c[0] == 1.0f && c[3] - c[1] == 1.0f) ? tail : NULL;
+}
+
+/* Draw the line as a strip, or return 0: it keeps its squares. `steps` is how many it has. */
+static int line_strip(Batch *b, const GeVtx *A, const GeVtx *B, int persp, int textured, int steps) {
+    if (!s_smooth_lines || s_scale < 2 || line_state_exact(textured)) return 0;
+    LineSeg s;
+    line_seg_ends(&s, A, B);
+    if (s.len == 0.0f || !strip_fits(&s, textured && persp)) return 0;
+    const uint64_t vertex_started = cpu_profile_now();
+    ensure_room(12u + 2u * STRIP_CUT_VERTS);   /* two strips and what their joints add */
+    LineSeg *tail = line_chain_tail(b, s.ax, s.ay);
+    LineSeg *late = line_seg_late(tail);
+    if (late && !strip_fits(late, textured && persp)) late = NULL;
+    if (line_seg_straight(&s) && (!tail || (tail->kind != LINE_CHAIN_STRIP && !late))) return 0;
+    if (!tail && steps < 2) return 0;
+    if (tail && !late && tail->kind == LINE_CHAIN_CELLS && s.len < 1.5f && s.bx >= tail->cell[0] && s.bx <= tail->cell[2] &&
+        s.by >= tail->cell[1] && s.by <= tail->cell[3]) {
+        tail->bx = s.bx; tail->by = s.by;  /* it ends inside the squares before it, which show it */
+        s_cnt_line++;
+        return 1;
+    }
+    LineSeg *head = line_chain_head(tail, s.bx, s.by);
+    strip_shape(&s, persp, textured);
+    memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
+    const uint32_t first = s_nverts;
+    if (late) {                            /* its one square gives way to its strip */
+        for (uint32_t i = 0; late->kind == LINE_CHAIN_CELLS && i < 6u; i++) s_vcpu[late->first + i] = s_vcpu[late->first];
+        strip_shape(late, persp, textured);
+        strip_put(late);
+    }
+    strip_put(&s);
+    const int joined = tail && tail->kind == LINE_CHAIN_STRIP && strip_join(tail, &s);
+    if (tail && tail->kind == LINE_CHAIN_CELLS) strip_cut_at_cells(&s, 0, tail->cell);
+    if (head && head->kind == LINE_CHAIN_STRIP) (void)strip_join(&s, head);
+    else if (head && head->kind == LINE_CHAIN_CELLS) strip_cut_at_cells(&s, 1, head->cell);
+    const uint32_t verts = s_nverts - first;
+    if (++s_strip_id == 0u) s_strip_id = 1u;
+    s.id = s_strip_id;
+    if (batch_reads_dst(b)) {
+        static uint32_t s_strip_at[2u * STRIP_PX_MAX];
+        int n = strip_pixels(&s, s_strip_at);
+        if (late) n += strip_pixels(late, s_strip_at + n);
+        s_strip_placed = s.id;
+        s_strip_joined = joined && !late ? tail->id : 0u;
+        dst_batch_place(b, s_strip_at, n);
+        s_strip_placed = s_strip_joined = 0u;
+    } else {
+        b->point = 0;
+    }
+    append(b, first, verts);
+    point_batch_note(b);
+    line_chain_note(b, &s, tail, head != NULL);
+    cpu_profile_vertex_done(vertex_started, verts);
+    movie_note_write(s_cur, 0, 1, floorf(fminf(s.ax, s.bx)) - 3.0f, floorf(fminf(s.ay, s.by)) - 3.0f,
+                     floorf(fmaxf(s.ax, s.bx)) + 4.0f, floorf(fmaxf(s.ay, s.by)) + 4.0f);
+    s_cnt_line++;
+    s_cnt_line_strips++;
+    return 1;
+}
+
+/* A line that keeps its squares, px[0, n), and is not queued yet: a strip that leads to it, or that it
+ * leads back to, leaves out what they cover. Returns whether it closes the chain, and in `tail` whether
+ * it continues it. */
+static int line_cells_join(LineSeg *s, Batch *b, const GeVtx *A, const GeVtx *B, const LinePx *px, int n, LineSeg **tail) {
+    s->kind = LINE_CHAIN_NONE;
+    *tail = NULL;
+    if (!s_smooth_lines || s_scale < 2) return 0;
+    line_seg_ends(s, A, B);
+    s->kind = LINE_CHAIN_EMPTY;
+    ensure_room(2u * STRIP_CUT_VERTS);
+    *tail = line_chain_tail(b, s->ax, s->ay);
+    LineSeg *head = line_chain_head(*tail, s->bx, s->by);
+    if (n) {
+        const uint32_t first = s_nverts;
+        const LinePx *q = &px[n - 1];
+        s->cell[0] = (float)(px->x < q->x ? px->x : q->x); s->cell[2] = (float)(px->x > q->x ? px->x : q->x) + 1.0f;
+        s->cell[1] = (float)(px->y < q->y ? px->y : q->y); s->cell[3] = (float)(px->y > q->y ? px->y : q->y) + 1.0f;
+        s->kind = LINE_CHAIN_CELLS;
+        if (px->x != q->x && px->y != q->y) { s->kind = LINE_CHAIN_NONE; return 0; }   /* a stair has no one edge */
+        if (*tail && (*tail)->kind == LINE_CHAIN_STRIP) strip_cut_at_cells(*tail, 1, s->cell);
+        if (head && head->kind == LINE_CHAIN_STRIP) strip_cut_at_cells(head, 0, s->cell);
+        if (s_nverts != first) append(b, first, s_nverts - first);
+    }
+    return head != NULL;
 }
 
 /* ge.c draw_line_vtx's texel coordinate at clamped parameter `t`, and its footprint verdict
@@ -13159,8 +13650,7 @@ static int line_forced(void) {
 }
 
 /* Make a textured batch take psp.frag's color-test texel path (F_CTEST): the texel read or filtered
- * and the texture function run in integers, as ge.c's (#3284). For a primitive whose every pixel
- * carries the coordinate of its own sample (point_texel_axis). Where the title has no color test
+ * and the texture function run in integers, as ge.c's (#3284). Where the title has no color test
  * the test is EQUAL under a mask of 0, which every colour passes. */
 static void batch_exact_texel(Batch *b) {
 #if SR_GPU_LINE_MUTANT != 11
@@ -13200,6 +13690,7 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         if (spanned >= 0) return cpu_profile_hook_leave(spanned);
     }
     if (textured) batch_exact_texel(&b);   /* after a rebind above, whose state has no such path */
+    if (line_strip(&b, A, B, persp, textured, d.steps)) return cpu_profile_hook_leave(1);
     int steps = d.steps;
 #if SR_GPU_LINE_MUTANT == 1
     if (textured) steps++;
@@ -13234,6 +13725,7 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
 #if SR_GPU_LINE_MUTANT != 13
         if (aa) px->a = ge_line_aa_alpha(aa_dist);
 #endif
+        px->highlight = flat ? B->highlight : ge_highlight_lerp(A->highlight, B->highlight, t);
 #if SR_GPU_LINE_MUTANT == 3
         const float lz = A->z + (B->z - A->z) * (textured ? line_clamp01(t + 0.5f / d.len) : t);
 #else
@@ -13277,6 +13769,8 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
 #if SR_GPU_LINE_MUTANT != 7
     if (!s_ge->clear) dst_batch_place(&b, s_at, nat);
 #endif
+    LineSeg seg, *chain;
+    const int chain_closed = line_cells_join(&seg, &b, A, B, s_px, n, &chain);
     /* A run of pixels on one row or column, adjacent along the major axis, with equal values shares
      * one quad. A dropped pixel ends a run: the pixels after it are not adjacent to it. */
     unsigned verts = 0;
@@ -13293,6 +13787,8 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         i += len;
     }
     if (!s_ge->clear) point_batch_note(&b);
+    seg.first = s_nverts - 6u;
+    if (seg.kind != LINE_CHAIN_NONE) line_chain_note(&b, &seg, chain, chain_closed);
     cpu_profile_vertex_done(vertex_started, verts);
     movie_note_write(s_cur, 0, 1, floorf(fminf(A->x, B->x)), floorf(fminf(A->y, B->y)),   /* #2111 */
                      floorf(fmaxf(A->x, B->x)) + 1.0f, floorf(fmaxf(A->y, B->y)) + 1.0f);
@@ -13329,11 +13825,13 @@ static float point_texel_axis(float u, int linear) {
  * never draws one pixel twice, and one that lands on a pixel an earlier line of the batch drew
  * opens the next batch. */
 static uint32_t s_point_stamp[FB_W * FB_H], s_point_stamp_now = 1u;
+/* The strip that drew a stamped pixel (line_strip's id), 0 for any other primitive or for two strips. */
+static uint32_t s_point_strip[FB_W * FB_H];
 static struct { uint32_t flushgen, nbatch, first, count; } s_point_open;
 static uint8_t s_point_gen = 1u;
 
 /* The same rule for a primitive drawing the guest pixels px[0, n) (y * FB_W + x, each inside the
- * frame, no two equal): a line's pixels (hook_line), or a point's one. Returns 1 when one of them
+ * frame): a line's pixels (hook_line, line_strip), or a point's one. Returns 1 when one of them
  * is a pixel the open batch drew, so the primitive opened the next batch. */
 static int dst_batch_place(Batch *b, const uint32_t *px, int n) {
     if (!batch_reads_dst(b)) { b->point = 0; return 0; }
@@ -13342,7 +13840,8 @@ static int dst_batch_place(Batch *b, const uint32_t *px, int n) {
                      s_point_open.nbatch == s_nbatch && s_point_open.first == last->first &&
                      s_point_open.count == last->count;
     int hit = 0;
-    for (int i = 0; open && !hit && i < n; i++) hit = s_point_stamp[px[i]] == s_point_stamp_now;
+    for (int i = 0; open && !hit && i < n; i++)
+        hit = s_point_stamp[px[i]] == s_point_stamp_now && !(s_strip_joined && s_point_strip[px[i]] == s_strip_joined);
     if (!open || hit) {
         /* The new value never equals the last batch's, which batch_extends would join. */
         do s_point_gen = (uint8_t)(s_point_gen == 255u ? 1u : s_point_gen + 1u);
@@ -13353,7 +13852,10 @@ static int dst_batch_place(Batch *b, const uint32_t *px, int n) {
         }
     }
     b->point = s_point_gen;
-    for (int i = 0; i < n; i++) s_point_stamp[px[i]] = s_point_stamp_now;
+    for (int i = 0; i < n; i++) {
+        s_point_strip[px[i]] = s_point_stamp[px[i]] == s_point_stamp_now ? 0u : s_strip_placed;
+        s_point_stamp[px[i]] = s_point_stamp_now;
+    }
     return hit;
 }
 
@@ -13420,12 +13922,12 @@ static int hook_point(const GeVtx *A, int persp) {
     uint64_t vertex_started = cpu_profile_now();
     uint32_t first = s_nverts;
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
-    put_vert(x0,        y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
-    put_vert(x0 + 1.0f, y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
-    put_vert(x0,        y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
-    put_vert(x0 + 1.0f, y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
-    put_vert(x0 + 1.0f, y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
-    put_vert(x0,        y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
+    put_vert(x0,        y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
+    put_vert(x0 + 1.0f, y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
+    put_vert(x0,        y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
+    put_vert(x0 + 1.0f, y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
+    put_vert(x0 + 1.0f, y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
+    put_vert(x0,        y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
     cpu_profile_vertex_done(vertex_started, 6);
     append(&b, first, 6);
     point_batch_note(&b);
@@ -13774,6 +14276,7 @@ static int hook_xfer(uint32_t startdata) {
 }
 
 int gegpu_capture_materialize(void) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     if (!s_ready) return 1;
     if (!submit_pending()) return 0;
     if (!cmd_drain(GEGPU_BOUNDARY_READBACK)) return 0;
@@ -13785,6 +14288,7 @@ int gegpu_capture_materialize(void) {
 }
 
 int gegpu_replay_reset(void) {
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     if (!s_ready) return 1;
     if (!submit_pending()) return 0;
     if (!cmd_drain(GEGPU_BOUNDARY_LIFETIME)) return 0;
@@ -13823,6 +14327,7 @@ void gegpu_replay_stats_get(GeGpuReplayStats *out) {
 
 void gegpu_fallback_counts(GeGpuFallbackCounts *out) {
     if (!out) return;
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     memset(out, 0, sizeof(*out));
     if (!s_ready) return;
     out->ready = 1;
@@ -14072,6 +14577,7 @@ static int gegpu_wide_present_read(uint32_t fbaddr, int fmt, uint32_t stride, ui
 #endif
 
 int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     {
         static int dbg = -1;
         if (dbg < 0) dbg = getenv("SR_GPU_PRESENT_DBG") ? 1 : 0;
@@ -14148,6 +14654,7 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
  * are about to publish a guest-VRAM dump use this target-scoped operation to settle only
  * the framebuffer described by the display controller. */
 int gegpu_sync_guest_fb(const GeGpuFbDescriptor *desc) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     GeGpuFbSpan span;
     const char *why = NULL;
     if (!gegpu_validate_guest_fb_descriptor(desc, &span, &why)) {
@@ -14350,7 +14857,7 @@ static int ssaa_fit(int want, int scale, char *why, size_t cap) {
 }
 
 /* ---- the render scale, changed while the game runs (#3391) -------------------------------------
- * gegpu_set_render_scale, called while the guest is stopped (the pause menu). ENHANCEMENT_CONTRACT.md
+ * gegpu_set_render_scale, called while no guest code runs (the pause menu). ENHANCEMENT_CONTRACT.md
  * 10.25 is its contract. Every object whose size follows the render scale is in one ScaleSet. The
  * order is: record and finish everything queued; make a whole new set beside the one in use; copy
  * each surface's pixels into it; and only then exchange the two and free the old one. Whatever can
@@ -14698,6 +15205,7 @@ static int rescale_refused(char *err, size_t cap, const char *why) {
 
 int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     if (!s_ready) return rescale_refused(err, err_cap, GEGPU_RESCALE_NOT_RUNNING);
     if (!g_ace_on) return rescale_refused(err, err_cap, GEGPU_RESCALE_AUTHENTIC);
     if (scale < 1 || scale > MAX_SCALE) return rescale_refused(err, err_cap, "the scales are 1x to 4x");
@@ -14767,6 +15275,7 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
         }
         if (s_ssaa > 1) ace_set_ssaa_effective(s_ssaa, why);
     }
+    if (s_smooth_lines) ace_set_lines_scale(s_scale);
     fprintf(stderr, "gegpu: render scale %dx -> %dx (%ux%u internal) in %.1f ms\n", from, s_scale, SCL_W, SCL_H,
             (double)(SDL_GetTicksNS() - started) / 1e6);
     return 1;
@@ -15483,6 +15992,10 @@ static int gegpu_init_parts(void) {
         if (refused[0] && want_smart2d) ace_feature_unavailable(ACE_FEATURE_SMART2D, refused);
         s_xs_reported = 0;   /* confirmed, and its exit report set, once the renderer is up (below) */
     }
+    /* Smooth lines (line_strip): Ace runs only, and nothing to smooth at the PSP's own resolution. The request decides:
+     * a renderer start at 1x switches the part off, and a later start above 1x has to bring it back. */
+    s_smooth_lines = g_ace_on && ace_requested()->lines;
+    if (s_smooth_lines && s_scale < 2) ace_set_lines_scale(s_scale);   /* above 1x: once the renderer is up */
     tex_repl_init(g_ace_on);
     tex_soft_init();
     {
@@ -15707,6 +16220,7 @@ static int gegpu_init_parts(void) {
     if (s_xs_factor) ace_confirm(ACE_FEATURE_TEXSCALE);
     if (s_xs_smart2d) ace_confirm(ACE_FEATURE_SMART2D);
     if (s_xs_factor || s_xs_smart2d) ace_set_exit_report(ACE_FEATURE_TEXSCALE, tex_xs_report);
+    if (s_smooth_lines && s_scale > 1) ace_set_lines_scale(s_scale);
     if (s_glyphs) ace_confirm(ACE_FEATURE_GLYPHS);   /* the renderer that rebuilds is up */
     if (s_ace_af) ace_confirm(ACE_FEATURE_AF);       /* ... the one that filters */
     if (s_depth32) ace_confirm(ACE_FEATURE_DEPTH);   /* ... and the one that tests at 32 bits */
@@ -15765,6 +16279,7 @@ int gegpu_init(void) {
 }
 
 void gegpu_shutdown(void) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
     if (!s_ready) return;
     submit_pending();
     (void)cmd_drain(GEGPU_BOUNDARY_LIFETIME);
@@ -15844,6 +16359,7 @@ static void gegpu_release(void) {
         glyph_report();
         s_glyphs_asked = s_glyphs = s_glyphs_made = 0;
     }
+    s_smooth_lines = 0;
     tex_dump_shutdown();   /* its exit line; nothing else depends on it */
     tex_repl_shutdown();   /* the exit line, the pack closed; the scaled-copy machinery it used goes next */
     tex_soft_shutdown();

@@ -62,6 +62,68 @@ bool sdl3vk_raise_window(void);
  * count == 0. */
 int sdl3vk_pick_present_mode(int vsync, const int *available, int count);
 
+/* Low latency (SR_LOW_LATENCY, #2299). The scheduler paces the guest, so a present never waits for
+ * the display; but a FIFO (VSync) display that once fell behind keeps showing every frame a period
+ * or more late, for as long as the two run at the same rate. With VK_KHR_present_wait the presenter
+ * knows which presents have reached the screen, and skips one when a frame stays queued. */
+enum { SDL3VK_LOW_LATENCY_OFF = 0,
+       SDL3VK_LOW_LATENCY_ON,
+       SDL3VK_LOW_LATENCY_MEASURE };   /* count the queue and skip nothing: the "before" figure */
+/* "off" (or NULL, or empty), "on", "measure"; -1 for anything else. */
+int sdl3vk_parse_low_latency(const char *value);
+
+/* How this run's presents are watched. */
+typedef enum Sdl3VkLatencyPath {
+    SDL3VK_LATENCY_NONE = 0,       /* not asked for */
+    SDL3VK_LATENCY_UNAVAILABLE,    /* asked for; the device or its driver cannot */
+    SDL3VK_LATENCY_PRESENT_WAIT    /* VK_KHR_present_id and VK_KHR_present_wait */
+} Sdl3VkLatencyPath;
+/* The path for a device that lists `count` extension names (pure, Vulkan-free): PRESENT_WAIT needs
+ * both extensions and both of their features. */
+Sdl3VkLatencyPath sdl3vk_pick_latency_path(bool asked, const char *const *extensions, int count,
+                                           bool present_id, bool present_wait);
+Sdl3VkLatencyPath sdl3vk_latency_path(void);
+
+/* Decides which presents to skip (pure). `waiting` is how many earlier presents have not reached
+ * the screen. A count that never falls below n for a whole window of presents is n frames of
+ * standing delay, unless it is how long the compositor takes, or where in its period the display is
+ * asked, which drifts when the two rates differ a little. A skip tells them apart: only a queue is
+ * shorter right after it. A count a skip did not lower at once becomes `floor` and is left alone for
+ * as long as the swapchain lives. */
+#define SDL3VK_QUEUE_WINDOW 60u   /* presents judged together, about a second */
+#define SDL3VK_QUEUE_SETTLE 8u    /* presents ignored after a skip, whose own gap lowers the count */
+#define SDL3VK_QUEUE_CHECK 16u    /* presents after those that say whether the skip lowered it */
+typedef struct Sdl3VkQueueDrain {
+    unsigned settle, seen;   /* presents still ignored; presents judged in this window */
+    unsigned low, before;    /* the lowest count in this window, and in the one before it */
+    unsigned stood;          /* windows in a row the count has stood above the floor without rising */
+    unsigned last, again;    /* the count the last skip lowered; 1: it had been lowered from there before */
+    unsigned floor, tried;   /* the display path's own count; the count the last skip was made at */
+    unsigned sum, tried_sum; /* the counts of this window added up, and of the one that decided the skip */
+    unsigned due;            /* a skip is decided and waits for a present at that count */
+} Sdl3VkQueueDrain;
+/* 1 when this present is to be skipped. Start with a zeroed state for each swapchain. */
+int sdl3vk_queue_drain_step(Sdl3VkQueueDrain *drain, unsigned waiting);
+/* Presents skipped by Low latency since sdl3vk_init. */
+uint64_t sdl3vk_latency_skipped(void);
+
+/* HDR10 output (SR_HDR, #2298): the finished SDR window, encoded for an HDR10 swapchain with white at
+ * a fixed luminance (hdr_pass.h). "off" (or NULL, or empty) is 0, a whole number of cd/m2 from
+ * SDL3VK_HDR_NITS_MIN to _MAX is itself, anything else -1. */
+#define SDL3VK_HDR_NITS_MIN 80
+#define SDL3VK_HDR_NITS_MAX 500
+int sdl3vk_parse_hdr(const char *value);
+/* The HDR10 pair among a surface's (format, colour space) pairs (pure, Vulkan values as plain ints
+ * like the picker below): A2B10G10R10, else A2R10G10B10, in HDR10_ST2084 with TRANSFER_DST, or -1. */
+int sdl3vk_pick_hdr10_pair(int count, const int *formats, const int *color_spaces,
+                           const unsigned *features);
+typedef enum Sdl3VkHdrState {
+    SDL3VK_HDR_NONE = 0,       /* not asked for */
+    SDL3VK_HDR_UNAVAILABLE,    /* asked for; the window shows SDR */
+    SDL3VK_HDR_ON
+} Sdl3VkHdrState;
+Sdl3VkHdrState sdl3vk_hdr_state(void);
+
 /* Swapchain pre-transform and extent for a surface (pure, Vulkan-free like the picker above).
  * `supported` and `current` are VkSurfaceTransformFlagsKHR bit masks as plain ints (1 =
  * identity, 2 = rotate 90, 8 = rotate 270, and the mirrored rotations 0x20 and 0x80), and
@@ -302,8 +364,8 @@ void sdl3vk_set_audio_active_cb(int (*cb)(void));
  * when the window system reports that it holds the thread (Windows' move/size loop, seen as
  * SDL's live-resize expose); it must only set state and stop the audio device. Any may be NULL. */
 void sdl3vk_set_pump_observer(void (*enter)(void), void (*held)(void), void (*leave)(void));
-/* Whether an enhancement build's 60 FPS logic has fallen behind, and its rate in updates/s
- * (sr_enhancement_logic_slowed in the runtime). With a query that answers yes the presenter
+/* Whether an enhancement build's 60 FPS logic has fallen behind, and its rate in updates
+ * per 60 VBLANKs (sr_enhancement_logic_slowed in the runtime). With a query that answers yes the presenter
  * shows a notice whether or not the HUD is on: in the HUD while it shows, else through the UI
  * pass (below), else in a box of its own at the top left. A HUD that is on but does not fit the
  * window counts as not showing. The box needs a window of at least 240x22 pixels. */
@@ -312,8 +374,8 @@ void sdl3vk_set_logic_slowed_cb(int (*cb)(unsigned *rate));
  * the window's thread, once per press, not while the on-screen keyboard has the keys. NULL (the
  * default) leaves F2 doing nothing. */
 void sdl3vk_set_savestate_key_cb(void (*cb)(void));
-/* That notice's words for a rate in updates/s ("60 FPS logic: 52/s - SLOWED"), as the HUD and
- * the UI pass show them; returns `out`. */
+/* That notice's words for a rate in updates per 60 VBLANKs ("60 FPS logic: 52/60 - SLOWED"), as the
+ * HUD and the UI pass show them; returns `out`. The presenter's own box fits 28 characters. */
 const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate);
 
 /* Ace Mode's in-game UI pass (src/rt/gpu_sdl3vk/ace_ui.h). Called on every present, after the
@@ -337,7 +399,7 @@ typedef struct {
     uint32_t image_index;
     uint64_t swapchain_gen;
     int logic_slowed;             /* the HUD is off and the logic has fallen behind: show it */
-    unsigned logic_rate;          /* its rate in updates/s */
+    unsigned logic_rate;          /* its rate in updates per 60 VBLANKs */
     struct OskHitMap *keyboard_hits; /* optional output in swapchain pixels */
     struct DialogHitMap *dialog_hits; /* the same for an open dialog (dialog_ui.h) */
 } Sdl3VkUiPass;
@@ -557,7 +619,8 @@ uint32_t sdl3vk_buttons(void);
 uint32_t sdl3vk_consume_button_pulses(void);   /* clears the pulses; returns them */
 void     sdl3vk_analog(uint8_t *lx, uint8_t *ly);
 int      sdl3vk_pad_present(void);
-/* The SDL id of the pad the game reads, 0 for none. The pause menu's prompts follow it (#4981). */
+/* Every connected controller plays (#4982). The one in use is the pad pressed last; its SDL id,
+ * 0 for none. The pause menu's prompts follow it (#4981). */
 uint32_t sdl3vk_pad_in_use(void);
 /* 1 when the last press the window got was a finger's, not a key's, a mouse's or a pad's. The
  * pause menu then draws buttons to tap instead of keys (#5924). */
@@ -585,7 +648,8 @@ typedef enum {
     SDL3VK_KEY_DONE,       /* the system screen keyboard's Enter (Android's soft keyboard):
                             * finish the entry (#4003). A physical Enter stays ENTER. */
     SDL3VK_KEY_DIALOG_TAP,   /* a finger tapped the target codepoint holds (DIALOG_TAP_*) */
-    SDL3VK_KEY_DIALOG_SCROLL /* a finger dragged the save list: codepoint is its new top row */
+    SDL3VK_KEY_DIALOG_SCROLL /* a finger dragged the save list or a long message:
+                              * codepoint is its new top row or line */
 } Sdl3VkKey;
 
 typedef struct {
@@ -620,15 +684,16 @@ uint32_t sdl3vk_take_pad_pulses(void);
  * What the in-game UI draws (ace_ui.h, AceUiFrame.touch_pad) for a pixel_w x pixel_h image of
  * the window: the area the pad lies in, in the image's pixels, and what fingers hold now.
  * Returns 1 when the pad shows: fingers reach the game (Android, SR_TOUCH_PAD not off), no
- * game controller is open, neither the overlay nor the on-screen keyboard has the input, and the
+ * game controller was used last, neither the overlay nor the on-screen keyboard has the input, and the
  * app is in the foreground; 0 otherwise, with *out untouched. The zones are nk_touch_zones of
  * that area, the table fingers are mapped by, so the drawing and the presses cannot drift.
- * While a game controller is open (a gamepad with a stick or a hat; a keyboard or TV remote
- * that SDL opens as a gamepad is not one) fingers press nothing either: a finger held as it
- * connects lets go, and once the last controller goes the pad shows and presses again at once. */
+ * A game controller (a gamepad with a stick or a hat; a keyboard or TV remote that SDL opens as a
+ * gamepad is not one) hides the pad when it connects and whenever a button or its stick is used:
+ * fingers let go and press nothing then. The next touch shows the pad again and presses nothing
+ * itself (#5860); once the last controller goes the pad shows and presses at once. */
 int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out);
 /* Whether fingers reach the game at all this run (Android, SR_TOUCH_PAD not off; read when the
- * window opens), so the pad may show once no controller is open. */
+ * window opens), so the pad may show. */
 int sdl3vk_touch_routed(void);
 /* SR_TOUCH_PAD (pure): 0 for "0" or "off" (any case), which turns the pad off, routing and
  * drawing both; 1 for anything else, unset included. */
@@ -637,15 +702,20 @@ int sdl3vk_touch_pad_setting(const char *value);
 /* ---- in-game pause (#1159) ----------------------------------------------------------
  * Esc, F1 and the pad's Guide button ask for the pause overlay. They are consumed: none of
  * them reaches the game, and Esc no longer closes the window. Losing the open pad asks for
- * a pause too. The request is latched until taken; it is not latched while the input is
- * claimed (the overlay is already open). */
+ * a pause too, unless the game is played by touch (#5860), and so does the player leaving for
+ * another window when SR_PAUSE_IN_BACKGROUND is on (#5865). The request is latched until taken;
+ * it is not latched while the input is claimed (the overlay is already open). */
 enum {
     SDL3VK_PAUSE_REQUEST_NONE = 0,
     SDL3VK_PAUSE_REQUEST_USER = 1,      /* Esc, F1 or Guide */
-    SDL3VK_PAUSE_REQUEST_PAD_LOST = 2,  /* the open gamepad was disconnected */
-    SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
+    SDL3VK_PAUSE_REQUEST_PAD_LOST = 2,  /* the controller in use was disconnected */
+    SDL3VK_PAUSE_REQUEST_BACKGROUND = 3, /* the app moved to the background */
+    SDL3VK_PAUSE_REQUEST_FOCUS_LOST = 4 /* the player went to another window and stayed there */
 };
 int sdl3vk_take_pause_request(void);
+/* A FOCUS_LOST request that has not opened the menu yet: asked again after another moment, until
+ * the player is back or an input claim (the menu) begins. */
+void sdl3vk_retry_focus_pause(void);
 /* Unlike a pause request, this survives polling and an overlay's input claim. 0 once the app is
  * closed (a quit event), also in the background: no foreground event comes then. */
 int sdl3vk_app_backgrounded(void);
@@ -665,12 +735,17 @@ unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap);
  * except for a button still held at the end. */
 typedef void (*Sdl3VkInputSink)(const void *sdl_event, void *user);
 void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user);
+/* After a claim began for a menu over a game that goes on (#5853): the presses the game had not
+ * sampled then are dropped, since it would get them only when the menu closes, and Tab held in the
+ * menu is not fast forward. It ends with the claim. */
+void sdl3vk_claim_over_running_game(void);
 int  sdl3vk_input_claimed(void);
 
 /* The pause presenter draws the window itself while the game is stopped: one image at the
  * swapchain's pixel size, composed by the caller. sdl3vk_overlay_extent gives that size and
  * its byte order (rgba 1: R,G,B,A in memory; 0: B,G,R,A); it returns 1 with the size, 0 when
- * no image can be shown now (minimised, no swapchain, or a surface format with another layout),
+ * no image can be shown now (minimised, a window with no pixels, no swapchain, or a surface format
+ * with another layout),
  * and -1 when the renderer is terminal, as when the lost window surface it replaces first
  * cannot be replaced (#360), or until a lost device is made again (sdl3vk_device_restart). */
 int  sdl3vk_overlay_extent(int *w, int *h, int *rgba);
@@ -699,6 +774,9 @@ int  sdl3vk_present_overlay_scaled(const void *px, int pitch, int w, int h);
 int  sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
                                    const void *menu_px, int menu_pitch,
                                    int w, int h);
+/* 1 when the device can draw those layers (Vulkan 1.1); 0 when only sdl3vk_present_overlay_scaled
+ * can show the pause (#5925). */
+int  sdl3vk_overlay_layers_supported(void);
 /* Frees the overlay images (single-image and layered) when the pause ends. */
 void sdl3vk_overlay_release(void);
 int  sdl3vk_window_minimized(void);
@@ -760,11 +838,16 @@ typedef struct Sdl3VkInfo {
     void    *get_instance_proc_addr;   /* PFN_vkGetInstanceProcAddr */
     /* SDL3VK_DST_READ_*: the path the device was made for. */
     int      dst_read;
+    /* What vkCreateInstance was given, for the lifecycle selftest: the extension count and the
+     * VkInstanceCreateFlags. */
+    uint32_t instance_extensions, instance_flags;
     /* What vkCreateDevice was given, for the selftests' fallback pins: the extension count,
-     * whether pEnabledFeatures was set, and how many structures of features its chain had. */
+     * whether pEnabledFeatures was set, how many structures of features its chain had,
+     * and whether VK_KHR_portability_subset was required (e.g. MoltenVK on macOS). */
     uint32_t device_extensions;
     int      device_features, device_features2;
     int      present_ids;            /* VK_KHR_present_id and VK_KHR_present_wait are on */
+    int      portability_subset;
 } Sdl3VkInfo;
 int sdl3vk_get_vk(Sdl3VkInfo *out);
 

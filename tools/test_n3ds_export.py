@@ -435,7 +435,8 @@ class RouteCallsTests(TemporaryFolderCase):
         import title_codegen_plan
 
         with mock.patch.object(n3ds_export, "require_psp_ram"), \
-                mock.patch.object(nk_cli, "_n3ds_generated_code", return_value=(0, stage_dir)), \
+                mock.patch.object(
+                    nk_cli, "_n3ds_generated_code", return_value=(0, stage_dir)) as self.generate, \
                 mock.patch.object(nk_cli.title_manifest, "render_lite_3ds_layout"), \
                 mock.patch.object(nk_cli.title_manifest, "canonical_json", return_value="{}"), \
                 mock.patch.object(title_codegen_plan, "_package_game_name", return_value="game"), \
@@ -453,6 +454,22 @@ class RouteCallsTests(TemporaryFolderCase):
         export = n3ds_export.export_root(user_root, "TEST00001")
         self.assertEqual(rename.call_args.args[1], export)
         self.assertTrue((export / "sd/3ds/TEST00001/TEST00001.3dsx").is_file())
+
+    def test_the_code_is_generated_outside_the_programs_own_folder(self) -> None:
+        # #5697: Make's BUILD_ROOT defaulted to build/ in the program's own folder here too.
+        user_root = self.work / "user"
+        user_root.mkdir()
+        shared = str(nk_cli.package_cache.shared_build_root(user_root, nk_cli.ROOT))
+        for named in (None, "a-callers-own-root"):
+            with self.subTest(named=named), mock.patch.dict(os.environ):
+                os.environ.pop("BUILD_ROOT", None)
+                if named is not None:
+                    os.environ["BUILD_ROOT"] = named
+                commands, _rename = self.run_route(user_root, mock.Mock(is_json_stdout=True))
+                self.assertEqual(self.generate.call_args.args[1].get("BUILD_ROOT"), named or shared)
+                # The 3DS build itself keeps its files in this disc's own work folder.
+                self.assertIn("/n3ds/TEST00001", next(
+                    part for part in commands[0] if part.startswith("BUILD_ROOT=")))
 
     def test_a_kept_earlier_export_is_named_without_a_log_file(self) -> None:
         user_root = self.work / "user"

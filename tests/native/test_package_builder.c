@@ -10,6 +10,7 @@
 #include "nk_achievements.h"
 #include "nk_json.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -18,6 +19,7 @@
 #include <errno.h>
 #include <signal.h>
 #if defined(_WIN32) || defined(_WIN64)
+#include <winsock2.h>
 #include <windows.h>
 #include <aclapi.h>
 #include <wchar.h>
@@ -2422,7 +2424,7 @@ static void test_remove_downloaded_tools_preserves_other_app_data(void) {
     char error_message[256];
     assert(package_builder_remove_downloaded_tools(
         data_root, error_code, sizeof(error_code),
-        error_message, sizeof(error_message)));
+        error_message, sizeof(error_message), NULL, 0));
     assert(error_code[0] == '\0');
     assert(error_message[0] == '\0');
     assert(!nk_platform_dir_exists(prerequisites_root));
@@ -2431,7 +2433,7 @@ static void test_remove_downloaded_tools_preserves_other_app_data(void) {
        nothing was there to remove, so the player does not report tools removed. */
     assert(package_builder_remove_downloaded_tools(
         data_root, error_code, sizeof(error_code),
-        error_message, sizeof(error_message)));
+        error_message, sizeof(error_message), NULL, 0));
     assert(strcmp(error_code, "TOOLS_NOT_DOWNLOADED") == 0);
     assert(error_message[0] == '\0');
     assert(nk_platform_file_exists(retained_file));
@@ -4580,7 +4582,7 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
     assert(wait_for_path(ready, 10000));
 
     assert(!package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                    message, sizeof(message)));
+                                                    message, sizeof(message), NULL, 0));
     assert(strcmp(code, "TOOLS_IN_USE") == 0);
     /* The holder here is not a build, and the card does not say it is one: the probe saw
        only that the lock is held (#4456 review). Failing before: it said a build for the
@@ -4599,7 +4601,7 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
     nk_platform_close_process(&holder);
     assert(nk_platform_file_exists(lock_path));
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                   message, sizeof(message)));
+                                                   message, sizeof(message), NULL, 0));
     assert(nk_platform_path_missing(prerequisites_root));
     assert(nk_platform_file_exists(lock_path));
 
@@ -4615,54 +4617,45 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
     /* Permission bits do not stop root. */
     probe_blocked = probe_blocked && geteuid() != 0;
 #endif
-    /* The card puts the instruction first and the path last. At the size where the whole
-       lock path fits, it names the file; one byte less, it names the locks folder and speaks
-       of the lock files in it (never "this lock file" beside a folder), and only the path
-       is shortened. Failing before: the path came mid-sentence, so a long one cut off the
-       instruction, and a folder could be shown as "that file". */
+    /* A path one byte too long for Details names its folder instead. */
     static const char file_text[] =
         "Nakagawa couldn't check a build lock, so no files were removed. If no build is "
-        "running, delete this lock file, then try again: ";
+        "running, delete this lock file, then try again.";
     static const char folder_text[] =
         "Nakagawa couldn't check a build lock in this folder, so no files were removed. If no "
-        "build is running, delete the build-package lock files in it, then try again: ";
-    char expected[sizeof(message)];
+        "build is running, delete the build-package lock files in it, then try again.";
+    char details[NK_MAX_PATH];
     char fitting[sizeof(message)];
     char short_by_one[sizeof(message)];
-    n = snprintf(expected, sizeof(expected), "%s%s", file_text, lock_path);
-    assert(n > 0 && (size_t)n < sizeof(expected));
-    const size_t exact = (size_t)n + 1u;
+    char exact_path[NK_MAX_PATH], short_path[NK_MAX_PATH];
+    const size_t exact = strlen(lock_path) + 1u;
     bool refused = false;
     bool refused_fitting = false;
     bool refused_short = false;
     bool marker_kept = false;
     if (probe_blocked) {
         refused = !package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                           message, sizeof(message));
+                                                           message, sizeof(message), details, sizeof(details));
         refused_fitting = !package_builder_remove_downloaded_tools(
-            data_root, code, sizeof(code), fitting, exact);
+            data_root, code, sizeof(code), fitting, sizeof(fitting), exact_path, exact);
         refused_short = !package_builder_remove_downloaded_tools(
-            data_root, code, sizeof(code), short_by_one, exact - 1u);
+            data_root, code, sizeof(code), short_by_one, sizeof(short_by_one), short_path, exact - 1u);
         marker_kept = nk_platform_file_exists(marker);
     }
     assert(write_deny_end(&deny));
     if (probe_blocked) {
         assert(refused && refused_fitting && refused_short && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strcmp(message, expected) == 0);
-        assert(strcmp(fitting, expected) == 0);
-        const size_t lead = sizeof(folder_text) - 1u;
-        assert(strncmp(short_by_one, folder_text, lead) == 0);
-        assert(strstr(short_by_one, "delete this lock file") == NULL);
-        assert(strlen(short_by_one) > lead &&
-               strncmp(short_by_one + lead, locks_dir, strlen(short_by_one) - lead) == 0);
+        assert(!strcmp(message, file_text) && !strcmp(details, lock_path));
+        assert(!strcmp(fitting, file_text) && !strcmp(exact_path, lock_path));
+        assert(!strcmp(short_by_one, folder_text) && !strcmp(short_path, locks_dir));
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unreadable build lock refuses the removal SKIP "
                "(permission bits do not stop this user)\n");
         s_not_run_checks++;
     }
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                   message, sizeof(message)));
+                                                   message, sizeof(message), details, sizeof(details)));
     assert(nk_platform_path_missing(prerequisites_root));
     assert(native_test_remove_tree(data_root));
     (void)remove(ready);
@@ -4714,6 +4707,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     char prerequisites_root[NK_MAX_PATH];
     char marker[NK_MAX_PATH];
     char locks_dir[NK_MAX_PATH];
+    char details[NK_MAX_PATH];
     char entry[NK_MAX_PATH];
     char outside[NK_MAX_PATH];
     char ready[NK_MAX_PATH];
@@ -4756,7 +4750,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL, &holder));
     assert(wait_for_path(ready, 10000));
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     marker_kept = nk_platform_file_exists(marker);
     assert(touch_path(release));
     assert(nk_platform_wait_process(&holder, 30000) == 0);
@@ -4787,7 +4781,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
 #endif
     if (linked) {
         removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                          message, sizeof(message));
+                                                          message, sizeof(message), details, sizeof(details));
         marker_kept = nk_platform_file_exists(marker);
 #if defined(_WIN32) || defined(_WIN64)
         bool unlinked = RemoveDirectoryA(entry) != 0;
@@ -4796,17 +4790,13 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
 #endif
         assert(unlinked && !removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strstr(message, entry) != NULL);
+        assert(!strstr(message, entry) && !strcmp(details, entry));
         assert(strstr(message, "no files were removed") != NULL);
         /* One step (#5056) that works for a link and for a folder that can't be searched
            alike, since the scan can't tell them apart: check the folder, then delete the
            lock. The card does not ask the player to work out which it was. */
         assert(strstr(message, "Check that you can open its folder.") != NULL);
         assert(strstr(message, "delete this lock file and try again") != NULL);
-        /* The words around the path: the temporary folder's own name can hold either word. */
-        char *path_in_message = strstr(message, entry);
-        assert(path_in_message != NULL);
-        memset(path_in_message, '*', strlen(entry));
         assert(strstr(message, "link") == NULL && strstr(message, "permission") == NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock that is a link refuses the removal SKIP "
@@ -4828,13 +4818,13 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
                               FILE_ATTRIBUTE_NORMAL, NULL);
     assert(made != INVALID_HANDLE_VALUE && CloseHandle(made));
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     marker_kept = nk_platform_file_exists(marker);
     assert(DeleteFileW(wide_entry));
     assert(!removed && marker_kept);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
     assert(strstr(message, "couldn't read the list of build locks") != NULL);
-    assert(strstr(message, locks_dir) != NULL);
+    assert(!strstr(message, locks_dir) && !strcmp(details, locks_dir));
 #else
     n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80016.lock", locks_dir, sep);
     assert(n > 0 && (size_t)n < sizeof(entry));
@@ -4845,7 +4835,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     bool searchable_only_by_root = geteuid() != 0 && fchmod(dir_fd, S_IRUSR) == 0;
     if (searchable_only_by_root) {
         removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                          message, sizeof(message));
+                                                          message, sizeof(message), details, sizeof(details));
         marker_kept = nk_platform_file_exists(marker);
     }
     assert(fchmod(dir_fd, S_IRWXU) == 0 && close(dir_fd) == 0);
@@ -4859,7 +4849,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         const char *folder_step = strstr(message, "Check that you can open its folder.");
         const char *delete_step = strstr(message, "delete this lock file");
         assert(folder_step != NULL && delete_step != NULL && folder_step < delete_step);
-        assert(strstr(message, entry) != NULL);
+        assert(!strstr(message, entry) && !strcmp(details, entry));
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unsearchable locks folder refuses the removal SKIP "
                "(permission bits do not stop this user)\n");
@@ -4881,7 +4871,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     vanish.target = entry;
     package_builder_test_set_lock_probe_hook(remove_lock_before_probe, &vanish);
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     package_builder_test_set_lock_probe_hook(NULL, NULL);
     marker_kept = nk_platform_file_exists(marker);
     bool not_made_again = nk_platform_path_missing(entry);
@@ -4893,7 +4883,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(not_made_again && !probe_free && probe_failure == NK_FILE_LOCK_IO && still_missing);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
     assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
-    assert(strstr(message, entry) != NULL);
+    assert(!strstr(message, entry) && !strcmp(details, entry));
     /* The scan reached this lock's folder, so the step is the delete alone. */
     assert(strstr(message, "delete this lock file, then try again") != NULL);
     assert(strstr(message, "open its folder") == NULL);
@@ -4913,7 +4903,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     swap.target = elsewhere;
     package_builder_test_set_lock_probe_hook(link_lock_before_probe, &swap);
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     package_builder_test_set_lock_probe_hook(NULL, NULL);
     marker_kept = nk_platform_file_exists(marker);
     if (swap.swapped) {
@@ -4921,7 +4911,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         assert(!removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
         assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
-        assert(strstr(message, entry) != NULL);
+        assert(!strstr(message, entry) && !strcmp(details, entry));
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock swapped for a link refuses the removal SKIP "
                "(this host made no file link)\n");
@@ -4930,7 +4920,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
 
     /* Every leg undone: nothing holds a lock, and the tools go. */
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                   message, sizeof(message)));
+                                                   message, sizeof(message), details, sizeof(details)));
     assert(nk_platform_path_missing(prerequisites_root));
     assert(native_test_remove_tree(data_root));
     (void)remove(ready);
@@ -5344,8 +5334,8 @@ static void test_winhttp_open_failure_says_one_reason(void) {
         int status;
         const char *failure;
     } k_cases[] = {
-        {true, 0, 12017u, "refused: the request was canceled", 0, NULL},
-        {true, 302, 0u, "refused: the request was canceled", 0, NULL},
+        {true, 0, 12017u, NULL, 0, "the request was cancelled"},
+        {true, 302, 0u, NULL, 0, "the request was cancelled"},
         {false, 302, 0u, NULL, 302, NULL},
         {false, 302, 12005u, NULL, 302, NULL}, /* the address a redirect names is not usable */
         {false, 0, 12175u, NULL, 0, "the host's certificate was not accepted"},
@@ -5435,11 +5425,11 @@ static void test_native_transport_names_its_failure(void) {
 }
 
 /* Audit F-32444050: the player's shutdown waited for a RetroAchievements request on its way,
- * up to WinHTTP's timeouts. A cancel ends the request using it (its handle is closed, which
- * ends the blocked call) and refuses every later one before anything is opened. Nothing can be
- * sent here: no request names an allowed host, so the refusal's text tells the cancel's check,
- * which comes first, from the host's. A request blocked on the network is not made: tests send
- * nothing. */
+ * up to WinHTTP's timeouts. A cancel ends the request using it (its own thread sees the cancel
+ * and closes it) and refuses every later one before anything is opened. Nothing can be sent
+ * here: no request names an allowed host, so the refusal's text tells the cancel's check, which
+ * comes first, from the host's. A request that waits for the network is canceled further down,
+ * against this test's own server. */
 static void test_native_transport_cancel(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: a cancelled native request is refused unsent\n");
     PackageHttpCancel *cancel = package_http_cancel_create();
@@ -5464,9 +5454,10 @@ static void test_native_transport_cancel(void) {
 }
 
 /* Review of #2890: the cancel closed the request's handle and the worker went on calling WinHTTP
- * with it, a value Windows may since have given another request. The transport's protocol, with
- * a fake handle: the cancel closes only the handle of a call in progress, no call starts after a
- * cancel, and each handle is closed once, by one side. */
+ * with it, a value Windows may since have given another request. Review of the launcher bundle,
+ * finding 8: closing it during a call was no better, as the close could come before the call
+ * had taken the handle. The transport's protocol, with a fake handle: the cancel closes no
+ * handle, no call starts after a cancel, and each handle is closed once, by its request. */
 typedef struct {
     int closes;
     int calls;
@@ -5518,12 +5509,17 @@ static bool fake_call(PackageHttpCancel *cancel, PackageHttpCallSlot *slot, bool
     assert(log->closes == 0); /* a call never starts on a closed handle */
     log->calls++;
     strncat(log->order, "c", sizeof log->order - strlen(log->order) - 1u);
-    if (cancel_during) package_http_cancel(cancel); /* the other thread, while this call blocks */
+    if (cancel_during) {
+        package_http_cancel(cancel); /* the other thread, while this call waits */
+        /* The cancel is a flag: it closed nothing under the call. */
+        assert(log->closes == 0 && !slot->closed_by_cancel);
+    }
     return package_http_call_end(cancel, slot);
 }
 
 static void test_native_transport_cancel_ordering(void) {
-    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancel closes only a call in progress, once\n");
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancel closes no handle; its request closes it, "
+           "once\n");
     for (int when = 0; when < 4; when++) {
         /* 0: no cancel; 1: before the first call; 2: during the second; 3: after the second */
         PackageHttpCancel *cancel = package_http_cancel_create();
@@ -5555,6 +5551,491 @@ static void test_native_transport_cancel_ordering(void) {
     package_http_call_release(NULL, &own);
     assert(strcmp(s_fake_handle_log.order, "cx") == 0);
     assert(!package_http_call_begin(NULL, &own)); /* released: no handle */
+
+    /* One cancel belongs to a batch, not one request's in-progress call. */
+    PackageHttpCancel *batch = package_http_cancel_create();
+    FakeHandleLog first = {0};
+    FakeHandleLog second = {0};
+    PackageHttpCallSlot slots[] = {
+        {&first, fake_handle_close, false},
+        {&second, fake_handle_close, false},
+    };
+    assert(batch != NULL);
+    assert(package_http_call_begin(batch, &slots[0]));
+    assert(package_http_call_begin(batch, &slots[1]));
+    package_http_cancel(batch);
+    for (size_t i = 0; i < 2; i++) {
+        assert(!package_http_call_end(batch, &slots[i]));
+        package_http_call_release(batch, &slots[i]);
+        assert(!package_http_call_begin(batch, &slots[i]));
+    }
+    assert(first.closes == 1 && second.closes == 1);
+    package_http_cancel_destroy(batch);
+}
+
+/* Review of the launcher bundle, finding 8: a cancel ended a request by closing its handle from
+ * the thread that canceled, while the request's own thread was inside a synchronous WinHTTP
+ * call on it. Microsoft's page on WinHttpCloseHandle says never to do that: the close can come
+ * before the call has taken the handle, and the call then runs on a value WinHTTP may have given
+ * to another request. The requests are asynchronous now. Their own thread waits for WinHTTP in
+ * short steps, sees the cancel between them and closes the handle itself.
+ *
+ * The cases below run the real transport against a server of their own on 127.0.0.1 that stalls
+ * where each one says (package_builder_test_winhttp_loopback sends every request there, without
+ * TLS). Nothing leaves this computer. */
+typedef enum {
+    LOOPBACK_STALL_CONNECT, /* the connection is never taken up */
+    LOOPBACK_STALL_HEADERS, /* the request is read, and no answer comes */
+    LOOPBACK_STALL_BODY,    /* the headers and the first bytes come, then nothing */
+    LOOPBACK_ANSWER,        /* the whole answer */
+    LOOPBACK_REDIRECT       /* a redirect to another address, which gives the whole answer */
+} LoopbackMode;
+
+#define LOOPBACK_BODY_SIZE 200000u
+#define LOOPBACK_FIRST_BYTES 1000u
+/* What "at once" means for a cancel: the request's thread looks every 100 ms. */
+#define LOOPBACK_PROMPT_MS 1000u
+
+typedef struct {
+    SOCKET listener;
+    unsigned short port;
+    LoopbackMode mode;
+    HANDLE thread;
+    HANDLE stalled; /* set once the server has reached the point where it sends no more */
+    HANDLE release; /* set by the test: the server ends */
+    int requests;
+    char request[2048]; /* the head of the request it read last */
+} LoopbackServer;
+
+static unsigned char loopback_byte(size_t index) {
+    return (unsigned char)(index * 31u + 7u);
+}
+
+static bool loopback_read_head(SOCKET peer, char *head, size_t size) {
+    size_t used = 0;
+    head[0] = '\0';
+    while (used + 1u < size) {
+        int got = recv(peer, head + used, (int)(size - 1u - used), 0);
+        if (got <= 0) return false;
+        used += (size_t)got;
+        head[used] = '\0';
+        const char *end = strstr(head, "\r\n\r\n");
+        if (end) {
+            /* With a body, all of it: the test compares what was sent. */
+            const char *length = strstr(head, "\r\nContent-Length: ");
+            const size_t body = length && length < end ? (size_t)atoi(length + 18) : 0u;
+            if (used >= (size_t)(end + 4 - head) + body) return true;
+        }
+    }
+    return false;
+}
+
+static void loopback_send(SOCKET peer, const char *bytes, size_t size) {
+    while (size > 0) {
+        int sent = send(peer, bytes, (int)(size > 65536u ? 65536u : size), 0);
+        if (sent <= 0) return;
+        bytes += sent;
+        size -= (size_t)sent;
+    }
+}
+
+static void loopback_send_body(SOCKET peer, size_t count) {
+    static char body[LOOPBACK_BODY_SIZE];
+    for (size_t i = 0; i < count; i++) body[i] = (char)loopback_byte(i);
+    loopback_send(peer, body, count);
+}
+
+/* Says that all was sent, waits for the other side to close, and closes. */
+static void loopback_finish(SOCKET peer) {
+    char rest[256];
+    DWORD wait_ms = 2000;
+    (void)shutdown(peer, SD_SEND);
+    (void)setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, (const char *)&wait_ms, sizeof wait_ms);
+    while (recv(peer, rest, sizeof rest, 0) > 0) {
+    }
+    closesocket(peer);
+}
+
+static DWORD WINAPI loopback_server_thread(void *context) {
+    LoopbackServer *server = (LoopbackServer *)context;
+    char head[256];
+    if (server->mode == LOOPBACK_STALL_CONNECT) {
+        /* SO_CONDITIONAL_ACCEPT: nothing answers a connection until accept is called, and it
+           never is. */
+        SetEvent(server->stalled);
+        WaitForSingleObject(server->release, INFINITE);
+        return 0;
+    }
+    for (;;) {
+        SOCKET peer = INVALID_SOCKET;
+        while (peer == INVALID_SOCKET) {
+            fd_set readable;
+            struct timeval step = {0, 50000};
+            FD_ZERO(&readable);
+            FD_SET(server->listener, &readable);
+            if (select(0, &readable, NULL, NULL, &step) > 0) {
+                peer = accept(server->listener, NULL, NULL);
+                if (peer == INVALID_SOCKET) return 1;
+            } else if (WaitForSingleObject(server->release, 0) == WAIT_OBJECT_0) {
+                return 0;
+            }
+        }
+        if (!loopback_read_head(peer, server->request, sizeof server->request)) {
+            closesocket(peer);
+            return 1;
+        }
+        server->requests++;
+        if (server->mode == LOOPBACK_STALL_HEADERS) {
+            SetEvent(server->stalled);
+            WaitForSingleObject(server->release, INFINITE);
+            closesocket(peer);
+            return 0;
+        }
+        if (server->mode == LOOPBACK_REDIRECT && server->requests == 1) {
+            static const char moved[] =
+                "HTTP/1.1 302 Found\r\nLocation: https://example.invalid/whole\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            loopback_send(peer, moved, sizeof moved - 1u);
+            loopback_finish(peer);
+            continue;
+        }
+        int length = snprintf(head, sizeof head,
+                              "HTTP/1.1 200 OK\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
+                              (unsigned)LOOPBACK_BODY_SIZE);
+        loopback_send(peer, head, (size_t)length);
+        if (server->mode == LOOPBACK_STALL_BODY) {
+            loopback_send_body(peer, LOOPBACK_FIRST_BYTES);
+            SetEvent(server->stalled);
+            WaitForSingleObject(server->release, INFINITE);
+            closesocket(peer);
+            return 0;
+        }
+        loopback_send_body(peer, LOOPBACK_BODY_SIZE);
+        loopback_finish(peer);
+        SetEvent(server->stalled);
+        return 0;
+    }
+}
+
+static void loopback_start(LoopbackServer *server, LoopbackMode mode) {
+    WSADATA winsock;
+    struct sockaddr_in address;
+    int address_size = (int)sizeof address;
+    memset(server, 0, sizeof *server);
+    server->mode = mode;
+    assert(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
+    server->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(server->listener != INVALID_SOCKET);
+    if (mode == LOOPBACK_STALL_CONNECT) {
+        BOOL conditional = TRUE;
+        assert(setsockopt(server->listener, SOL_SOCKET, SO_CONDITIONAL_ACCEPT,
+                          (const char *)&conditional, sizeof conditional) == 0);
+    }
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(server->listener, (const struct sockaddr *)&address, sizeof address) == 0);
+    assert(listen(server->listener, 4) == 0);
+    assert(getsockname(server->listener, (struct sockaddr *)&address, &address_size) == 0);
+    server->port = ntohs(address.sin_port);
+    server->stalled = CreateEventW(NULL, TRUE, FALSE, NULL);
+    server->release = CreateEventW(NULL, TRUE, FALSE, NULL);
+    assert(server->stalled && server->release);
+    server->thread = CreateThread(NULL, 0, loopback_server_thread, server, 0, NULL);
+    assert(server->thread != NULL);
+    package_builder_test_winhttp_loopback(server->port);
+}
+
+static void loopback_stop(LoopbackServer *server) {
+    package_builder_test_winhttp_loopback(0);
+    SetEvent(server->release);
+    assert(WaitForSingleObject(server->thread, 10000) == WAIT_OBJECT_0);
+    CloseHandle(server->thread);
+    CloseHandle(server->stalled);
+    CloseHandle(server->release);
+    closesocket(server->listener);
+    WSACleanup();
+}
+
+/* One request by the native transport on a thread of its own, as the player makes them. */
+typedef struct {
+    PackageHttpCancel *cancel;
+    HANDLE thread;
+    HANDLE reading; /* set once the first bytes of the body were read */
+    bool post;      /* one POST with a body, as a RetroAchievements request is sent */
+    DWORD thread_id;
+    bool opened;
+    bool read_failed;
+    bool body_matches;
+    bool has_content_length;
+    uint64_t content_length;
+    int http_status;
+    size_t received;
+    char refused[64];
+    char failure[64];
+    char final_url[128];
+} LoopbackClient;
+
+static DWORD WINAPI loopback_client_thread(void *context) {
+    LoopbackClient *client = (LoopbackClient *)context;
+    PackageHttpOptions options = {NULL, client->cancel};
+    PackageHttpResponse response;
+    static unsigned char buffer[8192];
+    client->thread_id = GetCurrentThreadId();
+    if (client->post) {
+        /* The body is the caller's for the length of the call only: the transport keeps its own. */
+        char body[8] = "r=ping";
+        client->opened = package_builder_native_transport_request(
+            &options, "https://example.invalid/file", "example.invalid", "POST",
+            "application/x-www-form-urlencoded", body, 6u, &response);
+        memset(body, 'x', sizeof body);
+    } else {
+        client->opened = package_builder_native_transport()(
+            &options, "https://example.invalid/file", "example.invalid", &response);
+    }
+    snprintf(client->refused, sizeof client->refused, "%s", response.refused ? response.refused : "");
+    snprintf(client->failure, sizeof client->failure, "%s", response.failure ? response.failure : "");
+    client->http_status = response.http_status;
+    if (!client->opened) return 0;
+    snprintf(client->final_url, sizeof client->final_url, "%s",
+             response.final_url ? response.final_url : "");
+    client->has_content_length = response.has_content_length;
+    client->content_length = response.content_length;
+    client->body_matches = true;
+    for (;;) {
+        size_t got = 0;
+        if (!response.read(response.context, buffer, sizeof buffer, &got)) {
+            client->read_failed = true;
+            break;
+        }
+        if (got == 0) break;
+        for (size_t i = 0; i < got; i++) {
+            if (buffer[i] != loopback_byte(client->received + i)) client->body_matches = false;
+        }
+        client->received += got;
+        if (client->received >= LOOPBACK_FIRST_BYTES) SetEvent(client->reading);
+    }
+    response.close(response.context);
+    return 0;
+}
+
+static void loopback_client_start(LoopbackClient *client, PackageHttpCancel *cancel, bool post) {
+    memset(client, 0, sizeof *client);
+    client->cancel = cancel;
+    client->post = post;
+    client->reading = CreateEventW(NULL, TRUE, FALSE, NULL);
+    assert(client->reading != NULL);
+    (void)package_builder_test_winhttp_close_thread(); /* forget the requests before */
+    client->thread = CreateThread(NULL, 0, loopback_client_thread, client, 0, NULL);
+    assert(client->thread != NULL);
+}
+
+/* Waits for the client's thread. False when it has not ended within limit_ms. */
+static bool loopback_client_join(LoopbackClient *client, DWORD limit_ms) {
+    const bool ended = WaitForSingleObject(client->thread, limit_ms) == WAIT_OBJECT_0;
+    if (ended) {
+        CloseHandle(client->thread);
+        CloseHandle(client->reading);
+    }
+    return ended;
+}
+
+/* What every request shares with WinHTTP is given back once WinHTTP has let go of the handle. */
+static void loopback_assert_nothing_left(void) {
+    for (int tries = 0; tries < 300 && package_builder_test_winhttp_calls_alive() != 0; tries++) {
+        Sleep(10);
+    }
+    assert(package_builder_test_winhttp_calls_alive() == 0);
+}
+
+static void test_winhttp_loopback_answers(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: the native transport reads a whole answer and "
+           "follows a redirect\n");
+    for (int kind = 0; kind < 3; kind++) {
+        const bool redirect = kind == 1;
+        const bool post = kind == 2;
+        LoopbackServer server;
+        LoopbackClient client;
+        loopback_start(&server, redirect ? LOOPBACK_REDIRECT : LOOPBACK_ANSWER);
+        loopback_client_start(&client, NULL, post);
+        assert(loopback_client_join(&client, 20000));
+        const unsigned long closed_by = package_builder_test_winhttp_close_thread();
+        loopback_stop(&server);
+        printf("   %s: status %d, %u of %u bytes, %d request(s)\n",
+               redirect ? "redirect" : post ? "POST" : "answer", client.http_status,
+               (unsigned)client.received, (unsigned)LOOPBACK_BODY_SIZE, server.requests);
+        assert(client.opened && client.http_status == 200 && !client.read_failed);
+        assert(client.has_content_length && client.content_length == LOOPBACK_BODY_SIZE);
+        assert(client.received == LOOPBACK_BODY_SIZE && client.body_matches);
+        assert(server.requests == (redirect ? 2 : 1));
+        assert(strcmp(client.final_url, redirect ? "https://example.invalid/whole"
+                                                 : "https://example.invalid/file") == 0);
+        assert(strstr(server.request, redirect ? "GET /whole HTTP/1.1\r\n"
+                                      : post ? "POST /file HTTP/1.1\r\n"
+                                             : "GET /file HTTP/1.1\r\n") == server.request);
+        if (post) {
+            const char *sent = strstr(server.request, "\r\n\r\n");
+            assert(sent != NULL && strcmp(sent + 4, "r=ping") == 0);
+            assert(strstr(server.request,
+                          "\r\nContent-Type: application/x-www-form-urlencoded\r\n"));
+            assert(strstr(server.request, "\r\nContent-Length: 6\r\n"));
+        }
+        assert(strstr(server.request, "\r\nUser-Agent: NakagawaRecomp/PrerequisiteBootstrap\r\n"));
+        assert(closed_by == client.thread_id);
+        loopback_assert_nothing_left();
+    }
+}
+
+static void test_winhttp_cancel_at_each_stage(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a cancel ends a stalled request at once, and its "
+           "own thread closes it\n");
+    static const struct {
+        LoopbackMode mode;
+        const char *name;
+    } stages[] = {
+        {LOOPBACK_STALL_CONNECT, "connecting"},
+        {LOOPBACK_STALL_HEADERS, "waiting for the headers"},
+        {LOOPBACK_STALL_BODY, "in the body"},
+    };
+    /* Every stage runs before the first one is judged, so that a run that fails says how each
+       of them went. */
+    LoopbackClient clients[sizeof stages / sizeof stages[0]];
+    ULONGLONG took[sizeof stages / sizeof stages[0]];
+    unsigned long closed_by[sizeof stages / sizeof stages[0]];
+    bool ended[sizeof stages / sizeof stages[0]];
+    for (size_t i = 0; i < sizeof stages / sizeof stages[0]; i++) {
+        LoopbackServer server;
+        LoopbackClient *client = &clients[i];
+        PackageHttpCancel *cancel = package_http_cancel_create();
+        assert(cancel != NULL);
+        loopback_start(&server, stages[i].mode);
+        loopback_client_start(client, cancel, false);
+        assert(WaitForSingleObject(server.stalled, 10000) == WAIT_OBJECT_0);
+        if (stages[i].mode == LOOPBACK_STALL_BODY) {
+            assert(WaitForSingleObject(client->reading, 10000) == WAIT_OBJECT_0);
+        }
+        Sleep(400); /* the request's thread is waiting for the server now */
+        assert(WaitForSingleObject(client->thread, 0) == WAIT_TIMEOUT);
+
+        const ULONGLONG asked = GetTickCount64();
+        package_http_cancel(cancel);
+        package_http_cancel(cancel); /* a second cancel changes nothing */
+        ended[i] = loopback_client_join(client, 60000);
+        took[i] = GetTickCount64() - asked;
+        closed_by[i] = package_builder_test_winhttp_close_thread();
+        printf("   %s: ended %s%u ms after the cancel; the handle was closed by %s\n",
+               stages[i].name, ended[i] ? "" : "not within ", (unsigned)took[i],
+               closed_by[i] == client->thread_id ? "the request's own thread"
+               : closed_by[i] == GetCurrentThreadId() ? "THE THREAD THAT CANCELED"
+                                                      : "another thread");
+        fflush(stdout);
+        assert(ended[i]);
+        loopback_stop(&server);
+        loopback_assert_nothing_left();
+        package_http_cancel_destroy(cancel);
+    }
+    for (size_t i = 0; i < sizeof stages / sizeof stages[0]; i++) {
+        const LoopbackClient *client = &clients[i];
+        assert(took[i] < LOOPBACK_PROMPT_MS);
+        assert(closed_by[i] == client->thread_id);
+        if (stages[i].mode == LOOPBACK_STALL_BODY) {
+            assert(client->opened && client->http_status == 200 && client->read_failed);
+            assert(client->received >= LOOPBACK_FIRST_BYTES &&
+                   client->received < LOOPBACK_BODY_SIZE);
+            assert(client->body_matches);
+        } else {
+            /* The request may already have been sent, so a cancel here is no refusal. */
+            assert(!client->opened && client->http_status == 0 && client->refused[0] == '\0');
+            assert(strcmp(client->failure, "the request was cancelled") == 0);
+        }
+    }
+}
+
+/* Go offline uses no per-request cancel, including while a body read is stalled. Every
+ * request must end promptly, and only its worker may close its WinHTTP handle. */
+static void test_winhttp_go_offline_ends_stalled_download(void) {
+    static const LoopbackMode stages[] = {LOOPBACK_STALL_HEADERS, LOOPBACK_STALL_BODY};
+    for (size_t i = 0; i < sizeof stages / sizeof stages[0]; i++) {
+        LoopbackServer server;
+        LoopbackClient client;
+        loopback_start(&server, stages[i]);
+        loopback_client_start(&client, NULL, false);
+        assert(WaitForSingleObject(server.stalled, 10000) == WAIT_OBJECT_0);
+        if (stages[i] == LOOPBACK_STALL_BODY)
+            assert(WaitForSingleObject(client.reading, 10000) == WAIT_OBJECT_0);
+        assert(WaitForSingleObject(client.thread, 0) == WAIT_TIMEOUT);
+        const ULONGLONG asked = GetTickCount64();
+        nk_offline_force_for_test(true);
+        package_http_end_all();
+        const bool ended = loopback_client_join(&client, 10000);
+        const ULONGLONG took = GetTickCount64() - asked;
+        const unsigned long closed_by = package_builder_test_winhttp_close_thread();
+        nk_offline_force_for_test(false);
+        loopback_stop(&server);
+        assert(ended && took < LOOPBACK_PROMPT_MS);
+        assert(closed_by == client.thread_id);
+        if (stages[i] == LOOPBACK_STALL_BODY) {
+            assert(client.opened && client.read_failed &&
+                   client.received < LOOPBACK_BODY_SIZE);
+        } else {
+            assert(!client.opened && client.http_status == 0);
+            assert(strcmp(client.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+        }
+        loopback_assert_nothing_left();
+    }
+    puts("[PACKAGE_BUILDER_TEST] Go offline ends stalled WinHTTP downloads: PASS");
+}
+
+/* The build tools' own download had no cancel at all: Cancel and closing the launcher set a flag
+ * that was read between two reads, so a download that had stalled kept both waiting until
+ * WinHTTP's own limit of 30 seconds ran out. */
+static void test_bootstrap_download_cancel_is_prompt(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: Cancel ends a stalled build tools download at once\n");
+    static PackageBootstrapSession session;
+    LoopbackServer server;
+    PackagePrerequisite item;
+    char data_root[NK_MAX_PATH];
+    char code[48];
+    char message[512];
+    bool finished = false;
+    bool succeeded = true;
+    int n = snprintf(data_root, sizeof data_root, "%s\\bootstrap-cancel", native_test_get_root());
+    assert(n > 0 && (size_t)n < sizeof data_root);
+    assert(nk_platform_mkdir_p(data_root));
+    memset(&item, 0, sizeof item);
+    snprintf(item.id, sizeof item.id, "cpython-embed-amd64");
+    snprintf(item.name, sizeof item.name, "Synthetic Python");
+    snprintf(item.filename, sizeof item.filename, "python.zip");
+    snprintf(item.url, sizeof item.url, "https://example.invalid/python.zip");
+    snprintf(item.host, sizeof item.host, "example.invalid");
+    snprintf(item.allowed_hosts, sizeof item.allowed_hosts, "example.invalid");
+    snprintf(item.sha256, sizeof item.sha256, "%064d", 0);
+    item.size_bytes = LOOPBACK_BODY_SIZE;
+
+    loopback_start(&server, LOOPBACK_STALL_BODY);
+    memset(&session, 0, sizeof session);
+    assert(package_builder_bootstrap_python_start(&session, &item, data_root));
+    assert(WaitForSingleObject(server.stalled, 10000) == WAIT_OBJECT_0);
+    Sleep(400); /* the download is waiting for bytes that never come */
+    assert(package_builder_bootstrap_python_poll(&session, NULL, &finished, &succeeded, code,
+                                                 sizeof code, message, sizeof message));
+    assert(!finished);
+
+    const ULONGLONG asked = GetTickCount64();
+    package_builder_bootstrap_python_cancel(&session);
+    package_builder_bootstrap_python_close(&session); /* as closing the launcher does */
+    const ULONGLONG took = GetTickCount64() - asked;
+    loopback_stop(&server);
+    assert(package_builder_bootstrap_python_poll(&session, NULL, &finished, &succeeded, code,
+                                                 sizeof code, message, sizeof message));
+    printf("   ended %u ms after Cancel: %s: %s\n", (unsigned)took, code, message);
+    fflush(stdout);
+    assert(finished && !succeeded);
+    assert(took < LOOPBACK_PROMPT_MS);
+    assert(strcmp(code, "INSTALL_CANCELLED") == 0);
+    assert(strcmp(message, "The download was canceled. Temporary bytes were discarded.") == 0);
+    assert(!nk_platform_file_exists(session.archive_path));
+    loopback_assert_nothing_left();
 }
 #endif
 
@@ -5675,6 +6156,27 @@ int main(int argc, char *argv[]) {
     (void)nk_platform_init_utf8_main(&argc, &argv);
     if (argc == 2 && strcmp(argv[1], "--child-exit-zero") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--child-exit-three") == 0) return 3;
+#if defined(_WIN32) || defined(_WIN64)
+    if ((argc == 2 || argc == 3) && strcmp(argv[1], "--winhttp-cancel") == 0) {
+        /* The native transport's cancel alone, against this test's own server on 127.0.0.1;
+           with a second word, one part of it. */
+        const char *part = argc == 3 ? argv[2] : "";
+        native_test_create_root("winhttp-cancel");
+        native_test_isolate_user_data_roots();
+        if (!part[0] || strcmp(part, "protocol") == 0) {
+            test_native_transport_call_keeps_its_error();
+            test_native_transport_cancel();
+            test_native_transport_cancel_ordering();
+        }
+        if (!part[0] || strcmp(part, "answers") == 0) test_winhttp_loopback_answers();
+        if (!part[0] || strcmp(part, "stages") == 0) test_winhttp_cancel_at_each_stage();
+        if (!part[0] || strcmp(part, "offline") == 0)
+            test_winhttp_go_offline_ends_stalled_download();
+        if (!part[0] || strcmp(part, "tools") == 0) test_bootstrap_download_cancel_is_prompt();
+        puts("[PACKAGE_BUILDER_TEST] the native transport's cancel PASS");
+        return 0;
+    }
+#endif
     if (argc == 5 && strcmp(argv[1], "--child-hold-build-lock") == 0) {
         return run_child_hold_build_lock(argv[2], argv[3], argv[4]);
     }
@@ -5841,6 +6343,10 @@ int main(int argc, char *argv[]) {
     test_native_transport_call_keeps_its_error();
     test_native_transport_cancel();
     test_native_transport_cancel_ordering();
+    test_winhttp_loopback_answers();
+    test_winhttp_cancel_at_each_stage();
+    test_winhttp_go_offline_ends_stalled_download();
+    test_bootstrap_download_cancel_is_prompt();
 #else
     puts("[PACKAGE_BUILDER_TEST] SKIP native WinHTTP/SHA-256 transport tests (non-Windows host)");
 #endif

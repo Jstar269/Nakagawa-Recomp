@@ -109,7 +109,7 @@ static bool nk_ui_text_fixed_raster(void *user, int font, int px, uint32_t glyph
 }
 
 NkUiTextBackend nk_ui_text_fixed(void) {
-    NkUiTextBackend backend;
+    NkUiTextBackend backend = {0};
     backend.user = NULL;
     backend.measure = nk_ui_text_fixed_measure;
     backend.shape = nk_ui_text_fixed_shape;

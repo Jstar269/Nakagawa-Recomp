@@ -51,53 +51,60 @@ typedef bool (*PlayerUiTestHttpRequest)(void *options, const char *url,
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 
-/* Harness actions, carried in SDL_EVENT_USER's code. */
+/* Harness actions, carried in SDL_EVENT_USER's code. Only the first has a number, far below the
+   player's own codes; the others count on from it, so a new step needs none. */
 enum {
     PLAYER_UI_TEST_ACTION_WAIT_MS = -20260926,
-    PLAYER_UI_TEST_ACTION_WAIT_VIEW = -20260927,
-    PLAYER_UI_TEST_ACTION_ASSERT_CONSENT = -20260928,
-    PLAYER_UI_TEST_ACTION_ASSERT_VIEW = -20260929,
-    PLAYER_UI_TEST_ACTION_ASSERT_GAME_RUNNING = -20260930,
-    PLAYER_UI_TEST_ACTION_START_SYNTHETIC_BUILD = -20261004,
-    PLAYER_UI_TEST_ACTION_INVALIDATE_AND_START_SYNTHETIC_BUILD = -20261005,
-    PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_FAILURE = -20261006,
-    PLAYER_UI_TEST_ACTION_INVALIDATE_PACKAGE_CACHE = -20261007,
-    PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_STATUS = -20261009,
-    PLAYER_UI_TEST_ACTION_WAIT_REPORT = -20261010,
-    PLAYER_UI_TEST_ACTION_GAME_EXIT = -20261011,
-    PLAYER_UI_TEST_ACTION_GAME_STOPPING = -20261252,
-    PLAYER_UI_TEST_ACTION_WAIT_UPDATE = -20261012,
-    PLAYER_UI_TEST_ACTION_WAIT_LAID_OUT = -20261110,
-    PLAYER_UI_TEST_ACTION_WAIT_MUSIC = -20261112,
-    PLAYER_UI_TEST_ACTION_PICK_FILE = -20261117,
-    PLAYER_UI_TEST_ACTION_PICK_HOLD = -20261233,
-    PLAYER_UI_TEST_ACTION_PICK_HELD = -20261234,
-    PLAYER_UI_TEST_ACTION_CONTENT_RELEASE = -20261118,
-    PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120,
-    PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204,
-    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
-    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211,
-    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
-    PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
-    PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217,
-    PLAYER_UI_TEST_ACTION_FINISH_ORIGINAL_BUILD = -20261236,
-    PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218,
-    PLAYER_UI_TEST_ACTION_CARD_BUILD = -20261226,
-    PLAYER_UI_TEST_ACTION_ASK_ADD_BUILD = -20261227,
-    PLAYER_UI_TEST_ACTION_CARD_OVER_QUESTION = -20261229,
-    PLAYER_UI_TEST_ACTION_WAIT_NEWS = -20261219,
-    PLAYER_UI_TEST_ACTION_KEY_DOWN_TO = -20261231,
-    PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261220,
-    PLAYER_UI_TEST_ACTION_SETTINGS_WRITABLE = -20261230,
-    PLAYER_UI_TEST_ACTION_OTHER_LAUNCHER_OFFLINE = -20261237,
-    PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261221,
-    PLAYER_UI_TEST_ACTION_PRESENT_FAILS = -20261222,
-    PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK = -20261223,
-    PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK = -20261238,
-    PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK = -20261224,
-    PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK = -20261225,
-    PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD = -20261228,
-    PLAYER_UI_TEST_ACTION_ANDROID_BUILD_FAILS = -20261232
+    PLAYER_UI_TEST_ACTION_WAIT_VIEW,
+    PLAYER_UI_TEST_ACTION_ASSERT_CONSENT,
+    PLAYER_UI_TEST_ACTION_ASSERT_VIEW,
+    PLAYER_UI_TEST_ACTION_ASSERT_GAME_RUNNING,
+    PLAYER_UI_TEST_ACTION_START_SYNTHETIC_BUILD,
+    PLAYER_UI_TEST_ACTION_INVALIDATE_AND_START_SYNTHETIC_BUILD,
+    PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_FAILURE,
+    PLAYER_UI_TEST_ACTION_INVALIDATE_PACKAGE_CACHE,
+    PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_STATUS,
+    PLAYER_UI_TEST_ACTION_WAIT_REPORT,
+    PLAYER_UI_TEST_ACTION_GAME_EXIT,
+    PLAYER_UI_TEST_ACTION_WAIT_UPDATE,
+    PLAYER_UI_TEST_ACTION_WAIT_LAID_OUT,
+    PLAYER_UI_TEST_ACTION_WAIT_MUSIC,
+    PLAYER_UI_TEST_ACTION_PICK_FILE,
+    PLAYER_UI_TEST_ACTION_PICK_HOLD,
+    PLAYER_UI_TEST_ACTION_PICK_HELD,
+    PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS,
+    PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN,
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE,
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN,
+    PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT,
+    PLAYER_UI_TEST_ACTION_CLIPBOARD,
+    PLAYER_UI_TEST_ACTION_VIRTUAL_PAD,
+    PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD,
+    PLAYER_UI_TEST_ACTION_JOB_RESULT,
+    PLAYER_UI_TEST_ACTION_CARD_BUILD,
+    PLAYER_UI_TEST_ACTION_ASK_ADD_BUILD,
+    PLAYER_UI_TEST_ACTION_CARD_OVER_QUESTION,
+    PLAYER_UI_TEST_ACTION_WAIT_NEWS,
+    PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES,
+    PLAYER_UI_TEST_ACTION_SETTINGS_WRITABLE,
+    PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED,
+    PLAYER_UI_TEST_ACTION_PRESENT_FAILS,
+    PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL,
+    PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK,
+    PLAYER_UI_TEST_ACTION_WAIT_COVER_ART,
+    PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK,
+    PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK,
+    PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD,
+    PLAYER_UI_TEST_ACTION_GAME_STOPPING,
+    PLAYER_UI_TEST_ACTION_KEY_DOWN_TO,
+    PLAYER_UI_TEST_ACTION_ANDROID_BUILD_FAILS,
+    PLAYER_UI_TEST_ACTION_VPAD,
+    PLAYER_UI_TEST_ACTION_CONTENT_RELEASE,
+    PLAYER_UI_TEST_ACTION_FINISH_ORIGINAL_BUILD,
+    PLAYER_UI_TEST_ACTION_OTHER_LAUNCHER_OFFLINE,
+    PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK,
+    PLAYER_UI_TEST_ACTION_PAD_DOWN_TO,
+    PLAYER_UI_TEST_ACTION_KEY_UP_TO,
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -171,6 +178,8 @@ typedef struct PlayerUiTest {
     /* WAIT_DISC_CHECK: until no disc check runs or waits and a frame after the last one
        ended is laid out; wait_layout_frame is the frame count when one last ran */
     bool waiting_for_disc_check;
+    /* WAIT_COVER_ART: the same, and until no cover is fetched, read or measured either */
+    bool waiting_for_cover_art;
     /* WAIT_ONLINE_CHECK: until CHECK NOW was taken, no line is still checking, and a frame
        after that is laid out; wait_layout_frame as for WAIT_DISC_CHECK */
     bool waiting_for_online_check;
@@ -234,6 +243,7 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
 const char *player_ui_test_report_data_root(void);
 /* True when the script asked the Problem report worker thread to fail to start. */
 bool player_ui_test_fail_report_thread_create(void);
+bool player_ui_test_fail_remove_thread_create(void);
 /* One frame's scripted step: the waits, the assertions and the next event. */
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending);
@@ -255,6 +265,7 @@ void player_ui_test_delay_package_status_worker(bool (*closing)(void *user));
 /* Holds the folder-size worker as a large folder would, until it is cancelled. */
 void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel);
 void player_ui_test_package_gate_wait(const GameRecord *game);
+void player_ui_test_package_handoff(const GameRecord *game, bool removing, bool joined);
 void player_ui_test_package_gate_release(void);
 void player_ui_test_package_gate_destroy(void);
 void player_ui_test_report_build_check_start(const PlayerApp *app, const PlayerUiNk *ui,
@@ -272,7 +283,9 @@ void player_ui_test_report_post_build_validation(int status, const char *reason,
 void player_ui_test_report_post_build_transition(PlayerApp *app, const char *disc_id,
                                                  int current_index);
 void player_ui_test_hold_disc_check(void);
-/* The removal worker waits NK_UI_TEST_REMOVE_HOLD_MS before it starts, or until stop is set. */
+/* Before each removal's thread starts: a release belongs to one removal. */
+void player_ui_test_begin_removal(void);
+/* NK_UI_TEST_REMOVE_HOLD_MS holds the worker for a time or until RELEASE_REMOVAL. Stop cancels either. */
 void player_ui_test_hold_removal(SDL_AtomicInt *stop);
 /* The host file picker, answered by the script's PICK_FILE=<path> the way SDL answers it: the
    callback runs on a thread of its own, as SDL's dialog thread calls it on Windows. False, and
@@ -293,6 +306,11 @@ void player_ui_test_delay_screenshot(void);
 /* The raw NK_UI_TEST_SLOW_START_MS setting, or NULL. */
 const char *player_ui_test_slow_start_text(void);
 void player_ui_test_slow_start(const PlayerUiTestLaunch *launch);
+/* Stands for a drive that does not answer (#6031): while NK_UI_TEST_ACH_SLOW_DISCS=<n> has some
+   left, the read of an unsupported game's disc image takes more than a second and fails. */
+bool player_ui_test_disc_fails_slowly(void);
+/* A look for unsupported games' saved unlocks ended, and none comes before wait_ms. */
+void player_ui_test_report_unsupported_look(uint32_t wait_ms);
 /* The launch worker starts: whether the launcher held no music stream then. */
 void player_ui_test_report_launch_worker(bool launcher_audio_closed);
 /* What the launch was prepared to start: its package, play mode and cheats. */
@@ -305,6 +323,10 @@ void player_ui_test_report_held_action_dropped(const PlayerApp *app, const char 
 /* Hooks where the UI-test build reports or answers instead of acting. */
 void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog);
 bool player_ui_test_messagebox_fails(void);
+/* NK_UI_TEST_WINDOW_STATE: minimized, maximized or full-screen, which the dummy video driver
+   has no window for; the window's own flags without it. */
+SDL_WindowFlags player_ui_test_front_flags(SDL_WindowFlags flags);
+void player_ui_test_report_window_front(bool restored);
 bool player_ui_test_window_fails(void);
 void player_ui_test_report_open_url(const char *url);
 void player_ui_test_report_copied_details(bool copied, const char *report);
@@ -312,6 +334,14 @@ PackageHttpOpen player_ui_test_update_transport(void);
 PackageHttpOpen player_ui_test_cover_art_transport(void);
 bool player_ui_test_cover_art_no_transport(void);
 bool player_ui_test_cover_art_no_client(void);
+/* Steam artwork (#2810): every request answered from NK_UI_TEST_STEAM_ART_DIR, never sent. */
+NkSteamArtGet player_ui_test_steam_art_get(void);
+/* And its key's store: the file NK_UI_TEST_STEAM_ART_STORE names, so that a next run finds the
+   key, or no store without it. Never the PC's credential store. */
+bool player_ui_test_steam_art_store_available(void);
+bool player_ui_test_steam_art_store_read(char *key, size_t key_size);
+bool player_ui_test_steam_art_store_write(const char *key);
+bool player_ui_test_steam_art_store_delete(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
 PackageHttpOpen player_ui_test_adhoc_status_transport(void);
 bool player_ui_test_adhoc_list_no_transport(void);
@@ -321,9 +351,8 @@ PackageHttpOpen player_ui_test_news_transport(void);
    one feature gets (NK_UI_TEST_ONLINE_CHECK_LIMIT_MS shortens it). */
 bool player_ui_test_relay_check_allowed(const char *host, unsigned lobby_port);
 uint32_t player_ui_test_online_check_limit_ms(uint32_t limit_ms);
-/* RetroAchievements (#4760): every request answered from NK_UI_TEST_ACH_DIR's files, never
-   sent; whether that folder is named, so the run lets the client start against them; and the
-   token kept in the run's memory, never in the PC's credential store. */
+/* NK_UI_TEST_ACH_DIR enables the client with an in-memory token store. Answers come from
+   its files or the test's server on 127.0.0.1 when NK_UI_TEST_HTTP_PORT is set. */
 PlayerUiTestHttpRequest player_ui_test_achievements_transport(void);
 bool player_ui_test_achievements_from_files(void);
 bool player_ui_test_credential_read(char *username, size_t username_size, char *token,
@@ -331,6 +360,10 @@ bool player_ui_test_credential_read(char *username, size_t username_size, char *
 bool player_ui_test_credential_write(const char *username, const char *token);
 bool player_ui_test_credential_delete(void);
 bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled);
+/* SDL virtual gamepads (VPAD_* steps, NK_UI_TEST_VPADS): the pads connected at start are
+   attached before the launcher chooses its pad, and the launcher opens no other pad. */
+void player_ui_test_attach_start_pads(const PlayerUiTest *t);
+bool player_ui_test_pad_allowed(SDL_JoystickID id);
 
 #else /* shipped player: the hooks do nothing */
 
@@ -382,6 +415,7 @@ static inline void player_ui_test_report_update_phase(const PlayerUiTest *t,
 }
 static inline const char *player_ui_test_report_data_root(void) { return NULL; }
 static inline bool player_ui_test_fail_report_thread_create(void) { return false; }
+static inline bool player_ui_test_fail_remove_thread_create(void) { return false; }
 static inline void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs,
                                             bool player_count_runs) {
     (void)t; (void)build_check_runs; (void)player_count_runs;
@@ -450,6 +484,7 @@ static inline void player_ui_test_report_post_build_transition(PlayerApp *app,
     (void)app; (void)disc_id; (void)current_index;
 }
 static inline void player_ui_test_hold_disc_check(void) {}
+static inline void player_ui_test_begin_removal(void) {}
 static inline void player_ui_test_hold_removal(SDL_AtomicInt *stop) { (void)stop; }
 static inline bool player_ui_test_answer_picker(SDL_DialogFileCallback callback,
                                                 void *userdata) {
@@ -468,6 +503,8 @@ static inline const char *player_ui_test_slow_start_text(void) { return NULL; }
 static inline void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
     (void)launch;
 }
+static inline bool player_ui_test_disc_fails_slowly(void) { return false; }
+static inline void player_ui_test_report_unsupported_look(uint32_t wait_ms) { (void)wait_ms; }
 static inline void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
     (void)launcher_audio_closed;
 }
@@ -483,6 +520,8 @@ static inline void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *d
     (void)dialog;
 }
 static inline bool player_ui_test_messagebox_fails(void) { return false; }
+static inline SDL_WindowFlags player_ui_test_front_flags(SDL_WindowFlags flags) { return flags; }
+static inline void player_ui_test_report_window_front(bool restored) { (void)restored; }
 static inline bool player_ui_test_window_fails(void) { return false; }
 static inline void player_ui_test_report_open_url(const char *url) { (void)url; }
 static inline void player_ui_test_report_copied_details(bool copied, const char *report) {
@@ -492,6 +531,17 @@ static inline PackageHttpOpen player_ui_test_update_transport(void) { return NUL
 static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return NULL; }
 static inline bool player_ui_test_cover_art_no_transport(void) { return false; }
 static inline bool player_ui_test_cover_art_no_client(void) { return false; }
+static inline NkSteamArtGet player_ui_test_steam_art_get(void) { return NULL; }
+static inline bool player_ui_test_steam_art_store_available(void) { return false; }
+static inline bool player_ui_test_steam_art_store_read(char *key, size_t key_size) {
+    (void)key; (void)key_size;
+    return false;
+}
+static inline bool player_ui_test_steam_art_store_write(const char *key) {
+    (void)key;
+    return false;
+}
+static inline bool player_ui_test_steam_art_store_delete(void) { return false; }
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_adhoc_status_transport(void) { return NULL; }
 static inline bool player_ui_test_adhoc_list_no_transport(void) { return false; }
@@ -522,6 +572,8 @@ static inline bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, 
     *handled = false;
     return false;
 }
+static inline void player_ui_test_attach_start_pads(const PlayerUiTest *t) { (void)t; }
+static inline bool player_ui_test_pad_allowed(SDL_JoystickID id) { (void)id; return true; }
 
 #endif /* NK_PLAYER_UI_REGRESSION_TEST */
 

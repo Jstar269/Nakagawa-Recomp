@@ -964,6 +964,12 @@
         "route"
       ]
     },
+    "PACKAGE_PORT_SOURCES_UNSUPPORTED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_PRIVATE_IDENTITY_PATH": {
       "stage": "package",
       "in": [
@@ -1079,6 +1085,12 @@
       ]
     },
     "BRING_IN_SOURCE_UNREADABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_STOPPED": {
       "stage": "run",
       "in": [
         "player"
@@ -2158,6 +2170,12 @@
         "player"
       ]
     },
+    "ANDROID_MODULE_NAME_TOO_LONG": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
     "SIZE_MISMATCH": {
       "stage": "host",
       "in": [
@@ -2655,7 +2673,19 @@
   },
   "stop_boundaries": {
     "names": {
+      "aot-return-scope-corrupt": {
+        "issue": 1034
+      },
+      "aot-return-scope-pop": {
+        "issue": 1034
+      },
       "aot-return-target-mismatch": {
+        "issue": 1034
+      },
+      "aot-return-tracking-corrupt": {
+        "issue": 1034
+      },
+      "aot-return-tracking-unavailable": {
         "issue": 1034
       },
       "display-unsupported": {
@@ -2699,6 +2729,9 @@
       },
       "null-data-pointer": {
         "issue": 363
+      },
+      "resume-fault": {
+        "issue": 2172
       },
       "target-not-executable": {
         "issue": 118

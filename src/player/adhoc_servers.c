@@ -318,6 +318,11 @@ NkAdhocListStatus nk_adhoc_list_fetch(PackageHttpOpen transport, void *transport
                  (unsigned long long)response.content_length, NK_ADHOC_LIST_MAX_BYTES);
         return NK_ADHOC_LIST_TOO_LARGE;
     }
+    if (!package_http_type_matches(&response, "application/json")) {
+        if (response.close) response.close(response.context);
+        list_log(log, log_context, "online play: unexpected server list Content-Type");
+        return NK_ADHOC_LIST_MALFORMED;
+    }
     buffer = (char *)malloc(NK_ADHOC_LIST_MAX_BYTES + 1u);
     if (!buffer) {
         if (response.close) response.close(response.context);
@@ -344,6 +349,10 @@ NkAdhocListStatus nk_adhoc_list_fetch(PackageHttpOpen transport, void *transport
         used += got;
     }
     if (response.close) response.close(response.context);
+    if (status == NK_ADHOC_LIST_OK && response.has_content_length && used != response.content_length) {
+        list_log(log, log_context, "online play: server list length mismatch");
+        status = NK_ADHOC_LIST_UNREACHABLE;
+    }
     if (status == NK_ADHOC_LIST_OK) {
         buffer[used] = '\0';
         status = nk_adhoc_list_parse(buffer, used, out, log, log_context);
@@ -649,23 +658,19 @@ static NkAdhocStatusResult parse_status_xml(const char *text, size_t len,
     size_t depth = 0u; /* open elements */
     uint32_t games = 0u;
     uint32_t game_players = 0u, game_marked = 0u;
-    bool user_marked = false;
+    char user_name[2u * NK_RELAY_MARKED_NAME_MAX] = {0};
+    size_t user_name_length = 0u;
     bool done = false; /* the root element has closed */
     if (xml_starts(&x, "\xEF\xBB\xBF")) x.at += 3;
     for (;;) {
         XmlTag tag;
         if (depth == level_count) {
-            /* A player's name: looked at for the mark, and passed over. */
+            /* A player's name may be split by comments; classify it at the closing tag. */
             XmlSpan span = {x.at, 0u};
-            char name[2u * NK_RELAY_MARKED_NAME_MAX];
             while (x.at < x.end && *x.at != '<') x.at++;
             span.len = (size_t)(x.at - span.text);
-            if (!user_marked && nk_relay_name_has_mark(name, xml_name(span, name, sizeof(name)))) {
-                user_marked = true;
-                game_marked++;
-                out->nakagawa++;
-            }
-            wipe(name, sizeof(name));
+            user_name_length += xml_name(span, user_name + user_name_length,
+                                         sizeof(user_name) - user_name_length);
         } else {
             xml_skip_space(&x);
         }
@@ -681,6 +686,14 @@ static NkAdhocStatusResult parse_status_xml(const char *text, size_t len,
         if (tag.closing) {
             if (depth == 0u || !xml_is(tag.tag, levels[depth - 1u]))
                 return NK_ADHOC_STATUS_MALFORMED;
+            if (depth == level_count) {
+                if (nk_relay_name_has_mark(user_name, user_name_length)) {
+                    game_marked++;
+                    out->nakagawa++;
+                }
+                wipe(user_name, sizeof(user_name));
+                user_name_length = 0u;
+            }
             if (depth == 2u && game_marked > game_players)
                 return NK_ADHOC_STATUS_MALFORMED;
             done = --depth == 0u;
@@ -705,7 +718,7 @@ static NkAdhocStatusResult parse_status_xml(const char *text, size_t len,
                 game_marked = 0u;
             }
         }
-        if (depth == 3u) user_marked = false;
+        if (depth == 3u) user_name_length = 0u;
         if (depth == 1u && tag.empty && game_marked > game_players)
             return NK_ADHOC_STATUS_MALFORMED;
         if (!tag.empty) depth++;

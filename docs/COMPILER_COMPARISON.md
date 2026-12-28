@@ -1,147 +1,151 @@
 # GCC and Clang comparison
 
-This snapshot records issue #317 on Windows 11 with MSYS2 UCRT64. The experiment used only
-public synthetic fixtures. No game, private input, hardware or title route was used.
+This snapshot records issue #317 on Linux at the optimization levels player packages use. The
+experiment used only public synthetic fixtures. No game, private input, hardware or title route
+was used, and nothing here is a claim about a game.
 
-BASE_SHA: `a39f7a14ce223eaa899967b3458c926e0350227a`
-EXPERIMENT_SHA: `a39f7a14ce223eaa899967b3458c926e0350227a`
+BASE_SHA: `484eabb9a19300790bc7c2dd20fbd86e3e9092d9`
+EXPERIMENT_SHA: `4025b0fcf6a1f536b936bbe284702b8d31ebb4b2`
 
-The matrix was re-run on 2026-11-11 from a clean `origin/main` checkout, after #2381 fixed the
-lld link of the executable HLE harness. The veto and measurement tables are what
-`tools/compiler_compare.py` printed for that run (`build/c317-r3/compiler_compare.json`); nothing
-was changed to make a row pass. The wall time, load figures and the notes under each failing row
-are the operator's observations, marked as such.
+The experiment commit is the last code commit of the change that carries this snapshot.
+
+**Result.** GCC and Clang, each with GNU ld and with lld, passed the same 13 correctness gates, and
+the normalised output of the measured fixtures was identical in all 12 trials. No difference in
+behaviour was found. The timings do not establish a faster compiler. The default compiler is
+unchanged.
+
+The matrix ran on 2026-12-24 from clean checkouts of the experiment commit. It replaces the Windows
+snapshot of 2026-11-11, in which only GCC with GNU ld passed the gates. Windows has not been
+measured again (see [What remains](#what-remains-for-317)).
 
 ## Command
 
-The matrix ran through the machine RAM lock (`ramlock.py run`, one slot). Make built serially at
-`-j1`. `PATH` began with UCRT64's `bin` directory, then Git for Windows' `usr\bin` for the POSIX
-`sh` the Makefile recipes need ([PATH order](SETUP.md#path-order)). A first attempt without
-that `sh` stopped in `native-core-objects-core` (`'true' is not recognized`) for the GCC rows; it was
-an environment error and its result is discarded.
+Each compiler ran in its own checkout and process, both at the same time:
 
-```powershell
-python tools/compiler_compare.py --make C:/msys64/ucrt64/bin/mingw32-make.exe --compilers gcc,clang --linkers default,lld --repeats 3 --output build/c317-r3
+```sh
+python tools/compiler_compare.py --make make --compilers gcc --linkers lld,default --optimization package --veto-jobs 2 --output build/cc
+python tools/compiler_compare.py --make make --compilers clang --linkers lld,default --optimization package --veto-jobs 2 --output build/cc
 ```
 
-Operator observations, not tool output: the run took 3 h 6 min of wall time while other agent
-sessions built and tested on the same machine. Host CPU load sampled once at the start was 80% and
-at the end 56%, and other sessions held other RAM-lock slots at the start, so the compile and link
-times below may carry that contention and are not clean timings.
+Both exited 0. The gates built with two jobs, the measured trials with one. One tool run compares
+hashes only within its own rows, so the comparison between GCC and Clang below was made by reading
+the hashes in the two reports.
+
+The machine was a shared cloud VM with four virtual CPUs. The two runs competed with each other, so
+their times are not clean timings.
 
 ## Toolchains and flags
 
 | Component | Version and target |
 | --- | --- |
-| Python | 3.14.8 |
-| GNU Make | 4.4.1, x86_64-w64-mingw32 |
-| GCC | 16.2.0, x86_64-w64-mingw32 |
-| Clang | 23.1.3, x86_64-w64-windows-gnu |
-| Default linker | GNU ld 2.47.20260726 |
-| lld | 23.1.3 |
+| Python | 3.15.2 |
+| GNU Make | 4.3, x86_64-pc-linux-gnu |
+| GCC | 13.3.0, x86_64-linux-gnu |
+| Clang | 18.1.3, x86_64-pc-linux-gnu |
+| Default linker | GNU ld 2.42 |
+| lld | 18.1.3 |
 
-Each row used `-O0`, `-fno-fast-math`, `-fno-associative-math` and
-`-ffp-contract=off`. The lld rows added `-fuse-ld=lld`. GCC-only
-`-ftrack-macro-expansion=0` was omitted from both compiler rows. The default Makefile compiler
-remains GCC.
+Every row built the runtime at `-O2` and the generated code at `-O1`, with `-fno-fast-math`,
+`-fno-associative-math` and `-ffp-contract=off`. The lld rows added `-fuse-ld=lld`. GCC-only
+`-ftrack-macro-expansion=0` was omitted from every row.
 
-## Veto results
+## Correctness gates
 
-| Compiler/linker | Result | Gates passed before the failure | First failure |
-| --- | --- | --- | --- |
-| GCC/default | MEASURED_HASH_UNSTABLE (printed as MEASURED at this commit) | All ten veto gates | None; the semantic hash is `UNSTABLE` (see Measurements) |
-| GCC/lld | FAILED_VETO | production-smoke, production-smoke-gap, display-smoke, cosim-selftest, cosim-mutants | `native-core-tests`: `ld.lld: error: undefined symbol: sr_ge_vram_read_prepare` |
-| Clang/default | FAILED_VETO | production-smoke, production-smoke-gap | `display-smoke`: `src/rt/videorec.c:83:17: error: variable 's_cur' set but not used [-Werror,-Wunused-but-set-global]` |
-| Clang/lld | FAILED_VETO | production-smoke, production-smoke-gap | `display-smoke`: `src/rt/videorec.c:83:17: error: variable 's_cur' set but not used [-Werror,-Wunused-but-set-global]` |
+| Compiler/linker | Result | Gates passed | Semantic hash, three trials |
+| --- | --- | ---: | --- |
+| GCC/default | MEASURED | 13 of 13 | `57f89b48…8ab2`, stable |
+| GCC/lld | MEASURED | 13 of 13 | `57f89b48…8ab2`, stable |
+| Clang/default | MEASURED | 13 of 13 | `57f89b48…8ab2`, stable |
+| Clang/lld | MEASURED | 13 of 13 | `57f89b48…8ab2`, stable |
 
-**GCC/lld.** The tool's own `first_error` field for this gate reads `Clay error 1`: its pattern
-matched an unrelated line of the gate output (#2633 later fixed the extractor; this snapshot
-predates that fix). The first failing
-reason below is taken from the gate output itself. The failing recipe is `profiler-selftest`
-(`mk/selftests.mk:72`), reached by `native-core-tests`. The HLE harness link that #2381 fixed now
-passes. Besides the test driver, the profiler selftest links an explicit source list (`recomp.c`,
-`sr_coro.c`, `flight_recorder.c`, `guest_interp.c`, `cpu_lle.c`, `domain_mode.c`, `stale_code.c`,
-`title_config.c`, `perf.c`) with `-Wl,--gc-sections`. GCC/default passed the same
-`native-core-tests` gate, which includes this recipe, so GNU ld linked it. lld's first 20 errors name `sr_ge_vram_read_prepare`,
-`sr_ge_vram_write_prepare`, `sr_ge_vram_write_commit`, `sr_get_ge_status`, `sr_note_mem_write`,
-`sched_current_uid`, `sr_vfpu_load`, `sr_vfpu_interp`, `sr_yield`, `sr_hle_resolve_late_import`,
-`sr_syscall`, `sr_timeslice`, `sr_sched_on` and the `sr_*_lut*` tables, then stops at lld's default
-error limit. `sr_ge_vram_read_prepare` is defined in `src/rt/ge.c`, which this recipe does not
-link. The cause is recorded here without changing the build to make lld pass.
+The gates are production-smoke, production-smoke-gap, display-smoke, cosim-selftest, cosim-mutants,
+native-core-tests, vfpu-interp-selftest, fp-convert-selftest, cpu-lle-selftest,
+stale-code-selftest, dispatch-selftest, form-sweep-selftest and verify-selftest.
 
-**Clang.** In both Clang rows the display-smoke fixture itself printed `PASS` lines (60 frames,
-`DISPLAY_SMOKE_VRAMDUMP` `present_bytes=IDENTICAL png_pixels=IDENTICAL`, the flight-recorder
-smoke), then the `-Werror` compile of `src/rt/videorec.c` inside the `display-smoke-run` recipe
-(`mk/smoke_gates.mk:93`) failed on Clang's `-Wunused-but-set-global`: `s_cur` (line 83) and
-`s_clock_deterministic` (line 718). This is a project and toolchain
-incompatibility; no compiler-specific guest-semantics workaround was added. The gates after
-display-smoke did not run for either Clang row.
+The hash covers the output of production-smoke, production-smoke-gap, display-smoke and
+cosim-selftest, 7,951 lines a trial. Build paths and digests, host addresses and host timing are
+masked first, so the hash says nothing about those.
+
+The form sweep compares each generated instruction form with the reference interpreter. In every
+row 1,830 instances matched, none differed, and 17 could not be checked. The four result files are
+byte-identical.
+
+**Generated code against the interpreter.** The production-smoke-gap fixture leaves one function out
+of the generated code on purpose. Built with `PERF_AOT_INSTRUCTIONS=1` after the matrix, once with
+each compiler and GNU ld, it ran 40 generated and 7 interpreted instructions both times, with one
+interpreter entry (`interp_instruction_share=0.148936`).
+
+**Undefined behaviour.** During development, form-sweep-selftest and cosim-selftest were also built
+at these levels with each compiler's `-fsanitize=undefined`, leaving out the alignment check. Neither
+compiler reported a finding. This was a separate check on earlier commits of the same change, not
+part of the matrix, and it does not cover the other gates.
 
 ## Measurements
 
-Only GCC/default passed the correctness veto, so only it has measurements. The other rows have
-none.
+Three trials a row, given as minimum / median / maximum. Sizes did not vary between trials.
 
-| GCC/default measurement | Minimum | Median | Maximum |
-| --- | ---: | ---: | ---: |
-| Generated-C compile wall time (s) | 20.263 | 21.427 | 23.187 |
-| Peak working set (bytes) | 53,178,368 | 56,434,688 | 63,303,680 |
-| Link wall time (s) | 11.723 | 11.885 | 12.621 |
-| Object bytes | 17,472,005 | 17,472,005 | 17,472,005 |
-| Executable bytes | 15,785,996 | 15,785,996 | 15,785,996 |
+| Measurement | GCC/default | GCC/lld | Clang/default | Clang/lld |
+| --- | ---: | ---: | ---: | ---: |
+| Generated-C compile time (s) | 15.03 / 15.65 / 16.06 | 14.01 / 14.76 / 15.02 | 18.88 / 18.88 / 20.64 | 17.08 / 18.62 / 20.32 |
+| Peak working set (MiB) | 56.5 / 56.5 / 58.7 | 56.1 / 56.1 / 56.6 | 107.4 / 107.4 / 107.4 | 107.4 / 107.5 / 107.7 |
+| Link time (s) | 9.40 / 10.37 / 10.42 | 8.91 / 9.14 / 9.46 | 8.05 / 8.09 / 10.10 | 7.73 / 8.28 / 8.39 |
+| Object bytes | 58,674,048 | 58,674,048 | 61,772,432 | 61,772,432 |
+| Executable bytes | 51,735,288 | 51,832,632 | 53,893,520 | 53,978,824 |
 
-**The semantic hash is `UNSTABLE`.** The three repeats of GCC/default produced three different
-hashes: `48115df0…0f7c`, `401da44f…dea0` and `071b6204…8b7b`. The tool therefore reports no
-`semantic_sha256` for the row and the comparison across all four rows is `INCOMPLETE`. The earlier
-snapshot (2026-11-07) matched across its three repeats. The tool does not
-keep the raw per-repeat output, so which normalised field differs is not yet known.
+On this corpus Clang used about 1.9 times GCC's peak memory and took about a fifth to a quarter longer
+to compile the generated C.
 
-At this snapshot's commit the tool still recorded such a row as `MEASURED` and exited 0. Since
-2026-11-20 (audit finding F-cb9cb21f) a row whose semantic hash changes between repeats is
-`MEASURED_HASH_UNSTABLE`, and the run exits 1 for it, and also when stable rows' hashes are
-`DIFFERENT` across toolchains: output that changes between runs or between compilers is a
-correctness signal, not a clean row. The veto table above gives the GCC/default row the status
-the current tool gives these measurements.
+### Speed of the generated code
 
-All nine GCC/default runtime workloads passed. Elapsed times are above the earlier snapshot's; the
-machine load noted above may account for it, and they are not comparable with it (different
-commit, larger executable). The `SR_PERF` summary paths for the six workloads that write one are in
-`build/c317-r3/compiler_compare.json`; the three platform-ladder rows are timed only. The
-generated `perf.json` files are local build artifacts and are not committed. No cross-compiler runtime comparison is available because neither
-Clang row passed the veto.
+CPU seconds for a fixed number of calls into generated code, minimum / median / maximum. `drive` is
+a loop of direct calls, `spin` a loop with a yield point, and the others are short bodies entered
+from the host.
 
-| Runtime workload | Status | Elapsed wall time (s) |
-| --- | --- | ---: |
-| production-smoke-gap | PASS | 360.028 |
-| cosim | PASS | 67.656 |
-| psmf-media | PASS | 126.055 |
-| audio | PASS | 16.792 |
-| audio-resampler | PASS | 14.479 |
-| atrac3p | PASS | 16.805 |
-| platform-ladder-gap | PASS | 178.338 |
-| platform-ladder-sched | PASS | 183.477 |
-| platform-ladder-fs | PASS | 157.353 |
+| Fixture | GCC/default | GCC/lld | Clang/default | Clang/lld |
+| --- | ---: | ---: | ---: | ---: |
+| drive | 0.49 / 0.75 / 0.76 | 0.48 / 0.51 / 0.84 | 0.44 / 0.72 / 0.76 | 0.65 / 0.70 / 0.76 |
+| spin | 0.20 / 0.24 / 0.26 | 0.26 / 0.27 / 0.29 | 0.21 / 0.24 / 0.28 | 0.20 / 0.25 / 0.29 |
+| alu | 1.00 / 1.06 / 1.10 | 0.95 / 0.99 / 1.00 | 0.78 / 0.81 / 0.87 | 0.86 / 0.88 / 1.13 |
+| ldst | 1.04 / 1.18 / 1.35 | 0.97 / 0.99 / 1.01 | 0.95 / 1.08 / 1.25 | 0.86 / 0.91 / 0.96 |
+| fpu | 1.27 / 1.53 / 1.69 | 1.19 / 1.29 / 1.33 | 1.04 / 1.06 / 1.60 | 1.03 / 1.15 / 1.42 |
 
-The three platform-ladder workloads use fixed trees under `build/platform-ladder` and do not
-honor the row's `BUILD_ROOT`. `run_perf_benchmarks.py` runs all workload rows sequentially, so
-these fixed trees are shared across toolchain rows but are not built concurrently. Make does not
-track `LDFLAGS`, so a later row's platform-ladder timings may come from an earlier row's binaries;
-they are not per-toolchain evidence until those trees are isolated. (This paragraph is unchanged
-from the earlier snapshot and was not re-verified in this run.)
+The same programs were timed again after the matrix, one at a time and in turn, five times each:
+
+| Fixture | GCC/default | GCC/lld | Clang/default | Clang/lld |
+| --- | ---: | ---: | ---: | ---: |
+| drive | 0.54 / 0.59 / 0.64 | 0.48 / 0.59 / 0.83 | 0.40 / 0.41 / 0.76 | 0.42 / 0.50 / 0.75 |
+| spin | 0.20 / 0.21 / 0.28 | 0.20 / 0.21 / 0.27 | 0.21 / 0.23 / 0.25 | 0.18 / 0.24 / 0.26 |
+| alu | 0.94 / 1.02 / 1.29 | 0.93 / 1.02 / 1.18 | 0.86 / 1.17 / 1.21 | 0.85 / 0.95 / 1.33 |
+| ldst | 0.96 / 1.02 / 1.46 | 0.98 / 1.05 / 1.07 | 0.94 / 1.10 / 1.30 | 0.86 / 1.06 / 1.40 |
+| fpu | 1.18 / 1.33 / 1.63 | 1.20 / 1.23 / 1.35 | 1.00 / 1.03 / 1.11 | 1.00 / 1.07 / 1.45 |
+
+The spread within a row is often larger than the gap between rows, even on the quiet machine. Only
+`fpu` had a lower median with Clang under both linkers in both passes by more than a tenth. These
+are small loops; they do not predict the speed of a game.
+
+### Runtime workloads
+
+All nine workloads passed in every row. The times are single runs that include building the
+workload, so they are not runtime comparisons.
+
+| Workload (s) | GCC/default | GCC/lld | Clang/default | Clang/lld |
+| --- | ---: | ---: | ---: | ---: |
+| production-smoke-gap | 153.8 | 141.4 | 112.8 | 129.2 |
+| cosim | 23.6 | 26.2 | 24.2 | 30.5 |
+| psmf-media | 182.0 | 182.0 | 140.4 | 159.2 |
+| audio | 14.3 | 13.6 | 14.0 | 13.5 |
+| audio-resampler | 4.6 | 3.5 | 3.4 | 3.9 |
+| atrac3p | 9.3 | 8.6 | 8.3 | 7.8 |
+| platform-ladder-gap | 167.8 | 348.8 | 117.2 | 109.8 |
+| platform-ladder-sched | 149.7 | 162.6 | 120.8 | 112.4 |
+| platform-ladder-fs | 157.5 | 145.9 | 120.6 | 110.5 |
 
 ## What remains for #317
 
-1. GCC/default: the harness now names the field that differs between repeats (#2633). Work out why
-   it differs and whether it can be normalised or fixed at its source. Until the hash is stable no
-   cross-toolchain semantic comparison is possible.
-2. GCC/lld: `profiler-selftest` links under lld since #2633; re-run to reach the gates after
-   `native-core-tests`. The extractor's `first_error` no longer reads `Clay error 1` (fixed by
-   #2633).
-3. Clang: #2633 removed the unused `s_cur` and made `s_clock_deterministic` read; re-run to reach
-   the later gates.
-4. Repeat on a quiet machine for clean compile and link times.
+1. Windows: run the matrix again with the UCRT64 toolchains. The fixes made for this snapshot were
+   built and tested on Linux only.
+2. Repeat on a dedicated machine before drawing any conclusion about speed.
+3. A default-compiler change also needs the private-title evidence and the maintainer's decision
+   that #317 asks for.
 
-This table does not establish a compiler winner or behavior equivalence. A default-toolchain change
-still needs repeatable results for both compilers and linkers, plus the runtime and residency
-evidence requested by #317. AOT/interpreter residency, sanitizer comparison, hosted CI,
-private-title acceptance and hardware acceptance are `NOT_RUN`.
+Hosted CI, private-title acceptance, Android and hardware acceptance are `NOT_RUN`.

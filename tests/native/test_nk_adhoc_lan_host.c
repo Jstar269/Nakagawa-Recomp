@@ -1525,7 +1525,7 @@ static unsigned pdp_both_ways(Rig *r, Raw *pa, Raw *pb, const char *tag) {
  * What it sent before the host read its leave still arrives, and a socket made before the room is joined
  * works in it. The players are bare sockets: no client of this project stands between them and the host.
  * MUTANT: play_together without the group -- "out of the room" and "in another room" deliver 2. */
-static void test_left_the_room(void) {
+static void test_left_the_room(bool new_socket) {
     static const uint8_t OTHER_ROOM[8] = {'R', 'O', 'O', 'M', '2', 0, 0, 0};
     Rig r;
     if (!rig_start(&r, NULL)) return;
@@ -1545,16 +1545,20 @@ static void test_left_the_room(void) {
     CHECK(stats(&r).groups == 1u && pdp_both_ways(&r, &pa, &pb, "in..") == 2u,
           "left the room: sockets made before the room was joined work in it");
 
-    /* B's last datagram and its leave reach the host together. */
+    /* The opening packet can be waiting in the same pump as the datagram and the leave. */
+    Raw last;
+    if (new_socket) raw_data(&r, &last, NK_RELAY_INIT_PDP, MAC_B, 0x5100u, NULL, 0u, 0u, 0);
     raw_consume(&a, a.in_len);
     raw_consume(&pa, pa.in_len);
-    CHECK(raw_pdp_send(&r, &pb, MAC_A, 0x5000u, "bye!", 4u) && raw_send(&r, &b, &leave, 1u), "left the room: B says bye and leaves");
+    CHECK(raw_pdp_send(&r, new_socket ? &last : &pb, MAC_A, 0x5000u, "bye!", 4u) &&
+              raw_send(&r, &b, &leave, 1u), "left the room: B says bye and leaves");
     test_sleep_ms(20u);
     SPIN_UNTIL(&r, raw_has(&a, NK_LOBBY_S2C_DISCONNECT_SIZE), 2000u);
     CHECK(raw_has(&pa, NK_RELAY_PDP_HEADER_SIZE + 4u) && memcmp(pa.in + NK_RELAY_PDP_HEADER_SIZE, "bye!", 4) == 0,
           "left the room: what B sent before it left still arrives (%u bytes)", (unsigned)pa.in_len);
     CHECK(a.in_len == NK_LOBBY_S2C_DISCONNECT_SIZE && a.in[0] == NK_LOBBY_DISCONNECT, "left the room: A hears the leave");
 
+    if (new_socket) raw_close(&last);
     unsigned got = pdp_both_ways(&r, &pa, &pb, "out.");
     CHECK(got == 0u, "left the room: out of the room nothing passes either way (%u datagrams did)", got);
 
@@ -3348,6 +3352,57 @@ static void test_limits(void) {
     rig_stop(&r);
 }
 
+/* The host pauses while connections wait in the listener's queue (#5798): it reads what one
+ * address opened before it takes a ninth from it, so a joined player keeps every socket up to the
+ * player's own bound. */
+static void test_player_opens_many_during_a_pause(void) {
+    enum { OPENED = NK_LAN_HOST_MAX_DATA_PER_PLAYER + 1u };
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    Raw a;
+    static Raw socks[OPENED];
+    CHECK(raw_login(&r, &a, MAC_A, "Pauser", PRODUCT, 0u), "opened during a pause: a player logs in");
+    for (unsigned i = 0u; i < OPENED; i++)
+        raw_data(&r, &socks[i], NK_RELAY_INIT_PDP, MAC_A, (uint16_t)(0x6000u + i), NULL, 0u, 0u, 0);
+    CHECK(stats(&r).data_conns == 0u, "opened during a pause: the host has taken none of them yet");
+    SPIN_UNTIL(&r, stats(&r).data_conns + stats(&r).refused_full >= OPENED, 2000u);
+    rig_spin(&r, 50u);
+    CHECK(stats(&r).data_conns == NK_LAN_HOST_MAX_DATA_PER_PLAYER && stats(&r).refused_full == 1u,
+          "opened during a pause: a player keeps %u sockets and only the next is refused (%u held, %u refused)",
+          (unsigned)NK_LAN_HOST_MAX_DATA_PER_PLAYER, stats(&r).data_conns, (unsigned)stats(&r).refused_full);
+    for (unsigned i = 0u; i < OPENED; i++) raw_close(&socks[i]);
+    raw_close(&a);
+    rig_stop(&r);
+}
+
+/* The same pause, with an address that never says who it is ahead of a player in the queue: it
+ * stops at eight, and the player behind it keeps every socket. */
+static void test_silent_address_ahead_of_a_player(void) {
+    enum { SILENT = 2u * NK_LAN_HOST_MAX_UNBOUND_PER_ADDR, OPENED = 12u };
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    nk_lan_host_set_peer_addr_hook_for_test(map_hook, NULL);
+    const uint16_t dp = nk_lan_host_data_port(r.h);
+    Raw a, silent[SILENT], socks[OPENED];
+    CHECK(raw_login(&r, &a, MAC_A, "Behind", PRODUCT, 0u), "silent address: a player logs in");
+    for (unsigned i = 0u; i < SILENT; i++) raw_open(&silent[i], dp, 0x7f000009u, 0);
+    for (unsigned i = 0u; i < OPENED; i++)
+        raw_data(&r, &socks[i], NK_RELAY_INIT_PDP, MAC_A, (uint16_t)(0x6000u + i), NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, stats(&r).data_conns + stats(&r).refused_full >= (unsigned)SILENT + OPENED, 2000u);
+    rig_spin(&r, 50u);
+    unsigned silent_open = 0u, player_open = 0u;
+    for (unsigned i = 0u; i < SILENT; i++) silent_open += raw_closed(&silent[i]) ? 0u : 1u;
+    for (unsigned i = 0u; i < OPENED; i++) player_open += raw_closed(&socks[i]) ? 0u : 1u;
+    CHECK(silent_open == NK_LAN_HOST_MAX_UNBOUND_PER_ADDR,
+          "silent address: it holds eight connections and no more (%u open)", silent_open);
+    CHECK(player_open == OPENED, "silent address: the player behind it keeps every socket (%u open)", player_open);
+    for (unsigned i = 0u; i < SILENT; i++) raw_close(&silent[i]);
+    for (unsigned i = 0u; i < OPENED; i++) raw_close(&socks[i]);
+    raw_close(&a);
+    nk_lan_host_set_peer_addr_hook_for_test(NULL, NULL);
+    rig_stop(&r);
+}
+
 /* A player's own burst of sockets (review of 27 December, finding 8): every socket a game opens at once,
  * or while the hosting game stood still, is the player's as soon as its opening packet is read, up to the
  * forty a player may hold. Connections that are nobody's still stop at eight for an address.
@@ -3798,7 +3853,8 @@ int main(void) {
     test_four_real_clients();
     test_room_hides_who_does_not_match();
     test_host_keeps_quiet_to_the_members();
-    test_left_the_room();
+    test_left_the_room(false);
+    test_left_the_room(true);
     test_idle_timeout_and_stalled_host();
     test_backlog_after_a_pause(false);
     test_backlog_after_a_pause(true);
@@ -3825,6 +3881,8 @@ int main(void) {
     test_early_connect();
     test_newer_connection_stays();
     test_limits();
+    test_player_opens_many_during_a_pause();
+    test_silent_address_ahead_of_a_player();
     test_a_burst_of_one_players_sockets();
     test_sources_outside_the_network();
     test_stop_ends_everything();

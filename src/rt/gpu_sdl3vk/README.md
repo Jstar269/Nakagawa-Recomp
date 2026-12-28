@@ -254,11 +254,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - T&L in the vertex shader (#318), opt-in with `SR_GPU_TNL=1`. ge.c decodes the vertices of a
   transform-mode triangle draw (morphing included) and hands them, with the draw's matrices,
   fog and light constants, to `hook_tnl_prim`; `shaders/psp_tnl.vert` then skins, transforms,
-  fogs, lights (ambient and diffuse, directional and point) and projects them. ge.c offers a
+  fogs, lights and projects them. ge.c offers a
   draw only when a clip-space bound shows that no vertex is clipped, dropped or non-finite, and
-  only in states the shader repeats exactly: no specular or powered-diffuse light while ge.c's
-  lighting uses the C library's `powf` (the default), texture map mode 0, gouraud shading, no
-  clear mode, every
+  only in states the shader repeats exactly: texture map mode 0, gouraud shading, no clear mode, every
   float input zero or of magnitude 2^-40..2^40. The shader evaluates ge.c's arithmetic in C's
   order with `precise` (Vulkan rounds add and multiply correctly; the reference has no fused
   multiply-add) and divides and takes square roots exactly in integer arithmetic, subnormal
@@ -271,7 +269,7 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   software, keeps ge.c's T&L. The `tnl-parity` cells of `gpu-coherence-selftest` compare the
   two routes byte for byte (on a device without the feature, every cell on ge.c's route).
   `ge_tnl_reason_counts` counts each draw ge.c keeps under the first reason that rules the route
-  out (clear, flat, diagnostic, texgen, matrix, viewport, texcoord, fog, specular, light, alloc,
+  out (clear, flat, diagnostic, texgen, matrix, viewport, texcoord, fog, light, alloc,
   vertex, clip, backend). With `SR_GESTAT=1` as well, each stat window from the first
   transform-mode triangle draw prints that window's counts as
   `GESTAT-TNL f=N taken=N cpu=N: clear=N flat=N ... backend=N`, every reason in that order.
@@ -281,16 +279,19 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   its write-back, holds every vertex, and a draw whose rounding could cross a clip or grid limit
   keeps ge.c's T&L. The same selftest checks both on random draws, and the `far-world` parity cell
   compares guest VRAM. Left:
-  texgen, flat shading, specular light by default, sprites, lines, points, clipped draws, and
+  texgen, flat shading, sprites, lines, points, clipped draws, and
   devices that flush fp32 subnormals.
-- `ge_powf`, the specular and powered-diffuse power, is one text in ge.c and `psp_tnl.vert`
-  (between the `BEGIN ge_pow helpers` and `END ge_powf` markers): 32-bit integer arithmetic
-  only, table-driven log2 and exp2 in 64-bit fixed point, correctly rounded. With
-  `ge_pow_set_exact(1)` ge.c's lighting uses it and the GPU T&L takes specular and
-  powered-diffuse lights; it stays off until it is measured against the PSP (#1732, the
-  `ge-light` oracle case). `tools/test_shader_embed.py` keeps the two copies identical and runs
-  the shader's copy as C against ge.c's, and the `specular-ge-powf` and `light-4-ge-powf`
-  parity cells compare the routes on a device that runs the T&L stage.
+- `ge_light_pow`, the specular and powered-diffuse power, is one text in ge.c and `psp_tnl.vert`
+  (between the `BEGIN ge_light_pow` and `END ge_light_pow` markers): the PSP's own rough power, a
+  straight line between powers of two, from one integer-to-float conversion and one product.
+  `tools/test_shader_embed.py` keeps the two copies identical and runs the shader's copy as C
+  against ge.c's, and the `specular`, `specular-fraction` and `light-4-power` parity cells compare
+  the routes on a device that runs the T&L stage. The `lighting` cells of `gpu-coherence-selftest`
+  compare both renderers with recorded PSP colours, and its `lighting-highlight` shapes hold a
+  separate highlight that varies over a primitive to the same colours drawn as vertex colours.
+- With LIGHTMODE 1 a textured draw's highlight is a second colour per vertex (`GeVtx.highlight`),
+  which `psp.frag` adds after the texture function, as ge.c's `shade()` does. It is 0 for every other
+  draw. The motion tap (`motion_tap.h`) does not carry it.
 - Not done: render-to-texture chains (the hangar uses fbp swaps), depth readbacks if any game code
   reads zbuf, small-tri rasterization rules (top-left bias already documented in
   raster_tri) via conservative settings.
@@ -331,6 +332,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   (block-matched motion) and the HUD mask and depth they read; shaders `shaders/ace_*.comp`,
   embedded as `ace_{match,compose,measure}_comp.inc`. In the player (`ace_hud.c` also in the GE
   renderer's sources). Selftest: `ace-smooth-selftest`.
+- `hdr_pass.h` / `hdr_pass.c` — the last step of an HDR10 present (`SR_HDR`, #2298). With HDR on, every
+  present path draws the window into the pass's 8-bit picture instead of the swapchain image
+  (`present_canvas`), and `present_canvas_finish` encodes it with `shaders/hdr10.comp`, embedded as
+  `hdr10_comp.inc`, into the texels of a 10-bit HDR10 image and copies them to the swapchain. `s_swap_fmt` is
+  then the picture's format, so nothing drawn into the window knows of HDR.
 - `fsr1_pass.h` / `fsr1_pass.c` — the presentation upscaler (#1273), AMD FSR 1 EASU then RCAS;
   shaders `shaders/fsr1_{easu,rcas}.comp` bind the algorithm of `third_party/fidelityfx_sdk`
   (MIT) and are embedded as `fsr1_{easu,rcas}_comp.inc`. In the player (`SR_PRESENT_UPSCALE`, and
@@ -406,6 +412,12 @@ UNDEFINED-layout image and published a PPM under a `.png` name. It is gone. In i
   turn and notes when each picture reached the screen. `sdl3vk_take_shown` hands those times to the scheduler, which
   paces the run by the screen (`docs/ENHANCEMENT_CONTRACT.md` section 10.15.2). An Authentic run asks for neither.
   `gpu-capture-selftest` runs the thread against a pretend screen.
+
+- Low latency (`SR_LOW_LATENCY`, #2299): where a game-frame present may be left out, it is also left out
+  when frames stay queued for a FIFO display. `latency_skip_present` counts the presents not yet shown
+  (`vkWaitForPresentKHR` with timeout 0) and `sdl3vk_queue_drain_step` decides; a skipped present returns
+  `SDL3VK_PRESENT_DISPLAY_BUSY` like the ones above. The device gets `VK_KHR_present_id` and
+  `VK_KHR_present_wait` only in a run that asks.
 
 ## Widescreen Fill wings (#1881)
 
@@ -529,9 +541,10 @@ go on decides the transition:
   270 degree transform (Android with the phone turned to landscape) may give its extent in the
   display's native orientation (a phone's driver) or the window's (the emulator's), so the extent
   is swapped when its orientation differs from SDL's window size, and the compositor rotates the
-  finished image. On Android a new window pixel size or display orientation from SDL also rebuilds
-  the swapchain at the next present or pause-overlay query, for drivers that report neither
-  suboptimal nor out of date. The picture is letterboxed upright in that image and is never
+  finished image. A new window pixel size from SDL also rebuilds the swapchain at the next present
+  or pause-overlay query, for drivers that report neither suboptimal nor out of date (a Wayland
+  surface has no size of its own), unless the swapchain already has that size. On Android a new
+  display orientation does so too, and there the rebuild is made at an equal size as well. The picture is letterboxed upright in that image and is never
   pre-rotated, so creating the swapchain with the surface's own transform, as before, showed it on
   its side and stretched. Android reports a swapchain whose transform differs from the display's as
   suboptimal on every frame; when the compositor rotates by design, such a result rebuilds only if
@@ -560,7 +573,7 @@ go on decides the transition:
   why each one that cannot be taken was passed over; a pair the presenter could use, ranked below
   the one taken, is listed without a reason.
 - A display the presenter cannot use (no usable pair in the whole list, such as a surface that
-  offers only 10-bit, float or HDR pairs, or no `TRANSFER_DST` usage) gets no swapchain, and a
+  offers only 10-bit, float or HDR pairs while HDR output is off or cannot run, or no `TRANSFER_DST` usage) gets no swapchain, and a
   line names why. The game never runs without its pause menu. When the window opens
   (`sdl3vk_init` fails and `sdl3vk_display_unsupported` stays set after the unwind), `gui_init`
   takes no other window, neither the GDI one nor none; it prints `DISPLAY_UNSUPPORTED`, and the

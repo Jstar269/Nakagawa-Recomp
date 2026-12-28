@@ -38,6 +38,7 @@
  */
 
 #include "hle_internal.h"
+#include "../core/nk_shared_helpers.h" /* the output relay (#3750) */
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
@@ -264,6 +265,71 @@ static uint32_t late_import_target(uint32_t nid) {
     return result;
 }
 
+/* The function exports of modules that were unloaded because their module_start failed. On a PSP the
+ * importer's stub is then unlinked again and a call through it answers
+ * LIBRARY_NOT_YET_LINKED (PSP-HLE-MODULE-RESULT-001), so the game goes on. An import that never had
+ * an exporter, or lost it another way, is not in here and keeps its named stop. */
+typedef struct { uint32_t nid; int said; } UnlinkedImport;
+static UnlinkedImport *s_unlinked_imports;
+static unsigned s_unlinked_import_n, s_unlinked_import_cap;
+
+void hle_unlinked_imports_reset(void) { s_unlinked_import_n = 0u; }
+
+static UnlinkedImport *unlinked_import_find(uint32_t nid) {
+    for (unsigned i = 0; i < s_unlinked_import_n; i++)
+        if (s_unlinked_imports[i].nid == nid) return &s_unlinked_imports[i];
+    return NULL;
+}
+
+/* Note the exports whose target lies in [lo, hi), before that image goes. One that another image in
+ * memory exports too is not unlinked with it, so it is left out (#5333). */
+static void unlinked_imports_note(uint32_t lo, uint32_t hi) {
+    hle_lock();
+    for (unsigned i = 0; i < s_late_import_n; i++) {
+        const uint32_t nid = s_late_imports[i].nid;
+        if (s_late_imports[i].target < lo || s_late_imports[i].target >= hi || unlinked_import_find(nid))
+            continue;
+        int elsewhere = 0;
+        for (unsigned j = 0; j < s_late_import_n && !elsewhere; j++)
+            elsewhere = s_late_imports[j].nid == nid &&
+                        (s_late_imports[j].target < lo || s_late_imports[j].target >= hi);
+        if (elsewhere) continue;
+        if (s_unlinked_import_n == s_unlinked_import_cap) {
+            const unsigned cap = s_unlinked_import_cap ? s_unlinked_import_cap * 2u : 64u;
+            UnlinkedImport *grown =
+                (UnlinkedImport *)realloc(s_unlinked_imports, (size_t)cap * sizeof(*grown));
+            if (!grown) break;   /* what is not noted keeps the named stop */
+            s_unlinked_imports = grown;
+            s_unlinked_import_cap = cap;
+        }
+        s_unlinked_imports[s_unlinked_import_n++] = (UnlinkedImport){nid, 0};
+    }
+    hle_unlock();
+}
+
+/* A module that exports `nid` is loaded again: a call before its start is no longer the measured
+ * case. The caller holds hle_lock. */
+void hle_unlinked_import_forget_locked(uint32_t nid) {
+    UnlinkedImport *entry = unlinked_import_find(nid);
+    if (entry) *entry = s_unlinked_imports[--s_unlinked_import_n];
+}
+
+/* Whether a call of `nid` answers as an unlinked import; says so once for each import. */
+static int unlinked_import_answers(uint32_t nid) {
+    hle_lock();
+    UnlinkedImport *entry = unlinked_import_find(nid);
+    const int first = entry && !entry->said;
+    if (entry) entry->said = 1;
+    hle_unlock();
+    if (first) {
+        const char *name = sr_nid_name(nid);
+        fprintf(stderr, "PRX_IMPORT_UNLINKED: %s (0x%08x) answers 0x%08x: the module that exported it "
+                        "was unloaded because its module_start failed; the game goes on\n",
+                name ? name : "unknown", nid, SCE_KERNEL_ERROR_LIBRARY_NOT_YET_LINKED);
+    }
+    return entry != NULL;
+}
+
 /* Unlink every registered export whose target lies in [lo, hi). This is the export
  * authority a loaded image owns, so unloading that image retires exactly its own
  * exports: an importer can no longer resolve a NID to an address in a range the
@@ -406,6 +472,7 @@ uint32_t sr_last_alloc_addr = 0;     /* last heap allocation rounded address */
 static int partition_hole_alloc_high(uint32_t size, uint32_t *base_out);
 static void partition_hole_release(uint32_t base, uint32_t size);
 static void partition_arena_released(uint32_t base, uint32_t size);
+static uint32_t partition_gap_alloc_low(uint32_t size, uint32_t align);
 /* Start the user partition after the complete flat image, including zero-filled BSS.
  * tools/prxload.py preserves the original ~PSP header's segment-memory sizes when a
  * stripped ELF has lost them. An explicit override may move the base higher, but may
@@ -758,6 +825,8 @@ uint32_t alloc_block(uint32_t size) {
         uint32_t top = user_partition_top();
         int overflow = (aligned < s_heap) || (aligned + size < aligned) || (aligned + size > top);
         if (overflow) {
+            const uint32_t gap_uid = partition_gap_alloc_low(size, 0x100u);
+            if (gap_uid != 0xFFFFFFFFu) return gap_uid;
             if (guard) {
                 fprintf(stderr, "ALLOC_BLOCK_REJECT: size=%u (0x%x) heap=0x%08x top=0x%08x max=0x%08x\n",
                         size, size, s_heap, user_partition_top(), max_req);
@@ -900,10 +969,10 @@ static void partition_hole_release(uint32_t base, uint32_t size) { partition_fre
 
 uint32_t alloc_block_high(uint32_t size) { return alloc_block_high_aligned(size, 1u); }
 
-/* A High block whose low address is rounded down to `align` (a power of two; 1 for none): the
- * HighAligned (4) rule measured by PSP-KERNEL-PARTITION-001, (top - size) rounded down, the size
- * rounded up to 256 bytes first as for every High block. */
-uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
+/* A block at the highest address below `ceiling` in the arena the thread stacks share, its low
+ * address rounded down to `align` (a power of two; 1 for none). With `holes`, a free block below the
+ * bump pointer is tried next. */
+static uint32_t partition_arena_block(uint32_t size, uint32_t align, uint32_t ceiling, int holes) {
     user_partition_init();
     if (size == 0u || size > UINT32_MAX - 0xffu) return 0xFFFFFFFFu;
     if (align == 0u || (align & (align - 1u)) != 0u) return 0xFFFFFFFFu;
@@ -916,9 +985,9 @@ uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
         slot = s_nblocks;
     }
     uint32_t addr = 0u;
-    int in_arena = sched_partition_alloc_high_aligned(slot_size, align, user_partition_ceiling(), &addr);
+    int in_arena = sched_partition_alloc_high_aligned(slot_size, align, ceiling, &addr);
     if (!in_arena &&
-        !partition_hole_alloc_high_aligned(slot_size, align < 0x100u ? 0x100u : align, &addr))
+        (!holes || !partition_hole_alloc_high_aligned(slot_size, align < 0x100u ? 0x100u : align, &addr)))
         return 0xFFFFFFFFu;
     if (slot == s_nblocks) s_nblocks++;
     sr_last_alloc_addr = addr;
@@ -933,6 +1002,66 @@ uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
     s_blocks[slot].high      = in_arena;
     s_blocks[slot].part5     = 0;
     return uid;
+}
+
+/* A High block whose low address is rounded down to `align` (a power of two; 1 for none): the
+ * HighAligned (4) rule measured by PSP-KERNEL-PARTITION-001, (top - size) rounded down, the size
+ * rounded up to 256 bytes first as for every High block. */
+uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align) {
+    user_partition_init();
+    return partition_arena_block(size, align, user_partition_ceiling(), 1);
+}
+
+/* The free ranges of the arena above the bump region: what a freed High block or thread stack
+ * leaves while a lower one is live (#5927). A walk starts at partition_gap_start(), and each call of
+ * partition_gap_next() gives the next one at or above *cursor, whole 256-byte slots, lowest first,
+ * and moves *cursor past it; 0 when there is none. A partition based below the runtime's stacks has
+ * none: its free sizes and Low blocks keep to the bump region (partition_high_modelled). */
+static uint32_t partition_gap_start(void) {
+    if (!partition_high_modelled()) return UINT32_MAX;
+    const uint32_t top = user_partition_top(), heap = (s_heap + 0xFFu) & ~0xFFu;
+    return heap > top ? heap : top;   /* a fixed block can lie above a live stack */
+}
+
+static int partition_gap_next(uint32_t *cursor, uint32_t *lo, uint32_t *hi) {
+    const uint32_t ceiling = user_partition_ceiling() & ~0xFFu;
+    uint32_t cur = *cursor;
+    while (cur < ceiling) {
+        uint32_t stop;
+        const int is_free = sched_stack_arena_free_at(cur, &stop);
+        if (stop > ceiling) stop = ceiling;
+        *lo = cur;
+        *hi = *cursor = cur = stop;
+        if (is_free) return 1;
+    }
+    return 0;
+}
+
+/* The bytes in all of those gaps together, and in the largest one. No gap shares a byte with the
+ * free list or the span below user_partition_top(), so the free sizes add them. */
+uint32_t partition_gap_bytes(uint32_t *largest) {
+    uint32_t cursor = partition_gap_start(), lo, hi, total = 0u;
+    *largest = 0u;
+    while (partition_gap_next(&cursor, &lo, &hi)) {
+        total += hi - lo;
+        if (hi - lo > *largest) *largest = hi - lo;
+    }
+    return total;
+}
+
+/* A Low or LowAligned request that neither the free list nor the bump region holds: the lowest gap
+ * above them that does (partition_gap_next), at its lowest address with that alignment (at least
+ * 0x100). Every gap lies above the bump region, so the order is the measured one, the first free
+ * range in address order that holds the block (PSP-KERNEL-PARTITION-002). The block belongs to the
+ * arena like a High block and goes back there when freed. 0xFFFFFFFFu when no gap holds it. */
+static uint32_t partition_gap_alloc_low(uint32_t size, uint32_t align) {
+    const uint64_t slot_size = ((uint64_t)size + 0xFFu) & ~(uint64_t)0xFFu;
+    uint32_t cursor = partition_gap_start(), lo, hi;
+    while (partition_gap_next(&cursor, &lo, &hi)) {
+        const uint64_t end = (((uint64_t)lo + align - 1u) & ~((uint64_t)align - 1u)) + slot_size;
+        if (end <= hi) return partition_arena_block(size, 1u, (uint32_t)end, 0);
+    }
+    return 0xFFFFFFFFu;
 }
 
 /* A LowAligned (3) block: the lowest free address rounded up to `align` (a power of two) that holds
@@ -956,7 +1085,7 @@ uint32_t alloc_block_low_aligned(uint32_t size, uint32_t align) {
         if (base + slot_size <= f_end) return sr_alloc_block_at((uint32_t)base, slot_size, NULL);
     }
     const uint64_t base = ((uint64_t)s_heap + a - 1u) & ~(a - 1u);
-    if (base + slot_size > user_partition_top()) return 0xFFFFFFFFu;
+    if (base + slot_size > user_partition_top()) return partition_gap_alloc_low(slot_size, (uint32_t)a);
     return sr_alloc_block_at((uint32_t)base, slot_size, NULL);
 }
 
@@ -2473,6 +2602,19 @@ uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...) {
 #endif
 }
 
+/* Whether a call that would really wait may do so here: 0, or what the PSP answers instead.
+ * An interrupt handler has no thread to park, so there the answer is ILLEGAL_CONTEXT; a wait begun
+ * all the same would return at once as if it had been met, or never end. Recorded on a PSP from a
+ * VBLANK sub-interrupt handler: PSPAutotests tests/intr/waits.expected L317-L322, L325, L326,
+ * L328, L330, L333, L336, L339, L342-L364, L370, L378, L380, L385, L388 and L414-L418. That a GE
+ * signal handler gets the same answer is inferred: it is a sub-interrupt handler too. With
+ * interrupts or dispatch suspended the answer is CAN_NOT_WAIT. Like sched_wait_permitted, this is
+ * no gate for every call: each handler asks at its own point, once the call would wait. */
+uint32_t hle_wait_refused(void) {
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+    return sched_wait_permitted() ? 0u : SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+}
+
 /* The same named stop for handlers that live outside this file (hle_power.c). */
 uint32_t sr_hle_unmodelled_stop(const char *import_name, const char *detail) {
     return hle_unmodelled_stop(import_name, "%s", detail);
@@ -2622,10 +2764,17 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
     uint32_t uid = A0, toptr = A1;
     uint32_t self = sched_current_uid();
     if (uid == 0 || uid == self) return 0x80020197u;
+    /* No such thread: refused, and a pending callback stays pending (PSP-HLE-THREAD-TIME-001
+     * tt-cb-pending-bad-uid). */
+    SrThreadInfo target;
+    if (sched_thread_info(uid, &target) != 0) return SCE_KERNEL_ERROR_UNKNOWN_THID;
+    /* Where a thread may not wait, any other target is refused, before guest callbacks: a running one
+     * (waits.expected L208/L217), one that was never started (L206/L207, L214/L215, handler L384/L387)
+     * and one that has ended (PSP-HLE-THREAD-TIME-001 tt-dispatch-off and tt-interrupts-off; in a
+     * handler, and for the plain form, inferred). */
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     uint32_t status = sched_thread_exit_status(uid);
-    /* ILLEGAL_THID wins; reject a genuine wait before guest callbacks (L208/L217). */
-    if (status == 0x800201A4u && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     if (status != 0x800201A4u) {
         /* Immediate CB joins still dispatch callbacks and leave timeout untouched. */
         if (is_cb && sr_thread_has_pending_callbacks(self)) {
@@ -2637,6 +2786,11 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
 
     uint64_t deadline = 0u;
     if (toptr) {
+        if (!sr_guest_span_writable(toptr, 4u)) {
+            fprintf(stderr, "HLE: sceKernelWaitThreadEnd%s timeout at 0x%08x needs four writable bytes "
+                            "(0x80000103, unmeasured)\n", is_cb ? "CB" : "", toptr);
+            return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+        }
         sched_vtime_refresh();
         deadline = sched_vtime_deadline_after(MEM_R32(toptr));
     }
@@ -2661,14 +2815,15 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
             if (now >= deadline) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
             remaining = (uint32_t)(deadline - now);
         }
+        sched_set_current_wait_kind(9); /* PSP-HLE-THREAD-TIME-001 tt-wait-wakeup */
         int expired = sched_wait_block(invocation, remaining, toptr != 0u);
         if (sched_wait_take_result(invocation, &status)) break;
         if (expired) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
     }
     if (toptr) {
+        /* PSP-HLE-THREAD-TIME-001: tt-cb-target-ends-inside, tt-cb-timeout-inside, tt-wait-suspend. */
         sched_vtime_refresh();
-        uint64_t now = sched_vtime_us();
-        MEM_W32(toptr, now < deadline ? (uint32_t)(deadline - now) : 0u);
+        MEM_W32(toptr, sched_wait_time_left(invocation));
     }
     (void)sched_wait_finish(invocation);
     return status;
@@ -2698,9 +2853,8 @@ LoadedModule *find_loaded_module(uint32_t uid) {
 }
 
 /* Reclaim the record of a module that has been unloaded. The uid stops resolving, so a
- * later start/stop/unload of it fails closed on SCE_ERROR_MODULE_BAD_ID exactly as the
- * kernel rejects an id it no longer knows, and the fixed table does not fill up with
- * the tombstones of modules that are long gone (#280). */
+ * later start/stop/unload of it fails closed as an id the kernel no longer knows, and the
+ * fixed table does not fill up with the tombstones of modules that are long gone (#280). */
 void retire_loaded_module(LoadedModule *mod) {
     for (int i = 0; i < s_nloaded_modules; i++) {
         if (&s_loaded_modules[i] != mod || !mod->in_use) continue;
@@ -2747,6 +2901,12 @@ static uint32_t started_module_export(uint32_t nid) {
     if (atomic_load_explicit(&s_prx_started_count, memory_order_acquire) == 0) return 0;
     uint32_t t = late_import_target(nid);
     return t && started_image_holds(t) ? t : 0u;
+}
+
+/* Whether calls of `nid` run a started module's own guest code, so its host handler sees none of them. */
+int hle_import_is_guest_code(uint32_t nid) {
+    const uint32_t target = started_module_export(nid);
+    return target && sr_lookup(target);
 }
 
 SrVarExport s_var_exports[SR_VAR_EXPORT_MAX];
@@ -2865,10 +3025,10 @@ extern int sr_callback_find_in_table(uint32_t uid);
  * interrupt context, then a 96-byte user buffer, then (compiled SDK 2.80 or later) a size of
  * 64 (SceKernelModuleInfoV1) or 96 (SceKernelModuleInfo), then the module. The first 64 bytes
  * are always written; attribute (privilege bits cleared), version and name only for size 96.
- * The main module answers from its generated record, and a module the runtime placed itself
- * from the record taken when it was placed. Any other loaded module's record holds no segment
- * table, text/data/bss sizes, attribute, version or name, so it is refused by name rather than
- * answered with partial values; so is a main module built without a record. */
+ * The main module answers from its generated record, and a module whose image the runtime loaded,
+ * wherever it was placed, from the record taken then. Any other loaded module's record holds no
+ * segment table, text/data/bss sizes, attribute, version or name, so it is refused by name rather
+ * than answered with partial values; so is a main module built without a record. */
 
 /* True when a live module record other than `mod` still depends on the same PRX image.
  * Two handles can name one base: a second load of an already-resident base reuses that
@@ -2884,6 +3044,17 @@ int another_record_references_image(const LoadedModule *mod) {
     return 0;
 }
 
+/* hle_module_release for a module whose module_start failed: its exports answer as unlinked imports
+ * from now on (unlinked_import_answers). */
+int hle_module_release_failed_start(LoadedModule *mod) {
+    const unsigned noted = s_unlinked_import_n;
+    if (mod->image_base && !another_record_references_image(mod))
+        unlinked_imports_note(mod->image_base, mod->image_end);
+    if (hle_module_release(mod)) return 1;
+    s_unlinked_import_n = noted;   /* it stays in memory: nothing was unlinked */
+    return 0;
+}
+
 static void hle_module_thread_exit(uint32_t uid) {
     if (!s_deferred_self_stop_uid || uid != s_deferred_self_stop_thread_uid) return;
     LoadedModule *mod = find_loaded_module(s_deferred_self_stop_uid);
@@ -2891,17 +3062,12 @@ static void hle_module_thread_exit(uint32_t uid) {
     s_deferred_self_stop_uid = 0u;
     s_deferred_self_stop_thread_uid = 0u;
     if (!mod || mod->state != MODULE_STATE_STOPPED) return;
-    if (mod->image_base && mod->image_end > mod->image_base &&
-        sched_module_range_busy(mod->image_base, mod->image_end, 0u)) {
+    if (!hle_module_release(mod)) {
         fprintf(stderr, "PRX_SELFSTOP_UNLOAD_DEFERRED_SYNTHETIC: uid=0x%x still has a "
                         "ready/running image continuation; preserving image and exports\n",
                 modid);
         return;
     }
-    mod->state = MODULE_STATE_UNLOADED;
-    if (mod->image_base && !another_record_references_image(mod))
-        unload_prx_image(mod->image_base);
-    retire_loaded_module(mod);
     fprintf(stderr, "PRX_SELFSTOP_UNLOADED_SYNTHETIC: uid=0x%x caller thread exited; "
                     "retired the stopped module\n", modid);
 }
@@ -3104,7 +3270,8 @@ void sr_hle_test_set_compiled_sdk_version(uint32_t version) {
  *  - RUNNING -> FINISHED needs Update: a savedata dialog polled for two seconds without one
  *    stays RUNNING. The first Update does the dialog's work, and the first Update after that
  *    work has completed moves to FINISHED, so FINISHED follows the work's completion rather
- *    than a count of Updates.
+ *    than a count of Updates. Only an aborted message dialog waits for a counted one
+ *    (utility_dialog_abort).
  *  - SHUTDOWN -> NONE is the shutdown's own completion. A message dialog shows SHUTDOWN to
  *    every caller priority measured; a savedata shutdown ends at priority 0x20, so a caller
  *    at 0x20 sees SHUTDOWN and a worse one sees NONE at once (h_DlgShutdown). When NONE
@@ -3132,7 +3299,13 @@ int s_utility_slot = UTILITY_SLOT_NONE;
  * zone plus daylight saving, never the host process time zone. */
 uint64_t rtc_now_tick(void);
 int64_t psp_profile_local_offset_minutes(int32_t *zone_out, uint32_t *daylight_out);
-uint64_t sr_savedata_guest_rtc_tick(void) { return rtc_now_tick(); }
+/* The date a save is stamped with (savedata.c), as an RTC tick: the PC's, read at each save. The
+ * guest's RTC reads the PC's date once and then follows guest time, which runs ahead of it in fast
+ * forward and falls behind in a pause (#5638). A deterministic run keeps its fixed calendar. */
+uint64_t sr_savedata_stamp_tick(void) {
+    return sched_clock_deterministic() ? rtc_now_tick()
+                                       : RTC_FILETIME_EPOCH_TICK + sr_host_filetime_ticks() / 10u;
+}
 int32_t sr_savedata_console_offset_minutes(void) {
     return (int32_t)psp_profile_local_offset_minutes(NULL, NULL);
 }
@@ -3159,11 +3332,13 @@ void utility_dialogs_reset_locked(void) {
         UtilityDialog *d = dialogs[i];
         d->param = 0u;
         d->result = 0u;
+        d->default_answer = 0u;
         d->generation++;
         d->status = 0;
-        d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0u;
+        d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0u;
     }
     s_utility_slot = UTILITY_SLOT_NONE;
+    hle_htmlviewer_reset_locked();
 }
 int s_osk_status = OSK_NONE;
 /* Test-only: free the utility dialog slot, forgetting the keyboard (abandoning any answer still
@@ -3220,10 +3395,10 @@ int console_profile_identity(void) {
  * table. Hardware creates at least 1024 of them. The host array is appended to in creation
  * order; when it is full, the slots deleted callbacks left are dropped first, keeping the live
  * ones in creation order (sr_callback_reserve_one), so dispatch order remains callback creation
- * order. That compaction waits while a dispatch pass runs (s_callback_dispatch_depth). */
+ * order. A slot index therefore holds only until guest code runs: a dispatch pass keeps its
+ * place by UID, which rises with creation. */
 CallbackEntry *s_callbacks;
 size_t s_callbacks_len;
-int s_callback_dispatch_depth;
 
 int sr_callback_find_in_table(uint32_t uid) {
     for (size_t i = 0; i < s_callbacks_len; i++)
@@ -3306,6 +3481,7 @@ void sr_hle_release_thread_resources(uint32_t thread_uid) {
         hle_audio_release_thread(thread_uid);
         mbx_remove_thread_waiters(thread_uid);
         sr_hle_lwmutex_release_thread(thread_uid);
+        sr_hle_sema_release_thread(thread_uid);
 
         for (size_t i = 0, n = fpl_slot_count(); i < n; i++) {
             if (fpl_slot(i)->used) fpl_remove_waiter(fpl_slot(i), thread_uid);
@@ -3361,8 +3537,10 @@ int sr_thread_dispatch_callback_uid(uint32_t thread_uid, CpuState *cpu,
     cb->notify_count = 0;
     cb->notify_arg = 0;
 
+    sched_current_callback_enter();
     uint32_t ret = sr_callback_dispatch_one(
         cpu, entry, (int)notify_count, notify_arg, common_arg, dispatch_from_host);
+    sched_current_callback_leave();
     ge_enqueue_trace_note_callback(cpu, uid, entry);
     /* Apply the auto-delete rule to the dispatched UID, not a slot: the body may have
      * deleted this callback and registered a replacement into the same slot. */
@@ -3377,7 +3555,6 @@ int sr_thread_dispatch_callbacks(void) {
     if (!cpu) return 0;
 
     int total_dispatched = 0;
-    s_callback_dispatch_depth++;   /* no compaction while the pump runs (sr_callback_reserve_one) */
     /* Re-scan the owning thread from the beginning after every callback return and dispatch
      * exactly one pending callback per iteration, selected by UID. A callback body runs guest
      * code that may register new callbacks (reallocating s_callbacks), unregister, re-notify,
@@ -3401,7 +3578,6 @@ int sr_thread_dispatch_callbacks(void) {
         if (sr_thread_dispatch_callback_uid(thread_uid, cpu, selected_uid))
             total_dispatched++;
     }
-    if (s_callback_dispatch_depth > 0) s_callback_dispatch_depth--;   /* a reset may have run */
     return total_dispatched;
 }
 
@@ -3515,12 +3691,26 @@ static uint32_t vtimer_call_handler(CpuState *s, const VTimer *t, uint64_t sched
     return ret;
 }
 
-/* The scheduler's VTimer interrupt step: run the most overdue handler once. */
-static void vtimer_service_one(void) {
+/* Every handler that is due now, for the scheduler's resume of a masked window. */
+_Static_assert(VTIMER_MAX <= SR_SCHED_VTIMER_DUE_MAX, "the due list holds every VTimer");
+static unsigned vtimer_list_due(SrSchedVtimerDue *out, unsigned max) {
+    const uint64_t now = sched_vtime_us();
+    unsigned n = 0;
+    for (int i = 0; i < VTIMER_MAX && n < max; i++) {
+        const uint64_t d = vtimer_handler_deadline(&s_vtimers[i]);
+        if (d <= now) out[n++] = (SrSchedVtimerDue){ .deadline = d, .uid = s_vtimers[i].uid };
+    }
+    return n;
+}
+
+/* The scheduler's VTimer interrupt step: run one due handler once, the one of timer `only`, or
+ * the most overdue one when `only` is 0. */
+static void vtimer_service_one(uint32_t only) {
     uint64_t now = sched_vtime_us();
     int best = -1;
     uint64_t best_deadline = UINT64_MAX;
     for (int i = 0; i < VTIMER_MAX; i++) {
+        if (only != 0u && s_vtimers[i].uid != only) continue;
         uint64_t d = vtimer_handler_deadline(&s_vtimers[i]);
         if (d <= now && d < best_deadline) { best = i; best_deadline = d; }
     }
@@ -3563,6 +3753,7 @@ int64_t psp_profile_local_offset_minutes(int32_t *zone_out, uint32_t *daylight_o
 static uint64_t s_rtc_epoch_tick;
 static uint64_t s_rtc_last_tick;
 static int s_rtc_epoch_initialized;
+static uint64_t s_rtc_start_midnight; /* 00:00 UTC of the day on which the program started */
 
 #ifdef SR_HLE_THREAD_SELFTEST
 /* White-box fixture hook: forget the host-sampled RTC epoch so a test can
@@ -3573,6 +3764,19 @@ void sr_hle_test_reset_rtc_epoch(void) {
     s_rtc_epoch_tick = 0;
     s_rtc_last_tick = 0;
     s_rtc_epoch_initialized = 0;
+}
+#endif
+
+/* The calendar for a program that started at `started`. */
+static void rtc_start_at(uint64_t started, uint64_t epoch_tick) {
+    s_rtc_epoch_tick = epoch_tick;
+    s_rtc_start_midnight = started - started % 86400000000ull;
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_start_rtc_at(uint64_t started) {
+    rtc_start_at(started, started);
+    s_rtc_last_tick = 0;
+    s_rtc_epoch_initialized = 1;
 }
 #endif
 
@@ -3590,7 +3794,9 @@ uint64_t rtc_now_tick(void) {
         if (sched_clock_deterministic() && !sr_replay_calendar(&host_tick))
             host_tick = RTC_UNIX_EPOCH_TICK + 1325376000ull * 1000000ull;   /* 2012-01-01 00:00:00 UTC */
         uint64_t elapsed = now_usec();
-        s_rtc_epoch_tick = host_tick >= elapsed ? host_tick - elapsed : 0u;
+        const uint64_t epoch_tick = host_tick >= elapsed ? host_tick - elapsed : 0u;
+        /* The fixed date is that of the first read, whenever that comes. */
+        rtc_start_at(sched_clock_deterministic() ? host_tick : epoch_tick, epoch_tick);
         s_rtc_last_tick = host_tick;
         s_rtc_epoch_initialized = 1;
     }
@@ -3600,6 +3806,11 @@ uint64_t rtc_now_tick(void) {
     if (tick < s_rtc_last_tick) tick = s_rtc_last_tick;
     s_rtc_last_tick = tick;
     return tick;
+}
+
+uint64_t rtc_start_midnight_tick(void) {
+    (void)rtc_now_tick(); /* the first read sets it */
+    return s_rtc_start_midnight;
 }
 
 /* ---- IoFileMgrForUser: file IO from the game ISO (src/rt/iso.c) ---- */
@@ -3707,6 +3918,7 @@ void sr_hle_test_module_reset(void) {
     s_main_module_record = NULL;
     s_deferred_self_stop_uid = 0u;
     s_deferred_self_stop_thread_uid = 0u;
+    hle_unlinked_imports_reset();
     s_nloaded_modules = 0;
     memset(s_loaded_modules, 0, sizeof(s_loaded_modules));
     s_prx_image_count = 0;
@@ -3762,6 +3974,7 @@ uint32_t sr_hle_test_load_prx_image(const char *host_path, uint32_t base,
     mod->module_stop = base + 0x78;    /* module_stop address the fixture declares */
     mod->image_base = s_last_prx_base;
     (void)prx_image_bounds(mod->image_base, NULL, &mod->image_end);
+    module_info_from_image(mod);
     mod->state = MODULE_STATE_LOADED;
     return uid;
 }
@@ -3799,7 +4012,13 @@ static void io_cwd_release_thread(uint32_t thread_uid) {
     }
 }
 
-/* PSP relative file-manager paths resolve against the calling thread's CWD.
+/* PSP relative file-manager paths resolve against the calling thread's CWD. A path that starts
+ * with a slash and names no device is taken to be on the CWD's device, so it never reaches another
+ * device's file of that name (#5928). A PSP does that for sceIoChdir (PSPAutotests io/cwd: from
+ * ms0:, "/PSP/./GAME" goes to ms0:/PSP/GAME), but not for sceIoOpen and sceIoGetstat: with the CWD
+ * on ms0:, "/FOLDER/A.TXT" gave 0x80010002 on a PSP-3000 although the file exists (#5619), and
+ * here it is still found. With the CWD on the disc, and for every other call, it is unmeasured.
+ * Without a CWD that names a device the path is passed on as it is.
  * Device-qualified paths keep their explicit device and never pass through the
  * host filesystem before the existing contained VFS validates them. A resolved path
  * on a device the game unassigned is NO_SUCH_DEVICE (hle_io_assign_path_check). */
@@ -3808,16 +4027,21 @@ uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
     if (!out || capacity == 0u || !guest_cstr(guest_addr, input, (int)sizeof(input)))
         return 0x80010016u;
     if (strchr(input, ':') || input[0] == '/' || input[0] == '\\') {
-        size_t len = strlen(input);
-        if (len >= capacity) return 0x80010024u;
-        memcpy(out, input, len + 1u);
+        size_t len = strlen(input), device = 0u;
+        const IoCwd *at = strchr(input, ':') ? NULL : io_cwd_find(sched_current_uid(), 0);
+        const char *colon = at ? strchr(at->path, ':') : NULL;
+        if (colon) device = (size_t)(colon - at->path) + 1u;
+        if (device + len >= capacity) return 0x80010024u;
+        if (device) memcpy(out, at->path, device);
+        memcpy(out + device, input, len + 1u);
         return hle_io_assign_path_check(out);
     }
     IoCwd *cwd = io_cwd_find(sched_current_uid(), 1);
     if (!cwd) return 0x8001000cu;
     size_t cwd_len = strlen(cwd->path), input_len = strlen(input);
-    int separator = cwd_len != 0u && cwd->path[cwd_len - 1u] != '/' &&
-                    cwd->path[cwd_len - 1u] != '\\';
+    /* sceIoChdir stores its path with '/' only (io_chdir_resolve), so a '\\' at its end is the
+     * second byte of a Shift-JIS pair in the folder's name and separates nothing. */
+    int separator = cwd_len != 0u && cwd->path[cwd_len - 1u] != '/';
     if (cwd_len + (size_t)separator + input_len + 1u > capacity)
         return 0x80010024u;
     memcpy(out, cwd->path, cwd_len);
@@ -3883,6 +4107,15 @@ uint32_t hle_io_raw_device_boundary(IoRawDeviceBoundary operation,
 uint32_t hle_io_raw_fd_boundary(uint32_t fd, IoRawDeviceBoundary operation,
                                        const char *api) {
     if (!hle_fd_is_raw_device(fd)) return 0u;
+    if (io_raw_device_path(s_fds[fd].guest_path) == IO_RAW_DEVICE_NONE) {
+        /* A folder opened with sceIoOpen (io_open_disc_folder). */
+        static atomic_uint reported;
+        const unsigned bit = 1u << (unsigned)operation;
+        if (!(atomic_fetch_or_explicit(&reported, bit, memory_order_acq_rel) & bit))
+            nk_guest_log("SEMANTIC_BOUNDARY: IO_FOLDER_OPERATION: %s on the folder '%s', opened as a "
+                         "file, is not supported yet (0x80010086)\n", api, s_fds[fd].guest_path);
+        return 0x80010086u;
+    }
     return hle_io_raw_device_boundary(operation, api, s_fds[fd].guest_path, fd);
 }
 
@@ -4098,12 +4331,12 @@ uint32_t ge_call_guest_gp_rv(CpuState *s, uint32_t fn, uint32_t gp,
  *     been handled, then 0 (measured, C3).  sceGeDrawSync(0) and sceGeListSync(qid, 0) delay
  *     the calling thread until the modelled time; the scheduler delivers the due completion
  *     before the thread runs again, so they return after the callback (measured, C2/C6).
- *     With CPU interrupts suspended the completion cannot be delivered and a blocking sync
- *     returns once the time has passed: UNMEASURED.
- * Known divergences: a SIGNAL with behaviour CONTINUE calls the signal callback mid-list on a
- * PSP (measured, C4) but signal callbacks are not dispatched here; sceGeBreak(0) does not pause
- * a drawing list (UNMEASURED); sceGeListEnQueueHead appends to the timeline instead of jumping
- * the queue (UNMEASURED). */
+ *     With CPU interrupts suspended the completion cannot be delivered, and a blocking sync
+ *     is refused with 0x800201A7 (hle_ge.c ge_sync_wait_error).
+ * Known divergences: a CONTINUE signal calls its handler mid-list on a PSP (measured, C4).
+ * Here ge_list_after_run dispatches it after the run, before the finish callback.
+ * sceGeBreak(0) does not pause a drawing list (UNMEASURED). sceGeListEnQueueHead appends
+ * to the timeline instead of jumping the queue (UNMEASURED). */
 static int s_ge_timing = -1;              /* -1 until SR_GE_TIMING is read */
 unsigned s_ge_timing_drawing;      /* lists in GE_LIST_DRAWING */
 
@@ -4125,6 +4358,7 @@ int ge_timing_on(void) {
 static uint64_t ge_timing_next_deadline_us(void) {
     uint64_t next = UINT64_MAX;
     if (ge_finish_masked_pending()) return 0u;
+    next = ge_async_next_deadline_us();   /* a list on the GE thread (#4276) */
     if (!s_ge_timing_drawing) return next;
     for (int i = 0; i < GE_LIST_MAX; i++)
         if (s_ge_lists[i].status == GE_LIST_DRAWING && s_ge_lists[i].done_us < next)
@@ -4147,7 +4381,16 @@ static void ge_finish_deliver_waiting(void) {
  * passed, in completion order, and run its finish callback. */
 static void ge_timing_service_due(void) {
     ge_finish_deliver_masked(s_cpu);
+    ge_async_service_due(s_cpu);
     while (s_ge_timing_drawing) {
+        /* Nothing more completes once a finish callback stopped the run; left drawing, the lists
+         * would stay due for ever. */
+        if (s_cpu->flow_kind == SR_FLOW_FATAL) {
+            fprintf(stderr, "GE_TIMING: %u drawing lists not completed: a finish callback or "
+                            "handler stopped the run\n", s_ge_timing_drawing);
+            s_ge_timing_drawing = 0;
+            return;
+        }
         uint64_t now = sched_vtime_us();
         int best = -1;
         for (int i = 0; i < GE_LIST_MAX; i++) {
@@ -4632,6 +4875,7 @@ void sr_hle_init(void) {
         return;
     }
     sched_set_thread_exit_hook(hle_module_thread_exit);
+    sched_set_wait_expired_hook(sr_hle_object_waiter_left);
     sched_set_watchdog_describers(hle_describe_wait_object, hle_watchdog_nid_name);
 #ifdef SR_MPEG_MEDIA_SELFTEST
     hle_register_media_selftest_handlers();
@@ -4795,7 +5039,7 @@ void sr_hle_init(void) {
     sched_set_ge_timing_hooks(ge_timing_next_deadline_us, ge_timing_service_due);
     sched_set_ge_waiting_hook(ge_finish_deliver_waiting);
     (void)ge_timing_on();
-    sched_set_vtimer_hooks(vtimer_next_deadline_us, vtimer_service_one);
+    sched_set_vtimer_hooks(vtimer_next_deadline_us, vtimer_list_due, vtimer_service_one);
 #endif
     if (s_hle_registry_full) {
         /* Each dropped handler was named as it was refused. A run without them would stop
@@ -4859,6 +5103,16 @@ static void hle_record_unsupported_import_stop(uint32_t nid, const char *name) {
     } else {
         snprintf(boundary + at, sizeof(boundary) - at, "0x%08x", nid);
     }
+    if (nk_shared_output_relayed_env()) {
+        /* The launcher relays this process's output (#3750): the line goes to stderr, in
+           order with the rest, and the launcher writes the file. It starts a line of its own
+           (nk_shared_relayed_event_begin). */
+        nk_shared_relayed_event_begin(stderr);
+        fprintf(stderr, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
+                boundary, hle_import_stop_issue(name && name[0] ? name : NULL));
+        fflush(stderr);
+        return;
+    }
     FILE *events = fopen(path, "ab");
     if (!events) return;
     fprintf(events,
@@ -4876,6 +5130,22 @@ static void hle_nidlog_note(uint32_t nid) {
     if (!nf) return;
     fprintf(nf, "0x%08x 0x%x %u\n", nid, sched_current_uid(), s_vcount);
     if ((++nc & 0x3f) == 0) fflush(nf);
+}
+
+/* The registers a kernel syscall leaves behind.
+ * An HLE handler stands in for a kernel syscall, and a syscall returns through eret,
+ * which clears LLbit (MIPS32): an ll..sc window spanning an HLE call fails its sc.
+ * link_started_export() is deliberately exempt -- a call into another started
+ * module's export is a plain jump on hardware, with no exception return. */
+static void hle_syscall_return(CpuState *s, uint32_t ret) {
+    sr_cpu_link_clear(s);
+    /* Poison caller-saved temps exactly like PPSSPP SetDeadbeefRegs: r1, r4-r15, r24, r25,
+     * hi, lo. The return value in v0 (and v1) is written afterward and survives. */
+    s->r[1] = 0xDEADBEEFu;
+    for (int i = 4; i <= 15; i++) s->r[i] = 0xDEADBEEFu;
+    s->r[24] = 0xDEADBEEFu; s->r[25] = 0xDEADBEEFu;
+    s->hi = 0xDEADBEEFu; s->lo = 0xDEADBEEFu;
+    s->r[2] = ret;
 }
 
 /* One import's service records (#5330): its own call and the one around it. The call keeps the
@@ -4971,6 +5241,17 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
             fprintf(stderr, "HLE: calling %s (0x%08x) from 0x%x\n", nm ? nm : "unknown", nid, cur);
         }
     }
+    if (!e && unlinked_import_answers(nid)) {
+        const uint32_t ret = SCE_KERNEL_ERROR_LIBRARY_NOT_YET_LINKED;
+        hle_syscall_return(s, ret);
+        if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
+        if (service.open) hle_service_close(&service, ret);
+        sched_note_import_return(nid, ret);
+        sr_rt_phase = rt_phase_saved;
+        sr_import_active = import_active_saved;
+        sr_import_nid = import_nid_saved;
+        return ret;
+    }
     if (!e) {
         sr_flight_unsupported_fatal(nid, sched_current_uid(), s->pc);
         {
@@ -5010,18 +5291,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         hle_note_success_exception(e);
     }
     ge_enqueue_trace_note_hle(s, nid, e->name);
-    /* An HLE handler stands in for a kernel syscall, and a syscall returns through eret,
-     * which clears LLbit (MIPS32): an ll..sc window spanning an HLE call fails its sc.
-     * link_started_export() above is deliberately exempt -- a call into another started
-     * module's export is a plain jump on hardware, with no exception return. */
-    sr_cpu_link_clear(s);
-    /* Poison caller-saved temps exactly like PPSSPP SetDeadbeefRegs: r1, r4-r15, r24, r25,
-     * hi, lo. The return value in v0 (and v1) is written afterward and survives. */
-    s->r[1] = 0xDEADBEEFu;
-    for (int i = 4; i <= 15; i++) s->r[i] = 0xDEADBEEFu;
-    s->r[24] = 0xDEADBEEFu; s->r[25] = 0xDEADBEEFu;
-    s->hi = 0xDEADBEEFu; s->lo = 0xDEADBEEFu;
-    s->r[2] = ret;
+    hle_syscall_return(s, ret);
     if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
     if (service.open) hle_service_close(&service, ret);
     if (e->unsupported_error) {

@@ -11,9 +11,8 @@
  * picker or chooses Refresh in it: never at start, never in the background, never while Online
  * play is off. The download goes through the player's HTTPS transport (package_builder.h, WinHTTP
  * on Windows, which checks the certificate against the system's trust store); where the player has
- * no HTTPS transport the live list is unavailable by name. When the live list is unavailable, the
- * copy shipped with the player is shown instead (nk_adhoc_list_load_shipped). The downloaded list
- * is kept for the player session only, never written to disk.
+ * no HTTPS transport the live list is unavailable by name. The picker starts with the shipped
+ * copy and keeps the last successful download through failed refreshes for this session only.
  *
  * The list is untrusted input. It is bounded (NK_ADHOC_LIST_MAX_BYTES, NK_ADHOC_LIST_MAX_ENTRIES),
  * parsed with the project's JSON reader, and each entry is checked: the host by

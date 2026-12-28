@@ -316,12 +316,11 @@ display-smoke-quit:
 display-smoke-player: player display-smoke-run
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) run-player --build-dir $(DISPLAY_SMOKE_DIR)
 
-# A cheat file placed for the game, turned on in the player's Cheats panel and applied by the game
-# the player starts, with its marker in a presented frame (#4321). It needs a Windows PC (the package
-# route's tools), a Vulkan device and the UI fonts, so it is part of no aggregate gate and hosted CI
-# does not run it. Elsewhere it prints status=SKIP, which is not a pass. It reads the runtime's events
-# and stamp; display-smoke-cheats-base0 checks the guest's memory. A choice turned off is not yet run
-# through the player (#4321).
+# A cheat file placed for the game, its cheats turned on and off in the player's Cheats panel, and two
+# games the player starts (#4321): with the choice on, the guest's word holds the cheat's value and the
+# marker is in a presented frame; with it off, the word is the guest's own and no marker is shown. It
+# needs the package route's tools, a Vulkan device and a display (on Linux Xvfb works), so it is part of
+# no aggregate gate and hosted CI does not run it. Without them it prints status=SKIP, which is not a pass.
 .PHONY: display-smoke-player-cheats
 display-smoke-player-cheats: private export NK_DISPLAY_SMOKE_PLAYER_CHEATS := 1
 display-smoke-player-cheats:

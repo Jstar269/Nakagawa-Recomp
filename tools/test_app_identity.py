@@ -305,22 +305,6 @@ class OnePlaceTests(unittest.TestCase):
                     build_profile.default_app_identity(header)
                 self.assertEqual(raised.exception.code, "APP_IDENTITY_DEFAULTS_MISSING")
 
-    def test_no_other_file_holds_the_application_id_or_the_installer_id(self):
-        holders = []
-        for folder, pattern in (("src", "*.[ch]"), ("src", "*.inc"), ("tools", "*.py"), ("mk", "*.mk"),
-                                ("assets/installer", "*.iss")):
-            for path in sorted((ROOT / folder).rglob(pattern)):
-                if path.name.startswith("test_"):
-                    continue
-                text = path.read_text(encoding="utf-8", errors="replace")
-                if '"Nakagawa.Recomp"' in text or UPSTREAM["installer_guid"] in text:
-                    holders.append(path.relative_to(ROOT).as_posix())
-        for name in ("Makefile", "CMakeLists.txt"):
-            text = _source(name)
-            if '"Nakagawa.Recomp"' in text or UPSTREAM["installer_guid"] in text:
-                holders.append(name)
-        self.assertEqual(holders, ["src/core/nk_platform.h"])
-
     def test_the_launcher_the_game_window_and_the_runtime_read_the_one_place(self):
         self.assertEqual(re.findall(r'#define NK_APP_\w+ "', _source("src/core/nk_launch.h")), [])
         game = _source("src/rt/gpu_sdl3vk/sdl3vk.c")

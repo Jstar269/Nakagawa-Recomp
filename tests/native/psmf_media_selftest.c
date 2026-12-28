@@ -46,10 +46,17 @@ static uint64_t media_vtime_us(void) { return s_media_vtime_us; }
 #define sched_vtime_us media_vtime_us
 #include "mpeg.c"
 #undef sched_vtime_us
+#include "ace.h"          /* movie captions */
+#include "vfpu_tables.h"  /* sr_vfpu_sha256 */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 static int checks, failures;
 #define CHECK(x, text) do { checks++; if (!(x)) { failures++; fprintf(stderr, "FAIL: %s\n", text); } } while (0)
@@ -76,6 +83,7 @@ void sr_hle_test_psmf_log_release(uint32_t guest);
 void sr_hle_test_psmf_release_slot(unsigned i);
 void sr_hle_test_register_mpeg_ring_handlers(void);
 void sr_hle_test_register_mpeg_es_handlers(void);
+void sr_hle_test_register_mpeg_movie_handlers(void);
 int sr_hle_test_psmf_stream_contract(const uint8_t *data, uint32_t size,
                                     uint32_t fragment_bytes,
                                     const char *expected_reason,
@@ -329,11 +337,18 @@ static const VramDest k_vram_dests[] = {
 #define VRAM_DEST_COUNT (sizeof(k_vram_dests) / sizeof(k_vram_dests[0]))
 
 #define FIX_PICTURES 3
-/* Every guest address of this file must be inside it; the highest cases begin at 0x08e00000. */
+/* The guest RAM the tests use, from 0x08000000: past the user partition's start, for a module image, past the
+ * mode-2 YCbCr cells, which reach 0x08d50300 (#6093), and past the highest cases, which begin at 0x08e00000.
+ * Every guest address of this file must be inside it. */
 #define ARENA_BYTES (16u * 1024u * 1024u)
 #define GUEST_BUF   (0x08000000u + 0x00400000u)   /* 4 MiB into guest RAM */
 #define GUEST_VRAM_BUF (SR_VRAM_CPU_BASE + 0x00040000u)
 #define GUEST_VRAM_PREFIX_BYTES 0x04000000u
+/* The runtime takes every guest address below 0x0c000000. What lies between the arena and that limit is guard:
+ * filled at the start and compared at the end, so a test that writes behind its memory fails by name and
+ * does not hit what the linker put there (#6093: it was this file's failure counter). */
+#define ARENA_GUARD_BYTES (0x0c000000u - 0x08000000u - ARENA_BYTES)
+#define ARENA_GUARD_FILL  0xA6u
 
 typedef struct {
     int kind;
@@ -3598,6 +3613,55 @@ static void test_mpeg_ycbcr_catch_up(int several) {
     mpeg_finish();
 }
 
+#define NID_MPEG_AVC_DECODE 0x0e3c2e9du
+
+/* #279: every ATRAC unit the demux gave a context is decoded, rejected, skipped, thrown away
+ * undecoded or still queued, exactly once. */
+static int mpeg_audio_adds_up(const Mpeg *ctx) {
+    return ctx->audioAusOut == ctx->audioDecoded + ctx->audioRejected + ctx->audioSkipped +
+                                   ctx->audioFlushed + mpeg_audio_queued(ctx);
+}
+
+/* #279: a drained decoder that gives no picture for units it took leaves them counted, not
+ * forgotten: the MPEG_PICTURES line shows them as no_picture. */
+static void test_mpeg_units_without_a_picture_are_counted(int ycbcr) {
+    enum {
+        NP_DESC = 0x08100000u, NP_DATA = 0x08110000u, NP_YCBCR = 0x08130000u, NP_PTR = 0x08160000u,
+        NP_INIT = 0x08170000u, NP_AU = 0x08180000u,
+    };
+    MEM_W32(NP_DESC, 0u);
+    CHECK(mpeg_create(NP_DESC, NP_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "no-picture: a context");
+    Mpeg *ctx = mpeg_find(NP_DESC);
+    if (!ctx) return;
+    ctx->h264 = sr_h264_create();
+    ctx->h264Init = 1;
+    if (ctx->h264 < 0) {
+        media_skip("the count of units without a picture needs a real H.264 backend\n");
+        mpeg_finish();
+        return;
+    }
+    /* Two units went out and nothing of them reached the decoder; then the stream ended. */
+    ctx->h264Units = 2;
+    ctx->ycbcrWant = 1;
+    ctx->streamEnded = 1;
+    ctx->streamWidth = ctx->streamHeight = 64u;
+    CHECK(guest_mpeg_import(NID_INIT_YCBCR, NP_DESC, 1u, 64u, 64u, NP_YCBCR) == 0u,
+          "no-picture: a 64x64 buffer");
+    MEM_W32(NP_PTR, NP_YCBCR);
+    memset(SR_HOST(NP_AU), 0, 24u);
+    CHECK((ycbcr ? guest_mpeg_import(NID_DECODE_YCBCR, NP_DESC, NP_AU, NP_PTR, NP_INIT, 0u)
+                 : guest_mpeg_import(NID_MPEG_AVC_DECODE, NP_DESC, NP_AU, 64u, NP_PTR, NP_INIT)) ==
+                  SCE_MPEG_ERROR_NO_DATA &&
+              MEM_R32(NP_INIT) == 0u,
+          "no-picture: a drained decoder with nothing to give reports no data");
+    char line[512];
+    int n = mpeg_pictures_line(ctx, "test", line, sizeof(line));
+    CHECK(n > 0 && (size_t)n < sizeof(line) && strstr(line, " units=2 decoded=0 ") != NULL &&
+              strstr(line, " held=0 no_picture=2 ") != NULL,
+          "no-picture: the MPEG_PICTURES line counts both units as having no picture");
+    mpeg_finish();
+}
+
 /* The PCM access-unit and AU-mode boundaries of sceMpeg. */
 static void test_mpeg_pcm_and_au_mode(void) {
     enum { PM_DESC = 0x08100000u, PM_DATA = 0x08110000u, PM_SIZE = 0x08120000u };
@@ -3940,6 +4004,12 @@ static void test_mpeg_avc_decode_picture_held_back(void) {
     /* The stream ends with the second unit's picture held.  A destination that cannot take the
      * whole picture is refused before the decoder is asked, so the picture is not lost. */
     ctx->streamEnded = 1;
+    /* Synthetic EOS. A unit without a picture cannot drain the held picture for DecodeStop. */
+    ctx->h264Pictureless++;
+    const int before = s_hb.asked;
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == SCE_MPEG_ERROR_NO_DATA &&
+              MEM_R32(HB_INIT) == 0u && s_hb.asked == before && ctx->h264Units == 2 && !ctx->unitsNoPicture,
+          "held-back: a pictureless last unit leaves the second picture pending");
     const uint32_t small = SR_GUEST_RAM_END - HB_BYTES / 2u;   /* past the arena: a write would crash */
     CHECK(sr_guest_span_writable(small, HB_BYTES / 2u) && !sr_guest_span_writable(small, HB_BYTES),
           "held-back: a buffer with room for half a picture");
@@ -3978,7 +4048,7 @@ done:
     mpeg_finish();
     (void)sr_h264_select_backend_object(NULL);
 #if defined(SR_H264_FFMPEG)
-    CHECK(sr_h264_select_backend("ffmpeg"), "held-back: the FFmpeg backend is selected again");
+    CHECK(select_platform_backend(), "held-back: the FFmpeg backend is selected again");
 #endif
 }
 
@@ -4065,6 +4135,11 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     return -1;
 }
 
+int iso_is_folder(const char *guest_path) {
+    (void)guest_path;
+    return 0;
+}
+
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     if (s_player_image && lba == 0u && dst && offset < s_player_image_size) {
         uint32_t n = s_player_image_size - offset;
@@ -4081,12 +4156,19 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     return -1;
 }
 
+void iso_set_overlay(IsoOverlay overlay) { (void)overlay; }   /* no package patches a file here */
+
 uint32_t iso_physical_lba(uint32_t lba_or_token) { return lba_or_token; }
 
 int iso_sector_count(uint32_t *out_sectors) {
     (void)out_sectors;
     return -1;
 }
+
+int iso_init(void) { return -1; }
+void iso_mods_state(IsoModsState *out) { memset(out, 0, sizeof(*out)); }
+int iso_mods_lost(char mod[256]) { (void)mod; return 0; }
+int iso_mods_keep_disc_file(const char *usrdir_path) { (void)usrdir_path; return 1; }
 
 /* scePsmfPlayer NIDs and results (public PSP NIDs; same values the executable HLE harness
  * enters). */
@@ -4165,6 +4247,17 @@ enum { AV_LAYOUT_SPLIT = 0, AV_LAYOUT_PACKED = 1, AV_LAYOUT_REORDER = 2 };
 /* The ATRAC3+ header bytes 2 and 3 of the A/V fixture's audio frames.  0x28/0x00 is a 16-byte frame;
  * a test sets 0x29/0x00 for a 0x810-byte frame (b2 & 3 != 0) and restores them. */
 static uint8_t s_av_audio_b2 = 0x28u, s_av_audio_b3 = 0x00u;
+/* A second movie differs from the first: its pictures start at another colour, its first
+ * audio_lead audio blocks come before any video, and each audio frame is split over two packets. */
+static struct { int colour, audio_lead, audio_split; } s_av_variant;
+static void add_av_audio(Buf *b, int *next, int upto, const uint8_t *frame, uint32_t bytes) {
+    while (*next < upto) {
+        const int j = (*next)++;
+        const uint32_t first = s_av_variant.audio_split ? bytes / 2u : bytes;
+        add_audio_pes_sub(b, 0x00u, (j % AV_AUDIO_ANCHOR) == 0, FIX_BASE + av_audio_pts(j), frame, first);
+        if (first < bytes) add_audio_pes_sub(b, 0x00u, 0, 0, frame + first, bytes - first);
+    }
+}
 static uint8_t *build_psmf_av(uint32_t *size_out, int layout) {
     static uint8_t es[1024u * 1024u];
     uint32_t au_off[AV_PICTURES], au_len[AV_PICTURES];
@@ -4174,9 +4267,10 @@ static uint8_t *build_psmf_av(uint32_t *size_out, int layout) {
         au_off[k] = o.n;
         if (layout == AV_LAYOUT_REORDER)
             build_au_reorder(k, AV_PICTURES, &o);
-        else
-            build_au_ex(k, FIX_W_MBS, FIX_H_MBS,
-                        k_y[k % FIX_PICTURES], k_cb[k % FIX_PICTURES], k_cr[k % FIX_PICTURES], &o);
+        else {
+            const int c = (k + s_av_variant.colour) % FIX_PICTURES;
+            build_au_ex(k, FIX_W_MBS, FIX_H_MBS, k_y[c], k_cb[c], k_cr[c], &o);
+        }
         au_len[k] = o.n - au_off[k];
     }
     CHECK(!o.overflow, "A/V timing elementary stream fits its buffer");
@@ -4244,6 +4338,7 @@ static uint8_t *build_psmf_av(uint32_t *size_out, int layout) {
             }
         }
     } else {
+        add_av_audio(&b, &audio_next, s_av_variant.audio_lead, frame, frame_bytes);
         for (int k = 0; k < AV_PICTURES; k++) {
             uint32_t half = au_len[k] / 2u;
             if (layout == AV_LAYOUT_REORDER)
@@ -4253,12 +4348,7 @@ static uint8_t *build_psmf_av(uint32_t *size_out, int layout) {
                 add_video_pes(&b, (k % AV_VIDEO_ANCHOR) == 0,
                               FIX_BASE + av_video_pts(k), es + au_off[k], half);
             add_video_pes(&b, 0, 0, es + au_off[k] + half, au_len[k] - half);
-            int upto = (k + 1) * AV_AUDIO_BLOCKS / AV_PICTURES;
-            while (audio_next < upto) {
-                int j = audio_next++;
-                add_audio_pes_sub(&b, 0x00u, (j % AV_AUDIO_ANCHOR) == 0,
-                                  FIX_BASE + av_audio_pts(j), frame, frame_bytes);
-            }
+            add_av_audio(&b, &audio_next, (k + 1) * AV_AUDIO_BLOCKS / AV_PICTURES, frame, frame_bytes);
         }
     }
     CHECK(audio_next == AV_AUDIO_BLOCKS, "every authored audio block is written");
@@ -4283,6 +4373,7 @@ static void av_write_cstr(uint32_t addr, const char *s) {
 #define LC_PLAYERS 0x08610000u          /* control blocks for the lifecycle cycles */
 
 static void lc_prepare_guest(void) {
+    (void)mpeg_init();                        /* scePsmfPlayerCreate needs it */
     MEM_W32(AV_CREATE + 0, 0x08700000u);      /* player read buffer (never dereferenced here) */
     MEM_W32(AV_CREATE + 4, 0x00285800u);      /* the size scePsmfPlayerCreate requires */
     MEM_W32(AV_CREATE + 8, 0x30u);            /* priority inside the accepted range */
@@ -4360,7 +4451,7 @@ static void test_player_lifecycle_releases_what_it_acquired(void) {
 
     /* A refused create over a live control block clears its handle word, so it gives the old
      * player's slot back too: nothing could reach that player to delete it.  Both refusals, the
-     * buffer size and the priority, then all four slots are free for new players. */
+     * buffer size and the priority, then no player is alive and a new one can be made. */
     for (int refusal = 0; refusal < 2; refusal++) {
         CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 &&
                   MEM_R32(AV_PLAYER) != 0u,
@@ -4374,12 +4465,12 @@ static void test_player_lifecycle_releases_what_it_acquired(void) {
         MEM_W32(AV_CREATE + 4, 0x00285800u);
         MEM_W32(AV_CREATE + 8, 0x30u);
     }
-    for (uint32_t i = 0; i < 4u; i++)
+    for (uint32_t i = 0; i < 4u; i++) {
         CHECK(guest_mpeg_import(AV_NID_CREATE, LC_PLAYERS + i * 4u, AV_CREATE, 0, 0, 0) == 0,
-              "psmf-lifecycle: after refused re-creates every player slot is free");
-    for (uint32_t i = 0; i < 4u; i++)
+              "psmf-lifecycle: after refused re-creates a player can be made");
         CHECK(guest_mpeg_import(AV_NID_DELETE, LC_PLAYERS + i * 4u, 0, 0, 0, 0) == 0,
-              "psmf-lifecycle: the four probe players are deleted");
+              "psmf-lifecycle: the probe player is deleted again");
+    }
 
     if (!sr_h264_backend_available()) {
         media_skip("decoder-instance lifecycle needs an H.264 backend\n");
@@ -4396,18 +4487,20 @@ static void test_player_lifecycle_releases_what_it_acquired(void) {
         CHECK(pictures == LC_CYCLES,
               "psmf-lifecycle: every create/play/delete cycle decodes its first picture");
 
-        /* Creating over a live control block starts a fresh player and gives the old
-         * player's decoder back. */
-        pictures = 0;
+        /* A create over the playing player is refused and claims nothing: the player goes on with a kept copy
+         * of its word (test_player_recorded_refusals has the recorded values). */
+        CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 && lc_play_first_picture(AV_PLAYER),
+              "psmf-lifecycle: one more player plays");
+        const uint32_t kept = MEM_R32(AV_PLAYER);
         for (int c = 0; c < LC_CYCLES; c++) {
-            CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0,
-                  "psmf-lifecycle: a live control block is created again");
-            pictures += lc_play_first_picture(AV_PLAYER);
+            CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0x80618005u,
+                  "psmf-lifecycle: a create over it is refused");
+            MEM_W32(AV_PLAYER, kept);
         }
-        CHECK(pictures == LC_CYCLES,
-              "psmf-lifecycle: every re-created player decodes its first picture");
-        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0,
-              "psmf-lifecycle: the re-created player is deleted");
+        CHECK(guest_mpeg_import(AV_NID_GET_VIDEO, AV_PLAYER, AV_VIDEO, 0, 0, 0) == 0 &&
+                  (int64_t)MEM_R32(AV_VIDEO + 8) == av_video_pts(1),
+              "psmf-lifecycle: and it gives its next picture");
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-lifecycle: it is deleted");
 
         /* Nothing is left behind: the backend can still hand out a decoder. */
         int dec = sr_h264_create();
@@ -5147,6 +5240,55 @@ static void test_movie_provenance_psmf_player(void) {
     free(image);
 }
 
+/* Movie captions (contract section 10.28) on the same output: with a file that names this movie by
+ * its header's digest the first picture shows its words, and guest memory holds byte for byte what
+ * it holds without the file. Deleting the player takes the words away. */
+static void test_movie_captions_psmf_player(void) {
+    if (!sr_h264_backend_available()) {
+        media_skip("PSMF movie captions need an H.264 backend\n");
+        return;
+    }
+    uint32_t size = 0;
+    uint8_t *image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
+    if (!image) { CHECK(0, "movie captions stream builds"); return; }
+    const size_t arena_bytes = (size_t)GUEST_VRAM_PREFIX_BYTES + ARENA_BYTES;
+    uint8_t digest[32], *plain = (uint8_t *)malloc(arena_bytes);
+    int same = 0;
+    if (!plain) { CHECK(0, "movie captions: memory for the arena's copy"); free(image); return; }
+    char hex[65], file[256], why[128];
+    sr_vfpu_sha256(image, 2048u, digest);
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    const int length = snprintf(file, sizeof(file), "nakagawa-captions 1\nmovie %s\n0 0 Synthetic words\n", hex);
+    av_latch_mpeglog();
+    s_player_image = image;
+    s_player_image_size = size;
+    for (int pass = 0; pass < 2; pass++) {
+        lc_prepare_guest();
+        CHECK(ace_captions_load(pass ? file : NULL, (size_t)length, why, sizeof(why)) == pass,
+              "movie-captions: the synthetic file loads");
+        vram_fill_sentinel();
+        MEM_W32(AV_VIDEO + 0, 64u);
+        MEM_W32(AV_VIDEO + 4, k_vram_dests[0].base);
+        CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 &&
+                  lc_play_first_picture(AV_PLAYER) && vram_changed_bytes() == 64u * 64u * 4u,
+              "movie-captions: the first picture plays");
+        const char *words = ace_captions_words(1u);
+        CHECK(pass ? words && strcmp(words, "Synthetic words") == 0 : !words,
+              "movie-captions: the first picture shows its words, and only with the file");
+        /* The whole fixture arena, VRAM and RAM, as the first pass left it. */
+        if (pass) same = memcmp(plain, g_mem - GUEST_VRAM_PREFIX_BYTES, arena_bytes) == 0;
+        else memcpy(plain, g_mem - GUEST_VRAM_PREFIX_BYTES, arena_bytes);
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0 && !ace_captions_words(1u),
+              "movie-captions: a deleted player shows nothing");
+    }
+    free(plain);
+    CHECK(same, "movie-captions: guest memory is the same with and without captions");
+    (void)ace_captions_load(NULL, 0u, NULL, 0u);
+    s_player_image = NULL;
+    s_player_image_size = 0;
+    free(image);
+}
+
 /* Movie provenance (#2111) on sceMpegAvcCsc: an 8888 conversion notes the w x h picture at the
  * destination, with the context's handle; four conversions of 16 rows that are the picture, each
  * below the last in the decoded planes and at the destination, make one note; rows put elsewhere,
@@ -5492,6 +5634,7 @@ static void test_player_av_presentation_timing(int layout) {
     s_av_ckpt_n = 0; s_av_eof_seen = 0;
     s_av_seen_summaries = sr_hle_test_psmf_summary_count();
 
+    (void)mpeg_init();
     MEM_W32(AV_CREATE + 0, 0x08700000u);      /* player read buffer (never dereferenced here) */
     MEM_W32(AV_CREATE + 4, 0x00285800u);      /* the size scePsmfPlayerCreate requires */
     MEM_W32(AV_CREATE + 8, 0x30u);            /* priority inside the accepted range */
@@ -7091,6 +7234,52 @@ static int sp_frame(int id, int eos, const SrH264FrameTarget *target, SrH264Fram
 static const SrH264Backend s_sp_backend = {"count-sps", sp_create, sp_destroy, sp_reset, sp_submit,
                                            sp_frame};
 
+/* The platform's backend as one that keeps its newest picture until another unit or the end comes,
+ * as Media Foundation does: picture k comes out with unit k + 1. */
+static int s_sp_late_owed[64];
+static int sp_late_create(void) {
+    const int id = s_sp_platform->create();
+    if (id >= 0 && id < 64) s_sp_late_owed[id] = 0;
+    return id;
+}
+static int sp_late_reset(int id) {
+    if (id >= 0 && id < 64) s_sp_late_owed[id] = 0;
+    return s_sp_platform->reset(id);
+}
+static int sp_late_submit(int id, const SrH264AccessUnit *au) {
+    const int r = s_sp_platform->submit_au(id, au);
+    if (r == 0 && id >= 0 && id < 64) s_sp_late_owed[id]++;
+    return r;
+}
+static int sp_late_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
+    if (id < 0 || id >= 64) return -1;
+    if (!eos && s_sp_late_owed[id] <= 1) return 0;
+    const int r = s_sp_platform->frame(id, eos, target, info);
+    if (r > 0) s_sp_late_owed[id]--;
+    return r;
+}
+static const SrH264Backend s_sp_late_backend = {"one-late", sp_late_create, sp_destroy, sp_late_reset,
+                                                sp_late_submit, sp_late_frame};
+
+/* The platform's backend, giving nothing in its first `idle` calls, no picture for the one numbered
+ * `lost` (-1: none lost), and with `unnamed` no picture's time.  For one decoder at a time. */
+static struct { int idle, lost, unnamed, given; } s_sp_odd;
+static int sp_odd_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
+    if (s_sp_odd.idle > 0) {
+        s_sp_odd.idle--;
+        return 0;
+    }
+    const int r = s_sp_platform->frame(id, eos, target, info);
+    if (r <= 0) return r;
+    if (s_sp_odd.given++ == s_sp_odd.lost) return 0;
+    if (s_sp_odd.unnamed && info) {
+        info->has_pts = 0;
+        info->pts = -1;
+    }
+    return r;
+}
+static const SrH264Backend s_sp_odd_backend = {"odd", sp_create, sp_destroy, sp_reset, sp_submit, sp_odd_frame};
+
 /* Back to the backend that was selected before a test backend: "automatic" is Media Foundation
  * on Windows, so a build with FFmpeg selects it again, as main does, and the name is checked. */
 static void sp_backend_restore(const char *before) {
@@ -8220,6 +8409,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
                  "name after an end");
         s_sp_hold_frames = 0;
         EF_CHECK(ctx->feedUnitsWrittenOff - written_off == (mode == 12) &&
+                     ctx->unitsNoPicture == (mode == 12) &&
                      (ctx->ycbcrCarry != NULL) == (ycbcr && mode != 12),
                  "mpeg-short (%s): the reopen carries the picture the YCbCr decoder holds, or writes "
                  "its unit off by name when the decoder gives none");
@@ -9096,8 +9286,9 @@ static void test_mpeg_atrac_au_decode(void) {
     CHECK(mpeg_flush_all_stream(AT_DESC) == 0u, "mpeg-atrac: the streams are flushed");
     CHECK(mpeg_ringbuffer_put(NULL, AT_RING, packets, packets) == packets &&
               mpeg_get_atrac_au(AT_DESC, sid, AT_AU, AT_ATTR) == 0u &&
+              au_read_pts(AT_AU) == FIX_BASE &&
               mpeg_atrac_decode(AT_DESC, AT_AU, AT_OUT, 1u) == 0u,
-          "mpeg-atrac: after a flush the refed stream decodes again");
+          "mpeg-atrac: after a flush the refed stream decodes again, timed from the movie's start");
 
     /* sceMpegFlushStream (0x500f0429) through the production handler checks its arguments and
      * changes nothing, as PPSSPP's does: a flush in mid-playback keeps the frame the game holds,
@@ -9183,6 +9374,731 @@ static void test_mpeg_atrac_au_decode(void) {
     CHECK(mpeg_delete(AT_DESC) == 0u, "mpeg-atrac: the header-less context is deleted");
     atrac3p_bridge_destroy(ref);
     free(image);
+}
+
+/* ---- a movie played through the sceMpeg imports (#279, #286) -- ---------------------------
+ *
+ * One movie: its context, ring and outputs in a guest block of its own, its packets served by one
+ * guest fill callback that takes the movie's number as its argument.  The context is created and
+ * deleted directly, because sceMpegCreate refuses a call from no guest thread.  mt_step does what a title's
+ * read, video and audio threads do in one round, each call through sr_syscall, and keeps a hash
+ * and the time of each picture and block that reached the guest.  A picture's time is the one the
+ * runtime delivers it with: a host decoder may give it in the call for a later unit. */
+#define NID_MPEG_REGIST       0x42560f23u
+#define NID_MPEG_GET_ATRAC_AU 0xe1ce83a7u
+#define NID_MPEG_ATRAC_DECODE 0x800c44dfu
+#define MT_MOVIES 2
+#define MT_CALLBACK     0x087f0010u
+#define MT_RING_PACKETS 64u
+#define MT_STRIDE       512u
+#define MT_BLOCK(i)     (0x08400000u + (uint32_t)(i) * 0x00100000u)
+enum {
+    MT_DESC = 0x0u, MT_RING = 0x100u, MT_AU = 0x200u, MT_AAU = 0x240u, MT_ATTR = 0x280u,
+    MT_INIT = 0x284u, MT_PTR = 0x288u, MT_OFF = 0x28cu, MT_HDR = 0x1000u, MT_PCM = 0x2000u,
+    MT_DATA = 0x10000u, MT_RING_DATA = 0x30000u, MT_FRAME = 0x60000u,
+};
+static struct { uint8_t *image, *data; uint32_t size, packets, next; } s_mt_source[MT_MOVIES];
+typedef struct {
+    int movie, live;
+    uint32_t at, avc, atrac;
+    int pictures, blocks, refused;   /* refused: audio units handed out that then did not decode */
+    uint64_t picture[AV_PICTURES + 1], block[AV_AUDIO_BLOCKS + 1];
+    int64_t picture_pts[AV_PICTURES + 1], block_pts[AV_AUDIO_BLOCKS + 1];
+    int units, late;                 /* video units handed out; pictures given in a later unit's call */
+    int64_t unit_pts[AV_PICTURES + 1];
+} MtPlay;
+
+static uint64_t mt_hash(uint64_t h, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
+/* The picture at a guest buffer without its alpha bytes, which the two decode paths and the host
+ * player do not write alike. */
+static uint64_t mt_picture_hash(uint32_t at) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t y = 0; y < FIX_H_MBS * 16u; y++)
+        for (uint32_t x = 0; x < FIX_W_MBS * 16u; x++)
+            h = mt_hash(h, (const uint8_t *)SR_HOST(at + (y * MT_STRIDE + x) * 4u), 3u);
+    return h;
+}
+static void mt_fill_callback_body(CpuState *s) {
+    const uint32_t dst = s->r[4], want = s->r[5], movie = s->r[6];
+    uint32_t give = 0u;
+    if (movie < MT_MOVIES && s_mt_source[movie].data) {
+        give = s_mt_source[movie].packets - s_mt_source[movie].next;
+        if (give > want) give = want;
+        memcpy(SR_HOST(dst), s_mt_source[movie].data + (size_t)s_mt_source[movie].next * MPEG_PACKET_SIZE,
+               (size_t)give * MPEG_PACKET_SIZE);
+        s_mt_source[movie].next += give;
+    }
+    s->r[2] = give;
+    SR_AOT_RETURN_CAPTURE(s, s->r[31]);
+}
+/* Movie 0 is the fixture in the given layout.  Movie 1 is always AV_LAYOUT_SPLIT, starts with audio, splits each audio frame over two
+ * packets, and has other colours and longer audio frames, so no unit of one passes for the other's. */
+static int mt_open_sources(int layout) {
+    static int registered;
+    if (!registered) {
+        registered = 1;
+        MEM_W32(MT_CALLBACK, 0u);
+        CHECK(sr_exec_span_register(MT_CALLBACK, MT_CALLBACK + 4u), "movies: the fill callback is guest code");
+        sr_register(MT_CALLBACK, mt_fill_callback_body);
+        sr_hle_test_register_mpeg_movie_handlers();
+    }
+    int ok = 1;
+    for (int i = 0; i < MT_MOVIES; i++) {
+        const uint8_t b3 = s_av_audio_b3;
+        uint32_t size = 0;
+        if (i) {
+            s_av_variant.colour = 1;
+            s_av_variant.audio_lead = 12;
+            s_av_variant.audio_split = 1;
+            s_av_audio_b3 = 0x10u;
+        }
+        s_mt_source[i].image = build_psmf_av(&size, i ? AV_LAYOUT_SPLIT : layout);
+        memset(&s_av_variant, 0, sizeof(s_av_variant));
+        s_av_audio_b3 = b3;
+        s_mt_source[i].next = 0u;
+        s_mt_source[i].size = size;
+        if (!s_mt_source[i].image) return 0;
+        const uint32_t ps = size - 2048u;
+        const uint32_t packets = (ps + 6u + MPEG_PACKET_SIZE - 1u) / MPEG_PACKET_SIZE;
+        const uint32_t pad = packets * MPEG_PACKET_SIZE - ps - 6u;
+        uint8_t *data = (uint8_t *)malloc((size_t)packets * MPEG_PACKET_SIZE);
+        if (!data) return 0;
+        const uint8_t padding[6] = { 0x00, 0x00, 0x01, 0xbe, (uint8_t)(pad >> 8), (uint8_t)pad };
+        memcpy(data, s_mt_source[i].image + 2048u, ps);
+        memcpy(data + ps, padding, sizeof(padding));
+        memset(data + ps + 6u, 0xff, pad);
+        s_mt_source[i].data = data;
+        s_mt_source[i].packets = packets;
+        ok &= pad <= 0xffffu;
+    }
+    return ok;
+}
+static void mt_close_sources(void) {
+    for (int i = 0; i < MT_MOVIES; i++) {
+        free(s_mt_source[i].image);
+        free(s_mt_source[i].data);
+    }
+    memset(s_mt_source, 0, sizeof(s_mt_source));
+}
+
+static int mt_open(MtPlay *m, int movie) {
+    memset(m, 0, sizeof(*m));
+    m->movie = movie;
+    m->at = MT_BLOCK(movie);
+    s_mt_source[movie].next = 0u;
+    memcpy(SR_HOST(m->at + MT_HDR), s_mt_source[movie].image, 2048u);
+    memcpy(SR_HOST(m->at + MT_HDR + 4u), "0015", 4u);
+    be32_at((uint8_t *)SR_HOST(m->at + MT_HDR + 12u), s_mt_source[movie].packets * MPEG_PACKET_SIZE);
+    MEM_W32(m->at + MT_DESC, 0u);
+    MEM_W32(m->at + MT_PTR, m->at + MT_FRAME);
+    m->live = mpeg_ringbuffer_construct(m->at + MT_RING, MT_RING_PACKETS, m->at + MT_RING_DATA,
+                                        MT_RING_PACKETS * MPEG_RING_BYTES_PER_PKT, MT_CALLBACK,
+                                        (uint32_t)movie) == 0u &&
+              mpeg_create(m->at + MT_DESC, m->at + MT_DATA, 0x10000u, m->at + MT_RING, MT_STRIDE, 0u, 0u) == 0u &&
+              guest_mpeg_import(NID_MPEG_QUERY_STREAM_OFFSET, m->at + MT_DESC, m->at + MT_HDR,
+                                m->at + MT_OFF, 0u, 0u) == 0u;
+    if (!m->live) return 0;
+    m->avc = guest_mpeg_import(NID_MPEG_REGIST, m->at + MT_DESC, MPEG_AVC_STREAM, 0u, 0u, 0u);
+    m->atrac = guest_mpeg_import(NID_MPEG_REGIST, m->at + MT_DESC, MPEG_ATRAC_STREAM, 0u, 0u, 0u);
+    return m->live;
+}
+
+static uint32_t mt_import(const MtPlay *m, uint32_t nid, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) {
+    return guest_mpeg_import(nid, m->at + MT_DESC, a1, a2, a3, a4);
+}
+
+static void mt_step(MtPlay *m) {
+    const uint32_t au = m->at + MT_AU, aau = m->at + MT_AAU, attr = m->at + MT_ATTR;
+    uint32_t room = guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, m->at + MT_RING, 0u, 0u, 0u, 0u);
+    if (room && s_mt_source[m->movie].next < s_mt_source[m->movie].packets)   /* keeps units queued */
+        (void)guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, m->at + MT_RING, room, room, 0u, 0u);
+    if (mt_import(m, NID_MPEG_GET_AVC_AU, m->avc, au, attr, 0u) == 0u) {
+        m->unit_pts[m->units < AV_PICTURES ? m->units : AV_PICTURES] = au_read_pts(au);
+        m->units++;
+        MEM_W32(m->at + MT_INIT, 0u);
+        (void)mt_import(m, NID_MPEG_AVC_DECODE, au, MT_STRIDE, m->at + MT_PTR, m->at + MT_INIT);
+        if (MEM_R32(m->at + MT_INIT) == 1u) {
+            const int i = m->pictures < AV_PICTURES ? m->pictures : AV_PICTURES;
+            m->picture[i] = mt_picture_hash(m->at + MT_FRAME);
+            const Mpeg *ctx = mpeg_find(m->at + MT_DESC);
+            m->picture_pts[i] = ctx ? ctx->lastPicturePts : -1;
+            m->late += m->picture_pts[i] != au_read_pts(au);
+            m->pictures++;
+        }
+    }
+    if (mt_import(m, NID_MPEG_GET_ATRAC_AU, m->atrac, aau, attr, 0u) == 0u) {
+        /* The fixture's frames all decode to silence: the frame the context holds says whose it is. */
+        const Mpeg *ctx = mpeg_find(m->at + MT_DESC);
+        const uint64_t frame = ctx && ctx->audioHeld
+            ? mt_hash(0xcbf29ce484222325ull, ctx->audioHeld, ctx->audioHeldBytes) : 0u;
+        if (mt_import(m, NID_MPEG_ATRAC_DECODE, aau, m->at + MT_PCM, m->blocks == 0, 0u) == 0u) {
+            const int i = m->blocks < AV_AUDIO_BLOCKS ? m->blocks : AV_AUDIO_BLOCKS;
+            m->block[i] = mt_hash(frame, (const uint8_t *)SR_HOST(m->at + MT_PCM), MPEG_ATRAC_ES_OUTPUT_SIZE);
+            m->block_pts[i] = au_read_pts(aau);
+            m->blocks++;
+        } else {
+            m->refused++;
+        }
+    }
+}
+
+static int mt_complete(const MtPlay *m) {
+    return m->pictures >= AV_PICTURES && m->blocks >= AV_AUDIO_BLOCKS;
+}
+/* Both movies' pictures and blocks agree, in number, bytes and time, up to those b has. */
+static int mt_same(const MtPlay *a, const MtPlay *b) {
+    return b->pictures <= a->pictures && b->blocks <= a->blocks && b->pictures <= AV_PICTURES &&
+           b->blocks <= AV_AUDIO_BLOCKS &&
+           memcmp(a->picture, b->picture, sizeof(a->picture[0]) * (size_t)b->pictures) == 0 &&
+           memcmp(a->picture_pts, b->picture_pts, sizeof(a->picture_pts[0]) * (size_t)b->pictures) == 0 &&
+           memcmp(a->block, b->block, sizeof(a->block[0]) * (size_t)b->blocks) == 0 &&
+           memcmp(a->block_pts, b->block_pts, sizeof(a->block_pts[0]) * (size_t)b->blocks) == 0;
+}
+
+/* A finished movie says so to the guest, and each unit it had is accounted for. */
+static void mt_check_end(MtPlay *m, const char *what) {
+    char msg[160];
+    for (int i = 0; i < 4; i++) mt_step(m);
+    const Mpeg *ctx = mpeg_find(m->at + MT_DESC);
+    snprintf(msg, sizeof(msg), "%s: every picture and block comes out once, then neither getter has data", what);
+    CHECK(m->pictures == AV_PICTURES && m->blocks == AV_AUDIO_BLOCKS && !m->refused && ctx && ctx->videoEnd &&
+              mt_import(m, NID_MPEG_GET_AVC_AU, m->avc, m->at + MT_AU, m->at + MT_ATTR, 0u) == SCE_MPEG_ERROR_NO_DATA &&
+              mt_import(m, NID_MPEG_GET_ATRAC_AU, m->atrac, m->at + MT_AAU, m->at + MT_ATTR, 0u) == SCE_MPEG_ERROR_NO_DATA,
+          msg);
+    snprintf(msg, sizeof(msg), "%s: the units add up to the pictures and blocks delivered", what);
+    CHECK(ctx && ctx->h264Units == AV_PICTURES && ctx->unitsNoPicture == 0 &&
+              ctx->picDelivered == AV_PICTURES && mpeg_pictures_add_up(ctx) &&
+              ctx->audioAusOut == AV_AUDIO_BLOCKS && ctx->audioDecoded == AV_AUDIO_BLOCKS &&
+              mpeg_audio_adds_up(ctx),
+          msg);
+}
+
+/* Two movies at once: each context hands out exactly the pictures, blocks and times it hands out
+ * when it plays alone, writes only its own buffers, and ends on its own; deleting one in mid-movie
+ * leaves the other as it was.  late: the decoder gives each picture a unit late, as Media Foundation
+ * does.  layout is movie 0's: in AV_LAYOUT_REORDER a picture comes out in another unit's call. */
+static void test_mpeg_two_movies_at_once(int late, int layout) {
+    static MtPlay alone[MT_MOVIES], both[MT_MOVIES];
+    const int guard_rounds = 4 * (AV_PICTURES + AV_AUDIO_BLOCKS);
+    if (!sr_h264_backend_available()) {
+        media_skip("two movies at once need a real H.264 backend\n");
+        return;
+    }
+    mpeg_finish();
+    const char *before = sr_h264_selected_backend();
+    if (late) CHECK(sr_h264_select_backend_object(&s_sp_late_backend), "two-movies: the late decoder is selected");
+    if (!mt_open_sources(layout)) {
+        CHECK(0, "two-movies: both containers build");
+        goto done;
+    }
+    for (int i = 0; i < MT_MOVIES; i++) {
+        if (!mt_open(&alone[i], i)) {
+            CHECK(0, "two-movies: a movie opens alone");
+            goto done;
+        }
+        for (int round = 0; round < guard_rounds && !mt_complete(&alone[i]); round++) mt_step(&alone[i]);
+        mt_check_end(&alone[i], i ? "two-movies: movie 1 alone" : "two-movies: movie 0 alone");
+        int timed = 1;
+        for (int k = 0; k < AV_PICTURES; k++)
+            timed &= alone[i].picture_pts[k] == FIX_BASE + av_video_pts(k) &&
+                     alone[i].unit_pts[k] == FIX_BASE + av_video_pts(!i && layout == AV_LAYOUT_REORDER
+                                                                         ? reorder_display_index(k, AV_PICTURES) : k);
+        for (int k = 0; k < AV_AUDIO_BLOCKS; k++) timed &= alone[i].block_pts[k] == FIX_BASE + (int64_t)k * audioTimestampStep;
+        CHECK(timed, "two-movies: pictures and blocks are timed from the movie's start, those whose "
+                     "packet carries no timestamp included");
+        /* The ring keeps units queued ahead, so only the movie's end shows the late decoder. */
+        CHECK(!late || alone[i].late > 0, "two-movies: the late decoder gives a picture in a later unit's call");
+        CHECK(mpeg_delete(alone[i].at + MT_DESC) == 0u, "two-movies: the movie closes");
+    }
+    int distinct = 1;
+    for (int k = 0; k < AV_AUDIO_BLOCKS; k++) distinct &= alone[0].block[k] != alone[1].block[k];
+    CHECK(distinct && alone[0].picture[0] != alone[1].picture[0], "two-movies: the movies differ");
+
+    for (int cancel = 0; cancel < 2; cancel++) {
+        if (!mt_open(&both[0], 0) || !mt_open(&both[1], 1)) {
+            CHECK(0, "two-movies: both open at once");
+            break;
+        }
+        int apart = 1;
+        for (int round = 0; round < guard_rounds && !(mt_complete(&both[1]) && (cancel || mt_complete(&both[0])));
+             round++) {
+            for (int i = 0; i < MT_MOVIES; i++) {
+                if (!both[i].live) continue;
+                const uint32_t other = MT_BLOCK(1 - i);
+                memset(SR_HOST(other + MT_FRAME), 0x5a, FIX_H_MBS * 16u * MT_STRIDE * 4u);
+                memset(SR_HOST(other + MT_PCM), 0x5a, MPEG_ATRAC_ES_OUTPUT_SIZE);
+                mt_step(&both[i]);
+                apart &= guest_bytes_are(other + MT_FRAME, FIX_H_MBS * 16u * MT_STRIDE * 4u, 0x5au) &&
+                         guest_bytes_are(other + MT_PCM, MPEG_ATRAC_ES_OUTPUT_SIZE, 0x5au);
+            }
+            if (cancel && both[0].live && both[0].pictures >= AV_PICTURES / 3) {
+                CHECK(mpeg_delete(both[0].at + MT_DESC) == 0u &&
+                          mt_import(&both[0], NID_MPEG_GET_AVC_AU, both[0].avc, both[0].at + MT_AU,
+                                    both[0].at + MT_ATTR, 0u) == (uint32_t)-1 &&
+                          guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, both[0].at + MT_RING, 0u, 0u, 0u, 0u) ==
+                              SCE_MPEG_ERROR_NOT_YET_INIT,
+                      "two-movies: a movie deleted in mid-play answers no more");
+                both[0].live = 0;
+            }
+        }
+        CHECK(apart, "two-movies: a step of one movie writes nothing to the other's picture or block");
+        CHECK(mt_same(&alone[0], &both[0]) && mt_same(&alone[1], &both[1]),
+              cancel ? "two-movies: with one deleted in mid-movie, each hands out what it does alone"
+                     : "two-movies: played at once, each hands out what it does alone");
+        if (!cancel) mt_check_end(&both[0], "two-movies: movie 0 beside movie 1");
+        mt_check_end(&both[1], cancel ? "two-movies: movie 1 after movie 0's delete"
+                                      : "two-movies: movie 1 beside movie 0");
+        mpeg_finish();
+    }
+done:
+    mpeg_finish();
+    mt_close_sources();
+    if (late) sp_backend_restore(before);
+}
+
+#ifdef SR_MPEG_HOST_DECODER   /* the guard of mpeg_unit_time_take */
+/* A movie that starts over without a flush: the last picture's named time takes none of the new
+ * round's times, which are earlier but were taken after it. */
+static void test_mpeg_named_time_keeps_later_units(void) {
+    static Mpeg ctx;
+    SrH264FrameInfo info;
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&info, 0, sizeof(info));
+    const int64_t times[4] = { 88, 89, 0, 1 };
+    for (int i = 0; i < 4; i++) {
+        ctx.h264Units++;
+        mpeg_unit_time_push(&ctx, times[i]);
+    }
+    info.has_pts = 1;
+    info.pts = 89;
+    CHECK(mpeg_unit_time_take(&ctx, &info) == 89 && ctx.unitPtsCount == 2 && ctx.unitPts[0] == 0 &&
+              ctx.unitPts[1] == 1, "picture-times: a named time drops only the times taken before it");
+}
+#endif
+
+/* A picture's time when the decoder is not one picture to one unit (#279).  lost: no picture comes
+ * for one unit just before a timed one, and every picture after it has its own time, the untimed
+ * ones included.  Otherwise the decoder runs two calls behind a movie with B-frames and names no
+ * picture's time, so each time is the earliest one owed. */
+static void test_mpeg_picture_times(int lost) {
+    static MtPlay m;
+    const int missing = lost ? 3 * AV_VIDEO_ANCHOR - 1 : AV_PICTURES;
+    if (!sr_h264_backend_available()) {
+        media_skip("picture times need a real H.264 backend\n");
+        return;
+    }
+    mpeg_finish();
+    const char *before = sr_h264_selected_backend();
+    s_sp_odd.idle = lost ? 0 : 2;
+    s_sp_odd.lost = lost ? missing : -1;
+    s_sp_odd.unnamed = !lost;
+    s_sp_odd.given = 0;
+    CHECK(sr_h264_select_backend_object(&s_sp_odd_backend), "picture-times: the odd decoder is selected");
+    if (!mt_open_sources(lost ? AV_LAYOUT_SPLIT : AV_LAYOUT_REORDER) || !mt_open(&m, 0)) {
+        CHECK(0, "picture-times: the movie opens");
+    } else {
+        const int want = AV_PICTURES - (lost ? 1 : 0);
+        for (int round = 0; round < 2 * AV_PICTURES && m.pictures < want; round++) mt_step(&m);
+        CHECK(m.pictures == want, "picture-times: every picture the decoder gives comes out");
+        int wrong = -1;
+        for (int i = m.pictures - 1; i >= 0; i--)
+            if (m.picture_pts[i] != FIX_BASE + av_video_pts(i < missing ? i : i + 1)) wrong = i;
+        CHECK(wrong < 0, lost ? "picture-times: a unit without a picture does not shift the later pictures' times"
+                              : "picture-times: a late decoder that names no time gives the earliest one owed");
+        if (wrong >= 0)
+            fprintf(stderr, "picture-times: lost %d: picture %d has %lld\n", lost, wrong,
+                    (long long)(m.picture_pts[wrong] - FIX_BASE));
+    }
+    mpeg_finish();
+    mt_close_sources();
+    sp_backend_restore(before);
+}
+
+/* Movie 0's packets from the start of the PES that begins picture k: 0 when it is not found. */
+static int mt_seek_source(int k) {
+    uint8_t *d = s_mt_source[0].data;
+    const uint32_t end = s_mt_source[0].packets * MPEG_PACKET_SIZE;
+    uint32_t at = 0;
+    for (int video = 0; at + 14u <= end;) {
+        if (d[at] || d[at + 1u] || d[at + 2u] != 1u) return 0;
+        if (d[at + 3u] == 0xe0u && video++ == 2 * k) {   /* add_video_pes: two to a picture */
+            memmove(d, d + at, end - at);
+            s_mt_source[0].packets = (end - at) / MPEG_PACKET_SIZE;
+            s_mt_source[0].next = 0u;
+            return 1;
+        }
+        at += d[at + 3u] == 0xbau ? 14u : 6u + ((uint32_t)d[at + 4u] << 8 | d[at + 5u]);
+    }
+    return 0;
+}
+
+/* #279: sceMpegFlushAllStream in mid-movie, then a refill from picture k (0: the start).  The audio
+ * is timed from that picture, whichever getter is called first; when its packet carries no time,
+ * from the first unit on that has one.  The tally of the position that ends is complete in its line
+ * and starts over after it.  A second flush goes further into the movie in the same way.  header: the
+ * title asks sceMpegQueryStreamOffset for the same header again, FLUSH_HEADER_AFTER the flush or
+ * FLUSH_HEADER_BEFORE it. */
+enum { FLUSH_HEADER_NONE = 0, FLUSH_HEADER_AFTER = 1, FLUSH_HEADER_BEFORE = 2 };
+#define FLUSH_SECOND_STEP (2 * AV_VIDEO_ANCHOR)
+static int mt_query_header(const MtPlay *m) {
+    return mt_import(m, NID_MPEG_QUERY_STREAM_OFFSET, m->at + MT_HDR, m->at + MT_OFF, 0u, 0u) == 0u;
+}
+const char *sr_mpeg_test_last_picture_line(void);
+static void test_mpeg_flush_to_another_position(int k, int audio_first, int header) {
+    const int own_time = k % AV_VIDEO_ANCHOR == 0;
+    static MtPlay m;
+    if (!sr_h264_backend_available()) {
+        media_skip("a flush to another position needs a real H.264 backend\n");
+        return;
+    }
+    mpeg_finish();
+    if (!mt_open_sources(AV_LAYOUT_SPLIT) || !mt_open(&m, 0)) {
+        CHECK(0, "flush-position: the movie opens");
+        mpeg_finish();
+        mt_close_sources();
+        return;
+    }
+    for (int round = 0; round < AV_PICTURES / 2; round++) mt_step(&m);
+    Mpeg *ctx = mpeg_find(m.at + MT_DESC);
+    CHECK(ctx && m.pictures > 0 && m.blocks > 0 && ctx->videoPts > 0 && ctx->audioPts > 0,
+          "flush-position: both streams have played");
+    if (ctx) {
+        const uint32_t queued = mpeg_audio_queued(ctx);
+        char want[48];
+        ctx->unitsNoPicture = 1;   /* as after a unit the decoder gave no picture for */
+        snprintf(want, sizeof(want), " audio_flushed=0 audio_queued=%u\n", (unsigned)queued);
+        if (header == FLUSH_HEADER_BEFORE) CHECK(mt_query_header(&m), "flush-position: the header is read again");
+        sr_hle_test_psmf_av_enable(1);
+        CHECK(queued > 0u && mpeg_flush_all_stream(m.at + MT_DESC) == 0u &&
+                  strstr(sr_mpeg_test_last_picture_line(), "reason=flush ") != NULL &&
+                  strstr(sr_mpeg_test_last_picture_line(), " no_picture=1 ") != NULL &&
+                  strstr(sr_mpeg_test_last_picture_line(), want) != NULL,
+              "flush-position: the line of the position that ends counts the units still queued");
+        sr_hle_test_psmf_av_enable(-1);
+        CHECK(ctx->unitsNoPicture == 0 && ctx->audioFlushed == 0u && ctx->audioAusOut == 0u &&
+                  ctx->videoPts == 0 && ctx->audioPts == 0,
+              "flush-position: the tally and both clocks start over");
+        for (int seek = 0; seek < 2; seek++) {
+            const int at = k + (seek ? FLUSH_SECOND_STEP : 0);
+            if (seek) {
+                if (header == FLUSH_HEADER_BEFORE) CHECK(mt_query_header(&m), "flush-position: the header is read again");
+                CHECK(mpeg_flush_all_stream(m.at + MT_DESC) == 0u, "flush-position: a second flush");
+            }
+            if (header == FLUSH_HEADER_AFTER) CHECK(mt_query_header(&m), "flush-position: the header is read again");
+            CHECK(mt_seek_source(seek ? FLUSH_SECOND_STEP : k), "flush-position: the source goes to the picture");
+            m.pictures = m.blocks = m.refused = m.units = m.late = 0;
+            if (audio_first) {
+                const uint32_t room = guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, m.at + MT_RING, 0u, 0u, 0u, 0u);
+                (void)guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, m.at + MT_RING, room, room, 0u, 0u);
+                CHECK(mt_import(&m, NID_MPEG_GET_ATRAC_AU, m.atrac, m.at + MT_AAU, m.at + MT_ATTR, 0u) == 0u &&
+                          au_read_pts(m.at + MT_AAU) == FIX_BASE + (own_time ? av_video_pts(at) : 0),
+                      "flush-position: an audio unit taken before any video unit has the time of the queued one");
+            }
+            for (int round = 0; round < AV_PICTURES / 3; round++) mt_step(&m);
+            /* Only the movie's first unit carries the parameter sets, so past it the units' times are
+             * checked and no picture is expected. */
+            int timed = own_time ? m.unit_pts[0] == FIX_BASE + av_video_pts(at) : 1, blocks = 0;
+            for (int i = own_time ? 0 : AV_VIDEO_ANCHOR; i < m.blocks; i++, blocks++)
+                timed &= m.block_pts[i] == FIX_BASE + av_video_pts(at) + (int64_t)i * audioTimestampStep;
+            for (int i = own_time ? 0 : AV_VIDEO_ANCHOR; i < m.units; i++)
+                timed &= m.unit_pts[i] == FIX_BASE + av_video_pts(at + i);
+            CHECK(m.units > AV_VIDEO_ANCHOR && blocks > AV_VIDEO_ANCHOR && !m.refused,
+                  "flush-position: the movie plays on from the new position");
+            CHECK(timed, "flush-position: video units and blocks are timed from the new position's first picture");
+            if (!timed)
+                fprintf(stderr, "flush-position: picture %d, audio_first %d, header %d: video %lld, audio %lld\n",
+                        at, audio_first, header, (long long)(m.unit_pts[0] - FIX_BASE), (long long)(m.block_pts[0] - FIX_BASE));
+        }
+        if (header == FLUSH_HEADER_AFTER) {
+            CHECK(mpeg_flush_all_stream(m.at + MT_DESC) == 0u && ctx->audioFollowsVideo && ctx->videoStartPts,
+                  "flush-position: a flush waits for the new position's video time");
+            be48_at((uint8_t *)SR_HOST(m.at + MT_HDR + PSMF_LAST_TIMESTAMP_OFFSET), FIX_BASE + av_video_pts(1));
+            CHECK(mt_query_header(&m) && !ctx->audioFollowsVideo && !ctx->videoStartPts,
+                  "flush-position: another movie's header starts that movie's audio at its own start");
+        }
+        ctx->ycbcrCarry = (uint8_t *)malloc(16u);   /* sceMpegFinish frees it: the leak check sees it */
+    }
+    mpeg_finish();
+    mt_close_sources();
+}
+
+/* ---- the title's own PSMF player over the host's media boundary (#286) ---------------------
+ *
+ * A synthetic player module takes over the scePsmfPlayer imports once it is started.  Its bodies
+ * are project-authored and model only the shape of such a player: it reads the movie through a
+ * ring fill callback, never tells sceMpeg the stream size, decodes through YCbCr buffers one unit
+ * behind, and reaches the host only through sceMpeg.  The same title loop then runs against the
+ * host player and the module's, and has to get the same pictures, blocks and times. */
+int load_prx_image(const char *host_path, uint32_t base, const char *name);   /* -1: not linked here */
+void mark_module_started(uint32_t entry);
+void unload_prx_image(uint32_t base);
+extern unsigned long s_psmf_calls, s_psmf_getvideo, s_psmf_getaudio;
+
+#define GP_BASE       0x08900000u
+#define GP_OTHER_BASE 0x08910000u   /* another module, started, that exports nothing */
+#define GP_IMAGE_SIZE 0x140u
+#define GP_YCBCR      0x08200000u   /* below the runtime's stacks in kernel RAM */
+#define GP_DISPLAY    0x082a0000u
+#define GP_RANGE      0x082f0000u
+#define GP_CODEC_PTR  0x082f0010u
+static char s_gp_path[1024];
+static struct { MtPlay m; int64_t held_pts; int live, stopped; } s_gp;
+
+static void gp_put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void gp_put32(uint8_t *p, uint32_t v) { gp_put16(p, v); gp_put16(p + 2, v >> 16); }
+
+/* One loaded segment of `jr ra` stubs and the module info; no export table (the two readers of a
+ * fixed-address module's table disagree on its base, see write_lifecycle_prx in
+ * hle_thread_selftest.c), so the exports go into the same registry by hand. */
+static int gp_write_module(void) {
+    enum { SEG = 0x80, INFO = 0x180, NAMES = 0x1c0, SECTIONS = 0x200, SIZE = 0x280 };
+    static const char names[] = "\0.rodata.sceModuleInfo\0.shstrtab";
+    static const uint8_t ident[7] = { 0x7f, 'E', 'L', 'F', 1, 1, 1 };
+    uint8_t f[SIZE];
+    memset(f, 0, sizeof(f));
+    memcpy(f, ident, sizeof(ident));
+    gp_put16(f + 16, 0xffa0u); gp_put16(f + 18, 8u); gp_put32(f + 20, 1u);
+    gp_put32(f + 28, 0x34u); gp_put32(f + 32, SECTIONS);
+    gp_put16(f + 40, 52u); gp_put16(f + 42, 32u); gp_put16(f + 44, 1u);
+    gp_put16(f + 46, 40u); gp_put16(f + 48, 3u); gp_put16(f + 50, 2u);
+    uint8_t *ph = f + 0x34;
+    gp_put32(ph, 1u); gp_put32(ph + 4, SEG); gp_put32(ph + 12, INFO);
+    gp_put32(ph + 16, GP_IMAGE_SIZE); gp_put32(ph + 20, GP_IMAGE_SIZE); gp_put32(ph + 24, 5u); gp_put32(ph + 28, 4u);
+    for (uint32_t at = 0; at < 0x100u; at += 8u) gp_put32(f + SEG + at, 0x03e00008u);
+    memcpy(f + INFO + 4, "guest_player", 13u);
+    memcpy(f + NAMES, names, sizeof(names));
+    uint8_t *sh = f + SECTIONS;
+    gp_put32(sh, 1u); gp_put32(sh + 4, 3u); gp_put32(sh + 8, 0x40u); gp_put32(sh + 12, INFO - SEG);
+    gp_put32(sh + 16, INFO); gp_put32(sh + 20, 52u);
+    gp_put32(sh + 40, 23u); gp_put32(sh + 44, 3u); gp_put32(sh + 56, NAMES);
+    gp_put32(sh + 60, (uint32_t)sizeof(names)); gp_put32(sh + 72, 1u);
+    FILE *out = fopen(s_gp_path, "wb");
+    if (!out) return 0;
+    const int ok = fwrite(f, 1, sizeof(f), out) == sizeof(f);
+    return fclose(out) == 0 && ok;
+}
+
+static void gp_create(CpuState *s) {
+    MEM_W32(s->r[4], s->r[4]);
+    s_gp.live = 1;
+    s->r[2] = 0u;
+}
+/* The module reads the file itself: no header reaches sceMpeg. */
+static void gp_set_psmf(CpuState *s) {
+    MtPlay *m = &s_gp.m;
+    memset(m, 0, sizeof(*m));
+    m->at = MT_BLOCK(0);
+    s_mt_source[0].next = 0u;
+    s_gp.held_pts = -1;
+    s_gp.stopped = 0;
+    MEM_W32(m->at + MT_DESC, 0u);
+    const int ok = mpeg_ringbuffer_construct(m->at + MT_RING, MT_RING_PACKETS, m->at + MT_RING_DATA,
+                                             MT_RING_PACKETS * MPEG_RING_BYTES_PER_PKT, MT_CALLBACK, 0u) == 0u &&
+                   mpeg_create(m->at + MT_DESC, m->at + MT_DATA, 0x10000u, m->at + MT_RING, MT_STRIDE, 0u, 0u) == 0u;
+    s->r[2] = ok ? 0u : AV_ERR_STATUS;
+}
+static void gp_start(CpuState *s) {
+    MtPlay *m = &s_gp.m;
+    m->avc = mt_import(m, NID_MPEG_REGIST, MPEG_AVC_STREAM, 0u, 0u, 0u);
+    m->atrac = mt_import(m, NID_MPEG_REGIST, MPEG_ATRAC_STREAM, 0u, 0u, 0u);
+    MEM_W32(GP_CODEC_PTR, GP_YCBCR);
+    set_range(GP_RANGE, 0, 0, (int32_t)(FIX_W_MBS * 16u), (int32_t)(FIX_H_MBS * 16u));
+    s->r[2] = mt_import(m, NID_INIT_YCBCR, 1u, 480u, 272u, GP_YCBCR);
+}
+static void gp_update(CpuState *s) {
+    MtPlay *m = &s_gp.m;
+    const uint32_t room = guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, m->at + MT_RING, 0u, 0u, 0u, 0u);
+    if (room && s_mt_source[0].next < s_mt_source[0].packets)
+        (void)guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, m->at + MT_RING, room, room, 0u, 0u);
+    s->r[2] = 0u;
+}
+/* GetVideoData: the decoder hands over the picture of the unit before, and its stop the last one. */
+static void gp_get_video(CpuState *s) {
+    MtPlay *m = &s_gp.m;
+    const uint32_t video = s->r[5], au = m->at + MT_AU, init = m->at + MT_INIT;
+    const int64_t pts = s_gp.held_pts;
+    s->r[2] = AV_ERR_NO_DATA;
+    MEM_W32(init, 0u);
+    if (mt_import(m, NID_MPEG_GET_AVC_AU, m->avc, au, m->at + MT_ATTR, 0u) == 0u) {
+        if (mt_import(m, NID_DECODE_YCBCR, au, GP_CODEC_PTR, init, 0u) != 0u) return;
+        s_gp.held_pts = au_read_pts(au);
+    } else if (!s_gp.stopped && s_mt_source[0].next == s_mt_source[0].packets &&
+               guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, m->at + MT_RING, 0u, 0u, 0u, 0u) == MT_RING_PACKETS) {
+        s_gp.stopped = 1;
+        if (mt_import(m, NID_STOP_YCBCR, GP_CODEC_PTR, init, 0u, 0u) != 0u) return;
+    }
+    if (MEM_R32(init) != 1u ||
+        mt_import(m, NID_CSC, GP_YCBCR, GP_RANGE, MEM_R32(video), MEM_R32(video + 4u)) != 0u) return;
+    MEM_W32(video + 8u, (uint32_t)(pts - FIX_BASE));
+    s->r[2] = 0u;
+}
+static void gp_get_audio(CpuState *s) {
+    MtPlay *m = &s_gp.m;
+    const uint32_t pcm = s->r[5];
+    const int ok = mt_import(m, NID_MPEG_GET_ATRAC_AU, m->atrac, m->at + MT_AAU, m->at + MT_ATTR, 0u) == 0u &&
+                   mt_import(m, NID_MPEG_ATRAC_DECODE, m->at + MT_AAU, pcm, 0u, 0u) == 0u;
+    s->r[2] = ok ? 0u : AV_ERR_NO_DATA;
+}
+static void gp_delete(CpuState *s) {
+    s_gp.live = 0;
+    MEM_W32(s->r[4], 0u);
+    s->r[2] = mpeg_delete(s_gp.m.at + MT_DESC);
+}
+static const struct { uint32_t nid; RecompFn fn; } k_gp_exports[] = {
+    { AV_NID_CREATE, gp_create },       { AV_NID_SET_PSMF, gp_set_psmf },   { AV_NID_START, gp_start },
+    { AV_NID_UPDATE, gp_update },       { AV_NID_GET_VIDEO, gp_get_video }, { AV_NID_GET_AUDIO, gp_get_audio },
+    { AV_NID_DELETE, gp_delete },
+};
+#define GP_EXPORTS (sizeof(k_gp_exports) / sizeof(k_gp_exports[0]))
+
+/* What a title does with a player, whoever serves it. */
+static int gp_title_plays(MtPlay *seen) {
+    memset(seen, 0, sizeof(*seen));
+    lc_prepare_guest();
+    MEM_W32(AV_VIDEO, MT_STRIDE);
+    MEM_W32(AV_VIDEO + 4u, GP_DISPLAY);
+    if (guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) != 0u ||
+        guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, AV_PATH, 0, 0, 0) != 0u ||
+        guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) != 0u) return 0;
+    for (int guard = 0; guard < 8 * (AV_PICTURES + AV_AUDIO_BLOCKS); guard++) {
+        (void)guest_mpeg_import(AV_NID_UPDATE, AV_PLAYER, 0, 0, 0, 0);
+        if (guest_mpeg_import(AV_NID_GET_VIDEO, AV_PLAYER, AV_VIDEO, 0, 0, 0) == 0u) {
+            const int i = seen->pictures < AV_PICTURES ? seen->pictures : AV_PICTURES;
+            seen->picture[i] = mt_picture_hash(GP_DISPLAY);
+            seen->picture_pts[i] = MEM_R32(AV_VIDEO + 8u);
+            seen->pictures++;
+        }
+        if (guest_mpeg_import(AV_NID_GET_AUDIO, AV_PLAYER, AV_AUDIO, 0, 0, 0) == 0u) {
+            const int i = seen->blocks < AV_AUDIO_BLOCKS ? seen->blocks : AV_AUDIO_BLOCKS;
+            seen->block[i] = mt_hash(0u, (const uint8_t *)SR_HOST(AV_AUDIO), MPEG_ATRAC_ES_OUTPUT_SIZE);
+            seen->blocks++;
+        }
+    }
+    return 1;
+}
+
+static void test_guest_player_module_over_sce_mpeg(void) {
+    static MtPlay host, guest;
+    if (!sr_h264_backend_available()) {
+        media_skip("the guest player module needs a real H.264 backend\n");
+        return;
+    }
+    mpeg_finish();
+    if (!mt_open_sources(AV_LAYOUT_SPLIT) || !gp_write_module()) {
+        CHECK(0, "guest-player: the movie and the module are written");
+        mt_close_sources();
+        return;
+    }
+    s_player_image = s_mt_source[0].image;
+    s_player_image_size = s_mt_source[0].size;
+    CHECK(gp_title_plays(&host) && host.pictures == AV_PICTURES && host.blocks == AV_AUDIO_BLOCKS &&
+              guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u,
+          "guest-player: with no module the host player delivers the whole movie");
+    sr_loaded_end_set(0x08800000u);   /* the main program's end: the loader reserves above it */
+    const int other = load_prx_image(s_gp_path, GP_OTHER_BASE, "other-module");
+    if (other < 0)
+        fprintf(stderr, "guest-player: NOT RUN: the guest player module half; this build links no module loader\n");
+    else
+        mark_module_started(GP_OTHER_BASE);
+    for (int cycle = 0; cycle < 2; cycle++) {
+        if (other < 0) break;   /* the focused media build */
+        const int loaded = other == 1 ? load_prx_image(s_gp_path, GP_BASE, "guest-player") : 0;
+        CHECK(loaded == 1, "guest-player: the module image loads");
+        if (loaded != 1) break;
+        for (uint32_t i = 0; i < GP_EXPORTS; i++) {
+            if (!cycle) {
+                CHECK(sr_exec_span_register(GP_BASE + 8u * i, GP_BASE + 8u * i + 8u),
+                      "guest-player: the export is guest code");
+                sr_register(GP_BASE + 8u * i, k_gp_exports[i].fn);
+            }
+            CHECK(sr_hle_register_late_import(k_gp_exports[i].nid, GP_BASE + 8u * i),
+                  "guest-player: the export is published");
+        }
+        const unsigned long idle = s_psmf_calls;
+        CHECK(gp_title_plays(&guest) && !s_gp.live && s_psmf_calls > idle && mt_same(&host, &guest) &&
+                  guest.pictures == AV_PICTURES && guest.blocks == AV_AUDIO_BLOCKS &&
+                  guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u,
+              "guest-player: a module that is loaded and not started leaves the host player in charge");
+        mark_module_started(GP_BASE);
+        const unsigned long calls = s_psmf_calls, videos = s_psmf_getvideo, audios = s_psmf_getaudio;
+        CHECK(gp_title_plays(&guest) && s_gp.live && s_psmf_calls == calls && s_psmf_getvideo == videos &&
+                  s_psmf_getaudio == audios,
+              "guest-player: the started module serves the title and the host player is never entered");
+        CHECK(guest.pictures == AV_PICTURES && guest.blocks == AV_AUDIO_BLOCKS && mt_same(&host, &guest),
+              "guest-player: the module delivers the pictures, times and blocks the host player does");
+        const Mpeg *ctx = mpeg_find(s_gp.m.at + MT_DESC);
+        CHECK(ctx && ctx->totalPackets == 0u && ctx->h264Units == AV_PICTURES &&
+                  ctx->picDelivered == AV_PICTURES && ctx->unitsNoPicture == 0 && mpeg_pictures_add_up(ctx) &&
+                  ctx->audioDecoded == AV_AUDIO_BLOCKS && mpeg_audio_adds_up(ctx),
+              "guest-player: every unit sceMpeg took from it was delivered");
+        int contexts = 0;
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u && !s_gp.live,
+              "guest-player: the module's own Delete runs");
+        for (int i = 0; i < 8; i++) contexts += s_mpeg[i].used;
+        unload_prx_image(GP_BASE);
+        int back = 1;
+        for (uint32_t i = 0; i < GP_EXPORTS; i++)
+            back &= sr_hle_resolve_late_import(k_gp_exports[i].nid) == SR_HLE_LATE_BUILTIN;
+        CHECK(!contexts && back, "guest-player: after Delete and unload no sceMpeg context and no export is left");
+        CHECK(gp_title_plays(&guest) && !s_gp.live && s_psmf_calls > calls && mt_same(&host, &guest) &&
+                  guest.pictures == AV_PICTURES && guest.blocks == AV_AUDIO_BLOCKS &&
+                  guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u,
+              "guest-player: with the module gone the host player serves the title again");
+    }
+    if (other == 1) unload_prx_image(GP_OTHER_BASE);
+    remove(s_gp_path);
+    s_player_image = NULL;
+    s_player_image_size = 0;
+    mpeg_finish();
+    mt_close_sources();
+}
+
+/* #279: an ATRAC unit that is refused before it reaches the decoder, or thrown away undecoded, is
+ * counted; and sceMpegFinish reports the contexts it tears down, as sceMpegDelete does. */
+unsigned sr_mpeg_test_picture_lines(void);
+static void test_mpeg_audio_units_add_up(void) {
+    static MtPlay m;
+    mpeg_finish();
+    if (!mt_open_sources(AV_LAYOUT_SPLIT) || !mt_open(&m, 1)) {
+        CHECK(0, "audio-units: the movie opens");
+        mt_close_sources();
+        return;
+    }
+    for (int round = 0; round < 8; round++) mt_step(&m);
+    Mpeg *ctx = mpeg_find(m.at + MT_DESC);
+    CHECK(ctx && ctx->audioDecoded == (uint64_t)m.blocks && m.blocks > 0 && mpeg_audio_adds_up(ctx),
+          "audio-units: in mid-movie the blocks decoded and the units queued add up");
+    CHECK(ctx && mt_import(&m, NID_MPEG_GET_ATRAC_AU, m.atrac, m.at + MT_AAU, m.at + MT_ATTR, 0u) == 0u &&
+              ctx->audioHeld,
+          "audio-units: a unit is held");
+    if (ctx && ctx->audioHeld) {
+        ctx->audioHeld[2] = 0x20u;   /* names no mono or stereo layout */
+        CHECK(mt_import(&m, NID_MPEG_ATRAC_DECODE, m.at + MT_AAU, m.at + MT_PCM, 0u, 0u) ==
+                      SCE_MPEG_ERROR_INVALID_VALUE &&
+                  ctx->audioRejected == 1u && mpeg_audio_adds_up(ctx),
+              "audio-units: a unit refused for its header is counted as rejected");
+        CHECK(mt_import(&m, NID_MPEG_GET_ATRAC_AU, m.atrac, m.at + MT_AAU, m.at + MT_ATTR, 0u) == 0u,
+              "audio-units: another unit is held, with more queued behind it");
+        const uint32_t queued = mpeg_audio_queued(ctx);
+        CHECK(queued > 1u && mpeg_unregist_stream(m.at + MT_DESC, m.atrac) == 0u &&
+                  ctx->audioFlushed == queued && mpeg_audio_queued(ctx) == 0u && mpeg_audio_adds_up(ctx),
+              "audio-units: units thrown away with their stream are counted as flushed");
+        char line[512], want[96];
+        int n = mpeg_pictures_line(ctx, "test", line, sizeof(line));
+        snprintf(want, sizeof(want), " audio_rejected=1 audio_skipped=0 audio_flushed=%u audio_queued=0\n",
+                 (unsigned)queued);
+        CHECK(n > 0 && (size_t)n < sizeof(line) && strstr(line, want) != NULL,
+              "audio-units: the MPEG_PICTURES line carries the audio tally");
+    }
+    sr_hle_test_psmf_av_enable(1);
+    const unsigned lines = sr_mpeg_test_picture_lines();
+    mpeg_finish();
+    CHECK(sr_mpeg_test_picture_lines() == lines + 1u, "audio-units: sceMpegFinish reports the context it tears down");
+    sr_hle_test_psmf_av_enable(-1);
+    mt_close_sources();
 }
 
 /* The sceMpeg path: a picture decoded by sceMpegAvcDecodeYCbCr carries its access unit's
@@ -9375,7 +10291,7 @@ typedef struct {
     uint32_t size;          /* bytes of the whole track */
     uint32_t chunk_at[8];   /* offset of each chunk header, for structural changes */
     uint32_t chunk_count;
-    uint32_t fmt_at, fact_at, smpl_at, data_at;
+    uint32_t fmt_at, fact_at, fact_words, smpl_at, data_at;
     int at3;
 } AtracFuzzTrack;
 
@@ -9434,23 +10350,21 @@ static void build_atrac_track(uint8_t *t, AtracFuzzTrack *track, int at3) {
         p = atrac_fuzz_chunk(t, at, "LIST", len, track);
         at = p + len + 1u;
     }
-    uint32_t fact_size = at3 && (atrac_fuzz_rand() & 1u) ? 12u : 8u;
+    track->fact_words = at3 && (atrac_fuzz_rand() & 1u) ? 3u : 2u;
+    const uint32_t fact_size = track->fact_words * 4u;
     track->fact_at = at;
     p = atrac_fuzz_chunk(t, at, "fact", fact_size, track);
     uint32_t fact_samples = frames * spf - atrac_fuzz_pick(0u, spf - 1u);
     uint32_t fact_delay = atrac_fuzz_pick(0u, at3 ? 1800u : 4096u);
-    /* With an 8-byte fact chunk the samples, the delay (0 counts as one frame) and the decoder's
-     * own delay must fit the data frames (#3703): such a seed keeps its samples inside them, and
-     * takes a lower delay where none would fit. */
-    if (fact_size == 8u) {
-        const uint32_t held = frames * spf, own = at3 ? 69u : 368u;
-        if (held <= (fact_delay ? fact_delay : spf) + own)
-            fact_delay = 1u + fact_delay % (held - own - 1u);
-        const uint32_t lead = (fact_delay ? fact_delay : spf) + own;
-        if (fact_samples > held - lead) fact_samples = held - lead;
-    }
+    /* PSP-AT3-005 (at3-starts): ATRAC3 uses word 3 when present, otherwise word 2.
+     * Both layouts must fit the samples and both delays in the data frames (#3703). */
+    const uint32_t held = frames * spf, own = at3 ? 69u : 368u;
+    if (held <= (fact_delay ? fact_delay : spf) + own)
+        fact_delay = 1u + fact_delay % (held - own - 1u);
+    const uint32_t lead = (fact_delay ? fact_delay : spf) + own;
+    if (fact_samples > held - lead) fact_samples = held - lead;
     atrac_put32(t + p, fact_samples);
-    atrac_put32(t + p + 4u, fact_delay);
+    atrac_put32(t + p + fact_size - 4u, fact_delay);
     at = p + fact_size;
     if (atrac_fuzz_rand() & 1u) {
         track->smpl_at = at;
@@ -9464,6 +10378,15 @@ static void build_atrac_track(uint8_t *t, AtracFuzzTrack *track, int at3) {
     track->data_at = at;
     p = atrac_fuzz_chunk(t, at, "data", frames * align, track);
     for (uint32_t i = 0; i < frames * align; i++) t[p + i] = (uint8_t)atrac_fuzz_rand();
+    /* SetData may decode the first AT3 frame. Give it silent sound units. */
+    if (at3) {
+        memset(t + p, 0, align);
+        t[p] = 0xa0;
+        if (channels == 2u) {
+            if (t[track->fmt_at + 8u + 24u]) t[p + align - 2u] = 0x0c;
+            else t[p + align / 2u] = 0xa0;
+        }
+    }
     track->size = p + frames * align;
     atrac_put32(t + 4u, track->size - 8u);
 }
@@ -9490,7 +10413,7 @@ static void mutate_atrac_track(uint8_t *t, AtracFuzzTrack *track) {
         break;
     }
     case 3: /* fact: sample count or delay */
-        atrac_put32(t + track->fact_at + 8u + (atrac_fuzz_rand() & 1u) * 4u, value);
+        atrac_put32(t + track->fact_at + 8u + (atrac_fuzz_rand() % track->fact_words) * 4u, value);
         break;
     case 4: /* smpl: loop count, start or end */
         if (track->smpl_at) {
@@ -9766,22 +10689,59 @@ static void test_atrac_riff_mutations(unsigned requested) {
 /* ---- the recorder's production audio hooks (#1273, #2080 review) ------------------------
  *
  * Run as `--videorec-audio DIR channel|output2|src`: a recording (raw, on the deterministic clock)
- * of ten VBLANKs through the production sr_vblank_tick, while a production handler plays a
- * constant stereo block from guest memory: sceAudioOutputBlocking on a regular channel, or
- * sceAudioOutput2OutputBlocking (44100 Hz, the Output2 channel), both through audio_output's
- * hook; or sceAudioSRCOutputBlocking on a 48000 Hz SRC reservation, whose frames the resampler
- * converts to 44100 Hz (audio_src_output's hook). audio.wav must hold that block's samples:
- * removing either hook in hle_audio.c, or skipping the Output2 channel in the first, leaves it
- * silent and fails its run.
+ * of a small game with two guest threads under the production scheduler. One shows a picture every
+ * VBLANK, the other plays VR_BLOCKS blocks of a constant stereo sound from guest memory:
+ * sceAudioOutputBlocking on a regular channel, or sceAudioOutput2OutputBlocking (44100 Hz, the
+ * Output2 channel), both through audio_output's hook; or sceAudioSRCOutputBlocking on a 48000 Hz SRC
+ * reservation, whose frames the resampler converts to 44100 Hz (audio_src_output's hook). audio.wav
+ * must hold that sound: removing either hook in hle_audio.c, or skipping the Output2 channel in the
+ * first, leaves it silent and fails its run.
  *
- * Two blocks, not one per VBLANK: no scheduler runs here, so guest time does not advance and the
- * deterministic clock's virtual audio queue never drains. A regular channel's blocking output
- * waits while more than two blocks are queued (hle_audio.c, #67), which would never end; and two
- * blocks (4096 frames) fit inside ten VBLANKs (about 7350 frames), so the recording has no
- * overflow either. */
-extern uint32_t s_vcount;  /* hle_display.c (hle_internal.h) */
+ * The blocking calls wait in guest time, as a game's do: the first returns at once and each later one a
+ * block after the one before, with one block left to play (#6095). None returns early, and none later
+ * than a display period: the deterministic clock's idle step (sched_idle_wait) passes a whole one when a
+ * VBLANK comes before the wait's end. The next wait is shorter by as much, so the sound doesn't fall behind.
+ *
+ * MUTANT: audio_wait_for_one_period doesn't wait on a guest thread -- the calls return early. */
 #define VR_NID_SRC_RESERVE 0x38553111u  /* sceAudioSRCChReserve(samples, freq, channels) */
 #define VR_NID_SRC_BLOCK   0xe0727056u  /* sceAudioSRCOutputBlocking(vol, buf) */
+
+#define VR_PICTURE_ENTRY   0x08804000u
+#define VR_SOUND_ENTRY     0x08804100u
+#define VR_BLOCKS          8u
+#define VR_VBLANKS         32u   /* 533 ms: eight blocks play for 372 ms */
+extern int hle_audio_queued(int ch);   /* hle_audio.c: the frames the guest sees left to play */
+static struct {
+    int src, output2, channel;
+    uint32_t result[VR_BLOCKS], pictures;
+    uint64_t start_us, returned_us[VR_BLOCKS];
+    int left[VR_BLOCKS];
+} s_vr;
+
+static void videorec_picture_thread(CpuState *cpu) {
+    static uint32_t picture[480u * 272u];
+    for (uint32_t v = 0; v < VR_VBLANKS; v++) {
+        for (uint32_t i = 0; i < 480u * 272u; i++) picture[i] = v;
+        sr_videorec_frame(picture, 480u, 272u, 480u * 4u, SR_CAP_ORDER_BGRX);
+        s_vr.pictures++;
+        sched_wait_vblank_start();
+    }
+    cpu->r[2] = 0u;
+}
+
+static void videorec_sound_thread(CpuState *cpu) {
+    for (int v = 0; v < 2; v++) sched_wait_vblank_start();   /* a recording begins with its first picture */
+    s_vr.start_us = sched_vtime_us();
+    for (uint32_t i = 0; i < VR_BLOCKS; i++) {
+        s_vr.result[i] = s_vr.src ? guest_mpeg_import(VR_NID_SRC_BLOCK, 0x8000u, PB_AU_A, 0, 0, 0)
+                       : s_vr.output2 ? guest_mpeg_import(PB_NID_OUT2_BLOCK, 0x8000u, PB_AU_A, 0, 0, 0)
+                                      : guest_mpeg_import(PB_NID_OUTPUT_BLOCK, (uint32_t)s_vr.channel, 0x8000u,
+                                                          PB_AU_A, 0, 0);
+        s_vr.returned_us[i] = sched_vtime_us();
+        s_vr.left[i] = hle_audio_queued(s_vr.channel);
+    }
+    cpu->r[2] = 0u;
+}
 
 static int videorec_audio_hooks(const char *dir, const char *which) {
     const int src = strcmp(which, "src") == 0, output2 = strcmp(which, "output2") == 0;
@@ -9805,7 +10765,7 @@ static int videorec_audio_hooks(const char *dir, const char *which) {
         MEM_W16(PB_AU_A + i * 4u, (uint16_t)left);
         MEM_W16(PB_AU_A + i * 4u + 2u, (uint16_t)right);
     }
-    int channel = -1;
+    int channel = 8;   /* the mixer slot of Output2 and SRC */
     if (src) {
         CHECK(guest_mpeg_import(VR_NID_SRC_RESERVE, PB_FRAMES, 48000u, 2u, 0, 0) == 0,
               "videorec-audio: a 48000 Hz SRC channel is reserved");
@@ -9817,22 +10777,28 @@ static int videorec_audio_hooks(const char *dir, const char *which) {
         CHECK(channel >= 0 && channel < 8, "videorec-audio: a regular channel is reserved");
     }
     CHECK(sr_videorec_active(), "videorec-audio: the recording starts on the deterministic clock");
-    static uint32_t picture[480u * 272u];
-    for (uint32_t v = 0; v < 10; v++) {
-        for (uint32_t i = 0; i < 480u * 272u; i++) picture[i] = v;
-        sr_videorec_frame(picture, 480u, 272u, 480u * 4u, SR_CAP_ORDER_BGRX);
-        s_vcount++;
-        sr_vblank_tick();
-        if (v != 1 && v != 6) continue;
-        uint32_t r = src ? guest_mpeg_import(VR_NID_SRC_BLOCK, 0x8000u, PB_AU_A, 0, 0, 0)
-                     : output2 ? guest_mpeg_import(PB_NID_OUT2_BLOCK, 0x8000u, PB_AU_A, 0, 0, 0)
-                               : guest_mpeg_import(PB_NID_OUTPUT_BLOCK, (uint32_t)channel, 0x8000u,
-                                                   PB_AU_A, 0, 0);
-        CHECK(r == (uint32_t)PB_FRAMES,   /* each of the three returns the sample count */
+    s_vr.src = src; s_vr.output2 = output2; s_vr.channel = channel;
+    static CpuState cpu;
+    sched_init(&cpu);
+    CHECK(sr_exec_span_register(VR_PICTURE_ENTRY, VR_SOUND_ENTRY + 4u), "videorec-audio: both entries are code");
+    sr_register(VR_PICTURE_ENTRY, videorec_picture_thread);
+    sr_register(VR_SOUND_ENTRY, videorec_sound_thread);
+    const uint32_t sound = sched_create_thread(VR_SOUND_ENTRY, 0x18, 0x1000u);
+    CHECK(sound != 0u && sched_start_thread(sound, 0u, 0u) == 0u, "videorec-audio: the sound thread starts");
+    CHECK(sched_run(VR_PICTURE_ENTRY, 0u, 0u) == 0, "videorec-audio: both guest threads run to their end");
+    CHECK(s_vr.pictures == VR_VBLANKS, "videorec-audio: the picture thread showed all its pictures");
+    /* A block in mixer frames; 64 of a regular channel's are taken at once (audio_taken_frames). */
+    const int block = src ? (int)(PB_FRAMES * 44100u / 48000u) : (int)PB_FRAMES;
+    const int period = (int)(SR_DISPLAY_PERIOD_US * 44100ull / 1000000ull) + 10;   /* and the scheduler's slices */
+    for (uint32_t i = 0; i < VR_BLOCKS; i++) {
+        CHECK(s_vr.result[i] == (uint32_t)PB_FRAMES,   /* each of the three returns the sample count */
               "videorec-audio: the production output handler takes the block");
+        CHECK(s_vr.left[i] <= block + 1 && s_vr.left[i] >= block - 64 - period,
+              "videorec-audio: a blocking output returns with one block left to play");
+        const int64_t played = (int64_t)(s_vr.returned_us[i] - s_vr.start_us) * 44100 / 1000000;
+        CHECK(played >= (int64_t)i * block - 64 - 1 && played <= (int64_t)i * (block + src) + period,
+              "videorec-audio: and a block of guest time after the one before");
     }
-    s_vcount++;
-    sr_vblank_tick();
     CHECK(sr_videorec_finish() == 1, "videorec-audio: the recording finishes PASS");
 
     char path[1024];
@@ -9852,16 +10818,386 @@ static int videorec_audio_hooks(const char *dir, const char *which) {
         fclose(f);
     }
     CHECK(samples > 0, "videorec-audio: audio.wav holds the recording's samples");
-    /* Both PB_FRAMES blocks reach audio.wav: 4096 matching frames on the 44.1 kHz paths
-     * (measured exactly), and on the SRC path their 48 kHz -> 44.1 kHz resampling, about 3763,
-     * less the resampler's edges (3702 measured).  A dropped or duplicated block misses this
-     * window by about 1900 frames. */
-    const long expected = src ? (long)(2u * PB_FRAMES) * 44100L / 48000L : (long)(2u * PB_FRAMES);
+    /* Every block reaches audio.wav, on the SRC path resampled from 48 kHz to 44.1 kHz, less the
+     * resampler's edges. A dropped or duplicated block misses this window by about 1900 frames. */
+    const long expected = src ? (long)(VR_BLOCKS * PB_FRAMES) * 44100L / 48000L : (long)(VR_BLOCKS * PB_FRAMES);
     const long margin = 128;
     CHECK(matching >= expected - margin && matching <= expected + margin,
-          "videorec-audio: both of the guest's blocks reached audio.wav through the hook, once each");
+          "videorec-audio: all of the guest's blocks reached audio.wav through the hook, once each");
     printf("videorec-audio %s: samples=%ld matching=%ld\n", which, samples, matching);
     return failures ? 1 : 0;
+}
+
+/* Whether the guard behind the arena is untouched; names the first and the last guest address that is not. */
+static int arena_guard_untouched(void) {
+    const uint8_t *guard = g_mem + ARENA_BYTES;
+    uint32_t first = ARENA_GUARD_BYTES, last = 0u;
+    for (uint32_t i = 0; i < ARENA_GUARD_BYTES; i++) {
+        if (guard[i] == ARENA_GUARD_FILL) continue;
+        if (first == ARENA_GUARD_BYTES) first = i;
+        last = i;
+    }
+    if (first == ARENA_GUARD_BYTES) return 1;
+    fprintf(stderr, "psmf_media_selftest: a test wrote behind the guest memory of this file: the first byte is at "
+                    "0x%08x, the last at 0x%08x, and the memory ends at 0x%08x (ARENA_BYTES)\n",
+            (unsigned)(0x08000000u + ARENA_BYTES + first), (unsigned)(0x08000000u + ARENA_BYTES + last),
+            (unsigned)(0x08000000u + ARENA_BYTES));
+    return 0;
+}
+
+/* A movie without sound: `pictures` pictures, each in one timestamped packet, 29.97 a second.  With `entries` its
+ * stream table says that it has entry points (playerVersion 0); PSPAutotests' test.pmf has none. */
+static uint8_t *build_psmf_silent(uint32_t *size_out, int pictures, int entries) {
+    static uint8_t es[1024u * 1024u];
+    uint32_t off[AV_PICTURES * 2], len[AV_PICTURES * 2];
+    ByteOut o;
+    o.d = es; o.cap = sizeof(es); o.n = 0; o.overflow = 0;
+    if (pictures > AV_PICTURES * 2) return NULL;
+    for (int k = 0; k < pictures; k++) {
+        off[k] = o.n;
+        build_au_ex(k, FIX_W_MBS, FIX_H_MBS, k_y[k % FIX_PICTURES], k_cb[k % FIX_PICTURES], k_cr[k % FIX_PICTURES], &o);
+        len[k] = o.n - off[k];
+    }
+    Buf b;
+    b.cap = 2048u + o.n + (uint32_t)pictures * 64u;
+    b.d = (uint8_t *)calloc(1, b.cap);
+    b.at = 2048u;
+    b.overflow = 0;
+    if (!b.d || o.overflow) { free(b.d); return NULL; }
+    memcpy(b.d, "PSMF", 4u);
+    be32_at(b.d + 8, 2048u);
+    be48_at(b.d + 0x54, FIX_BASE);
+    be48_at(b.d + 0x5a, FIX_BASE + av_video_pts(pictures));
+    b.d[0x81] = 1;
+    b.d[0x82] = 0xe0u;
+    if (entries) { be32_at(b.d + 0x86, 1u); be32_at(b.d + 0x8a, 1u); }
+    b.d[0x8e] = (uint8_t)FIX_W_MBS;
+    b.d[0x8f] = (uint8_t)FIX_H_MBS;
+    for (int k = 0; k < pictures; k++) add_video_pes(&b, 1, FIX_BASE + av_video_pts(k), es + off[k], len[k]);
+    be32_at(b.d + 12, b.at - 2048u);
+    CHECK(!b.overflow, "psmf-silent: the container fits its buffer");
+    *size_out = b.at;
+    return b.d;
+}
+
+/* The caller's movie, opened and ready to start. */
+static void silent_open(uint8_t *image, uint32_t size) {
+    s_player_image = image;
+    s_player_image_size = size;
+    lc_prepare_guest();
+    MEM_W32(AV_CONFIG + 8, 0u);
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 &&
+              guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, AV_PATH, 0, 0, 0) == 0,
+          "psmf-silent: the movie is opened");
+}
+static void silent_close(uint8_t *image) {
+    (void)guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0);
+    s_player_image = NULL;
+    s_player_image_size = 0;
+    free(image);
+}
+static uint32_t silent_update(void) { return guest_mpeg_import(AV_NID_UPDATE, AV_PLAYER, 0, 0, 0, 0); }
+static uint32_t silent_status(void) { return guest_mpeg_import(AV_NID_GET_STATUS, AV_PLAYER, 0, 0, 0, 0); }
+static uint32_t silent_picture(uint32_t buf, uint32_t *pts) {
+    MEM_W32(AV_VIDEO + 0, 64u);
+    MEM_W32(AV_VIDEO + 4, buf);
+    MEM_W32(AV_VIDEO + 8, 0xdeadbeefu);
+    const uint32_t r = guest_mpeg_import(AV_NID_GET_VIDEO, AV_PLAYER, AV_VIDEO, 0, 0, 0);
+    *pts = MEM_R32(AV_VIDEO + 8);
+    return r;
+}
+
+/* A PSP counts scePsmfPlayerUpdate calls: a movie without sound goes on by one picture for every two.
+ * Recorded, both on a PSP:
+ *  - boot 410 of probe case 261 (#6094, PSP-3000; that run does not count as evidence by itself):
+ *    one Update, then one Update and one GetVideoData a round: 60 pictures, 123 rounds to FINISHED, 121 answers 0,
+ *    the first refusal 0x8061600c;
+ *  - pspautotests tests/video/psmfplayer (49ed32cd; corroborative): basic.expected, two Updates a round: two
+ *    refusals, then the times 0, 3003, 6006 ...; playmode.expected, "Play mode 0": one Update a round after 50
+ *    rounds with two, the time changes 49 times in 100 rounds, and 51 of the 100 calls write the buffer; update.expected, "better priority": the last picture
+ *    is still PLAYING after one Update, and FINISHED after the second; getvideodata.expected: a FINISHED player
+ *    writes its last picture again, and so does a call with no Update since the last picture ("Buffer widths").
+ *
+ * MUTANT: write the last picture again in a call after one Update -- 100 calls write the buffer.
+ * MUTANT: psmf_counts_updates always 0 -- 65 rounds, each picture once.
+ * MUTANT: leave out psmf_note_last_picture -- 124 rounds, and the second Update after the last picture stays PLAYING. */
+/* A PSP wrote the buffer in 51 of the 100 calls and changed the time 49 times; here it is the 50 new pictures. Which
+ * call the other one was is not recorded (it comes with every play mode that is refused, too), so it is not modeled. */
+#define PLAYMODE_WRITES 50
+static void test_silent_player_counts_updates(void) {
+    enum { ROW = 64u * 4u, BYTES = ROW * FIX_H_MBS * 16u };
+    static uint8_t first[BYTES];
+    uint32_t size = 0, pts = 0;
+    if (!sr_h264_backend_available()) {
+        media_skip("the silent player's pictures need an H.264 backend\n");
+        return;
+    }
+    uint8_t *image = build_psmf_silent(&size, 60, 0);
+    if (!image) { CHECK(0, "psmf-silent: the stream builds"); return; }
+    silent_open(image, size);
+    for (int updates = 1; updates <= 2; updates++) {
+        int rounds = 0, given = 0, refused_first = 0, distinct = 0, in_order = 1, updated = 1;
+        uint32_t last = 0xffffffffu, status = 4u;
+        CHECK(guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) == 0, "psmf-silent: the movie starts");
+        if (updates == 1) updated &= silent_update() == 0u;
+        for (; rounds < 400 && status == AV_STATUS_PLAYING; rounds++) {
+            for (int u = 0; u < updates; u++) updated &= silent_update() == 0u;
+            const uint32_t r = silent_picture(GUEST_BUF, &pts);
+            if (r == 0u) {
+                given++;
+                if (pts != last) in_order &= (int64_t)pts == av_video_pts(distinct++);
+                last = pts;
+            } else if (!given) {
+                refused_first += r == AV_ERR_NO_DATA;
+            }
+            status = silent_status();
+        }
+        CHECK(updated, "psmf-silent: every Update answers 0");
+        CHECK(status == AV_STATUS_FINISHED && distinct == 60 && in_order, "psmf-silent: all 60 pictures come, in order");
+        CHECK(refused_first == 2, "psmf-silent: two calls are refused before the first picture");
+        if (updates == 1) {
+            CHECK(rounds == 123 && given == 121, "psmf-silent: one Update a round takes 123 rounds and gives 121 answers");
+        } else {
+            CHECK(rounds == 63 && given == 61, "psmf-silent: two Updates a round give a new picture in every round");
+        }
+        if (rounds != (updates == 1 ? 123 : 63))
+            fprintf(stderr, "psmf-silent: %d Update(s) a round: %d rounds, %d given, %d distinct\n", updates, rounds, given, distinct);
+        MEM_W32(GUEST_BUF, 0xccccccccu);
+        CHECK(silent_picture(GUEST_BUF, &pts) == 0u && (int64_t)pts == av_video_pts(59) && MEM_R32(GUEST_BUF) != 0xccccccccu,
+              "psmf-silent: a finished player writes its last picture again");
+        CHECK(guest_mpeg_import(0x1078c008u, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-silent: the movie stops");
+    }
+
+    /* The end, by single calls: the last picture, one Update, the second one. */
+    CHECK(guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) == 0, "psmf-silent: the movie starts again");
+    pts = 0;
+    for (int i = 0; i < 100 && (int64_t)pts != av_video_pts(59); i++) {
+        (void)silent_update(); (void)silent_update();
+        if (silent_picture(GUEST_BUF, &pts) != 0u) pts = 0;
+    }
+    CHECK((int64_t)pts == av_video_pts(59) && silent_status() == AV_STATUS_PLAYING, "psmf-silent: the last picture is out");
+    CHECK(silent_update() == 0u && silent_status() == AV_STATUS_PLAYING, "psmf-silent: PLAYING after one more Update");
+    CHECK(silent_update() == 0u && silent_status() == AV_STATUS_FINISHED, "psmf-silent: FINISHED after the second");
+    silent_close(image);
+
+    image = build_psmf_silent(&size, 120, 0);
+    if (!image) { CHECK(0, "psmf-silent: the longer stream builds"); return; }
+    silent_open(image, size);
+    CHECK(guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) == 0, "psmf-silent: the longer movie starts");
+    for (int i = 0; i < 50; i++) { (void)silent_update(); (void)silent_update(); (void)silent_picture(GUEST_BUF, &pts); }
+    CHECK((int64_t)pts == av_video_pts(47), "psmf-silent: after 50 rounds with two Updates the time is 47 pictures (141141)");
+    int changes = 0, written = 0, answered = 0;
+    uint32_t before = pts;
+    for (int i = 0; i < 100; i++) {
+        CHECK(guest_mpeg_import(AV_NID_GET_CUR_PTS, AV_PLAYER, AV_PTSOUT, 0, 0, 0) == 0, "psmf-silent: the time can be read");
+        changes += MEM_R32(AV_PTSOUT) != before;
+        before = MEM_R32(AV_PTSOUT);
+        (void)silent_update();
+        MEM_W32(GUEST_BUF, 0xccccccccu);     /* as playmode.cpp marks it */
+        answered += silent_picture(GUEST_BUF, &pts) == 0u;
+        written += MEM_R32(GUEST_BUF) != 0xccccccccu;
+    }
+    CHECK(changes == 49, "psmf-silent: 100 rounds with one Update change the time 49 times (play mode 0)");
+    CHECK(answered == 100 && written == PLAYMODE_WRITES, "psmf-silent: every call answers 0, and only a new picture is written");
+    if (written != PLAYMODE_WRITES) fprintf(stderr, "psmf-silent: %d of 100 calls wrote the buffer\n", written);
+
+    /* A call with no Update since the last picture writes it again, in whichever buffer it is asked for; after
+     * one Update the buffer stays as it is, and the time too. */
+    (void)silent_update(); (void)silent_update();
+    uint32_t again = 0;
+    CHECK(silent_picture(GUEST_BUF, &pts) == 0u, "psmf-silent: a new picture");
+    memcpy(first, SR_HOST(GUEST_BUF), BYTES);
+    memset(SR_HOST(PAUSE_BUF_B), 0xa5, BYTES);
+    CHECK(silent_picture(PAUSE_BUF_B, &again) == 0u && again == pts && memcmp(SR_HOST(PAUSE_BUF_B), first, BYTES) == 0,
+          "psmf-silent: without an Update the same picture is written again");
+    /* The pace above is recorded. Refusing a repeat that cannot fit is host policy. */
+    CHECK(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 1, 0, 0, 0) == 0 &&
+              silent_picture(PAUSE_BUF_B, &again) == AV_ERR_NO_DATA && again == 0xdeadbeefu,
+          "psmf-silent: a change of pixel mode cannot take a new picture");
+    MEM_W32(AV_VIDEO, 0x40000000u);
+    CHECK(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 1, 3, 0, 0) == 0 &&
+              guest_mpeg_import(AV_NID_GET_VIDEO, AV_PLAYER, AV_VIDEO, 0, 0, 0) == AV_ERR_NO_DATA,
+          "psmf-silent: a repeat with an overflowing stride fails");
+    (void)silent_update();
+    memset(SR_HOST(PAUSE_BUF_B), 0xa5, BYTES);
+    CHECK(silent_picture(PAUSE_BUF_B, &again) == 0u && again == pts && guest_bytes_are(PAUSE_BUF_B, BYTES, 0xa5u),
+          "psmf-silent: after one Update the answer is 0 with the same time, and the buffer is left alone");
+    CHECK(silent_update() == 0u && silent_picture(GUEST_BUF, &again) == 0u && again == pts + PSMF_VIDEO_PTS_STEP,
+          "psmf-silent: neither failed repeat consumed the next picture");
+    silent_close(image);
+}
+
+/* Fail a picture request once or for good. Neither case is measured on PSP. */
+static int s_bd_left, s_bd_once;
+static int bd_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
+    if (s_bd_left == 0) {
+        if (s_bd_once) s_bd_left = -1;
+        return -1;
+    }
+    const int r = s_sp_platform->frame(id, eos, target, info);
+    s_bd_left -= r > 0;
+    return r;
+}
+static const SrH264Backend s_bd_backend = {"breaks-down", sp_create, sp_destroy, sp_reset, sp_submit, bd_frame};
+unsigned sr_hle_test_psmf_decoder_failures_named(void);
+
+/* Check the actual diagnostic on two movies opened by the same player. */
+static void test_silent_player_names_a_decoder_that_fails(void) {
+    if (!s_sp_platform || !sr_h264_backend_available()) {
+        media_skip("a decoder that fails in the middle needs a real H.264 backend\n");
+        return;
+    }
+    const char *before = sr_h264_selected_backend();
+    uint32_t size = 0, pts = 0;
+    uint8_t *image = build_psmf_silent(&size, 4, 0);
+    if (!image) { CHECK(0, "psmf-fail: the stream builds"); return; }
+    CHECK(sr_h264_select_backend_object(&s_bd_backend), "psmf-fail: the test decoder is selected");
+    s_bd_once = 1;
+    s_bd_left = 2;
+    silent_open(image, size);
+    CHECK(guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) == 0, "psmf-fail: short movie starts");
+    /* Two warm-up calls, four pictures and one failed request. */
+    for (int i = 0; i < 7; i++) {
+        (void)silent_update(); (void)silent_update();
+        const uint32_t r = silent_picture(GUEST_BUF, &pts);
+        if (i < 2 || i == 4) CHECK(r == AV_ERR_NO_DATA, "psmf-fail: warm-up and the failed decode report no data");
+        else CHECK(r == 0u && pts == av_video_pts(i < 4 ? i - 2 : i - 3), "psmf-fail: all four pictures in order");
+    }
+    CHECK(pts == av_video_pts(3) && silent_update() == 0 && silent_update() == 0 &&
+              silent_status() == AV_STATUS_FINISHED, "psmf-fail: a retry preserves the final picture");
+    silent_close(image);
+
+    image = build_psmf_silent(&size, 120, 0);
+    if (!image) { CHECK(0, "psmf-fail: the long stream builds"); sp_backend_restore(before); return; }
+    silent_open(image, size);
+    s_bd_once = 0;
+    for (int movie = 0; movie < 2; movie++) {
+        const unsigned named = sr_hle_test_psmf_decoder_failures_named();
+        s_bd_left = 5;
+        if (movie) {
+            CHECK(guest_mpeg_import(AV_NID_RELEASE, AV_PLAYER, 0, 0, 0, 0) == 0 &&
+                      guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, AV_PATH, 0, 0, 0) == 0,
+                  "psmf-fail: reopen on the same player");
+        }
+        CHECK(guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) == 0, "psmf-fail: the movie starts");
+        if (movie) CHECK(guest_mpeg_import(AV_NID_CONFIG, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-fail: request looping");
+        for (int i = 0; i < 7; i++) {
+            (void)silent_update(); (void)silent_update();
+            CHECK(silent_picture(GUEST_BUF, &pts) == (i < 2 ? AV_ERR_NO_DATA : 0u), "psmf-fail: warm-up and five pictures");
+        }
+        CHECK(sr_hle_test_psmf_decoder_failures_named() == named, "psmf-fail: no line while it decodes");
+        FILE *log = tmpfile();
+        const int saved = dup(fileno(stderr));
+        fflush(stderr);
+        if (!log || saved < 0 || dup2(fileno(log), fileno(stderr)) < 0) {
+            if (log) fclose(log);
+            if (saved >= 0) close(saved);
+            CHECK(0, "psmf-fail: capture stderr");
+            break;
+        }
+        int refused = 0;
+        for (int i = 0; i < 30; i++) {
+            (void)silent_update(); (void)silent_update();
+            refused += silent_picture(GUEST_BUF, &pts) == AV_ERR_NO_DATA;
+        }
+        fflush(stderr);
+        CHECK(dup2(saved, fileno(stderr)) >= 0, "psmf-fail: restore stderr");
+        close(saved);
+        rewind(log);
+        char line[512];
+        int lines = 0;
+        while (fgets(line, sizeof(line), log)) {
+            fputs(line, stderr);
+            if (strstr(line, "PSMF_PLAYER: the video decoder failed after 5 pictures") &&
+                strstr(line, "video ended")) lines++;
+        }
+        fclose(log);
+        CHECK(lines == 1, "psmf-fail: stderr names the end of video once");
+        CHECK(refused == 2 && silent_status() == AV_STATUS_FINISHED && pts == av_video_pts(4),
+              "psmf-fail: after a failed retry the movie finishes on the last picture");
+        CHECK(sr_hle_test_psmf_decoder_failures_named() == named + 1u, "psmf-fail: the failure is named once for the movie");
+    }
+    silent_close(image);
+    sp_backend_restore(before);
+}
+
+/* What a PSP recorded for a start (pspautotests tests/video/psmfplayer/start.expected, e37443a6; play mode 9 on boot
+ * 410 of probe case 261 too), for a file that is missing (setpsmf.expected, e37443a6; boot 410) and for a create
+ * (create.expected, e37443a6; boot 406 for the missing sceMpegInit). */
+static uint32_t start_with(uint32_t video, uint32_t vnum, uint32_t audio, uint32_t anum, uint32_t mode) {
+    const uint32_t words[6] = {video, vnum, audio, anum, mode, 1u};
+    for (uint32_t i = 0; i < 6u; i++) MEM_W32(AV_CONFIG + 4u * i, words[i]);
+    return guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0);
+}
+static void test_player_recorded_refusals(void) {
+    static const uint32_t codecs[] = {0u, 1u, 0xeu, 0xfu, 0x1eu, 0x8000000fu};
+    static const uint32_t bad_modes[] = {0xfffffffeu, 0xffffffffu, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 16u, 0x80000000u};
+    uint32_t size = 0;
+    uint8_t *image = build_psmf_silent(&size, 3, 0);
+    if (!image) { CHECK(0, "psmf-start: the silent stream builds"); return; }
+    silent_open(image, size);
+    for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++)
+        CHECK(start_with(0xeu, 0u, codecs[i], 0u, 0u) == 0u, "psmf-start: a movie without sound takes every audio codec");
+    CHECK(start_with(0xeu, 0u, 0xfu, 0xffffffffu, 0u) == 0u && start_with(0xeu, 0u, 0xfu, 1u, 0u) == 0u,
+          "psmf-start: and every audio stream number");
+    CHECK(start_with(0u, 0u, 0xfu, 0u, 0u) == 0u && start_with(0xfu, 0u, 0xfu, 0u, 0u) == 0x80616003u,
+          "psmf-start: video codecs 0 and 0xe, no other");
+    CHECK(start_with(0xeu, 1u, 0xfu, 0u, 0u) == 0x80616006u && start_with(0xeu, 0xffffffffu, 0xfu, 0u, 0u) == 0x80616006u,
+          "psmf-start: a video stream the movie does not have");
+    for (size_t i = 0; i < sizeof(bad_modes) / sizeof(bad_modes[0]); i++)
+        CHECK(start_with(0xeu, 0u, 0xfu, 0u, bad_modes[i]) == 0x80616008u, "psmf-start: a play mode it does not have");
+    for (uint32_t mode = 0; mode < 4u; mode++)
+        CHECK(start_with(0xeu, 0u, 0xfu, 0u, mode) == 0u, "psmf-start: play modes 0 to 3");
+    silent_close(image);
+    image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
+    if (!image) { CHECK(0, "psmf-start: the stream with sound builds"); return; }
+    silent_open(image, size);
+    for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++)
+        CHECK(start_with(0xeu, 0u, codecs[i], 0u, 0u) == (codecs[i] == 1u || codecs[i] == 0xfu ? 0u : 0x80616003u),
+              "psmf-start: a movie with sound takes audio codecs 1 and 0xf only");
+    CHECK(start_with(0xeu, 0u, 0xfu, 2u, 0u) == 0x80616006u, "psmf-start: an audio stream the movie does not have");
+    (void)guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0);
+
+    /* The file. */
+    lc_prepare_guest();
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0, "psmf-set: the player is created");
+    av_write_cstr(AV_PATH, "disc0:/media/no_movie.psmf");
+    CHECK(guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, AV_PATH, 0, 0, 0) == 0x800200d2u && silent_status() == 1u,
+          "psmf-set: a missing file answers 0x800200D2 and the player stays INIT");
+    CHECK(guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, 0u, 0, 0, 0) == 0x80616008u, "psmf-set: no name");
+    av_write_cstr(AV_PATH, s_player_path);
+    image[0] = 'X';
+    CHECK(guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, AV_PATH, 0, 0, 0) == 0x800200d2u,
+          "psmf-set: a file that is no movie answers the same");
+    image[0] = 'P';
+    CHECK(guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, AV_PATH, 0, 0, 0) == 0u, "psmf-set: the movie is opened after them");
+
+    /* A second create, over the same word and over another one: refused, the first player lives on. */
+    const uint32_t kept = MEM_R32(AV_PLAYER);
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0x80618005u && MEM_R32(AV_PLAYER) == kept,
+          "psmf-create: over a living player it answers 0x80618005 and leaves the word");
+    CHECK(silent_status() == 2u, "psmf-create: the word still names the first player");
+    MEM_W32(LC_PLAYERS, 0xffffffffu);
+    CHECK(guest_mpeg_import(AV_NID_CREATE, LC_PLAYERS, AV_CREATE, 0, 0, 0) == 0x80618005u &&
+              MEM_R32(LC_PLAYERS) == 0xffffffffu,
+          "psmf-create: a second player beside it is refused too");
+    CHECK(silent_status() == 2u && guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u, "psmf-create: the first is deleted");
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0u &&
+              guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u,
+          "psmf-create: then a new one can be made, with no new sceMpegInit");
+
+    /* Without sceMpegInit, after the size and the priority. */
+    (void)mpeg_finish();
+    MEM_W32(AV_PLAYER, 0xffffffffu);
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0x80618009u && MEM_R32(AV_PLAYER) == 0u,
+          "psmf-create: without sceMpegInit it answers 0x80618009");
+    MEM_W32(AV_CREATE + 4, 0x00285800u - 1u);
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0x80616005u, "psmf-create: the size comes first");
+    MEM_W32(AV_CREATE + 4, 0x00285800u);
+    MEM_W32(AV_CREATE + 8, 0x6eu);
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0x80616008u, "psmf-create: then the priority");
+    lc_prepare_guest();
+    silent_close(image);
 }
 
 int main(int argc, char **argv) {
@@ -9896,10 +11232,10 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    static uint8_t arena[GUEST_VRAM_PREFIX_BYTES + ARENA_BYTES];
+    static uint8_t arena[GUEST_VRAM_PREFIX_BYTES + ARENA_BYTES + ARENA_GUARD_BYTES];
     /* SR_HOST maps VRAM at g_mem - 0x04000000, so reserve that prefix in the fixture arena. */
     g_mem = arena + GUEST_VRAM_PREFIX_BYTES;
-    memset(arena, 0, sizeof(arena));
+    memset(g_mem + ARENA_BYTES, ARENA_GUARD_FILL, ARENA_GUARD_BYTES);
     /* A named stop leaves through g_hle_jmp (hle_unmodelled_stop, #308), the driver's run
      * boundary. A test that reaches one on purpose sets its own boundary (atrac_fuzz_call); a
      * stop anywhere else ends the selftest here as a failure, not as a jump through an unset
@@ -9909,8 +11245,13 @@ int main(int argc, char **argv) {
                         "run after %d checks\n", checks);
         return 1;
     }
-    if (videorec_run)
+    if (videorec_run) {
+        /* Its guest threads have stacks, so it needs all of the guest's RAM. */
+        uint8_t *all = (uint8_t *)calloc(1u, (size_t)GUEST_VRAM_PREFIX_BYTES + SR_GUEST_RAM_SIZE);
+        if (!all) { fprintf(stderr, "psmf_media_selftest: no memory for the guest's RAM\n"); return 2; }
+        g_mem = all + GUEST_VRAM_PREFIX_BYTES;
         return videorec_audio_hooks(argv[2], argv[3]);
+    }
 
     test_mpeg_log_switch_is_cached();
 
@@ -9965,6 +11306,8 @@ int main(int argc, char **argv) {
     test_mpeg_ycbcr_restart_after_stop(1);
     test_mpeg_ycbcr_catch_up(0);
     test_mpeg_ycbcr_catch_up(1);
+    test_mpeg_units_without_a_picture_are_counted(0);
+    test_mpeg_units_without_a_picture_are_counted(1);
     test_mpeg_pcm_and_au_mode();
     test_mpeg_userdata_imports();
     test_mpeg_csc_swizzled_vram_mirrors();
@@ -9973,6 +11316,9 @@ int main(int argc, char **argv) {
     test_player_lifecycle_releases_what_it_acquired();
     test_player_get_psmf_info();
     test_player_handle_word();
+    test_silent_player_counts_updates();
+    test_silent_player_names_a_decoder_that_fails();
+    test_player_recorded_refusals();
     test_paused_player_holds_its_picture();
     test_player_audio_frame_over_2_kib();
     test_psmf_player_display_in_vram_mirrors();
@@ -9980,6 +11326,7 @@ int main(int argc, char **argv) {
     test_player_config_and_break_while_playing();
     test_player_play_mode_pace();
     test_movie_provenance_psmf_player();
+    test_movie_captions_psmf_player();
     test_movie_provenance_mpeg_csc();
     test_psmf_log_tick_instance_isolation();
     test_psmf_av_timing_first_principles();
@@ -10036,6 +11383,25 @@ int main(int argc, char **argv) {
     test_mpeg_atrac_untaken_backlog_is_bounded();
     test_mpeg_atrac_failure_named_per_context();
     test_mpeg_flush_restarts_the_video();
+    for (int late = 0; late < 2; late++) {
+        test_mpeg_two_movies_at_once(late, AV_LAYOUT_SPLIT);
+        test_mpeg_two_movies_at_once(late, AV_LAYOUT_REORDER);
+    }
+#ifdef SR_MPEG_HOST_DECODER
+    test_mpeg_named_time_keeps_later_units();
+#endif
+    test_mpeg_picture_times(1);
+    test_mpeg_picture_times(0);
+    for (int audio_first = 0; audio_first < 2; audio_first++) {
+        test_mpeg_flush_to_another_position(0, audio_first, FLUSH_HEADER_NONE);
+        test_mpeg_flush_to_another_position(48, audio_first, FLUSH_HEADER_NONE);
+        test_mpeg_flush_to_another_position(49, audio_first, FLUSH_HEADER_NONE);
+        test_mpeg_flush_to_another_position(48, audio_first, FLUSH_HEADER_AFTER);
+        test_mpeg_flush_to_another_position(48, audio_first, FLUSH_HEADER_BEFORE);
+    }
+    test_mpeg_audio_units_add_up();
+    snprintf(s_gp_path, sizeof(s_gp_path), "%s.guest_player.prx", argv[0]);
+    test_guest_player_module_over_sce_mpeg();
     test_mpeg_h264_instances_return_to_the_pool();
     test_mpeg_create_refusal_writes_nothing();
     test_mpeg_unregist_keeps_the_registered_atrac_demux();
@@ -10046,6 +11412,7 @@ int main(int argc, char **argv) {
     if (fuzz_iterations) test_legacy_demux_mutations(fuzz_iterations);
     test_atrac_channel_count_refusal();
     test_atrac_riff_mutations(fuzz_iterations ? fuzz_iterations : 100u);
+    CHECK(arena_guard_untouched(), "every address the tests use lies inside the file's guest memory");
 
 #if defined(SR_H264_FFMPEG)
     if (media_skips)

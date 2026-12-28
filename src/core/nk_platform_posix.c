@@ -10,6 +10,9 @@
    clean. _XOPEN_SOURCE 700 is the portable spelling and implies POSIX.1-2008;
    glibc's _DEFAULT_SOURCE would also expose it but does not carry to musl or
    the BSDs. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 /* flock() is BSD, not POSIX: glibc declares it only with _DEFAULT_SOURCE; musl
@@ -28,6 +31,7 @@
 #include "nk_types.h"
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -39,6 +43,8 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <dirent.h>
+#include <dlfcn.h>
+#include <stdint.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -46,6 +52,11 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/syscall.h>   /* SYS_renameat2: nk_rename_noreplace_utf8 */
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h> /* case-insensitive Unicode file-name comparison */
+#include <dlfcn.h>         /* dynamic lookup of libiconv and CoreFoundation */
+#include <iconv.h>         /* CP932 -> UTF-8 for APFS filenames */
+#include <mach-o/dyld.h>   /* _NSGetExecutablePath: nk_platform_get_executable_path */
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <sys/prctl.h>     /* PR_SET_PDEATHSIG: a game ends with its launcher */
@@ -54,10 +65,8 @@
 #define NK_RENAME_NOREPLACE 1u
 #if defined(__ANDROID__)
 #include <android/log.h>
-#include <dlfcn.h>
 #include <jni.h>
 #include <pthread.h>
-#include <stdint.h>
 #endif
 
 extern char **environ;
@@ -95,11 +104,110 @@ char nk_platform_path_list_separator(void) {
 }
 
 bool nk_platform_paths_fold_case(void) {
+#if defined(__APPLE__)
+    /* APFS and HFS+ are case-insensitive by default on macOS. */
+    return true;
+#else
     return false;
+#endif
 }
 
+#if defined(__APPLE__)
+/* Resolve CoreFoundation and libiconv from Apple's dyld shared cache so callers
+ * that compile nk_platform_posix.c directly (standalone selftests, tools) never
+ * need extra macOS-only link flags (-liconv -framework CoreFoundation). */
+typedef CFStringRef (*NkCfStringCreateFn)(CFAllocatorRef, const char *, CFStringEncoding);
+typedef CFComparisonResult (*NkCfStringCompareFn)(CFStringRef, CFStringRef, CFStringCompareFlags);
+typedef void (*NkCfReleaseFn)(CFTypeRef);
+typedef iconv_t (*NkIconvOpenFn)(const char *, const char *);
+typedef size_t (*NkIconvFn)(iconv_t, char **, size_t *, char **, size_t *);
+typedef int (*NkIconvCloseFn)(iconv_t);
+
+static pthread_once_t s_darwin_dylib_once = PTHREAD_ONCE_INIT;
+static NkCfStringCreateFn s_cf_create = NULL;
+static NkCfStringCompareFn s_cf_compare = NULL;
+static NkCfReleaseFn s_cf_release = NULL;
+static NkIconvOpenFn s_iconv_open = NULL;
+static NkIconvFn s_iconv = NULL;
+static NkIconvCloseFn s_iconv_close = NULL;
+
+static void nk_darwin_load_sym(void *handle, const char *name, void *out_fn, size_t fn_size) {
+    void *sym = handle ? dlsym(handle, name) : NULL;
+    if (sym) memcpy(out_fn, &sym, fn_size);
+}
+
+static void nk_darwin_init_dylibs(void) {
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+                      RTLD_LAZY | RTLD_LOCAL);
+    if (cf) {
+        nk_darwin_load_sym(cf, "CFStringCreateWithCString", &s_cf_create, sizeof(s_cf_create));
+        nk_darwin_load_sym(cf, "CFStringCompare", &s_cf_compare, sizeof(s_cf_compare));
+        nk_darwin_load_sym(cf, "CFRelease", &s_cf_release, sizeof(s_cf_release));
+    }
+    void *ic = dlopen("/usr/lib/libiconv.2.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (ic) {
+        nk_darwin_load_sym(ic, "iconv_open", &s_iconv_open, sizeof(s_iconv_open));
+        if (!s_iconv_open) nk_darwin_load_sym(ic, "libiconv_open", &s_iconv_open, sizeof(s_iconv_open));
+        nk_darwin_load_sym(ic, "iconv", &s_iconv, sizeof(s_iconv));
+        if (!s_iconv) nk_darwin_load_sym(ic, "libiconv", &s_iconv, sizeof(s_iconv));
+        nk_darwin_load_sym(ic, "iconv_close", &s_iconv_close, sizeof(s_iconv_close));
+        if (!s_iconv_close) nk_darwin_load_sym(ic, "libiconv_close", &s_iconv_close, sizeof(s_iconv_close));
+    }
+}
+#endif
+
 int nk_platform_compare_file_names(const char *a, const char *b) {
+#if defined(__APPLE__)
+    pthread_once(&s_darwin_dylib_once, nk_darwin_init_dylibs);
+    if (s_cf_create && s_cf_compare && s_cf_release) {
+        CFStringRef sa = s_cf_create(NULL, a, kCFStringEncodingUTF8);
+        CFStringRef sb = s_cf_create(NULL, b, kCFStringEncodingUTF8);
+        if (sa && sb) {
+            CFComparisonResult order = s_cf_compare(sa, sb, kCFCompareCaseInsensitive);
+            s_cf_release(sa);
+            s_cf_release(sb);
+            if (order == kCFCompareLessThan) return -1;
+            if (order == kCFCompareGreaterThan) return 1;
+            return 0;
+        }
+        if (sa) s_cf_release(sa);
+        if (sb) s_cf_release(sb);
+        if (sa != sb) return sa ? -1 : 1;
+    }
+#endif
     return strcmp(a, b);
+}
+
+bool nk_platform_sjis_to_host_path(const char *member, char *out_path, size_t out_size) {
+    if (!member || !out_path || out_size == 0) return false;
+#if defined(__APPLE__)
+    pthread_once(&s_darwin_dylib_once, nk_darwin_init_dylibs);
+    if (!s_iconv_open || !s_iconv || !s_iconv_close) return false;
+    iconv_t cd = s_iconv_open("UTF-8", "CP932");
+    if (cd == (iconv_t)-1) return false;
+    size_t in_left = strlen(member);
+    char *in_ptr = (char *)(uintptr_t)member;
+    char *out_ptr = out_path;
+    size_t out_left = out_size - 1u;
+    size_t converted = s_iconv(cd, &in_ptr, &in_left, &out_ptr, &out_left);
+    int ok = converted != (size_t)-1 && in_left == 0u;
+    if (ok) {
+        size_t flush_res = s_iconv(cd, NULL, NULL, &out_ptr, &out_left);
+        if (flush_res == (size_t)-1) ok = 0;
+    }
+    s_iconv_close(cd);
+    if (!ok) {
+        out_path[0] = '\0';
+        return false;
+    }
+    *out_ptr = '\0';
+    return true;
+#else
+    size_t length = strlen(member);
+    if (length >= out_size) return false;
+    memcpy(out_path, member, length + 1u);
+    return true;
+#endif
 }
 
 /* POSIX file names are byte strings and this project's paths are UTF-8, so the
@@ -151,6 +259,12 @@ static int move_guarded(const char *from, const char *to, bool *no_links) {
     /* A kernel or file system without the flag answers with one of these (NFS, 9p, some FUSE file
        systems and some of Android's storage); any other refusal is about the names (#5565). */
     if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) return -1;
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renamex_np(from, to, RENAME_EXCL) == 0) return 0;
+    if (errno == EEXIST) return 1;
+    /* A file system without the flag answers with one of these, as above. Darwin's ENOTSUP is not
+       its EOPNOTSUPP. */
+    if (errno != ENOTSUP && errno != EINVAL) return -1;
 #endif
     return MOVE_NO_GUARD;
 }
@@ -196,6 +310,10 @@ static uint64_t move_clock_ms(void) {
 }
 
 /* An open file stops no move here. */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static void move_refused_as_held(void) { errno = EACCES; }
+#endif
+
 static int move_try(const char *from, const char *to, int (*move)(const char *, const char *), bool *held) {
     *held = false;
     return move(from, to);
@@ -258,12 +376,417 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
     return true;
 }
 
-bool nk_platform_keep_awake(bool on) {
-    (void)on;
+/* ---- Keeping the PC awake (#5855) ----
+
+   Both ways below use libraries the system has, by name and only while a request is made or held:
+   without them the answer is no. What holds a request ends with this process, so a launcher that
+   is killed never leaves the PC awake: on Linux the bus connections and logind's descriptor, on
+   macOS the assertion. */
+#if !defined(__ANDROID__)
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+void *(*g_nk_platform_test_awake_symbol)(const char *library, const char *name);
+int g_nk_platform_test_awake_answer_ms;
+#endif
+
+typedef void (*AwakeFn)(void);
+
+/* The function `name` of `library`, or NULL. The library stays loaded, as SDL's own use of it does. */
+static AwakeFn awake_symbol(const char *library, const char *name) {
+    AwakeFn fn = NULL;
+    void *found;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_nk_platform_test_awake_symbol) {
+        found = g_nk_platform_test_awake_symbol(library, name);
+        memcpy(&fn, &found, sizeof(fn));
+        return fn;
+    }
+#endif
+    void *handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) return NULL;
+    found = dlsym(handle, name);
+    memcpy(&fn, &found, sizeof(fn));
+    return fn;
+}
+
+/* Who asks and why: the desktop can show both in its power menu. */
+#define AWAKE_WHO "Nakagawa Recomp"
+#define AWAKE_WHY "Building a game"
+
+#if !defined(__APPLE__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* libdbus-1, by its public interface: its error struct, and the value types used here. */
+#define AWAKE_DBUS "libdbus-1.so.3"
+#define AWAKE_STRING ((int)'s')
+#define AWAKE_UINT32 ((int)'u')
+#define AWAKE_FD ((int)'h')
+#define AWAKE_END 0
+/* No service that works needs this long: then the next one is asked. */
+#define AWAKE_REPLY_MS 1000
+/* libdbus waits without end for a bus that takes a connection and says nothing. */
+#define AWAKE_ANSWER_MS 10000
+/* Where the D-Bus specification has the system bus. */
+#define AWAKE_SYSTEM_BUS "unix:path=/var/run/dbus/system_bus_socket"
+
+typedef struct {
+    const char *name, *message;
+    unsigned dummy1 : 1, dummy2 : 1, dummy3 : 1, dummy4 : 1, dummy5 : 1;
+    void *padding1;
+} AwakeDbusError;
+
+typedef struct {
+    void (*error_init)(AwakeDbusError *);
+    void (*error_free)(AwakeDbusError *);
+    void *(*open_private)(const char *, AwakeDbusError *);
+    uint32_t (*bus_register)(void *, AwakeDbusError *);
+    void (*set_exit_on_disconnect)(void *, uint32_t);
+    void (*set_change_sigpipe)(uint32_t);
+    void (*close)(void *);
+    void (*unref)(void *);
+    void (*flush)(void *);
+    uint32_t (*send)(void *, void *, uint32_t *);
+    void *(*send_and_block)(void *, void *, int, AwakeDbusError *);
+    void *(*new_call)(const char *, const char *, const char *, const char *);
+    void (*set_auto_start)(void *, uint32_t);
+    uint32_t (*append)(void *, int, ...);
+    uint32_t (*get)(void *, AwakeDbusError *, int, ...);
+    void (*message_unref)(void *);
+} AwakeDbus;
+
+static bool awake_dbus_load(AwakeDbus *dbus) {
+    const struct { const char *name; void *slot; } symbols[] = {
+        {"dbus_error_init", &dbus->error_init},
+        {"dbus_error_free", &dbus->error_free},
+        {"dbus_connection_open_private", &dbus->open_private},
+        {"dbus_bus_register", &dbus->bus_register},
+        {"dbus_connection_set_exit_on_disconnect", &dbus->set_exit_on_disconnect},
+        {"dbus_connection_set_change_sigpipe", &dbus->set_change_sigpipe},
+        {"dbus_connection_close", &dbus->close},
+        {"dbus_connection_unref", &dbus->unref},
+        {"dbus_connection_flush", &dbus->flush},
+        {"dbus_connection_send", &dbus->send},
+        {"dbus_connection_send_with_reply_and_block", &dbus->send_and_block},
+        {"dbus_message_new_method_call", &dbus->new_call},
+        {"dbus_message_set_auto_start", &dbus->set_auto_start},
+        {"dbus_message_append_args", &dbus->append},
+        {"dbus_message_get_args", &dbus->get},
+        {"dbus_message_unref", &dbus->message_unref},
+    };
+    for (size_t i = 0u; i < sizeof(symbols) / sizeof(symbols[0]); ++i) {
+        const AwakeFn fn = awake_symbol(AWAKE_DBUS, symbols[i].name);
+        if (!fn) return false;
+        memcpy(symbols[i].slot, &fn, sizeof(fn));
+    }
+    return true;
+}
+
+/* The desktops' own request, which keeps the PC from sleeping and lets the screen go dark. */
+static const struct {
+    const char *service, *path, *interface, *take_back;
+    bool gnome;
+} k_awake_desktops[] = {
+    /* GNOME, Cinnamon and MATE; flag 4 is "suspending the session or computer". */
+    {"org.gnome.SessionManager", "/org/gnome/SessionManager", "org.gnome.SessionManager",
+     "Uninhibit", true},
+    /* KDE Plasma and Xfce. */
+    {"org.freedesktop.PowerManagement", "/org/freedesktop/PowerManagement/Inhibit",
+     "org.freedesktop.PowerManagement.Inhibit", "UnInhibit", false},
+};
+#define AWAKE_GNOME_SUSPEND 4u
+
+/* The thread that asks, holds the request and gives it back. It runs only while there is something
+   to do or to hold, and it alone uses what is above the lock. */
+static struct {
+    AwakeDbus dbus;
+    void *session;     /* the session bus's connection, with the desktop's cookie, or NULL */
+    size_t desktop;
+    uint32_t cookie;
+    int logind;        /* logind's lock, or -1 */
+    /* Where the buses are, or "": written before the thread starts. */
+    char session_bus[NK_MAX_PATH + 32], system_bus[NK_MAX_PATH + 32];
+    /* Under the lock. */
+    bool running, wanted, held, refused;
+    struct timespec asked;     /* when `wanted` became true */
+} s_awake_linux;
+static pthread_mutex_t s_awake_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_awake_changed = PTHREAD_COND_INITIALIZER;
+
+static void awake_linux_close(const AwakeDbus *dbus, void *bus) {
+    if (!bus) return;
+    dbus->close(bus);
+    dbus->unref(bus);
+}
+
+static bool awake_linux_ask_desktop(const AwakeDbus *dbus, void *bus, size_t desktop,
+                                    uint32_t *cookie) {
+    const char *who = AWAKE_WHO, *why = AWAKE_WHY;
+    const uint32_t no_window = 0u, suspend = AWAKE_GNOME_SUSPEND;
+    void *call = dbus->new_call(k_awake_desktops[desktop].service, k_awake_desktops[desktop].path,
+                                k_awake_desktops[desktop].interface, "Inhibit");
+    void *reply = NULL;
+    AwakeDbusError error;
+    bool ok = call != NULL;
+    dbus->error_init(&error);
+    if (ok) {
+        /* A desktop that isn't running is not started for this. */
+        dbus->set_auto_start(call, 0u);
+        ok = k_awake_desktops[desktop].gnome
+            ? dbus->append(call, AWAKE_STRING, &who, AWAKE_UINT32, &no_window, AWAKE_STRING, &why,
+                           AWAKE_UINT32, &suspend, AWAKE_END)
+            : dbus->append(call, AWAKE_STRING, &who, AWAKE_STRING, &why, AWAKE_END);
+    }
+    if (ok) reply = dbus->send_and_block(bus, call, AWAKE_REPLY_MS, &error);
+    ok = reply && dbus->get(reply, &error, AWAKE_UINT32, cookie, AWAKE_END);
+    if (reply) dbus->message_unref(reply);
+    if (call) dbus->message_unref(call);
+    dbus->error_free(&error);
+    return ok;
+}
+
+/* Whether an address leads to sockets on this PC alone. Other kinds connect over the network (tcp:)
+   or start a program (unixexec:, autolaunch:). */
+static bool awake_linux_local(const char *address) {
+    for (;;) {
+        if (strncmp(address, "unix:", 5u) != 0) return false;
+        address = strchr(address, ';');
+        if (!address) return true;
+        ++address;
+    }
+}
+
+/* A bus's address: the one the session gives, else the usual one, or "" for none that is taken. */
+static void awake_linux_address(char *out, size_t size, const char *given, const char *usual) {
+    if (!given || !given[0]) given = usual;
+    const int n = awake_linux_local(given) ? snprintf(out, size, "%s", given) : -1;
+    if (n < 0 || (size_t)n >= size) out[0] = '\0';
+}
+
+/* The environment is read where it may change, on the launcher's own thread. */
+static void awake_linux_find_buses(void) {
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char usual[NK_MAX_PATH + 32];
+    const int n = runtime && runtime[0] == '/'
+        ? snprintf(usual, sizeof(usual), "unix:path=%s/bus", runtime) : -1;
+    if (n < 0 || (size_t)n >= sizeof(usual)) usual[0] = '\0';
+    awake_linux_address(s_awake_linux.session_bus, sizeof(s_awake_linux.session_bus),
+                        getenv("DBUS_SESSION_BUS_ADDRESS"), usual);
+    awake_linux_address(s_awake_linux.system_bus, sizeof(s_awake_linux.system_bus),
+                        getenv("DBUS_SYSTEM_BUS_ADDRESS"), AWAKE_SYSTEM_BUS);
+}
+
+/* A connection of our own to a bus. Only where it is known to be: libdbus alone could start one. */
+static void *awake_linux_bus(const AwakeDbus *dbus, const char *address) {
+    AwakeDbusError error;
+    void *bus;
+    if (!address[0]) return NULL;
+    dbus->error_init(&error);
+    bus = dbus->open_private(address, &error);
+    if (bus) dbus->set_exit_on_disconnect(bus, 0u);
+    if (bus && !dbus->bus_register(bus, &error)) {
+        awake_linux_close(dbus, bus);
+        bus = NULL;
+    }
+    dbus->error_free(&error);
+    return bus;
+}
+
+/* logind's "idle" lock, for a session without such a desktop. Not first: Plasma also keeps the
+   screen on for it. Not "sleep": that would refuse a person's own Sleep. */
+static int awake_linux_ask_logind(const AwakeDbus *dbus) {
+    const char *what = "idle", *who = AWAKE_WHO, *why = AWAKE_WHY, *mode = "block";
+    void *call = NULL, *reply = NULL, *bus;
+    AwakeDbusError error;
+    int fd = -1;
+    dbus->error_init(&error);
+    bus = awake_linux_bus(dbus, s_awake_linux.system_bus);
+    if (bus) {
+        call = dbus->new_call("org.freedesktop.login1", "/org/freedesktop/login1",
+                              "org.freedesktop.login1.Manager", "Inhibit");
+    }
+    if (call) {
+        dbus->set_auto_start(call, 0u);
+        if (dbus->append(call, AWAKE_STRING, &what, AWAKE_STRING, &who, AWAKE_STRING, &why,
+                         AWAKE_STRING, &mode, AWAKE_END))
+            reply = dbus->send_and_block(bus, call, AWAKE_REPLY_MS, &error);
+    }
+    if (reply && !dbus->get(reply, &error, AWAKE_FD, &fd, AWAKE_END)) fd = -1;
+    if (reply) dbus->message_unref(reply);
+    if (call) dbus->message_unref(call);
+    awake_linux_close(dbus, bus);
+    dbus->error_free(&error);
+    /* No build process may inherit it: the lock lasts as long as its last copy. */
+    if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        (void)close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+static bool awake_linux_ask(void) {
+    const AwakeDbus *dbus = &s_awake_linux.dbus;
+    s_awake_linux.logind = -1;
+    s_awake_linux.session = awake_linux_bus(dbus, s_awake_linux.session_bus);
+    for (size_t i = 0u; s_awake_linux.session &&
+                        i < sizeof(k_awake_desktops) / sizeof(k_awake_desktops[0]); ++i) {
+        s_awake_linux.desktop = i;
+        if (awake_linux_ask_desktop(dbus, s_awake_linux.session, i, &s_awake_linux.cookie))
+            return true;
+    }
+    awake_linux_close(dbus, s_awake_linux.session);
+    s_awake_linux.session = NULL;
+    s_awake_linux.logind = awake_linux_ask_logind(dbus);
+    return s_awake_linux.logind >= 0;
+}
+
+/* The desktop is told, and the connection it was asked on is closed, which ends the request even
+   when it does not listen. */
+static void awake_linux_give_back(void) {
+    const AwakeDbus *dbus = &s_awake_linux.dbus;
+    if (s_awake_linux.session) {
+        const size_t i = s_awake_linux.desktop;
+        void *call = dbus->new_call(k_awake_desktops[i].service, k_awake_desktops[i].path,
+                                    k_awake_desktops[i].interface, k_awake_desktops[i].take_back);
+        if (call) {
+            dbus->set_auto_start(call, 0u);
+            if (dbus->append(call, AWAKE_UINT32, &s_awake_linux.cookie, AWAKE_END) &&
+                dbus->send(s_awake_linux.session, call, NULL))
+                dbus->flush(s_awake_linux.session);
+            dbus->message_unref(call);
+        }
+        awake_linux_close(dbus, s_awake_linux.session);
+        s_awake_linux.session = NULL;
+    }
+    if (s_awake_linux.logind >= 0) (void)close(s_awake_linux.logind);
+    s_awake_linux.logind = -1;
+}
+
+/* Does what is wanted now, whatever was wanted when it began: an answer that comes after the build
+   ended is given back at once, and one that a second build waits for is kept for it. */
+static void *awake_linux_thread(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&s_awake_lock);
+    while (s_awake_linux.wanted || s_awake_linux.held) {
+        if (s_awake_linux.wanted && s_awake_linux.held) {
+            pthread_cond_wait(&s_awake_changed, &s_awake_lock);
+        } else if (s_awake_linux.held) {
+            s_awake_linux.held = false;
+            pthread_mutex_unlock(&s_awake_lock);
+            awake_linux_give_back();
+            pthread_mutex_lock(&s_awake_lock);
+        } else {
+            pthread_mutex_unlock(&s_awake_lock);
+            const bool held = awake_linux_ask();
+            pthread_mutex_lock(&s_awake_lock);
+            s_awake_linux.held = held;
+            if (!held) {
+                s_awake_linux.refused = s_awake_linux.wanted;
+                s_awake_linux.wanted = false;
+            }
+        }
+    }
+    s_awake_linux.running = false;
+    pthread_mutex_unlock(&s_awake_lock);
+    return NULL;
+}
+
+/* Under the lock. False when there is no libdbus or no thread. */
+static bool awake_linux_start(void) {
+    pthread_t thread;
+    if (!awake_dbus_load(&s_awake_linux.dbus)) return false;
+    s_awake_linux.dbus.set_change_sigpipe(0u);
+    awake_linux_find_buses();
+    if (pthread_create(&thread, NULL, awake_linux_thread, NULL) != 0) return false;
+    (void)pthread_detach(thread);
+    return true;
+}
+
+static bool awake_linux_too_long(void) {
+    int limit_ms = AWAKE_ANSWER_MS;
+    struct timespec now;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_nk_platform_test_awake_answer_ms > 0) limit_ms = g_nk_platform_test_awake_answer_ms;
+#endif
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
+    return (int64_t)(now.tv_sec - s_awake_linux.asked.tv_sec) * 1000 +
+           (now.tv_nsec - s_awake_linux.asked.tv_nsec) / 1000000 >= limit_ms;
+}
+
+static NkAwake awake_linux(bool on) {
+    NkAwake answer = NK_AWAKE_NO;
+    pthread_mutex_lock(&s_awake_lock);
+    if (on && !s_awake_linux.refused) {
+        if (!s_awake_linux.wanted) (void)clock_gettime(CLOCK_MONOTONIC, &s_awake_linux.asked);
+        s_awake_linux.wanted = true;
+        if (!s_awake_linux.running) s_awake_linux.running = awake_linux_start();
+        if (s_awake_linux.held) answer = NK_AWAKE_YES;
+        else if (s_awake_linux.running && !awake_linux_too_long()) answer = NK_AWAKE_ASKING;
+    }
+    /* A no was told, or the request is over: the next one is new. */
+    s_awake_linux.refused = false;
+    if (answer == NK_AWAKE_NO) s_awake_linux.wanted = false;
+    pthread_cond_signal(&s_awake_changed);
+    pthread_mutex_unlock(&s_awake_lock);
+    return answer;
+}
+#endif
+
+#if defined(__APPLE__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+#define AWAKE_CORE_FOUNDATION "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+#define AWAKE_IOKIT "/System/Library/Frameworks/IOKit.framework/IOKit"
+#define AWAKE_MAC_LEVEL_ON 255u        /* kIOPMAssertionLevelOn */
+#define AWAKE_MAC_UTF8 0x08000100u     /* kCFStringEncodingUTF8 */
+
+/* An assertion against idle sleep of the system; the display may still sleep. */
+static NkAwake awake_mac(bool on) {
+    static uint32_t held_id;
+    static bool held;
+    const void *(*make_string)(const void *, const char *, uint32_t);
+    void (*release)(const void *);
+    int (*create)(const void *, uint32_t, const void *, uint32_t *);
+    int (*give_back)(uint32_t);
+    AwakeFn fn[4];
+    if (on == held) return held ? NK_AWAKE_YES : NK_AWAKE_NO;
+    fn[0] = awake_symbol(AWAKE_CORE_FOUNDATION, "CFStringCreateWithCString");
+    fn[1] = awake_symbol(AWAKE_CORE_FOUNDATION, "CFRelease");
+    fn[2] = awake_symbol(AWAKE_IOKIT, "IOPMAssertionCreateWithName");
+    fn[3] = awake_symbol(AWAKE_IOKIT, "IOPMAssertionRelease");
+    if (!fn[0] || !fn[1] || !fn[2] || !fn[3]) return NK_AWAKE_NO;
+    memcpy(&make_string, &fn[0], sizeof(fn[0]));
+    memcpy(&release, &fn[1], sizeof(fn[1]));
+    memcpy(&create, &fn[2], sizeof(fn[2]));
+    memcpy(&give_back, &fn[3], sizeof(fn[3]));
+    if (!on) {
+        held = false;
+        return give_back(held_id) == 0 ? NK_AWAKE_NO : NK_AWAKE_YES;
+    }
+    const void *type = make_string(NULL, "PreventUserIdleSystemSleep", AWAKE_MAC_UTF8);
+    const void *name = make_string(NULL, AWAKE_WHO ": " AWAKE_WHY, AWAKE_MAC_UTF8);
+    held = type && name && create(type, AWAKE_MAC_LEVEL_ON, name, &held_id) == 0;
+    if (type) release(type);
+    if (name) release(name);
+    return held ? NK_AWAKE_YES : NK_AWAKE_NO;
+}
+#endif
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+NkAwake nk_platform_test_keep_awake(bool mac, bool on) {
+    return mac ? awake_mac(on) : awake_linux(on);
+}
+
+bool nk_platform_test_awake_busy(void) {
+    pthread_mutex_lock(&s_awake_lock);
+    const bool busy = s_awake_linux.running;
+    pthread_mutex_unlock(&s_awake_lock);
+    return busy;
+}
+#endif
+#endif
+
+NkAwake nk_platform_keep_awake(bool on) {
 #if defined(__ANDROID__)
-    return true;   /* BuildService holds the wake lock (player_host_build_state) */
+    return on ? NK_AWAKE_YES : NK_AWAKE_NO;   /* BuildService holds the wake lock (player_host_build_state) */
+#elif defined(__APPLE__)
+    return awake_mac(on);
 #else
-    return false;  /* logind and the desktops take it over D-Bus, which the player does not link */
+    return awake_linux(on);
 #endif
 }
 
@@ -683,7 +1206,17 @@ bool nk_platform_sync_file(FILE *f) {
     if (!f || fflush(f) != 0 || ferror(f)) return false;
     int fd = fileno(f);
     if (fd < 0) return false;
+#if defined(__APPLE__)
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+    /* Some non-Apple filesystems (e.g. FAT32/exFAT, SMB/NFS, RAM disks) return
+     * ENOTSUP, EINVAL, or ENOTTY for F_FULLFSYNC; fall back to fsync there. */
+    if (errno == ENOTSUP || errno == EINVAL || errno == ENOTTY) return fsync(fd) == 0;
+    return false;
+#else
     return fsync(fd) == 0;
+#endif
 }
 
 bool nk_platform_random_bytes(void *out, size_t n) {
@@ -1433,6 +1966,24 @@ bool nk_platform_get_executable_path(char *out_path, size_t max_len) {
     }
     out_path[length] = '\0';
     return true;
+#elif defined(__APPLE__)
+    uint32_t raw_cap = 0;
+    (void)_NSGetExecutablePath(NULL, &raw_cap);
+    if (raw_cap == 0) return false;
+    char *raw = (char *)malloc(raw_cap);
+    if (!raw) return false;
+    if (_NSGetExecutablePath(raw, &raw_cap) != 0) {
+        free(raw);
+        return false;
+    }
+    char *resolved = realpath(raw, NULL);
+    const char *src = resolved ? resolved : raw;
+    size_t len = strlen(src);
+    bool ok = len > 0 && len < max_len;
+    if (ok) memcpy(out_path, src, len + 1u);
+    free(resolved);
+    free(raw);
+    return ok;
 #else
     return false;
 #endif
@@ -1628,10 +2179,32 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
     if (file_id) *file_id = 0;
     if (!path || !*path || stat(path, &data) != 0) return;
     if (changed) {
+#if defined(__APPLE__)
+        *changed = (uint64_t)data.st_ctimespec.tv_sec * 1000000000ull + (uint64_t)data.st_ctimespec.tv_nsec;
+#else
         *changed = (uint64_t)data.st_ctim.tv_sec * 1000000000ull + (uint64_t)data.st_ctim.tv_nsec;
+#endif
     }
     if (volume) *volume = (uint64_t)data.st_dev;
     if (file_id) *file_id = (uint64_t)data.st_ino;
+}
+
+bool nk_platform_file_clock_past(uint64_t changed) {
+    for (int pauses = 0; pauses <= 100; pauses++) {
+        struct timespec stamp;
+        const struct timespec pause = {0, 1000000L};
+        /* Linux stamps a change with its coarse clock, which moves once a tick. */
+#if defined(CLOCK_REALTIME_COARSE)
+        if (clock_gettime(CLOCK_REALTIME_COARSE, &stamp) != 0) return false;
+#else
+        if (clock_gettime(CLOCK_REALTIME, &stamp) != 0) return false;
+#endif
+        const uint64_t now = (uint64_t)stamp.tv_sec * 1000000000ull + (uint64_t)stamp.tv_nsec;
+        if (now > changed) return true;
+        if (changed - now > 100000000u) return false;
+        nanosleep(&pause, NULL);
+    }
+    return false;
 }
 
 bool nk_platform_get_legacy_app_data_dir(char *out_path, size_t max_len) {
@@ -1782,6 +2355,7 @@ static bool posix_child_spawn(
     const char * const *envp,
     const char *working_directory,
     const char *output_log_path,
+    int relay_fd,
     NkProcessPriority priority,
     int inherited_lock_fd,
     int input_fd,
@@ -1798,9 +2372,12 @@ static bool posix_child_spawn(
 
     /* The log, the input and the status pipe all reach the child above the standard
        descriptors (posix_fd_above_standard), so moving one onto 0, 1 or 2 never replaces
-       another. child_input is input_fd, or this call's own copy of it. */
-    int output_fd = -1;
-    if (output_log_path && output_log_path[0]) {
+       another. child_input is input_fd, or this call's own copy of it. relay_fd, when not -1,
+       is the write end of a relayed game's output pipe (nk_platform_spawn_relayed_process): it
+       is already above them (posix_status_pipe), it is used in place of output_log_path, and
+       the caller keeps and closes it. */
+    int output_fd = relay_fd;
+    if (relay_fd < 0 && output_log_path && output_log_path[0]) {
         int opened = open(output_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
         if (opened < 0 || !posix_fd_above_standard(opened, &output_fd, true)) {
             out_process->spawn_error = errno;
@@ -1811,14 +2388,14 @@ static bool posix_child_spawn(
     int child_input = -1;
     if (input_fd >= 0 && !posix_fd_above_standard(input_fd, &child_input, false)) {
         out_process->spawn_error = errno;
-        if (output_fd >= 0) close(output_fd);
+        if (output_fd >= 0 && output_fd != relay_fd) close(output_fd);
         return false;
     }
 
     int status_pipe[2];
     if (posix_status_pipe(status_pipe) != 0) {
         out_process->spawn_error = errno;
-        if (output_fd >= 0) close(output_fd);
+        if (output_fd >= 0 && output_fd != relay_fd) close(output_fd);
         if (child_input != input_fd) close(child_input);
         return false;
     }
@@ -1826,7 +2403,7 @@ static bool posix_child_spawn(
     pid_t pid = fork();
     if (pid < 0) {
         out_process->spawn_error = errno;
-        if (output_fd >= 0) close(output_fd);
+        if (output_fd >= 0 && output_fd != relay_fd) close(output_fd);
         if (child_input != input_fd) close(child_input);
         close(status_pipe[0]);
         close(status_pipe[1]);
@@ -1926,7 +2503,7 @@ static bool posix_child_spawn(
     }
 
     close(status_pipe[1]);
-    if (output_fd >= 0) close(output_fd);
+    if (output_fd >= 0 && output_fd != relay_fd) close(output_fd);
     if (child_input != input_fd) close(child_input);
 
     /* Parent process: close race by setting child's process group */
@@ -2542,6 +3119,7 @@ typedef struct {
     const char * const *envp;
     const char *working_directory;
     const char *output_log_path;
+    int relay_fd;                /* the launcher's pipe for the game's output, or -1 */
     int lock_fd;
     NkProcessHandle *out_process;
     bool started;
@@ -2581,7 +3159,8 @@ static void *posix_game_starter(void *unused) {
         PosixGameStart *start = s_game_start;
         start->started = posix_child_spawn(start->executable_path, start->argv, start->envp,
                                            start->working_directory, start->output_log_path,
-                                           NK_PROCESS_PRIORITY_NORMAL, start->lock_fd, -1, true,
+                                           start->relay_fd, NK_PROCESS_PRIORITY_NORMAL,
+                                           start->lock_fd, -1, true,
                                            start->out_process);
         start->done = true;
         s_game_start = NULL;
@@ -2593,11 +3172,11 @@ static void *posix_game_starter(void *unused) {
 
 static bool posix_game_spawn(const char *executable_path, const char * const *argv,
                              const char * const *envp, const char *working_directory,
-                             const char *output_log_path, int lock_fd,
+                             const char *output_log_path, int relay_fd, int lock_fd,
                              NkProcessHandle *out_process) {
 #if defined(__linux__)
     PosixGameStart start = { executable_path, argv, envp, working_directory, output_log_path,
-                             lock_fd, out_process, false, false };
+                             relay_fd, lock_fd, out_process, false, false };
     (void)pthread_once(&s_game_starter_fork_once, posix_game_starter_watch_forks);
     pthread_mutex_lock(&s_game_starter_lock);
     if (!s_game_starter_runs) {
@@ -2624,13 +3203,13 @@ static bool posix_game_spawn(const char *executable_path, const char * const *ar
                     "it would outlive a launcher that ends without stopping it\n");
 #endif
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, lock_fd, -1, false, out_process);
+                             relay_fd, NK_PROCESS_PRIORITY_NORMAL, lock_fd, -1, false, out_process);
 }
 
 bool nk_platform_spawn_process(const char *executable_path, const char * const *argv,
                                const char * const *envp, const char *working_directory,
                                const char *output_log_path, NkProcessHandle *out_process) {
-    return posix_game_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
+    return posix_game_spawn(executable_path, argv, envp, working_directory, output_log_path, -1, -1,
                             out_process);
 }
 
@@ -2640,7 +3219,7 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                                       const NkFileLock *lock, NkProcessHandle *out_process) {
     if (!lock || !lock->held || lock->fd < 0) return false;
     return posix_game_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                            lock->fd, out_process);
+                            -1, lock->fd, out_process);
 }
 
 /* The child keeps a duplicate of the locked descriptor across exec (nk_platform.h). */
@@ -2654,7 +3233,7 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
                                            const char *output_log_path,
                                            NkProcessPriority priority,
                                            NkProcessHandle *out_process) {
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
                              priority, -1, -1, false, out_process);
 }
 
@@ -2678,7 +3257,7 @@ bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *
         return false;
     }
 #endif
-    return posix_child_spawn(executable_path, argv, environment, NULL, output_log_path,
+    return posix_child_spawn(executable_path, argv, environment, NULL, output_log_path, -1,
                              NK_PROCESS_PRIORITY_NORMAL, -1, input_fd, false, out_process);
 }
 
@@ -2693,7 +3272,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
         return false;
     }
 #endif
-    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+    return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
                              priority, -1, -1, false, out_process);
 }
 
@@ -2809,7 +3388,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
         out_process->spawn_error = EACCES;
         return false;
     }
-    if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+    if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
                            priority, -1, -1, false, out_process)) {
         return false;
     }
@@ -3857,6 +4436,15 @@ bool nk_platform_os_error_is_path_too_long(int os_error) {
 }
 
 bool nk_platform_os_error_is_held(int os_error) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* move_wait's own error for a file that a test holds. */
+    if (g_nk_platform_test_move_held) return os_error == EACCES;
+#endif
+    (void)os_error;
+    return false;
+}
+
+bool nk_platform_os_error_is_open_elsewhere(int os_error) {
     (void)os_error;
     return false;
 }
@@ -3947,6 +4535,280 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep) {
     if (!numbered_log_path(path, 1u, to, sizeof(to))) return false;
     if (rename(path, to) != 0 && errno != ENOENT) ok = false;
     return ok;
+}
+
+/* ---- A game's output through its launcher (#3750) ---------------------------------------- */
+
+struct NkOutputPipe {
+    int read_fd;
+};
+
+#if !defined(__ANDROID__)
+bool nk_platform_can_relay_game_output(void) {
+    return true;
+}
+
+bool nk_platform_spawn_relayed_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const NkFileLock *lock,
+                                       NkOutputPipe **out_pipe, NkProcessHandle *out_process) {
+    if (out_pipe) *out_pipe = NULL;
+    if (!executable_path || !out_pipe || !out_process) return false;
+    memset(out_process, 0, sizeof(*out_process));
+    if (lock && (!lock->held || lock->fd < 0)) return false;
+    NkOutputPipe *pipe_ends = (NkOutputPipe *)calloc(1u, sizeof(*pipe_ends));
+    if (!pipe_ends) {
+        out_process->spawn_error = ENOMEM;
+        return false;
+    }
+    /* Both ends close on exec: the child gets the write end only as its stdout and stderr
+       (dup2 clears the flag on those), so no other program the launcher starts holds it. */
+    int fds[2];
+    if (posix_status_pipe(fds) != 0) {
+        out_process->spawn_error = errno;
+        free(pipe_ends);
+        return false;
+    }
+    /* A game, so it ends with its launcher (posix_game_spawn). */
+    bool ok = posix_game_spawn(executable_path, argv, envp, working_directory, NULL, fds[1],
+                               lock ? lock->fd : -1, out_process);
+    close(fds[1]);
+    if (!ok) {
+        close(fds[0]);
+        free(pipe_ends);
+        return false;
+    }
+    pipe_ends->read_fd = fds[0];
+    *out_pipe = pipe_ends;
+    return true;
+}
+#else
+/* A title is an app process of its own here, which writes its run log itself. */
+bool nk_platform_can_relay_game_output(void) {
+    return false;
+}
+
+bool nk_platform_spawn_relayed_process(const char *executable_path,
+                                       const char *const *argv, const char *const *envp,
+                                       const char *working_directory, const NkFileLock *lock,
+                                       NkOutputPipe **out_pipe, NkProcessHandle *out_process) {
+    (void)executable_path;
+    (void)argv;
+    (void)envp;
+    (void)working_directory;
+    (void)lock;
+    if (out_pipe) *out_pipe = NULL;
+    if (out_process) {
+        memset(out_process, 0, sizeof(*out_process));
+        out_process->spawn_error = ENOTSUP;
+    }
+    return false;
+}
+#endif
+
+long nk_platform_output_pipe_read(NkOutputPipe *pipe_ends, void *buffer, size_t capacity,
+                                  unsigned timeout_ms, int *os_error) {
+    if (os_error) *os_error = 0;
+    if (!pipe_ends || pipe_ends->read_fd < 0 || !buffer || capacity == 0u) {
+        if (os_error) *os_error = EINVAL;
+        return NK_OUTPUT_PIPE_ERROR;
+    }
+    struct pollfd ready;
+    memset(&ready, 0, sizeof(ready));
+    ready.fd = pipe_ends->read_fd;
+    ready.events = POLLIN;
+    int timeout = timeout_ms > (unsigned)INT_MAX ? INT_MAX : (int)timeout_ms;
+    int polled = poll(&ready, 1u, timeout);
+    if (polled == 0) return NK_OUTPUT_PIPE_TIMEOUT;
+    if (polled < 0) {
+        if (errno == EINTR) return NK_OUTPUT_PIPE_TIMEOUT;
+        if (os_error) *os_error = errno;
+        return NK_OUTPUT_PIPE_ERROR;
+    }
+    size_t want = capacity > (size_t)LONG_MAX ? (size_t)LONG_MAX : capacity;
+    ssize_t got;
+    do {
+        got = read(pipe_ends->read_fd, buffer, want);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return NK_OUTPUT_PIPE_TIMEOUT;
+        if (os_error) *os_error = errno;
+        return NK_OUTPUT_PIPE_ERROR;
+    }
+    return (long)got;
+}
+
+void nk_platform_output_pipe_close(NkOutputPipe *pipe_ends) {
+    if (!pipe_ends) return;
+    if (pipe_ends->read_fd >= 0) close(pipe_ends->read_fd);
+    free(pipe_ends);
+}
+
+struct NkThread {
+    pthread_t thread;
+    void (*fn)(void *argument);
+    void *argument;
+};
+
+static void *posix_thread_main(void *parameter) {
+    NkThread *thread = (NkThread *)parameter;
+    thread->fn(thread->argument);
+    return NULL;
+}
+
+bool nk_platform_thread_start(NkThread **out_thread, void (*fn)(void *argument), void *argument) {
+    if (!out_thread) return false;
+    *out_thread = NULL;
+    if (!fn) return false;
+    NkThread *thread = (NkThread *)calloc(1u, sizeof(*thread));
+    if (!thread) return false;
+    thread->fn = fn;
+    thread->argument = argument;
+    if (pthread_create(&thread->thread, NULL, posix_thread_main, thread) != 0) {
+        free(thread);
+        return false;
+    }
+    *out_thread = thread;
+    return true;
+}
+
+void nk_platform_thread_join(NkThread *thread) {
+    if (!thread) return;
+    (void)pthread_join(thread->thread, NULL);
+    free(thread);
+}
+
+struct NkMutex {
+    pthread_mutex_t mutex;
+};
+
+NkMutex *nk_platform_mutex_create(void) {
+    NkMutex *mutex = (NkMutex *)calloc(1u, sizeof(*mutex));
+    if (mutex && pthread_mutex_init(&mutex->mutex, NULL) != 0) {
+        free(mutex);
+        mutex = NULL;
+    }
+    return mutex;
+}
+
+void nk_platform_mutex_lock(NkMutex *mutex) {
+    (void)pthread_mutex_lock(&mutex->mutex);
+}
+
+void nk_platform_mutex_unlock(NkMutex *mutex) {
+    (void)pthread_mutex_unlock(&mutex->mutex);
+}
+
+void nk_platform_mutex_destroy(NkMutex *mutex) {
+    if (!mutex) return;
+    (void)pthread_mutex_destroy(&mutex->mutex);
+    free(mutex);
+}
+
+FILE *nk_platform_run_file_open(const char *path) {
+    if (!path || !path[0]) {
+        errno = EINVAL;
+        return NULL;
+    }
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return NULL;
+    struct stat st;
+    /* The lock is what tells a later launcher's clean-up that this file is in use. */
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int saved = errno != 0 ? errno : EINVAL;
+        if (fstat(fd, &st) == 0 && !S_ISREG(st.st_mode)) saved = EINVAL;
+        close(fd);
+        errno = saved;
+        return NULL;
+    }
+    FILE *file = fdopen(fd, "r+b");
+    if (!file) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+    }
+    return file;
+}
+
+bool nk_platform_file_truncate(FILE *file, uint64_t size) {
+    if (!file || size > (uint64_t)INT64_MAX || fflush(file) != 0) return false;
+    return ftruncate(fileno(file), (off_t)size) == 0;
+}
+
+bool nk_platform_process_id_running(int process_id) {
+    if (process_id <= 0) return false;
+    if (kill((pid_t)process_id, 0) == 0) return true;
+    return errno == EPERM;
+}
+
+/* The file `name` of the open folder `dir`: whatever is put in the folder's own place meanwhile,
+   every step below stays in the folder that was opened. */
+static NkLeftBehindResult remove_left_behind_in(int dir, const char *name) {
+    struct stat named;
+    if (fstatat(dir, name, &named, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? NK_LEFT_BEHIND_GONE : NK_LEFT_BEHIND_FAILED;
+    }
+    if (!S_ISREG(named.st_mode)) return NK_LEFT_BEHIND_NOT_PLAIN;
+    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) return NK_LEFT_BEHIND_GONE;
+        if (errno == ELOOP) return NK_LEFT_BEHIND_NOT_PLAIN;
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    struct stat opened;
+    if (fstat(fd, &opened) != 0 || !S_ISREG(opened.st_mode) ||
+        opened.st_dev != named.st_dev || opened.st_ino != named.st_ino) {
+        close(fd);
+        return NK_LEFT_BEHIND_NOT_PLAIN;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int saved = errno;
+        close(fd);
+        if (saved == EWOULDBLOCK || saved == EAGAIN) return NK_LEFT_BEHIND_HELD;
+        errno = saved;
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    /* Holding the lock, unlink the name only while it still names the file checked. */
+    NkLeftBehindResult result = NK_LEFT_BEHIND_REMOVED;
+    struct stat again;
+    if (fstatat(dir, name, &again, AT_SYMLINK_NOFOLLOW) != 0) {
+        result = errno == ENOENT ? NK_LEFT_BEHIND_GONE : NK_LEFT_BEHIND_FAILED;
+    } else if (again.st_dev != opened.st_dev || again.st_ino != opened.st_ino ||
+               !S_ISREG(again.st_mode)) {
+        result = NK_LEFT_BEHIND_NOT_PLAIN;
+    } else if (unlinkat(dir, name, 0) != 0) {
+        result = errno == ENOENT ? NK_LEFT_BEHIND_GONE : NK_LEFT_BEHIND_FAILED;
+    }
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return result;
+}
+
+NkLeftBehindResult nk_platform_remove_left_behind_file(const char *path) {
+    const char *slash = path ? strrchr(path, '/') : NULL;
+    const char *name = slash ? slash + 1 : path;
+    if (!name || !name[0]) {
+        errno = EINVAL;
+        return NK_LEFT_BEHIND_FAILED;
+    }
+    char folder[NK_MAX_PATH] = ".";
+    if (slash) {
+        size_t length = slash == path ? 1u : (size_t)(slash - path); /* "/name" lies in "/" */
+        if (length >= sizeof(folder)) {
+            errno = ENAMETOOLONG;
+            return NK_LEFT_BEHIND_FAILED;
+        }
+        memcpy(folder, path, length);
+        folder[length] = '\0';
+    }
+    int dir = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return errno == ENOENT ? NK_LEFT_BEHIND_GONE : NK_LEFT_BEHIND_FAILED;
+    NkLeftBehindResult result = remove_left_behind_in(dir, name);
+    int saved = errno;
+    close(dir);
+    errno = saved;
+    return result;
 }
 
 /* No scanner stands between open and the file here, so one thread opens them all. */

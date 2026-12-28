@@ -6,7 +6,8 @@
    section 4.3.7 (local header), 4.3.9 (data descriptor), 4.3.12 (central
    directory header), 4.3.16 (end of central directory record), 4.3.14-4.3.15
    (the ZIP64 records), 4.4.4 (general purpose flags), 4.4.5 (method 8,
-   DEFLATE) and 4.5.3 (the ZIP64 extra field). */
+   DEFLATE), 4.5.3 (the ZIP64 extra field) and 4.5.5 (the NTFS extra field, for
+   each file's own write time). */
 
 #include "nk_zip.h"
 #include "nk_psp_inflate.h"
@@ -40,6 +41,10 @@
 #define ZIP_FLAG_UTF8 0x0800u
 #define ZIP_FLAG_MASKED_HEADERS 0x2000u
 #define ZIP_EXTRA_ZIP64 0x0001u
+#define ZIP_EXTRA_NTFS 0x000Au
+#define ZIP_NTFS_TIMES 0x0001u          /* its attribute with the three file times */
+#define ZIP_NTFS_FIELD_SIZE 36u         /* the whole block the writer makes */
+#define ZIP_NTFS_UNIX_EPOCH INT64_C(11644473600)  /* seconds from 1601-01-01 to 1970-01-01 */
 #define ZIP_VERSION_STORED 10u   /* 1.0: stored entries and folders */
 #define ZIP_VERSION_MADE_BY 20u  /* 2.0, MS-DOS attributes */
 #define ZIP_DOS_FOLDER 0x10u
@@ -124,6 +129,7 @@ static NkZipStatus zip_fail(NkZipError *err, NkZipStatus status, const char *nam
         size_t n = 0;
         err->status = status;
         err->output = NK_ZIP_OUTPUT_OK;
+        err->os_error = 0;
         if (name) {
             for (size_t i = 0; i < name_size && n + 1 < sizeof(err->entry); ++i) {
                 unsigned char c = (unsigned char)name[i];
@@ -139,6 +145,7 @@ static NkZipStatus zip_ok(NkZipError *err) {
     if (err) {
         err->status = NK_ZIP_OK;
         err->output = NK_ZIP_OUTPUT_OK;
+        err->os_error = 0;
         err->entry[0] = '\0';
     }
     return NK_ZIP_OK;
@@ -218,6 +225,66 @@ static void wr32(uint8_t *p, uint32_t v) {
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
     p[2] = (uint8_t)((v >> 16) & 0xFFu);
     p[3] = (uint8_t)(v >> 24);
+}
+#endif
+
+/* ---- A file's write time: the NTFS extra field (APPNOTE 4.5.5) ---- */
+
+#ifndef NK_ZIP_NO_HOST_IO
+/* The time as 100 ns steps since 1601 (UTC); 0, the field's "no time", when it has none. */
+static uint64_t zip_ntfs_ticks(NkFileWriteTime when) {
+    if (when.seconds <= -ZIP_NTFS_UNIX_EPOCH ||
+        when.seconds >= INT64_MAX / 10000000 - ZIP_NTFS_UNIX_EPOCH) {
+        return 0u;
+    }
+    return (uint64_t)(when.seconds + ZIP_NTFS_UNIX_EPOCH) * 10000000u +
+           when.nanoseconds / 100u;
+}
+
+static NkFileWriteTime zip_ntfs_time(uint64_t ticks) {
+    NkFileWriteTime when;
+    when.seconds = (int64_t)(ticks / 10000000u) - ZIP_NTFS_UNIX_EPOCH;
+    when.nanoseconds = (uint32_t)(ticks % 10000000u) * 100u;
+    return when;
+}
+
+/* The block for one file: header, reserved word, then the time as the write, access and
+   creation time, since a save has only the one that matters. */
+static void zip_ntfs_field(uint8_t out[ZIP_NTFS_FIELD_SIZE], uint64_t ticks) {
+    wr16(out, ZIP_EXTRA_NTFS);
+    wr16(out + 2, (uint16_t)(ZIP_NTFS_FIELD_SIZE - 4u));
+    wr32(out + 4, 0u);
+    wr16(out + 8, ZIP_NTFS_TIMES);
+    wr16(out + 10, 24u);
+    for (size_t at = 12u; at < ZIP_NTFS_FIELD_SIZE; at += 8u) {
+        wr32(out + at, (uint32_t)(ticks & 0xFFFFFFFFu));
+        wr32(out + at + 4u, (uint32_t)(ticks >> 32));
+    }
+}
+
+/* The write time in an extra field that zip_extra_scan accepted, or 0 when it holds none, as in
+   a backup made before the times were kept. A block that is cut short holds none. */
+static uint64_t zip_ntfs_find(const uint8_t *extra, size_t size) {
+    size_t at = 0;
+    while (size - at >= 4u) {
+        const uint8_t *block = extra + at + 4u;
+        size_t len = nk_read_le16(extra + at + 2);
+        if (nk_read_le16(extra + at) == ZIP_EXTRA_NTFS) {
+            size_t tag = 4u;
+            while (tag <= len && len - tag >= 4u) {
+                size_t tag_size = nk_read_le16(block + tag + 2);
+                if (tag_size > len - tag - 4u) break;
+                if (nk_read_le16(block + tag) == ZIP_NTFS_TIMES && tag_size >= 8u) {
+                    uint64_t ticks = (uint64_t)nk_read_le32(block + tag + 8) << 32 |
+                                     nk_read_le32(block + tag + 4);
+                    return ticks <= (uint64_t)INT64_MAX ? ticks : 0u;
+                }
+                tag += 4u + tag_size;
+            }
+        }
+        at += 4u + len;
+    }
+    return 0u;
 }
 #endif
 
@@ -454,6 +521,9 @@ typedef struct {
     uint32_t packed;       /* in the archive; the same as size when stored */
     uint32_t local_offset;
     uint64_t data_offset;
+#ifndef NK_ZIP_NO_HOST_IO
+    uint64_t write_ticks;  /* zip_ntfs_find; 0: the archive has no time for it */
+#endif
     bool folder;
 } ZipEntry;
 
@@ -758,6 +828,9 @@ static NkZipStatus zip_reader_parse(NkZipReader *r, NkZipError *err) {
         e->packed = packed;
         e->local_offset = local;
         e->folder = folder;
+#ifndef NK_ZIP_NO_HOST_IO
+        e->write_ticks = zip_ntfs_find(h + ZIP_CENTRAL_SIZE + name_size, extra_size);
+#endif
         refs[i].name = e->name;
         refs[i].size = folder ? (size_t)name_size - 1u : name_size;
         refs[i].folder = folder;
@@ -1049,6 +1122,13 @@ void nk_zip_reader_close(NkZipReader *reader) {
 
 /* ---- Host folders and the disk ---- */
 
+static NkZipStatus zip_fail_host(NkZipError *err, NkZipStatus status, const char *name,
+                                 size_t name_size, int os_error) {
+    zip_fail(err, status, name, name_size);
+    if (err) err->os_error = os_error;
+    return status;
+}
+
 #if defined(NK_SAVES_TEST_SEAMS)
 static unsigned s_seam_calls[NK_ZIP_SEAM_COUNT];
 static unsigned s_seam_fail_at[NK_ZIP_SEAM_COUNT];
@@ -1143,7 +1223,8 @@ NkZipStatus nk_zip_reader_open_file_with(NkZipReader **out, const char *path,
     *out = NULL;
     if (!path || !path[0]) return zip_fail(err, NK_ZIP_ERR_ARGUMENT, NULL, 0);
     file = nk_fopen_utf8(path, "rb");
-    if (!file) return zip_fail(err, NK_ZIP_ERR_IO, NULL, 0);
+    if (!file) return zip_fail_host(err, NK_ZIP_ERR_IO, NULL, 0,
+                                    nk_platform_last_stream_error());
     return nk_zip_reader_open_stream_with(out, file, options, err);
 }
 
@@ -1164,8 +1245,9 @@ NkZipStatus nk_zip_reader_open_stream_with(NkZipReader **out, FILE *file,
     }
     r->file = file;
     if (nk_fseek64(r->file, 0, SEEK_END) != 0 || (size = nk_ftell64(r->file)) < 0) {
+        const int os_error = nk_platform_last_stream_error();
         nk_zip_reader_close(r);
-        return zip_fail(err, NK_ZIP_ERR_IO, NULL, 0);
+        return zip_fail_host(err, NK_ZIP_ERR_IO, NULL, 0, os_error);
     }
     r->size = (uint64_t)size;
     if (r->size < ZIP_END_SIZE) {
@@ -1232,6 +1314,12 @@ NkZipStatus nk_zip_reader_extract(NkZipReader *reader, const char *folder, NkZip
         f = nk_fopen_utf8(path, "wb");
         if (!f) return zip_fail(err, NK_ZIP_ERR_IO, e->name, e->name_size);
         status = zip_stream_entry(reader, e, zip_file_sink, f, err);
+        /* The save's date, which the game's list shows and sorts by (#5626). Where the file
+           system takes no such time, only the date is lost; a write that fails here still
+           fails the sync below. */
+        if (status == NK_ZIP_OK && e->write_ticks != 0u) {
+            (void)nk_platform_set_file_write_time(f, zip_ntfs_time(e->write_ticks));
+        }
         if (status == NK_ZIP_OK &&
             (zip_seam(NK_ZIP_SEAM_EXTRACT_FAIL) || !zip_sync_file(f))) {
             status = zip_fail(err, NK_ZIP_ERR_IO, e->name, e->name_size);
@@ -1256,6 +1344,7 @@ typedef struct {
     uint32_t crc;
     uint32_t size;
     uint32_t offset;
+    uint64_t write_ticks;    /* zip_ntfs_ticks; 0: no time is written */
     bool folder;
 } ZipWriterEntry;
 
@@ -1271,6 +1360,7 @@ struct NkZipWriter {
     uint64_t offset;
     NkZipStatus failed;      /* the first failure; every later call returns it */
     NkZipOutput failed_output;
+    int failed_os_error;
     char failed_entry[160];
     const NkZipWatch *watch; /* nk_zip_write_watched, or NULL */
     uint8_t *chunk;
@@ -1280,6 +1370,7 @@ static NkZipStatus zip_writer_note(NkZipWriter *w, NkZipError *err, const NkZipE
     if (w && w->failed == NK_ZIP_OK) {
         w->failed = failure->status;
         w->failed_output = failure->output;
+        w->failed_os_error = failure->os_error;
         memcpy(w->failed_entry, failure->entry, sizeof(w->failed_entry));
     }
     if (err) *err = *failure;
@@ -1290,6 +1381,7 @@ static NkZipStatus zip_writer_fail(NkZipWriter *w, NkZipError *err, NkZipStatus 
                                    const char *name, size_t name_size) {
     NkZipError local;
     zip_fail(&local, status, name, name_size);
+    if (status == NK_ZIP_ERR_IO) local.os_error = nk_platform_last_stream_error();
     return zip_writer_note(w, err, &local);
 }
 
@@ -1297,10 +1389,12 @@ static NkZipStatus zip_writer_fail(NkZipWriter *w, NkZipError *err, NkZipStatus 
    while the stream's error still says why. */
 static NkZipStatus zip_output_fail(NkZipWriter *w, NkZipError *err, const char *name,
                                    size_t name_size) {
-    const bool full = nk_platform_os_error_is_disk_full(nk_platform_last_stream_error());
+    const int os_error = nk_platform_last_stream_error();
+    const bool full = nk_platform_os_error_is_disk_full(os_error);
     NkZipError local;
     zip_fail(&local, NK_ZIP_ERR_IO, name, name_size);
     local.output = full ? NK_ZIP_OUTPUT_FULL : NK_ZIP_OUTPUT_FAILED;
+    local.os_error = os_error;
     return zip_writer_note(w, err, &local);
 }
 
@@ -1309,6 +1403,7 @@ static NkZipStatus zip_writer_failed(const NkZipWriter *w, NkZipError *err) {
     if (err) {
         err->status = w->failed;
         err->output = w->failed_output;
+        err->os_error = w->failed_os_error;
         memcpy(err->entry, w->failed_entry, sizeof(err->entry));
     }
     return w->failed;
@@ -1470,6 +1565,10 @@ NkZipStatus nk_zip_writer_add_file(NkZipWriter *writer, const char *name, const 
     if (status != NK_ZIP_OK) return status;
     in = nk_fopen_utf8(host_path, "rb");
     if (!in) return zip_writer_fail(writer, err, NK_ZIP_ERR_IO, name, name_size);
+    {
+        NkFileWriteTime when;
+        if (nk_platform_file_write_time(in, &when)) e->write_ticks = zip_ntfs_ticks(when);
+    }
     for (;;) {
         size_t got = fread(writer->chunk, 1, ZIP_CHUNK, in);
         if (got == 0) break;
@@ -1491,8 +1590,9 @@ NkZipStatus nk_zip_writer_add_file(NkZipWriter *writer, const char *name, const 
         }
     }
     if (ferror(in)) {
+        status = zip_writer_fail(writer, err, NK_ZIP_ERR_IO, name, name_size);
         fclose(in);
-        return zip_writer_fail(writer, err, NK_ZIP_ERR_IO, name, name_size);
+        return status;
     }
     fclose(in);
     /* The CRC and sizes go back into the local header (offset 14). */
@@ -1560,6 +1660,9 @@ NkZipStatus nk_zip_writer_finish(NkZipWriter *writer, NkZipError *err) {
     central_offset = writer->offset;
     for (size_t i = 0; i < writer->count && status == NK_ZIP_OK; ++i) {
         const ZipWriterEntry *e = &writer->entries[i];
+        uint8_t times[ZIP_NTFS_FIELD_SIZE];
+        const size_t extra_size = e->write_ticks != 0u ? sizeof(times) : 0u;
+        zip_ntfs_field(times, e->write_ticks);
         wr32(h, ZIP_SIG_CENTRAL);
         wr16(h + 4, ZIP_VERSION_MADE_BY);
         wr16(h + 6, ZIP_VERSION_STORED);
@@ -1571,17 +1674,18 @@ NkZipStatus nk_zip_writer_finish(NkZipWriter *writer, NkZipError *err) {
         wr32(h + 20, e->size);
         wr32(h + 24, e->size);
         wr16(h + 28, e->name_size);
-        wr16(h + 30, 0u);
+        wr16(h + 30, (uint16_t)extra_size);
         wr16(h + 32, 0u);
         wr16(h + 34, 0u);
         wr16(h + 36, 0u);
         wr32(h + 38, e->folder ? ZIP_DOS_FOLDER : 0u);
         wr32(h + 42, e->offset);
         if (fwrite(h, 1, sizeof(h), writer->file) != sizeof(h) ||
-            fwrite(e->name, 1, e->name_size, writer->file) != e->name_size) {
+            fwrite(e->name, 1, e->name_size, writer->file) != e->name_size ||
+            fwrite(times, 1, extra_size, writer->file) != extra_size) {
             status = zip_output_fail(writer, err, e->name, e->name_size);
         }
-        writer->offset += ZIP_CENTRAL_SIZE + e->name_size;
+        writer->offset += ZIP_CENTRAL_SIZE + e->name_size + extra_size;
     }
     if (status == NK_ZIP_OK && writer->offset > 0xFFFFFFFFull) {
         status = zip_fail(err, NK_ZIP_ERR_TOO_LARGE, NULL, 0);
@@ -1697,9 +1801,10 @@ static NkZipStatus zip_walk_tree(const char *host, const char *relative, unsigne
     }
     size_t skipped = 0;
     if (!zip_list_folder(host, zip_list_add, &list, &skipped) || list.failed) {
+        const int os_error = list.failed ? 0 : nk_platform_last_os_error();
         zip_listing_free(&list);
-        return zip_fail(err, list.failed ? NK_ZIP_ERR_NO_MEMORY : NK_ZIP_ERR_IO,
-                               relative, strlen(relative));
+        return zip_fail_host(err, list.failed ? NK_ZIP_ERR_NO_MEMORY : NK_ZIP_ERR_IO,
+                             relative, strlen(relative), os_error);
     }
     /* An entry the listing left out would be missing from the backup without a word,
        and whatever deletes the folder after a backup would delete it unsaved. */
@@ -1780,26 +1885,29 @@ static NkZipStatus zip_confirm_tree_entry(void *ctx, const char *name, const cha
         return zip_fail(err, NK_ZIP_ERR_CHANGED, name, length);
     }
     ++confirm->next;
+    /* Asked, but with no bytes: this reading is not a part of the work that a total counts. */
+    if (!zip_go_on(w->watch, 0u)) return zip_fail(err, NK_ZIP_ERR_STOPPED, name, length);
     if (folder) return NK_ZIP_OK;
     FILE *file = nk_platform_open_regular_file_shared(path);
     if (!file) {
-        return zip_fail(err, nk_platform_path_missing(path) ? NK_ZIP_ERR_CHANGED : NK_ZIP_ERR_IO,
-                        name, length);
+        const int os_error = nk_platform_last_os_error();
+        return zip_fail_host(err, nk_platform_path_missing(path) ? NK_ZIP_ERR_CHANGED : NK_ZIP_ERR_IO,
+                             name, length, os_error);
     }
     uint64_t size = 0;
     uint32_t crc = 0;
     size_t got;
-    while (size <= e->size && (got = fread(w->chunk, 1, ZIP_CHUNK, file)) != 0) {
-        if (!zip_go_on(w->watch, got)) {
-            fclose(file);
-            return zip_fail(err, NK_ZIP_ERR_STOPPED, name, length);
-        }
+    bool stopped = false;
+    while (!stopped && size <= e->size && (got = fread(w->chunk, 1, ZIP_CHUNK, file)) != 0) {
         size += got;
         crc = zip_crc_update(crc, w->chunk, got);
+        stopped = !zip_go_on(w->watch, 0u);
     }
     const bool unread = ferror(file) != 0;
+    const int os_error = unread ? nk_platform_last_stream_error() : 0;
     fclose(file);
-    if (unread) return zip_fail(err, NK_ZIP_ERR_IO, name, length);
+    if (stopped) return zip_fail(err, NK_ZIP_ERR_STOPPED, name, length);
+    if (unread) return zip_fail_host(err, NK_ZIP_ERR_IO, name, length, os_error);
     if (size != e->size || crc != e->crc) return zip_fail(err, NK_ZIP_ERR_CHANGED, name, length);
     return NK_ZIP_OK;
 }
@@ -1816,7 +1924,8 @@ static NkZipStatus zip_visit_tree(const char *folder, const char *const *paths, 
 
 static NkZipStatus zip_write_tree_once(const char *folder, const char *const *paths, size_t count,
                                        const char *zip_path, uint16_t dos_date, uint16_t dos_time,
-                                       const NkZipWatch *watch, ZipTreeWrite *write, NkZipError *err) {
+                                       const NkZipWatch *watch, ZipTreeWrite *write,
+                                       NkZipError *err) {
     NkZipWriter *w = NULL;
     NkZipStatus status = nk_zip_writer_open(&w, zip_path, dos_date, dos_time, err);
     if (status != NK_ZIP_OK) return status;
@@ -1846,8 +1955,8 @@ static NkZipStatus zip_write_tree_once(const char *folder, const char *const *pa
 
 static NkZipStatus zip_write_tree(const char *folder, const char *const *paths, size_t count,
                                   const char *zip_path, uint16_t dos_date, uint16_t dos_time,
-                                  size_t *out_entries, uint64_t *out_bytes, const NkZipWatch *watch,
-                                  NkZipError *err) {
+                                  size_t *out_entries, uint64_t *out_bytes,
+                                  const NkZipWatch *watch, NkZipError *err) {
     ZipTreeWrite write;
     NkZipStatus status = zip_write_tree_once(folder, paths, count, zip_path, dos_date, dos_time,
                                              watch, &write, err);
@@ -1909,7 +2018,8 @@ static NkZipStatus zip_digest_tree_entry(void *ctx, const char *name, const char
         /* Also one another program is writing (#5900). When the digest is the last backup's,
            that backup holds what was read; else the new backup checks for changes. */
         FILE *file = nk_platform_open_regular_file_shared(path);
-        if (!file) return zip_fail(err, NK_ZIP_ERR_IO, entry, (size_t)length);
+        if (!file) return zip_fail_host(err, NK_ZIP_ERR_IO, entry, (size_t)length,
+                                        nk_platform_last_os_error());
         size_t size;
         while ((size = fread(tree->chunk, 1, sizeof(tree->chunk), file)) != 0) {
             tree->bytes += size;
@@ -1919,9 +2029,17 @@ static NkZipStatus zip_digest_tree_entry(void *ctx, const char *name, const char
             }
             nk_sha256_update(&content, tree->chunk, size);
         }
-        if (ferror(file)) status = NK_ZIP_ERR_IO;
-        if (fclose(file) != 0) status = NK_ZIP_ERR_IO;
-        if (status != NK_ZIP_OK) return zip_fail(err, status, entry, (size_t)length);
+        int os_error = 0;
+        if (ferror(file)) {
+            status = NK_ZIP_ERR_IO;
+            os_error = nk_platform_last_stream_error();
+        }
+        if (fclose(file) != 0) {
+            status = NK_ZIP_ERR_IO;
+            if (!os_error) os_error = nk_platform_last_stream_error();
+        }
+        if (status != NK_ZIP_OK)
+            return zip_fail_host(err, status, entry, (size_t)length, os_error);
     }
     zip_digest_entry(&tree->hash, entry, &content);
     return NK_ZIP_OK;
@@ -2067,20 +2185,59 @@ NkZipStatus nk_zip_write_watched(const char *folder, const char *const *paths, s
                                  const NkZipWatch *watch, NkZipError *err) {
     if (out_entries) *out_entries = 0;
     if (out_bytes) *out_bytes = 0;
-    if (!zip_paths_ok(folder, paths, count) || !zip_path || !zip_path[0])
+    if (!zip_paths_ok(folder, paths, count) || !zip_path || !zip_path[0]) {
         return zip_fail(err, NK_ZIP_ERR_ARGUMENT, NULL, 0);
+    }
     if (!nk_platform_dir_exists(folder)) return zip_fail(err, NK_ZIP_ERR_IO, NULL, 0);
-    return zip_write_tree(folder, paths, count, zip_path, dos_date, dos_time,
-                          out_entries, out_bytes, watch, err);
+    return zip_write_tree(folder, paths, count, zip_path, dos_date, dos_time, out_entries, out_bytes,
+                          watch, err);
 }
 
 NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, size_t count,
                                const char *zip_path, uint16_t dos_date, uint16_t dos_time,
                                size_t *out_entries, uint64_t *out_bytes, NkZipError *err) {
-    static const char *const none[1] = {NULL};
     if (!paths && count) return zip_fail(err, NK_ZIP_ERR_ARGUMENT, NULL, 0);
+    static const char *const none[1] = {NULL};
     return nk_zip_write_watched(folder, paths ? paths : none, count, zip_path, dos_date, dos_time,
                                 out_entries, out_bytes, NULL, err);
+}
+
+typedef struct {
+    size_t entries;
+    uint64_t bytes;
+    const NkZipWatch *watch;
+} ZipTreeMeasure;
+
+static NkZipStatus zip_measure_tree_entry(void *ctx, const char *name, const char *path,
+                                          bool folder, NkZipError *err) {
+    ZipTreeMeasure *tree = (ZipTreeMeasure *)ctx;
+    if (!zip_go_on(tree->watch, 0u)) return zip_fail(err, NK_ZIP_ERR_STOPPED, name, strlen(name));
+    if (++tree->entries > NK_ZIP_MAX_ENTRIES) {
+        return zip_fail(err, NK_ZIP_ERR_TOO_MANY_ENTRIES, name, strlen(name));
+    }
+    if (folder) return NK_ZIP_OK;
+    int64_t size = nk_platform_get_file_size(path);
+    if (size < 0) return zip_fail(err, NK_ZIP_ERR_IO, name, strlen(name));
+    if ((uint64_t)size > NK_ZIP_MAX_TOTAL_BYTES - tree->bytes) {
+        return zip_fail(err, NK_ZIP_ERR_TOO_LARGE, name, strlen(name));
+    }
+    tree->bytes += (uint64_t)size;
+    return NK_ZIP_OK;
+}
+
+NkZipStatus nk_zip_measure_paths(const char *folder, const char *const *paths, size_t count,
+                                 size_t *out_entries, uint64_t *out_bytes,
+                                 const NkZipWatch *watch, NkZipError *err) {
+    ZipTreeMeasure tree = {0};
+    tree.watch = watch;
+    if (out_entries) *out_entries = 0;
+    if (out_bytes) *out_bytes = 0;
+    if (!zip_paths_ok(folder, paths, count)) return zip_fail(err, NK_ZIP_ERR_ARGUMENT, NULL, 0);
+    NkZipStatus status = zip_visit_paths(folder, paths, count, zip_measure_tree_entry, &tree, err);
+    if (status != NK_ZIP_OK) return status;
+    if (out_entries) *out_entries = tree.entries;
+    if (out_bytes) *out_bytes = tree.bytes;
+    return zip_ok(err);
 }
 
 NkZipStatus nk_zip_paths_digest(const char *folder, const char *const *paths, size_t count,

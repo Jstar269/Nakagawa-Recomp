@@ -775,6 +775,10 @@ class Sdl3vkLinkDependencyTests(unittest.TestCase):
         missing = [name for name in called
                    if not re.search(rf"^\w[\w \t*]*\b{name}\s*\([^;{{]*\{{", linked, re.MULTILINE)]
         self.assertEqual(missing, [], "gui.c calls these in the dialog renderer selftest's build, which has no body for them")
+        # overlay_host.c is linked for its fonts and drawing, without the pages and the input reader.
+        self.assertEqual(
+            sorted(set(re.findall(r"\bnk_overlay_host_(?:open|opened_by_touch|event|draw|build|close)\s*\(", built))), [],
+            "a menu's own calls need the pages, which that test does not link")
 
     def test_compiled_lines_follow_the_conditionals(self) -> None:
         text = ("#ifdef A\na\n#elif defined(B)\nb\n#else\nc\n#endif\n"
@@ -1342,6 +1346,7 @@ class PortableCoreSourceSetTests(unittest.TestCase):
         "$(PGF_BACKEND_SRC)",
         "src/rt/savedata.c",
         "src/rt/ge.c",
+        "src/rt/ge_thread.c",
         "src/rt/h264_null.c",
         "src/rt/sr_coro.c",
         "src/rt/sched.c",
@@ -4030,7 +4035,6 @@ class MachinePortabilityTests(unittest.TestCase):
         # These name the bare file on purpose: a file-name comparison, a scratch file in a
         # temporary folder, and the assertions that the root path has no rule left.
         allowed = frozenset({
-            "tools/portability_inventory.py",
             "tools/test_progress_evidence.py",
             "tools/test_publish_audit.py",
             "tools/test_build_truth.py",
@@ -4260,6 +4264,86 @@ class StrbufSafetyTests(unittest.TestCase):
         makefile_text = read_makefile(ROOT)
         self.assertIn("strbuf-selftest", makefile_text)
         self.assertIn("strbuf_selftest.c", makefile_text)
+
+
+class SharedBuildFileTests(unittest.TestCase):
+    """Files two builds share are put in place whole (#5697)."""
+
+    def setUp(self) -> None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import build_profile
+        self.build_profile = build_profile
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.shared = Path(temporary.name) / "shared" / "font.pgf"
+
+    def test_a_reader_never_finds_a_part_of_the_file(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"old")
+        replace = os.replace
+
+        def look_then_replace(source, target):
+            self.assertEqual(self.shared.read_bytes(), b"old")
+            self.assertEqual(Path(source).read_bytes(), b"new font")
+            replace(source, target)
+
+        with mock.patch.object(self.build_profile.os, "replace", side_effect=look_then_replace) as moved, \
+                mock.patch.object(self.build_profile.os, "fsync", wraps=os.fsync) as flushed:
+            self.build_profile.put_in_place(self.shared, b"new font")
+        self.assertEqual((flushed.call_count, moved.call_count), (1, 1))
+        self.assertEqual(self.shared.read_bytes(), b"new font")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_a_file_another_build_reads_is_kept_when_it_is_the_same(self) -> None:
+        """Windows refuses the rename then. Make must still see a fresh file, or it runs again."""
+        self.build_profile.put_in_place(self.shared, b"font")
+        os.utime(self.shared, (1, 1))
+        with mock.patch.object(self.build_profile.os, "replace", side_effect=PermissionError):
+            self.build_profile.put_in_place(self.shared, b"font")
+        self.assertGreater(self.shared.stat().st_mtime, 1)
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_a_held_file_with_other_bytes_is_tried_again_and_then_refused(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"old")
+        replace = os.replace
+        with mock.patch.object(self.build_profile.time, "sleep"):
+            with mock.patch.object(self.build_profile.os, "replace",
+                                   side_effect=[PermissionError, mock.DEFAULT], wraps=replace):
+                self.build_profile.put_in_place(self.shared, b"new")
+            self.assertEqual(self.shared.read_bytes(), b"new")
+            with mock.patch.object(self.build_profile.os, "replace", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    self.build_profile.put_in_place(self.shared, b"newer")
+        self.assertEqual(self.shared.read_bytes(), b"new")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_a_held_file_that_cannot_be_read_either_is_tried_again(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"font")
+        with mock.patch.object(self.build_profile.time, "sleep"), \
+                mock.patch.object(self.build_profile.os, "replace",
+                                  side_effect=[PermissionError, mock.DEFAULT], wraps=os.replace), \
+                mock.patch.object(Path, "read_bytes", side_effect=PermissionError) as read:
+            self.build_profile.put_in_place(self.shared, b"font")
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.shared.read_bytes(), b"font")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_the_sdl3_lookup_and_the_font_files_are_put_in_place(self) -> None:
+        import nk_doctor_checks as ndc
+        with mock.patch.object(ndc, "sdl3_make_fragment", return_value="A := 1\n"), \
+                mock.patch.object(ndc, "put_in_place") as put:
+            ndc.write_sdl3_make_fragment(str(self.shared))
+            ndc.write_build_discovery_make_fragment(str(self.shared), explicit_vulkan="sdk")
+        self.assertEqual(put.call_count, 2)
+        # Make takes a font as done once its PGF is there: the licence text and the manifest
+        # another build copies with it must be there first.
+        rules = (ROOT / "mk" / "housekeeping.mk").read_text(encoding="utf-8").splitlines()
+        converters = [line for line in rules if "tools/ttf2pgf.py \"$" in line]
+        self.assertEqual(len(converters), 3)
+        for line in converters:
+            self.assertRegex(line, r'--licence-output "\$\(PROJECT_FONT_GENERATED_DIR_PY\)/[^"]*-OFL\.txt"')
+        converter = (ROOT / "tools" / "ttf2pgf.py").read_text(encoding="utf-8")
+        writer = converter.split("def _write_outputs(", 1)[1].split("\ndef ", 1)[0]
+        self.assertLess(writer.index("put_in_place(path, data)"), writer.index("put_in_place(output, image)"))
 
 
 class Sdl3MakeFragmentTests(unittest.TestCase):

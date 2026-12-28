@@ -212,6 +212,20 @@ class BootGateTests(unittest.TestCase):
         self.assertTrue(result["cheatsApplied"])
         self.assertEqual(result["disqualifyingReasons"], ["cheats-applied-run"])
 
+    def test_a_run_with_mods_on_is_never_boot_evidence(self) -> None:
+        # src/rt/iso_mods.c says once at the start which mods are on (#6047).
+        boot = self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=9)]
+        for prior in ("DISC_MODS: 'better text' is left out: it has no files\n",
+                      "DISC_MODS: off for this run: Online play is on\n"):
+            with self.subTest(prior=prior):
+                result = self.parse([prior] + boot)
+                self.assertTrue(result["ok"], result["disqualifyingReasons"])
+                self.assertFalse(result["mods"])
+        result = self.parse(["[00:01] DISC_MODS: on: 1 mod, 2 files in place of the disc's\n"] + boot)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["mods"])
+        self.assertEqual(result["disqualifyingReasons"], ["mods-run"])
+
     def test_present_upscale_run_is_never_boot_evidence(self) -> None:
         # SR_PRESENT_UPSCALE=fsr1 (#1273) enhances the window; src/rt/gui.c stamps the run with
         # an ACE_MODE line and a phase=present_upscale boot event, so a clean boot still fails.

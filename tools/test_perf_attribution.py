@@ -1321,6 +1321,23 @@ class TestReleaseBaseline(_FlipFixture):
         folder.rename(self.root / "moved-away")
         self.assertIn("| 2 accepted, 1 refused |", self.job()[1])
 
+    def test_a_warm_up_that_misses_the_route_or_the_window_is_made_again(self) -> None:
+        """#5601: such a run ends with status 0 at SR_EXIT_AT_VBLANK, but it warmed nothing up."""
+        for i, (missing, code) in enumerate((("ROUTE_OK", "ROUTE_FAILED"), ("edge=begin", "TRACE_INCOMPLETE"),
+                                             ("edge=end", "TRACE_INCOMPLETE"))):
+            with self.subTest(missing=missing):
+                short = {"lines": [line for line in self.good_lines if missing not in line]}
+                self.launches, self.script, self.out = [], [short], self.root / f"short-warm-{i}"
+                status, out, err = self.job()
+                self.assertEqual((status, len(self.launches)), (0, 3), err)
+                self.assertIn(f"warmup-01: refused {code}: the warm-up run ", err)
+                self.assertIn("| 1 accepted, 1 refused |", out)
+                self.assertEqual({path.name for path in self.out.glob("*/*/*-[0-9][0-9]")},
+                                 {"warmup-01", "warmup-02", "run-01"})
+                # Read again from launches.jsonl, the refused warm-up still counts and nothing starts.
+                self.assertEqual(self.job(), (status, out, err))
+                self.assertEqual(len(self.launches), 3)
+
     def test_interrupted_or_unwritable_jobs_end_with_a_message(self) -> None:
         with mock.patch.object(self, "fake_run", mock.Mock(side_effect=KeyboardInterrupt)):
             status, out, err = self.job()

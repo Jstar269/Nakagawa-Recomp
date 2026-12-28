@@ -145,6 +145,8 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_EXACT_TARGET 273
 #define GE_CASE_EXACT_RASTER 274
 #define GE_CASE_EXACT_REST 1272
+#define GE_CASE_EXACT_PRIMS 290
+#define GE_CASE_DEPTH_VIEWS 294
 #define GE_CASE_TIME_VERTEX 275
 #define GE_CASE_TIME_THROUGH 276
 #define GE_CASE_TIME_TEXTURE 277
@@ -152,6 +154,8 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_TIME_MISC 279
 #define GE_CASE_TIME_ALL 1275
 #define GE_CASE_TEX_CACHE_2 281
+/* The two cases that run in the menu too: rows of the menu's second frame buffer, drawn until two draws agree. */
+#define GQ_MENU (PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS || PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS)
 
 #if PSP_ORACLE_CASE == GE_CASE_SAMPLE
 #define HLE_CAMPAIGN_ID "ge-sample"
@@ -232,6 +236,14 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-exact-rest"
 #define HLE_TEST_ID "PSP-GE-EXACT-006"
 #define HLE_LOG "host0:/ge_exact_rest_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS
+#define HLE_CAMPAIGN_ID "ge-exact-prims"
+#define HLE_TEST_ID "PSP-GE-EXACT-008"
+#define HLE_LOG "host0:/ge_exact_prims_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS
+#define HLE_CAMPAIGN_ID "ge-depth-views"
+#define HLE_TEST_ID "PSP-GE-DEPTHMAP-001"
+#define HLE_LOG "host0:/ge_depth_views_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
 #define HLE_CAMPAIGN_ID "ge-exact-blend"
 #define HLE_TEST_ID "PSP-GE-EXACT-001"
@@ -8424,7 +8436,8 @@ static int hle_run(void)
 #endif /* GE_CASE_TEX_CACHE, GE_CASE_TEX_CACHE_2 */
 
 /* ------------------------------------------------------------------------- */
-#if (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || PSP_ORACLE_CASE == GE_CASE_EXACT_REST
+#if (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
+    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_MENU
 
 /* ==== Exact pixel arithmetic (PSP-GE-EXACT-001 to -005, #2808, #6092) ====
  * PSP-GE-RASTER-001 samples each rounding rule with 64 pixels. These cases take every input of a rule: a
@@ -8452,6 +8465,10 @@ static int hle_run(void)
  *                           fog values close to a step (`fogs-*`), smooth shading along spans, a triangle and a line
  *                           (`gour-*`), with a w that changes (`gourw`) and a texture in perspective (`persp`).
  *   ge-exact-rest (1272)    -target, -filter and -raster in one launch, with the same records.
+ *   ge-exact-prims (290)    PSP-GE-EXACT-008, raw: strips that go on after a state change, mirrored 2D pictures, sloped
+ *                           lines and clear mode (see its section). It also runs in the menu.
+ *   ge-depth-views (294)    PSP-GE-DEPTHMAP-001: where depth lies in VRAM beside each picture format, and what the GE
+ *                           reaches through the VRAM views (see its section). It also runs in the menu.
  *
  * Records of a compared cell, `<cell>`: 20 words: qid, the list's last state, sceGeDrawSync(1) after the wait, elapsed us,
  * how the wait ended (GQ_WAIT_*), list words, differing pixels in R, G, B and alpha, digest low and high, then up to
@@ -8468,11 +8485,21 @@ static int hle_run(void)
 #define GQ_PART(c) (PSP_ORACLE_CASE == (c) || PSP_ORACLE_CASE == GE_CASE_EXACT_REST)
 #define GQ_RUN_US 240000000u       /* no new cell after this long */
 #define GQ_FB 0x00100000u
-#define GQ_STRIDE 512u
 #define GQ_N 256u
 #define GQ_TEXW 512u
+#if GQ_MENU
+#define GQ_STRIDE 256u
+#define GQ_TEX_WORDS 4096u
+#else
+#define GQ_STRIDE 512u
+#define GQ_TEX_WORDS (GQ_TEXW * GQ_N)
+#endif
 #define GQ_LIST_WORDS 4096u
+#if PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS
+#define GQ_VTX_WORDS 24576u         /* 8192 points of three floats */
+#else
 #define GQ_VTX_WORDS 8192u
+#endif
 #define GQ_POLLS 5000u              /* 5000 x 100 us */
 #define GQ_WAIT_DONE 0u
 #define GQ_WAIT_FREED 1u
@@ -8481,13 +8508,15 @@ static int hle_run(void)
 #define GQ_RAW_BUDGET 260u          /* raw records of differing cells, per launch */
 
 static struct {
-    uint32_t tex[GQ_TEXW * GQ_N];
+    uint32_t tex[GQ_TEX_WORDS];
     uint32_t vtx[GQ_VTX_WORDS];
     uint32_t list[GQ_LIST_WORDS];
 } s_gq __attribute__((aligned(64)));
 static PspGeContext s_gq_ctx __attribute__((aligned(64)));
 static uint32_t s_gq_n, s_gq_v;     /* words in the list and in the vertices */
+#if !GQ_MENU
 static uint32_t s_gq_raw_left = GQ_RAW_BUDGET;
+#endif
 static uint32_t s_gq_row[80];
 
 #ifndef GQ_PHYS                     /* a host check of the lists may map them elsewhere */
@@ -8520,6 +8549,7 @@ struct gq_cell {
     uint32_t fixa, fixb, env, fog;
 };
 
+#if !GQ_MENU
 static const uint32_t gq_matrix[4][4] = {   /* DITH0 to DITH3; a nibble is a signed entry, x 0 lowest */
     {0u, 0u, 0u, 0u}, {0x3210u, 0x7654u, 0xba98u, 0xfedcu}, {0x1d0cu, 0xf3e2u, 0x0c1du, 0xe2f3u},
     {0x7878u, 0x8787u, 0x7788u, 0x8877u},
@@ -8529,6 +8559,7 @@ static const uint8_t gq_edge[64] = {
     112, 120, 124, 126, 127, 128, 129, 130, 136, 143, 144, 159, 160, 175, 176, 191, 192, 193, 207, 208, 223, 224, 239, 240,
     247, 248, 250, 251, 252, 253, 254, 255,
 };
+#endif
 
 /* Whether the case has run so long that no further cell may start. */
 static uint32_t s_gq_started, s_gq_stop = 0xffffffffu;
@@ -8539,6 +8570,7 @@ static int gq_late(void)
     return 1;
 }
 
+#if !GQ_MENU
 static uint32_t gq_hash(uint32_t i)
 {
     uint32_t x = i * 0x9e3779b9u + 0x165667b1u;
@@ -8579,12 +8611,16 @@ static uint32_t gq_alpha_bits(uint32_t fmt)
 {
     return fmt == 3u ? 0xff000000u : fmt == 2u ? 0xf000u : fmt == 1u ? 0x8000u : 0u;
 }
+#endif
 
+#if PSP_ORACLE_CASE != GE_CASE_DEPTH_VIEWS
 static uint32_t gq_rgba(uint32_t r, uint32_t g, uint32_t b, uint32_t a)
 {
     return (r & 255u) | (g & 255u) << 8 | (b & 255u) << 16 | (a & 255u) << 24;
 }
+#endif
 
+#if !GQ_MENU
 /* The texel at (x, y) of a cell's texture, in its format. */
 static uint32_t gq_texel(const struct gq_cell *c, uint32_t x, uint32_t y)
 {
@@ -8704,6 +8740,7 @@ static uint32_t gq_want(const struct gq_cell *c, uint32_t x, uint32_t y)
     }
     return gq_pack(c->psm, o) | (before & gq_alpha_bits(c->psm));
 }
+#endif
 
 static void gq_w(uint32_t cmd, uint32_t data)
 {
@@ -8765,6 +8802,7 @@ static void gq_begin(uint32_t psm, uint32_t texfmt, uint32_t texw, uint32_t log2
     gq_w(0x12u, 0x0080019fu);           /* through, float uv, 8888 colour, float position */
 }
 
+#if PSP_ORACLE_CASE != GE_CASE_DEPTH_VIEWS
 /* Transform mode that maps x, y in -1..1 to the 256x256 picture. `wz`: clip w is view z, else 1. */
 static void gq_transform(int wz)
 {
@@ -8781,6 +8819,7 @@ static void gq_transform(int wz)
     gq_w(0x4cu, (2048u - 128u) << 4); gq_w(0x4du, (2048u - 128u) << 4);
     gq_w(0x12u, 0x0000019fu);
 }
+#endif
 
 static uint32_t s_gq_out[20];
 
@@ -8791,7 +8830,7 @@ static int gq_submit(const char *name)
     PspGeListArgs args;
     gq_w(0x0fu, 0);
     gq_w(0x0cu, 0);
-    hle_step(name);
+    if (name != NULL) hle_step(name);
     memset(&args, 0, sizeof(args));
     args.size = sizeof(args);
     args.context = &s_gq_ctx;
@@ -8827,6 +8866,7 @@ static int gq_submit(const char *name)
     return idle && wait != GQ_WAIT_DEADLINE;
 }
 
+#if !GQ_MENU
 static uint32_t gq_read(uint32_t psm, uint32_t x, uint32_t y)
 {
     const uint32_t i = y * GQ_STRIDE + x;
@@ -8840,12 +8880,14 @@ static void gq_write(uint32_t psm, uint32_t x, uint32_t y, uint32_t p)
     if (psm == 3u) *(volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB + i * 4u) = p;
     else *(volatile uint16_t *)(uintptr_t)GQ_VRAM(GQ_FB + i * 2u) = (uint16_t)p;
 }
+#endif
 
 static const char *gq_status(void)
 {
     return s_gq_out[4] <= GQ_WAIT_FREED ? "PASS" : s_gq_out[4] == GQ_WAIT_DEADLINE ? "TIMEOUT" : "FAIL";
 }
 
+#if !GQ_MENU
 /* One compared cell. Returns 0 when nothing more may be queued. */
 static int gq_cell(const struct gq_cell *c)
 {
@@ -8964,6 +9006,8 @@ static int gq_cell(const struct gq_cell *c)
     return go_on;
 }
 
+#endif
+
 #if GQ_PART(GE_CASE_EXACT_FILTER) || GQ_PART(GE_CASE_EXACT_RASTER)
 /* A raw cell's records after its list: `rows` rows of `cols` pixels from (0, y0), 64 pixels a record. */
 static int gq_raw(const char *name, uint32_t psm, uint32_t cols, uint32_t y0, uint32_t rows)
@@ -8994,6 +9038,7 @@ static void gq_clear(uint32_t rows)
 }
 #endif
 
+#if !GQ_MENU
 /* A cell in the 8888 target with REPLACE/RGBA and nothing else on. */
 static struct gq_cell gq_plain(uint32_t pat)
 {
@@ -9002,6 +9047,7 @@ static struct gq_cell gq_plain(uint32_t pat)
     c.pat = (uint8_t)pat; c.psm = 3u; c.texfmt = 3u; c.func = 11u;
     return c;
 }
+#endif
 
 #if PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
 static int gq_run_blend(void)
@@ -9282,9 +9328,637 @@ static int gq_run_raster(void)
 }
 #endif
 
+#if GQ_MENU
+/* ---- Pictures in the menu ----
+ * The cases ge-exact-prims and ge-depth-views draw only into rows 240 to 265 of the menu's second frame buffer (VRAM
+ * 0x100000 to 0x10cfff), save them first and put them back. A frame of the menu also writes the 4 KiB guard after a
+ * picture. So a picture counts when two draws with a clean guard gave the same pixels. */
+#define GP_WORDS 12288u             /* the largest picture: 48 rows of 256 pixels */
+#define GP_GUARD 1024u
+#define GP_TRIES 60u
+
+static uint32_t s_gp_px[2][GP_WORDS], s_gp_save[GP_WORDS + GP_GUARD];
+static const uint32_t *s_gp;        /* the picture: 256 pixels a row */
+static int s_gp_agree;              /* two clean draws agreed */
+
+/* Draw the list until two clean draws agree. `before` gives the block's words before each draw, and `view` is the VRAM
+ * view the picture is read through. Sets s_gp, and s_gq_out as gq_submit does, then [5] the draws and [6] the guard words
+ * written in the last one. Returns 0 when the GE is still busy after a reset. */
+static int gp_draw(const char *name, uint32_t words, uint32_t (*before)(uint32_t), uint32_t view)
+{
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+    const uint32_t length = s_gq_n;
+    uint32_t tries = 0, clean = 0, guard = 0;
+    int go_on = 1;
+    hle_step(name);
+    s_gp_agree = 0;
+    while (go_on && !s_gp_agree && tries < GP_TRIES) {
+        uint32_t *const now = s_gp_px[clean & 1u];
+        const uint32_t *const last = s_gp_px[(clean & 1u) ^ 1u];
+        uint32_t differ = 0;
+        for (uint32_t i = 0; i < words + GP_GUARD; i++) fb[i] = i < words ? before(i) : 0u;
+        __asm__ volatile("sync" ::: "memory");
+        s_gq_n = length;
+        go_on = gq_submit(NULL);
+        guard = 0;
+        volatile const uint32_t *const from = (volatile const uint32_t *)(uintptr_t)GQ_VRAM((view << 20) + GQ_FB);
+        for (uint32_t i = 0; i < words; i++) { now[i] = from[i]; differ += now[i] != last[i]; }
+        for (uint32_t i = 0; i < GP_GUARD; i++) guard += fb[words + i] != 0u;
+        tries++;
+        s_gp = now;
+        if (guard != 0u) continue;
+        s_gp_agree = clean != 0u && differ == 0u;
+        clean++;
+    }
+    s_gq_out[5] = tries;
+    s_gq_out[6] = guard;
+    return go_on;
+}
+#endif /* GQ_MENU */
+
+#if PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS
+/* ---- What a primitive draws where the renderers had to guess (PSP-GE-EXACT-008) ---- */
+#define GP_COL 0x33204060u          /* clear mode: what the block holds before the draw, colour and depth */
+#define GP_Z 0x12341234u
+#define GP_ZB 0x00104000u           /* depth, 512 a row; read back at o ^ 0x2040, a 16-bit picture's place (PSP-VRAM-MIRROR-001) */
+
+static uint32_t gp_black(uint32_t i) { (void)i; return 0u; }
+static uint32_t gp_ground(uint32_t i) { return i < 4096u ? GP_COL : GP_Z; }
+
+/* Draw the list, then write the picture's first record: the first five words of a raw cell,
+ * the draws, the guard words written in the last one, and `depth` ? the depth values changed : the list's words. */
+static int gp_show(const char *name, uint32_t result, uint32_t words, int depth)
+{
+    const uint32_t length = s_gq_n;
+    uint32_t changed = 0;
+    const int go_on = gp_draw(name, words, depth ? gp_ground : gp_black, 0u);
+    for (uint32_t i = 8192u; depth && i < 2u * words; i++) {
+        changed += (s_gp[i / 2u] >> (16u * (i & 1u)) & 0xffffu) != (GP_Z & 0xffffu);
+    }
+    s_gq_out[7] = depth ? changed : length;
+    hle_record(name, go_on && !s_gp_agree ? "FAIL" : gq_status(), result, s_gq_out, 8);
+    return go_on;
+}
+
+static void gp_rows(const char *name, uint32_t index)
+{
+    static char row[64];
+    snprintf(row, sizeof(row), "%s-%u", name, (unsigned int)index);
+    hle_record(row, "PASS", index, s_gq_row, 64);
+}
+
+/* nx-*: a strip of six vertices, columns 0, 32 and 64, smooth. Row 0 draws it in the first state, row 1 in the
+ * second, and row 2 draws four vertices, changes the state, and goes on with a PRIM of type 7 (#5776). So the second
+ * half of row 2 starts as row 0 does if the PSP keeps the earlier vertices as they were, and equals row 1 if it
+ * transforms them again. */
+enum { GP_LIT = 1u, GP_FOG = 2u, GP_TEX = 4u, GP_FLAT = 8u, GP_WHITE = 16u, GP_BIG = 32u, GP_MAP = 64u };
+struct gp_next { char name[12]; uint8_t base; uint32_t w[2]; };
+
+#define GP_F(cmd, bits) ((uint32_t)(cmd) << 24 | (bits) >> 8)       /* a command with a float, given by its bits */
+static const struct gp_next gp_nexts[28] = {
+    {"none", 0u, {0u, 0u}},
+    {"lit-amb", GP_LIT, {0x5c0000ffu, 0u}}, {"lit-dif", GP_LIT, {0x90ff0000u, 0u}},
+    {"lit-dir", GP_LIT, {GP_F(0x63u, 0x3f800000u), 0x65000000u}}, {"lit-one", GP_LIT, {0x18000000u, 0u}},
+    {"lit-off", GP_LIT, {0x17000000u, 0u}}, {"lit-on", 0u, {0x17000001u, 0x18000001u}},
+    {"mat-amb", GP_LIT, {0x55000040u, 0u}}, {"mat-emi", GP_LIT, {0x5400c000u, 0u}},
+    {"mat-dif", GP_LIT, {0x56400000u, 0u}}, {"mat-src", GP_LIT, {0x53000001u, 0u}},
+    {"fog-end", GP_FOG | GP_WHITE, {GP_F(0xcdu, 0xbf000000u), 0u}},
+    {"fog-slope", GP_FOG | GP_WHITE, {GP_F(0xceu, 0x3e800000u), 0u}},
+    {"fog-col", GP_FOG | GP_WHITE, {0xcf00ff00u, 0u}},
+    {"fog-on", GP_WHITE, {0x1f000001u, 0u}}, {"fog-off", GP_FOG | GP_WHITE, {0x1f000000u, 0u}},
+    {"tex-size", GP_TEX, {0xb8000505u, 0u}}, {"tex-small", GP_TEX | GP_BIG, {0xb8000404u, 0u}},
+    {"tex-shift", GP_TEX, {GP_F(0x4au, 0x3e800000u), 0u}}, {"tex-scale", GP_TEX, {GP_F(0x48u, 0x3f000000u), 0u}},
+    {"tex-map", GP_TEX, {0xc0000101u, 0u}}, {"tex-mtx", GP_TEX | GP_MAP, {0x40000009u, 0x41000000u}},
+    {"tex-addr", GP_TEX, {0u, 0u}}, {"tex-on", 0u, {0x1e000001u, 0u}}, {"tex-off", GP_TEX, {0x1e000000u, 0u}},
+    {"to-flat", 0u, {0x50000000u, 0u}}, {"to-smooth", GP_FLAT, {0x50000001u, 0u}},
+    {"lit-flat", GP_LIT, {0x50000000u, 0x5c0000ffu}},
+};
+
+/* The state of a strip: everything a row of the table changes is set here again. */
+static void gp_next_state(uint32_t base)
+{
+    static const float map[12] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.25f, 0.0f, 1.0f};
+    const uint32_t lit = base & GP_LIT ? 1u : 0u, tex = GQ_PHYS(s_gq.tex);
+    gq_w(0x50u, base & GP_FLAT ? 0u : 1u);
+    gq_w(0x17u, lit); gq_w(0x18u, lit); gq_w(0x19u, 0); gq_w(0x1au, 0); gq_w(0x1bu, 0);
+    gq_w(0x51u, 0); gq_w(0x53u, 0); gq_w(0x54u, 0x002000u); gq_w(0x55u, 0x0000ffu); gq_w(0x56u, 0xff0000u);
+    gq_w(0x57u, 0); gq_w(0x58u, 0xffu); gq_w(0x5cu, 0x000080u); gq_w(0x5du, 0xffu); gq_w(0x5eu, 0); gq_w(0x5fu, 0);
+    gq_w(0x63u, 0); gq_w(0x64u, 0); gq_wf(0x65u, 1.0f);
+    gq_w(0x8fu, 0); gq_w(0x90u, 0x800000u); gq_w(0x91u, 0);
+    gq_w(0x1fu, base & GP_FOG ? 1u : 0u); gq_w(0xcfu, 0x0000ffu); gq_w(0xcdu, 0); gq_wf(0xceu, 1.0f);
+    gq_w(0x1eu, base & GP_TEX ? 1u : 0u);
+    gq_w(0xa0u, tex); gq_w(0xa8u, (tex >> 8 & 0x000f0000u) | 64u);
+    gq_w(0xb8u, base & GP_BIG ? 0x0505u : 0x0404u); gq_w(0xcbu, 0);
+    gq_wf(0x48u, 1.0f); gq_wf(0x49u, 1.0f); gq_w(0x4au, 0); gq_w(0x4bu, 0); gq_w(0xc0u, base & GP_MAP ? 0x101u : 0u);
+    gq_w(0x40u, 0);
+    for (uint32_t i = 0; i < 12u; i++) gq_wf(0x41u, map[i]);
+}
+
+/* The state change of a row; `tex-addr`'s is another texture, whose address the table can't hold. */
+static void gp_next_change(const struct gp_next *c)
+{
+    if (c->base == GP_TEX && c->w[0] == 0u) gq_w(0xa0u, GQ_PHYS(&s_gq.tex[64u * 32u]));
+    for (uint32_t i = 0; i < 2u && c->w[i] != 0u; i++) gq_w(c->w[i] >> 24, c->w[i]);
+}
+
+static void gp_next_strip(const struct gp_next *c, uint32_t row)
+{
+    static const uint32_t col[3] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u};
+    const uint32_t at = GQ_PHYS(&s_gq.vtx[s_gq_v]);
+    for (uint32_t k = 0; k < 6u; k++) {          /* 9 words: u, v, colour, normal to +z, position */
+        uint32_t *o = &s_gq.vtx[s_gq_v];
+        const float u = (float)(k / 2u) * 0.5f, x = (float)(k / 2u) * 0.25f - 1.0f;
+        const float y = (float)(2u * row + (k & 1u) * 2u) / 128.0f - 1.0f;
+        o[0] = gq_fbits(u); o[1] = gq_fbits(0.125f); o[2] = c->base & GP_WHITE ? 0xffffffffu : col[k / 2u];
+        o[3] = 0u; o[4] = 0u; o[5] = gq_fbits(1.0f);
+        o[6] = gq_fbits(x); o[7] = gq_fbits(y); o[8] = gq_fbits(0.75f);
+        s_gq_v += 9u;
+    }
+    gp_next_state(c->base);
+    if (row == 1u) gp_next_change(c);
+    gq_w(0x12u, 0x000001ffu);
+    gq_w(0x10u, at >> 8 & 0x000f0000u); gq_w(0x01u, at);
+    gq_w(0x04u, 4u << 16 | (row == 2u ? 4u : 6u));
+    if (row == 2u) {
+        gp_next_change(c);
+        gq_w(0x04u, 7u << 16 | 2u);
+    }
+}
+
+static int gp_run_next(void)
+{
+    char name[16];
+    for (uint32_t y = 0; y < 64u; y++) {         /* two textures of 32x32, 64 texels a row: R is 1 + the column */
+        for (uint32_t x = 0; x < 64u; x++) s_gq.tex[y * 64u + x] = gq_rgba(x + 1u, y < 32u ? 0x40u : 0xc0u, y, 255u);
+    }
+    for (uint32_t i = 0; i < 28u; i++) {
+        if (gq_late()) return 0;
+        gq_begin(3u, 3u, 64u, 4u, 0u, 11u, 0u);
+        gq_transform(0);
+        for (uint32_t r = 0; r < 3u; r++) gp_next_strip(&gp_nexts[i], r);
+        snprintf(name, sizeof(name), "nx-%s", gp_nexts[i].name);
+        const int go_on = gp_show(name, i, 2048u, 0);
+        for (uint32_t r = 0; r < 3u; r++) {
+            memcpy(s_gq_row, &s_gp[512u * r], 256u);
+            gp_rows(name, r);
+        }
+        if (!go_on) return 0;
+    }
+    return 1;
+}
+
+/* The mirrored 2D pictures of #6088. A texture of 32x32 whose R is 1 + the column and G 1 + the row. One cell is a scale
+ * (texels on pixels) and a form. It draws eight places on the screen, 32 pixels apart, times eight in the texture, one
+ * row or column of pixels each, and records the texel of every pixel, four to a word (0: not drawn). For the `-v` forms
+ * the target's address moves up with each place, so that all eight columns of 32 rows land in the block. `turn-*`: one
+ * sprite with only its x corners swapped, 32x32 pixels, R and G, two to a word. */
+static const uint8_t gp_scale[6][2] = {{20u, 30u}, {4u, 6u}, {8u, 12u}, {16u, 12u}, {12u, 14u}, {8u, 4u}};
+enum { GP_DOWN = 1u, GP_AHEAD = 2u, GP_SWAP = 4u, GP_STRIP = 8u, GP_XF = 16u };
+
+static void gp_corner(uint32_t form, float u, float v, float x, float y)
+{
+    if (form & GP_XF) gq_vert(u / 32.0f, v / 32.0f, 0xffffffffu, x / 128.0f - 1.0f, y / 128.0f - 1.0f, 0.0f);
+    else gq_vert(u, v, 0xffffffffu, x, y, 0.0f);
+}
+
+/* A picture from (x0, y0) to (x1, y1) with texture corners (u0, v0) and (u1, v1). */
+static void gp_picture(uint32_t form, float u0, float v0, float u1, float v1, float x0, float y0, float x1, float y1)
+{
+    if (!(form & GP_STRIP)) {
+        const int swap = (form & GP_SWAP) != 0u;
+        gp_corner(form, swap ? u1 : u0, swap ? v1 : v0, swap ? x1 : x0, swap ? y1 : y0);
+        gp_corner(form, swap ? u0 : u1, swap ? v0 : v1, swap ? x0 : x1, swap ? y0 : y1);
+        return;
+    }
+    const uint32_t first = s_gq_v;
+    gp_corner(form, u0, v0, x0, y0); gp_corner(form, u1, v0, x1, y0);
+    gp_corner(form, u0, v1, x0, y1); gp_corner(form, u1, v1, x1, y1);
+    gq_prim(4u, first);
+}
+
+static int gp_mirror(const char *kind, uint32_t form, uint32_t scale)
+{
+    char name[16];
+    const float n = gp_scale[scale][0], px = gp_scale[scale][1];
+    const int down = (form & GP_DOWN) != 0u;
+    if (gq_late()) return 0;
+    gq_begin(3u, 3u, 32u, 5u, 0u, 11u, 0u);
+    gq_w(0xb8u, 0x0505u);
+    if (form & GP_XF) gq_transform(0);
+    for (uint32_t i = 0; i < 64u; i++) {
+        const uint32_t place = i / 8u, top = 32u * place, first = s_gq_v;
+        const float t = (float)(i % 8u), at = (float)(top + place % 3u), x = (float)i;
+        const float a = form & GP_AHEAD ? t : t + n, b = form & GP_AHEAD ? t + n : t;
+        if (down && i % 8u == 0u) {
+            gq_w(0x9cu, GQ_FB - top * GQ_STRIDE * 4u);
+            gq_w(0xd4u, top << 10); gq_w(0xd5u, (GQ_N - 1u) | (top + 31u) << 10);
+        }
+        if (down) gp_picture(form, 5.0f, a, 6.0f, b, x, at, x + 1.0f, at + px);
+        else gp_picture(form, a, 5.0f, b, 6.0f, at, t, at + px, t + 1.0f);
+        if (!(form & GP_STRIP)) gq_prim(6u, first);
+    }
+    snprintf(name, sizeof(name), "%s%u", kind, (unsigned int)scale);
+    const int go_on = gp_show(name, gp_scale[scale][0] | (uint32_t)gp_scale[scale][1] << 16, down ? 8192u : 2048u, 0);
+    for (uint32_t t = 0; t < 8u; t++) {
+        memset(s_gq_row, 0, sizeof(s_gq_row));
+        for (uint32_t i = 0; i < 256u; i++) {
+            const uint32_t p = down ? s_gp[i % 32u * 256u + i / 32u * 8u + t] >> 8 : s_gp[t * 256u + i];
+            s_gq_row[i / 4u] |= (p & 255u) << (8u * (i % 4u));
+        }
+        gp_rows(name, t);
+    }
+    return go_on;
+}
+
+static int gp_run_mirror(void)
+{
+    static const struct { char name[8]; uint8_t form, only; } kind[12] = {
+        {"mir-u", 0u, 0u}, {"fwd-u", GP_AHEAD, 0u}, {"swp-u", GP_SWAP, 0u},
+        {"tmir-u", GP_STRIP, 0u}, {"tfwd-u", GP_STRIP | GP_AHEAD, 0u},
+        {"mir-v", GP_DOWN, 0u}, {"fwd-v", GP_DOWN | GP_AHEAD, 0u}, {"tmir-v", GP_DOWN | GP_STRIP, 0u},
+        {"xmir-u", GP_XF, 1u}, {"xfwd-u", GP_XF | GP_AHEAD, 1u},
+        {"xtmir-u", GP_XF | GP_STRIP, 1u}, {"xmir-v", GP_XF | GP_DOWN, 1u},
+    };
+    char name[16];
+    for (uint32_t y = 0; y < 32u; y++) {
+        for (uint32_t x = 0; x < 32u; x++) s_gq.tex[y * 32u + x] = gq_rgba(x + 1u, y + 1u, 0u, 255u);
+    }
+    for (uint32_t k = 0; k < 12u; k++) {
+        for (uint32_t s = 0; s < 6u; s++) {
+            if (kind[k].only && s != 0u && s != 3u) continue;      /* transform mode: two scales */
+            if (!gp_mirror(kind[k].name, kind[k].form, s)) return 0;
+        }
+    }
+    for (uint32_t s = 0; s < 5u; s++) {
+        const float n = gp_scale[s][0], px = gp_scale[s][1];
+        if (gq_late()) return 0;
+        gq_begin(3u, 3u, 32u, 5u, 0u, 11u, 0u);
+        gq_w(0xb8u, 0x0505u);
+        gq_vert(3.0f, 2.0f, 0xffffffffu, 1.0f + px, 1.0f, 0.0f);
+        gq_vert(3.0f + n, 2.0f + n, 0xffffffffu, 1.0f, 1.0f + px, 0.0f);
+        gq_prim(6u, 0u);
+        snprintf(name, sizeof(name), "turn-%u", (unsigned int)s);
+        const int go_on = gp_show(name, gp_scale[s][0] | (uint32_t)gp_scale[s][1] << 16, 8192u, 0);
+        for (uint32_t r = 0; r < 8u; r++) {
+            memset(s_gq_row, 0, sizeof(s_gq_row));
+            for (uint32_t i = 0; i < 128u; i++) {
+                s_gq_row[i / 2u] |= (s_gp[(4u * r + i / 32u) * 256u + i % 32u] & 0xffffu) << (16u * (i % 2u));
+            }
+            gp_rows(name, r);
+        }
+        if (!go_on) return 0;
+    }
+    return 1;
+}
+
+/* The lines of #6057, each in a window of 16x16 pixels, coordinates in quarter pixels, blended so that a pixel drawn
+ * twice shows: 32 lines, each also from its other end (windows 2i and 2i + 1), then eight strips, each also
+ * backwards. A record holds two windows, a nibble per pixel: how often it was drawn. */
+static const uint8_t gp_lines[32][4] = {
+    {18, 16, 50, 48}, {16, 18, 48, 50}, {17, 15, 49, 47}, {19, 17, 51, 49}, {15, 17, 47, 49}, {17, 19, 49, 51},
+    {18, 16, 41, 39}, {18, 16, 20, 18}, {50, 16, 18, 48}, {48, 18, 16, 50}, {49, 17, 17, 49}, {51, 15, 19, 47},
+    {47, 19, 15, 51}, {50, 16, 27, 39}, {48, 26, 16, 26}, {48, 26, 16, 36}, {48, 26, 16, 16}, {26, 48, 26, 16},
+    {49, 27, 16, 27}, {25, 19, 25, 52}, {49, 27, 16, 36}, {49, 27, 16, 18}, {25, 19, 36, 52}, {16, 25, 51, 25},
+    {27, 52, 27, 17}, {16, 16, 51, 25}, {16, 36, 51, 25}, {36, 52, 27, 17}, {18, 16, 50, 32}, {18, 16, 50, 20},
+    {18, 18, 50, 50}, {16, 16, 48, 48},
+};
+static const uint8_t gp_strips[8][10] = {        /* pairs of x and y; 0, 0 ends a strip */
+    {48, 26, 32, 26, 16, 26}, {60, 27, 49, 27, 16, 27}, {16, 25, 51, 25, 60, 25}, {18, 16, 34, 32, 50, 48},
+    {18, 16, 34, 32, 50, 16}, {16, 18, 32, 34, 48, 18}, {34, 12, 54, 32, 34, 52, 14, 32, 34, 12}, {50, 48, 34, 32, 18, 48},
+};
+
+static int gp_run_lines(void)
+{
+    static const char *const name[4] = {"ln-thru-a", "ln-thru-b", "ln-xf-a", "ln-xf-b"};
+    for (uint32_t part = 0; part < 4u; part++) {
+        const uint32_t from = part & 1u ? 48u : 0u, count = part & 1u ? 32u : 48u;
+        if (gq_late()) return 0;
+        gq_begin(3u, 3u, 64u, 4u, 0u, 11u, 0u);
+        gq_w(0x1eu, 0); gq_w(0xd5u, (GQ_N - 1u) | (count - 1u) << 10);
+        if (part & 2u) gq_transform(0);
+        gq_w(0x21u, 1); gq_w(0xdfu, 0xaau); gq_w(0xe0u, 0xffffffu); gq_w(0xe1u, 0xffffffu);    /* source + what is there */
+        for (uint32_t w = from; w < from + count; w++) {
+            const uint8_t *const p = w < 64u ? gp_lines[w / 2u] : gp_strips[(w - 64u) / 2u];
+            const uint32_t at = w - from, first = s_gq_v;
+            uint32_t points = 2u;
+            if (w >= 64u) for (points = 0; points < 5u && (p[2u * points] | p[2u * points + 1u]) != 0u; ) points++;
+            for (uint32_t i = 0; i < points; i++) {
+                const uint32_t k = w & 1u ? points - 1u - i : i;
+                const float x = (float)(at % 16u * 16u) + (float)p[2u * k] / 4.0f;
+                const float y = (float)(at / 16u * 16u) + (float)p[2u * k + 1u] / 4.0f;
+                if (part & 2u) gq_vert(0.0f, 0.0f, 0xff404040u, x / 128.0f - 1.0f, y / 128.0f - 1.0f, 0.0f);
+                else gq_vert(0.0f, 0.0f, 0xff404040u, x, y, 0.0f);
+            }
+            gq_prim(w < 64u ? 1u : 2u, first);
+        }
+        const int go_on = gp_show(name[part], count, count * 256u, 0);
+        for (uint32_t w = 0; w < count; w++) {
+            if (!(w & 1u)) memset(s_gq_row, 0, sizeof(s_gq_row));
+            for (uint32_t i = 0; i < 256u; i++) {
+                const uint32_t p = s_gp[(w / 16u * 16u + i / 16u) * 256u + w % 16u * 16u + i % 16u] & 255u;
+                s_gq_row[(w & 1u) * 32u + i / 8u] |= (p + 16u) / 64u << (4u * (i % 8u));
+            }
+            if (w & 1u) gp_rows(name[part], w / 2u);
+        }
+        if (!go_on) return 0;
+    }
+    return 1;
+}
+
+/* Clear mode (#3249): a line, two points, a sprite and a triangle, each in 20 states in a window of 16x8 pixels over
+ * GP_COL and GP_Z; the draw has colour 0x80c0a0, alpha 0x5a and depth 0x5678. States 0 to 7:
+ * CLEAR with none, colour, alpha, colour and alpha, depth, depth and colour, depth and alpha, all, and no test. 8 to 19,
+ * all three: depth test never; stencil test never, which zeroes; alpha test never; colour test never; all four;
+ * depth writes off; a pixel mask; blending; a texture; the logic op no-op; clear mode off with every test
+ * passing, stencil replaced and depth written, as a control; two colours, smooth.
+ * Records: `cl-<kind>`, `-cN` two a window: its pixels, `-zN` one a window: its depth, two values to a word. */
+static void gp_clear_state(uint32_t s)
+{
+    const uint32_t flags = s < 8u ? ((s & 4u) << 8 | (s & 3u) << 8) : 0x700u;
+    const int all = s == 12u, off = s == 18u;
+    gq_w(0xd3u, off ? 0u : 1u | flags);
+    gq_w(0x23u, s == 8u || all || off); gq_w(0xdeu, off ? 1u : 0u);
+    gq_w(0x24u, s == 9u || all || off); gq_w(0xdcu, 0x00ff5a00u | (off ? 1u : 0u)); gq_w(0xddu, off ? 0x020202u : 1u);
+    gq_w(0x22u, s == 10u || all); gq_w(0xdbu, 0x00ff0000u);
+    gq_w(0x27u, s == 11u || all); gq_w(0xd8u, 0); gq_w(0xd9u, 0); gq_w(0xdau, 0xffffffu);
+    gq_w(0xe7u, s == 13u); gq_w(0xe8u, s == 14u ? 0x0000ffu : 0u); gq_w(0xe9u, s == 14u ? 0x0fu : 0u);
+    gq_w(0x21u, s == 15u); gq_w(0xdfu, 0xaau); gq_w(0xe0u, 0xffffffu); gq_w(0xe1u, 0xffffffu);
+    gq_w(0x1eu, s == 16u); gq_w(0x28u, s == 17u); gq_w(0xe6u, 5u); gq_w(0x50u, s == 19u);
+}
+
+static int gp_run_clear(void)
+{
+    static const char *const kind[4] = {"cl-line", "cl-point", "cl-spr", "cl-tri"};
+    static const uint8_t prim[4] = {1u, 0u, 6u, 3u}, corners[4] = {2u, 2u, 2u, 3u};
+    static const float at[4][6] = {{2.5f, 3.5f, 13.5f, 3.5f, 0.0f, 0.0f}, {5.5f, 3.5f, 9.5f, 4.5f, 0.0f, 0.0f},
+                                   {2.0f, 2.0f, 14.0f, 5.0f, 0.0f, 0.0f}, {2.0f, 1.0f, 14.0f, 1.0f, 2.0f, 7.0f}};
+    static char row[40];
+    for (uint32_t i = 0; i < 64u * 32u; i++) s_gq.tex[i] = 0xff102030u;
+    for (uint32_t k = 0; k < 4u; k++) {
+        if (gq_late()) return 0;
+        gq_begin(3u, 3u, 64u, 4u, 0u, 11u, 0u);
+        gq_w(0x9eu, GP_ZB); gq_w(0x9fu, 512u); gq_w(0xd5u, (GQ_N - 1u) | 15u << 10);
+        for (uint32_t s = 0; s < 20u; s++) {
+            const uint32_t first = s_gq_v;
+            gp_clear_state(s);
+            for (uint32_t i = 0; i < corners[k]; i++) {
+                gq_vert(4.0f * (float)i, 1.0f, s == 19u && i == 0u ? 0x20102030u : 0x5a80c0a0u,
+                        (float)(s % 16u * 16u) + at[k][2u * i], (float)(s / 16u * 8u) + at[k][2u * i + 1u], 22136.0f);
+            }
+            gq_prim(prim[k], first);
+        }
+        gq_w(0xd3u, 0);
+        const int go_on = gp_show(kind[k], prim[k], 8192u, 1);
+        for (uint32_t s = 0; s < 40u; s++) {
+            for (uint32_t i = 0; i < 64u; i++) {
+                s_gq_row[i] = s_gp[(s / 32u * 8u + (s & 1u) * 4u + i / 16u) * 256u + s / 2u % 16u * 16u + i % 16u];
+            }
+            snprintf(row, sizeof(row), "%s-c", kind[k]);
+            gp_rows(row, s);
+        }
+        for (uint32_t s = 0; s < 20u; s++) {
+            memset(s_gq_row, 0, sizeof(s_gq_row));
+            for (uint32_t i = 0; i < 128u; i++) {
+                const uint32_t o = ((s / 16u * 8u + i / 16u) * 1024u + (s % 16u * 16u + i % 16u) * 2u) ^ 0x2040u;
+                s_gq_row[i / 2u] |= (s_gp[4096u + o / 4u] >> (8u * (o & 2u)) & 0xffffu) << (16u * (i & 1u));
+            }
+            snprintf(row, sizeof(row), "%s-z", kind[k]);
+            gp_rows(row, s);
+        }
+        if (!go_on) return 0;
+    }
+    return 1;
+}
+
+#endif /* GE_CASE_EXACT_PRIMS */
+
+#if PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS
+/* ---- Where the GE keeps depth, and what it reaches through the VRAM views (PSP-GE-DEPTHMAP-001) ----
+ * Beside a 16-bit picture depth lies at its linear offset XOR 0x2040 (PSP-VRAM-MIRROR-001). Beside an 8888 picture
+ * ge-exact-prims found it in the order of the CPU's 0x04600000 view: bits 5 to 9 turned left by one first. Here every
+ * pixel or texel of a 16 KiB block has a number of its own, row by row from 0, so that the place of each shows. The
+ * blocks are A (0x100000), B (0x104000) and C (0x108000); both orders stay inside such a block.
+ *
+ *   cpu-v<view>             the CPU reads block B through 0x04<view>00000; word n of B holds n.
+ *   dz-<format>[-<how>]     points write depth n + 1 beside a picture of that format: 16 rows of 512 at C; w256: 32 rows of
+ *                           256; b13: 8 rows from 0x106000 on; v<view>: the depth address lies in that view.
+ *   tx-<format>[-s]-v<view> a sprite copies B to A, one texel to a pixel, with the texture's address in that view; -s: swizzled.
+ *   fb-<format>-v<view>     the same copy with the picture's address in that view.
+ *
+ * `<cell>`: the first five words of a raw cell, the draws, the guard words written in the last one, how many numbers
+ * there are, how many were found, how many of those twice, how many lie where the places of 0 and of their single bits
+ * put them (XOR), and those places: of 0, 1, 2, 4 to 4096. A place counts halfwords from 0x100000 on; 0xffff: none.
+ * `<cell>-at`: the places of 128 numbers, dv_pick's, two to a word. The cells that write through a view run only
+ * when cpu-v<view> found every word: with 4 MiB of VRAM in use the views may be memory of the menu's. */
+#define DV_WORDS 4096u                  /* a block */
+#define DV_NONE 0xffffu
+#define DV_MARK 0x5au                   /* the blue of an 8888 pixel that holds a number */
+
+static uint16_t s_dv_at[2u * DV_WORDS];
+static uint32_t s_dv_found, s_dv_twice;
+
+static uint32_t dv_empty(uint32_t i) { (void)i; return 0xeeeeeeeeu; }
+
+/* Block B, its halfwords or its words numbered. */
+static uint32_t dv_halves(uint32_t i)
+{
+    const uint32_t n = 2u * (i % DV_WORDS);
+    return i / DV_WORDS == 1u ? n | (n + 1u) << 16 : 0xeeeeeeeeu;
+}
+
+static uint32_t dv_whole(uint32_t i)
+{
+    return i / DV_WORDS == 1u ? DV_MARK << 16 | i % DV_WORDS : 0xeeeeeeeeu;
+}
+
+/* The number in pixel i of the picture at word `from`. */
+static uint32_t dv_number(uint32_t from, uint32_t i, uint32_t wide)
+{
+    if (!wide) return s_gp[from + i / 2u] >> (16u * (i & 1u)) & 0xffffu;
+    return (s_gp[from + i] >> 16 & 255u) == DV_MARK ? s_gp[from + i] & 0xffffu : DV_NONE;
+}
+
+static void dv_put(uint32_t n, uint32_t count, uint32_t place)
+{
+    if (n >= count) return;
+    if (s_dv_at[n] == DV_NONE) s_dv_found++;
+    else s_dv_twice++;
+    s_dv_at[n] = (uint16_t)place;
+}
+
+static void dv_forget(void)
+{
+    memset(s_dv_at, 0xff, sizeof(s_dv_at));
+    s_dv_found = s_dv_twice = 0;
+}
+
+static uint32_t dv_pick(uint32_t i, uint32_t count)
+{
+    const uint32_t step = count / 128u;
+    return i * step + i * 37u % step;
+}
+
+static void dv_record(const char *name, const char *status, uint32_t count)
+{
+    static char row[24];
+    uint32_t w[25], fits = 0;
+    for (uint32_t n = 0; n < count; n++) {
+        uint32_t want = s_dv_at[0];
+        for (uint32_t b = 1; b < count; b <<= 1) want ^= n & b ? s_dv_at[b] ^ s_dv_at[0] : 0u;
+        fits += s_dv_at[n] != DV_NONE && s_dv_at[n] == want;
+    }
+    memcpy(w, s_gq_out, 7u * sizeof(w[0]));
+    w[7] = count; w[8] = s_dv_found; w[9] = s_dv_twice; w[10] = fits; w[11] = s_dv_at[0];
+    for (uint32_t b = 0; b < 13u; b++) w[12u + b] = 1u << b < count ? s_dv_at[1u << b] : DV_NONE;
+    hle_record(name, status, count, w, 25);
+    for (uint32_t i = 0; i < 64u; i++) {
+        s_gq_row[i] = s_dv_at[dv_pick(2u * i, count)] | (uint32_t)s_dv_at[dv_pick(2u * i + 1u, count)] << 16;
+    }
+    snprintf(row, sizeof(row), "%s-at", name);
+    hle_record(row, status, count, s_gq_row, 64);
+}
+
+static const char *dv_status(int go_on)
+{
+    return go_on && !s_gp_agree ? "FAIL" : gq_status();
+}
+
+static int dv_cpu(const char *name, uint32_t view)
+{
+    if (gq_late()) return 0;
+    gq_begin(3u, 3u, 64u, 6u, 0u, 11u, 0u);     /* a list that draws nothing */
+    const int go_on = gp_draw(name, GP_WORDS, dv_whole, view);
+    dv_forget();
+    for (uint32_t i = 0; i < DV_WORDS; i++) {
+        const uint32_t n = dv_number(DV_WORDS, i, 1u);
+        if (n < DV_WORDS) dv_put(i, DV_WORDS, 2u * (DV_WORDS + n));
+    }
+    dv_record(name, dv_status(go_on), DV_WORDS);
+    return go_on;
+}
+
+struct dv_depth { char name[13]; uint8_t psm; uint16_t width, rows; uint32_t zbp; };
+
+static int dv_depth(const struct dv_depth *c)
+{
+    const uint32_t count = (uint32_t)c->width * c->rows, at = GQ_PHYS(s_gq.vtx);
+    if (gq_late()) return 0;
+    gq_begin(c->psm, 3u, 64u, 6u, 0u, 11u, 0u);
+    gq_w(0x9du, c->width); gq_w(0x9eu, c->zbp); gq_w(0x9fu, c->width);
+    gq_w(0x16u, 511u | 511u << 10); gq_w(0xd5u, 511u | 511u << 10);
+    gq_w(0x1eu, 0); gq_w(0x23u, 1); gq_w(0xdeu, 1); gq_w(0xe7u, 0);
+    gq_w(0x12u, 0x00800180u);           /* through, float position */
+    for (uint32_t n = 0; n < count; n++) {
+        s_gq.vtx[3u * n] = gq_fbits((float)(n % c->width) + 0.5f);
+        s_gq.vtx[3u * n + 1u] = gq_fbits((float)(n / c->width) + 0.5f);
+        s_gq.vtx[3u * n + 2u] = gq_fbits((float)(n + 1u));
+    }
+    gq_w(0x10u, at >> 8 & 0x000f0000u); gq_w(0x01u, at); gq_w(0x04u, count);
+    const int go_on = gp_draw(c->name, GP_WORDS, dv_empty, 0u);
+    dv_forget();
+    for (uint32_t i = count << (c->psm == 3u); i < 2u * GP_WORDS; i++) {     /* past the picture */
+        dv_put(dv_number(0u, i, 0u) - 1u, count, i);
+    }
+    dv_record(c->name, dv_status(go_on), count);
+    return go_on;
+}
+
+static int dv_copy(const char *name, uint32_t psm, uint32_t swizzled, uint32_t tex_view, uint32_t fb_view)
+{
+    const uint32_t wide = psm == 3u, width = wide ? 64u : 128u, count = width * 64u;
+    const uint32_t tex = 0x04000000u | tex_view << 20 | (GQ_FB + 4u * DV_WORDS);
+    if (gq_late()) return 0;
+    gq_begin(psm, psm, width, wide ? 6u : 7u, 0u, 11u, 0u);
+    gq_w(0x9cu, fb_view << 20 | GQ_FB); gq_w(0x9du, width);
+    gq_w(0xa0u, tex); gq_w(0xa8u, (tex >> 8 & 0x000f0000u) | width); gq_w(0xc2u, swizzled);
+    gq_vert(0.0f, 0.0f, 0xffffffffu, 0.0f, 0.0f, 0.0f);
+    gq_vert((float)width, 64.0f, 0xffffffffu, (float)width, 64.0f, 0.0f);
+    gq_prim(6u, 0u);
+    const int go_on = gp_draw(name, GP_WORDS, wide ? dv_whole : dv_halves, 0u);
+    dv_forget();
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t n = dv_number(0u, i, wide);
+        if (fb_view != 0u) dv_put(n, count, i << wide);                               /* pixel n lies at i */
+        else if (n < count) dv_put(i, count, 2u * DV_WORDS + (n << wide));            /* texel i came from n */
+    }
+    dv_record(name, dv_status(go_on), count);
+    return go_on;
+}
+
+static int dv_run(void)
+{
+    static const struct dv_depth depth[10] = {
+        {"dz-565", 0u, 512u, 16u, 0x108000u}, {"dz-5551", 1u, 512u, 16u, 0x108000u},
+        {"dz-4444", 2u, 512u, 16u, 0x108000u}, {"dz-8888", 3u, 512u, 16u, 0x108000u},
+        {"dz-565-w256", 0u, 256u, 32u, 0x108000u}, {"dz-8888-w256", 3u, 256u, 32u, 0x108000u},
+        {"dz-8888-b13", 3u, 512u, 8u, 0x106000u},
+        {"dz-565-v2", 0u, 512u, 16u, 0x308000u}, {"dz-8888-v2", 3u, 512u, 16u, 0x308000u},
+        {"dz-8888-v6", 3u, 512u, 16u, 0x708000u},
+    };
+    static const char *const format[4] = {"565", "", "", "8888"};
+    static char name[16];
+    const uint32_t vram[2] = {(uint32_t)(uintptr_t)sceGeEdramGetAddr(), sceGeEdramGetSize()};
+    uint32_t mirror = 0;                /* bit v: view v shows all of block B */
+    hle_record("vram", "PASS", 0, vram, 2);
+    for (uint32_t view = 2; view < 8u; view += 2u) {
+        snprintf(name, sizeof(name), "cpu-v%u", (unsigned int)view);
+        if (!dv_cpu(name, view)) return 0;
+        mirror |= (uint32_t)(s_dv_found == DV_WORDS) << view;
+    }
+    for (uint32_t i = 0; i < 7u; i++) {
+        if (!dv_depth(&depth[i])) return 0;
+    }
+    for (uint32_t i = 0; i < 16u; i++) {
+        const uint32_t psm = i & 8u ? 3u : 0u, swizzled = i >> 2 & 1u, view = 2u * (i & 3u);
+        snprintf(name, sizeof(name), "tx-%s%s-v%u", format[psm], swizzled ? "-s" : "", (unsigned int)view);
+        if (!dv_copy(name, psm, swizzled, view, 0u)) return 0;
+    }
+    for (uint32_t i = 0; i < 7u; i++) {
+        const uint32_t psm = i & 1u ? 3u : 0u, view = i < 3u ? depth[7u + i].zbp >> 20 & 6u : i < 5u ? 2u : 6u;
+        if (i < 3u) snprintf(name, sizeof(name), "%s", depth[7u + i].name);
+        else snprintf(name, sizeof(name), "fb-%s-v%u", format[psm], (unsigned int)view);
+        if (mirror >> view & 1u) {
+            if (!(i < 3u ? dv_depth(&depth[7u + i]) : dv_copy(name, psm, 0u, 0u, view))) return 0;
+        } else {
+            memset(s_gq_out, 0, sizeof(s_gq_out));
+            dv_forget();
+            dv_record(name, "SKIP", DV_WORDS);
+        }
+    }
+    return 1;
+}
+#endif /* GE_CASE_DEPTH_VIEWS */
+
+#if GQ_MENU
+static int gp_run(void)
+{
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+    uint32_t wrong[2] = {GP_WORDS + GP_GUARD, 1u};
+    hle_step("vram-save");
+    for (uint32_t i = 0; i < GP_WORDS + GP_GUARD; i++) s_gp_save[i] = fb[i];
+#if PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS
+    const int go_on = dv_run();
+#else
+    const int go_on = gp_run_next() && gp_run_mirror() && gp_run_lines() && gp_run_clear();
+#endif
+    hle_step("vram-restore");
+    for (uint32_t tries = 0; tries < GP_TRIES && wrong[1] != 0u; tries++) {     /* again after a frame of the menu */
+        for (uint32_t i = 0; i < GP_WORDS + GP_GUARD; i++) fb[i] = s_gp_save[i];
+        __asm__ volatile("sync" ::: "memory");
+        wrong[1] = 0;
+        for (uint32_t i = 0; i < GP_WORDS + GP_GUARD; i++) wrong[1] += fb[i] != s_gp_save[i];
+    }
+    hle_record("vram-restore", wrong[1] == 0u ? "PASS" : "FAIL", 0, wrong, 2);
+    return go_on;
+}
+#endif /* GQ_MENU */
+
+
 static int gq_run(void)
 {
-#if PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
+#if GQ_MENU
+    return gp_run();
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
     return gq_run_blend();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_TEXFUNC
     return gq_run_texfunc();
@@ -9301,11 +9975,13 @@ static int gq_run(void)
 
 static int hle_run(void)
 {
+#if !GQ_MENU
     const uint32_t refusal = gs_scanout_refusal();
     if (refusal != 0u) {
         hle_record("skipped", "SKIP", refusal, NULL, 0);
         return 1;
     }
+#endif
     s_gq_started = sceKernelGetSystemTimeLow();
     if (!gq_run()) hle_record("skipped", "SKIP", s_gq_stop, NULL, 0);    /* a list did not end, or the time is up */
     return 1;
@@ -9637,7 +10313,7 @@ static void gt2_at_tiny(const uint32_t *a, uint32_t i, float *p)
 
 #if GT2_PART(GE_CASE_TIME_VERTEX)
 /* a[0]: vertex type; a[1]: 0; a[2]: lights; a[3]: the lights' type register; a[4]: index pattern, 0 rising, 1 every
- * vertex once in 255, 2 four vertices over and over; a[5]: primitive */
+ * vertex once in 255, 2 three vertices over and over; a[5]: primitive */
 static uint32_t gt2_vertices(const uint32_t *a, uint32_t passes)
 {
     const uint32_t vtype = a[0], idx = vtype >> 11 & 3u;

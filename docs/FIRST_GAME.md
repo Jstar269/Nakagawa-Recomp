@@ -164,9 +164,11 @@ If the build stops, the player shows **Couldn't finish building** with **Back to
 report on the clipboard, including the stage that failed, and sends nothing anywhere. Include that report when you
 ask for help.
 
-After the tools install, **Rebuild all** continues in the background. A standalone build can still
-open its build card. If a queued build would open a start-error card while the setup wizard is open, the queue
-pauses, setup stays on screen, and the error appears when you return to the library.
+After the tools install, **Rebuild all** continues in the background, even while an error card is open;
+the PC stays awake while it builds. A queued failure is marked at once, while its card, any build-check
+card or screen, and the end of the build tools download wait for the open card to close. Waiting cards
+appear one at a time, with the newest result for each game. During disc setup, its screen stays up and
+a queued start-error card waits until you return to the library.
 
 The default controls the game receives follow the PSP's buttons:
 
@@ -203,7 +205,8 @@ has the steps. Neither way has been tried with an Elite in Nakagawa yet.
 In the launcher, the arrow keys or the D-pad move, **Enter** or the controller's bottom face button selects, and
 **Esc** or the right face button goes back. In the library, where there is no page to go back to, it asks instead:
 **Cancel** (or going back again) stays, **Leave fullscreen** returns to a window, and **Quit** closes the
-launcher. In a window and on Android, only **Cancel** and **Quit** are offered.
+launcher. In a window and on Android, only **Cancel** and **Quit** are offered. **Menu select** in
+**Controller and keyboard** swaps the two face buttons here and in the pause menu, but not in games.
 
 During normal play, press **Esc**, **F1** or a controller's **Guide** button (**PS** on a PlayStation-style pad,
 **Home** on a Switch-style pad) to pause. If the in-game keyboard has the input, finish or close it first. The

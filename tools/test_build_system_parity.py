@@ -1045,6 +1045,7 @@ class BuildSystemParityTests(unittest.TestCase):
             "src/player/update_check.c",
             "src/player/discord_presence.c",
             "src/player/cover_art.c",
+            "src/player/steam_art.c",
             "src/player/news.c",
         ]
         self.assertLessEqual(set(expected_player), make_set)
@@ -1306,6 +1307,25 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertIn("src/rt/pgf_public.c", self.cmake_text)
         self.assertIn("tests/native/test_pgf_public.c", self.makefile_text)
         self.assertIn("tests/native/test_pgf_public.c", self.cmake_text)
+
+    def test_no_file_but_the_platform_header_holds_the_application_id_or_the_installer_id(self) -> None:
+        """Every build tool and program reads the identity from one place (#3498); the values themselves are
+        checked in tools/test_app_identity.py."""
+        installer_guid = "A37F65B8-FB5B-41BB-AC7B-3700FE43CB02"
+        holders: list[str] = []
+        for folder, pattern in (("src", "*.[ch]"), ("src", "*.inc"), ("tools", "*.py"), ("mk", "*.mk"),
+                                ("assets/installer", "*.iss")):
+            for path in sorted((ROOT / folder).rglob(pattern)):
+                if path.name.startswith("test_"):
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                if '"Nakagawa.Recomp"' in text or installer_guid in text:
+                    holders.append(path.relative_to(ROOT).as_posix())
+        for name in ("Makefile", "CMakeLists.txt"):
+            text = (ROOT / name).read_text(encoding="utf-8", errors="replace")
+            if '"Nakagawa.Recomp"' in text or installer_guid in text:
+                holders.append(name)
+        self.assertEqual(holders, ["src/core/nk_platform.h"])
 
     def test_compiler_noise_suppression_classification(self) -> None:
         """_CRT_SECURE_NO_WARNINGS is MSVC compiler noise suppression, not portable architecture:

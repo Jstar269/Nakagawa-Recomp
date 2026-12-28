@@ -13,6 +13,9 @@
  */
 
 #if !defined(_WIN32)
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -829,11 +832,17 @@ int sr_coro_stack_remaining(size_t *remaining_out) {
         stack_size = s_current->stack_size;
     } else {
         if (!s_current->stack || s_current->stack_size == 0) {
-            /* pthread_getattr_np is a GNU extension (glibc, also musl). macOS has none,
-             * so this file does not build there yet (#329): it needs Apple's
-             * pthread_get_stackaddr_np/pthread_get_stacksize_np here (the address is the
-             * stack's top, so the low bound is that minus the size), and _DARWIN_C_SOURCE
-             * for MAP_ANONYMOUS and MAP_NORESERVE under _POSIX_C_SOURCE. When the main
+#if defined(__APPLE__)
+            /* Darwin exposes the thread stack top (high address) and size directly via
+             * pthread_get_stackaddr_np/pthread_get_stacksize_np; the low bound is top - size. */
+            pthread_t self = pthread_self();
+            void *stack_top = pthread_get_stackaddr_np(self);
+            stack_size = pthread_get_stacksize_np(self);
+            if (!stack_top || stack_size == 0 || (uintptr_t)stack_top < stack_size) return 0;
+            s_current->stack = (unsigned char *)stack_top - stack_size;
+            s_current->stack_size = stack_size;
+#else
+            /* pthread_getattr_np is a GNU extension (glibc, also musl). When the main
              * stack's bounds are unavailable, the dispatcher stops with the named
              * host-fiber-stack-bounds-unavailable reason rather than a guess. Guest fibers
              * do not take this path. */
@@ -845,6 +854,7 @@ int sr_coro_stack_remaining(size_t *remaining_out) {
             if (attr_result != 0 || !stack_addr) return 0;
             s_current->stack = stack_addr;
             s_current->stack_size = stack_size;
+#endif
         }
         low = (uintptr_t)s_current->stack;
         stack_size = s_current->stack_size;

@@ -17,6 +17,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import time
 from typing import Any, Callable, Generator
 from urllib.parse import urljoin, urlsplit
 import zipfile
@@ -227,6 +228,14 @@ def _allow_listed_opener(hosts: set[str], *, allow_http: bool,
             _refuse_when_offline()
             return next_request
 
+        def https_request(self, req):
+            # urllib can consume a redirect response body after redirect_request returns.
+            _check_download_cancel(cancelled)
+            _refuse_when_offline()
+            return req
+
+        http_request = https_request
+
     return build_opener(_AllowListedRedirects(hosts, allow_http=allow_http))
 
 
@@ -343,14 +352,15 @@ def download_verified_item(
     """Download an item to a same-directory .part, verify it, then atomically keep it.
 
     ``cancelled`` is asked before each try and while one waits on the network; a cancel raises
-    INSTALL_CANCELLED and leaves no .part. A .part a killed process left is dropped here.
+    INSTALL_CANCELLED and removes only this download's .part. An interrupted process may
+    leave its private partial; a later download never touches another download's partial.
     """
     url, expected_size, expected_hash, hosts = _validated_item(item, allow_http=allow_http)
     if retries < 1:
         raise ValueError("retries must be positive")
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    partial = destination.with_name(destination.name + ".part")
+    partial = destination.with_name(f".{os.urandom(16).hex()}.part")
     host = urlsplit(url).hostname or "unknown host"
 
     if destination.is_file():
@@ -369,6 +379,7 @@ def download_verified_item(
     opener = _allow_listed_opener(hosts, allow_http=allow_http, cancelled=cancelled)
     last_error: Exception | None = None
     for attempt in range(1, retries + 1):
+        _check_download_cancel(cancelled)
         partial.unlink(missing_ok=True)
         digest = hashlib.sha256()
         received = 0
@@ -390,7 +401,7 @@ def download_verified_item(
                             f"SIZE_MISMATCH: {item['id']} declared {declared_size} bytes, expected {expected_size}."
                         )
                 try:
-                    output = partial.open("wb")
+                    output = partial.open("xb")
                 except OSError as exc:
                     raise _install_write_error(exc) from exc
                 try:
@@ -792,6 +803,55 @@ def _outside_repository(path: Path, what: str) -> Path:
     return path
 
 
+@contextlib.contextmanager
+def _install_root_lock(install_root: Path, cancelled: Callable[[], bool] | None = None):
+    """Keep staging cleanup, merging and record writes in order across programs.
+
+    A wait for another program's install ends as INSTALL_CANCELLED once *cancelled* says so."""
+    install_root.mkdir(parents=True, exist_ok=True)
+    lock_path = install_root / ".install.lock"
+    if lock_path.is_symlink() or getattr(lock_path, "is_junction", lambda: False)():
+        raise PrerequisiteFetchError("INSTALL_WRITE_FAILED: install lock is a link.")
+    with lock_path.open("a+b") as handle:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+
+            def take() -> None:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+            def release() -> None:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def take() -> None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def release() -> None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+        while True:
+            _check_download_cancel(cancelled)
+            try:
+                take()
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                time.sleep(CANCEL_POLL_SECONDS)
+        try:
+            yield
+        finally:
+            release()
+
+
 def install_items(
     manifest: dict,
     data_root: Path,
@@ -805,11 +865,12 @@ def install_items(
     if not isinstance(manifest, dict) or not isinstance(manifest.get("artifacts"), list):
         raise PrerequisiteFetchError("MANIFEST_INVALID: artifacts must be a list.")
     install_root = _outside_repository(data_root, "prerequisites") / "prerequisites"
-    return _install_artifacts(
-        manifest, install_root, install_root / "downloads",
-        progress=progress, retries=retries, allow_http=allow_http, cancelled=cancelled,
-        record_each=True,
-    )
+    with _install_root_lock(install_root, cancelled):
+        return _install_artifacts(
+            manifest, install_root, install_root / "downloads",
+            progress=progress, retries=retries, allow_http=allow_http, cancelled=cancelled,
+            record_each=True,
+        )
 
 
 # The files pacman keeps in its own database rather than installing: an MSYS2 package
@@ -907,6 +968,12 @@ def _install_artifacts(
     # archives that were already checked, so nothing here is needed.
     for leftover in (staging_root, *install_root.glob(MERGE_BACKUP_PREFIX + "*")):
         shutil.rmtree(leftover, ignore_errors=True)
+    if record_each:
+        # Earlier fetchers used filename.part. Current downloads own hidden random names,
+        # so this removes only abandoned legacy partials while the install lock is held.
+        for leftover in downloads_root.glob("*/*.part"):
+            if not leftover.name.startswith("."):
+                leftover.unlink(missing_ok=True)
 
     for item in manifest["artifacts"]:
         if item.get("status", "ready") != "ready":

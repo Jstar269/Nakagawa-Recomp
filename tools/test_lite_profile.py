@@ -43,6 +43,8 @@ FIXED = {
     "SR_EXPERIMENTAL_60HZ": "0",
     "SR_PRESENT_UPSCALE": "off",
     "SR_MOVIE_UPSCALE": "off",
+    "SR_HDR": "off",
+    "SR_LOW_LATENCY": "off",
     "SR_GPU_GE": "1",
     "SR_GPU_SCALE": "",
     "SR_RESOLUTION_SCALE": "1",
@@ -55,6 +57,7 @@ FIXED = {
     "SR_SMART_2D": "",
     "SR_ADHOC_ENABLED": "0",
     "SR_CHEATS": "0",
+    "SR_MODS": "",
     "SR_DEVELOPER_MODE": "0",
 }
 
@@ -63,6 +66,8 @@ FIXED = {
 LAUNCHER_AUTHENTIC_EXPORTS = (
     "SR_PRESENT_UPSCALE=off",
     "SR_MOVIE_UPSCALE=off",
+    "SR_HDR=off",
+    "SR_LOW_LATENCY=off",
     "SR_ACE_LOAD_AUTO=0",
     "SR_EXPERIMENTAL_60HZ=0",
     "SR_DEVELOPER_MODE=0",
@@ -78,8 +83,9 @@ LAUNCHER_AUTHENTIC_EXPORTS = (
 # A name the launcher starts to write fails test_every_launcher_variable_is_fixed_or_left_alone.
 LEFT_ALONE = {
     # How this host shows and sounds the game, not how it plays: the player's own choices.
-    "host preferences": ("SR_FULLSCREEN", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_MASTER_VOLUME",
-                         "SR_HIGH_CONTRAST_FOCUS", "SR_PRESENT_SCALING", "SR_REDUCE_MOTION", "SR_VSYNC"),
+    "host preferences": ("SR_CONFIRM_BUTTON", "SR_FULLSCREEN", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_MASTER_VOLUME",
+                         "SR_HIGH_CONTRAST_FOCUS", "SR_PAUSE_IN_BACKGROUND", "SR_PRESENT_SCALING", "SR_REDUCE_MOTION",
+                         "SR_VSYNC"),
     # What a PSP's owner sets on the console itself.
     "console settings": ("SR_HOST_TIME_ZONE", "SR_NICKNAME"),
     # Inert while the table fixes SR_ADHOC_ENABLED=0 and SR_CHEATS=0.
@@ -108,7 +114,8 @@ LEFT_ALONE = {
 
 # Fixed although the launcher never writes it: the runtime reads SR_GPU_SCALE before
 # SR_RESOLUTION_SCALE, so an inherited one would undo native resolution.
-FIXED_BEYOND_LAUNCHER = ("SR_GPU_SCALE",)
+# SR_MODS (#6047) is read by hand-started runs only: the launcher has no list of mods yet.
+FIXED_BEYOND_LAUNCHER = ("SR_GPU_SCALE", "SR_MODS")
 
 # A "NAME=..." literal or format names an export; a bare "NAME" written into envp removes it.
 EXPORT_RE = re.compile(r'"(SR_[A-Z0-9_]+)=')

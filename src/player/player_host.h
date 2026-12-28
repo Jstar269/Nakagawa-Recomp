@@ -33,6 +33,7 @@ typedef enum {
     PLAYER_HOST_PICK_CHEAT_DB,  /* one CWCheat database */
     PLAYER_HOST_PICK_APK,       /* Build for Android (#3956): the Nakagawa APK; one file */
     PLAYER_HOST_PICK_ANDROID_FILE, /* an Android game's exported file (#4212); one file */
+    PLAYER_HOST_PICK_TEXPACK_ZIP, /* a title's texture pack as a .zip (#4081); one file */
     PLAYER_HOST_PICK_INPUT_FILES   /* a game's own decrypted files (#4871); any number */
 } PlayerHostPick;
 

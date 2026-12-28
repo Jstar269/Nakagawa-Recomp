@@ -70,6 +70,7 @@ static void player_achievements_end_frames(PlayerRun *run);
 static void player_achievements_release_channel(PlayerRun *run);
 static void player_run_stop_storage(PlayerRun *run);
 static void player_cheat_db_close(PlayerApp *app);
+static void player_steam_art_settings_action(PlayerRun *run, PlayerUiSettingsOp op);
 
 static const char k_invalid_disc_message[] = NK_UI_STR(ERROR_NOT_A_PSP_DISC);
 static const char k_ach_credential_target[] = NK_APP_COMPACT_ID "/RetroAchievements";
@@ -90,6 +91,32 @@ static bool player_ach_credential_write(const char *username, const char *token)
 static bool player_ach_credential_delete(void) {
     return PLAYER_UI_TEST_BUILD ? player_ui_test_credential_delete()
                                 : nk_platform_credential_delete(k_ach_credential_target);
+}
+/* The user's own SteamGridDB API key (#2810), kept as the token above is: the PC's credential
+   store or nothing. In a UI regression build the store is the file its test names, if any
+   (player_ui_test_steam_art_store_*), so no test reads or writes the PC's. */
+static const char k_steam_art_credential_target[] = NK_APP_COMPACT_ID "/SteamGridDB";
+static const char k_steam_art_credential_user[] = "API key";
+static bool player_steam_art_store_available(void) {
+    return PLAYER_UI_TEST_BUILD ? player_ui_test_steam_art_store_available()
+                                : nk_platform_credential_store_available();
+}
+static bool player_steam_art_credential_read(char *key, size_t key_size) {
+    char user[64];
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_steam_art_store_read(key, key_size)
+               : nk_platform_credential_read(k_steam_art_credential_target, user, sizeof(user),
+                                             key, key_size);
+}
+static bool player_steam_art_credential_write(const char *key) {
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_steam_art_store_write(key)
+               : nk_platform_credential_write(k_steam_art_credential_target,
+                                              k_steam_art_credential_user, key);
+}
+static bool player_steam_art_credential_delete(void) {
+    return PLAYER_UI_TEST_BUILD ? player_ui_test_steam_art_store_delete()
+                                : nk_platform_credential_delete(k_steam_art_credential_target);
 }
 #define PLAYER_ACH_HTTP_BODY_MAX (4u * 1024u * 1024u)
 /* Badge pictures (nk_ach_request_badge): the decoded ones this run keeps
@@ -416,6 +443,19 @@ static int SDLCALL content_import_discard_worker(void *ctx) {
     return 0;
 }
 
+static bool content_import_discard_start(PlayerStageImportLease *lease) {
+    PlayerImportDiscard *job = (PlayerImportDiscard *)calloc(1, sizeof(*job));
+    if (!job) return false;
+    job->lease = lease;
+    job->thread = SDL_CreateThread(content_import_discard_worker, "import-discard", job);
+    if (!job->thread) {
+        free(job);
+        return false;
+    }
+    s_import_discard = job;
+    return true;
+}
+
 /* Starts the worker for a copy that was just declined, and takes a finished one's result. */
 static void content_import_discard_poll(PlayerApp *app) {
     if (s_import_discard && SDL_GetAtomicInt(&s_import_discard->done)) {
@@ -424,20 +464,7 @@ static void content_import_discard_poll(PlayerApp *app) {
         free(s_import_discard);
         s_import_discard = NULL;
     }
-    if (!app->declined_content_import || s_import_discard) return;
-    PlayerStageImportLease *lease = app->declined_content_import;
-    app->declined_content_import = NULL;
-    PlayerImportDiscard *job = (PlayerImportDiscard *)calloc(1, sizeof(*job));
-    if (job) {
-        job->lease = lease;
-        job->thread = SDL_CreateThread(content_import_discard_worker, "import-discard", job);
-    }
-    if (!job || !job->thread) {
-        free(job);
-        if (!player_stage_finish_import(lease, false)) player_app_note_import_unfinished(app);
-        return;
-    }
-    s_import_discard = job;
+    if (!s_import_discard) player_app_discard_import(app, content_import_discard_start);
 }
 
 /* How long closing waits for a worker that deletes files to reach a safe point. */
@@ -668,6 +695,12 @@ static void content_import_forget_waiting(void) {
 }
 
 static void content_import_shutdown(PlayerApp *app) {
+    /* A finished copy that waits for the library is declined as a finished worker's is, below: that
+       can read the whole file again, which closing waits for only so long. */
+    if (s_import_ready && s_import_ready->lease && !app->declined_content_import) {
+        app->declined_content_import = s_import_ready->lease;
+        s_import_ready->lease = NULL;
+    }
     content_import_forget_waiting();
     PlayerContentImport *job = s_content_import;
     if (!job) return;
@@ -686,7 +719,7 @@ static void content_import_shutdown(PlayerApp *app) {
         return;
     }
     SDL_WaitThread(thread, NULL);
-    if (job->lease) {
+    if (job->lease && !app->declined_content_import) {
         app->declined_content_import = job->lease;
         job->lease = NULL;
     }
@@ -936,6 +969,7 @@ static bool player_pick_waits(const PlayerUiNk *ui, const PlayerApp *app, Player
 
 static void player_take_disc_pick(const PlayerUiNk *ui, PlayerApp *app) {
     if (s_import_discard || player_app_removal_running(app) ||
+        player_app_page_is_held(app) ||
         player_pick_waits(ui, app, PLAYER_PICK_DISC)) return;
     SDL_LockSpinlock(&s_disc_pick_lock);
     void *taken = SDL_SetAtomicPointer(&s_disc_pick, NULL);
@@ -948,7 +982,7 @@ static void player_take_disc_pick(const PlayerUiNk *ui, PlayerApp *app) {
     /* Only the answer to the latest request, unless the player left the screen that asked. */
     if (!player_app_pick_accept(app, PLAYER_PICK_DISC, failed ? failed_serial : picked->serial,
                                 player_ui_nk_nav_serial(ui))) {
-        if (failed || !picked->failed) player_app_note_disc_not_opened(app);
+        if (failed || (!picked->failed && !picked->cancelled)) player_app_note_disc_not_opened(app);
         free(picked);
         return;
     }
@@ -983,7 +1017,7 @@ static void player_take_disc_pick(const PlayerUiNk *ui, PlayerApp *app) {
 static void player_open_next_dropped_disc(PlayerApp *app) {
     char path[NK_MAX_PATH];
     if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import ||
-        s_import_discard || player_app_removal_running(app)) return;
+        s_import_discard || player_app_page_is_held(app)) return;
     if (!player_app_drop_take(app, path, sizeof(path))) return;
     player_take_picked_file(app, path);
 }
@@ -997,11 +1031,18 @@ static bool player_nickname_question_open(PlayerApp *app, const PlayerUiNk *ui) 
            (player_ui_nk_view_active(ui, app) && player_app_nickname_prompt_visible(app));
 }
 
+/* Every way off the Controls page, whatever opens next, asks this first: it writes what is not
+   on disk yet. False once when that fails: the page stays to say so. */
+static bool player_leave_controls(PlayerApp *app) {
+    return app->active_view != VIEW_CONTROLLER_SETTINGS ||
+           input_settings_leave(&app->input_settings);
+}
+
 /* The end of a drop, whether SDL bracketed it with begin and complete or sent a lone file: a
    worker that owns the current game's files ignores it, as a dropped file always was then
-   (nothing waits to open later). During build tools setup even the first image
-   or a long-path refusal waits for the library. Over the nickname question they wait for its
-   answer. */
+   (nothing waits to open later). During build tools setup, and on a Controls page that stays
+   to say it couldn't save, even the first image or a long-path refusal waits for the library.
+   Over the nickname question they wait for its answer. */
 static void player_finish_drop(PlayerApp *app, const PlayerUiNk *ui) {
     /* No file came, or its files wait behind the ones that already do. A batch the Controls page
        kept back opens with this drop, which may leave the page. */
@@ -1009,8 +1050,8 @@ static void player_finish_drop(PlayerApp *app, const PlayerUiNk *ui) {
     const bool kept_back = !opens && player_app_drop_kept_by_controls(app);
     if (!opens && !kept_back) return;
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
-    /* It waits for the library too while a game is removed (#5531). */
-    if (player_app_removal_running(app)) return;
+    /* It waits for the library too while a game is removed (#5531) or saves are copied. */
+    if (player_app_page_is_held(app)) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
         return;
@@ -1020,6 +1061,7 @@ static void player_finish_drop(PlayerApp *app, const PlayerUiNk *ui) {
         app->drop_held_view = app->active_view;
         return;
     }
+    if (!player_leave_controls(app)) return;
     player_app_drop_show_refusal(app);
     player_open_next_dropped_disc(app);
     /* No file of that batch is a disc image: the library says so. */
@@ -1040,7 +1082,7 @@ static const char *player_picker_start(const PlayerApp *app) {
 /* The request's number goes to the dialog as its userdata and comes back with the reply. 0: the
    picker is still open, or its reply waits, so no other one opens (#5923). */
 static unsigned player_begin_disc_pick(PlayerApp *app, const PlayerUiNk *ui) {
-    if (s_disc_picker_open) {
+    if (s_disc_picker_open && player_ui_nk_host() == NK_HOST_ANDROID) {
         player_app_pick_ask_again(app, PLAYER_PICK_DISC, player_ui_nk_nav_serial(ui));
         return 0u;
     }
@@ -1698,6 +1740,198 @@ static void player_take_android_file_pick(const PlayerUiNk *ui, PlayerApp *app) 
     }
 }
 
+/* A game's Enhanced page > Add a texture pack (.zip) (#4081): the file picker, then a worker that
+   copies the picked file and checks the copy. The request's number is the dialog's userdata, as
+   with Choose APK. */
+static PlayerPickReply s_texpack_zip_reply;
+static SDL_SpinLock s_texpack_zip_reply_lock;
+
+static void SDLCALL on_texpack_zip_dialog_callback(void *userdata, const char *const *filelist,
+                                                   int filter) {
+    const unsigned serial = (unsigned)(uintptr_t)userdata;
+    PlayerPickReplyState state = PLAYER_PICK_REPLY_PICKED;
+    const char *text = NULL;
+    (void)filter;
+    if (!filelist) {
+        state = PLAYER_PICK_REPLY_FAILED;
+        text = SDL_GetError();
+    } else if (!filelist[0]) {
+        state = PLAYER_PICK_REPLY_CANCELLED;
+    } else if (strlen(filelist[0]) >= sizeof(s_texpack_zip_reply.path)) {
+        state = PLAYER_PICK_REPLY_TOO_LONG;
+    } else {
+        text = filelist[0];
+    }
+    SDL_LockSpinlock(&s_texpack_zip_reply_lock);
+    const bool kept = player_pick_reply_put(&s_texpack_zip_reply, serial, state, text);
+    SDL_UnlockSpinlock(&s_texpack_zip_reply_lock);
+    if (!kept) {
+        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late texture pack picker reply was not used (a "
+                        "newer request replaced it).\n");
+    }
+}
+
+static unsigned player_begin_texpack_zip_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    unsigned serial = player_app_pick_begin(app, PLAYER_PICK_TEXPACK_ZIP,
+                                            player_ui_nk_nav_serial(ui));
+    SDL_LockSpinlock(&s_texpack_zip_reply_lock);
+    const bool older = player_pick_reply_begin(&s_texpack_zip_reply, serial);
+    SDL_UnlockSpinlock(&s_texpack_zip_reply_lock);
+    if (older) player_app_pick_dropped(app, PLAYER_PICK_TEXPACK_ZIP, "a newer request replaced it");
+    return serial;
+}
+
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt state;      /* PlayerContentImportState, as the disc import's */
+    SDL_AtomicInt cancelled;
+    SDL_AtomicInt percent;
+    bool ok;
+    char source[NK_MAX_PATH];
+    char disc_id[PLAYER_DISC_ID_KEY_LEN];
+    char dir[NK_MAX_PATH];
+    char copy[NK_MAX_PATH];
+    PlayerStageInbox *inbox;  /* kept while `copy` is there */
+    PlayerTexpackZipError error;
+} PlayerTexpackZipWork;
+
+/* Only the main thread owns the pointer; the worker owns the rest until it publishes DONE. */
+static PlayerTexpackZipWork *s_texpack_zip;
+
+/* `drop` deletes a finished copy that no game takes. */
+static void texpack_zip_work_free(PlayerTexpackZipWork *work, bool drop) {
+    if (drop && work->ok) (void)nk_remove_utf8(work->copy);
+    player_stage_release_inbox(work->inbox);
+    free(work);
+}
+
+static bool texpack_zip_work_cancelled(void *ctx) {
+    return SDL_GetAtomicInt(&((PlayerTexpackZipWork *)ctx)->cancelled) != 0;
+}
+
+static void texpack_zip_work_progress(void *ctx, uint64_t copied, int64_t expected) {
+    PlayerTexpackZipWork *work = (PlayerTexpackZipWork *)ctx;
+    if (expected > 0) {
+        SDL_SetAtomicInt(&work->percent, copied >= (uint64_t)expected
+                                             ? 100 : (int)(copied * 100u / (uint64_t)expected));
+    }
+}
+
+/* The copy, the same for Android's content:// document and a desktop's file path. */
+static bool texpack_zip_copy(const char *source, const char *dest_dir,
+                             const PlayerStageImportOptions *options, char *out_path,
+                             size_t out_path_size, char *error, size_t error_size) {
+    return player_host_import_content_uri(source, dest_dir, false, *options, out_path,
+                                          out_path_size, NULL, NULL, 0u, error, error_size);
+}
+
+static int SDLCALL texpack_zip_worker(void *ctx) {
+    PlayerTexpackZipWork *work = (PlayerTexpackZipWork *)ctx;
+    PlayerTexpackZipJob job = {
+        .source = work->source,
+        .disc_id = work->disc_id,
+        .dest_dir = work->dir,
+        .copy = texpack_zip_copy,
+        .cancelled = texpack_zip_work_cancelled,
+        .progress = texpack_zip_work_progress,
+        .ctx = work,
+    };
+    work->ok = player_texpack_zip_run(&job, work->copy, &work->inbox, &work->error);
+    if (!SDL_CompareAndSwapAtomicInt(&work->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_DONE))
+        texpack_zip_work_free(work, true);
+    return 0;
+}
+
+/* The picked file, for the game the page asked for (app->texpack_zip.key). */
+static void texpack_zip_start(PlayerApp *app, const char *source) {
+    if (s_texpack_zip) return;
+    PlayerTexpackZipWork *work = (PlayerTexpackZipWork *)calloc(1, sizeof(*work));
+    if (work && strlen(source) < sizeof(work->source) &&
+        player_texpack_zip_inbox(work->dir, sizeof(work->dir))) {
+        memcpy(work->source, source, strlen(source) + 1u);
+        memcpy(work->disc_id, app->texpack_zip.key, sizeof(work->disc_id));
+        SDL_SetAtomicInt(&work->percent, -1);
+        work->thread = SDL_CreateThread(texpack_zip_worker, "texpack-zip", work);
+    }
+    if (!work || !work->thread) {
+        PlayerTexpackZipError error = {0};
+        (void)snprintf(error.message, sizeof(error.message), "%s",
+                       NK_UI_STR(TEXPACK_ZIP_UNREADABLE));
+        (void)snprintf(error.details, sizeof(error.details), "The worker did not start.");
+        free(work);
+        (void)player_app_texpack_zip_end(app, NULL, &error);
+        return;
+    }
+    s_texpack_zip = work;
+    player_app_texpack_zip_begin(app);
+}
+
+static void texpack_zip_poll(PlayerApp *app) {
+    PlayerTexpackZipWork *work = s_texpack_zip;
+    if (!work) return;
+    if (app->texpack_zip.cancel) SDL_SetAtomicInt(&work->cancelled, 1);
+    if (SDL_GetAtomicInt(&work->state) != CONTENT_IMPORT_DONE) {
+        player_app_texpack_zip_progress(app, SDL_GetAtomicInt(&work->percent));
+        return;
+    }
+    const bool cancelled = SDL_GetAtomicInt(&work->cancelled) != 0;
+    if (!cancelled && !player_app_texpack_zip_can_end(app, !work->ok)) return;
+    SDL_WaitThread(work->thread, NULL);
+    s_texpack_zip = NULL;
+    const bool card_open = app->active_view == VIEW_ERROR;
+    ErrorState open_card;
+    if (card_open) open_card = app->last_error;
+    if (cancelled) {
+        (void)player_app_texpack_zip_end(app, NULL, NULL);
+    } else if (player_app_texpack_zip_end(app, work->ok ? work->copy : NULL, &work->error)) {
+        printf("[PLAYER] Texture pack added from a .zip.\n");
+    }
+    if (card_open) player_app_defer_background_result(app, &open_card);
+    texpack_zip_work_free(work, cancelled);
+}
+
+static void texpack_zip_shutdown(void) {
+    PlayerTexpackZipWork *work = s_texpack_zip;
+    if (!work) return;
+    SDL_Thread *thread = work->thread;
+    SDL_SetAtomicInt(&work->cancelled, 1);
+    s_texpack_zip = NULL;
+    /* A provider's read cannot be interrupted: leave a running worker to free itself. What it
+       leaves in the inbox goes at the next start. */
+    if (SDL_CompareAndSwapAtomicInt(&work->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_ABANDONED)) {
+        SDL_DetachThread(thread);
+        return;
+    }
+    SDL_WaitThread(thread, NULL);
+    texpack_zip_work_free(work, true);
+}
+
+static void player_take_texpack_zip_pick(const PlayerUiNk *ui, PlayerApp *app) {
+    char text[NK_MAX_PATH];
+    unsigned serial = 0u;
+    if (player_pick_waits(ui, app, PLAYER_PICK_TEXPACK_ZIP)) return;
+    SDL_LockSpinlock(&s_texpack_zip_reply_lock);
+    const PlayerPickReplyState state = player_pick_reply_take(&s_texpack_zip_reply, &serial, text,
+                                                              sizeof(text));
+    SDL_UnlockSpinlock(&s_texpack_zip_reply_lock);
+    if (state == PLAYER_PICK_REPLY_NONE) return;
+    if (!player_app_pick_accept(app, PLAYER_PICK_TEXPACK_ZIP, serial, player_ui_nk_nav_serial(ui)))
+        return;
+    const PlayerView back = app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view;
+    if (state == PLAYER_PICK_REPLY_PICKED) {
+        texpack_zip_start(app, text);
+    } else if (state == PLAYER_PICK_REPLY_FAILED) {
+        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", text);
+        player_app_set_error_with_details(app, "TEXTURE_PACK_PICKER_FAILED",
+                                          NK_UI_STR(TEXPACK_ZIP_PICKER_TITLE),
+                                          NK_UI_STR(TEXPACK_ZIP_PICKER_BODY), text, "Back", back);
+    } else if (state == PLAYER_PICK_REPLY_TOO_LONG) {
+        player_app_set_error(app, "TEXTURE_PACK_PICKER_FAILED",
+                             NK_UI_STR(TEXPACK_ZIP_REFUSED_TITLE),
+                             NK_UI_STR(TEXPACK_ZIP_TOO_LONG_BODY), "Back", back);
+    }
+}
+
 /* Add was chosen for the picked file: only now is it copied and unpacked. */
 static void android_file_start_after_add(PlayerApp *app) {
     char source[NK_MAX_PATH];
@@ -1706,7 +1940,12 @@ static void android_file_start_after_add(PlayerApp *app) {
     }
 }
 
-static void player_release_save_folder(void) {
+static void player_release_save_folder(const PlayerUiNk *ui) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    printf("[PLAYER_UI_TEST] save_folder released copying=%d\n", player_ui_nk_saves_job_runs(ui));
+#else
+    (void)ui;
+#endif
     if (!s_save_request) return;
     (void)player_host_save_folder(s_save_request, PLAYER_SAVE_RELEASE, NULL, 0);
     s_save_request = 0;
@@ -1732,7 +1971,7 @@ static void player_poll_save_tree(PlayerUiNk *ui, PlayerApp *app) {
     char check[32];
     (void)snprintf(check, sizeof(check), "%.31s",
                    result == PLAYER_SAVE_UNREADABLE ? app->saves_picked : "");
-    player_release_save_folder();
+    player_release_save_folder(ui);
     player_ui_nk_cancel_save_pick(ui, app);
     if (result == PLAYER_SAVE_UNAVAILABLE) {
         player_app_set_error(app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
@@ -1958,6 +2197,16 @@ static void player_apply_launcher_fullscreen(PlayerApp *app, SDL_Window *window,
     }
 }
 
+/* Brings the launcher's window to the front at the size it has. Only a minimized one is
+   restored: SDL_RestoreWindow also takes a maximized window back to its small size (#5916). */
+static void player_window_to_front(SDL_Window *window) {
+    const bool minimized =
+        (player_ui_test_front_flags(SDL_GetWindowFlags(window)) & SDL_WINDOW_MINIMIZED) != 0;
+    player_ui_test_report_window_front(minimized);
+    if (minimized) (void)SDL_RestoreWindow(window);
+    (void)SDL_RaiseWindow(window);
+}
+
 static bool player_confirm_quit(SDL_Window *window, PlayerApp *app) {
     if (player_app_take_close_confirmation_fallback(app)) {
         fprintf(stderr,
@@ -1990,19 +2239,12 @@ static bool player_confirm_quit(SDL_Window *window, PlayerApp *app) {
     };
     int button_id = 0;
     bool dialog_shown = false;
-    if (PLAYER_UI_TEST_BUILD) {
-        player_ui_test_report_quit_dialog(&dialog);
-        if (!player_ui_test_messagebox_fails()) {
-            dialog_shown = player_host_show_message_box(&dialog, &button_id);
-        }
-    } else {
-        /* The box is owned by the launcher window: bring that to the front first,
-           or the box opens behind the running game's window. No box opens under
-           SR_WINDOW_HIDDEN, so nothing is brought forward then. */
-        if (window != NULL && !player_host_dialogs_hidden()) {
-            (void)SDL_RestoreWindow(window);
-            (void)SDL_RaiseWindow(window);
-        }
+    /* The box is owned by the launcher window: bring that to the front first,
+       or the box opens behind the running game's window. No box opens under
+       SR_WINDOW_HIDDEN, so nothing is brought forward then. */
+    if (window != NULL && !player_host_dialogs_hidden()) player_window_to_front(window);
+    player_ui_test_report_quit_dialog(&dialog);
+    if (!player_ui_test_messagebox_fails()) {
         dialog_shown = player_host_show_message_box(&dialog, &button_id);
     }
     if (!dialog_shown) {
@@ -2053,13 +2295,15 @@ static bool player_press_is_dropped(const PlayerApp *app, const SDL_Event *event
 /* B on the Controls page's buttons: a short press is only shown there, a held one goes back. */
 static NkPadHold s_pad_back_hold;
 
-/* The Controls page itself, not a calibration step, the mouse aiming settings or a control
-   waiting to be bound: there B has its own meaning. */
+/* The Controls page itself, not a calibration step, the mouse aiming settings, the second stick's
+   buttons or a control waiting to be bound: there B has its own meaning. */
 static bool player_controls_buttons_shown(const PlayerApp *app) {
     return app->active_view == VIEW_CONTROLLER_SETTINGS &&
            !input_settings_is_capturing(&app->input_settings) &&
            !input_settings_is_calibrating(&app->input_settings) &&
-           !input_settings_aim_is_open(&app->input_settings);
+           !input_settings_aim_is_open(&app->input_settings) &&
+           !input_settings_second_stick_is_open(&app->input_settings) &&
+           !input_settings_pad_setup_active(&app->input_settings);
 }
 
 /* Back, from Escape or the controller's East button: one ladder of views, so a
@@ -2075,12 +2319,16 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
     } else if (app->active_view == VIEW_CONTROLLER_SETTINGS) {
         if (from_keyboard && input_settings_is_capturing(&app->input_settings)) {
             input_settings_cancel_capture(&app->input_settings);
+        } else if (input_settings_pad_setup_active(&app->input_settings)) {
+            input_settings_pad_setup_cancel(&app->input_settings);
         } else if (input_settings_is_calibrating(&app->input_settings)) {
             input_settings_cancel_calibration(&app->input_settings);
+        } else if (input_settings_second_stick_is_open(&app->input_settings)) {
+            input_settings_close_second_stick(&app->input_settings);
         } else if (input_settings_aim_is_open(&app->input_settings)) {
             /* The mouse aiming settings (#1791) go back to the keys they opened from. */
             input_settings_close_aim(&app->input_settings);
-        } else {
+        } else if (player_leave_controls(app)) {
             player_app_set_view(app, VIEW_SETTINGS);
         }
     } else if (app->active_view == VIEW_PREREQ_CONSENT ||
@@ -2103,6 +2351,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_online_play_card_back(app);
     } else if (app->active_view == VIEW_ONLINE_PLAY_SERVERS) {
         player_app_online_play_leave_servers(app);
+    } else if (app->steam_art_settings_open) {
+        player_app_show_steam_art_settings(app, false);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_CARD) {
         player_app_achievements_card_not_now(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
@@ -2166,6 +2416,12 @@ static const SDL_Event *player_back_as_escape(const PlayerApp *app, const Player
     return escape;
 }
 
+/* Whether a pad button event is of the button that goes back: East, or South with confirm on the
+   east button (#2576). */
+static bool player_pad_goes_back(const PlayerUiNk *next_ui, const SDL_Event *event) {
+    return player_ui_nk_pad_face(next_ui, event) == SDL_GAMEPAD_BUTTON_EAST;
+}
+
 static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
                                      SDL_Window *window, bool *running,
                                      bool *close_request_handled_in_batch,
@@ -2192,9 +2448,12 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     switch (event->type) {
     case SDL_EVENT_QUIT:
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        /* SDL's quit alone (the system is ending the session) has no one to read the Controls
+           page, so only a window that is closed waits for it. */
         if (player_app_close_request_batch_claim(
                 close_request_handled_in_batch) &&
-            player_confirm_quit(window, app)) {
+            player_confirm_quit(window, app) &&
+            (event->type == SDL_EVENT_QUIT || player_leave_controls(app))) {
             /* Closing the window on the question about newer versions is No (#5840). */
             if (player_ui_nk_update_question_open(next_ui)) {
                 player_app_update_question_answer(app, false);
@@ -2243,6 +2502,9 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
            the window. */
         return use_next_ui && player_ui_nk_handle_event(next_ui, event);
     case SDL_EVENT_KEY_DOWN:
+        /* Back is once for each press: a held Esc (or Backspace, or the system's Back) asks
+           nothing again and does not go on through the pages behind (#5916). */
+        if (event->key.repeat && event->key.key == SDLK_ESCAPE) return true;
         if (app->active_view == VIEW_CONTROLLER_SETTINGS &&
             app->input_settings.device == INPUT_DEVICE_KEYBOARD &&
             input_settings_is_capturing(&app->input_settings) &&
@@ -2302,10 +2564,6 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         return use_next_ui && player_ui_nk_handle_event(next_ui, event);
     case SDL_EVENT_GAMEPAD_AXIS_MOTION:
         /* A trigger is the binding of a control waiting to be bound. */
-        if (use_next_ui && !(app->active_view == VIEW_CONTROLLER_SETTINGS &&
-                             input_settings_is_capturing(&app->input_settings))) {
-            return player_ui_nk_handle_event(next_ui, event);
-        }
         if (app->active_view == VIEW_CONTROLLER_SETTINGS &&
             input_settings_is_capturing(&app->input_settings) &&
             (event->gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ||
@@ -2316,12 +2574,10 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             src.index = event->gaxis.axis;
             input_settings_feed_capture_source(&app->input_settings, src);
         }
-        /* The right stick is no binding here. The UI still hears it let go, or the page would
-           scroll on after the capture. */
-        if (use_next_ui && event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) {
-            return player_ui_nk_handle_event(next_ui, event);
-        }
-        return true;
+        /* The sticks are no binding, and move nothing while the page reads them
+           (player_ui_nk_hold_sticks). The UI always hears them and the triggers, or one let go
+           during the wait would stay held for it. */
+        return !use_next_ui || player_ui_nk_handle_event(next_ui, event);
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {
             s_pad_select_held = true;
@@ -2367,25 +2623,25 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         /* The Controls page is open, drawn or not: a pad's buttons are tried there. B keeps its
            own meaning in the calibration and the mouse aiming settings, below. */
         if (use_next_ui && app->active_view == VIEW_CONTROLLER_SETTINGS &&
-            (event->gbutton.button != SDL_GAMEPAD_BUTTON_EAST ||
+            (!player_pad_goes_back(next_ui, event) ||
              player_controls_buttons_shown(app))) {
-            if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) {
+            if (player_pad_goes_back(next_ui, event)) {
                 nk_pad_hold_press(&s_pad_back_hold, event->gbutton.which, SDL_GetTicks());
             }
             return player_ui_nk_try_pad_button(next_ui, event);
         }
-        if (use_next_ui && !(event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST &&
+        if (use_next_ui && !(player_pad_goes_back(next_ui, event) &&
                              !player_view_is_library(app->active_view))) {
             return player_ui_nk_handle_event(next_ui, event);
         }
-        if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST &&
+        if (player_pad_goes_back(next_ui, event) &&
             !player_view_is_library(app->active_view)) {
             player_go_back(app, window, running, false);
         }
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) s_pad_select_held = false;
-        if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) s_pad_back_hold.down = false;
+        if (player_pad_goes_back(next_ui, event)) s_pad_back_hold.down = false;
         if (use_next_ui) return player_ui_nk_handle_event(next_ui, event);
         return false;
     case SDL_EVENT_FINGER_MOTION:
@@ -2914,9 +3170,10 @@ static void player_update_poll(PlayerApp *app) {
         player_dev_log_add(app, "update", "the download of %s is kept", job->release.tag);
     } else if (!job->ok) {
         if (nk_offline() && job->kind != PLAYER_UPDATE_JOB_INSTALL) {
-            /* Ended by Go offline: no failure, and the page is as it was before the click. */
-            app->update.phase = job->kind == PLAYER_UPDATE_JOB_CHECK ? PLAYER_UPDATE_IDLE
-                                                                     : PLAYER_UPDATE_AVAILABLE;
+            /* Ended by Go offline: no failure, and the page is as it was before the click, or
+               before the check that a game's start began. */
+            app->update.phase = player_update_phase_after_go_offline(
+                &app->update, job->kind == PLAYER_UPDATE_JOB_CHECK, job->before);
         } else if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
             /* The check at start never shows a failure; Check for updates does. */
             app->update.phase = PLAYER_UPDATE_IDLE;
@@ -3406,8 +3663,7 @@ static void player_cheat_db_poll_picker(PlayerApp *app) {
    The list is PPSSPP's public list of ad hoc servers. It is downloaded (nk_adhoc_list_fetch,
    HTTPS through the player's own transport) only while Online play is on, only when the picker
    opens or Refresh is chosen, on a worker thread; the result is kept for this session only.
-   Otherwise, and when the download fails, the copy shipped with the player is shown and the
-   picker says why. Picking any server only opens the consent card for it. */
+   A failed refresh keeps the previous list. Picking a server only opens its consent card. */
 typedef struct {
     SDL_Thread *thread;
     SDL_AtomicInt done;
@@ -3484,7 +3740,7 @@ static void player_online_play_list_start(PlayerApp *app, bool refresh) {
         return;
     }
     if (s_adhoc_list_job != NULL || (app->online_play_list_live && !refresh)) return;
-    if (app->online_play_list.count == 0u) {
+    if (!app->online_play_list_live && app->online_play_list.count == 0u) {
         player_online_play_load_shipped(app, "");
     }
     job = (PlayerAdhocListJob *)calloc(1, sizeof(*job));
@@ -3494,7 +3750,8 @@ static void player_online_play_list_start(PlayerApp *app, bool refresh) {
     }
     if (!job || !job->thread) {
         free(job);
-        player_online_play_load_shipped(app, "Couldn't start the download.");
+        snprintf(app->online_play_list_status, sizeof(app->online_play_list_status),
+                 "Couldn't start the download.");
         return;
     }
     s_adhoc_list_job = job;
@@ -3532,9 +3789,8 @@ static void player_online_play_list_poll(PlayerApp *app) {
         snprintf(app->online_play_list_status, sizeof(app->online_play_list_status),
                  "Downloaded now from %s.", NK_ADHOC_LIST_HOST);
     } else {
-        char why[160];
-        snprintf(why, sizeof(why), "%s", nk_adhoc_list_status_text(job->status));
-        player_online_play_load_shipped(app, why);
+        snprintf(app->online_play_list_status, sizeof(app->online_play_list_status),
+                 "%s", nk_adhoc_list_status_text(job->status));
     }
     free(job);
 }
@@ -3776,6 +4032,11 @@ static bool player_online_check_head(PlayerOnlineCheckJob *job, const char *user
     } else if (response.http_status != 0 && response.http_status != 200) {
         snprintf(code, sizeof(code), "HTTP_%d", response.http_status);
         player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, code);
+    } else if (job->feature == PLAYER_ONLINE_CHECK_COVER_ART
+                   ? !package_http_type_matches(&response, "image/png")
+                   : !package_http_type_matches(&response, "text/plain") &&
+                     !package_http_type_matches(&response, "application/octet-stream")) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "UNREADABLE");
     } else {
         bool reading = response.read != NULL;
         while (reading && used < wanted && !player_online_check_cancelled(job)) {
@@ -3859,6 +4120,8 @@ static void player_online_check_achievements(PlayerOnlineCheckJob *job) {
     }
     if (!response.final_url || !nk_ach_url_allowed(response.final_url)) {
         player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "OTHER_HOST");
+    } else if (!package_http_type_matches(&response, "application/json")) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "UNREADABLE");
     } else {
         bool whole = false;
         while (response.read && used < sizeof(body)) {
@@ -4182,11 +4445,10 @@ typedef struct {
     char logs_dir[NK_MAX_PATH];
     char config_dir[NK_MAX_PATH];
     char output_path[NK_MAX_PATH];
-    char title_id[64];
-    char title_name[128];
+    PlayerReportGame game;
     /* The name travels as one "--title-name=<name>" argument: argparse would read a
        separate value that starts with '-' (a homebrew title) as an option. */
-    char title_name_arg[sizeof("--title-name=") + 128];
+    char title_name_arg[sizeof("--title-name=") + NK_MAX_TITLE_LEN];
     PlayerReportState result;
 } PlayerReportJob;
 
@@ -4288,7 +4550,7 @@ static int SDLCALL player_report_thread_main(void *userdata) {
     NkProcessHandle process;
     int exit_code;
     memset(&process, 0, sizeof(process));
-    player_report_command(job->title_id, out->command, sizeof(out->command));
+    player_report_command(job->game.disc_id, out->command, sizeof(out->command));
     if (!package_builder_find_python_in_root(job->install_root, job->data_root, python_path,
                                              sizeof(python_path))) {
         out->phase = PLAYER_REPORT_NO_PYTHON;
@@ -4312,12 +4574,12 @@ static int SDLCALL player_report_thread_main(void *userdata) {
         argv[argc++] = "--build-commit";
         argv[argc++] = NK_PLAYER_BUILD_COMMIT;
     }
-    if (job->title_id[0] != '\0') {
+    if (job->game.disc_id[0] != '\0') {
         argv[argc++] = "--title";
-        argv[argc++] = job->title_id;
-        if (job->title_name[0] != '\0') {
+        argv[argc++] = job->game.disc_id;
+        if (job->game.title_name[0] != '\0') {
             (void)snprintf(job->title_name_arg, sizeof(job->title_name_arg), "--title-name=%s",
-                           job->title_name);
+                           job->game.title_name);
             argv[argc++] = job->title_name_arg;
         }
     }
@@ -4358,7 +4620,7 @@ finished:
     return 0;
 }
 
-static void player_report_start(PlayerApp *app, bool create) {
+static void player_report_start(PlayerApp *app, const PlayerReportGame *game, bool create) {
     PlayerReportJob *job;
     if (s_report_job != NULL) return;   /* one at a time */
     job = (PlayerReportJob *)calloc(1, sizeof(*job));
@@ -4379,16 +4641,13 @@ static void player_report_start(PlayerApp *app, bool create) {
     if (!nk_platform_get_path(NK_PATH_CONFIG, job->config_dir, sizeof(job->config_dir))) {
         job->config_dir[0] = '\0';
     }
-    if (app->selected_game_index >= 0 && app->selected_game_index < app->game_count) {
-        const GameRecord *game = &app->games[app->selected_game_index];
-        snprintf(job->title_id, sizeof(job->title_id), "%s", game->disc_id);
-        snprintf(job->title_name, sizeof(job->title_name), "%s", game->title_name);
-    }
+    job->game = *game;
     if (job->data_root[0] == '\0' || job->logs_dir[0] == '\0' || job->config_dir[0] == '\0' ||
         snprintf(job->output_path, sizeof(job->output_path), "%s%creport-output.json",
                  job->data_root, nk_platform_path_separator()) >= (int)sizeof(job->output_path)) {
         memset(&app->report, 0, sizeof(app->report));
-        player_report_command(job->title_id, app->report.command, sizeof(app->report.command));
+        app->report.game = job->game;
+        player_report_command(job->game.disc_id, app->report.command, sizeof(app->report.command));
         app->report.phase = PLAYER_REPORT_FAILED;
         snprintf(app->report.message, sizeof(app->report.message),
                  "Nakagawa's folders are not available. Run this in a terminal: %s",
@@ -4400,7 +4659,8 @@ static void player_report_start(PlayerApp *app, bool create) {
         ? NULL : SDL_CreateThread(player_report_thread_main, "nakagawa-report", job);
     if (!job->thread) {
         memset(&app->report, 0, sizeof(app->report));
-        player_report_command(job->title_id, app->report.command, sizeof(app->report.command));
+        app->report.game = job->game;
+        player_report_command(job->game.disc_id, app->report.command, sizeof(app->report.command));
         app->report.phase = PLAYER_REPORT_FAILED;
         snprintf(app->report.message, sizeof(app->report.message),
                  "The report could not be started. Run this in a terminal: %s",
@@ -4409,10 +4669,8 @@ static void player_report_start(PlayerApp *app, bool create) {
         return;
     }
     s_report_job = job;
-    if (!create) memset(&app->report, 0, sizeof(app->report));
-    else app->report.message[0] = '\0';
-    app->report.phase = create ? PLAYER_REPORT_CREATING : PLAYER_REPORT_PREVIEWING;
-    player_report_command(job->title_id, app->report.command, sizeof(app->report.command));
+    player_app_begin_problem_report(app, &job->game, create);
+    player_report_command(job->game.disc_id, app->report.command, sizeof(app->report.command));
     player_dev_log_add(app, "report", "problem report %s started", create ? "create" : "preview");
 }
 
@@ -4421,18 +4679,23 @@ static void player_report_poll(PlayerApp *app) {
     if (!job || !SDL_GetAtomicInt(&job->done)) return;
     SDL_WaitThread(job->thread, NULL);
     s_report_job = NULL;
-    app->report = job->result;
+    PlayerReportGame next;
+    const bool start_next = player_app_finish_problem_report(app, &job->result, job->create, &next);
     player_dev_log_add(app, "report", "problem report finished (state %d, %d files)",
                        (int)app->report.phase, app->report.file_count);
     free(job);
+    if (start_next) player_report_start(app, &next, false);
 }
 
 /* Settings > Problem report. Only a PC has the Python tool that lists and writes the ZIP. */
 static void player_open_problem_report(PlayerApp *app) {
     player_app_set_view(app, VIEW_PROBLEM_REPORT);
     app->report.copied = false;
-    if (player_ui_host_is_pc(player_ui_nk_host()) && s_report_job == NULL) {
-        player_report_start(app, false);
+    if (player_ui_host_is_pc(player_ui_nk_host())) {
+        PlayerReportGame game;
+        if (player_app_open_problem_report(app, s_report_job != NULL, &game)) {
+            player_report_start(app, &game, false);
+        }
     }
 }
 
@@ -4488,10 +4751,17 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_open_problem_report(app);
             break;
         case PLAYER_UI_SETTINGS_COPY_REPORT: player_ui_copy_log_report(app); break;
+        case PLAYER_UI_SETTINGS_NEXT_REPORT: {
+            PlayerReportGame game;
+            if (s_report_job == NULL && player_app_next_problem_report(app, &game)) {
+                player_report_start(app, &game, false);
+            }
+            break;
+        }
         case PLAYER_UI_SETTINGS_CREATE_REPORT:
             if (app->report.phase != PLAYER_REPORT_PREVIEWING &&
                 app->report.phase != PLAYER_REPORT_CREATING) {
-                player_report_start(app, true);
+                player_report_start(app, &app->report.game, true);
             }
             break;
         case PLAYER_UI_SETTINGS_OPEN_REPORT_FOLDER: {
@@ -4590,6 +4860,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_set_fps_cap(app, app->settings.fps_cap < 0 ? 0 : -1);
             break;
         case PLAYER_UI_SETTINGS_TOGGLE_VSYNC: player_app_toggle_vsync(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_PAUSE_IN_BACKGROUND:
+            player_app_toggle_pause_in_background(app);
+            break;
         case PLAYER_UI_SETTINGS_TOGGLE_FULLSCREEN: player_app_toggle_fullscreen(app); break;
         case PLAYER_UI_SETTINGS_CYCLE_SCALING: player_app_cycle_present_scaling(app, 1); break;
         case PLAYER_UI_SETTINGS_CYCLE_PRESET:
@@ -4666,6 +4939,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
                 player_app_online_play_card_back(app);
             } else if (app->active_view == VIEW_ONLINE_PLAY_SERVERS) {
                 player_app_online_play_leave_servers(app);
+            } else if (app->steam_art_settings_open) {
+                player_app_show_steam_art_settings(app, false);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_CARD) {
                 player_app_achievements_card_not_now(app);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
@@ -4762,6 +5037,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_STEP_RENDER_SCALE:
             player_app_enhanced_page_step_render_scale(app, choice_index);
             break;
+        case PLAYER_UI_SETTINGS_ADD_TEXPACK_ZIP: (void)player_app_texpack_zip_ask(app); break;
+        case PLAYER_UI_SETTINGS_CANCEL_TEXPACK_ZIP: app->texpack_zip.cancel = true; break;
         case PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES:
             player_app_clear_shared_library_cache(app);
             break;
@@ -4858,19 +5135,31 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
         case PLAYER_UI_CONTROLLER_AIM_INVERT_Y:
             (void)input_settings_toggle_aim_invert(input, NK_PSP_AXIS_ANALOG_Y);
             break;
+        /* The second stick's buttons (#1791), written the same way. */
+        case PLAYER_UI_CONTROLLER_AIM_TARGET: input_settings_toggle_aim_second_stick(input); break;
+        case PLAYER_UI_CONTROLLER_SECOND_OPEN: input_settings_open_second_stick(input); break;
+        case PLAYER_UI_CONTROLLER_SECOND_DONE: input_settings_close_second_stick(input); break;
+        case PLAYER_UI_CONTROLLER_SECOND_PREVIOUS:
+        case PLAYER_UI_CONTROLLER_SECOND_NEXT:
+            (void)input_settings_step_second_stick_button(
+                input, (NkPspStickDir)control, op == PLAYER_UI_CONTROLLER_SECOND_NEXT ? 1 : -1);
+            break;
+        case PLAYER_UI_CONTROLLER_SECOND_DEADZONE_DOWN:
+        case PLAYER_UI_CONTROLLER_SECOND_DEADZONE_UP:
+            (void)input_settings_step_second_stick_deadzone(
+                input, op == PLAYER_UI_CONTROLLER_SECOND_DEADZONE_UP ? 1 : -1);
+            break;
+        case PLAYER_UI_CONTROLLER_SECOND_PRESS_DOWN:
+        case PLAYER_UI_CONTROLLER_SECOND_PRESS_UP:
+            (void)input_settings_step_second_stick_threshold(
+                input, op == PLAYER_UI_CONTROLLER_SECOND_PRESS_UP ? 1 : -1);
+            break;
         case PLAYER_UI_CONTROLLER_BACK:
         case PLAYER_UI_CONTROLLER_CLOSE:
             /* Leaving the page writes what is not on disk yet, a failed write included.
                If that fails, the page stays once to say so; Back again leaves without
                saving. */
-        {
-            bool leave_anyway = input->leave_unsaved;   /* the write clears it */
-            if (input_settings_flush(input) != NK_OK && !leave_anyway) {
-                input->leave_unsaved = true;
-                break;
-            }
-            input->leave_unsaved = false;
-        }
+            if (!player_leave_controls(app)) break;
             player_app_set_view(app, op == PLAYER_UI_CONTROLLER_BACK ? VIEW_SETTINGS
                                                                      : VIEW_LIBRARY);
             break;
@@ -4883,6 +5172,20 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
         case PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD:
             input_settings_toggle_touch_pad(input);
             break;
+        case PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM:
+            player_app_toggle_confirm_button(app);
+            /* The button held for Back is the other one now. */
+            s_pad_back_hold.down = false;
+            input_settings_set_note(input, app->settings.confirm_east
+                                               ? NK_UI_STR(ADAPTER_CONTROL_MENU_SELECT_RIGHT)
+                                               : NK_UI_STR(ADAPTER_CONTROL_MENU_SELECT_BOTTOM));
+            break;
+        case PLAYER_UI_CONTROLLER_SETUP_SKIP:
+            (void)input_settings_pad_setup_skip(input);
+            break;
+        case PLAYER_UI_CONTROLLER_SETUP_CANCEL:
+            input_settings_pad_setup_cancel(input);
+            break;
         case PLAYER_UI_CONTROLLER_CALIBRATION_FINISH:
             (void)input_settings_finish_calibration_extremes(input);
             break;
@@ -4892,6 +5195,7 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
         case PLAYER_UI_CONTROLLER_CALIBRATION_CANCEL:
             input_settings_cancel_calibration(input);
             break;
+        case PLAYER_UI_CONTROLLER_SETUP_START:   /* player_pad_setup_begin, which has the joystick */
         case PLAYER_UI_CONTROLLER_NONE:
         default:
             break;
@@ -4954,6 +5258,9 @@ static bool player_ui_action_names_game(const PlayerUiAction *action) {
 
 static void player_run_stop_older_saves(PlayerRun *run);
 static void player_removal_start(PlayerRun *run, int game_index, unsigned also);
+static void player_calibration_bind(PlayerRun *run, const PlayerApp *app);
+
+static void player_pad_setup_begin(PlayerRun *run);
 
 static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
                                      const PlayerUiAction *action) {
@@ -4991,6 +5298,12 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM ||
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY) {
             player_achievements_settings_action(run, op);
+        } else if (op == PLAYER_UI_SETTINGS_OPEN_STEAM_ART ||
+                   op == PLAYER_UI_SETTINGS_TAKE_STEAM_ART_KEY ||
+                   op == PLAYER_UI_SETTINGS_STEAM_ART_TURN_ON ||
+                   op == PLAYER_UI_SETTINGS_STEAM_ART_TURN_OFF ||
+                   op == PLAYER_UI_SETTINGS_STEAM_ART_REMOVE_KEY) {
+            player_steam_art_settings_action(run, op);
         } else if (op == PLAYER_UI_SETTINGS_TOGGLE_GO_OFFLINE) {
             player_app_set_go_offline(app, !nk_offline());
             player_follow_go_offline(run);
@@ -5002,8 +5315,15 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_CONTROLLER) {
+        if ((PlayerUiControllerOp)action->primary == PLAYER_UI_CONTROLLER_SETUP_START) {
+            player_pad_setup_begin(run);
+            return;
+        }
         player_ui_controller_apply(app, (PlayerUiControllerOp)action->primary,
                                    action->title_index);
+        if ((PlayerUiControllerOp)action->primary == PLAYER_UI_CONTROLLER_CALIBRATE) {
+            player_calibration_bind(run, app);
+        }
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_DEVELOPER_LOG) {
@@ -5323,8 +5643,12 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
     /* The sign-in form's SIGN IN waits while a sign-in is on its way (#1316). */
     app->achievements_sign_in_pending = player_run_sign_in_pending(run);
     player_run_ask_cover_art(run);
+    /* The Account row waits only when sign-out would discard no queued unlocks and
+     * complete at once. Give its button the current queue count before drawing. */
+    size_t unsent_unlocks = player_run_unsent_unlocks(run);
+    app->achievements_unsent = unsent_unlocks;
     if (app->achievements_sign_out_asked)
-        player_app_refresh_achievements_sign_out(app, player_run_unsent_unlocks(run));
+        player_app_refresh_achievements_sign_out(app, unsent_unlocks);
     bool drawn = player_ui_nk_view_active(next_ui, app) &&
                  player_ui_nk_render(next_ui, app, renderer, window, &action);
     /* An action the frame committed (its dialog already closed) runs even when
@@ -5605,7 +5929,7 @@ static bool player_package_status_start_next(
         &app->runtime_package_cache[index];
     cached->explicit_retry_pending = false;
     if (job->build_session_generation &&
-        (player_app_rebuild_queue_owns_build(app) || player_app_build_is_original(app))) {
+        (player_app_rebuild_queue_owns_build(app) || player_app_build_is_pinned(app))) {
         if (!player_app_rebuild_check_target(app, index, &job->game)) {
             /* Another image of this disc is being checked. */
             job->build_session_generation = 0;
@@ -5646,11 +5970,12 @@ static bool player_package_status_start_next(
                 "[PLAYER] Package status for %s is unresolved because its "
                 "worker could not start; use Retry Package Check.\n",
                 job->game.disc_id);
-        if (job->build_session_generation != 0) {
+        if (job->build_session_generation != 0 && app->active_view != VIEW_ERROR) {
             /* Let the user see the unresolved card and retry. Keep the build
                check identity latched so a successful retry still completes
                the normal post-build library transition. */
-            player_app_set_view_by_launcher(app, VIEW_LIBRARY);
+            if (app->active_view != VIEW_ERROR)
+                player_app_set_view_by_launcher(app, VIEW_LIBRARY);
         }
         free(job);
         return false;
@@ -5673,8 +5998,15 @@ static void player_package_status_finish(PlayerApp *app,
     if (!app || !job_slot || !*job_slot) return;
     PlayerPackageStatusJob *job = *job_slot;
     /* A result after a build goes into the library, which a removal is changing: it waits, and
-       player_package_status_recover_lost_handoff takes it once the removal is over (#5531). */
-    if (player_app_removal_running(app)) {
+       player_package_status_recover_lost_handoff takes it once the removal is over (#5531).
+       A manual build also changes the view, so wait for the open error card to close. */
+    if (player_app_removal_running(app) ||
+        (app->active_view == VIEW_ERROR && job->build_session_generation &&
+         !player_app_rebuild_queue_owns_build(app))) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        if (!SDL_GetAtomicInt(&job->handoff_failed) && player_app_removal_running(app))
+            player_ui_test_package_handoff(&job->game, true, job->thread == NULL);
+#endif
         SDL_SetAtomicInt(&job->handoff_failed, 1);
         return;
     }
@@ -5682,6 +6014,9 @@ static void player_package_status_finish(PlayerApp *app,
         SDL_WaitThread(job->thread, NULL);
         job->thread = NULL;
     }
+    const bool card_open = app->active_view == VIEW_ERROR && job->build_session_generation != 0;
+    ErrorState open_card;
+    if (card_open) open_card = app->last_error;
     player_ui_test_catalog_report(&job->catalog_test, job->status);
     /* A title whose package variant changed while the check ran is not this
        result's title: the other variant has its own package. Of two images of
@@ -5712,8 +6047,8 @@ static void player_package_status_finish(PlayerApp *app,
     } else if (build_card >= 0 && build_card != current_index &&
                build_check_pending && *build_check_pending &&
                build_check_cache_generation && job->build_session_generation &&
-               job->build_session_generation == app->original_build_generation &&
-               player_app_build_is_original(app)) {
+               job->build_session_generation == app->pinned_build_generation &&
+               player_app_build_is_pinned(app)) {
         /* Play online's build of the original game, while PLAY starts the Ace package: it ends
            like any build, on the game's page or with the card that says why it can't be used. */
         *build_check_pending = false;
@@ -5838,6 +6173,11 @@ static void player_package_status_finish(PlayerApp *app,
                 app, job->reason, app->build_session.log_file_path);
         }
     }
+    if (card_open) player_app_defer_background_result(app, &open_card);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (SDL_GetAtomicInt(&job->handoff_failed))
+        player_ui_test_package_handoff(&job->game, player_app_removal_running(app), job->thread == NULL);
+#endif
     free(job);
     *job_slot = NULL;
 }
@@ -6220,7 +6560,7 @@ static void sync_psn_progress(PlayerApp *app, PlayerPsnJob *job) {
 }
 
 static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
-    if (!psn_job_finished(job)) return;
+    if (app->active_view == VIEW_ERROR || !psn_job_finished(job)) return;
     if (job->thread) {
         SDL_WaitThread(job->thread, NULL);
         job->thread = NULL;
@@ -7080,6 +7420,104 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art, Pla
     cover_art->job = batch;
 }
 
+/* ---- Opt-in Steam artwork worker (steam_art.h, #2810) ----------------------
+   One request at a time, each from one press on the Find artwork page. The worker owns its task
+   and never touches the app; it and the UI each hold a reference, so closing the player or the
+   page never waits for the network (as About news does). */
+typedef struct {
+    SDL_AtomicInt refs;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancelled;
+    PackageHttpCancel *http_cancel;
+    NkSteamArtGet get;
+    NkSteamArtTask task;
+} PlayerSteamArtJob;
+
+static void player_steam_art_release(PlayerSteamArtJob *job) {
+    if (SDL_AtomicDecRef(&job->refs)) {
+        nk_steam_art_task_clear(&job->task);
+        package_http_cancel_destroy(job->http_cancel);
+        free(job);
+    }
+}
+
+static bool player_steam_art_cancelled(void *context) {
+    return SDL_GetAtomicInt(&((PlayerSteamArtJob *)context)->cancelled) != 0;
+}
+
+static int SDLCALL player_steam_art_thread(void *context) {
+    PlayerSteamArtJob *job = (PlayerSteamArtJob *)context;
+    PackageHttpOptions options = {NK_STEAM_ART_USER_AGENT, job->http_cancel};
+    SDL_Event event;
+    nk_steam_art_task_run(&job->task, job->get, &options, player_steam_art_cancelled, job);
+    SDL_SetAtomicInt(&job->done, 1);
+    memset(&event, 0, sizeof(event));
+    event.type = SDL_EVENT_USER;
+    SDL_PushEvent(&event);
+    player_steam_art_release(job);
+    return 0;
+}
+
+static void player_steam_art_cancel(PlayerSteamArtJob *job) {
+    if (!job || SDL_GetAtomicInt(&job->cancelled) != 0) return;
+    SDL_SetAtomicInt(&job->cancelled, 1);
+    package_http_cancel(job->http_cancel);
+}
+
+/* Between frames: takes a finished answer, cancels one no longer wanted, and starts the next.
+   Nothing starts with the switch off or without a key (nk_steam_art_page_take). */
+static void player_steam_art_tick(PlayerApp *app, PlayerSteamArtJob **slot, const char *key) {
+    NkSteamArtPage *page = &app->steam_art;
+    PlayerSteamArtJob *job = *slot;
+    if (job && SDL_GetAtomicInt(&job->done) != 0) {
+        /* A name and a step for the log: no text searched for, no address, no key. */
+        player_dev_log_add(app, "steam", "artwork request %u: %s", (unsigned)job->task.work,
+                           nk_steam_art_status_name(job->task.status));
+        nk_steam_art_page_finish(page, &job->task);
+        player_steam_art_release(job);
+        *slot = job = NULL;
+    }
+    if (job && page->cancel) player_steam_art_cancel(job);
+    nk_steam_art_page_tidy(page);
+    if (job || page->wanted == NK_STEAM_ART_WORK_NONE) return;
+    job = (PlayerSteamArtJob *)calloc(1u, sizeof(*job));
+    if (!job) {
+        page->wanted = NK_STEAM_ART_WORK_NONE;
+        page->status = NK_STEAM_ART_NO_MEMORY;
+        return;
+    }
+    SDL_SetAtomicInt(&job->refs, 2);
+    if (nk_steam_art_page_take(page, app->settings.steam_artwork, key, &job->task)) {
+        SDL_Thread *thread = NULL;
+        job->get = player_ui_test_steam_art_get();
+        if (!job->get) {
+            job->http_cancel = package_http_cancel_create();
+            if (job->http_cancel) job->get = nk_steam_art_native_get;
+        }
+        if (job->get) thread = SDL_CreateThread(player_steam_art_thread, "nakagawa-steam-art", job);
+        if (thread) {
+            SDL_DetachThread(thread);
+            *slot = job;
+            return;
+        }
+        job->task.status = NK_STEAM_ART_NO_MEMORY;
+        nk_steam_art_page_finish(page, &job->task);
+    }
+    /* No thread: both references are this one's. */
+    SDL_SetAtomicInt(&job->refs, 1);
+    player_steam_art_release(job);
+}
+
+static void player_steam_art_shutdown(PlayerApp *app, PlayerSteamArtJob **slot) {
+    if (*slot) {
+        player_steam_art_cancel(*slot);
+        player_steam_art_release(*slot);
+        *slot = NULL;
+    }
+    nk_steam_art_page_close(&app->steam_art);
+    nk_steam_art_page_tidy(&app->steam_art);
+}
+
 static void destroy_staging_job(PlayerStagingJob **job_slot) {
     if (!job_slot || !*job_slot) return;
     PlayerStagingJob *job = *job_slot;
@@ -7327,6 +7765,7 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
         SDL_Delay(200);
         uint64_t now = SDL_GetTicks();
         player_app_poll_package_build(app, now);
+        if (app->build_session.is_building) player_app_update_build_awake(app);
         const PackageBuildSession *session = &app->build_session;
         float fraction = base + span * player_prepare_build_fraction(session);
         if (fraction < last_fraction) fraction = last_fraction; /* a failed stage reads 0 */
@@ -7581,7 +8020,9 @@ static PlayerLaunchJob *player_launch_job_poll(PlayerApp *app, PlayerLaunchJob *
     app->stick_move_done = (size_t)SDL_GetAtomicInt(&job->move_done);
     app->stick_move_total = (size_t)SDL_GetAtomicInt(&job->move_total);
     if (wait) SDL_SetAtomicInt(&job->move_cancel, 1);
-    if (!wait && SDL_GetAtomicInt(&job->done) == 0) return job;
+    /* A failed launch needs its own card. A started child already needs a reader. */
+    if (!wait && (!SDL_GetAtomicInt(&job->done) ||
+                  !player_app_can_finish_launch(app, &job->work))) return job;
     if (job->thread) SDL_WaitThread(job->thread, NULL);
     app->launch_pending = false;
     app->launch_pending_disc_id[0] = '\0';
@@ -7629,7 +8070,10 @@ static void player_stop_command_line_game(PlayerApp *app) {
     char kept_log[NK_MAX_PATH];
     player_app_stop_game_with_log(app, kept_log, sizeof(kept_log));
     if (player_app_game_stopping(app)) {
-        /* It may still be writing: the stick's lock stays with it, and its output stays. */
+        /* It may still be writing: the stick's lock stays with it, and its output stays. The
+           launcher ends now, so it stops reading that output, without a wait. The file holds
+           what arrived until then: of a long run, its first and latest parts (#3750). */
+        nk_launch_output_finish(&app->launch_session, NULL, NULL, 0u, NULL);
         fprintf(stderr, "[PLAYER] The game has not ended yet; its output stays in %s\n",
                 app->boot_event_file_path);
     } else if (kept_log[0]) {
@@ -7695,6 +8139,7 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             player_stop_command_line_game(app);
             return 7;
         }
+        player_app_finish_game_output(app);
         app->is_game_running = false;
         player_keep_command_line_run_log(app);
         if (child_code == NK_LAUNCH_EXIT_ACCEPTANCE_REACHED) {
@@ -7729,12 +8174,14 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             player_stop_command_line_game(app);
             return 7;
         }
+        player_app_finish_game_output(app);
         app->is_game_running = false;
         player_keep_command_line_run_log(app);
         printf("[PLAYER] Headless launch child exited with code %d.\n", headless_code);
         return headless_code;
     }
     int child_code = nk_launch_wait(&app->launch_session, -1);
+    player_app_finish_game_output(app);
     app->is_game_running = false;
     bool kept = player_keep_command_line_run_log(app);
     if (log_not_kept) *log_not_kept = !kept;
@@ -8390,7 +8837,17 @@ struct PlayerRun {
     bool window_frame_measured;
     bool applied_launcher_fullscreen;
     bool launcher_handoff_attempted;
+    /* The pad in use: the one pressed last, which Settings names and the prompts follow.
+       Every connected controller is open and works (#4982); SDL keeps that set. */
     SDL_Gamepad *gamepad;
+    SDL_JoystickID gamepad_logged;   /* the pad the log last named as in use */
+    /* The pad a guided calibration reads, the one in use as Calibrate was chosen (0: none).
+       Another pad used meanwhile never joins its samples. */
+    SDL_JoystickID calibration_pad;
+    /* A controller SDL has no layout for (#2576): the one the Controls page offers to set up,
+       and while it is set up, the open joystick. */
+    SDL_JoystickID setup_offered;
+    SDL_Joystick *setup_joystick;
     NkAch *achievements;
     /* The bridge is entered from this thread and from the guest-memory channel's frame service
        (player_ach_serve_frame); achievements_lock is the lock it was given, and it also guards
@@ -8449,6 +8906,8 @@ struct PlayerRun {
     PlayerPsnJob *psn_job;
     PlayerDiscCheckJob *disc_check_job;
     PlayerCoverArt cover_art;
+    PlayerSteamArtJob *steam_art_job;
+    char steam_art_key[NK_STEAM_ART_KEY_MAX + 1u];   /* the user's own; wiped at shutdown */
     PlayerStorageJob storage;
     PlayerPackageStatusJob *package_status_job;
     PlayerOutdatedScanJob *outdated_scan_job;
@@ -8532,33 +8991,43 @@ static void player_removal_start(PlayerRun *run, int game_index, unsigned also) 
     }
     job->work.step = player_removal_job_step;
     job->work.step_context = job;
-    run->removal_job = job;
-    job->thread = SDL_CreateThread(player_removal_thread_main, "nakagawa-remove", job);
+    player_ui_test_begin_removal();
+    job->thread = player_ui_test_fail_remove_thread_create()
+        ? NULL : SDL_CreateThread(player_removal_thread_main, "nakagawa-remove", job);
     if (!job->thread) {
-        fprintf(stderr, "[PLAYER] Removal worker could not start (%s); removing inline.\n",
-                SDL_GetError());
-        (void)player_removal_thread_main(job);
+        fprintf(stderr, "[PLAYER] Removal worker could not start: %s\n", SDL_GetError());
+        (void)player_app_removal_finish(app, &job->work, NULL, 0);
+        free(job);
+        player_ui_nk_removal_ended(run->next_ui);
+        player_removal_failed(run, NK_UI_STR(ADAPTER_SAVES_REOPEN_STEP_DEVICE));
+        return;
     }
+    run->removal_job = job;
 }
 
 /* Keeps the card's counters, and hands a finished removal to the app. */
 static void player_removal_poll(PlayerRun *run) {
     PlayerRemovalJob *job = run->removal_job;
     PlayerApp *app = &run->app;
-    char reason[sizeof(((PlayerRemovalWork *)0)->error)];
     if (!job) return;
-    app->removal.phase = (PlayerRemovalPhase)SDL_GetAtomicInt(&job->phase);
-    app->removal.files = (uint32_t)SDL_GetAtomicInt(&job->files);
-    app->removal.percent = SDL_GetAtomicInt(&job->percent);
-    if (!SDL_GetAtomicInt(&job->done)) return;
-    if (job->thread) SDL_WaitThread(job->thread, NULL);
-    bool removed = player_app_removal_finish(app, &job->work, reason, sizeof(reason));
+    if (job->thread) {
+        app->removal.phase = (PlayerRemovalPhase)SDL_GetAtomicInt(&job->phase);
+        app->removal.files = (uint32_t)SDL_GetAtomicInt(&job->files);
+        app->removal.percent = SDL_GetAtomicInt(&job->percent);
+        if (!SDL_GetAtomicInt(&job->done)) return;
+        SDL_WaitThread(job->thread, NULL);
+        job->thread = NULL;
+        /* Release the input lock even when the failure card has to wait. */
+        (void)player_app_removal_finish(app, &job->work, NULL, 0);
+        run->removal_result_undrawn = true;
+        player_ui_nk_removal_ended(run->next_ui);
+    }
+    if (!job->work.ok && app->remove_ask.why == PLAYER_NO_BACKUP_NONE) {
+        if (app->active_view == VIEW_ERROR && run->running) return;
+        player_removal_failed(run, job->work.error);
+    }
     free(job);
     run->removal_job = NULL;
-    run->removal_result_undrawn = true;
-    player_ui_nk_removal_ended(run->next_ui);
-    /* With remove_ask set, the launcher asks whether to go on without a backup (#5807). */
-    if (!removed && app->remove_ask.why == PLAYER_NO_BACKUP_NONE) player_removal_failed(run, reason);
 }
 
 /* Closing stops a removal at its next file. Its game stays in the library, where the next
@@ -8720,7 +9189,7 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
     const char *method = job->post_data ? "POST" : "GET";
     size_t capacity = 0u;
     bool body_ok = true;
-    /* A UI regression build answers from its own files and sends nothing (#4760). */
+    /* UI regressions use files or a loopback server (#4760). */
     PlayerUiTestHttpRequest send = player_ui_test_achievements_transport();
     if (!send) send = package_builder_native_transport_request;
     if (!job->user_agent[0]) {
@@ -8750,6 +9219,8 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
                            strcmp(response.final_url, job->url) == 0
                      : nk_ach_url_allowed(response.final_url)) ||
         !response.read || !response.close ||
+        (response.http_status >= 300 && response.http_status < 400) ||
+        !package_http_type_matches(&response, job->badge ? "image/png" : "application/json") ||
         (response.has_content_length && response.content_length > job->body_max)) {
         job->response_status = NK_ACH_HTTP_CLIENT_ERROR;
         if (response.close) response.close(response.context);
@@ -8769,7 +9240,13 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
         }
     }
     response.close(response.context);
-    if (!body_ok) job->response_status = NK_ACH_HTTP_RETRY;
+    if (response.has_content_length && response.content_length != job->response_body_size)
+        body_ok = false;
+    if (!body_ok) {
+        job->response_status = NK_ACH_HTTP_RETRY;
+        nk_secure_zero(job->response_body, job->response_body_size);
+        job->response_body_size = 0u;
+    }
     /* Kept only when it decodes, so a damaged answer is not read back in a later run. */
     if (job->badge && body_ok && job->response_status == 200) player_ach_job_cache_write(job);
 
@@ -8893,6 +9370,16 @@ static void player_ach_transport(void *context, const NkAchRequest *request,
         done(&refusal, done_context);
     }
 }
+
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* Exercise the badge worker and its cache without starting a game. */
+static const NkAchRequest test_badge = {NK_ACH_BADGE_URL_PREFIX "12345.png", NULL, NULL};
+
+static void test_badge_reply(const NkAchResponse *reply, void *again) {
+    printf("[PLAYER_UI_TEST] badge_reply=%d bytes=%zu\n", reply->http_status, reply->body_length);
+    if (again) player_ach_transport(again, &test_badge, test_badge_reply, NULL);
+}
+#endif
 
 static void player_ach_http_poll(PlayerRun *run) {
     if (!run) return;
@@ -9281,7 +9768,8 @@ static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms
         if (!run->achievements_unsupported_hash[0] ||
             strcmp(run->achievements_unsupported_iso, game->iso_path) != 0) {
             const uint64_t read_from_ms = SDL_GetTicks();
-            if (!nk_ach_psp_hash_iso(game->iso_path, run->achievements_unsupported_hash)) {
+            if (player_ui_test_disc_fails_slowly() ||
+                !nk_ach_psp_hash_iso(game->iso_path, run->achievements_unsupported_hash)) {
                 const uint64_t took_ms = SDL_GetTicks() - read_from_ms;
                 if (took_ms > slowest_failure_ms) slowest_failure_ms = took_ms;
                 continue;
@@ -9301,6 +9789,7 @@ static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms
         player_ach_unsupported_wait_ms(run->achievements_unsupported_wait_ms, slowest_failure_ms);
     /* Counted from the end of the look: a read that fails slowly can outlast the wait. */
     run->achievements_unsupported_check_ms = SDL_GetTicks() + run->achievements_unsupported_wait_ms;
+    player_ui_test_report_unsupported_look(run->achievements_unsupported_wait_ms);
 }
 
 /* Sends the saved unlock that is due. The look comes right before each send, on whatever schedule
@@ -9400,12 +9889,16 @@ static void player_achievements_collect_events(PlayerRun *run) {
                     nk_ach_display_name(username, app->achievements_account,
                                         sizeof app->achievements_account);
                     player_achievements_rest_status(run, "Signed in.");
-                    if (app->is_game_running && !run->guest_memory_channel_active)
+                    if (player_app_restart_would_track(app) && !run->guest_memory_channel_active)
                         player_app_set_achievements_start_status(
                             app, "Signed in. Restart this game to start tracking.");
                     run->achievements_unsupported_check_ms = 0u;
                     run->achievements_unsupported_wait_ms = 0u;
                     player_achievements_replay_saved(run);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+                    if (getenv("NK_UI_TEST_BADGE") && getenv("NK_UI_TEST_HTTP_PORT"))
+                        player_ach_transport(run, &test_badge, test_badge_reply, run);
+#endif
                 }
                 nk_secure_zero(username, sizeof username);
                 break;
@@ -9831,6 +10324,112 @@ static void player_achievements_sign_out(PlayerRun *run) {
     }
 }
 
+/* What the store holds beside the key in use, by reading it. */
+typedef enum {
+    STEAM_ART_STORE_NO_KEY = 0,
+    STEAM_ART_STORE_THIS_KEY,
+    STEAM_ART_STORE_OTHER_KEY
+} SteamArtStored;
+
+static SteamArtStored player_steam_art_stored(const PlayerRun *run) {
+    char key[NK_STEAM_ART_KEY_MAX + 1u];
+    SteamArtStored stored = STEAM_ART_STORE_NO_KEY;
+    if (!player_steam_art_store_available()) return stored;
+    memset(key, 0, sizeof(key));
+    if (player_steam_art_credential_read(key, sizeof(key))) {
+        stored = strcmp(key, run->steam_art_key) == 0 ? STEAM_ART_STORE_THIS_KEY
+                                                      : STEAM_ART_STORE_OTHER_KEY;
+    }
+    nk_secure_zero(key, sizeof(key));
+    return stored;
+}
+
+/* What the pages may know of the key: its length and where it is kept. Kept is said only of a
+   key the store gives back. A key typed before Turn on is not saved, and nothing is said of it. */
+static void player_steam_art_key_changed(PlayerRun *run, const char *note) {
+    run->app.steam_art_key_chars = strlen(run->steam_art_key);
+    if (!note && run->app.steam_art_key_chars > 0u) {
+        if (!player_steam_art_store_available()) {
+            note = NK_UI_STR(SETTINGS_STEAM_ART_KEY_SESSION);
+        } else {
+            const SteamArtStored stored = player_steam_art_stored(run);
+            if (stored == STEAM_ART_STORE_THIS_KEY) {
+                note = NK_UI_STR(SETTINGS_STEAM_ART_KEY_STORED);
+            } else if (stored == STEAM_ART_STORE_OTHER_KEY || run->app.settings.steam_artwork) {
+                note = NK_UI_STR(SETTINGS_STEAM_ART_KEY_NOT_STORED);
+            }
+        }
+    }
+    run->app.steam_art_key_note = note;
+}
+
+/* The key the store holds: read at start while the switch is on, else when its page opens. */
+static void player_steam_art_load_key(PlayerRun *run) {
+    if (run->steam_art_key[0] == '\0' && player_steam_art_store_available() &&
+        (!player_steam_art_credential_read(run->steam_art_key, sizeof(run->steam_art_key)) ||
+         !nk_steam_art_key_ok(run->steam_art_key))) {
+        nk_secure_zero(run->steam_art_key, sizeof(run->steam_art_key));
+    }
+    player_steam_art_key_changed(run, NULL);
+}
+
+/* Wipes the key here and in the store. False when the store kept it. */
+static bool player_steam_art_forget_key(PlayerRun *run) {
+    char key[NK_STEAM_ART_KEY_MAX + 1u];
+    bool kept = false;
+    nk_secure_zero(run->steam_art_key, sizeof(run->steam_art_key));
+    if (player_steam_art_store_available() &&
+        !player_steam_art_credential_delete()) {
+        /* Nothing to delete fails too; only a key still there is a failure. */
+        kept = player_steam_art_credential_read(key, sizeof(key));
+        nk_secure_zero(key, sizeof(key));
+    }
+    player_steam_art_key_changed(run, kept ? NK_UI_STR(SETTINGS_STEAM_ART_KEY_NOT_REMOVED) : NULL);
+    return !kept;
+}
+
+/* The key goes to the store once the switch is on: before that it is the page's. With the switch
+   off again it still takes the place of a key the store holds, or the old one would be back at
+   the next start. player_steam_art_key_changed reads what came of it. */
+static void player_steam_art_store_key(PlayerRun *run) {
+    if (run->steam_art_key[0] && player_steam_art_store_available() &&
+        (run->app.settings.steam_artwork ||
+         player_steam_art_stored(run) == STEAM_ART_STORE_OTHER_KEY)) {
+        (void)player_steam_art_credential_write(run->steam_art_key);
+    }
+    player_steam_art_key_changed(run, NULL);
+}
+
+static void player_steam_art_settings_action(PlayerRun *run, PlayerUiSettingsOp op) {
+    char key[NK_STEAM_ART_KEY_MAX + 1u];
+    if (!run) return;
+    switch (op) {
+    case PLAYER_UI_SETTINGS_OPEN_STEAM_ART:
+        player_steam_art_load_key(run);
+        player_app_show_steam_art_settings(&run->app, true);
+        break;
+    case PLAYER_UI_SETTINGS_TAKE_STEAM_ART_KEY:
+        if (player_ui_nk_take_steam_art_key(run->next_ui, key, sizeof(key)) &&
+            nk_steam_art_key_ok(key)) {
+            memcpy(run->steam_art_key, key, sizeof(key));
+            player_steam_art_store_key(run);
+        }
+        nk_secure_zero(key, sizeof(key));
+        break;
+    case PLAYER_UI_SETTINGS_STEAM_ART_TURN_ON:
+        if (player_app_set_steam_artwork(&run->app, true)) player_steam_art_store_key(run);
+        break;
+    case PLAYER_UI_SETTINGS_STEAM_ART_TURN_OFF:
+        (void)player_app_set_steam_artwork(&run->app, false);
+        break;
+    case PLAYER_UI_SETTINGS_STEAM_ART_REMOVE_KEY:
+        run->app.steam_art.cancel = run->app.steam_art.busy != NK_STEAM_ART_WORK_NONE;
+        (void)player_steam_art_forget_key(run);
+        break;
+    default: break;
+    }
+}
+
 static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettingsOp op) {
     if (!run) return;
     PlayerApp *app = &run->app;
@@ -9861,7 +10460,7 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         /* A native UI regression run stays offline and reads no credential: the card's AGREE,
            SIGN IN, the switch's Off and Sign out are refused, and say so. The form's password
            is wiped all the same. A run that names NK_UI_TEST_ACH_DIR (#4760) lets them work:
-           its requests are answered from that folder's files and its token stays in memory. */
+           fixtures answer its requests and its token stays in memory. */
         if (op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT) {
             char username[PLAYER_UI_RA_USERNAME_MAX + 1u];
             char password[PLAYER_UI_RA_PASSWORD_MAX + 1u];
@@ -9963,6 +10562,8 @@ static void player_follow_go_offline(PlayerRun *run) {
     }
     package_http_end_all();
     app->request_cover_art_refresh = false;
+    if (app->cover_art_refresh.active && app->active_view == VIEW_BUILD_CACHE)
+        snprintf(app->settings_result, sizeof(app->settings_result), "%s", NK_UI_STR(SHARED_OFFLINE_REASON));
     app->cover_art_refresh.active = false;
     player_cover_art_stop(app, &run->cover_art);
     player_online_check_shutdown();
@@ -11306,6 +11907,7 @@ static int player_capture_screenshot(PlayerRun *run) {
                 int code = nk_launch_wait(&app->launch_session, 0);
                 printf("[PLAYER] Child process exited with code %d\n", code);
             }
+            player_app_finish_game_output(app);
             app->is_game_running = false;
         }
 
@@ -11325,51 +11927,69 @@ static NkPadCandidate player_pad_candidate(SDL_Gamepad *pad) {
                             joy ? SDL_GetNumJoystickHats(joy) : 0};
 }
 
+static const char *player_pad_name(SDL_Gamepad *gamepad) {
+    return input_settings_controller_name(SDL_GetGamepadName(gamepad), SDL_GetGamepadVendor(gamepad),
+                                          SDL_GetGamepadProduct(gamepad));
+}
+
 /* A failed open must leave both the working device and its Settings label intact.
- * Only publish the final selection after a scan, so prompts never show a transient pad. */
+ * Only publish the final selection after a scan, so prompts never show a transient pad.
+ * Every controller that connects is opened and works (#4982), and the log names it, at
+ * start-up too; a peer does not take the selection from the pad in use by arriving. */
 static void player_pad_consider(PlayerRun *run, SDL_JoystickID id) {
+    if (!id || !player_ui_test_pad_allowed(id) || SDL_GetGamepadFromID(id)) return;
     const NkPadCandidate current = player_pad_candidate(run->gamepad);
-    if (!id || current.id == id || nk_pad_is_controller(current)) return;
     SDL_Gamepad *next = SDL_OpenGamepad(id);
     if (!next) return;
-    if (!nk_pad_should_select(current, player_pad_candidate(next))) {
+    const NkPadCandidate candidate = player_pad_candidate(next);
+    if (!nk_pad_should_keep_open(current, candidate)) {
         SDL_CloseGamepad(next);
         return;
     }
-    if (run->gamepad) SDL_CloseGamepad(run->gamepad);
-    run->gamepad = next;
+    printf("[PLAYER] Gamepad connected: %s\n", player_pad_name(next));
+    if (nk_pad_should_select(current, candidate)) {
+        if (run->gamepad) SDL_CloseGamepad(run->gamepad);   /* only a remote is ever replaced */
+        run->gamepad = next;
+    }
 }
 
 static void player_controller_connected(PlayerSettings *settings, SDL_Gamepad *gamepad) {
-    const char *name = input_settings_controller_name(SDL_GetGamepadName(gamepad),
-                                                      SDL_GetGamepadVendor(gamepad),
-                                                      SDL_GetGamepadProduct(gamepad));
-    snprintf(settings->controller_name, sizeof(settings->controller_name), "%s", name);
+    snprintf(settings->controller_name, sizeof(settings->controller_name), "%s",
+             player_pad_name(gamepad));
     settings->controller_connected = true;
 }
 
-/* The final selection's recognised name (#4481) labels Settings; no pad clears it. */
+/* The final selection's recognised name (#4481) labels Settings; no pad clears it. The log
+ * says which pad is in use each time that changes (#4982). */
 static void player_pad_publish(PlayerRun *run) {
     PlayerSettings *settings = &run->app.settings;
     if (!run->gamepad) {
         settings->controller_connected = false;
         settings->controller_name[0] = '\0';
+        run->gamepad_logged = 0;
         return;
     }
     player_controller_connected(settings, run->gamepad);
     player_ui_nk_note_gamepad(run->next_ui, SDL_GetGamepadID(run->gamepad), true);
+    if (run->gamepad_logged != SDL_GetGamepadID(run->gamepad)) {
+        run->gamepad_logged = SDL_GetGamepadID(run->gamepad);
+        printf("[PLAYER] Gamepad in use: %s\n", settings->controller_name);
+    }
 }
 
+/* A pad still open takes over the use from the one that went, before the others are opened. */
 static void player_pad_rescan(PlayerRun *run, SDL_JoystickID removed) {
     int count = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&count);
-    for (int i = 0; ids && i < count; i++) {
+    for (int i = 0; ids && !run->gamepad && i < count; i++)
+        if (ids[i] != removed) run->gamepad = SDL_GetGamepadFromID(ids[i]);
+    for (int i = 0; ids && i < count; i++)
         if (ids[i] != removed) player_pad_consider(run, ids[i]);
-        if (nk_pad_is_controller(player_pad_candidate(run->gamepad))) break;
-    }
     SDL_free(ids);
     player_pad_publish(run);
 }
+
+static void player_pad_setup_offer(PlayerRun *run);
 
 static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
     const SDL_JoystickID id = event->gdevice.which;
@@ -11385,35 +12005,255 @@ static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
                 s_pad_select_held = false;
             }
             player_pad_publish(run);
-            printf("[PLAYER] Gamepad connected%s%s\n",
-                   run->app.settings.controller_name[0] ? ": " : "",
-                   run->app.settings.controller_name);
+        }
+    } else if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+               (event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
+                nk_pad_axis_claims_use(event->gaxis.value))) {
+        /* The pad pressed last, or steered with a stick or trigger pushed halfway, is the one
+           in use (#4982): Settings names it and the prompts follow it, as they follow its
+           press or move already. */
+        SDL_Gamepad *used = SDL_GetGamepadFromID(event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN
+                                                     ? event->gbutton.which
+                                                     : event->gaxis.which);
+        if (used && used != run->gamepad) {
+            run->gamepad = used;
+            player_pad_publish(run);
+            player_pad_setup_offer(run);   /* "Set up again" is for the pad in use */
         }
     } else if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
+        SDL_Gamepad *gone = SDL_GetGamepadFromID(id);
         player_ui_nk_note_gamepad(run->next_ui, id, false);
-        if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
+        if (gone && gone != run->gamepad) {
+            printf("[PLAYER] Gamepad disconnected: %s\n", player_pad_name(gone));
+            SDL_CloseGamepad(gone);
+        } else if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
             s_pad_select_held = false;
+            printf("[PLAYER] Gamepad disconnected: %s\n", player_pad_name(run->gamepad));
             SDL_CloseGamepad(run->gamepad);
             run->gamepad = NULL;
-            printf("[PLAYER] Gamepad disconnected\n");
             player_pad_rescan(run, id);
         }
     }
 }
 
-/* Whether a pad button event comes from a device that is not the selected one. */
-static bool player_pad_button_is_stale(const PlayerRun *run, const SDL_Event *event) {
+/* ---- Controllers SDL has no layout for (#2576) ---- */
+
+static const char *player_pad_mapping_add(void *user, const char *line) {
+    (void)user;
+    return SDL_AddGamepadMapping(line) < 0 ? SDL_GetError() : NULL;
+}
+
+/* The layouts the Controls page wrote, and those a person put in the file themselves. */
+static void player_pad_mappings_load(void) {
+    char path[NK_MAX_PATH];
+    if (nk_pad_mappings_path(path, sizeof(path)) != NK_OK) return;
+    const int taken = nk_pad_mappings_load(path, SDL_GetPlatform(), player_pad_mapping_add, NULL,
+                                           stderr, "[PLAYER] ");
+    if (taken > 0) printf("[PLAYER] %d controller layout(s) from " NK_PAD_MAPPINGS_FILE "\n", taken);
+}
+
+static void player_pad_guid(SDL_JoystickID id, char out[33]) {
+    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), out, 33);
+}
+
+/* A joystick SDL has no layout for that could be a controller: some devices that are none, such
+   as a keyboard's extra keys, are joysticks to the system too. */
+#define PLAYER_PAD_SETUP_MIN_BUTTONS 4
+static bool player_pad_is_unknown(SDL_JoystickID id) {
+    if (SDL_IsGamepad(id)) return false;
+    /* A UI test never sees a joystick of the machine it runs on. */
+    if (!player_ui_test_pad_allowed(id)) return false;
+    SDL_Joystick *joystick = SDL_OpenJoystick(id);
+    if (!joystick) return false;
+    const bool controller = SDL_GetNumJoystickButtons(joystick) >= PLAYER_PAD_SETUP_MIN_BUTTONS;
+    SDL_CloseJoystick(joystick);
+    return controller;
+}
+
+/* What the Controls page offers: to set up a controller with no layout, or, with none of those,
+   to set up again the one in use when its layout came from the page. */
+static void player_pad_setup_offer(PlayerRun *run) {
+    InputSettingsState *input = &run->app.input_settings;
+    const SDL_JoystickID before = run->setup_offered;
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetJoysticks(&count);
+    run->setup_offered = 0;
+    input->pad_setup_offer = INPUT_PAD_SETUP_OFFER_NONE;
+    for (int i = 0; ids && i < count && !run->setup_offered; i++) {
+        if (player_pad_is_unknown(ids[i])) run->setup_offered = ids[i];
+    }
+    SDL_free(ids);
+    if (run->setup_offered) {
+        input->pad_setup_offer = INPUT_PAD_SETUP_OFFER_NEW;
+        if (run->setup_offered != before) {
+            printf("[PLAYER] A controller with no known layout is connected; Settings > Controls sets it up\n");
+        }
+    } else if (run->gamepad) {
+        char path[NK_MAX_PATH], guid[33];
+        player_pad_guid(SDL_GetGamepadID(run->gamepad), guid);
+        if (nk_pad_mappings_path(path, sizeof(path)) == NK_OK &&
+            nk_pad_mappings_has(path, guid, SDL_GetPlatform())) {
+            run->setup_offered = SDL_GetGamepadID(run->gamepad);
+            input->pad_setup_offer = INPUT_PAD_SETUP_OFFER_AGAIN;
+        }
+    }
+}
+
+/* As it begins and as it ends: the releases of what the controller holds went to the setup, or
+   will, and a button the launcher believes is down would swallow its next press. */
+static void player_pad_setup_close(PlayerRun *run) {
+    player_ui_nk_let_go(run->next_ui);
+    s_pad_select_held = false;
+    s_pad_back_hold.down = false;
+    input_settings_pad_setup_cancel(&run->app.input_settings);
+    if (run->setup_joystick) SDL_CloseJoystick(run->setup_joystick);
+    run->setup_joystick = NULL;
+}
+
+static void player_pad_setup_begin(PlayerRun *run) {
+    if (!run || !run->setup_offered) return;
+    InputSettingsState *input = &run->app.input_settings;
+    char guid[33];
+    player_pad_setup_close(run);
+    SDL_Joystick *joystick = SDL_OpenJoystick(run->setup_offered);
+    player_pad_guid(run->setup_offered, guid);
+    if (!joystick ||
+        !input_settings_pad_setup_start(input, guid, SDL_GetJoystickName(joystick),
+                                        SDL_GetNumJoystickAxes(joystick),
+                                        SDL_GetNumJoystickButtons(joystick),
+                                        SDL_GetNumJoystickHats(joystick))) {
+        if (joystick) SDL_CloseJoystick(joystick);
+        input_settings_set_note(input, NK_UI_STR(ADAPTER_CONTROL_SETUP_FAILED));
+        input->note_error = true;
+        return;
+    }
+    run->setup_joystick = joystick;
+    input->pad_setup.known = SDL_IsGamepad(run->setup_offered);
+    for (int i = 0; i < SDL_GetNumJoystickAxes(joystick); i++)
+        input_settings_pad_setup_axis(input, i, SDL_GetJoystickAxis(joystick, i));
+    for (int i = 0; i < SDL_GetNumJoystickButtons(joystick); i++)
+        input_settings_pad_setup_button(input, i, SDL_GetJoystickButton(joystick, i));
+    for (int i = 0; i < SDL_GetNumJoystickHats(joystick); i++)
+        input_settings_pad_setup_hat(input, i, SDL_GetJoystickHat(joystick, i));
+}
+
+/* True when the event was the setup's: an input of the controller being set up, which is no
+   press for the launcher, also when SDL already has a layout for it. */
+static bool player_pad_setup_event(PlayerRun *run, const SDL_Event *event) {
+    InputSettingsState *input = &run->app.input_settings;
+    if (event->type == SDL_EVENT_JOYSTICK_ADDED || event->type == SDL_EVENT_JOYSTICK_REMOVED) {
+        if (event->type == SDL_EVENT_JOYSTICK_REMOVED && run->setup_joystick &&
+            event->jdevice.which == SDL_GetJoystickID(run->setup_joystick)) {
+            player_pad_setup_close(run);
+            input_settings_set_note(input, NK_UI_STR(ADAPTER_CONTROL_SETUP_GONE));
+            input->note_error = true;
+        }
+        player_pad_setup_offer(run);
+        return false;
+    }
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED || event->type == SDL_EVENT_GAMEPAD_REMOVED) {
+        player_pad_setup_offer(run);   /* player_pad_event has chosen the controller by now */
+        return false;
+    }
+    if (!run->setup_joystick || !input_settings_pad_setup_active(input)) return false;
+    const SDL_JoystickID id = SDL_GetJoystickID(run->setup_joystick);
+    switch (event->type) {
+    case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+        if (event->jaxis.which != id) return false;
+        input_settings_pad_setup_axis(input, event->jaxis.axis, event->jaxis.value);
+        return true;
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_UP:
+        if (event->jbutton.which != id) return false;
+        input_settings_pad_setup_button(input, event->jbutton.button, event->jbutton.down);
+        return true;
+    case SDL_EVENT_JOYSTICK_HAT_MOTION:
+        if (event->jhat.which != id) return false;
+        input_settings_pad_setup_hat(input, event->jhat.hat, event->jhat.value);
+        return true;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP: return event->gbutton.which == id;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: return event->gaxis.which == id;
+    default: return false;
+    }
+}
+
+/* Every step is answered: SDL takes the layout at once (the controller then connects as any
+   other does), and the file keeps it for the next start and for games. */
+static void player_pad_setup_finish(PlayerRun *run) {
+    InputSettingsState *input = &run->app.input_settings;
+    char line[NK_PAD_MAPPING_LINE_MAX], path[NK_MAX_PATH], note[320];
+    char why[160] = "there is no settings folder";
+    const bool made = input_settings_pad_setup_line(input, SDL_GetPlatform(), line, sizeof(line)) &&
+                      SDL_AddGamepadMapping(line) >= 0;
+    if (!made) {
+        fprintf(stderr, "[PLAYER] The controller's layout was refused: %s\n", SDL_GetError());
+        snprintf(note, sizeof(note), "%s", NK_UI_STR(ADAPTER_CONTROL_SETUP_FAILED));
+    }
+    const bool saved = made && nk_pad_mappings_path(path, sizeof(path)) == NK_OK &&
+                       nk_pad_mappings_save(path, line, why, sizeof(why)) == NK_OK;
+    if (saved) {
+        printf("[PLAYER] A controller's layout is saved in " NK_PAD_MAPPINGS_FILE "\n");
+        snprintf(note, sizeof(note), "%s", NK_UI_STR(ADAPTER_CONTROL_SETUP_DONE));
+    } else if (made) {
+        fprintf(stderr, "[PLAYER] " NK_PAD_MAPPINGS_FILE " is not saved: %s\n", why);
+        snprintf(note, sizeof(note), NK_UI_STR(ADAPTER_CONTROL_SETUP_NOT_SAVED), why);
+    }
+    player_pad_setup_close(run);
+    input_settings_set_note(input, note);
+    input->note_error = !saved;
+    /* SDL's event for the controller it knows now brings the next offer (player_pad_setup_event). */
+}
+
+/* Once a frame. Leaving the page, by any way out, ends it. */
+static void player_frame_pad_setup(PlayerRun *run) {
+    InputSettingsState *input = &run->app.input_settings;
+    if (!run->setup_joystick) return;
+    if (!input_settings_pad_setup_active(input) || run->app.active_view != VIEW_CONTROLLER_SETTINGS) {
+        player_pad_setup_close(run);
+        return;
+    }
+    input_settings_pad_setup_tick(input, (int)(run->frame_delta_ms < 100u ? run->frame_delta_ms : 100u));
+    if (!input_settings_pad_setup_active(input)) {
+        player_pad_setup_close(run);   /* its right button was held */
+    } else if (input->pad_setup.stage == INPUT_PAD_SETUP_DONE) {
+        player_pad_setup_finish(run);
+    } else if (input->pad_setup.stage == INPUT_PAD_SETUP_TIMED_OUT) {
+        player_pad_setup_close(run);
+        input_settings_set_note(input, NK_UI_STR(ADAPTER_CONTROL_SETUP_TIMED_OUT));
+        input->note_error = true;
+    }
+}
+
+/* Whether a pad button event comes from a device that is not open (#4517). */
+static bool player_pad_button_is_stale(const SDL_Event *event) {
     if (event->type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event->type != SDL_EVENT_GAMEPAD_BUTTON_UP)
         return false;
-    return nk_pad_event_is_stale(run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0,
-                                 event->gbutton.which);
+    return nk_pad_event_from_closed_pad(SDL_GetGamepadFromID(event->gbutton.which) != NULL,
+                                        event->gbutton.which);
+}
+
+/* Closes every pad the launcher opened, the one in use included. */
+static void player_pad_close_all(PlayerRun *run) {
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; i++) {
+        SDL_Gamepad *pad = SDL_GetGamepadFromID(ids[i]);
+        if (pad && pad != run->gamepad) SDL_CloseGamepad(pad);
+    }
+    SDL_free(ids);
+    if (run->gamepad) SDL_CloseGamepad(run->gamepad);
+    run->gamepad = NULL;
 }
 
 /* Select a controller, start the background jobs and draw the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
     app->declines_on_worker = true; /* content_import_discard_poll */
+    player_pad_mappings_load();
+    player_ui_test_attach_start_pads(&run->ui_test);
     player_pad_rescan(run, 0);
+    player_pad_setup_offer(run);
     player_package_status_queue_all(app, run->package_status_requested,
                                    run->package_status_force_requested);
     run->last_package_cache_generation =
@@ -11500,6 +12340,7 @@ static void player_frame_begin(PlayerRun *run) {
     player_counts_poll(app);
     player_cheat_db_poll(app);
     player_cheat_db_show(app);
+    player_steam_art_tick(app, &run->steam_art_job, run->steam_art_key);
     player_online_check_tick(app);
     player_report_poll(app);
     player_ui_test_report_update_phase(&run->ui_test, app);
@@ -11524,6 +12365,9 @@ static void player_frame_begin(PlayerRun *run) {
     if (app->active_view == VIEW_CONTROLLER_SETTINGS && input_settings_is_capturing(&app->input_settings)) {
         input_settings_update_capture(&app->input_settings, delta_ms > 0 ? delta_ms : 1);
     }
+    player_ui_nk_hold_sticks(run->next_ui,
+                             app->active_view == VIEW_CONTROLLER_SETTINGS &&
+                                 input_settings_reads_sticks(&app->input_settings));
     /* The Controls page has no Save step: a binding, a reset or a stick setting
        changed last frame is written to the input profile now (#1299). */
     (void)input_settings_save_if_dirty(&app->input_settings);
@@ -11677,12 +12521,16 @@ static void player_frame_events(PlayerRun *run) {
             /* A pad arriving or leaving updates the player's state first: the
                launcher also takes these events for its prompts, and a consumed
                event left Settings and the wizard saying "keyboard and mouse"
-               with a controller attached. */
-            if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
+               with a controller attached. A press or a stick pushed halfway makes its
+               pad the one in use (#4982) before it reaches the launcher. */
+            if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED ||
+                event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+                event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
                 player_pad_event(run, &event);
-            /* A press or release queued by a device that lost the selection (a remote the
+            if (player_pad_setup_event(run, &event)) continue;
+            /* A press or release queued by a device that is closed now (a remote the
                controller just replaced) is dropped: it is no one's input now (#4517). */
-            if (!player_pad_button_is_stale(run, &event) &&
+            if (!player_pad_button_is_stale(&event) &&
                 !player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
                                           &close_request_handled_in_batch,
                                           &event)) {
@@ -11718,8 +12566,9 @@ static void player_frame_events(PlayerRun *run) {
                             finish_disc_check_job(app, &run->disc_check_job);
                         }
                     } else if (event.user.data1 == run->staging_job) {
-                        if (run->staging_job && run->staging_job->completion_handled) {
-                            /* Finished by the frame poll already; a late event changes nothing. */
+                        if (app->active_view == VIEW_ERROR ||
+                            (run->staging_job && run->staging_job->completion_handled)) {
+                            /* The frame poll finishes it after dismissal, or already did. */
                         } else if (event.user.code == PLAYER_STAGING_EVENT_PROGRESS) {
                             sync_staging_progress(app, run->staging_job);
                         } else if (event.user.code == PLAYER_STAGING_EVENT_COMPLETE) {
@@ -11809,15 +12658,17 @@ static void player_frame_requests(PlayerRun *run) {
         /* The pick takes precedence over a completed copy's card. */
         player_take_disc_pick(run->next_ui, app);
         content_import_poll(app);
-        content_import_start_next(app);
-        content_import_show_ready(app, s_disc_picker_open);
+        if (!player_ui_nk_question_open(run->next_ui, app)) {
+            content_import_start_next(app);
+            content_import_show_ready(app, s_disc_picker_open);
+        }
     }
     content_import_discard_poll(app);
     /* A held drop, or the rest of a batch, when the library is showing again and asks nothing. One
        dropped over the nickname question also opens where it was dropped, once that is answered. */
     if ((player_view_is_library(app->active_view) ||
          (app->drop_held && app->active_view == app->drop_held_view)) &&
-        !player_app_removal_running(app) && !app->drop_active &&
+        !player_app_page_is_held(app) && !app->drop_active &&
         !player_nickname_question_open(app, run->next_ui) &&
         !player_ui_nk_question_open(run->next_ui, app) &&
         (app->drop_long_pending || app->drop_next < app->drop_count)) {
@@ -11852,11 +12703,14 @@ static void player_frame_requests(PlayerRun *run) {
     }
     player_cheat_db_poll_picker(app);
     static unsigned s_test_save_serial;
-    if (!run->running || app->should_quit ||
-        ((app->request_save_folder_picker || s_save_request) &&
-         !player_ui_nk_holds_save_pick(run->next_ui, app) &&
-         !player_ui_nk_save_pick_waits(run->next_ui, app))) {
-        player_release_save_folder();
+    if (!run->running || app->should_quit) {
+        /* Closing: a worker can still read the picked folder, so player_shutdown lets go of it
+           after that has ended. */
+        app->request_save_folder_picker = false;
+    } else if ((app->request_save_folder_picker || s_save_request) &&
+               !player_ui_nk_holds_save_pick(run->next_ui, app) &&
+               !player_ui_nk_save_pick_waits(run->next_ui, app)) {
+        player_release_save_folder(run->next_ui);
         player_ui_nk_cancel_save_pick(run->next_ui, app);
         s_test_save_serial = 0u;
     } else if (s_save_request || (app->request_save_folder_picker &&
@@ -11926,7 +12780,7 @@ static void player_frame_requests(PlayerRun *run) {
     player_take_input_files_pick(app, player_ui_nk_nav_serial(run->next_ui));
     android_file_start_after_add(app);
     android_file_poll(app, player_ui_nk_nav_serial(run->next_ui));
-    android_file_show_failure(app);
+    if (!player_ui_nk_question_open(run->next_ui, app)) android_file_show_failure(app);
     if (app->request_texpack_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_texpack_folder_picker = false;
@@ -11934,6 +12788,28 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_texpack_folder_pick(app);
+    if (app->texpack_zip.request_picker) {
+        if (!player_ui_test_active(&run->ui_test)) {
+            app->texpack_zip.request_picker = false;
+            player_host_show_picker(
+                PLAYER_HOST_PICK_TEXPACK_ZIP, run->window, player_picker_start(app),
+                on_texpack_zip_dialog_callback,
+                (void *)(uintptr_t)player_begin_texpack_zip_pick(app, run->next_ui));
+        } else {
+            /* The UI test's PICK_FILE answers it, through the same hand-off. */
+            static unsigned s_test_texpack_zip_serial;
+            if (!s_test_texpack_zip_serial) {
+                s_test_texpack_zip_serial = player_begin_texpack_zip_pick(app, run->next_ui);
+            }
+            if (player_ui_test_answer_picker(on_texpack_zip_dialog_callback,
+                                             (void *)(uintptr_t)s_test_texpack_zip_serial)) {
+                app->texpack_zip.request_picker = false;
+                s_test_texpack_zip_serial = 0u;
+            }
+        }
+    }
+    player_take_texpack_zip_pick(run->next_ui, app);
+    texpack_zip_poll(app);
     player_follow_go_offline(run);
     player_local_network_tick(run);
     if (app->request_open_folder) {
@@ -11978,7 +12854,7 @@ static void player_frame_requests(PlayerRun *run) {
     }
     /* A staging completion whose event SDL refused (a full queue) is finished here,
        as its COMPLETE event finishes it; otherwise the wizard stayed extracting. */
-    if (staging_job_finished(run->staging_job)) {
+    if (app->active_view != VIEW_ERROR && staging_job_finished(run->staging_job)) {
         sync_staging_progress(app, run->staging_job);
         finish_staging_job(app, run->staging_job);
         player_package_status_queue_game(
@@ -12042,11 +12918,18 @@ static void player_frame_requests(PlayerRun *run) {
             run->package_status_force_requested);
         run->last_package_scan_tick = package_scan_now;
     }
-    player_update_prerequisite_operation(app);
+    /* The build queue goes on behind an open card, and so does its own download; what it has to say
+       waits behind the card (player_app_defer_background_result). */
+    if (app->active_view != VIEW_ERROR || app->prerequisites.from_queue)
+        player_update_prerequisite_operation(app);
     if (!player_app_removal_running(app) && player_app_prereq_take_resume(app)) {
         /* By the title's identity, not its index: the library may have changed during
            the download. On a refusal the card that says why is already open. */
+        const bool card_open = app->active_view == VIEW_ERROR;
+        ErrorState open_card;
+        if (card_open) open_card = app->last_error;
         (void)player_app_prereq_resume_build(app);
+        if (card_open) player_app_defer_background_result(app, &open_card);
     }
 
     bool build_check_identity_changed = run->build_check_pending &&
@@ -12095,10 +12978,14 @@ static void player_frame_requests(PlayerRun *run) {
             run->build_check_cache_generation = 0;
             /* The queue's own build: the queue step below retires it (#4485). */
             if (!player_app_rebuild_queue_owns_build(app)) {
+                const bool card_open = app->active_view == VIEW_ERROR;
+                ErrorState open_card;
+                if (card_open) open_card = app->last_error;
                 player_app_set_build_error(
                     app, "package",
                     "Package completed without its library title.",
                     app->build_session.log_file_path);
+                if (card_open) player_app_defer_background_result(app, &open_card);
             }
         }
     } else {
@@ -12136,6 +13023,15 @@ static void player_frame_controls_back(PlayerRun *run) {
     }
 }
 
+/* Calibrate starts a calibration on the pad in use as it is chosen. The sampling reads that
+   pad until the calibration ends, though a press of another pad, even in the next event
+   batch, makes that pad the one in use (#4980). */
+static void player_calibration_bind(PlayerRun *run, const PlayerApp *app) {
+    if (run == NULL) return;
+    run->calibration_pad = run->gamepad && input_settings_is_calibrating(&app->input_settings)
+        ? SDL_GetGamepadID(run->gamepad) : 0;
+}
+
 /* The running game and the window handoff to it, and the controller's live input. */
 static void player_frame_game_session(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -12143,6 +13039,8 @@ static void player_frame_game_session(PlayerRun *run) {
        the worker below waits until it has let go of the audio device (#2207). */
     player_ui_nk_update_music(run->next_ui, app);
     player_ui_nk_update_inbox(run->next_ui, app);
+    player_ui_nk_update_saves_job(run->next_ui, app);
+    player_ui_nk_update_saves_look(run->next_ui, app);
     player_ui_nk_update_older_saves(run->next_ui, app);
     /* A launch the worker finished becomes the running game, or its card. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, false,
@@ -12151,12 +13049,8 @@ static void player_frame_game_session(PlayerRun *run) {
 
     player_removal_poll(run);
 
-    /* Monitor running game process */
-    bool child_exited = false;
-    if (!player_ui_test_game_faked(&run->ui_test)) {
-            child_exited = player_app_monitor_game_session(app, SDL_GetTicks());
-    }
-    (void)child_exited;
+    if (!player_ui_test_game_faked(&run->ui_test))
+        (void)player_app_poll_game_session(app, SDL_GetTicks());
     if (!app->is_game_running && !app->launch_pending &&
         (run->guest_memory_channel_active || run->guest_memory_channel.view)) {
         player_achievements_stop_channel(run);
@@ -12220,14 +13114,30 @@ static void player_frame_game_session(PlayerRun *run) {
     }
 
     player_frame_controls_back(run);
+    player_frame_pad_setup(run);
 
-    /* Live input sampling for controller settings monitor (#357) */
-    if (run->gamepad) {
+    /* Live input sampling for controller settings monitor (#357). A guided calibration reads
+       only the pad Calibrate recorded (player_calibration_bind), though another pad's press
+       or move makes that pad the one in use: its rest and extremes come from one stick
+       (#4980). If that pad goes, the calibration is cancelled rather than finished on
+       another. */
+    SDL_Gamepad *sampled = run->gamepad;
+    if (!input_settings_is_calibrating(&app->input_settings)) {
+        run->calibration_pad = 0;
+    } else {
+        sampled = run->calibration_pad ? SDL_GetGamepadFromID(run->calibration_pad) : NULL;
+        if (run->calibration_pad && !sampled) {
+            input_settings_cancel_calibration(&app->input_settings);
+            run->calibration_pad = 0;
+            printf("[PLAYER] Calibration cancelled: its controller was disconnected\n");
+        }
+    }
+    if (sampled) {
         for (int b = 0; b < NK_HOST_BUTTON_COUNT; b++) {
-            app->host_buttons_live[b] = SDL_GetGamepadButton(run->gamepad, (SDL_GamepadButton)b);
+            app->host_buttons_live[b] = SDL_GetGamepadButton(sampled, (SDL_GamepadButton)b);
         }
         for (int a = 0; a < NK_HOST_AXIS_COUNT; a++) {
-            app->host_axes_live[a] = SDL_GetGamepadAxis(run->gamepad, (SDL_GamepadAxis)a);
+            app->host_axes_live[a] = SDL_GetGamepadAxis(sampled, (SDL_GamepadAxis)a);
         }
     } else {
         memset(app->host_buttons_live, 0, sizeof(app->host_buttons_live));
@@ -12256,9 +13166,11 @@ static void player_run_stop_storage(PlayerRun *run) {
 /* Whether a job that can take minutes works in the folders a factory reset moves: the reset
    does not wait for it. A finished staging or PSN job stays allocated until the next one. */
 static bool player_factory_reset_busy(const PlayerRun *run) {
-    return run->launch_job || run->removal_job || s_update_job || run->disc_check_job ||
+    return run->launch_job || run->removal_job || run->app.saves_job.running || s_update_job || run->disc_check_job ||
            s_report_job || s_cheat_db_job || s_content_import || s_import_discard ||
-           s_android_file || app->android_file.busy ||
+           s_android_file ||
+           (s_texpack_zip && SDL_GetAtomicInt(&s_texpack_zip->state) != CONTENT_IMPORT_DONE) ||
+           s_android_file || run->app.android_file.busy ||
            run->app.save_copy.state != PLAYER_SAVE_COPY_IDLE ||
            (run->staging_job && !run->staging_job->completion_handled) ||
            (run->psn_job && !run->psn_job->completion_handled);
@@ -12362,6 +13274,16 @@ static void player_frame_render(PlayerRun *run) {
                                                         "Factory reset", message, run->window);
                 }
             }
+            /* The user's SteamGridDB key goes with the settings (#2810). */
+            if (app->factory_reset_done && !player_steam_art_forget_key(run)) {
+                const char *kept = NK_UI_STR(SETTINGS_STEAM_ART_KEY_NOT_REMOVED);
+                fprintf(stderr, "[PLAYER] Factory reset: %s\n", kept);
+                if (run->interactive_window && !app->launch_headless &&
+                    !player_ui_test_active(&run->ui_test)) {
+                    player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING, "Factory reset",
+                                                        kept, run->window);
+                }
+            }
         }
         if (badges && badges_held) SDL_UnlockMutex(badges);
     }
@@ -12401,6 +13323,11 @@ static int player_shutdown(PlayerRun *run) {
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
 
     player_removal_shutdown(run);
+    if (!player_ui_nk_close_saves_job(run->next_ui, app, PLAYER_CLOSE_WORKER_WAIT_MS)) {
+        fprintf(stderr, "[PLAYER] Closing without waiting for the copy of the saves. The Saves "
+                        "page shows whether it was finished.\n");
+        fflush(stderr);
+    }
     /* A launch still on its worker finishes first, so its game is stopped. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, true,
                                              player_ui_nk_launcher_audio_closed(run->next_ui),
@@ -12409,9 +13336,13 @@ static int player_shutdown(PlayerRun *run) {
         player_app_stop_game(app);
         /* Bounded: a program that does not end never holds the launcher open. On the POSIX
            desktop it keeps the stick's lock itself, so a new launcher still finds it in use. */
-        if (player_app_game_stopping(app))
+        if (player_app_game_stopping(app)) {
+            /* Nobody reads its output from here on: the file is closed with what arrived, of a
+               long run its first and latest parts (#3750). */
+            nk_launch_output_finish(&app->launch_session, NULL, NULL, 0u, NULL);
             fprintf(stderr, "[PLAYER] Closing: the game has not ended yet; its output stays "
                             "in %s\n", app->boot_event_file_path);
+        }
     }
     player_achievements_shutdown(run);
 
@@ -12462,7 +13393,8 @@ static int player_shutdown(PlayerRun *run) {
     destroy_psn_job(&run->psn_job);
     content_import_shutdown(app);
     android_file_shutdown();
-    player_release_save_folder();
+    texpack_zip_shutdown();
+    player_release_save_folder(run->next_ui);
     player_poll_save_copy(run->next_ui, app, false);
     player_app_finish_content_import(app, false);
     content_import_discard_shutdown(app);
@@ -12476,6 +13408,8 @@ static int player_shutdown(PlayerRun *run) {
     player_factory_delete_plan_free(run->storage.plan);
     run->storage.plan = NULL;
     player_cover_art_shutdown(&run->cover_art);
+    player_steam_art_shutdown(app, &run->steam_art_job);
+    nk_secure_zero(run->steam_art_key, sizeof(run->steam_art_key));
     if (run->package_status_job) {
         if (run->package_status_job->thread) {
             SDL_WaitThread(run->package_status_job->thread, NULL);
@@ -12487,10 +13421,8 @@ static int player_shutdown(PlayerRun *run) {
     }
     player_ui_test_package_gate_destroy();
 
-    if (run->gamepad) {
-        SDL_CloseGamepad(run->gamepad);
-        run->gamepad = NULL;
-    }
+    player_pad_close_all(run);
+    player_pad_setup_close(run);
     player_ui_test_destroy_target(&run->ui_test, run->renderer);
     player_ui_nk_destroy(run->next_ui);
     player_app_free_older_saves(app);
@@ -12620,6 +13552,7 @@ int main(int argc, char *argv[]) {
     if (run.interactive_window && run.screenshot_path == NULL && run.test_view == NULL &&
         !player_ui_test_active(&run.ui_test)) {
         player_achievements_start(&run);
+        if (run.app.settings.steam_artwork) player_steam_art_load_key(&run);
     }
 
     player_loop_start(&run);

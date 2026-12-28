@@ -92,6 +92,7 @@ def _compile_object(
     out = owner._object_dir / object_name
     compile_cmd = [
         "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+        *(("-D_DARWIN_C_SOURCE",) if sys.platform == "darwin" else ()),
         # As the make and CMake builds of test_player_state set them, for every object it links:
         # without all three the test leaves cases out and reports a skip (#5236, #5852).
         "-DNK_TITLE_MANIFEST_TEST_SEAMS", "-DNK_SAVES_TEST_SEAMS", "-DNK_PLAYER_STATE_TEST_SEAMS",
@@ -189,7 +190,9 @@ def _run_harness(
     so a test that drives this with a real command covers the delegation that carries the
     contract to the real harnesses.
     """
-    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    # The limit ends a hang only: test_player_state, with every saves case, took 397 s on a busy
+    # Windows 11 PC (2026-12-27).
+    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=1200)
     return _finish_harness_run(test_case, run, argv, env, label, profile, extra_runs,
                                passed_marker)
 
@@ -489,6 +492,9 @@ class NativeHostBackendTests(unittest.TestCase):
         cls._objects["src/rt/texrepl.c"] = _compile_object(
             cls, "src/rt/texrepl.c", "texrepl.o"
         )
+        cls._objects["src/rt/texrepl_dds.c"] = _compile_object(
+            cls, "src/rt/texrepl_dds.c", "texrepl_dds.o"
+        )
         harnesses = {
             "tests/native/test_launch_resolution.c": (),
             "tests/native/test_player_state.c": ("-Isrc/player",),
@@ -552,6 +558,7 @@ class NativeHostBackendTests(unittest.TestCase):
                 "src/core/nk_cheats.c",
                 "src/core/nk_adhoc_lan_host.c",
                 "src/rt/texrepl.c",
+                "src/rt/texrepl_dds.c",
             ),
             extra_runs=(
                 ("--fonts-disc-action", str(disc)),
@@ -1194,14 +1201,126 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;\n            return 1;", notice,
                       "notice failure fallback does not clear the menu layer to transparent and go on")
 
-        enter = _function_body(gui, "void gui_pause_enter(void) {")
-        create = enter.index("nk_overlay_host_create(")
-        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", enter[create:enter.index(";", create)])
+        # Both menus load the pages in one place: the pause, and the menu over a running game (#5853).
+        load = _function_body(gui, "static void gui_pause_pages_load(void) {")
+        create = load.index("nk_overlay_host_create(")
+        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", load[create:load.index(";", create)])
+        self.assertIn("gui_pause_pages_load();", _function_body(gui, "void gui_pause_enter(void) {"))
+        self.assertEqual(gui.count("    gui_pause_pages_load();\n"), 2)
 
         route = _function_body(gui, "static void gui_pause_input(const void *event, void *user) {")
         opened = route.index("if (nk_overlay_host_is_open(s_pause_host)) {")
         after_host = route.index("        return;\n    }\n", opened)
-        self.assertIn("if (pause_bare_key_resumes(ev)) s_pause_resume = 1;", route[after_host:])
+        self.assertIn("if (pause_bare_key_resumes(ev, nk_overlay_confirm_east())) s_pause_resume = 1;",
+                      route[after_host:])
+
+    def test_a_lost_graphics_device_takes_the_running_menus_drawing_with_it(self) -> None:
+        """#5857 with #5853: what draws the menu over a running game outlives the menu, so the
+        recovery must give it back before the device goes, and make it again for an open menu."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        release = _function_body(gui, "static void gui_graphics_release(void) {")
+        self.assertLess(release.index("ace_ui_destroy(s_running_ui);\n    s_running_ui = NULL;"),
+                        release.index("gegpu_shutdown();"))
+        self.assertIn("if (s_running_menu) (void)gui_running_menu_make();",
+                      _function_body(gui, "static int gui_graphics_make(void) {"))
+
+    def test_both_pause_menus_show_every_row_of_the_page_model(self) -> None:
+        """The pause and the menu over a running game (#5853) show what gui_pause_model gives them.
+
+        No self-test builds that function, and a row whose lines a merge of gui.c drops is gone from
+        both menus without an error. So every field of NkOverlayModel is set there, once, but for those
+        the page host sets itself, and both menus take the model from there.
+        MUTANT: drop one model.render_scale line -- the first check names the field.
+        """
+        rt = ROOT / "src" / "rt"
+
+        def code(*parts: str) -> str:
+            text = rt.joinpath(*parts).read_text(encoding="utf-8")
+            return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+
+        header, host, gui = code("overlay", "nk_overlay.h"), code("overlay", "overlay_host.c"), code("gui.c")
+        end = header.index("} NkOverlayModel;")
+        members = header[header.rindex("typedef struct", 0, end):end].partition("{")[2]
+        fields = re.findall(r"(\w+)\s*(?:\[[^\]]*\]\s*)?;", members)
+        self.assertIn("render_scale", fields)
+        self.assertEqual(len(fields), members.count(";"), "a field of NkOverlayModel is not read here")
+
+        model = _function_body(gui, "static NkOverlayModel gui_pause_model(void) {")
+        for field in fields:
+            if re.search(rf"\bmodel->{field} = ", host):
+                continue   # the page host's own: the layout's size, and whether a pad is connected
+            with self.subTest(field=field):
+                given = re.findall(rf"\bmodel\.{field} = |&model\.{field}\b", model)
+                self.assertEqual(len(given), 1, f"gui_pause_model must set {field} once")
+        # What says that the game runs on (#5853), and the Render scale row (#3391): the scale in force, a
+        # refused change's note, and who keeps it.
+        for line in ("model.running = s_running_menu != 0;",
+                     "model.render_scale = gui_pause_render_scale_row();",
+                     "model.render_scale_note = s_pause_render_scale_note;",
+                     "model.render_scale_saved = gui_pause_render_scale_saved();"):
+            self.assertIn(line, model)
+
+        for menu, head, show in (
+            ("the pause", "static int gui_pause_compose(int w, int h, int rgba) {", "nk_overlay_host_draw("),
+            ("the menu over a running game", "static const NkUiDrawList *gui_running_pages_build(float *density) {",
+             "nk_overlay_host_build("),
+        ):
+            with self.subTest(menu=menu):
+                pages = gui[gui.index(head):]
+                pages = pages[:pages.index("\n}\n")]
+                shown = pages.index(show)
+                self.assertIn("model = gui_pause_model();", pages[:shown])
+                self.assertIn("&model", pages[shown:pages.index(";", shown)])
+
+
+class VulkanPortabilitySourceTests(unittest.TestCase):
+    """#3390: only macOS may ask the Vulkan loader for portability drivers (MoltenVK). On another
+    system the loader could list a translation driver next to the real one. The lifecycle selftest
+    checks the presenter's own instance; the standalone Vulkan tests make instances nothing reads
+    back, so every request in the C sources is pinned to an __APPLE__ branch here."""
+
+    _REQUEST = re.compile(r'"VK_KHR_portability_enumeration"|\(VkInstanceCreateFlags\)\s*0x0*1u?\b|'
+                          r"VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME|"
+                          r"VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR")
+
+    @classmethod
+    def _requests(cls, source: str) -> list[tuple[int, bool]]:
+        """Each line that names the extension or its flag, and whether only Apple compiles it."""
+        found: list[tuple[int, bool]] = []
+        branches: list[bool] = []
+        for number, line in enumerate(source.splitlines(), 1):
+            directive = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b\s*(.*)", line)
+            if directive is None:
+                if cls._REQUEST.search(line):
+                    found.append((number, any(branches)))
+                continue
+            word, condition = directive.group(1), directive.group(2).split("/*")[0].strip()
+            if word in ("elif", "else", "endif"):
+                branches.pop()
+            if word != "endif":
+                branches.append(condition == "defined(__APPLE__)" or
+                                (word == "ifdef" and condition == "__APPLE__"))
+        return found
+
+    def test_the_scan_tells_an_apple_branch_from_the_others(self) -> None:
+        use = 'ext = "VK_KHR_portability_enumeration";'
+        source = "\n".join((use, "#if defined(__APPLE__)", "#if 1", use, "#endif", "#else", use,
+                            "#endif", "#ifndef __APPLE__", use, "#elif defined(__APPLE__)", use, "#endif", use))
+        self.assertEqual([apple for _, apple in self._requests(source)],
+                         [False, True, False, False, True, False])
+
+    def test_only_apple_builds_ask_for_portability_drivers(self) -> None:
+        asking: set[str] = set()
+        for folder in ("src", "tests/native"):
+            for path in sorted((ROOT / folder).rglob("*")):
+                if path.suffix not in (".c", ".h", ".inc", ".m", ".mm", ".cpp"):
+                    continue
+                name = path.relative_to(ROOT).as_posix()
+                for number, apple in self._requests(path.read_text(encoding="utf-8", errors="replace")):
+                    asking.add(name)
+                    self.assertTrue(apple, f"{name}:{number} asks for portability drivers outside __APPLE__")
+        self.assertIn("src/rt/gpu_sdl3vk/sdl3vk.c", asking, "the presenter no longer asks on macOS (MoltenVK)")
+        self.assertIn("tests/native/test_nk_ui_vk.c", asking, "the UI Vulkan test no longer asks on macOS")
 
 
 class NativeHostSetupGuardTests(unittest.TestCase):

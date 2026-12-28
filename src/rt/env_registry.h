@@ -24,6 +24,8 @@
  * tests assert those literals. */
 #define NK_ENV_REGISTRY(X) \
     X("ATRAC3P_FIXTURE", "path", "unset: the fixture test is skipped", "atrac3p_selftest.c", "Directory holding stream.bin and meta.txt that the ATRAC3+ self-test decodes as an extra fixture.") \
+    X("DBUS_SESSION_BUS_ADDRESS", "system", "set by the host; the bus socket in XDG_RUNTIME_DIR when unset", "core/nk_platform_posix.c", "Linux session bus, where the desktop is asked to keep the PC awake while the launcher builds. Only a unix: address is used, so no network and no new program.") \
+    X("DBUS_SYSTEM_BUS_ADDRESS", "system", "unset: the system bus's usual socket", "core/nk_platform_posix.c", "Linux system bus, where logind is asked to keep the PC awake while the launcher builds. Like the session bus, only a unix: address is used.") \
     X("FUZZ_CONSTRAINT", "string", "unset (finite floats only)", "vfpu_fuzz.c", "The value allow_nan_inf makes the VFPU fuzzer also generate NaN and infinity operands.") \
     X("FUZZ_SEED", "number", "unset (seed from argv or built-in value)", "vfpu_fuzz.c", "Seeds the random generator of the VFPU fuzz test tool; parsed with strtoul base 0 and overrides the argument.") \
     X("FUZZ_TRIALS", "number", "200 (or first command-line argument)", "vfpu_fuzz.c", "Sets the number of random trials run by the VFPU fuzz test program.") \
@@ -79,9 +81,11 @@
     X("SR_CHEATS_CHOICES", "path", "unset (the cheat file decides)", "cheats.c", "The Cheats panel's saved choices: a cheat is on only when they name it; the launcher names the open list's file or exports it empty (#2639).") \
     X("SR_CHEATS_FILE", "path", "unset (no cheats)", "cheats.c", "The CWCheat file SR_CHEATS=1 reads; the launcher names cheats/<DISC-ID>.ini in the user data folder, or the --cheats-file path.") \
     X("SR_CODE_CAPTURE", "path", "unset (no capture written)", "recomp.c", "Folder to which a run stopped by a call into unowned RAM writes the code around the target, for tools/code_capture.py (#1933).") \
+    X("SR_CONFIRM_BUTTON", "string", "south", "overlay/overlay_host.c", "The controller button that selects in the in-game menu, south or east; the other one goes back. The game's own buttons do not follow it.") \
     X("SR_CONTENT_CADENCE", "flag-nonzero", "off", "perf.c", "With the performance counters on, counts the shown frames whose picture changed, repeated or could not be sampled; never reads the GPU back.") \
     X("SR_DATAROOT", "path", "unset", "hle_thread_selftest.c", "Extracted data root directory used to serve guest files from the host; the self-test saves and restores it.") \
     X("SR_DEBUG", "list", "unset (legacy per-subsystem variables decide)", "debug.h,hle.c", "Bitmask (strtoul, base 0) selecting debug log categories; 0x08 also enables GE display-list dumping.") \
+    X("SR_DEBUG_COMMANDS", "path", "unset (no commands are read)", "hle_route.c", "File of read-only debug commands, run as lines are added; results go to logs/debug_commands.txt.") \
     X("SR_DEBUG_THREAD_LOG", "flag-presence", "off", "hle_kernel_interrupt.c", "Diagnostic switch read in hle_kernel_interrupt.c for thread and interrupt logging.") \
     X("SR_DELAYLOG", "flag-presence", "off", "sched.c", "Logs scheduler thread-delay events; read once per process.") \
     X("SR_DETERMINISTIC_CLOCK", "string", "empty (off)", "sched.c", "1 makes guest time follow the guest work, not the host clock; empty or 0 keeps the paced or turbo clock. 1 with SR_NOVBPACE=0 is rejected.") \
@@ -144,6 +148,7 @@
     X("SR_GE_PRIM_PROFILE_STRIDE", "number", "512", "ge.c", "Sampling stride for the GE primitive CPU profile.") \
     X("SR_GE_REPLAY_WALL_PROFILE", "flag-nonzero", "off", "ge_replay.c", "Enables wall-clock phase profiling of GE replay; SR_GPU_CPU_PROFILE also enables it.") \
     X("SR_GE_STRIP_CACHE_DISABLE", "flag-nonzero", "off (strip cache enabled)", "ge.c", "When nonzero, disables the GE strip cache.") \
+    X("SR_GE_THREAD", "string", "off (enabled only when exactly \"1\")", "hle_ge.c", "Set to 1 to run display lists on a host thread of their own in a paced run (developer switch, #4276).") \
     X("SR_GE_TIMING", "string", "off (enabled only when exactly \"1\")", "hle.c", "Set to 1 to turn on the measured GE time model and print a GE_TIMING banner.") \
     X("SR_GE_TRANSITION_TRACE", "path", "off", "ge.c", "Writes a GE transition trace to this file; 1 uses a default log path and 0 or empty disables it.") \
     X("SR_GE_VERTEX_CACHE_DISABLE", "flag-nonzero", "off (vertex cache enabled)", "ge.c", "When nonzero, disables the GE per-draw transformed-vertex cache.") \
@@ -179,6 +184,7 @@
     X("SR_GPU_TWIN_REF", "path", "unset (no reference check)", "gpu_sdl3vk/ge_gpu_selftest.inc", "Reference file for the coherence self-test's twin cases: a twin-off run writes it, a twin-on run at the same scale checks it.") \
     X("SR_GPU_XFER_RING_KB", "number", "built-in default ring size", "gpu_sdl3vk/ge_gpu.c", "Transfer ring size in KiB (0 disables, above 65536 ignored).") \
     X("SR_GUEST_MEMORY_CHANNEL", "string", "unset", "gui.c", "Optional local shared guest-memory channel set by the player for a vblank-synchronized host read callback.") \
+    X("SR_HDR", "string", "off", "gpu_sdl3vk/sdl3vk.c", "HDR10 output: white in cd/m2 (80 to 500), or off. Enhanced and Ace only, on a display that offers HDR10; the picture stays SDR below that white.") \
     X("SR_HEADLESS", "flag-nonzero", "off", "audio_sdl3.c,gui.c,sched.c", "Marks the run headless: silent audio, headless presenter and no pause UI (audio check wants exactly 1).") \
     X("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "string", "unset (off)", "cheats.c,gui.c,sched.c", "Requests the headless presented-frames acceptance checkpoint; any non-empty value enables it. Cheats are refused for such a run.") \
     X("SR_HEAP_BASE", "number", "first page-aligned address after the loaded image", "hle.c", "Hexadecimal base address for the user heap partition.") \
@@ -198,10 +204,14 @@
     X("SR_LOADSTATE", "path", "unset (no state is loaded)", "cheats.c,replay_checkpoint.c", "Loads a save state (#2146): the run replays it, checks the guest state at its frame, prints a LOADSTATE_ verdict and goes live; needs SR_DETERMINISTIC_CLOCK=1.") \
     X("SR_LOCAL_PLAY_HOST", "string", "unset (not hosting)", "hle_network.c", "Local play: address/prefix this game hosts on (the address in SR_ADHOC_SERVER); empty: nothing listens.") \
     X("SR_LOOSE_CONTENT_ROOTS", "list", "unset (no loose content roots)", "hle_thread_selftest.c", "Serialized list of extra loose-content root directories bound alongside the primary root.") \
+    X("SR_LOW_LATENCY", "string", "off", "gpu_sdl3vk/sdl3vk.c", "Low latency: on skips a frame when frames stay queued for a VSync display (Enhanced and Ace only, VK_KHR_present_wait); measure only counts them; off.") \
     X("SR_MASTER_VOLUME", "number", "100", "audio_sdl3.c", "Master audio volume as a percentage, converted to a gain by the audio backend.") \
     X("SR_MEMSTICK", "path", "memstick", "hle_thread_selftest.c,vfs_path.h", "Host directory that serves as the guest ms0: memory stick root.") \
     X("SR_MISS_SEEDS", "path", "unset (no file written)", "perf.c", "File to which the run's distinct dispatch-miss targets are written at exit, one guest address per line, for tools/miss_seeds.py.") \
+    X("SR_MODS", "string", "unset (no mods)", "hle_io.c,iso_mods.c", "The mods that are on, by folder name below SR_MODS_DIR, separated by a slash, the uppermost first; their files are read in place of the disc's (#6047).") \
+    X("SR_MODS_DIR", "path", "unset (no mods)", "iso_mods.c", "Folder that holds the game's mods, each a folder with files under the disc's own paths.") \
     X("SR_MODULE_DIR", "path", "place_game_here/EXTRACTED/decrypted", "hle_kernel_module.c,hle_thread_selftest.c", "Directory holding the decrypted guest modules the runtime loads.") \
+    X("SR_MOVIE_CAPTIONS", "path", "unset", "gui.c", "The user's caption file for movies, read when the SR_ACE line carries captions=on; presentation only.") \
     X("SR_MOVIE_UPSCALE", "string", "off", "gui.c", "Movie upscaler for movie frames (CPU-presented, or GE frames showing a decoded movie): off, fsr1 or anime4k (Anime4K CNN x2, then FSR 1); presentation only.") \
     X("SR_MPEGAV", "flag-presence", "off", "hle.c", "Enables MPEG/PSMF audio-video sync logging (also enabled by SR_MPEGLOG).") \
     X("SR_MPEGLOG", "flag-presence", "off", "debug.h,h264_ffmpeg.c,h264_mf.c,hle.c,hle_mpeg.c,mpeg.c", "Enables MPEG and H.264 decoder diagnostic logging in the video and MPEG HLE code.") \
@@ -223,6 +233,7 @@
     X("SR_OORLOG", "flag-presence", "off", "debug.h,recomp.c", "Logs out-of-range guest memory accesses to stderr and enables the memory debug category.") \
     X("SR_OSK_SCRIPT", "path", "unset", "hle_thread_selftest.c,hle_utility.c", "Path to a script of scripted answers for the on-screen keyboard dialog.") \
     X("SR_OSK_TEXT", "string", "unset: on-screen keyboard is answered by a person", "hle_thread_selftest.c,hle_utility.c", "Answers every on-screen keyboard field with this text; CANCEL cancels every field.") \
+    X("SR_OUTPUT_RELAY", "string", "unset (boot events also appended to SR_BOOT_EVENT_FILE)", "core/nk_shared_helpers.c", "Set by the player to nakagawa-output-relay-1 when it relays the game's output (#3750): boot events and named stops go to stderr only.") \
     X("SR_PAD", "list", "0x0008 (START)", "debug.h,hle_route.c", "Hex button mask for the automatic input pulse; also enables the input debug category.") \
     X("SR_PADPERIOD", "number", "240", "hle_route.c", "Period in frames of the automatic pad pulse; values of 0 or less use 240.") \
     X("SR_PADSCRIPT", "path", "unset", "core/nk_input_profile.c,hle_route.c,sched.c", "Path to a pad input script loaded by the route code; its presence also affects pause behavior.") \
@@ -230,6 +241,7 @@
     X("SR_PADSTART", "number", "0", "hle_route.c", "Frame number before which the automatic input pulses are held back.") \
     X("SR_PADWIDTH", "number", "4", "hle_route.c", "Width in frames of each automatic pad pulse; 0 or less disables the pulse.") \
     X("SR_PARTITION_TOP", "string", "unset", "hle.c", "Read with SR_HEAP_BASE when initializing the user memory partition bounds.") \
+    X("SR_PAUSE_IN_BACKGROUND", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c", "Nonzero: the pause menu opens once the player is in another window; never in an online session, a driven or recorded run, a hidden window or on Android.") \
     X("SR_PAUSE_SCRIPT", "string", "unset: no pause script", "sched.c", "Pause script of <vcount>:<host_ms>[:user] entries separated by commas; an invalid value exits with an error.") \
     X("SR_PCSAMPLE", "flag-presence", "off", "sched.c", "When set, enables scheduler PC sampling.") \
     X("SR_PERF", "flag-nonzero", "off", "perf.c", "Enables runtime performance counters with stderr reporting; an explicit 0 also keeps CSV/JSON output off.") \
@@ -272,6 +284,7 @@
     X("SR_SMART_2D", "string", "unset", "ace.c", "Retired (the smart 2D filter is the SR_ACE line's smart2d=on key): any non-empty value refuses the run at start with a line that names the key.") \
     X("SR_STALE_DETECT", "flag-nonzero", "off", "stale_code.c", "When nonzero, enables stale translated-code detection.") \
     X("SR_STATLOG", "flag-presence", "off", "debug.h,hle_io.c", "Logs memory stick Getstat results to stderr.") \
+    X("SR_STOP_AT_FLOOR", "flag-nonzero", "off", "recomp.c", "Stops the run with INTERP_FLOOR_STOP at the first interpreter-floor entry, to show that a route runs only generated code (#3910).") \
     X("SR_STORE_CONTEXT_LIMIT", "number", "1", "debug.c", "Number of store-context entries kept, accepted from 1 to 1024.") \
     X("SR_STORE_CONTEXT_MEM", "string", "unset", "debug.c", "Debug spec naming a register, words and offset of memory to store as context, parsed with sscanf.") \
     X("SR_STORE_CONTEXT_PC", "number", "unset", "debug.c", "Guest PC (decimal or 0x hex) used as store context for the value watch logging.") \
@@ -345,6 +358,7 @@
     X("XDG_CACHE_HOME", "system", "unset: HOME/.cache", "core/nk_platform_posix.c", "Linux XDG cache base, holding the cache folder.") \
     X("XDG_CONFIG_HOME", "system", "unset: HOME/.config", "core/nk_platform_posix.c", "Linux XDG config base: the older layout's settings folder and the user-dirs.dirs file naming the personal folders.") \
     X("XDG_DATA_HOME", "system", "unset: HOME/.local/share", "core/nk_platform_posix.c", "Linux XDG data base, holding the per-user settings, data and saves folders.") \
+    X("XDG_RUNTIME_DIR", "system", "set by the host", "core/nk_platform_posix.c", "Linux folder of the person's session, looked in for the session bus when DBUS_SESSION_BUS_ADDRESS is unset.") \
     X("XDG_STATE_HOME", "system", "unset: HOME/.local/state", "core/nk_platform_posix.c", "Linux XDG state base, holding the logs folder.")
 
 #endif /* NK_ENV_REGISTRY_H */

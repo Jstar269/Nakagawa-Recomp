@@ -1,8 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L   /* lstat, clock_gettime */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+/* struct stat's st_mtim and st_ctim (nk_shared_posix_stat_times_ns): a strict -std=c99 build has
+   them only with POSIX.1-2008 asked for; so have lstat and clock_gettime (Go offline). */
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
 #endif
 
 #include "nk_shared_helpers.h"
@@ -14,10 +19,13 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
-#elif !defined(__3DS__)
-#include <errno.h>
+#else
+#include <signal.h>
 #include <sys/stat.h>
+#if !defined(__3DS__)
+#include <errno.h>
 #include <time.h>
+#endif
 #endif
 
 typedef struct NkSharedPathJoinPlan {
@@ -532,7 +540,30 @@ static void event_line_put(FILE *stream, const char *line, size_t length) {
     (void)fflush(stream);
 }
 
+/* The version text is the capability a launcher looks for in the runtime's executable, so it
+   is kept in the data as a whole: read through a volatile pointer, no compiler can fold the
+   comparison into instructions and drop the text. */
+static const char k_output_relay_version[] = NK_OUTPUT_RELAY_VERSION;
+
+bool nk_shared_output_relayed(void) {
+    const char *volatile expected = k_output_relay_version;
+    const char *value = getenv("SR_OUTPUT_RELAY"); /* NK_OUTPUT_RELAY_ENV */
+    return value && strcmp(value, expected) == 0;
+}
+
+bool nk_run_log_line_is_mark(const char *line) {
+    return line && (strncmp(line, "SR_MARK:", 8u) == 0 || strncmp(line, "SR_MARK ", 8u) == 0);
+}
+
+void nk_shared_output_relay_prepare(void) {
+#if !defined(_WIN32) && !defined(_WIN64)
+    if (nk_shared_output_relayed()) (void)signal(SIGPIPE, SIG_IGN);
+#endif
+}
+
+/* The event file, opened for appending, when the output is not relayed. */
 static FILE *open_boot_event_file(void) {
+    if (nk_shared_output_relayed()) return NULL;
 #if defined(_WIN32) || defined(_WIN64)
     /* The player hands this per-user cache path over in a Unicode environment; the narrow
        getenv/fopen pair would re-read it in the ANSI code page and lose any character outside
@@ -549,8 +580,9 @@ void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
                                  const char *format,
                                  va_list args) {
     char line[NK_EVENT_LINE_BUFFER_BYTES];
-    size_t length = nk_shared_event_line_format(line, sizeof(line), false, timestamp_ns, format,
-                                                args);
+    /* Relayed, the event starts a line of its own (nk_shared_relayed_event_begin). */
+    size_t length = nk_shared_event_line_format(line, sizeof(line), nk_shared_output_relayed(),
+                                                timestamp_ns, format, args);
     if (length == 0u) return;
     event_line_put(stderr_stream ? stderr_stream : stderr, line, length);
     FILE *file = open_boot_event_file();
@@ -562,10 +594,11 @@ void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
 void nk_shared_timing_run_observed(bool timing, const char *disc_id, const char *disc_version,
                                    const char *executable_sha256, const char *declaration_id,
                                    const char *declaration_sha256, const char *symbol_map_sha256) {
-    /* The player already routes stderr to the boot file. Write this record once
+    /* The player routes stderr to the boot file (relayed or not). Write this record once
        so it remains distinguishable from multiple launches in the same file. */
     FILE *file = open_boot_event_file();
     FILE *stream = file ? file : stderr;
+    if (!file && nk_shared_output_relayed()) nk_shared_relayed_event_begin(stream);
     fprintf(stream, "BOOT_EVENT phase=timing_package mode=%s disc_id=%s disc_version=%s "
                     "executable_sha256=%s declaration_id=%s declaration_sha256=%s symbol_map_sha256=%s\n",
             timing ? "timing" : "stock", disc_id, disc_version, executable_sha256,
@@ -798,15 +831,40 @@ static bool event_line_ends(const char *rest) {
     return digits > 0u && !rest[digits];
 }
 
-static bool local_play_room_event_is(const char *line, const char *event) {
+/* Whether line is this fixed event, with or without nk_shared_boot_event_vwrite's time suffix. */
+static bool fixed_event_is(const char *line, const char *event) {
     const size_t n = strlen(event);
     return strncmp(line, event, n) == 0 && event_line_ends(line + n);
 }
 
 int nk_local_play_room_event_parse(const char *line) {
     if (!line) return -1;
-    if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_OPEN_EVENT)) return 1;
-    if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT)) return 0;
+    if (fixed_event_is(line, NK_LOCAL_PLAY_ROOM_OPEN_EVENT)) return 1;
+    if (fixed_event_is(line, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT)) return 0;
+    return -1;
+}
+
+const char *nk_display_option_event(NkDisplayOption option, bool available) {
+    static const char *const events[NK_DISPLAY_OPTION_COUNT][2] = {
+        [NK_DISPLAY_OPTION_LOW_LATENCY] = {
+            "BOOT_EVENT phase=display_option option=low_latency state=unavailable",
+            "BOOT_EVENT phase=display_option option=low_latency state=on"},
+        [NK_DISPLAY_OPTION_HDR] = {
+            "BOOT_EVENT phase=display_option option=hdr state=unavailable",
+            "BOOT_EVENT phase=display_option option=hdr state=on"},
+    };
+    return (unsigned)option < NK_DISPLAY_OPTION_COUNT ? events[option][available ? 1 : 0] : NULL;
+}
+
+int nk_display_option_event_parse(const char *line, NkDisplayOption *option) {
+    if (!line || !option) return -1;
+    for (int i = 0; i < NK_DISPLAY_OPTION_COUNT; ++i) {
+        for (int on = 0; on < 2; ++on) {
+            if (!fixed_event_is(line, nk_display_option_event((NkDisplayOption)i, on != 0))) continue;
+            *option = (NkDisplayOption)i;
+            return on;
+        }
+    }
     return -1;
 }
 
@@ -1118,6 +1176,49 @@ int nk_shared_boot_event_format_path(char *out, size_t out_capacity,
         return 0;
     }
     return written;
+}
+
+bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
+                                   uint64_t *out_size, uint64_t *out_mtime_ns,
+                                   uint64_t *out_ctime_ns, uint64_t *out_dev,
+                                   uint64_t *out_ino) {
+#if defined(_WIN32) || defined(_WIN64)
+    (void)path;
+    (void)require_regular;
+    (void)out_size;
+    (void)out_mtime_ns;
+    (void)out_ctime_ns;
+    (void)out_dev;
+    (void)out_ino;
+    return false;
+#else
+    struct stat data;
+    if (!path || !*path || stat(path, &data) != 0) return false;
+    if (require_regular && !S_ISREG(data.st_mode)) return false;
+    if (out_size) *out_size = (uint64_t)data.st_size;
+#if defined(__APPLE__)
+    if (out_mtime_ns) {
+        *out_mtime_ns = (uint64_t)data.st_mtimespec.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_mtimespec.tv_nsec;
+    }
+    if (out_ctime_ns) {
+        *out_ctime_ns = (uint64_t)data.st_ctimespec.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_ctimespec.tv_nsec;
+    }
+#else
+    if (out_mtime_ns) {
+        *out_mtime_ns = (uint64_t)data.st_mtim.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_mtim.tv_nsec;
+    }
+    if (out_ctime_ns) {
+        *out_ctime_ns = (uint64_t)data.st_ctim.tv_sec * 1000000000ull +
+                        (uint64_t)data.st_ctim.tv_nsec;
+    }
+#endif
+    if (out_dev) *out_dev = (uint64_t)data.st_dev;
+    if (out_ino) *out_ino = (uint64_t)data.st_ino;
+    return true;
+#endif
 }
 
 /* ---- Go offline (#4959) --------------------------------------------------------------------- */

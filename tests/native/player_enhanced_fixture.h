@@ -61,7 +61,11 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
      "Far surfaces flicker less, but decals can speckle. Uses more GPU memory. Save pictures show "
      "it too."},
     {"Picture shape", "Adaptive", "Sets how wide the extra view gets. Adaptive follows your window."},
+    {"Low latency", "Off", NK_UI_STR(ADAPTER_LATENCY_DESCRIPTION)},
+    {"HDR output", "Off", NK_UI_STR(ADAPTER_HDR_DESCRIPTION)},
     {NK_UI_STR(ADAPTER_FAST_FORWARD_SPEED), "3x", NK_UI_STR(ADAPTER_FAST_FORWARD_DESCRIPTION)},
+    {"Smooth lines", "Off",
+     "Ace only. Above 1x, slanted lines are drawn without steps. Save pictures show it too."},
     {"Sharp game text", "Off",
      "Sharper text when the render scale is above 1x. Some soft shapes may get double edges."},
     {"Sharper movies", "Off",

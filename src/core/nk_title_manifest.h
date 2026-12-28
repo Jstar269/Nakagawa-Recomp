@@ -393,8 +393,7 @@ bool nk_title_manifest_remove_unused_identity(const char *user_data_root, const 
 /* Settles the private staging folders (.android-import-*) that an import or a replace left when the
  * app was killed (#5414). A build that a replace had set aside goes back when its game has no
  * installed package; then the folder is removed. A build that cannot be put back is kept where it
- * is. Call it only while no import can run on this data folder: at the start, once this launcher
- * holds the folder's single-instance lock. */
+ * is. At startup, skip recovery if an import or another recovery holds the import lock. */
 void nk_title_manifest_settle_android_imports(const char *user_data_root);
 
 /* How a validation checks the source disc image against the digests its title input identity
@@ -540,7 +539,8 @@ bool nk_title_manifest_aot_package_cache_identity(
  *   runtime_source_digest  cache.key.native.components: the runtime, core and
  *                          player C sources, the Makefile and assets/vfpu
  *                          (tools/nk_core/package_cache.py source_tree_digest)
- *   analyzer_sha256        cache.key.aot.components: tools/analyze.py and tools/analyze_cfg.py
+ *   analyzer_sha256        cache.key.aot.components: tools/analyze.py and the other project files
+ *                          that decide the generated code (package_cache.ANALYZER_SOURCES)
  *   codegen_sha256         cache.key.aot.components: tools/codegen.py
  *   planner_sha256         cache.codegen_options: tools/title_codegen_plan.py
  *
@@ -580,8 +580,7 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
 
 /* Whether one package of a game (as above) was built from the disc image at iso_path: *matches
  * is true when the image holds the executable and modules the package records. False when there
- * is no package or it records no source media. The digests may come from the memo
- * (NK_SOURCE_MEDIA_DISPLAY): this picks a disc to build from, and approves nothing. */
+ * is no package or it records no source media. Read the image afresh before rebuilding. */
 bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const char *disc_id,
                                                const char *enhancement_package_id,
                                                const char *iso_path, bool *matches);
@@ -617,6 +616,8 @@ void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
 extern bool (*nk_title_manifest_test_available_bytes)(const char *path, uint64_t *available);
 /* Fail the writes of Import's staging copy with this errno (0 turns it off). */
 extern int nk_title_manifest_test_import_write_error;
+/* Advance only the display memo's clock, leaving the file identity intact. */
+extern unsigned nk_title_manifest_test_media_age_seconds;
 /* Runs where the inbox comparison has its result and is about to read every input's
    stamp again before giving it, and where Import has found a record in the library and is
    about to look again whether it may replace it. */

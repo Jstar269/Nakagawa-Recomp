@@ -234,6 +234,7 @@ PUBLIC_TARGETS := \
 	glyph-recon-mutant \
 	ge-replay \
 	ge-first-bad-draw-selftest \
+	ge-thread-replay-selftest \
 	run \
 	run_elf \
 	vfpu_fuzz \
@@ -306,7 +307,7 @@ HELP_DESCRIPTION_display-smoke-anime4k := compare the display smoke with the Ani
 HELP_DESCRIPTION_display-smoke-fsr1 := compare the display smoke with the FSR 1 presentation upscaler off and on (needs a Vulkan device)
 HELP_DESCRIPTION_display-smoke-quit := close the display smoke window mid-run and check the orderly quit
 HELP_DESCRIPTION_display-smoke-player := build the player and run display smoke
-HELP_DESCRIPTION_display-smoke-player-cheats := apply a cheat chosen in the player and check the Vulkan marker (Windows; SKIP elsewhere)
+HELP_DESCRIPTION_display-smoke-player-cheats := turn a cheat on, then off, in the player and check the game's word and Vulkan marker (needs a Vulkan device and a display)
 HELP_DESCRIPTION_display-smoke-clean := remove display smoke artifacts
 HELP_DESCRIPTION_title-qualification := validate public title manifests, input profiles and staging declarations
 HELP_DESCRIPTION_title-qualification-smoke := launch the public display fixture through the native player and write its bring-up report
@@ -409,7 +410,7 @@ HELP_DESCRIPTION_ge-cpu-profile-validate-selftest := run the GE CPU-profile vali
 HELP_DESCRIPTION_ge-vertex-cache-mutants := prove the GE CPU-profile selftest kills five broken per-draw vertex caches (no epoch, no address check, VRAM vertices cached, cached while rendering to RAM, no check that a VRAM target's rows end below main RAM)
 HELP_DESCRIPTION_ge-list-window-mutants := prove the GE CPU-profile selftest kills eleven broken VRAM display-list windows (kept across a draw, VAP, a patch, BOUNDINGBOX or a transfer/CLUT load, no lower bound, the word past its end served, a short check, no check, never opened)
 HELP_DESCRIPTION_ge-aa-line-mutants := prove the GE CPU-profile selftest kills fifteen broken antialiased-line rules (enable ignored, vertex alpha kept, texel moved the wrong way or along the line, on-line tie, bilinear forced, pixel centre sampled, no size scale, coverage after the texture function, distance in float32, u scaled by the texture's height, a reversed line's side flipped, coverage before flat shading, a segment ending on a diamond counted as leaving it, (int) len pixels from the first vertex's)
-HELP_DESCRIPTION_ge-specular-skip-mutants := prove the GE CPU-profile selftest kills seven broken black-specular skips (a power above 1 skipped, the green, blue or red channel untested, the register tested where the vertex colour is the material, no skip at all, a skip counted where no power was due)
+HELP_DESCRIPTION_ge-specular-skip-mutants := prove the GE CPU-profile selftest kills five broken black-specular skips (the green, blue or red channel untested, the register tested where the vertex colour is the material, no skip at all)
 HELP_DESCRIPTION_ge-tnl-census-selftest := run the GPU T&L decline census selftest (#318) on the production GE object
 HELP_DESCRIPTION_xr-selftest := run the OpenXR (VR) module selftest (#791) against a fake OpenXR runtime: no headset or loader needed
 HELP_DESCRIPTION_ge-patch-tess-selftest := run the finer Bezier and spline patch selftest on the production GE object (no GPU)
@@ -486,6 +487,7 @@ HELP_DESCRIPTION_gpu-glyph-selftest := run sharp game text on a real Vulkan devi
 HELP_DESCRIPTION_gpu-glyph-mutant := prove the GPU glyph cells kill a bound stale tile, a missing per-present count, and the removed VRAM, hard-edge, colour and Ace guards
 HELP_DESCRIPTION_ge-replay := run the graphics-engine replay selftest
 HELP_DESCRIPTION_ge-first-bad-draw-selftest := prove ge_replay --first-bad-draw finds the draw an executed Vulkan mutant changes (SKIPs without Vulkan)
+HELP_DESCRIPTION_ge-thread-replay-selftest := prove a replay with its lists on the GE thread leaves the same frame and VRAM (the Vulkan half SKIPs without Vulkan)
 HELP_DESCRIPTION_run := build and launch the current title runtime
 HELP_DESCRIPTION_run_elf := build the reference interpreter runner
 HELP_DESCRIPTION_vfpu_fuzz := build and run the VFPU differential fuzzer

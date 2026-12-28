@@ -26,6 +26,9 @@
 #include <io.h>      /* _chsize_s: a recording cut back to its last whole line */
 #else
 #include <unistd.h>  /* ftruncate: the same */
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 static int name_ok(const char *name) {
@@ -550,6 +553,18 @@ static int exe_identity(char hex[65]) {
     fp = _wfopen(path, L"rb");
 #elif defined(__linux__)
     fp = fopen("/proc/self/exe", "rb");
+#elif defined(__APPLE__)
+    {
+        uint32_t cap = 0;
+        (void)_NSGetExecutablePath(NULL, &cap);
+        if (cap > 0) {
+            char *exe = (char *)malloc(cap);
+            if (exe) {
+                if (_NSGetExecutablePath(exe, &cap) == 0) fp = fopen(exe, "rb");
+                free(exe);
+            }
+        }
+    }
 #endif
     if (!fp) return 0;
     const size_t block = (size_t)1u << 20;
@@ -1785,7 +1800,8 @@ int sr_replay_pad_skip(int live_skip) {
     return skip;
 }
 
-void sr_replay_pad_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly, int *keyboard_took) {
+int sr_replay_pad_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly, int *keyboard_took) {
+    int replaced = 0;
     if (s_rr == RR_UNREAD) rr_setup();
     if (serving_pad()) {
         const PadRun *r = pad_recorded();
@@ -1798,12 +1814,14 @@ void sr_replay_pad_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly, int *keyb
             *ly = r->ly;
             *keyboard_took = r->keyboard;
             s_pad_ordinal++;
+            replaced = 1;
         }
     }
     if (recording()) {
         const PadRun v = {0u, 0u, 0, *buttons, *lx, *ly, (uint8_t)(*keyboard_took != 0)};
         pad_record(&v);
     }
+    return replaced;
 }
 
 #if defined(SR_HLE_THREAD_SELFTEST)
@@ -1835,6 +1853,18 @@ void sr_replay_test_restart(void) {
     s_rep_pad_count = s_rep_pad_next = s_rep_ckpt_count = s_rep_ckpt_next = s_rep_answ_count = s_rep_dlg_count = 0u;
     s_rep_have_calendar = s_rep_have_end_line = 0;
     s_rep_end = 0u;
+}
+#endif
+
+#if defined(SR_HLE_THREAD_SELFTEST)
+void sr_replay_test_serve_pad(const uint8_t stick[2]) {
+    static PadRun run;
+    run = (PadRun){0u, UINT32_MAX, 0, 0u, stick ? stick[0] : 128u, stick ? stick[1] : 128u, 0u};
+    s_rep_pad = stick ? &run : NULL;
+    s_rep_pad_count = stick ? 1u : 0u;
+    s_rep_pad_next = 0u;
+    s_pad_ordinal = 0u;
+    s_rr = stick ? RR_REPLAY : RR_OFF;
 }
 #endif
 

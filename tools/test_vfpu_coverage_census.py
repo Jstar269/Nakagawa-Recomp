@@ -256,22 +256,28 @@ class VfpuCoverageCensusTests(unittest.TestCase):
                 self.assertFalse([t for t in census._differential_tests(record, set())
                                   if "pspautotests" in t])
 
-    def test_reserved_vcmov_form_is_unmodeled_and_fail_closed(self):
-        # vcmov lives in VFPU4 (jump 21); imm3 7 is the reserved selector.
-        words = ((0x34 << 26) | (21 << 21) | (7 << 16),)
+    def test_vcmov_condition_seven_agrees_in_both_lanes(self):
+        # vcmov lives in VFPU4 (jump 21); condition 7 is always clear (PSP-VFPU-UNMODELED-001),
+        # so vcmovt (bit 19 clear) never moves and vcmovf always does, at every width.
+        words = tuple((0x34 << 26) | (21 << 21) | (tf << 19) | (7 << 16) | size
+                      for tf in (0, 1) for size in (0, 0x80, 0x8000, 0x8080))
         records = census.classify_words(words)
-        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records), 8)
         for record in records:
-            self.assertFalse(record["interpreter_supported"])
-            self.assertEqual(record["aot_disposition"], "aot-unsupported")
-            self.assertEqual(
-                census.compatibility_disposition(record),
-                "supported-opcode-form-unmodeled",
-            )
-            self.assertEqual(census.agreement_status(record), "agree-unsupported")
+            self.assertTrue(record["interpreter_supported"])
+            self.assertEqual(record["aot_disposition"], "aot-direct")
+            self.assertEqual(census.agreement_status(record), "agree-supported-direct")
+
+    def test_vcrs_single_is_unmodeled_and_fail_closed(self):
+        # vcrs.s executes on a PSP (PSP-VFPU-UNMODELED-001), but its rule is not established.
+        record = census.classify_words((0x66800000,))[0]
+        self.assertFalse(record["interpreter_supported"])
+        self.assertEqual(record["aot_disposition"], "aot-unsupported")
+        self.assertEqual(census.compatibility_disposition(record), "supported-opcode-form-unmodeled")
+        self.assertEqual(census.agreement_status(record), "agree-unsupported")
 
     def test_agreement_gate_catches_mutated_support_disagreement(self):
-        word = (0x34 << 26) | (21 << 21) | (7 << 16)
+        word = 0x66800000  # vcrs.s: no rule
         record = census.classify_words((word,))[0]
         mutated = copy.deepcopy(record)
         mutated["interpreter_supported"] = True
@@ -663,14 +669,29 @@ class VfpuCoverageCensusTests(unittest.TestCase):
         self.assertLessEqual(census.REFUSED_DISPOSITIONS, census.BOUNDARY_DISPOSITIONS)
         self.assertIs(verification_ledger.VFPU_REFUSED_DISPOSITIONS, census.REFUSED_DISPOSITIONS)
 
+    def test_mixed_width_aliases_use_physical_lanes(self):
+        import vfpu_overlap_diff_gen as gen
+
+        for word, signature in (
+                (0x660100A0, "d~s,d|t,s|t"),  # vhdp.p writes only lane 1
+                (0x6488E060, "d|s,d|t,s|t"),  # vdot.t writes lane 3, reads 4,8,12
+                (0xF0018181, "d=s,d=t,s=t"),  # whole matrices
+                (0xF0040081, "d~s,d|t,s|t"),  # two pairs share a column
+                (0xD03E0080, "d~s"),           # pair packed to one word
+                (0xD0330000, "d~s"),           # half unpacked to a pair
+                (0xD2008080, "d=s"),           # scale is immediate
+                (0xF3A00080, "d~s")):          # angle is scalar
+            with self.subTest(word=hex(word)):
+                self.assertEqual(gen.alias_signature(word), signature)
+
     def test_alias_signature_names_each_overlap(self):
         import vfpu_overlap_diff_gen as gen
 
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x00}, 4), "d=s")
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x01}, 4), "d|s")  # C000 / C010
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x20}, 4), "d~s")  # C000 / R000
-        self.assertEqual(gen.alias_signature({"d": 0x00, "s": 0x00, "t": 0x04}, 4), "d=s,d|t,s|t")
-        self.assertEqual(gen.alias_signature({}, 1), "as-encoded")
+        self.assertEqual(gen.alias_signature(0xD0008080), "d=s")
+        self.assertEqual(gen.alias_signature(0xD0008180), "d|s")  # C000 / C010
+        self.assertEqual(gen.alias_signature(0xD000A080), "d~s")  # C000 / R000
+        self.assertEqual(gen.alias_signature(0x60048080), "d=s,d|t,s|t")
+        self.assertEqual(gen.alias_signature(0xD0060000), "as-encoded")
 
     def test_measured_selftests_credit_only_the_measured_widths(self):
         # Each PSP-pinned check is credited to the forms and widths it runs; the widths it

@@ -260,6 +260,41 @@ class TestDocFreshnessLinter(unittest.TestCase):
             self.assertTrue(any(error.endswith(f"missing repository-relative link target: {name}")
                                 for error in errors), (name, errors))
 
+    def test_a_linked_badge_whose_alt_text_ends_in_a_bracket_is_relocated_once(self) -> None:
+        """#5553: the packaged README got source/source/... for an image after "(Experimental)]"."""
+        badge = "[![Platform: A (Experimental)](docs/a.svg)](docs/B.md) ![C (d)](docs/c.svg)"
+        self.assertEqual(
+            lint_docs.relocate_doc_links(badge, "source"),
+            "[![Platform: A (Experimental)](source/docs/a.svg)](source/docs/B.md) ![C (d)](source/docs/c.svg)")
+
+    def test_parentheses_in_a_badge_do_not_hide_its_link(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            doc = root / "README.md"
+            remote = 'https://example.org/a.svg "Release (beta)"'
+            for image, staged in ((remote, remote), ("a(v2).svg", "source/a(v2).svg"),
+                                  ("<a (v2).svg> (title)", "<source/a (v2).svg> (title)")):
+                with self.subTest(image=image):
+                    badge = f"[![A]({image})](missing(v2).md)"
+                    doc.write_text(badge, encoding="utf-8")
+                    errors = lint_doc_links_and_topology(doc, root)
+                    self.assertTrue(any(error.endswith("target: missing(v2).md") for error in errors), errors)
+                    self.assertEqual(lint_docs.relocate_doc_links(badge, "source"),
+                                     f"[![A]({staged})](source/missing(v2).md)")
+
+    def test_an_escaped_quote_in_a_title_does_not_hide_the_link(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            doc = root / "README.md"
+            for title in (r'"a \"quote\""', r"'it\'s'", r"(a \) b)", '"plain"'):
+                with self.subTest(title=title):
+                    badge = f"[![A](https://example.org/a.svg)](missing.md {title})"
+                    doc.write_text(badge, encoding="utf-8")
+                    errors = lint_doc_links_and_topology(doc, root)
+                    self.assertTrue(any(error.endswith("target: missing.md") for error in errors), errors)
+                    self.assertEqual(lint_docs.relocate_doc_links(badge, "source"),
+                                     f"[![A](https://example.org/a.svg)](source/missing.md {title})")
+
     def test_a_link_differing_only_in_letter_case_is_rejected(self) -> None:
         """Failing-before on a case-insensitive file system: docs/setup.md found docs/SETUP.md."""
         with tempfile.TemporaryDirectory() as temp_dir:

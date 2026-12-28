@@ -22,6 +22,9 @@
 #if defined(_WIN32)
 #include <wchar.h>
 #include <windows.h>   /* the report path cells open UTF-8 paths as UTF-16 */
+#include <io.h>
+#else
+#include <unistd.h>    /* dup, dup2: capture_stderr */
 #endif
 
 static int s_fail;
@@ -35,6 +38,43 @@ static const char *const k_good =
     "v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off";
 /* Forty characters, to build lines longer than ACE_SPEC_MAX. */
 #define ACE_TEST_X40 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+/* What `run` prints to stderr, at most cap - 1 bytes of it; -1 when stderr could not be captured. */
+#if defined(_WIN32)
+#define dup _dup
+#define dup2 _dup2
+#define close _close
+#define fileno _fileno
+#endif
+static int capture_stderr(void (*run)(void), char *out, size_t cap) {
+    FILE *file = tmpfile();
+    out[0] = '\0';
+    if (!file) return -1;
+    fflush(stderr);
+    const int saved = dup(fileno(stderr));
+    const int moved = saved >= 0 && dup2(fileno(file), fileno(stderr)) >= 0;
+    if (moved) {
+        run();
+        fflush(stderr);
+        (void)dup2(saved, fileno(stderr));
+    }
+    if (saved >= 0) (void)close(saved);
+    rewind(file);
+    const size_t got = moved ? fread(out, 1, cap - 1u, file) : 0u;
+    out[got] = '\0';
+    (void)fclose(file);
+    return moved ? (int)got : -1;
+}
+
+/* The line of `text` that starts with `head`, copied to `line` without its end; 0 when none does. */
+static int find_line(const char *text, const char *head, char *line, size_t cap) {
+    for (const char *at = text; at && *at; at = strchr(at, '\n') ? strchr(at, '\n') + 1 : NULL) {
+        if (strncmp(at, head, strlen(head)) != 0) continue;
+        snprintf(line, cap, "%.*s", (int)strcspn(at, "\r\n"), at);
+        return 1;
+    }
+    return 0;
+}
 
 /* ---- C1: the launch line ------------------------------------------------------------------- */
 
@@ -497,6 +537,64 @@ static void cell_parse(void) {
                   "the line with shadow, texpack and cull round-trips (%s)", out);
         }
     }
+    /* lines (contract 11.3.14): optional like shadow; lines=off and a missing key are off, lines=smooth
+       needs an Ace line, any other value is refused, and a line without it formats as before. */
+    {
+        static const char base[] = "v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off";
+        char spec[ACE_SPEC_MAX], out[ACE_SPEC_MAX];
+        AceConfig back;
+        CHECK(ace_parse(base, &c, why, sizeof(why)) == 1 && c.lines == 0, "a missing lines is off");
+        snprintf(spec, sizeof(spec), "%s;tier=ace;lines=off", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.lines == 0, "lines=off is off");
+        CHECK(ace_format(&c, out, sizeof(out)) && strstr(out, "lines") == NULL, "off writes no lines key (%s)", out);
+        snprintf(spec, sizeof(spec), "%s;cull=on;lines=smooth;tier=ace;smart2d=on", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.on && c.lines == 1,
+              "lines=smooth in an Ace line, in any order (%s)", why);
+        CHECK(ace_format(&c, out, sizeof(out)) &&
+              strcmp(out + strlen(out) - 32, ";smart2d=on;lines=smooth;cull=on") == 0,
+              "smart2d, lines and cull format in that order, cull last (%s)", out);
+        CHECK(ace_parse(out, &back, why, sizeof(why)) == 1 && memcmp(&back, &c, sizeof(c)) == 0,
+              "the line with lines=smooth round-trips (%s)", out);
+        static const char *const tier[] = { "", ";tier=enhanced" };
+        for (size_t i = 0; i < 2; i++) {
+            snprintf(spec, sizeof(spec), "%s%s;lines=smooth", base, tier[i]);
+            CHECK(ace_parse(spec, &c, why, sizeof(why)) == 0 && strcmp(why, "lines needs tier=ace") == 0 &&
+                  c.on == 0 && c.lines == 0, "lines=smooth outside an Ace line is refused (%s)", why);
+        }
+        static const char *const bad[] = { "on", "1", "Smooth", "smooth " };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            snprintf(spec, sizeof(spec), "%s;tier=ace;lines=%s", base, bad[i]);
+            CHECK(ace_parse(spec, &c, why, sizeof(why)) == 0 && strcmp(why, "bad value") == 0,
+                  "lines=%s is a bad value (%s)", bad[i], why);
+        }
+    }
+    /* files (contract 11.3.15, Ace only) and captions (10.28, either tier): optional, off when left
+       out, and written after smart2d and before cull. */
+    {
+        static const char base[] = "v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off";
+        char spec[ACE_SPEC_MAX], out[ACE_SPEC_MAX];
+        static const char *const bad[] = {"files=on", "files=", "captions=patch", "captions="};
+        CHECK(ace_parse(base, &c, why, sizeof(why)) == 1 && c.files == 0 && c.captions == 0,
+              "a missing files and a missing captions are off");
+        snprintf(spec, sizeof(spec), "%s;files=off;captions=off", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.files == 0 && c.captions == 0 &&
+                  ace_format(&c, out, sizeof(out)) && !strstr(out, "files") && !strstr(out, "captions"),
+              "files=off and captions=off are off and not written (%s)", why);
+        snprintf(spec, sizeof(spec), "%s;captions=on", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.captions == 1 && c.tier == ACE_TIER_ENHANCED,
+              "captions=on in an Enhanced line (%s)", why);
+        snprintf(spec, sizeof(spec), "%s;files=patch", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 0 && strcmp(why, "files needs tier=ace") == 0 &&
+                  c.on == 0, "files=patch is refused without tier=ace (%s)", why);
+        snprintf(spec, sizeof(spec), "%s;cull=on;captions=on;files=patch;smart2d=on;tier=ace", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.files == 1 && ace_format(&c, out, sizeof(out)) &&
+                  strstr(out, ";smart2d=on;files=patch;captions=on;cull=on") != NULL,
+              "smart2d, files, captions and cull format in that order (%s)", out);
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            snprintf(spec, sizeof(spec), "%s;tier=ace;%s", base, bad[i]);
+            CHECK(ace_parse(spec, &c, why, sizeof(why)) == 0 && c.on == 0, "%s refuses the line", bad[i]);
+        }
+    }
     /* texscale and smart2d (contract 10.10, 11.3.3): optional like texpack, in an Enhanced or an Ace
        line; a missing key and its off word are both off, a line without them formats as before, and
        any value outside off, 2..6 (texscale) or on, off (smart2d) refuses the line. */
@@ -686,7 +784,7 @@ static void cell_parse(void) {
 
     /* format and parse agree */
     char line[ACE_SPEC_MAX];
-    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
+    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
     CHECK(ace_format(&a, line, sizeof(line)) && ace_parse(line, &b, NULL, 0) &&
           memcmp(&a, &b, sizeof(a)) == 0, "format round trip (%s)", line);
     CHECK(ace_format(&a, line, 8) == 0 && line[0] == '\0', "format refuses a short buffer");
@@ -742,7 +840,8 @@ static void cell_parse(void) {
                               .sas = ACE_SAS_SINC, .cull = 1, .stick = ACE_STICK_COUNTS_MAX,
                               .load = 1, .depth = 32, .ssaa = 4, .peak = 1, .glyphs = 1, .mips = 1,
                               .texpack = 1, .pad = 1, .shadow = ACE_SHADOW_SOFT,
-                              .texscale = ACE_TEXSCALE_MAX, .smart2d = 1 };
+                              .texscale = ACE_TEXSCALE_MAX, .smart2d = 1, .lines = 1,
+                              .files = 1, .captions = 1 };
         char longest[512];
         const size_t longest_len = ace_longest_line(longest, sizeof(longest));
         char edge[ACE_SPEC_MAX + 1];
@@ -818,6 +917,9 @@ static void cell_parse(void) {
         ACE_WIDEST(texpack, 0, 1);
         ACE_WIDEST(texscale, 0, 2, 3, 4, 5, 6);
         ACE_WIDEST(smart2d, 0, 1);
+        ACE_WIDEST(lines, 0, 1);
+        ACE_WIDEST(files, 0, 1);
+        ACE_WIDEST(captions, 0, 1);
 #undef ACE_WIDEST
         AceConfig back;
         const int formatted = ace_format(&w, big, sizeof(big));
@@ -874,6 +976,28 @@ static void test_finish_hook(void) {
     s_hook_ran++;
     ace_set_cull_untracked(3);
     ace_feature_unavailable(ACE_FEATURE_CULL, "partial: finish");
+}
+
+/* The "ACE_MODE: on (...)" line alone names every part the run asked for, the optional keys with the
+ * values of the canonical line (#3667); a line without them reads as it always did. */
+static const char *s_stamp_spec;
+static void stamp_run(void) { (void)ace_init_spec(s_stamp_spec, NULL); }
+
+static void cell_primary_stamp_names_optional_keys(void) {
+    static char out[8192], line[1024];
+    s_stamp_spec = k_good;
+    CHECK(capture_stderr(stamp_run, out, sizeof(out)) > 0 && find_line(out, "ACE_MODE: on (", line, sizeof(line)) &&
+              strcmp(line, "ACE_MODE: on (tier=enhanced, af=16, text=on, readout=off, notice=on, wide=off, "
+                           "smooth=off, sas=off, tess=off, twin=off)") == 0,
+          "stamp: a line without optional keys keeps its words:\n%s", out);
+    s_stamp_spec = "v1;tier=ace;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off;"
+                   "pad=late;stick=64;mips=on";
+    CHECK(capture_stderr(stamp_run, out, sizeof(out)) > 0 && find_line(out, "ACE_MODE: on (", line, sizeof(line)) &&
+              strcmp(line, "ACE_MODE: on (tier=ace, af=16, text=on, readout=off, notice=on, wide=off, smooth=off, "
+                           "sas=off, tess=off, twin=off, mips=on, stick=64, pad=late)") == 0,
+          "stamp: the optional keys are on the line:\n%s", out);
+    CHECK(strstr(out, "ACE_MODE: stick remap 64 (") && strstr(out, "ACE_MODE: pad late (") &&
+              strstr(out, "ACE_MODE: mips on ("), "stamp: each part still has its own line:\n%s", out);
 }
 
 static void cell_switch(void) {
@@ -1368,6 +1492,49 @@ static void cell_switch(void) {
     CHECK(ace_init_spec(k_good, NULL) == 1 && ace_effective()->pad == 0 &&
           ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"pad\"") == NULL &&
           strstr(json, "input_latency") == NULL, "an Enhanced run without either says nothing of them");
+    /* lines=smooth (contract 11.3.14): named in the words and the report; a run whose renderer never
+       took it says so at exit. */
+    {
+        static const char lines_line[] =
+            "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off;tier=ace;"
+            "lines=smooth";
+        CHECK(ace_init_spec(lines_line, "") == 1 && ace_effective()->lines == 1 &&
+              ace_feature_words(words, sizeof(words)) > 0 && strcmp(words, "smooth lines") == 0,
+              "lines=smooth turns it on and is named: '%s'", words);
+        ace_confirm(ACE_FEATURE_LINES);
+        ace_finish();
+        CHECK(ace_effective()->lines == 1 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"lines\": \"smooth\"") != NULL, "a confirmed lines=smooth stays on:\n%s", json);
+        /* The render scale can change while the game runs (contract 10.25): at 1x nothing is smoothed and
+           the run says so; above it the part is on, and named, again. */
+        CHECK(ace_init_spec(lines_line, "") == 1, "lines=smooth in a run that starts at 1x");
+        ace_set_lines_scale(1);
+        CHECK(ace_effective()->lines == 0 && ace_feature_words(words, sizeof(words)) == 0 &&
+              ace_report_json(json, sizeof(json)) > 0 && strstr(json, "the render scale is 1x") != NULL,
+              "at 1x it is off and not named ('%s'):\n%s", words, json);
+        ace_set_lines_scale(2);
+        CHECK(ace_effective()->lines == 1 && ace_feature_words(words, sizeof(words)) > 0 &&
+              strcmp(words, "smooth lines") == 0 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"lines\": \"smooth\"") != NULL && strstr(json, "the render scale is 1x") == NULL,
+              "a change to 2x turns it on and names it ('%s'):\n%s", words, json);
+        ace_set_lines_scale(1);
+        ace_finish();
+        CHECK(ace_effective()->lines == 0 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "the render scale was changed to 1x") != NULL,
+              "a run that ends at 1x says that it was above it before:\n%s", json);
+        CHECK(ace_init_spec(k_good, "") == 1, "a run without the part");
+        ace_set_lines_scale(2);
+        ace_set_lines_scale(1);
+        CHECK(ace_effective()->lines == 0 && ace_report_json(json, sizeof(json)) > 0 && strstr(json, "render scale") == NULL,
+              "a change of scale turns on and names nothing that was not asked for:\n%s", json);
+        CHECK(ace_init_spec(lines_line, "") == 1, "lines=smooth again");
+        ace_finish();
+        CHECK(ace_effective()->lines == 0 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"lines\": \"off\"") != NULL && strstr(json, "only the Vulkan renderer smooths lines") != NULL,
+              "an unconfirmed lines=smooth is reported as not run:\n%s", json);
+        CHECK(ace_init_spec(k_good, "") == 1 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"lines\"") == NULL, "a run without it says nothing of it:\n%s", json);
+    }
     /* shadow=soft (contract 11.3.13): named in the words and the report; a declaration is kept apart
        from the line and checked whole; with nothing declared, or nothing drawn, ace_finish reports it
        unavailable with the reason; a renderer that does not soften names its own. */
@@ -1698,15 +1865,20 @@ static void cell_stick_round_host(void) {
     }
 }
 
+/* A live sample the guest takes: the runtime counts it when the pad ring does (hle_input.c). */
+static void stick_sample(uint8_t *lx, uint8_t *ly, int host_counts) {
+    if (ace_stick_sample(lx, ly, host_counts)) ace_note_stick_sample();
+}
+
 /* The run's remap: off unless the line asked for it; it counts, confirms and reports. */
 static void cell_stick_run(void) {
     char json[ACE_REPORT_MAX];
     uint8_t lx = 160u, ly = 128u;
     CHECK(ace_init_spec("off", NULL) == 0, "an authentic run");
-    ace_stick_sample(&lx, &ly, 30);
+    stick_sample(&lx, &ly, 30);
     CHECK(lx == 160u && ly == 128u, "an authentic run leaves the stick as it is");
     CHECK(ace_init_spec(k_good, NULL) == 1 && ace_effective()->stick == 0, "an Enhanced run has no stick");
-    ace_stick_sample(&lx, &ly, 30);
+    stick_sample(&lx, &ly, 30);
     CHECK(lx == 160u && ly == 128u, "a run without stick leaves the stick as it is");
     CHECK(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"stick\"") == NULL,
           "a run without stick reports none:\n%s", json);
@@ -1715,16 +1887,19 @@ static void cell_stick_run(void) {
                         "stick=64", NULL) == 1 && ace_effective()->stick == 64, "stick=64 turns the remap on");
     CHECK(strstr(ace_spec_text(), ";stick=64") != NULL, "the run's line carries the key (%s)", ace_spec_text());
     lx = 128u; ly = 128u;
-    ace_stick_sample(&lx, &ly, 30);
+    stick_sample(&lx, &ly, 30);
     CHECK(lx == 128u && ly == 128u, "rest is not remapped");
     CHECK(ace_report_json(json, sizeof(json)) > 0 &&
           strstr(json, "\"stick\": {\"counts\": 64, \"host_dead_zone\": 30, \"samples_remapped\": 0}") != NULL,
           "the report names the remap before any sample:\n%s", json);
     lx = (uint8_t)(128 + 31);
-    ace_stick_sample(&lx, &ly, 30);
+    CHECK(ace_stick_sample(&lx, &ly, 30) == 1 && ace_report_json(json, sizeof(json)) > 0 &&
+          strstr(json, "\"samples_remapped\": 0") != NULL, "a remapped sample no guest took is not counted:\n%s", json);
+    lx = (uint8_t)(128 + 31);
+    stick_sample(&lx, &ly, 30);
     CHECK(game_x(lx) == 64 && ly == 128u, "a live push just past the host's dead zone is the game's 64 (%u)", lx);
     lx = 255u;
-    ace_stick_sample(&lx, &ly, 30);
+    stick_sample(&lx, &ly, 30);
     CHECK(lx == 255u, "full throw stays full throw");
     CHECK(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"samples_remapped\": 2") != NULL,
           "the report counts remapped samples:\n%s", json);
@@ -1737,7 +1912,7 @@ static void cell_stick_run(void) {
     CHECK(ace_init_spec("v1;tier=ace;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off;"
                         "stick=64", NULL) == 1, "stick=64 again");
     lx = 128u; ly = 128u;
-    ace_stick_sample(&lx, &ly, 30);
+    stick_sample(&lx, &ly, 30);
     ace_finish();
     CHECK(ace_effective()->stick == 0 && ace_requested()->stick == 64 && ace_report_json(json, sizeof(json)) > 0 &&
           strstr(json, "\"stick\": \"did not run") != NULL, "an unused remap is unavailable:\n%s", json);
@@ -1789,6 +1964,243 @@ static void cell_display_rate(void) {
             CHECK(rate_near(ace_display_rate_hz(none[i], smooth), clock),
                   "%s (smooth motion %s) asks the clock's 59.94: %f", ace_rate_name(none[i]),
                   smooth ? "on" : "off", (double)ace_display_rate_hz(none[i], smooth));
+}
+
+/* The work limit for one picture (#5939), fed as the display feeds it with Ace off: a 60 Hz VBLANK
+ * clock, a flip to the other of two buffers every `every` VBLANKs, each with work_ms of the
+ * thread's time before it, and with `again` the same buffer set once more in the VBLANK after. */
+typedef struct {
+    AceWorkLimit limit;
+    uint32_t vc, fb;
+    uint64_t ns;
+    int64_t cpu;
+    double work_ms;
+    unsigned changes, reports, late, presents, held_short;
+    int64_t reported;
+} WorkRun;
+
+static void work_present(WorkRun *r) {
+    ace_note_title_flip(0x04000000u + r->fb, r->vc);
+    const int64_t before = r->limit.ns;
+    const int64_t work = ace_work_limit_present(&r->limit, ace_title_rate(), 0, ace_title_pictures(), r->ns, r->cpu);
+    r->changes += before != 0 && r->limit.ns != before;
+    r->reports += work > 0;
+    r->reported += work;
+    r->late += work > r->limit.ns;
+    r->presents++;
+    r->held_short += r->limit.ns < 17000000;
+}
+
+static double work_run(WorkRun *r, uint32_t every, int again, uint32_t vblanks) {
+    const uint32_t end = r->vc + vblanks;
+    for (uint32_t i = 0; r->vc < end; r->vc++, i++, r->ns += 16683333u) {
+        const int flip = i % every == 0;
+        if (!flip && !(again && i % every == 1u)) continue;
+        if (flip) {
+            r->fb ^= 0x44000u;
+            r->cpu += (int64_t)(r->work_ms * 1e6);
+        }
+        work_present(r);
+    }
+    return (double)r->limit.ns / 1e6;
+}
+
+/* A buffer set at every VBLANK, a new picture every `every` of them. The thread starts on a picture
+ * at the flip before it and works on it without a pause, or a part of it in each VBLANK. */
+static double work_each_vblank(WorkRun *r, uint32_t every, int in_parts, uint32_t vblanks) {
+    const int64_t picture = (int64_t)(r->work_ms * 1e6);
+    int64_t left = 0;
+    for (uint32_t i = 0; i < vblanks; i++, r->vc++, r->ns += 16683333u) {
+        const int64_t most = in_parts ? picture / (int64_t)every : 16683333, part = left < most ? left : most;
+        r->cpu += part;
+        left -= part;
+        if (i % every == 0) {
+            r->fb ^= 0x44000u;
+            left = picture;
+        }
+        work_present(r);
+    }
+    return (double)r->limit.ns / 1e6;
+}
+
+/* The same picture set again at each of `vblanks`, with `ms` of work each time. */
+static void work_still(WorkRun *r, uint32_t vblanks, double ms) {
+    for (const uint32_t end = r->vc + vblanks; r->vc < end; r->vc++, r->ns += 16683333u) {
+        r->cpu += (int64_t)(ms * 1e6);
+        work_present(r);
+    }
+}
+
+/* A run from its start, with Ace off, of a title that needs work_ms for a picture. */
+static WorkRun work_start(double work_ms) {
+    WorkRun r;
+    (void)ace_init_spec("off", NULL);
+    memset(&r, 0, sizeof(r));
+    r.cpu = 1000000;
+    r.work_ms = work_ms;
+    return r;
+}
+
+static int limit_near(double ms, double want) { return ms > want - 0.02 && ms < want + 0.02; }
+
+static void cell_work_limit(void) {
+    WorkRun r = work_start(10.0);
+    CHECK(ace_title_rate() == ACE_RATE_NONE && ace_rate_stable() == ACE_RATE_NONE, "a run starts with no rate");
+    /* 30 pictures a second, each set twice: today's limit until the rate is steady, then 33.4 ms,
+     * and one report a picture, not one a present. */
+    CHECK(limit_near(work_run(&r, 2, 1, 40), 16.68), "before the rate is known: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 1, 200), 33.37), "30 pictures a second: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(!g_ace_on && ace_title_rate() == ACE_RATE_K2, "the rate with Ace off: %s", ace_rate_name(ace_title_rate()));
+    CHECK(ace_rate_stable() == ACE_RATE_NONE, "Ace's own detector watched an authentic run");
+    r.reports = 0;
+    (void)work_run(&r, 2, 1, 200);
+    CHECK(r.reports == 100u, "100 pictures presented twice each gave %u reports", r.reports);
+    /* A menu at 60 has its own limit within a second, and the game's comes back once. */
+    r.changes = 0;
+    CHECK(limit_near(work_run(&r, 1, 0, 60), 16.68), "a menu at 60: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 0, 300), 16.68), "back at 30 a moment later: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 0, 1800), 33.37), "and half a minute later: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(r.changes == 2u, "one menu changed the limit %u times", r.changes);
+    /* Three seconds of each for five minutes: at most four changes in any minute. */
+    unsigned most = 0;
+    for (int minute = 0; minute < 5; minute++) {
+        r.changes = 0;
+        for (int i = 0; i < 10; i++) {
+            (void)work_run(&r, 2, 0, 180);
+            (void)work_run(&r, 1, 0, 180);
+        }
+        if (r.changes > most) most = r.changes;
+    }
+    CHECK(most >= 1u && most <= 4u, "a game that goes back and forth changed the limit %u times a minute", most);
+    /* A new run knows nothing of the title before it. */
+    r = work_start(5.0);
+    CHECK(ace_title_rate() == ACE_RATE_NONE && ace_title_pictures() == 0u, "a second run starts at %s with %u pictures",
+          ace_rate_name(ace_title_rate()), (unsigned)ace_title_pictures());
+    /* 60 pictures a second from the start, and a title that sets one buffer again and again. */
+    CHECK(limit_near(work_run(&r, 1, 0, 400), 16.68) && r.changes == 0u && r.reports == 399u,
+          "60 pictures a second: %.2f ms, %u changes, %u reports", (double)r.limit.ns / 1e6, r.changes, r.reports);
+    r = work_start(5.0);
+    work_still(&r, 400, 5.0);
+    CHECK(limit_near((double)r.limit.ns / 1e6, 16.68) && r.reports == 399u, "one buffer: %.2f ms, %u reports",
+          (double)r.limit.ns / 1e6, r.reports);
+    /* Smooth motion shows an in-between for each picture at 30, so each present is one. */
+    memset(&r.limit, 0, sizeof(r.limit));
+    unsigned smooth_reports = 0;
+    for (uint32_t i = 0; i < 400; i++)
+        smooth_reports += ace_work_limit_present(&r.limit, ACE_RATE_K2, 1, i / 2u, i * 16683333ull,
+                                                 1 + (int64_t)i * 4000000) > 0;
+    CHECK(limit_near((double)r.limit.ns / 1e6, 16.68) && smooth_reports == 399u,
+          "smooth motion at 30: %.2f ms, %u reports", (double)r.limit.ns / 1e6, smooth_reports);
+    /* The pictures judged at one class say nothing about the next. */
+    memset(&r.limit, 0, sizeof(r.limit));
+    for (uint32_t i = 0; i < 53u; i++) {
+        (void)ace_work_limit_present(&r.limit, i < 20u ? ACE_RATE_K2 : ACE_RATE_K3, 0, i + 1u, i * 33366667ull,
+                                     1 + (int64_t)i * 4000000);
+        CHECK(limit_near((double)r.limit.ns / 1e6, i < 52u ? 16.68 : 50.05), "picture %u of two classes: %.2f ms", i,
+              (double)r.limit.ns / 1e6);
+    }
+    /* A thread whose processor time cannot be read has shown nothing. */
+    r = work_start(0.0);
+    r.cpu = 0;
+    CHECK(limit_near(work_run(&r, 2, 1, 600), 16.68) && r.reports == 0u, "no processor time: %.2f ms, %u reports",
+          (double)r.limit.ns / 1e6, r.reports);
+    /* With Ace on the rate is its detector's, which sees one buffer drawn anew. */
+    (void)ace_init_spec(k_good, NULL);
+    for (uint32_t vc = 1; vc <= 400; vc++) {
+        if (vc % 2 == 0) ace_note_target_draw(0u);
+        ace_note_title_flip(0x04000000u, vc);
+        (void)ace_flip(0u, 0x22000u, vc, vc * 16683333ull);
+    }
+    CHECK(ace_title_rate() == ACE_RATE_K2 && ace_title_pictures() == 201u, "Ace on, one buffer at 30: %s, %u pictures",
+          ace_rate_name(ace_title_rate()), (unsigned)ace_title_pictures());
+    (void)ace_init_spec("off", NULL);
+}
+
+/* What a flip count cannot tell apart: a 60 FPS game that needs 20 or 36 ms for a picture reads as
+ * 30 or 20, and it is late. Its limit stays, so the system hears of it. */
+static void cell_work_limit_slow_game(void) {
+    static const struct { double ms; uint32_t every; AceRate rate; } slow[] = {
+        {20.0, 2, ACE_RATE_K2}, {36.0, 3, ACE_RATE_K3}};
+    for (size_t i = 0; i < sizeof(slow) / sizeof(slow[0]); i++) {
+        WorkRun r = work_start(slow[i].ms);
+        (void)work_run(&r, slow[i].every, 0, 3600);
+        CHECK(ace_title_rate() == slow[i].rate, "%.0f ms a picture reads %s", slow[i].ms, ace_rate_name(ace_title_rate()));
+        CHECK(r.changes == 0u && limit_near((double)r.limit.ns / 1e6, 16.68) && r.late == r.reports && r.late > 1000u,
+              "a 60 FPS game with %.0f ms a picture: limit %.2f ms, %u changes, %u of %u reports late", slow[i].ms,
+              (double)r.limit.ns / 1e6, r.changes, r.late, r.reports);
+    }
+    /* The same when the game sets its buffer at every VBLANK: a picture is judged by all of its
+     * work, also when it takes longer than two of the short limits. */
+    static const struct { double ms; uint32_t every; AceRate rate; } each[] = {
+        {20.0, 2, ACE_RATE_K2}, {36.0, 3, ACE_RATE_K3}, {52.0, 4, ACE_RATE_K4}};
+    for (size_t i = 0; i < 2u * sizeof(each) / sizeof(each[0]); i++) {
+        const size_t c = i / 2u;
+        WorkRun s = work_start(each[c].ms);
+        (void)work_each_vblank(&s, each[c].every, (int)(i % 2u), 7200);
+        CHECK(ace_title_rate() == each[c].rate, "%.0f ms, set at every VBLANK, reads %s", each[c].ms,
+              ace_rate_name(ace_title_rate()));
+        CHECK(s.changes == 0u && limit_near((double)s.limit.ns / 1e6, 16.68),
+              "%.0f ms a picture %s, set at every VBLANK: limit %.2f ms, %u changes", each[c].ms,
+              i % 2u ? "in parts" : "at a stretch", (double)s.limit.ns / 1e6, s.changes);
+    }
+    /* A 30 FPS game that does so has its longer limit, and one report a picture with all its work. */
+    WorkRun parts = work_start(12.0);
+    CHECK(limit_near(work_each_vblank(&parts, 2, 1, 600), 33.37), "6 and 6 ms a picture: %.2f ms",
+          (double)parts.limit.ns / 1e6);
+    /* The first of these 100 flips ends a picture of which only the second part ran. */
+    parts.reports = 0;
+    parts.reported = 0;
+    (void)work_each_vblank(&parts, 2, 1, 200);
+    CHECK(parts.reports == 100u && parts.reported == 6000000ll + 99 * 12000000ll, "100 pictures of 6 and 6 ms: %u reports, %.1f ms",
+          parts.reports, (double)parts.reported / 1e6);
+    /* A 30 FPS scene first, then 60 FPS play on a thread that has been slowed: it never reaches
+     * 60, and still has its short limit back within about half a minute, for good. */
+    WorkRun r = work_start(10.0);
+    CHECK(limit_near(work_run(&r, 2, 0, 600), 33.37), "the scene at 30: %.2f ms", (double)r.limit.ns / 1e6);
+    r.work_ms = 20.0;
+    CHECK(limit_near(work_run(&r, 2, 0, 1900), 16.68), "slow play after it: %.2f ms", (double)r.limit.ns / 1e6);
+    r.changes = 0;
+    (void)work_run(&r, 2, 0, 3600);
+    CHECK(r.changes == 0u, "a minute later the limit had changed %u times", r.changes);
+    /* A game that means 30, on a thread the longer limit slows to 25 ms a picture and the short
+     * one speeds up to 12: the longer limit is asked for again now and then, and mostly holds. */
+    r = work_start(12.0);
+    (void)work_run(&r, 2, 0, 600);
+    r.changes = r.presents = r.held_short = 0;
+    for (int i = 0; i < 18000; i++) {
+        r.work_ms = r.limit.ns > 17000000 ? 25.0 : 12.0;
+        (void)work_run(&r, 2, 0, 2);
+    }
+    CHECK(r.changes >= 2u && r.changes <= 40u && r.held_short * 20u < r.presents,
+          "a slowed 30 FPS game: %u changes in ten minutes, the short limit at %u of %u presents", r.changes,
+          r.held_short, r.presents);
+}
+
+/* A picture that stands still says nothing about the game's rate. */
+static void cell_work_limit_still(void) {
+    for (int gap = 10; gap <= 40; gap += 10) {
+        WorkRun r = work_start(10.0);
+        (void)work_run(&r, 2, 1, 600);
+        CHECK(limit_near((double)r.limit.ns / 1e6, 33.37), "before the still picture: %.2f ms", (double)r.limit.ns / 1e6);
+        r.changes = r.late = 0;
+        for (int s = 0; s < 600; s += gap) {
+            work_still(&r, 36, 5.0);
+            CHECK(ace_title_rate() == ACE_RATE_STATIC, "a picture that stands 0.6 s reads %s", ace_rate_name(ace_title_rate()));
+            (void)work_run(&r, 2, 1, (uint32_t)gap * 60u - 36u);
+        }
+        CHECK(r.changes == 0u && r.late == 0u, "one still picture every %d s: %u changes, %u late reports", gap,
+              r.changes, r.late);
+    }
+    /* One that stands for good, which a title that turns to redrawing one buffer looks like. */
+    WorkRun r = work_start(10.0);
+    (void)work_run(&r, 2, 1, 600);
+    r.reports = 0;
+    work_still(&r, 120, 5.0);
+    CHECK(r.reports >= 115u, "a still picture gave %u reports in 120 presents", r.reports);
+    work_still(&r, 1800, 5.0);
+    CHECK(limit_near((double)r.limit.ns / 1e6, 16.68), "one picture for half a minute: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 1, 4), 16.68), "the game goes on, not yet judged: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 1, 126), 33.37), "and the game goes on: %.2f ms", (double)r.limit.ns / 1e6);
 }
 
 static void cell_detector(void) {
@@ -2406,6 +2818,36 @@ static void cell_readout_gpu_feed(void) {
     CHECK(c.gpu_wait_ns == 0, "with Enhanced off the wait is not counted: %llu", (unsigned long long)c.gpu_wait_ns);
 }
 
+/* A window the readout marks can be longer than a second when flips are late; the report gives the
+ * time it covered, not one second a window (#3667), to the nearest second. */
+static void cell_limited_seconds_cover_long_windows(void) {
+    static const struct { uint64_t window_ns, gpu_wait_ns; long long gpu, pc; const char *what; } want[] = {
+        { 3000000000ull, 3000000000ull, 3, 3, "one GPU LIMITED window of three seconds" },
+        { 3000000000ull, 0ull, 3, 6, "then one PC LIMITED window of three seconds" },
+        { 1400000000ull, 0ull, 3, 7, "then one of 1.4 seconds (7.4 in all)" },
+        { 1200000000ull, 1200000000ull, 4, 9, "then a GPU LIMITED one of 1.2 seconds (4.2 and 8.6)" },
+    };
+    char json[ACE_REPORT_MAX];
+    (void)ace_init_spec(k_good, NULL);
+    uint64_t ns = 1000000000ull;
+    uint32_t vc = 1u;
+    ace_note_display_vblank(1, 1);
+    ace_note_target_draw(0x0u);
+    (void)ace_flip(0x0u, 0x22000u, vc, ns);
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        for (int v = 0; v < 30; v++) ace_note_display_vblank(1, 1);   /* half a second of the display clock */
+        if (want[i].gpu_wait_ns) ace_note_gpu_wait(want[i].gpu_wait_ns);
+        ace_note_target_draw(0x0u);
+        ns += want[i].window_ns;
+        vc += 30u;
+        (void)ace_flip(0x0u, 0x22000u, vc, ns);
+        CHECK(ace_report_json(json, sizeof(json)) > 0 && report_count(json, "gpu_limited_seconds") == want[i].gpu &&
+                  report_count(json, "pc_limited_seconds") == want[i].pc,
+              "limited-seconds: %s: want %lld and %lld:\n%s", want[i].what, want[i].gpu, want[i].pc, json);
+    }
+    (void)ace_init_spec("off", NULL);
+}
+
 /* ---- the per-run report --------------------------------------------------------------------- */
 
 /* Fast forward (ENHANCEMENT_CONTRACT.md section 10.15) hides the readout
@@ -2557,6 +2999,7 @@ static void cell_fast_forward_owed(void) {
     CHECK(ace_rate_stable() == ACE_RATE_K2 && st0.busy == 1u && ace_smooth_vblank(vc),
           "a frame is held and due when fast forward starts, after one busy VBLANK (busy %llu)",
           (unsigned long long)st0.busy);
+    CHECK(ace_smooth_holds_newest(), "the held frame is the newest one flipped");
     ace_note_fast_forward(1);
     for (uint32_t end = vc + 900; vc < end; vc++) {
         ns += 16683333u / 3u;
@@ -2569,6 +3012,7 @@ static void cell_fast_forward_owed(void) {
         }
         ace_note_target_draw(0x0u);
         (void)ace_flip(0x0u, 0x22000u, vc, ns);
+        CHECK(!ace_smooth_holds_newest(), "a newer frame no present took yet is not the held one (vblank %u)", vc);
         AceShow show = ace_smooth_take();
         if (show == ACE_SHOW_OWED) {
             owed++;
@@ -2602,6 +3046,106 @@ static void cell_fast_forward_owed(void) {
 
 /* A part's exit stamp (ace_set_exit_report): ace_finish runs it, so it prints on the
    SR_EXIT_AT_VBLANK path that skips the renderer's shutdown. */
+/* ---- movie captions (contract section 10.28): the file and the pictures a cue covers ---------- */
+#define CAP_BR "\\" "n"   /* a cue's own line break: a backslash and an n */
+#define CAP_A "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+#define CAP_B "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+static void cell_captions(void) {
+    static const char good[] =
+        "nakagawa-captions 1\r\n# a comment\n\nmovie " CAP_A "\n"
+        "2 4 One line\n5 5 Two\\nlines \\\\ \xc3\xa9\n9 12 Last\n"
+        "movie " CAP_B "\n0 0 First picture";
+    static const struct { const char *body, *why; } bad[] = {
+        {"", "line 1: the first line must be: nakagawa-captions 1"},
+        {"nakagawa-captions 2\n", "line 1: the first line must be: nakagawa-captions 1"},
+        {"nakagawa-captions 1\n", "line 1: the file names no movie"},
+        {"nakagawa-captions 1\n1 2 Words\n", "line 2: a cue before the first movie line"},
+        {"nakagawa-captions 1\nmovie 0011\n", "line 2: a movie is named by 64 lowercase hex digits"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n", "line 2: the last movie has no cues"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\nmovie " CAP_B "\n", "line 3: the movie before it has no cues"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 a\nmovie " CAP_A "\n", "line 4: the movie is named twice"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 a\n", "line 3: a cue is <first picture> <last picture> <words>"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n-1 2 a\n", "line 3: a cue is <first picture> <last picture> <words>"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 99999999999 a\n",
+         "line 3: a cue is <first picture> <last picture> <words>"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n3 2 a\n", "line 3: the last picture comes before the first"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 4 a\n4 5 b\n", "line 4: a cue starts before the one above it ends"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2  \n", "line 3: an empty line in the words"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 \n", "line 3: a cue without words"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 a" CAP_BR CAP_BR "b\n", "line 3: an empty line in the words"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 a" CAP_BR "b" CAP_BR "c" CAP_BR "d\n", "line 3: more than 3 lines of words"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 a" "\\" "t\n", "line 3: a \\ is followed by n or \\ only"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 a\tb\n", "line 3: a control character in the words"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 \xc0\xaf\n", "line 3: the words are not UTF-8"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 \xed\xa0\x80\n", "line 3: the words are not UTF-8"},
+        {"nakagawa-captions 1\nmovie " CAP_A "\n1 2 \xe3\x81\n", "line 3: the words are not UTF-8"},
+    };
+    char why[128], longest[512];
+    uint8_t a[32], b[32], other[32];
+    uint32_t picture = 99u;
+    for (int i = 0; i < 32; i++) {
+        a[i] = (uint8_t)((i % 16) * 0x11);
+        b[i] = (uint8_t)(0xff - a[i]);
+        other[i] = 7u;
+    }
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(ace_captions_load(bad[i].body, strlen(bad[i].body), why, sizeof(why)) == 0 &&
+                  strcmp(why, bad[i].why) == 0 && !ace_captions_on(),
+              "caption file %u: \"%s\", want \"%s\"", (unsigned)i, why, bad[i].why);
+    for (int extra = 0; extra < 2; extra++) {
+        int n = snprintf(longest, sizeof(longest), "nakagawa-captions 1\nmovie " CAP_A "\n1 2 ");
+        memset(longest + n, 'x', ACE_CAPTION_WORDS_MAX + (size_t)extra);
+        CHECK(ace_captions_load(longest, (size_t)n + ACE_CAPTION_WORDS_MAX + (size_t)extra, why, sizeof(why)) ==
+                  !extra, "words of %u bytes: \"%s\"", ACE_CAPTION_WORDS_MAX + (unsigned)extra, why);
+    }
+    CHECK(ace_captions_load(good, sizeof(good) - 1u, why, sizeof(why)) == 1 && ace_captions_on(),
+          "a good caption file loads (%s)", why);
+
+    /* Pictures 0 to 13 of the first movie: each cue shows for its own pictures and starts once. */
+    static const char *const want[14] = {NULL, NULL, "One line", "One line", "One line", "Two\nlines \\ \xc3\xa9",
+                                         NULL, NULL, NULL, "Last", "Last", "Last", "Last", NULL};
+    static const uint32_t starts[14] = {0, 0, 1, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0};
+    uint64_t now = 1000u;
+    for (int run = 0; run < 2; run++) {
+        ace_captions_movie(0x100u, a);
+        for (uint32_t i = 0; i < 14u; i++) {
+            const uint32_t started = ace_captions_picture(0x100u, &picture);
+            const char *words = ace_captions_words(now += 33000000u);
+            CHECK(started == starts[i] && picture == i, "picture %u starts cue %u, want %u", (unsigned)picture,
+                  (unsigned)started, (unsigned)starts[i]);
+            CHECK(want[i] ? words && strcmp(words, want[i]) == 0 : !words, "picture %u shows \"%s\"", (unsigned)i,
+                  words ? words : "nothing");
+            if (i == 3u) {
+                /* The game stops the movie here for a while: the words go, and come back with it. */
+                CHECK(ace_captions_words(now + ACE_CAPTION_STALE_NS) &&
+                          !ace_captions_words(now + ACE_CAPTION_STALE_NS + 1u), "a stopped movie loses its caption");
+            }
+        }
+    }
+    /* Its decoder starts over: the pictures are counted from 0 again. */
+    ace_captions_rewind(0x100u);
+    CHECK(ace_captions_picture(0x100u, &picture) == 0u && picture == 0u, "a rewound movie counts from 0");
+    /* Another decoder, another movie; a movie the file does not name; a decoder that is gone. */
+    ace_captions_movie(0x200u, b);
+    CHECK(ace_captions_picture(0x200u, NULL) == 4u && ace_captions_words(now), "the second movie has its own cues");
+    ace_captions_forget(0x200u);
+    CHECK(!ace_captions_words(now) && ace_captions_picture(0x200u, NULL) == 0u, "a closed decoder shows nothing");
+    ace_captions_movie(0x100u, other);
+    CHECK(ace_captions_picture(0x100u, NULL) == 0u && !ace_captions_words(now), "an unnamed movie shows nothing");
+    CHECK(ace_captions_load(NULL, 0u, NULL, 0u) == 0 && !ace_captions_on(), "no file, no captions");
+
+    /* The run's side: read only with captions=on, and a missing file turns the part off by name. */
+    CHECK(ace_init_spec("off", NULL) == 0, "off");
+    ace_captions_init("no-such-caption-file.txt");
+    CHECK(!ace_captions_on(), "an authentic run reads no caption file");
+    CHECK(ace_init_spec("v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off;"
+                        "captions=on", NULL) == 1 && ace_effective()->captions == 1, "captions=on is taken");
+    ace_captions_init("no-such-caption-file.txt");
+    CHECK(!ace_captions_on() && ace_effective()->captions == 0 && ace_requested()->captions == 1,
+          "a caption file that cannot be read turns the part off for the run");
+    (void)ace_init_spec("off", NULL);
+}
+
 static int s_exit_reports;
 static void count_exit_report(void) { s_exit_reports++; }
 
@@ -2676,6 +3220,21 @@ static void cell_report(const char *dir) {
           strstr(json, "\"frames\": {\"mask\": 41, \"overflow\": 2, \"depth\": 30, \"depth_unwritten\": 9, "
                        "\"depth_none\": 4, \"unshown\": 5}}"),
           "the report lacks smooth motion's input counts:\n%s", json);
+    /* The exit line alone carries every one of those counts (#3667), told apart by distinct values. */
+    static char out[8192], line[1024];
+    st.pairs = 101; st.pairs_mask = 102; st.pairs_depth = 103; st.depth_refused = 104;
+    st.boxes_kept = 105; st.boxes_merged = 106; st.boxes_large = 107; st.boxes_target = 108;
+    st.boxes_outside = 109; st.boxes_full = 110;
+    st.frames_mask = 111; st.frames_overflow = 112; st.frames_depth = 113; st.frames_depth_unwritten = 114;
+    st.frames_depth_none = 115; st.published_unshown = 116;
+    ace_smooth_aux_report(&st);
+    CHECK(capture_stderr(ace_finish, out, sizeof(out)) > 0 &&
+              find_line(out, "ACE_MODE: smooth inputs (", line, sizeof(line)), "no smooth inputs line:\n%s", out);
+    CHECK(strcmp(line, "ACE_MODE: smooth inputs (pairs 101: HUD mask 102, depth 103; depth copies refused 104; "
+                       "HUD boxes kept 105, merged 106, dropped 434: 107 large, 108 sampling a target, 109 off "
+                       "screen, 110 past the limit; frames with a mask 111, past the mask limit 112, with depth "
+                       "113, with unwritten depth 114, with no depth buffer 115; inputs not shown 116)") == 0,
+          "the exit line lacks one of smooth motion's counts: %s", line);
     /* A run without smooth motion reports none, whatever the renderer said. */
     (void)ace_init_spec(k_good, NULL);
     ace_smooth_aux_report(&st);
@@ -2693,7 +3252,9 @@ static void cell_feature_keys(void) {
         { ACE_FEATURE_TWIN, "twin" }, { ACE_FEATURE_SSAA, "ssaa" }, { ACE_FEATURE_PEAK, "peak" },
         { ACE_FEATURE_GLYPHS, "glyphs" }, { ACE_FEATURE_MIPS, "mips" }, { ACE_FEATURE_TEXPACK, "texpack" },
         { ACE_FEATURE_PAD, "pad" }, { ACE_FEATURE_SHADOW, "shadow" }, { ACE_FEATURE_TEXSCALE, "texscale" },
-        { ACE_FEATURE_SMART2D, "smart2d" },
+        { ACE_FEATURE_SMART2D, "smart2d" }, { ACE_FEATURE_LINES, "lines" },
+        { ACE_FEATURE_FILES, "files" },
+        { ACE_FEATURE_CAPTIONS, "captions" },
     };
     CHECK(sizeof(want) / sizeof(want[0]) == ACE_FEATURE_COUNT, "feature-keys: the test lacks a part");
     static char json[ACE_REPORT_MAX];
@@ -2742,6 +3303,31 @@ static size_t report_run_read(const char *path, char *back, size_t cap) {
     return got;
 }
 
+#if defined(_WIN32)
+/* SR_ACE_REPORT with an unpaired surrogate is no path. An Enhanced run, which would write there, says
+ * so; an Authentic one and a refused line write no report and say nothing about it (#3667). */
+static void init_from_env(void) { (void)ace_init_from_env(); }
+
+static void cell_authentic_ignores_invalid_report_path(void) {
+    static const wchar_t bad[] = { L'x', 0xD800, L'y', 0 };
+    static const struct { const wchar_t *spec; int said; } runs[] = {
+        { L"v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off", 1 },
+        { L"off", 0 }, { L"", 0 }, { L"v1;nonsense=1", 0 },
+    };
+    static char out[8192];
+    for (size_t i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+        CHECK(_wputenv_s(L"SR_ACE", runs[i].spec) == 0 && SetEnvironmentVariableW(L"SR_ACE_REPORT", bad),
+              "invalid-report: the environment could not be set");
+        CHECK(capture_stderr(init_from_env, out, sizeof(out)) >= 0 &&
+                  (strstr(out, "SR_ACE_REPORT is not valid UTF-16") != NULL) == runs[i].said,
+              "invalid-report: run %u:\n%s", (unsigned)i, out);
+    }
+    (void)SetEnvironmentVariableW(L"SR_ACE_REPORT", NULL);
+    (void)_wputenv_s(L"SR_ACE", L"");
+    (void)ace_init_spec("off", NULL);
+}
+#endif
+
 /* The report's path: a user-data root under a profile whose name is outside the
  * ANSI code page is written whole, given directly or through SR_ACE_REPORT; a path longer than
  * the run keeps is refused, never cut short into another file's name. */
@@ -2770,6 +3356,7 @@ static void cell_report_paths(const char *dir) {
         remove_utf8(path);
         (void)_wputenv(L"SR_ACE_REPORT=");
         (void)_wputenv(L"SR_ACE=");
+        cell_authentic_ignores_invalid_report_path();
     } else {
         CHECK(0, "report-utf8: the environment could not be set");
     }
@@ -2867,7 +3454,8 @@ static void cell_report_worst(void) {
               strstr(json, "\"samples_remapped\"") && strstr(json, "\"load_paced\"") &&
               strstr(json, "\"frames_limited\"") && strstr(json, "\"texpack\": ") &&
               strstr(json, "\"shadow\": ") && strstr(json, "\"shadow_declared\": ") &&
-              strstr(json, "\"texscale\": ") && strstr(json, "\"smart2d\": "),
+              strstr(json, "\"texscale\": ") && strstr(json, "\"smart2d\": ") &&
+              strstr(json, "\"lines\": "),
           "a report with every block:\n%s", json);
     uint32_t listed = 0;
     for (const char *at = json; (at = strstr(at, "\"pause_s\": ")) != NULL; at++) listed++;
@@ -4058,18 +4646,24 @@ int main(int argc, char **argv) {
     cell_match();
     cell_step_run();
     cell_switch();
+    cell_primary_stamp_names_optional_keys();
     cell_detector();
     cell_display_rate();
+    cell_work_limit();
+    cell_work_limit_slow_game();
+    cell_work_limit_still();
     cell_feed();
     cell_readout();
     cell_readout_clock_boundaries();
     cell_readout_gpu_limited();
     cell_readout_gpu_feed();
+    cell_limited_seconds_cover_long_windows();
     cell_readout_smooth();
     cell_motion();
     cell_fast_forward();
     cell_fast_forward_smooth();
     cell_fast_forward_owed();
+    cell_captions();
     cell_report(argc > 1 ? argv[1] : NULL);
     cell_report_paths(argc > 1 ? argv[1] : NULL);
     cell_feature_keys();
