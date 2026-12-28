@@ -58101,23 +58101,16 @@ static int run_player_state_test(int argc, char **argv) {
             assert(rep->launch_session.output_relay != NULL);
             rep->launch_time_ms = 52000;
             assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
-            assert(nk_launch_test_feed_output(hold_event_path, flood, sizeof(flood)));
-            assert(append_runtime_event(hold_event_path,
-                                        "BOOT_EVENT phase=window_ready backend=vulkan t_ns=1\n"));
-            for (int i = 1; i <= 70; ++i) {
-                char probe[48];
-                snprintf(probe, sizeof(probe), "BOOT_EVENT phase=probe n=%d\n", i);
-                assert(append_runtime_event(hold_event_path, probe));
-            }
-            for (size_t sent = 0; sent <= NK_LAUNCH_RUN_LOG_MAX_BYTES; sent += sizeof(flood)) {
-                assert(nk_launch_test_feed_output(hold_event_path, flood, sizeof(flood)));
-            }
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_LINES", "");
+            set_environment_value("NK_REPEAT_LAUNCH_BOOT_PHASE", "");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_EVENTS", "");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_BYTES", "");
             assert(player_app_monitor_game_session(rep, 53000));
             assert(strcmp(rep->last_error.error_code, "RUNTIME_ERROR_EXIT") == 0);
             assert(strcmp(rep->last_error.log_file_path, run_log_last) == 0);
             char *kept = read_text_file(run_log_last);
             assert(strstr(kept, "phase=window_ready") == NULL &&
-                   strstr(kept, "BOOT_EVENT phase=probe n=70\n") != NULL);
+                   strstr(kept, "BOOT_EVENT phase=synthetic-later n=70\n") != NULL);
             free(kept);
             assert(player_app_format_error_report(rep, "test", report_text,
                                                   sizeof(report_text)) > 0);
