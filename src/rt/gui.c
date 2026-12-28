@@ -2824,7 +2824,7 @@ static void gui_touch_pad_init(void) {
  * the marker, and the run then refuses its cheats by name. */
 static void gui_cheats_marker_init(void) {
     char error[256] = "";
-    if (!sr_cheats_marker() || s_ui_ready) return;
+    if (s_ui_ready || (!sr_cheats_marker() && !sr_cheats_count())) return;
     if (!gui_ui_create(error, sizeof(error))) sr_cheats_marker_unavailable(error);
 }
 
@@ -4697,6 +4697,11 @@ static void gui_pause_act(NkOverlayAction action) {
             s_pause_base_dirty = 1;
         s_pause_dirty = 1;
         break;
+    case NK_OVERLAY_ACT_TOGGLE_CHEAT:
+        if (!s_running_menu && !sr_cheats_toggle((size_t)action.value))
+            fprintf(stderr, "CHEATS: cannot change this cheat now\n");
+        s_pause_dirty = 1;
+        break;
     case NK_OVERLAY_ACT_SET_HUD:
         sdl3vk_hud_set_enabled(action.value != 0);
         s_pause_dirty = 1;
@@ -4790,6 +4795,10 @@ static NkOverlayModel gui_pause_model(void) {
     model.can_mark = PAUSE_CAN_MARK;
     model.mark_written = s_pause_mark_written != 0;
     model.running = s_running_menu != 0;
+    if (!model.running) {
+        model.cheat_count = sr_cheats_count();
+        model.cheat_info = sr_cheats_info;
+    }
     model.saving = sr_savedata_pause_busy() != 0;
     model.controls = s_pause_controls.rows;
     model.control_count = s_pause_controls.count;

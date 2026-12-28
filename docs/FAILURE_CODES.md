@@ -274,6 +274,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `PACKAGE_BUILD_INCOMPLETE` | route | The build finished without every file the package needs. |
 | `PACKAGE_BUILD_IN_PROGRESS` | player | A package build is already running. |
 | `PACKAGE_BUILD_REFUSED` | player | The build's preflight refused to start it. |
+| `PACKAGE_CHEAT_REFUSED` | route | The build refused a code cheat. The reason names the failed check. |
 | `PACKAGE_CODE_CAPTURE_INVALID` | route | A code capture a run recorded for the title (#1933) is damaged, or its name does not match its bytes, so the build's preflight refuses it rather than build without it. The message names the file and its folder: close the game, move that named capture out of its capture folder to a separate backup location, and build again. Keep the original if you need to investigate or recover the recorded code. The player shows it on the **Build not started** card (`PACKAGE_BUILD_REFUSED`). |
 | `PACKAGE_DISK_FULL` | route, player | The disk filled up during the build, or a drive the build needs has too little room for it. The message names the drive when the build stops before it starts. |
 | `PACKAGE_INPUT_CHANGED` | route | An input changed while the package was being built. |

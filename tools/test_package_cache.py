@@ -3462,6 +3462,23 @@ class PackageCacheTests(unittest.TestCase):
         prune.assert_not_called()
         self.assertIn("CACHE_PRUNE_SKIPPED", output.getvalue())
 
+    def test_cheat_variant_is_never_authentic(self) -> None:
+        folder, _, _ = self._runtime_v3_package("patched")
+        options = {"cheat_stock_sha256": "a" * 64}
+        key = self.key(codegen_options=options)
+        cache = package_cache.cache_metadata(key, options)
+        path = folder / "package.json"
+        package = json.loads(path.read_text(encoding="utf-8"))
+        package["cache"] = cache
+        path.write_text(package_cache.canonical_json(package), encoding="utf-8")
+        (folder / "build-report.json").write_text(_aot_gap_report(cache, 0), encoding="utf-8")
+        package_cache.write_completion_manifest(folder, key, title_input_identity=self.identity)
+        valid, reason = package_cache.validate_package_cache(folder)
+        self.assertTrue(valid, reason)
+        valid, reason = package_cache.validate_package_cache(folder, require_authentic=True)
+        self.assertFalse(valid)
+        self.assertIn("authentic", reason)
+
     def test_runtime_package_v3_validates_without_generated_objects(self) -> None:
         package_dir, key, cache = self._new_package_dir("runtime-v3")
         package_path = package_dir / "package.json"

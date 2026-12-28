@@ -107240,6 +107240,31 @@ static void test_cheats_every_code_type_at_vblank(void) {
     cheats_end(path);
 }
 
+/* CWCheat writes and PSP address base as in src/core/nk_cheats.h. */
+static void test_cheats_pause(void) {
+    char path[MAX_PATH];
+    NkCheatInfo info;
+    reset_fixture();
+    expect(cheats_file_write(path, sizeof(path), "pause",
+           "_C0 Live\n_L 0x00000230 0x00000066\n_C0 Code\n_L 0x20004010 0x00000000\n"),
+           "pause cheats: file written");
+    expect(sr_exec_span_register(CHEAT_BASE + 0x4000u, CHEAT_BASE + 0x4100u), "pause cheats: code");
+    cheats_start("1", path);
+    expect(sr_cheats_count() == 2 && sr_cheats_info(1, &info) && info.refused_line == 4 &&
+           strstr(info.reason, "translated") && !sr_cheats_toggle(1), "pause cheats: code refused by line");
+    sr_cheats_set_hardcore(1);
+    expect(!sr_cheats_toggle(0), "pause cheats: hardcore blocks changes");
+    sr_cheats_set_hardcore(0);
+    expect(sr_cheats_toggle(0) && cheats_marker_is("Cheats on: 1"), "pause cheats: first on");
+    cheats_tick(1);
+    expect(MEM_R8(CHEAT_BASE + 0x230u) == 0x66u, "pause cheats: applies next frame");
+    expect(sr_cheats_toggle(0) && cheats_marker_is(NULL), "pause cheats: last off");
+    MEM_W8(CHEAT_BASE + 0x230u, 0u);
+    cheats_tick(1);
+    expect(!MEM_R8(CHEAT_BASE + 0x230u) && sr_cheats_used(), "pause cheats: stopped, evidence stays");
+    cheats_end(path);
+}
+
 static void test_cheats_refuse_code_writes_and_bad_lines_by_name(void) {
     static const char text[] =
         "_C1 Patch the game's code\n"                 /* line 1 */
@@ -108255,6 +108280,9 @@ static void test_cheats_bounds_and_late_code(void) {
     expect(cheats_log_count("CHEATS: cheat \"Over late code\" is held: line 3: its write at 0x088060FE is inside "
                             "code the recompiler translated") == 1u,
            "cheats bounds: and the hold names the cheat, the line and the address");
+    NkCheatInfo info;
+    expect(sr_cheats_info(0, &info) && info.held && info.held_line == 3 &&
+           strstr(info.reason, "translated"), "pause cheats: last frame's hold has a line and reason");
     sr_module_code_unbind(&s_cheat_late_code);
     expect(!sr_exec_span_overlaps(CHEAT_BASE + 0x6100u, 1u), "cheats bounds: unbound, its spans are not code");
     /* Static spans that overlap one another: a write is asked against all of them. */
@@ -111165,6 +111193,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ctrl_late_refresh();
     test_ctrl_tap_survives_a_stutter();
     test_cheats_are_off_unless_switched_on();
+    test_cheats_pause();
     test_cheats_every_code_type_at_vblank();
     test_cheats_refuse_code_writes_and_bad_lines_by_name();
     test_cheats_refused_for_the_whole_run();

@@ -2558,7 +2558,7 @@ def validate_package_cache(
         return False, "package cache codegen options are invalid"
     if require_authentic and any(
         field in cache["codegen_options"]
-        for field in ("enhancement_package_id", "enhancement_package_epoch", "code_hook_package_id")
+        for field in ("enhancement_package_id", "enhancement_package_epoch", "code_hook_package_id", "cheat_stock_sha256")
     ):
         return False, "the package in the authentic package folder is an enhanced build"
     compatibility = cache.get("runtime_abi_compatibility")

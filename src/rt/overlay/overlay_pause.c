@@ -20,6 +20,7 @@
 #include "nk_ui_text.h"
 #include "nk_ui_widgets.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #define MENU_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, (offset))
@@ -79,6 +80,7 @@ static float menu_full_height(NkUi *ui, const NkOverlayModel *model, float inner
                  title_lines * nk_ui_line_height(ui, &title);
     float entries = (model->developer ? 5.0f : 3.0f) + (model->can_mark ? 1.0f : 0.0f);
     const NkUiDialogSpace card = nk_ui_dialog_space(nk_overlay_card_room(model));
+    if (model->cheat_count) entries++;
     if (nonempty(model->disc_id) != NULL) head += NK_UI_SPACE_1 + nk_ui_line_height(ui, &data);
     if (foot != NULL) head += card.gap + 2.0f * nk_ui_type(NK_UI_TYPE_FOOTNOTE, 0u).line_height;
     if (ace_lines > 0) {
@@ -192,6 +194,10 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
             if (nk_ui_button(ui, NK_OVERLAY_ID_CONTROLS, NK_UI_STR(OVERLAY_MENU_CONTROLS),
                              NK_UI_BUTTON_GROW | entry_size)) {
                 nk_overlay_go(state, NK_OVERLAY_SCREEN_CONTROLS, 0u);
+            }
+            if (!model->running && model->cheat_count && nk_ui_button(ui, NK_OVERLAY_ID_CHEATS, NK_UI_STR(TITLE_CHEATS),
+                                                    NK_UI_BUTTON_GROW | entry_size)) {
+                nk_overlay_go(state, NK_OVERLAY_SCREEN_CHEATS, 0u);
             }
             if (model->can_mark && nk_ui_button(ui, NK_OVERLAY_ID_MARK, NK_UI_STR(OVERLAY_MENU_MARK),
                                                 NK_UI_BUTTON_GROW | entry_size)) {
@@ -352,5 +358,57 @@ NkOverlayAction nk_overlay_page_controls(NkUi *ui, NkOverlayState *state,
         nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_ID_CONTROLS);
     }
     nk_overlay_page_end_read(ui);
+    return result;
+}
+
+/* One entry at a time leaves room for the whole refusal on a small screen. */
+NkOverlayAction nk_overlay_page_cheats(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model) {
+    const NkUiPromptItem prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(OVERLAY_PROMPT_MOVE)},
+        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(OVERLAY_PROMPT_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(OVERLAY_PROMPT_BACK)}
+    };
+    NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+    size_t i = state->cheat_index;
+    NkCheatInfo row;
+    char text[384];
+    float width;
+    if (model->running || i >= model->cheat_count || !model->cheat_info(i, &row)) {
+        nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, 0u);
+        return nk_overlay_page_menu(ui, state, model);
+    }
+    width = nk_overlay_page_begin(ui, model, 640.0f);
+    if (width <= 0) return result;
+    body.wrap = true;
+    snprintf(text, sizeof(text), NK_UI_STR(REMOVE_CHEATS_PAGE_FORMAT),
+             (unsigned long)i + 1, (unsigned long)i + 1, (unsigned long)model->cheat_count);
+    nk_ui_eyebrow(ui, MENU_ID(0x001201u), text);
+    nk_ui_text(ui, MENU_ID(0x001202u), nk_ui_text_break(ui, row.name, &body, width), &body);
+    if (row.refused_line || row.held) {
+        body.rgba = theme->warning;
+        snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_CHEATS_ROW_REASON_FORMAT),
+                 (unsigned long)(row.refused_line ? row.refused_line : row.held_line), row.reason);
+        nk_ui_text(ui, MENU_ID(0x001203u), nk_ui_text_break(ui, text, &body, width), &body);
+    }
+    unsigned flags = NK_UI_BUTTON_GROW | NK_UI_BUTTON_SMALL;
+    if (row.refused_line && !row.over_frame_limit) {
+        nk_ui_text_role(ui, MENU_ID(0x001204u), NK_UI_STR(ADAPTER_CHEATS_ROW_CANNOT_RUN),
+                        NK_UI_TYPE_DATA, theme->warning);
+    } else if (nk_ui_button(ui, MENU_ID(0x001205u), row.state == NK_CHEAT_OFF ?
+                            NK_UI_STR(REMOVE_CHEATS_TURN_ON) : NK_UI_STR(REMOVE_CHEATS_TURN_OFF), flags)) {
+        result = nk_overlay_action(NK_OVERLAY_ACT_TOGGLE_CHEAT, (int)i);
+    }
+    if (i + 1 < model->cheat_count &&
+        nk_ui_button(ui, MENU_ID(0x001206u), NK_UI_STR(REMOVE_CHEATS_NEXT), flags))
+        state->cheat_index++;
+    if (i && nk_ui_button(ui, MENU_ID(0x001207u), NK_UI_STR(REMOVE_CHEATS_PREVIOUS), flags))
+        state->cheat_index--;
+    if (state->cheat_index != i) state->turned = true;
+    if (nk_ui_button(ui, MENU_ID(0x001208u), NK_UI_STR(OVERLAY_BUTTON_BACK), flags) ||
+        nk_ui_take_event(ui, NK_UI_EV_BACK, NULL))
+        nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_ID_CHEATS);
+    nk_overlay_page_end(ui, "", prompts, sizeof(prompts) / sizeof(prompts[0]));
     return result;
 }

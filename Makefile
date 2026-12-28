@@ -42,7 +42,7 @@ endif
 # ---------------------------------------------------------------------------
 # GENERIC TITLE CONTRACT (title-neutral, host-portable):
 #   GAME_NAME, GAME_ELF, GAME_BASE, GAME_ENTRY, GAME_EXTRA_ELFS, GAME_PSP_HEADER,
-#   TITLE_EXTRA_SPANS (extra executable span, at most one), BUILD_DIR,
+#   TITLE_EXTRA_SPANS (colon-separated lo,hi pairs), BUILD_DIR,
 #   FUNCS_PER_CHUNK, CODEGEN_PROFILE_ARG, etc., are all derived from a validated
 #   title manifest via tools/title_codegen_plan.py or TITLE_MANIFEST. Default
 #   values below are for a generic rebased ELF; Make does not infer title data.

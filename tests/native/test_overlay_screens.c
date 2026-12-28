@@ -190,6 +190,12 @@ static bool frame_has_text(NkUi *ui, NkOverlayState *state, const NkOverlayModel
     return strstr(dump, needle) != NULL;
 }
 
+static bool cheat_row(size_t index, NkCheatInfo *row) {
+    *row = (NkCheatInfo){.name = index ? "Code" : "Coins", .refused_line = index ? 7 : 0,
+                        .reason = index ? "writes into translated code" : ""};
+    return true;
+}
+
 static void test_menu(void) {
     NkUi *ui = overlay_ui(1280, 800, 1.0f);
     NkOverlayModel model = base_model(1280.0f, 800.0f);
@@ -217,6 +223,19 @@ static void test_menu(void) {
     CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_QUIT, "QUIT TO LIBRARY is the last menu entry");
     model.title_name = NULL;
     CHECK(frame_has_text(ui, &state, &model, "\"Paused\""), "an unnamed game's menu says Paused");
+    model.cheat_count = 2;
+    model.cheat_info = cheat_row;
+    CHECK(frame_has(ui, &state, &model, NK_OVERLAY_ID_CHEATS), "a loaded file adds Cheats");
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_ID_CHEATS);
+    (void)settle(ui, &state, &model);
+    (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    (void)settle(ui, &state, &model);
+    CHECK(frame_has_text(ui, &state, &model, "Coins"), "pause lists the first cheat");
+    action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    CHECK(action.kind == NK_OVERLAY_ACT_TOGGLE_CHEAT && action.value == 0, "live change");
+    (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_DOWN);
+    (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    CHECK(frame_has_text(ui, &state, &model, "Line 7 of the file writes"), "code refusal details");
     nk_overlay_close(&state);
     CHECK(!state.open, "closing clears the overlay");
     nk_ui_destroy(ui);
@@ -1387,6 +1406,8 @@ static void test_fits_every_window(void) {
             state.screen = (NkOverlayScreen)screen;
             model.saving = screen == NK_OVERLAY_SCREEN_QUIT && s == 0u;
             model.running = running != 0;
+            model.cheat_count = screen == NK_OVERLAY_SCREEN_CHEATS ? 2 : 0;
+            model.cheat_info = cheat_row;
             nk_ui_begin(ui, 0.0);
             (void)nk_overlay_frame(ui, &state, &model);
             list = nk_ui_end(ui);
@@ -2597,7 +2618,7 @@ static void compare_golden(const char *path, const char *actual, size_t actual_s
    of a run with every part on (overlay-menu-every-part-<w>x<h>.bmp). */
 static int capture_overlay(const char *directory) {
     static const char *const names[NK_OVERLAY_SCREEN_COUNT] = {
-        "menu", "settings", "controls", "quit", "pad-lost", "vram", "profile", "mark"
+        "menu", "settings", "controls", "quit", "pad-lost", "vram", "profile", "mark", "cheats"
     };
     static const struct { int w; int h; float scale; } sizes[] = {
         {960, 600, 1.0f}, {1280, 800, 1.0f}, {1920, 1200, 1.5f}, {960, 544, 1.0f}, {960, 544, 1.5f},
@@ -2676,6 +2697,8 @@ static int capture_overlay(const char *directory) {
                                    separator, every ? "menu-every-part" : names[screen],
                                    sizes[s].w, sizes[s].h, (int)(sizes[s].scale * 100.0f + 0.5f));
             model.developer = !every;
+            model.cheat_count = screen == NK_OVERLAY_SCREEN_CHEATS ? 2 : 0;
+            model.cheat_info = cheat_row;
             /* The settings page with every row an Enhanced run has. */
             model.fullscreen = 1;
             model.pacing = 1 + NK_OVERLAY_PACING_PSP;

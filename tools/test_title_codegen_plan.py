@@ -1971,14 +1971,65 @@ class TitleCodegenPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must not contain '@'"):
             self.plan(manifest, module_dir=Path("private@modules"))
 
-    def test_current_analyzer_limit_fails_closed(self) -> None:
+    def test_cheat_patch_before_analysis(self) -> None:
+        # Synthetic MIPS words. CWCheat base and types 2 and C from src/core/nk_cheats.h and .c.
+        import hashlib
+        from import_fixtures import _elf
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            elf, patch = root / "stock.elf", root / "patch.ini"
+            base = 0x08804000
+            segment = struct.pack("<3I", 0x03E00008, 0, 0) * 3 + bytes(52)
+            elf.write_bytes(_elf(segment, base + 36, base_vaddr=base, extra_sections=[(b".text", base, 8)]))
+            stock = elf.read_bytes()
+            header = f"# sha256 {hashlib.sha256(stock).hexdigest()}\n_C1 Test\n"
+            codes = "_L 0xC0004000 0x03E00008\n_L 0x20004004 0x24020007\n"
+            codes += "_L 0x20004000 0x0A201003\n_L 0x2000400C 0x0A201006\n"  # Jump through both caves.
+            codes += "_L 0x20004010 0x24020008\n_L 0x2000401C 0x24020009\n"
+            patch.write_text(header + codes)
+            self.synthetic["executable"].update(base=base, entry=base, extra_executable_spans=[
+                {"start": base + i, "end": base + i + 8} for i in (12, 24)])
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(json.dumps(self.synthetic))
+            out = root / "variant"
+            title_codegen_plan.build_package(
+                self.synthetic, manifest_path=manifest_path, game_elf=elf, aot_stage=True,
+                output_dir=out, cheat_patch=patch, python_command=sys.executable,
+            )
+            generated = (out / "synthetic_recomp.c").read_text()
+            self.assertIn("sr_cheats_register_patch();", generated)
+            self.assertIn("sr_exec_span_register(0x0880400cu, 0x08804014u)", generated)
+            self.assertIn("sr_exec_span_register(0x08804018u, 0x08804020u)", generated)
+            image = (out / "synthetic_image.bin").read_bytes()
+            self.assertEqual([struct.unpack_from("<I", image, i)[0] for i in (4, 16, 28)],
+                             [0x24020007, 0x24020008, 0x24020009])
+            self.assertEqual(elf.read_bytes(), stock)
+            for bad, why in (("# sha256 " + "0" * 64 + "\n" + codes, "digest"),
+                             (header + codes.replace("03E00008", "00000000"), "line 3.*stock"),
+                             (header + codes + "_L 0xD0000000 0x10000001", "line 9.*unsupported"),
+                             (header + codes.replace("20004004", "20004008"), "line 4.*code")):
+                patch.write_text(bad)
+                with self.assertRaisesRegex(title_codegen_plan.PackageRouteError, why):
+                    title_codegen_plan.build_package(
+                        self.synthetic, manifest_path=manifest_path, game_elf=elf,
+                        output_dir=root / "bad", cheat_patch=patch,
+                    )
+                self.assertEqual(elf.read_bytes(), stock)
+
+    def test_extra_spans(self) -> None:
         manifest = copy.deepcopy(self.synthetic)
         manifest["executable"] = dict(manifest["executable"])
         manifest["executable"]["extra_executable_spans"] = [
             {"start": 1, "end": 2}, {"start": 3, "end": 4}
         ]
-        with self.assertRaisesRegex(ValueError, "at most one"):
-            self.plan(manifest)
+        import analyze
+
+        rendered = self.plan(manifest)["environment"]["TITLE_EXTRA_SPANS"]
+        self.assertEqual(analyze.resolve_extra_spans(rendered, {}), [(1, 2), (3, 4)])
+        for invalid in (rendered + ":", "1,4:3,5", "3,5:1,4"):
+            with self.assertRaises(RuntimeError):
+                analyze.parse_extra_spans(invalid)
         manifest["executable"]["extra_executable_spans"] = [{"start": 1, "end": 2}]
         manifest["executable"]["base"] = 0x08804000
         manifest["codegen_profile"] = "none"

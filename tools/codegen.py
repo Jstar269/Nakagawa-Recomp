@@ -76,6 +76,7 @@ class CodegenOptions:
     # byte-for-byte HLE behavior. MFC0/MTC0/ERET have no prior HLE behavior
     # (they were untranslatable) and emit helper calls in both modes.
     lle_cpu: bool = False
+    cheat_variant: bool = dataclass_field(default=False, kw_only=True)
 
     # The validated disc identity from the normal native package builder. An absent
     # option preserves existing codegen callers' original output.
@@ -7857,6 +7858,7 @@ def _command_line_parser():
     value("--enhancement-data-root", "the title's extracted files, for package data_files")
     value("--region-split-threshold", "split regions at this many conditional edges, or off")
     flag("--static-verify", "emit the static-verify prediction table")
+    flag("--cheat-variant", "mark a package built with a CWCheat code patch")
     flag("--lle-cpu", "LLE CPU mode: SYSCALL/BREAK raise guest exceptions")
     flag("--lle-import-seam", "route import stubs through sr_import_call")
     flag("--stale-detect", "TD-27 stale-code detection")
@@ -8115,6 +8117,7 @@ def _apply_options(cli, checked, options):
         options.timing_run_identity = disc_id, disc_version
     if cli.static_verify:
         options.static_verify = True
+    options.cheat_variant = cli.cheat_variant
     if cli.lle_cpu:
         # LLE CPU mode (PR 2): SYSCALL/BREAK raise guest exceptions.
         # Default (absent) preserves the HLE sr_raw_syscall/sr_break path.
@@ -8719,6 +8722,9 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
             f"    sr_guest_symbols_register(sr_guest_symbol_table, {len(symbol_table)}u);")
     if options.lle_cpu:
         main_out.append("    sr_cpu_lle_set_enabled(1);")
+    if options.cheat_variant:
+        main_out.append("    extern void sr_cheats_register_patch(void);")
+        main_out.append("    sr_cheats_register_patch();")
     main_out.append("    sr_exec_span_reset();")
     for module in module_translations:
         main_out.append(f"    sr_module_code_register(&sr_m{module.index}_code);")

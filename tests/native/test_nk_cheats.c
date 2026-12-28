@@ -685,6 +685,8 @@ static void test_code_writes(void) {
         CHECK(g_report_count == 1 && strstr(g_reports[0], "is held: line 3") &&
                   strstr(g_reports[0], "0x08804000 is inside code the recompiler translated"),
               "and the hold is reported with its line and address");
+        CHECK(nk_cheats_info(set, 0u, &info) && info.held && strstr(info.reason, "translated"),
+              "the pause panel gets the hold reason too");
         nk_cheats_free(set);
     }
     CHECK(g_bad_access == 0, "no code-write test wrote into the code or outside what was checked");
@@ -964,6 +966,13 @@ static void test_frame_budget_of_the_file(void) {
           "a cheat that is off uses none of it");
     CHECK(nk_cheats_info(set, 7u, &info) && info.state == NK_CHEAT_REFUSED && !info.over_frame_limit,
           "a refusal for a line of the cheat's own is not counted as the limit");
+    CHECK(nk_cheats_toggle(set, 0) && nk_cheats_info(set, 4, &info) && info.state == NK_CHEAT_ON &&
+          nk_cheats_info(set, 5, &info) && info.over_frame_limit, "pause keeps the same frame budget");
+    nk_cheats_free(set);
+    set = load_as("_C0 Live\n_L 0x20000120 0x12345678\n", &k_config, &k_host);
+    CHECK(nk_cheats_toggle(set, 0) && nk_cheats_apply(set, &k_host) == 1 &&
+          r32(0x120u) == 0x12345678u, "CWCheat type 2 (nk_cheats.h) can start after load");
+    CHECK(nk_cheats_toggle(set, 0) && !nk_cheats_apply(set, &k_host), "pause stops writes");
     nk_cheats_free(set);
     /* One cheat cannot have more writes than a frame has. */
     refused_at("_L 0x80005000 0x40010001\n_L 0x00000000 0x00000000\n", 2u, "more than 16384 writes");
