@@ -321,6 +321,14 @@ typedef enum {
     MODULE_STATE_UNLOADED
 } LoadedModuleState;
 
+/* What the module manager registers when it starts a module: no named library, weak ones only,
+ * or one that is not weak (prx_loader.h, SR_PRX_LIB_*). */
+typedef enum {
+    MODULE_LIBRARY_NONE = 0,
+    MODULE_LIBRARY_WEAK,
+    MODULE_LIBRARY_STRONG
+} ModuleLibraryKind;
+
 typedef struct {
     uint32_t uid;
     char path[256];
@@ -340,6 +348,10 @@ typedef struct {
     int host_served;
     uint32_t gp;
     const SrModuleCode *code;
+    /* `library_passed_over`: the last start left the weak library to the instance of this module
+     * that had registered it (module_library_holder). */
+    ModuleLibraryKind library;
+    int library_passed_over;
     /* The kernel's record of a guest-placed module, filled from its ELF and the loader's
      * relocated image when it was placed (sceKernelQueryModuleInfo). has_info is 0 for a
      * module placed any other way, which then has no such record. */
@@ -1324,6 +1336,8 @@ extern unsigned s_var_export_count;
 extern SrVarLink s_var_links[SR_VAR_LINK_MAX];
 extern unsigned s_var_link_count;
 void var_import_patch(const SrVarImport *imp, uint32_t base, uint32_t delta);
+const SrVarExport *var_export_find(const char *lib, uint32_t nid);
+void var_link_one(SrVarLink *link, const SrVarExport *e);
 void var_owner_remove(uint32_t owner);
 void unload_prx_image(uint32_t base);
 int prx_image_bounds(uint32_t base, uint32_t *start_out, uint32_t *end_out);

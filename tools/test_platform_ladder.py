@@ -61,7 +61,7 @@ EXPECTED_PRX_SHA256 = {
     "ladder-title2": "db7b7b26b7b0283f13fc8fd1db540a94011fdc17ccf868cab83678a5249304da",
     "ladder-title2-negative": "a35dffbda426acf3e2faa0a366be98bb181cca57c94521d9512ebec73054b219",
     "ladder-overlay": "2c0fbea70eb5cab838ad952819269e586a29ef554620e7534fe04d50b3dbead1",
-    "ladder-twins": "3557fbbdf2bf992f9a75abc0c5b278202103b2151d0e2aabb6ffa38af24a8fd2",
+    "ladder-twins": "018465bbd3af7d4fed4853b5131ed609dd07dff5460001044d915b00a18e5a64",
 }
 
 # The three runtime-placed overlay modules ladder-overlay loads (#704). The third has a stub section named for
@@ -73,7 +73,7 @@ EXPECTED_OVERLAY_SHA256 = {
 }
 
 # The module ladder-twins loads twice (#3974), and once more from memory (#2640).
-EXPECTED_TWIN_SHA256 = "339444630d1883152551ee49efdd119c8d3f17bd09079238f067df5ee9ca6773"
+EXPECTED_TWIN_SHA256 = "38e4aece9f12d278218d7c260b45a8614d53b39535305e32a6baee42a8b2474d"
 
 # Cross-platform differential: prxload output for ladder-zero is byte-identical
 # between Windows (mingw32 host) and Linux (gcc-13/WSL2) toolchains.
@@ -1092,9 +1092,9 @@ class LadderTwinsTests(unittest.TestCase):
         self.assertEqual([value for _, value in expectations], [
             0x00000001, 0x0000A000,                      # another UID, an image above the first
             0x00000008, 0x00000008,                      # each worker counted in its own image
-            0x11110010, 0x22220020, 0x22220030,          # both by address; the import: the later one
-            0x11110000, 0x22220040, 0x22220050,          # the first one gone, the second still there
-            0x00000000, 0x33330060,                      # from memory, where the first one lay
+            0x11110010, 0x22220020, 0x11110030,          # both by address; the import: the first one
+            0x11110000, 0x22220040,                      # the first one gone, the second still there
+            0x00014000, 0x33330050, 0x33330060,          # from memory, above both, and the import's
             0x22220000, 0x33330070, 0x33330000,          # the second gone, then the third
             0x0E4E0D7E,                                  # complete, every other answer as expected
         ])
@@ -1104,18 +1104,21 @@ class LadderTwinsTests(unittest.TestCase):
             return (f"GUEST_MODULE_PLACED: twin.prx uid=0x{uid:x} image=[0x{address:08x},"
                     f"0x{address + 0xA000:08x}) gp=0x0 start=0x0 stop=0x0\n")
 
-        one, two, three = placed(0x08B03000, 1), placed(0x08B0D000, 2), placed(0x08B03000, 3)
+        one, two, three = placed(0x08B03000, 1), placed(0x08B0D000, 2), placed(0x08B17000, 3)
+        beside = ("sceKernelStartModule(uid=0x2, path='x') -> its library is registered by the "
+                  "instance uid=0x1; it is weak and stays there (uOFW-read, not PSP-measured)\n")
         memory = ('sceKernelLoadModuleBufferUsbWlan("disc0:/PSP_GAME/USRDIR/twin.prx") '
                   "-> uid=0x3\n")
         unload = "GUEST_MODULE_UNLOADED: twin.prx uid=0x1 image=[0x0,0x1)\n"
-        good = one + two + memory + three + 3 * unload
+        good = one + two + beside + memory + three + 3 * unload
         self.assertEqual(generator.twins_runtime_evidence_gaps(good), [])
         cases = {
             "the second load refused": good.replace(
                 two, "GUEST_MODULE_BOUNDARY: guest-module-second-instance module=twin.prx: x\n"),
             "one UID for two instances": good.replace(two, placed(0x08B0D000, 1)),
             "the second instance over the first": good.replace(two, placed(0x08B03000, 2)),
-            "the third not where the first lay": good.replace(three, placed(0x08B17000, 3)),
+            "the third where the first lay": good.replace(three, placed(0x08B03000, 3)),
+            "the second start took the library": good.replace(beside, ""),
             "no load from memory": good.replace(memory, ""),
             "a missing unload": good.replace(unload, "", 1),
         }

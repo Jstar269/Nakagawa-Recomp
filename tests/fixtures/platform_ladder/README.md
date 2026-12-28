@@ -67,8 +67,10 @@ image, whichever way it is entered (a thread, a function pointer, an import). Ea
 keeps a mark in its BSS, so an answer names the image that gave it. The loader's account must
 hold three `GUEST_MODULE_PLACED` records under three UIDs, one of them from
 `sceKernelLoadModuleBufferUsbWlan`, three `GUEST_MODULE_UNLOADED` records and no refusal.
-Which instance answers an import while two are started is not measured on a PSP: the fixture
-pins the runtime's rule, the later loaded one.
+The module's library is weak, so the kernel starts a second instance beside a started one and
+leaves the library with the first. That rule is read from uOFW, not measured on a PSP. A library
+that is not weak refuses the second start (`hle_thread_selftest.c`,
+`test_runtime_placed_library_holder`).
 
 ## Provenance
 

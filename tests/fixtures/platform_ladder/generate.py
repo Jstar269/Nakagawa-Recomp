@@ -1577,6 +1577,7 @@ class OverlaySpec:
     """One source-owned overlay module identity."""
 
     library = OVERLAY_LIBRARY
+    library_attribute = 0x0001             # exported when the module starts
     import_library = OVERLAY_IMPORT_LIBRARY
     import_nid = OVERLAY_IMPORT_NID
     data_mem_size = OVERLAY_DATA_MEM_SIZE
@@ -1733,7 +1734,7 @@ def build_overlay_prx(spec: OverlaySpec) -> bytes:
     struct.pack_into("<IHHBBHI", text, OVERLAY_LIBENT_OFF, 0, 0x0000, 0x8000, 4, 1, 2,
                      OVERLAY_SYSLIB_TABLE_OFF)
     struct.pack_into("<IHHBBHI", text, OVERLAY_LIBENT_OFF + 16, OVERLAY_LIBNAME_OFF, 0x0011,
-                     0x0001, 4, 0, 1, OVERLAY_LIB_TABLE_OFF)
+                     spec.library_attribute, 4, 0, 1, OVERLAY_LIB_TABLE_OFF)
     struct.pack_into("<6I", text, OVERLAY_SYSLIB_TABLE_OFF,
                      NID_MODULE_START, NID_MODULE_STOP, NID_MODULE_INFO,
                      OVERLAY_START_OFF, OVERLAY_STOP_OFF, OVERLAY_MODINFO_OFF)
@@ -2063,10 +2064,14 @@ def build_overlay_main(plan: Plan) -> Asm:
 #   worker()                     a thread's body: TWIN_ROUNDS times, sleep 100 us (its import)
 #                                and count in its own BSS; the thread's exit status is the mark
 #
+# Its library is a weak one, so the kernel starts a second instance beside a started one and leaves
+# the library with the instance that registered it first (uOFW-read; a library that is not weak
+# would refuse the second start).
+#
 # The main guest loads it, starts it and leaves its worker asleep; loads it again beside itself
-# and starts a second worker, so the two take turns; asks each instance; stops and unloads the
-# first under the second; loads the module once more from a copy in its own data
-# (sceKernelLoadModuleBufferUsbWlan), into the range the first released; and unloads the rest.
+# and starts a second worker, so the two take turns; asks each instance; loads the module once
+# more from a copy in its own data (sceKernelLoadModuleBufferUsbWlan); stops and unloads the first
+# under the other two, and starts the third, which takes the library over; and unloads the rest.
 # Every answer is a result word. The last one is the completion marker XOR whatever a call
 # answered that it should not have.
 TWIN_ROUNDS = 8
@@ -2079,6 +2084,7 @@ NID_DELAY_THREAD = 0xCEADEB47
 
 class TwinSpec(OverlaySpec):
     library = "LadderTwin"
+    library_attribute = 0x0003             # and weak
     import_library = LIB_THREADMAN
     import_nid = NID_DELAY_THREAD
     data_mem_size = TWIN_DATA_MEM_SIZE
@@ -2179,13 +2185,13 @@ def twins_result_expectations(plan: Plan) -> tuple[tuple[int, int], ...]:
         twins_image_span(),                  # its image lies right above the first one
         TWIN_ROUNDS, TWIN_ROUNDS,            # each worker counted in its own image
         one + 0x10, two + 0x20,              # each instance's query, by address
-        two + 0x30,                          # the import: the later loaded instance answers
+        one + 0x30,                          # the import: the first instance keeps the library
         one,                                 # the first instance stops,
-        two + 0x40, two + 0x50,              #   and the second still answers, both ways
-        0,                                   # the load from memory took the freed range
-        three + 0x60,                        #   and answers
+        two + 0x40,                          #   and the second still answers
+        2 * twins_image_span(),              # the one from memory lies above the first two
+        three + 0x50, three + 0x60,          #   and, once started, has the library
         two,                                 # the second instance stops,
-        three + 0x70,                        #   and the import goes to the last one
+        three + 0x70,                        #   and the import still goes to the last one
         three,                               # which stops too
         TWINS_COMPLETE,                      # XOR the OR of every unexpected answer (0)
     )
@@ -2332,17 +2338,17 @@ def build_twins_main(plan: Plan) -> Asm:
     query(0, 0x10)
     query(1, 0x20)
     imported_query(0x30)
-    stop_and_unload(0)
-    query(1, 0x40)
-    imported_query(0x50)
     a.li(4, len(build_overlay_prx(TWIN)))
     ref(5, TWINS_FILE_OFF)
     a.i(0x09, 0, 6, 0)
     a.i(0x09, 0, 7, 0)
     call(TWINS_LOAD_BUFFER)
     loaded(2)
+    stop_and_unload(0)
+    query(1, 0x40)
     start(2)
     slot_distance(2)
+    imported_query(0x50)
     query(2, 0x60)
     stop_and_unload(1)
     imported_query(0x70)
@@ -3257,19 +3263,22 @@ def overlay_runtime_evidence_gaps(combined: str) -> list[str]:
 
 
 def twins_runtime_evidence_gaps(combined: str) -> list[str]:
-    """The loader's own account of the run: three instances of twin.prx under three UIDs, the
-    second beside the first and the third where the first was, loaded from memory, three
-    unloads, and nothing refused."""
+    """The loader's own account of the run: three instances of twin.prx under three UIDs, each
+    above the one before, the third loaded from memory; the second started without the library
+    the first had registered; three unloads, and nothing refused."""
     gaps = []
     placed = re.findall(
         r"GUEST_MODULE_PLACED: twin\.prx uid=(0x[0-9a-f]+) image=\[(0x[0-9a-f]{8}),(0x[0-9a-f]{8})\)",
         combined)
     if len(placed) != 3 or len({uid for uid, _low, _high in placed}) != 3:
         gaps.append(f"three GUEST_MODULE_PLACED records under three UIDs (saw {placed})")
-    elif placed[1][1] != placed[0][2] or placed[2][1] != placed[0][1]:
-        gaps.append("the second instance above the first, the third where the first was")
+    elif placed[1][1] != placed[0][2] or placed[2][1] != placed[1][2]:
+        gaps.append("the second instance above the first, the third above the second")
     if combined.count(f'sceKernelLoadModuleBufferUsbWlan("{TWIN.guest_path}") -> uid=0x') != 1:
         gaps.append("one load of twin.prx from memory")
+    if len(re.findall(r"its library is registered by the instance uid=0x[0-9a-f]+; it is weak and "
+                      r"stays there", combined)) != 1:
+        gaps.append("one start beside the instance that holds the library")
     if len(re.findall(r"GUEST_MODULE_UNLOADED: twin\.prx uid=", combined)) != 3:
         gaps.append("three GUEST_MODULE_UNLOADED records")
     if "GUEST_MODULE_BOUNDARY" in combined:

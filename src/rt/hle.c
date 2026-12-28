@@ -2781,7 +2781,8 @@ void var_import_patch(const SrVarImport *imp, uint32_t base, uint32_t delta) {
 }
 
 /* An image leaves: its own imports are dropped, every import linked to one of its exported
- * variables is unlinked (and waits again), and its exports go. */
+ * variables is unlinked, and its exports go. An unlinked import links to the next loaded image
+ * that exports the variable, a second instance of the module for one (#3974), or waits again. */
 void var_owner_remove(uint32_t owner) {
     unsigned kept = 0;
     for (unsigned i = 0; i < s_var_link_count; i++) {
@@ -2799,6 +2800,12 @@ void var_owner_remove(uint32_t owner) {
     for (unsigned i = 0; i < s_var_export_count; i++)
         if (s_var_exports[i].owner != owner) s_var_exports[kept++] = s_var_exports[i];
     s_var_export_count = kept;
+    for (unsigned i = 0; i < s_var_link_count; i++) {
+        SrVarLink *link = &s_var_links[i];
+        const SrVarExport *e =
+            link->linked ? NULL : var_export_find(link->imp->library, link->imp->nid);
+        if (e) var_link_one(link, e);
+    }
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST

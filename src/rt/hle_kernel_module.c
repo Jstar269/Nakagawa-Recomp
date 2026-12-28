@@ -397,12 +397,14 @@ static uint32_t module_start_thread(const LoadedModule *mod, uint32_t option,
  * thread, and the entry's status is that thread's exit status. *running_out is set when the
  * call fails with the entry still running on its thread: the module is then in neither state,
  * and the caller leaves it STARTING or STOPPING so no second call runs the entry beside the
- * first. */
-static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule *mod,
+ * first. *record is the module's record, and again when the entry has run: an unload on another
+ * thread meanwhile moves the records behind the one it retires. */
+static uint32_t module_entry_thread_invoke(CpuState *caller, LoadedModule **record,
                                            uint32_t entry, const ModuleEntryKind *k,
                                            ModuleEntryThread thread, uint32_t arglen,
                                            uint32_t argp, uint32_t *status_out,
                                            int *running_out) {
+    const LoadedModule *mod = *record;
     *running_out = 0;
     if (!caller || !mod || !entry || sched_current_uid() == 0u) {
         fprintf(stderr, "PRX_MODULE_%s_THREAD_UNAVAILABLE_SYNTHETIC: no running guest "
@@ -436,6 +438,7 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
     uint32_t thread_uid = sched_create_thread_ex(entry, thread.priority, thread.stack_size,
                                                  thread.attr, k->thread_name);
     if (!thread_uid) return 0x80020190u; /* SCE_KERNEL_ERROR_NO_MEMORY */
+    const uint32_t module_uid = mod->uid;
     uint32_t gp = mod->runtime_placed ? mod->gp : caller->r[28];
     if (sched_thread_set_gp(thread_uid, gp) != 0) {
         (void)sched_delete_thread(thread_uid);
@@ -452,6 +455,9 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
     caller->r[4] = thread_uid;
     caller->r[5] = 0u;
     uint32_t join_rc = h_WaitThreadEnd_impl(caller, 0);
+    /* A module that is starting or stopping does not unload, so its own record is still there. */
+    LoadedModule *now = find_loaded_module(module_uid);
+    if (now) *record = now;
     /* The module's status is the entry thread's exit status, not the join's result: a join
      * another thread released (ReleaseWaitThread) ends without the entry thread ending. Whether
      * the entry thread still runs is read from its state, never from that status: the entry
@@ -485,10 +491,10 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
     return 0u;
 }
 
-static uint32_t module_stop_thread_invoke(CpuState *caller, const LoadedModule *mod,
+static uint32_t module_stop_thread_invoke(CpuState *caller, LoadedModule **record,
                                           ModuleEntryThread thread, uint32_t arglen, uint32_t argp,
                                           uint32_t *status_out, int *running_out) {
-    return module_entry_thread_invoke(caller, mod, mod ? mod->module_stop : 0u,
+    return module_entry_thread_invoke(caller, record, *record ? (*record)->module_stop : 0u,
                                       &k_module_stop_entry, thread, arglen, argp, status_out,
                                       running_out);
 }
@@ -740,6 +746,49 @@ void mark_module_started(uint32_t entry) {
     }
 }
 
+/* The next record after `after` (NULL: the first) of another image of `code` (#3974), or NULL. */
+static const LoadedModule *next_module_instance(const SrModuleCode *code, const LoadedModule *after) {
+    const LoadedModule *end = s_loaded_modules + s_nloaded_modules;
+    for (const LoadedModule *mod = after ? after + 1 : s_loaded_modules; code && mod < end; mod++)
+        if (mod->in_use && mod->code == code) return mod;
+    return NULL;
+}
+
+/* The other instance of `mod`'s module that has its libraries registered, or NULL. The module
+ * manager registers them before it runs module_start and releases them after module_stop. The
+ * loader core refuses a name that is registered already, and the module stays loaded; a weak
+ * library is passed over instead, and the module starts without it (uOFW
+ * f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/modulemgr/modulemgr.c, ModuleRegisterLibraries
+ * and _EpilogueModule; src/kd/loadcore/loadcore.c, doRegisterLibrary). uOFW-read, not
+ * PSP-measured; PPSSPP has no such check. Two different modules with one library name are not
+ * held to it (#5333). */
+static const LoadedModule *module_library_holder(const LoadedModule *mod) {
+    const LoadedModule *other = NULL;
+    if (mod->library == MODULE_LIBRARY_NONE) return NULL;
+    while ((other = next_module_instance(mod->code, other)) != NULL)
+        if (other != mod && !other->library_passed_over &&
+            (other->state == MODULE_STATE_STARTING || other->state == MODULE_STATE_STARTED ||
+             other->state == MODULE_STATE_STOPPING))
+            return other;
+    return NULL;
+}
+
+/* `mod` has started at `entry`: its exports answer imports, and no longer those of a stopped
+ * instance of the same module, which kept them until now. */
+static void link_started_module(const LoadedModule *mod, uint32_t entry) {
+    if (mod->library_passed_over) return;
+    const LoadedModule *other = NULL;
+    while ((other = next_module_instance(mod->code, other)) != NULL) {
+        if (other == mod || other->state != MODULE_STATE_STOPPED) continue;
+        for (unsigned i = 0; i < s_prx_image_count; i++) {
+            if (s_prx_images[i].base != other->image_base || !s_prx_images[i].started) continue;
+            s_prx_images[i].started = 0;
+            atomic_fetch_sub_explicit(&s_prx_started_count, 1, memory_order_release);
+        }
+    }
+    mark_module_started(entry);
+}
+
 /* Variable imports (#308). A module that imports a variable from another module's library
  * reaches it through words its loader patches with the variable's address: the whole word,
  * or the immediates of the lui/addiu (HI16/LO16) pair that forms the address. Behaviour of
@@ -777,14 +826,15 @@ static const char *var_import_check(const SrVarImport *imp, uint32_t base, uint3
     return NULL;
 }
 
-static const SrVarExport *var_export_find(const char *lib, uint32_t nid) {
+/* The loaded exporter of a variable that came first, which keeps the library while it is loaded. */
+const SrVarExport *var_export_find(const char *lib, uint32_t nid) {
     for (unsigned i = 0; i < s_var_export_count; i++)
         if (s_var_exports[i].nid == nid && strcmp(s_var_exports[i].lib, lib) == 0)
             return &s_var_exports[i];
     return NULL;
 }
 
-static void var_link_one(SrVarLink *link, const SrVarExport *e) {
+void var_link_one(SrVarLink *link, const SrVarExport *e) {
     var_import_patch(link->imp, link->base, e->addr);
     link->value = e->addr;
     link->exporter = e->owner;
@@ -807,9 +857,9 @@ static const char *var_import_add(const SrVarImport *imp, uint32_t base, uint32_
     return NULL;
 }
 
-/* Register an exported variable and link every import still waiting for it. */
+/* Register an exported variable and link every import still waiting for it. None waits while an
+ * earlier exporter is loaded; its unload passes them on (var_owner_remove). */
 static const char *var_export_add(const char *lib, uint32_t nid, uint32_t addr, uint32_t owner) {
-    if (var_export_find(lib, nid)) return NULL;  /* the first exporter keeps the library */
     if (s_var_export_count == SR_VAR_EXPORT_MAX) return "more exported variables than the linker holds";
     SrVarExport *e = &s_var_exports[s_var_export_count++];
     snprintf(e->lib, sizeof(e->lib), "%s", lib);
@@ -1084,7 +1134,7 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
  *
  * A module that is loaded already loads again as a second instance: a new UID and an image
  * of its own, to which the same translation is bound (recomp.h, "Several images of one
- * translation", #3974).
+ * translation", #3974). One whose attribute allows a single load does not.
  *
  * What this loader cannot reproduce faithfully is refused by name and fails closed with
  * SCE_KERNEL_ERROR_NOTIMP: a module the build did not translate, a file that is not the
@@ -1096,6 +1146,7 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
 #define GUEST_MODULE_OPTION_BYTES 20u
 #define GUEST_MODULE_POSITION_LOW 0u
 #define GUEST_MODULE_POSITION_HIGH 1u
+#define GUEST_MODULE_ATTR_SINGLE_LOAD 0x0002u
 /* The user partition hands out 256-byte slots (alloc_block). */
 #define GUEST_MODULE_PARTITION_GRANULE 0x100u
 
@@ -1345,6 +1396,20 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
         return guest_module_boundary("guest-module-translation-unsupported", file,
                                      code->unsupported_reason);
     }
+    /* The loader core refuses a second module of one name when the loaded one allows a single
+     * load (uOFW f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/loadcore/module.c,
+     * sceKernelAssignModule; PSPSDK pspmoduleinfo.h, PSP_MODULE_SINGLE_LOAD). uOFW compares the
+     * whole attribute word; a module that sets other bits too is refused here as well. uOFW-read,
+     * not PSP-measured. */
+    const LoadedModule *loaded = next_module_instance(code, NULL);
+    if (loaded && (loaded->info.attribute & GUEST_MODULE_ATTR_SINGLE_LOAD) != 0u) {
+        free(bytes);
+        nk_guest_log("GUEST_MODULE_SINGLE_LOAD: module=%s is loaded as uid=0x%x and its attribute "
+                     "0x%04x allows one load; refusing another with 0x%08x (uOFW-read, not "
+                     "PSP-measured)\n", file, loaded->uid, (unsigned)loaded->info.attribute,
+                     SCE_KERNEL_ERROR_EXCLUSIVE_LOAD);
+        return SCE_KERNEL_ERROR_EXCLUSIVE_LOAD;
+    }
     if (!sr_module_code_admits_image(code)) {
         free(bytes);
         (void)sr_module_code_is_bound(code, &base);
@@ -1499,8 +1564,13 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
      * entry. A named export host HLE also implements marks the module host-served. */
     uint32_t module_stop = 0;
     unsigned exported = 0;
+    mod->library = MODULE_LIBRARY_NONE;
     for (uint32_t i = 0; i < img.nexp; i++) {
         const SrPrxExport *e = &img.exps[i];
+        if (e->lib[0] != '\0' && (e->lib_attr & SR_PRX_LIB_AUTO_EXPORT) != 0u &&
+            mod->library != MODULE_LIBRARY_STRONG)
+            mod->library = (e->lib_attr & SR_PRX_LIB_WEAK_EXPORT) != 0u ? MODULE_LIBRARY_WEAK
+                                                                        : MODULE_LIBRARY_STRONG;
         if (!e->is_func) {
             /* A named library's variable: importers waiting for it link now (#308). */
             const char *why = e->lib[0] != '\0'
@@ -1538,8 +1608,9 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
     mod->image_base = image;
     mod->image_end = image + span;
     memset(&mod->info, 0, sizeof(mod->info));
-    /* The start-thread fields are kept whether or not the rest of the record is complete
-     * (has_info): sceKernelStartModule reads them, sceKernelQueryModuleInfo does not. */
+    /* The attribute and the start-thread fields are kept whether or not the rest of the record
+     * is complete (has_info): a second load and sceKernelStartModule read them. */
+    mod->info.attribute = img.attr;
     mod->info.has_start_thread_param = (uint32_t)has_start_param;
     mod->info.start_thread_priority = start_param[0];
     mod->info.start_thread_stack_size = start_param[1];
@@ -1557,7 +1628,6 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
         mod->info.text_size = text_size;
         mod->info.data_size = data_size;
         mod->info.bss_size = bss_size;
-        mod->info.attribute = img.attr;
         mod->info.version[0] = img.version[0];
         mod->info.version[1] = img.version[1];
         memcpy(mod->info.name, img.modname, sizeof(mod->info.name));
@@ -2067,7 +2137,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     mod->state = MODULE_STATE_STOPPING;
     uint32_t rv = 0u;
     int stop_running = 0;
-    uint32_t call_rc = module_stop_thread_invoke(s, mod, stop_thread, arglen, argp, &rv,
+    uint32_t call_rc = module_stop_thread_invoke(s, &mod, stop_thread, arglen, argp, &rv,
                                                  &stop_running);
     if (call_rc != 0u) {
         if (!stop_running) mod->state = MODULE_STATE_STARTED;
@@ -2193,7 +2263,7 @@ static uint32_t h_SelfStopUnloadModule(CpuState *s) {
             return SCE_KERNEL_ERROR_CAN_NOT_STOP;
         mod->state = MODULE_STATE_STOPPING;
         int stop_running = 0;
-        uint32_t rc = module_stop_thread_invoke(s, mod, MODULE_STOP_THREAD_DEFAULT, arglen, argp,
+        uint32_t rc = module_stop_thread_invoke(s, &mod, MODULE_STOP_THREAD_DEFAULT, arglen, argp,
                                                 &stop_status, &stop_running);
         if (rc != 0u) {
             if (!stop_running) mod->state = MODULE_STATE_STARTED;
@@ -2368,7 +2438,7 @@ static uint32_t h_LoadExec(CpuState *s) {
             uint32_t stop_status = 0u;
             current_module->state = MODULE_STATE_STOPPING;
             int stop_running = 0;
-            uint32_t stop_rc = module_stop_thread_invoke(s, current_module,
+            uint32_t stop_rc = module_stop_thread_invoke(s, &current_module,
                                                          MODULE_STOP_THREAD_DEFAULT, 0u, 0u,
                                                          &stop_status, &stop_running);
             if (stop_rc != 0u) {
@@ -2674,6 +2744,17 @@ static uint32_t h_StartModule(CpuState *s) {
     ModuleEntryThread start_thread;
     uint32_t option_error = module_start_thread(mod, stack_arg(s, 0), &start_thread);
     if (option_error != 0u) return option_error;
+    const LoadedModule *holder = module_library_holder(mod);
+    if (holder) {
+        const int refused = mod->library == MODULE_LIBRARY_STRONG;
+        nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> its library is registered by "
+                        "the instance uid=0x%x; %s (uOFW-read, not PSP-measured)\n",
+                uid, path, holder->uid, refused ? "start refused" : "it is weak and stays there");
+        if (refused)
+            return reject_module_transition("sceKernelStartModule", uid, mod,
+                                            SCE_KERNEL_ERROR_LIBRARY_FOUND);
+    }
+    mod->library_passed_over = holder != NULL;
     mod->start_entry_ran = 0;
 
     int is_libfont = module_path_is(path, "libfont.prx");
@@ -2717,7 +2798,7 @@ static uint32_t h_StartModule(CpuState *s) {
         if (status_ptr && sr_guest_span_writable(status_ptr, 4u)) {
             MEM_W32(status_ptr, 0u);
         }
-        mark_module_started(mod->image_base);
+        link_started_module(mod, mod->image_base);
         mod->start_entry_ran = 1;
         mod->state = MODULE_STATE_STARTED;
         return uid;
@@ -2744,14 +2825,14 @@ static uint32_t h_StartModule(CpuState *s) {
          * deletes; the status is that thread's exit status (PSP-MODULE-START-001). */
         uint32_t rv = 0u;
         int start_running = 0;
-        uint32_t call_rc = module_entry_thread_invoke(s, mod, mod->module_start,
+        uint32_t call_rc = module_entry_thread_invoke(s, &mod, mod->module_start,
                                                       &k_module_start_entry, start_thread,
                                                       arglen, argp, &rv, &start_running);
         if (call_rc != 0u) {
             if (!start_running) mod->state = previous_state;
             return call_rc;
         }
-        mark_module_started(mod->module_start);
+        link_started_module(mod, mod->module_start);
         if (status_ptr && sr_guest_span_writable(status_ptr, 4u)) {
             MEM_W32(status_ptr, rv);
         }

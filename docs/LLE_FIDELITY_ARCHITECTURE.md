@@ -124,7 +124,21 @@ ahead of time without a load address and laid out only when the game loads it
   that holds it (`sr_module_enter`), and the scheduler swaps the variable with the
   thread. Generated code does not change, and a run that never loads a module twice
   pays one test of a counter for each dispatch. Unloading one instance leaves the others
-  bound, linked and in place. Two other designs cost more:
+  bound and in place. What the second instance may do follows the kernel's module
+  manager and loader core, read from uOFW (`modulemgr.c`, `ModuleRegisterLibraries`;
+  `loadcore.c`, `doRegisterLibrary`; `module.c`, `sceKernelAssignModule`) and not
+  measured; PPSSPP has none of these checks:
+  - A module whose attribute allows a single load (`0x0002`) does not load beside itself:
+    `0x80020139`.
+  - A started instance holds the module's library names. Another instance loads, but its
+    start is refused with `0x8002013B` and runs nothing until the holder has stopped.
+  - A module with no named library starts beside itself (measured), and so does one whose
+    libraries are all weak (attribute `0x0002` of the library); those stay with the
+    instance that registered them first.
+
+  An import of the module's functions runs the started instance that holds the library. An
+  import of one of its variables stays with the first loaded instance and passes to the next
+  one when that unloads. Two other designs cost more:
   - *A base for each instance in generated code* (a second compiled copy, or a base read
     through `CpuState`) changes the code of every runtime-placed module. A copy also has
     to be chosen when the game is built, and doubles that module's compile time and size.
@@ -150,7 +164,8 @@ ahead of time without a load address and laid out only when the game loads it
   frees the image. When two resident modules export one NID, each keeps its own
   registration: a second provider that is only loaded, fails to start or unloads leaves
   the running one linked (#5333). Of two started providers the later loaded one answers,
-  which is not measured. PSP-3000 measurement #1106
+  which is not measured; two instances of one module follow the rule under Second instance.
+  PSP-3000 measurement #1106
   shows module-owned waiters and kernel objects can survive unload, so they remain
   intact; a ready/running continuation into the image is refused with a named
   synthetic `NOT_IMPLEMENTED` result. `sceKernelSelfStopUnloadModule` runs the same
@@ -171,9 +186,9 @@ ahead of time without a load address and laid out only when the game loads it
 Remaining work on this path: module entry return values have no broader start-state
 policy beyond the status output (uOFW stops and unloads a module whose `module_start`
 does not return 0; that case is not measured), a fixed-address module's declared
-`module_start_thread_parameter` is not read, which instance's exports answer an import
-while two of one module are started is not measured (the later loaded one answers, as
-between two different modules), fixed `PSP_SMEM_Addr` module placement is not modelled, and the runtime's
+`module_start_thread_parameter` is not read, the kernel's rule that a library name is
+registered once is applied to two instances of one module but not to two different
+modules, fixed `PSP_SMEM_Addr` module placement is not modelled, and the runtime's
 thread stacks and nested-call frames occupy a fixed region near
 the top of user memory instead of partition blocks, so the allocator neither
 counts nor avoids them. Package-local `sceKernelLoadExec` is limited to required,

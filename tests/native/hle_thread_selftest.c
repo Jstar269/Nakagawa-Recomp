@@ -2866,6 +2866,19 @@ static int write_runtime_module_prx_full(const char *path, uint8_t flavour, int 
     return written == size && close_result == 0;
 }
 
+/* Change the 16-bit word at link address `where` of a module written above, before its identity is
+ * recorded: its attribute (RT_MODINFO) or its named library's (RT_LIB_ATTRIBUTE). */
+#define RT_LIB_ATTRIBUTE (RT_LIBENT + 22u)
+static int rt_patch_module(const char *path, uint32_t where, uint16_t value) {
+    uint8_t bytes[2];
+    fixture_wr16(bytes, value);
+    FILE *f = fopen(path, "r+b");
+    if (!f) return 0;
+    const int written = fseek(f, (long)(RT_SEG_OFFSET + where), SEEK_SET) == 0 &&
+                        fwrite(bytes, 1, sizeof(bytes), f) == sizeof(bytes);
+    return fclose(f) == 0 && written;
+}
+
 /* Record the identity of the bytes on disk in a descriptor, as codegen records the
  * identity of the file it translated. */
 static int runtime_module_identity(const char *path, SrModuleCode *code) {
@@ -3633,9 +3646,11 @@ static void test_runtime_module_identity_separates_files(void) {
 /* A module the game loads again while it is loaded (#3974). A PSP-3000 6.61 gives the second
  * load a new UID and an image of its own above the first (PSP-HLE-MODULE-NOSTART-001,
  * nostart-reload-loaded and nostart-reload-started). The bodies below name their image through
- * one base variable, as generated code does, so each check says which image a body ran in.
- * MUTANT: skip sr_module_enter in link_started_export -- the import of the second instance's
- *   export answers with the first one's word.
+ * one base variable, as generated code does, so each check says which image a body ran in. The
+ * module's library is weak, so that both instances may be started; it stays with the first
+ * (uOFW-read, not measured; test_runtime_placed_library_holder has the other cases).
+ * MUTANT: skip sr_module_enter in link_started_export -- the import the second instance makes
+ *   answers with its own word.
  * MUTANT: drop the swap in sr_module_bases_swap -- both workers count in one image.
  * MUTANT: unbind by module instead of by image at unload -- the surviving instance's bodies are
  *   the ones retired. MUTANT: refuse the second load -- nothing below loads. */
@@ -3655,13 +3670,24 @@ static void test_runtime_module_identity_separates_files(void) {
 static uint32_t s_rt_twin_base;
 static uint32_t s_rt_twin_uid[2], s_rt_twin_image[2], s_rt_twin_started[2], s_rt_twin_ended[2];
 static uint32_t s_rt_twin_last, s_rt_twin_turns, s_rt_twin_linked;
+static uint32_t s_rt_twin_nap;            /* how long module_start and module_stop sleep first */
+
+static void rt_twin_doze(CpuState *s) {
+    CpuState nap;
+    if (s_rt_twin_nap == 0u) return;
+    memcpy(&nap, s, sizeof(nap));
+    nap.r[4] = s_rt_twin_nap;
+    (void)sr_syscall(&nap, NID_SCE_KERNEL_DELAY_THREAD);
+}
 
 /* module_start: the argument names the instance, and goes into this image's BSS. */
 static void rt_twin_start(CpuState *s) {
+    rt_twin_doze(s);
     rt_program_start(s);
     MEM_W32(s_rt_twin_base + RT_BSS_MARK, s_rt_start_words[0]);
 }
 static void rt_twin_stop(CpuState *s) {
+    rt_twin_doze(s);
     s_rt_stop_calls++;
     s->r[2] = MEM_R32(s_rt_twin_base + RT_BSS_MARK);
 }
@@ -3760,8 +3786,9 @@ static void test_runtime_placed_second_instance(const char *alpha_guest, const c
     reset_fixture();      /* the workers sleep on the virtual clock */
     sr_hle_init();
     expect(write_runtime_module_prx(alpha_path, 1u) &&
+               rt_patch_module(alpha_path, RT_LIB_ATTRIBUTE, 0x0003u) &&
                runtime_module_identity(alpha_path, &s_rt_twin_code),
-           "second instance: the module fixture is written");
+           "second instance: the module fixture is written, with a weak library");
     sr_hle_test_module_reset();
     sr_hle_test_partition_reset();
     sr_module_code_reset();
@@ -3806,13 +3833,12 @@ static void test_runtime_placed_second_instance(const char *alpha_guest, const c
                rt_twin_call(&cpu, RT_NID_MODULE_ID_BY_ADDRESS, two + RT_QUERY, 0u, 0u) == s_rt_twin_uid[1],
            "second instance: GetModuleIdByAddress tells the two apart");
 
-    /* Which instance's export answers an import while both are started is not measured: the
-     * later loaded one does, as between two different modules (#5333). */
     s_rt_twin_linked = 0u;
-    expect(rt_twin_at(one + RT_QUERY, RT_TWIN_CALL_OUT) == RT_TWIN_MARK_1 &&
-               s_rt_twin_linked == RT_TWIN_MARK_2,
-           "second instance: an import linked to the second image runs there and returns into "
-           "the first");
+    expect(sr_hle_test_started_export(RT_EXPORT_NID) == one + RT_QUERY &&
+               rt_twin_at(two + RT_QUERY, RT_TWIN_CALL_OUT) == RT_TWIN_MARK_2 &&
+               s_rt_twin_linked == RT_TWIN_MARK_1,
+           "second instance: the first one keeps the weak library; the second one's import of it "
+           "runs in the first and returns into the second");
 
     /* A third load, with both started; then the first two go. */
     const uint32_t uid3 = rt_load(alpha_guest, 0u);
@@ -3828,20 +3854,22 @@ static void test_runtime_placed_second_instance(const char *alpha_guest, const c
                    s_rt_twin_uid[0],
            "second instance: the first instance's module_stop runs in its image, and it unloads");
     expect(sr_lookup(one + RT_QUERY) == NULL && rt_twin_at(two + RT_QUERY, 0u) == RT_TWIN_MARK_2 &&
-               sr_hle_resolve_late_import(RT_EXPORT_NID) != 0u &&
-               sr_hle_test_started_export(RT_EXPORT_NID) == two + RT_QUERY &&
-               sr_hle_test_image_count() == 2u,
-           "second instance: unloading the first leaves the second one running and linked");
-    memset(&cpu, 0, sizeof(cpu));
-    expect(rt_twin_call(&cpu, RT_EXPORT_NID, 5u, 0u, 0u) == RT_TWIN_MARK_2 + 5u,
-           "second instance: the import still runs the second image");
+               sr_hle_test_started_export(RT_EXPORT_NID) == 0u && sr_hle_test_image_count() == 2u,
+           "second instance: unloading the first leaves the second one running, without the "
+           "library it never registered");
     expect(rt_lifecycle(sr_hle_test_start_module, uid3, 4u, RT_ARG_ADDR, 0u) == uid3 &&
                MEM_R32(three + RT_BSS_MARK) == RT_TWIN_MARK_3 &&
+               sr_hle_test_started_export(RT_EXPORT_NID) == three + RT_QUERY,
+           "second instance: a third one starts beside it and registers the library");
+    memset(&cpu, 0, sizeof(cpu));
+    expect(rt_twin_call(&cpu, RT_EXPORT_NID, 5u, 0u, 0u) == RT_TWIN_MARK_3 + 5u,
+           "second instance: the import now runs the third image");
+    expect(rt_twin_at(two + RT_QUERY, 6u) == RT_TWIN_MARK_2 + 6u &&
                rt_lifecycle(sr_hle_test_stop_module, s_rt_twin_uid[1], 0u, 0u, 0u) == 0u &&
                rt_lifecycle(sr_hle_test_unload_module, s_rt_twin_uid[1], 0u, 0u, 0u) ==
                    s_rt_twin_uid[1] &&
                rt_twin_at(three + RT_QUERY, 3u) == RT_TWIN_MARK_3 + 3u,
-           "second instance: the last one starts and runs after the others are gone");
+           "second instance: the last one runs on after the others are gone");
 
     /* A load after the unloads takes the freed address, as the reload cell measures. */
     const uint32_t uid4 = rt_load(alpha_guest, 0u);
@@ -4030,6 +4058,173 @@ static void test_runtime_placed_module_buffer(const char *alpha_path, const char
                sr_hle_test_partition_heap_ptr() == heap,
            "module buffer: the refused buffers left no module, image or memory behind");
 
+    sr_hle_test_module_reset();
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+}
+
+/* What the kernel lets a second instance do (uOFW modulemgr.c and loadcore.c, not measured). A
+ * started module holds its library's name: another instance loads, but its start is refused with
+ * SCE_KERNEL_ERROR_LIBRARY_FOUND until the holder stops. A module whose attribute allows a single
+ * load is not loaded beside itself: SCE_KERNEL_ERROR_EXCLUSIVE_LOAD.
+ * MUTANT: skip the holder check -- the second start runs module_start and takes the imports over.
+ * MUTANT: leave a stopped instance linked -- the import stays with the later loaded one.
+ * MUTANT: keep the record pointer across module_start -- the started module stays "starting". */
+#define RT_TWIN_HELPER_ENTRY 0x09300200u
+#define RT_NID_STOP_MODULE 0xd1ff982au
+#define RT_NID_UNLOAD_MODULE 0x2e0911aau
+static uint32_t s_rt_twin_leaving, s_rt_twin_left;
+
+/* The import, called from outside the module. */
+static uint32_t rt_twin_import(uint32_t a0) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    return rt_twin_call(&cpu, RT_EXPORT_NID, a0, 0u, 0u);
+}
+static void rt_twin_unload_thread(CpuState *s) {
+    s_rt_twin_left = rt_twin_call(s, RT_NID_UNLOAD_MODULE, s_rt_twin_leaving, 0u, 0u);
+    s->r[2] = 0u;
+}
+/* Unload `leaving`, the earlier record, while `api` runs an entry of `uid` that sleeps. */
+static uint32_t rt_twin_while_unloading(CpuState *s, uint32_t api, uint32_t uid, uint32_t leaving) {
+    s_rt_twin_leaving = leaving;
+    s_rt_twin_left = 0u;
+    const uint32_t helper = sched_create_thread(RT_TWIN_HELPER_ENTRY, sched_current_priority() + 1,
+                                                0x1000u);
+    (void)rt_twin_call(s, RT_NID_START_THREAD, helper, 0u, 0u);
+    s_rt_twin_nap = 300u;
+    const uint32_t result = rt_twin_call(s, api, uid, 4u, RT_ARG_ADDR);
+    s_rt_twin_nap = 0u;
+    return result;
+}
+static uint32_t s_rt_twin_moved[4];
+static void rt_twin_moving_root(CpuState *s) {
+    const uint32_t one = s_rt_twin_uid[0], two = s_rt_twin_uid[1];
+    MEM_W32(RT_ARG_ADDR, RT_TWIN_MARK_2);
+    s_rt_twin_moved[0] = rt_twin_while_unloading(s, RT_NID_START_MODULE, two, one) == two &&
+                         s_rt_twin_left == one;
+    s_rt_twin_moved[1] =
+        sr_hle_test_started_export(RT_EXPORT_NID) != 0u ? rt_twin_import(1u) : 0u;
+    const uint32_t three = rt_twin_call(s, RT_NID_LOAD_MODULE, RT_PATH_ADDR, 0u, 0u);
+    MEM_W32(RT_ARG_ADDR, RT_TWIN_MARK_3);
+    s_rt_twin_moved[2] = rt_twin_call(s, RT_NID_STOP_MODULE, two, 0u, 0u) == 0u &&
+                         rt_twin_call(s, RT_NID_START_MODULE, three, 4u, RT_ARG_ADDR) == three &&
+                         rt_twin_while_unloading(s, RT_NID_STOP_MODULE, three, two) == 0u &&
+                         s_rt_twin_left == two;
+    s_rt_twin_moved[3] = rt_twin_call(s, RT_NID_UNLOAD_MODULE, three, 0u, 0u) == three;
+    s->r[2] = 0u;
+}
+
+static void test_runtime_placed_library_holder(const char *alpha_guest, const char *alpha_path) {
+    extern void sr_hle_test_partition_reset(void);
+    extern uint32_t sr_hle_test_partition_heap_ptr(void);
+    const char *out;
+    reset_fixture();
+    sr_hle_init();
+    expect(write_runtime_module_prx(alpha_path, 1u) &&
+               runtime_module_identity(alpha_path, &s_rt_twin_code),
+           "library holder: the module fixture is written");
+    sr_hle_test_module_reset();
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+    sr_module_code_register(&s_rt_twin_code);
+    hle_test_setenv("SR_REAL_MODULE_START", NULL);
+    const uint32_t heap = (sr_hle_test_partition_heap_ptr() + 0xFFu) & ~0xFFu;
+
+    const uint32_t first = rt_load(alpha_guest, 0u);
+    MEM_W32(RT_ARG_ADDR, RT_TWIN_MARK_1);
+    expect(rt_lifecycle(sr_hle_test_start_module, first, 4u, RT_ARG_ADDR, 0u) == first,
+           "library holder: the first instance starts");
+    const uint32_t second = rt_load(alpha_guest, 0u);
+    const uint32_t one = rt_twin_image_of(first), two = rt_twin_image_of(second);
+    s_rt_start_calls = 0u;
+    MEM_W32(RT_ARG_ADDR, RT_TWIN_MARK_2);
+    MEM_W32(RT_STATUS_ADDR, 0xA5A5A5A5u);
+    rt_capture_begin();
+    uint32_t started = rt_lifecycle(sr_hle_test_start_module, second, 4u, RT_ARG_ADDR,
+                                    RT_STATUS_ADDR);
+    out = rt_capture_end();
+    expect(second != 0u && (second & 0x80000000u) == 0u && second != first &&
+               started == 0x8002013bu && s_rt_start_calls == 0u &&
+               MEM_R32(RT_STATUS_ADDR) == 0xA5A5A5A5u && MEM_R32(two + RT_BSS_MARK) == 0u &&
+               strstr(out, "its library is registered by the instance uid=0x") != NULL,
+           "library holder: a second instance loads, but its start is refused by name, runs "
+           "nothing and writes no status");
+    expect(rt_lifecycle(sr_hle_test_stop_module, second, 0u, 0u, 0u) == 0x80020134u &&
+               rt_twin_import(1u) == RT_TWIN_MARK_1 + 1u &&
+               rt_twin_at(one + RT_QUERY, 2u) == RT_TWIN_MARK_1 + 2u,
+           "library holder: the refused instance stays loaded and the first one answers");
+    expect(rt_lifecycle(sr_hle_test_stop_module, first, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_start_module, second, 4u, RT_ARG_ADDR, RT_STATUS_ADDR) ==
+                   second && MEM_R32(RT_STATUS_ADDR) == 0u &&
+               rt_twin_import(3u) == RT_TWIN_MARK_2 + 3u,
+           "library holder: once the first one has stopped, the second starts and answers");
+    expect(rt_lifecycle(sr_hle_test_unload_module, first, 0u, 0u, 0u) == first &&
+               rt_twin_import(4u) == RT_TWIN_MARK_2 + 4u,
+           "library holder: the unload of the first leaves the second one linked");
+
+    /* The later loaded instance starts first and stops; then the earlier loaded one starts. */
+    const uint32_t third = rt_load(alpha_guest, 0u), fourth = rt_load(alpha_guest, 0u);
+    MEM_W32(RT_ARG_ADDR, RT_TWIN_MARK_3);
+    expect(rt_lifecycle(sr_hle_test_stop_module, second, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, second, 0u, 0u, 0u) == second &&
+               rt_lifecycle(sr_hle_test_start_module, fourth, 4u, RT_ARG_ADDR, 0u) == fourth &&
+               rt_twin_import(5u) == RT_TWIN_MARK_3 + 5u &&
+               rt_lifecycle(sr_hle_test_stop_module, fourth, 0u, 0u, 0u) == 0u,
+           "library holder: the later loaded of two instances starts, answers and stops");
+    MEM_W32(RT_ARG_ADDR, RT_TWIN_MARK_1);
+    expect(rt_lifecycle(sr_hle_test_start_module, third, 4u, RT_ARG_ADDR, 0u) == third &&
+               rt_twin_import(6u) == RT_TWIN_MARK_1 + 6u,
+           "library holder: the import follows the started instance, not the later loaded one");
+    expect(rt_lifecycle(sr_hle_test_stop_module, third, 0u, 0u, 0u) == 0u,
+           "library holder: that one stops");
+
+    /* Another thread unloads the earlier record while an entry of the later one sleeps. */
+    s_rt_twin_uid[0] = third;
+    s_rt_twin_uid[1] = fourth;
+    memset(s_rt_twin_moved, 0, sizeof(s_rt_twin_moved));
+    title_hle_write_cstr(RT_PATH_ADDR, alpha_guest);
+    sr_test_register_guest_fn(RT_TWIN_ROOT_ENTRY, rt_twin_moving_root);
+    sr_test_register_guest_fn(RT_TWIN_HELPER_ENTRY, rt_twin_unload_thread);
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(RT_TWIN_ROOT_ENTRY, 0u, 0u);
+    expect(s_rt_twin_moved[0] == 1u && s_rt_twin_moved[1] == RT_TWIN_MARK_2 + 1u,
+           "library holder: a module started while another unloads is started");
+    expect(s_rt_twin_moved[2] == 1u && s_rt_twin_moved[3] == 1u,
+           "library holder: a module stopped while another unloads is stopped, and unloads");
+    expect(sr_hle_test_module_count() == 0u && sr_hle_test_image_count() == 0u &&
+               sr_hle_test_partition_heap_ptr() == heap,
+           "library holder: nothing stays behind");
+
+    /* PSP_MODULE_SINGLE_LOAD, from a file and from memory. */
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_module_reset();
+    sr_hle_test_partition_reset();
+    expect(rt_patch_module(alpha_path, RT_MODINFO, 0x0002u) &&
+               runtime_module_identity(alpha_path, &s_rt_twin_code),
+           "library holder: the module now allows a single load");
+    const uint32_t only = rt_load(alpha_guest, 0u);
+    const uint32_t size = rt_buffer_fill(alpha_path);
+    const uint32_t taken = sr_hle_test_partition_heap_ptr();
+    rt_capture_begin();
+    const uint32_t again = rt_load(alpha_guest, 0u);
+    const uint32_t from_memory = rt_buffer_load(size, RT_BUFFER_ADDR, 0u);
+    out = rt_capture_end();
+    expect(only != 0u && (only & 0x80000000u) == 0u && again == 0x80020139u &&
+               from_memory == 0x80020139u &&
+               count_occurrences(out, "GUEST_MODULE_SINGLE_LOAD: module=rt-alpha.prx") == 2 &&
+               sr_hle_test_module_count() == 1u && sr_hle_test_image_count() == 1u &&
+               sr_hle_test_partition_heap_ptr() == taken,
+           "library holder: a second load is refused by name and takes nothing");
+    expect(rt_lifecycle(sr_hle_test_unload_module, only, 0u, 0u, 0u) == only,
+           "library holder: the single instance unloads");
+    const uint32_t reloaded = rt_load(alpha_guest, 0u);
+    expect(reloaded != 0u && (reloaded & 0x80000000u) == 0u && reloaded != only &&
+               rt_lifecycle(sr_hle_test_unload_module, reloaded, 0u, 0u, 0u) == reloaded,
+           "library holder: and the module loads again");
+
+    sr_test_guest_fn_reset();
     sr_hle_test_module_reset();
     sr_hle_test_partition_reset();
     sr_module_code_reset();
@@ -4939,6 +5134,7 @@ static void test_runtime_placed_modules(void) {
 
     test_runtime_placed_second_instance(alpha_guest, alpha_path);
     test_runtime_placed_module_buffer(alpha_path, delta_path);
+    test_runtime_placed_library_holder(alpha_guest, alpha_path);
     test_runtime_placed_hle_shadow(alpha_guest, alpha_path);
     test_runtime_placed_start_thread_parameter(alpha_guest, alpha_path);
     test_runtime_placed_guest_owned_library();
@@ -9496,7 +9692,7 @@ void sr_hle_test_var_fixed_reset(void);
 static void test_variable_import_linker(void) {
     enum {
         SITES = 0x09014000u, VAR = 0x0899fff8u, EXPORTER = 0x08c00000u, IMPORTER = 0x08d00000u,
-        LIB_NID = 0x12345678u,
+        LIB_NID = 0x12345678u, VAR2 = 0x08a40100u, EXPORTER2 = 0x08c80000u,
     };
     static const uint32_t original[] = {
         0x3c020000u,  /* lui v0, 0          HI16 */
@@ -9542,6 +9738,25 @@ static void test_variable_import_linker(void) {
     all_linked = 1;
     for (i = 0; i < 5; i++) all_linked &= MEM_R32(SITES + 4u * (uint32_t)i) == linked[i];
     expect(all_linked, "variable import: the waiting import links again");
+
+    /* Two loaded exporters of one variable, as two instances of a module are (#3974): the first
+     * keeps the imports while it is loaded, and its unload passes them to the other.
+     * MUTANT: do not record the second exporter -- the imports are unlinked instead. */
+    expect(sr_hle_test_var_export_add("TestLib", LIB_NID, VAR2, EXPORTER2) == NULL &&
+               MEM_R32(SITES + 0x10u) == VAR + 4u,
+           "variable import: a second exporter leaves the first one's imports alone");
+    sr_hle_test_var_owner_remove(EXPORTER);
+    expect((MEM_R32(SITES) << 16) + (uint32_t)(int32_t)(int16_t)MEM_R32(SITES + 8u) == VAR2 + 0x10u &&
+               (MEM_R32(SITES + 4u) << 16) + (uint32_t)(int32_t)(int16_t)MEM_R32(SITES + 12u) ==
+                   VAR2 && MEM_R32(SITES + 0x10u) == VAR2 + 4u,
+           "variable import: the first exporter's unload links them to the second");
+    expect(sr_hle_test_var_export_add("TestLib", LIB_NID, VAR, EXPORTER) == NULL &&
+               MEM_R32(SITES + 0x10u) == VAR2 + 4u,
+           "variable import: the first one's return leaves them there");
+    sr_hle_test_var_owner_remove(EXPORTER2);
+    all_linked = 1;
+    for (i = 0; i < 5; i++) all_linked &= MEM_R32(SITES + 4u * (uint32_t)i) == linked[i];
+    expect(all_linked, "variable import: and the second one's unload passes them back");
 
     /* An importer that loads after its exporter links at once. */
     sr_hle_test_var_owner_remove(IMPORTER);
