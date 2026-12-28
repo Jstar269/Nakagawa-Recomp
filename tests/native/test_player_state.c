@@ -58597,16 +58597,31 @@ static int run_player_state_test(int argc, char **argv) {
     }
 
     /* 9b2. What a first start takes from the device it runs on (#5109). */
-    printf("[PLAYER_STATE_TEST] Subtest 9b2: a first start on a TV\n");
+    printf("[PLAYER_STATE_TEST] Subtest 9b2: a first start on a handheld and a TV\n");
     fflush(stdout);
     for (int form = NK_DEVICE_UNKNOWN; form <= NK_DEVICE_TV; ++form) {
         const bool tv = form == NK_DEVICE_TV;
+        const bool large = tv || form == NK_DEVICE_HANDHELD;
         nk_platform_test_set_device_form(form);
         PlayerApp *first = (PlayerApp *)calloc(1, sizeof(PlayerApp));
         assert(first != NULL);
-        char controls[NK_MAX_PATH];
+        char settings[NK_MAX_PATH], controls[NK_MAX_PATH];
+        snprintf(settings, sizeof(settings), "%s/first_start_settings.json", run_scratch_root());
         snprintf(controls, sizeof(controls), "%s/first_start_controls.json", run_scratch_root());
+        remove(settings);
         remove(controls);
+        assert(player_app_load_settings(first, settings) == NK_OK);
+        assert(first->settings.text_size_pct == (large ? 125 : 100));
+        /* A choice is kept, and a file without the key is an update's, not a first start. */
+        first->settings.text_size_pct = 100;
+        assert(player_app_save_settings(first, settings) == NK_OK);
+        assert(player_app_load_settings(first, settings) == NK_OK);
+        assert(first->settings.text_size_pct == 100);
+        FILE *old = fopen(settings, "wb");
+        assert(old != NULL && fputs("{\"schema_version\": 2}\n", old) >= 0 && fclose(old) == 0);
+        assert(player_app_load_settings(first, settings) == NK_OK);
+        assert(first->settings.text_size_pct == 100);
+
         GameRecord game;
         memset(&game, 0, sizeof(game));
         snprintf(game.disc_id, sizeof(game.disc_id), "TEST80002");
@@ -58638,10 +58653,11 @@ static int run_player_state_test(int argc, char **argv) {
         assert(input_settings_load(&first->input_settings, controls) == NK_OK);
         assert(!first->input_settings.profile.touch_pad_off);
         /* A controls file that can't be read leaves a TV on a TV's defaults. */
-        FILE *old = fopen(controls, "wb");
+        old = fopen(controls, "wb");
         assert(old != NULL && fputs("{", old) >= 0 && fclose(old) == 0);
         assert(input_settings_load(&first->input_settings, controls) != NK_OK);
         assert(first->input_settings.profile.touch_pad_off == tv);
+        remove(settings);
         remove(controls);
         free(first);
     }

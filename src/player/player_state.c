@@ -2851,6 +2851,10 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
     app->settings_found = there || !nk_platform_path_missing(target);
     if (!app->settings_found) {
         player_app_settings_init_default(&app->settings);
+        /* A first start: Large text where the screen is small or far away (#5109). A file that is
+           there keeps its own size, Standard when it has none, so an update changes nothing. */
+        const NkDeviceForm form = nk_platform_device_form();
+        if (form == NK_DEVICE_HANDHELD || form == NK_DEVICE_TV) app->settings.text_size_pct = 125;
         app->settings_notice[0] = '\0';
         return NK_OK;
     }

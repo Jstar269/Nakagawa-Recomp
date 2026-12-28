@@ -72,9 +72,9 @@ anywhere. The rule is `nk_device_form_from`, inline in `nk_platform.h`, so it co
 
 Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`), picks the
 launcher's layout, and lets a handheld's own buttons lead the launcher's prompts until a key is pressed. The words are
-the same everywhere: the launcher and the game call the machine "this device" (#4319). A TV starts with the on-screen
-touch pad off; the Controls page turns it on. What the host can do, such as build a game, never goes by the form. The
-plan, one small change at a time:
+the same everywhere: the launcher and the game call the machine "this device" (#4319). A first start on a handheld or
+a TV uses Large text (125), and a TV starts with the on-screen touch pad off; Settings and the Controls page change
+both. What the host can do, such as build a game, never goes by the form. The plan, one small change at a time:
 
 1. Windows handhelds from their SMBIOS strings, read by the Windows backend;
 2. Android gaming handhelds, which count as a phone today;
