@@ -959,7 +959,8 @@ MODULE_SCOPE = ""
 
 @lru_cache(maxsize=512)
 def _module_source_scopes(root: Path, module_path: Path, text: str,
-                          deleted: frozenset[str] = frozenset()) -> dict[str, frozenset[str]]:
+                          deleted: frozenset[str] = frozenset(), *, as_helper: bool = False,
+                          ) -> dict[str, frozenset[str]]:
     """Existing ``src/`` and ``tests/native/`` paths referenced by *module_path*, by scope.
 
     *deleted* holds the paths the change removed: a module still naming one is its reader, though the
@@ -972,6 +973,22 @@ def _module_source_scopes(root: Path, module_path: Path, text: str,
     on_disk, by_basename = _existing_source_files(root)
     existing = on_disk | deleted
     tree = ast.parse(text, filename=str(module_path))
+    if as_helper:
+        # Importing a fixture does not run the other tests in its file. Keep class-level reads,
+        # shared methods and any test class an importer names or could import with a wildcard.
+        imports = _imported_helpers(root)
+        users = [body for module, _, body in _test_module_texts(root) if str(module_path) in imports[module]]
+        users.extend(_helper_text(path) for path in _all_helpers(root)
+                     if path != str(module_path) and module_path.stem in _helper_text(path))
+        wildcard = any(re.search(r"\bimport\s+\*", body) for body in users)
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef) or not cls.name.startswith("Test"):
+                continue
+            if wildcard or text.count(cls.name) > 1 or any(cls.name in body for body in users):
+                continue
+            for method in cls.body:
+                if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) and method.name.startswith("test_"):
+                    method.body = []
     docs = _docstring_node_ids(tree)
     env = _source_path_env(tree)
 
@@ -2366,7 +2383,11 @@ def _helper_source_paths(root: Path, helper: str, deleted: frozenset[str] = froz
     ``_module_source_paths`` reads a test module."""
 
     try:
-        return _module_source_paths(root, Path(helper), _helper_text(helper), deleted)
+        path = Path(helper)
+        if path.name.startswith("test_"):
+            scopes = _module_source_scopes(root, path, _helper_text(helper), deleted, as_helper=True)
+            return frozenset().union(*scopes.values())
+        return _module_source_paths(root, path, _helper_text(helper), deleted)
     except (SyntaxError, ValueError):
         return frozenset()
 

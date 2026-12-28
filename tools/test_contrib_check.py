@@ -702,6 +702,30 @@ class TestImportedHelperSelection(unittest.TestCase):
                     self.assertEqual(selected("src/rt/driver.c"), ["tools.test_through_pkg"])
                     self.assertEqual(selected("tools/gate_stub.c"), ["tools.test_through_pkg"])
 
+    def test_importing_a_fixture_does_not_run_unrelated_test_methods(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._root(scratch)
+            (root / "tools" / "test_shared.py").write_text(dedent("""\
+                import unittest
+
+                def fixture():
+                    return "src/rt/driver.c"
+
+                class TestOther(unittest.TestCase):
+                    def test_other(self):
+                        open("src/rt/other.c")
+
+                class TestUsed(unittest.TestCase):
+                    def test_used(self):
+                        open("src/rt/used.c")
+                """), encoding="utf-8")
+            (root / "tools" / "helper.py").write_text("from test_shared import TestUsed\n", encoding="utf-8")
+            (root / "tools" / "test_user.py").write_text(
+                "import helper\nfrom test_shared import fixture\n", encoding="utf-8")
+            self.assertIn("tools.test_user", contrib_check._source_tests_for_paths(["src/rt/driver.c"], root))
+            self.assertIn("tools.test_user", contrib_check._source_tests_for_paths(["src/rt/used.c"], root))
+            self.assertEqual(contrib_check._source_tests_for_paths(["src/rt/other.c"], root), {"tools.test_shared"})
+
     def test_a_deleted_source_selects_the_tests_that_read_it(self) -> None:
         """Failing-before (#5963): the search knew only the files on disk, so a deleted one had no reader."""
         with tempfile.TemporaryDirectory() as scratch:
