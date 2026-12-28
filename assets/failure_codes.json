@@ -2092,6 +2092,12 @@
         "player"
       ]
     },
+    "ANDROID_MODULE_NAME_TOO_LONG": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
     "SIZE_MISMATCH": {
       "stage": "host",
       "in": [
