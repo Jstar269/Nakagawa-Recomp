@@ -4938,6 +4938,73 @@ static void test_ge_prim_continue_state(void) {
     s_aal_transform = 0;
 }
 
+/* #5776, PSP-3000 6.61, boot 452 (ge-exact-prims, nx-*). Compare a strip split at
+ * column 32 with one drawn whole. Only fog-col uses the new colour for the reference.
+ * The PSP drew them in transform mode; through mode follows the same rule here. */
+static void test_ge_prim_continue_strip(int transform) {
+    static const struct { const char *name; uint32_t cmd, before, after; } cases[] = {
+        { "to-flat",   0x50, 1, 0 }, { "to-smooth", 0x50, 0, 1 },
+        { "fog-on",    0x1F, 0, 1 }, { "fog-off",   0x1F, 1, 0 },
+        { "tex-on",    0x1E, 0, 1 }, { "tex-off",   0x1E, 1, 0 },
+        { "lit-amb",   0x5C, 0x80, 0xFF }, { "fog-col", 0xCF, 0x00FF00, 0xFF0000 },
+    };
+    s_aal_transform = transform;
+    aal_textures();
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const uint32_t cmd = cases[k].cmd, after = cases[k].after;
+        if (!transform && cmd != 0x50 && cmd != 0x1E) continue;   /* no light and no fog there */
+        char name[48];
+        snprintf(name, sizeof name, "prim_continue_strip[%s-%s]", cases[k].name, transform ? "transform" : "through");
+        uint32_t whole[16][64];
+        for (int split = 0; split < 2; split++) {
+            aal_fill(aal_black, 16);
+            aal_begin(0);
+            if (cmd == 0x1E) aal_texture(AAL_COORD, 9u, 9u, 0u, 3u);
+            if (cmd == 0x1F || cmd == 0xCF) {
+                W(0x1F, 1); W(0xCD, 0); W(0xCE, f24(1.0f)); W(0xCF, 0x00FF00);
+            }
+            if (cmd == 0x5C) {
+                W(0x17, 1); W(0x53, 0); W(0x54, 0); W(0x55, 0xFFFFFF);
+                W(0x58, 0xFF); W(0x5D, 0xFF);
+            }
+            W(cmd, !split && cmd == 0xCF ? after : cases[k].before);
+            for (int i = 0; i < 6; i++) {
+                const float x = (float)(i / 2) * 32.0f;
+                aal_vtx(i & 1 ? 0xFF0000FFu : 0xFFFFFFFFu, transform ? x / 512.0f : x, 0, x, i & 1 ? 16.0f : 0);
+            }
+            prim(4, split ? 4 : 6, WIDE_VERTS);
+            if (split) {
+                W(cmd, after);
+                W(0x04, (7u << 16) | 2u);
+            }
+            W(0x0F, 0); W(0x0C, 0);
+            expect(ge_run_list(LIST_WIDE, 0) == 0, name, "list did not reach END");
+            if (!split) {
+                for (int y = 0; y < 16; y++)
+                    for (int x = 0; x < 64; x++) whole[y][x] = aal_px(x, y);
+                expect(whole[8][47] != 0, name, "the reference strip is empty");
+            }
+        }
+        const GeState *g = ge_state_ptr();
+        if (cmd == 0x50) expect(g->shade_gouraud == (int)after, name, "shade mode not restored");
+        if (cmd == 0x1F) expect(g->fog_enable == (int)after, name, "fog enable not restored");
+        if (cmd == 0x1E) expect(g->tex_enable == (int)after, name, "texture enable not restored");
+        if (cmd == 0x5C) {
+            expect((aal_px(32, 8) & 255u) == 129 && (aal_px(47, 8) & 255u) == 189 &&
+                   (aal_px(63, 8) & 255u) == 253, name, "wrong red ramp across the new half");
+            continue;
+        }
+        unsigned differ = 0;
+        for (int y = 0; y < 16; y++)
+            for (int x = cmd == 0xCF ? 32 : 0; x < 64; x++) {
+                const int held = cmd == 0x1E && !after && x >= 32;
+                differ += aal_px(x, y) != whole[y][held ? 32 : x];
+            }
+        expect(!differ, name, "continued strip differs from the PSP result");
+    }
+    s_aal_transform = 0;
+}
+
 /* A primitive the backend's GPU T&L drew leaves its last vertices too, and the type 7 after it does not
  * go to the GPU T&L, which knows only the command's own vertices. */
 static unsigned s_pct_tnl, s_pct_tris;
@@ -8808,6 +8875,8 @@ int main(int argc, char **argv) {
     test_ge_prim_continue();
     test_ge_prim_continue_nothing(0);
     test_ge_prim_continue_state();
+    test_ge_prim_continue_strip(1);
+    test_ge_prim_continue_strip(0);
     test_ge_prim_continue_between_pixels();
     test_ge_prim_continue_projected();
     test_ge_prim_continue_tnl();

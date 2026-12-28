@@ -4226,12 +4226,18 @@ typedef GeVtx Vtx;
  * which draw nothing (read_pos_one). Only triangles were measured. */
 static int through_points_drawn(void) { return ((ge.vtype >> 7) & 3u) != 1u; }
 
+/* Texture off during a textured continuation leaves the last coordinate in use (#5776). */
+static struct { int held, proj; float u, v, q; } s_prim_uv;
+
 static void load_vtx(uint32_t addr, const VFmt *vf, Vtx *o) {
     vtx_linear_begin(addr, vf);
     float pz; read_pos(addr, vf, &o->x, &o->y, &pz);
     o->z = pz; o->rw = 1.0f; o->fog = 1.0f;
     o->proj = 0; o->rq = 1.0f; o->highlight = 0u;
-    read_tc(addr, vf, &o->u, &o->v);
+    if (s_prim_uv.held) {
+        o->u = s_prim_uv.u; o->v = s_prim_uv.v;
+        if (s_prim_uv.proj) ge_tex_divide(1, s_prim_uv.q, ge.tex_w, ge.tex_h, &o->u, &o->v);
+    } else read_tc(addr, vf, &o->u, &o->v);
     read_color(addr, vf, &o->r, &o->g, &o->b, &o->a);
     vtx_linear_end();
     if (s_primitive_profile_counting) {
@@ -5830,7 +5836,10 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
     o->q = 1.0f;
     o->proj = 0;
     uint32_t tmm = ge.tex_map_mode & 3;
-    if (tmm == 1) {
+    if (s_prim_uv.held) {
+        u = s_prim_uv.u; fv = s_prim_uv.v;
+        o->q = s_prim_uv.q; o->proj = s_prim_uv.proj;
+    } else if (tmm == 1) {
         float sx, sy, sz2;
         switch ((ge.tex_map_mode >> 8) & 3) {
         case 0:  sx = mx; sy = my; sz2 = mz; break;
@@ -8405,30 +8414,22 @@ typedef struct {
  * gpu/primitives/continue (every type, in through and transform mode, with VADDR sent again and with
  * VADDR left to go on; #5672).
  *
- * The vertices are kept transformed: a state change before the type 7 reaches its new vertices only.
- * Measured on a PSP-3000 (6.61, #5776): the world and view matrix, the viewport centre, the offset, the
- * texture scale, the vertex format and the end of the list. It also goes on from transform to through
- * mode and back as if nothing had changed, and a strip that began flat stays flat.
+ * Measured on a PSP-3000 (6.61, #5776). Even across lists and changes of vertex format or through
+ * mode, kept vertices retain their position, lit colour, fog factor and texture coordinates.
+ * Shading, fog enable and texture enable stay as the primitive began. Fog colour, texture address
+ * and texture size apply to the whole new part.
  *
- * Not measured:
- * - the other matrices, the viewport scale and the texture offset and map mode follow the same rule;
- * - a light, material or fog command: the kept vertex has its colour and fog already (prim_resume says so);
- * - a texture size: a kept transform-mode coordinate is a fraction of the new size, as a new one is;
- * - a strip that began smooth takes flat shading from the state at the type 7;
- * - a type 7 before any PRIM, or in through mode after a vertex with no place on the screen: not drawn. */
+ * Not measured: a change of viewport scale, or a type 7 before any PRIM or in through mode after a
+ * vertex with no place on the screen, which draws nothing. */
 static struct {
     int type;                      /* 0 to 6, or -1 before the first PRIM */
     int n, odd;
-    int flat;                      /* the primitive began with flat shading */
+    int flat, fog_enable, tex_enable;   /* how the primitive began */
     PrimKept v[2];
     /* The state the vertices were kept under. */
     uint32_t viewport_raw[6], offsetx, offsety;
     int tex_w, tex_h;
-    int fog_enable;
-    float fog[2];
-    uint32_t light_serial;
 } s_prim_tail = { .type = -1 };
-static uint32_t s_prim_light_serial;   /* bumped by every light and material command */
 
 /* The two vertices a strip or fan of this PRIM would leave, as its loop transformed them. */
 static struct { int n; CVtx clip[2]; Vtx vtx[2]; } s_prim_last;
@@ -8473,9 +8474,8 @@ static int prim_resume(DrawPrimCtx *c) {
     const int moved = memcmp(s_prim_tail.viewport_raw, ge.viewport_raw, sizeof s_prim_tail.viewport_raw) != 0 ||
                       s_prim_tail.offsetx != ge.offsetx || s_prim_tail.offsety != ge.offsety;
     const int resized = s_prim_tail.tex_w != ge.tex_w || s_prim_tail.tex_h != ge.tex_h;
-    const float fog[2] = { ge.fog_end, ge.fog_slope };
-    const int relit = s_prim_tail.light_serial != s_prim_light_serial || s_prim_tail.fog_enable != ge.fog_enable ||
-                      memcmp(s_prim_tail.fog, fog, sizeof fog) != 0;
+    if (s_prim_tail.n && memcmp(s_prim_tail.viewport_raw, ge.viewport_raw, 3 * sizeof ge.viewport_raw[0]))
+        prim_resume_note(4u, "viewport scale changed (not measured), keeping the earlier screen positions");
     for (int i = 0; i < s_prim_tail.n; i++) {
         PrimKept *k = &c->pend[i];
         *k = s_prim_tail.v[i];
@@ -8493,9 +8493,6 @@ static int prim_resume(DrawPrimCtx *c) {
             k->clip.u *= ru; k->screen.u *= ru;
             k->clip.v *= rv; k->screen.v *= rv;
         }
-        if (relit || resized)
-            prim_resume_note(4u, "a light, material, fog or texture size command came between, which is not measured; "
-                                 "the earlier vertices keep their colour, their fog and their place in the texture");
     }
     c->type = s_prim_tail.type;
     c->npend = s_prim_tail.n;
@@ -8579,9 +8576,6 @@ static void prim_keep_tail(const DrawPrimCtx *c) {
     memcpy(s_prim_tail.viewport_raw, ge.viewport_raw, sizeof s_prim_tail.viewport_raw);
     s_prim_tail.offsetx = ge.offsetx; s_prim_tail.offsety = ge.offsety;
     s_prim_tail.tex_w = ge.tex_w; s_prim_tail.tex_h = ge.tex_h;
-    s_prim_tail.fog_enable = ge.fog_enable;
-    s_prim_tail.fog[0] = ge.fog_end; s_prim_tail.fog[1] = ge.fog_slope;
-    s_prim_tail.light_serial = s_prim_light_serial;
 }
 
 /* The profiles count every vertex use of a draw as a decode (primitive_profile_note_draw,
@@ -9306,9 +9300,22 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
     const int resumed = prim_resume(&c);     /* type 7: the type and the vertices it goes on with */
     const int type = c.type;
     const VFmt vf = c.vf;
-    const int gouraud = ge.shade_gouraud;
-    if (op_type != 7) s_prim_tail.flat = !gouraud;
-    else if (resumed && s_prim_tail.flat) ge.shade_gouraud = 0;   /* restored below, as ge_imm_draw does */
+    const int gouraud = ge.shade_gouraud, fog = ge.fog_enable, tex = ge.tex_enable;
+    if (op_type != 7) {
+        s_prim_tail.flat = !gouraud;
+        s_prim_tail.fog_enable = fog;
+        s_prim_tail.tex_enable = tex;
+    } else if (resumed) {
+        ge.shade_gouraud = !s_prim_tail.flat;
+        ge.fog_enable = s_prim_tail.fog_enable;
+        ge.tex_enable = s_prim_tail.tex_enable;
+        if (ge.tex_enable && !tex && c.npend) {
+            const CVtx *last = &c.pend[c.npend - 1].clip;
+            s_prim_uv.held = 1;
+            s_prim_uv.u = last->u; s_prim_uv.v = last->v;
+            s_prim_uv.q = last->q; s_prim_uv.proj = last->proj;
+        }
+    }
     draw_prim_note_profile(type, c.total);
     primitive_profile_note_draw(type, c.total, &vf);
     draw_prim_count_list(type, count, c.total, &vf);
@@ -9358,7 +9365,10 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
     if (vf.through) draw_prim_through(&c);
     else draw_prim_transform(&c);
     if (resumed) prim_keep_tail(&c);
+    s_prim_uv.held = 0;
     ge.shade_gouraud = gouraud;
+    ge.fog_enable = fog;
+    ge.tex_enable = tex;
 }
 
 /* Immediate-mode vertex submission (GE commands 0xF0-0xF9). These commands are
@@ -10234,10 +10244,7 @@ static int ge_cmd_blend_transfer(uint32_t cmd, uint32_t data) {
 static int ge_exec_state_cmd(uint32_t cmd, uint32_t data, uint32_t addr) {
     if (ge_cmd_pipeline_state(cmd, data, addr)) return 1;
     if (ge_cmd_matrices_viewport(cmd, data)) return 1;
-    if (ge_cmd_lighting(cmd, data)) {
-        if (cmd != GE_SHADEMODE) s_prim_light_serial++;
-        return 1;
-    }
+    if (ge_cmd_lighting(cmd, data)) return 1;
     return ge_cmd_texture(cmd, data) ||
            ge_cmd_blend_transfer(cmd, data);
 }
