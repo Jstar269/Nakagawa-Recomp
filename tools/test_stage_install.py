@@ -3704,6 +3704,12 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn("python tools/stage_install.py --stage-release-docs $Layout $Version\n"
                       "    if ($LASTEXITCODE -ne 0) { throw", layout)
         self.assertNotIn("RELEASE_NOTES_v", layout)
+        # The audit needs the whole export, and the SBOMs describe the finished layout (#5987).
+        steps = ["--provenance-ledger $TrustedLedger", "--provenance-self-consistency", "--assets-once $Layout",
+                 "--stage-release-docs $Layout", "tools/generate_sbom.py --package-dir $Bin", "tools/verify_sbom.py"]
+        places = [layout.index(step, layout.index("Remove-Item -LiteralPath $ExportGit")) for step in steps]
+        self.assertEqual(places, sorted(places))
+        self.assertEqual([layout.count(step) for step in steps[2:]], [1, 1, 1, 1])
 
     def test_notes_pointer_and_offline_links_follow_the_version(self):
         original = self.notes.read_bytes()
@@ -3719,6 +3725,46 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn("[![badge](https://example.org)](source/docs/HELP.md)", readme)
         self.assertIn('href="source/docs/HELP.md"', readme)
         self.assertEqual(self.notes.read_bytes(), original)
+
+    def test_media_no_page_shows_stays_out_of_the_package(self):
+        # #5987: the website's own clip and pictures. A page that only names a file does not keep it.
+        media = self.source / "docs/media"
+        (media / "old").mkdir(parents=True)
+        shown = ("a b.png", "badge.png", "clip-page.mp4", "from-root.png", "html.png", "lines.png", "poster.png",
+                 "ref.png", "shown.png", "site.png", "wide-2x.png", "wide.png")
+        for name in (*shown, "named.png", "old/title.png", "rally.mp4"):
+            (media / name).write_bytes(b"synthetic " + name.encode())
+        (self.source / "docs/HELP.md").write_text(
+            '# Help\n![shown](media/shown.png "title") [clip](media/clip-page.mp4#t=5)\n'
+            '<img src="media/html.png">\n![space](<media/a%20b.png>)\n'
+            '<source srcset="media/wide.png 1x, media/wide-2x.png 2x">\n<video poster="media/poster.png">\n'
+            "[![badge](media/badge.png)](HELP.md)\n[ref]: media/ref.png\n", encoding="utf-8")
+        (self.source / "NOTICE.md").write_text(
+            "The file docs/media/named.png and `docs/media/rally.mp4` are on the website:\n"
+            "[rally](https://example.org/media/rally.mp4)\n", encoding="utf-8")
+        (self.source / "docs/index.html").write_text(
+            '<img src="media/site.png" alt="">\n<img\n  alt="" src="media/lines.png">\n', encoding="utf-8")
+        readme = self.layout / "README.md"
+        readme.write_text(readme.read_text(encoding="utf-8") + "![root](docs/media/from-root.png)\n", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.stage(), (0, ""))
+        kept = sorted(path.relative_to(media).as_posix() for path in media.rglob("*") if path.is_file())
+        self.assertEqual(kept, sorted(shown))
+        self.assertEqual(out.getvalue().splitlines(), [
+            f"stage_install: left out source/docs/media/{name}; no page in the package shows it"
+            for name in ("named.png", "old/title.png", "rally.mp4")])
+
+    def test_no_page_of_the_repository_shows_a_file_the_packages_leave_out(self):
+        # A form the link reader does not know (a style's url(), a new attribute) would lose a page its picture.
+        repository = TOOLS.parent
+        pages = [path for pattern in ("*.md", "docs/**/*.md", "docs/**/*.html") for path in repository.glob(pattern)]
+        shown = {path for page in pages for path in stage_install.lint_docs.linked_files(page)}
+        media = {path for path in (repository / "docs/media").rglob("*") if path.is_file()}
+        self.assertTrue(media & shown)
+        for path in sorted(media - shown):
+            place = re.compile(r"""["'(<]\s*(?:\.\./)*(?:docs/)?media/""" + re.escape(path.name))
+            self.assertEqual([page.name for page in pages if place.search(page.read_text(encoding="utf-8"))], [], path)
 
     def test_every_page_the_players_text_names_is_in_the_package_docs(self):
         # A card such as "docs/FAILURE_CODES.md, MIGRATION_PATH_TOO_LONG, has the steps" sends the

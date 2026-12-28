@@ -2075,8 +2075,24 @@ _ARCHIVE_SUFFIXES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.
 RELEASE_DOCS = ("PREVIEW_RELEASE.md", "SETUP.md", "SMOKE_TEST.md", "FAILURE_CODES.md", "COMPATIBILITY.md")
 
 
-def stage_release_docs(layout: Path, version: str) -> None:
-    """Stage the Windows ZIP's reader pages and check their links before either layout is sealed."""
+def _leave_out_unshown_media(source: Path, pages: list[Path]) -> list[str]:
+    """Remove the pictures and clips in ``source``'s docs/media that none of ``pages`` links or shows (#5987).
+
+    They are the project website's, which has its own copies. Returns the names removed.
+    """
+    shown = {path for page in pages for path in lint_docs.linked_files(page)}
+    media = source / "docs" / "media"
+    unshown = sorted(path for path in media.rglob("*") if path.is_file() and path not in shown)
+    for path in unshown:
+        path.unlink()
+    return [path.relative_to(media).as_posix() for path in unshown]
+
+
+def stage_release_docs(layout: Path, version: str) -> list[str]:
+    """Stage a release archive's reader pages and check their links before either layout is sealed.
+
+    Returns the files of source/docs/media left out because no page in the layout shows them.
+    """
     if not re.fullmatch(_VERSION, version):
         raise InstallError(f"Invalid release version: {version}")
     layout = layout.resolve()
@@ -2095,7 +2111,9 @@ def stage_release_docs(layout: Path, version: str) -> None:
         if linked != text:
             page.write_text(linked, encoding="utf-8", newline="\n")
     # The approved bundle's notices are already attested. Never edit them here.
-    for page in (*copies, *(layout / "bin").glob("*.md"), *source.rglob("*.md")):
+    pages = [*copies, *(layout / "bin").glob("*.md"), *source.rglob("*.md")]
+    left_out = _leave_out_unshown_media(source, [*pages, *source.rglob("*.html")])
+    for page in pages:
         root = source if page.is_relative_to(source) else layout
         problems = lint_docs.lint_doc_links_and_topology(page, root)
         if problems:
@@ -2108,6 +2126,7 @@ def stage_release_docs(layout: Path, version: str) -> None:
         "To play a PSP game, you need your own copy.\n",
         encoding="utf-8", newline="\r\n",
     )
+    return left_out
 
 
 def is_auxiliary_asset(name: str) -> bool:
@@ -2416,7 +2435,8 @@ def main(argv=None) -> int:
     parser.add_argument("--dest", type=Path,
                         help="install folder outside the source tree")
     parser.add_argument("--stage-release-docs", nargs=2, metavar=("LAYOUT", "VERSION"),
-                        help="stage the Windows release notes and check the packaged pages offline")
+                        help="stage the release notes, leave out the docs/media files no packaged page shows, "
+                             "and check the packaged pages offline")
     parser.add_argument("--assets-once", type=Path, metavar="LAYOUT",
                         help="instead of installing, take the fonts, the music and the disc list out of a release "
                              "layout's source/, where its bin/assets holds the same files")
@@ -2493,7 +2513,8 @@ def main(argv=None) -> int:
             parser.error("--stage-release-docs takes only the layout and release version")
         layout, version = args.stage_release_docs
         try:
-            stage_release_docs(Path(layout), version)
+            for name in stage_release_docs(Path(layout), version):
+                print(f"stage_install: left out source/docs/media/{name}; no page in the package shows it")
         except (InstallError, OSError, UnicodeError) as exc:
             print(f"stage_install: FAIL: {exc}", file=sys.stderr)
             return 1
