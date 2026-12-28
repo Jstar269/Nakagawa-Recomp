@@ -325,8 +325,9 @@ typedef struct ModuleEntryThread {
     int priority;
     uint32_t stack_size;
     uint32_t attr;
+    int self_stop;
 } ModuleEntryThread;
-#define MODULE_STOP_THREAD_DEFAULT ((ModuleEntryThread){SCE_KERNEL_MODULE_INIT_PRIORITY, 0u, 0u})
+#define MODULE_STOP_THREAD_DEFAULT ((ModuleEntryThread){SCE_KERNEL_MODULE_INIT_PRIORITY, 0u, 0u, 0})
 #define SCE_KERNEL_TH_USER_DEFAULT_STACK   0x40000u
 #define SCE_KERNEL_TH_USER_MODE            0x80000000u
 /* The system library's module_start_thread_parameter variable (tools/codegen.py
@@ -420,13 +421,30 @@ static uint32_t module_start_thread(const LoadedModule *mod, uint32_t option,
         stack_size = mod->info.start_thread_stack_size;
         declared_attr = mod->info.start_thread_attr;
     }
-    ModuleEntryThread t = {priority, stack_size, 0u};
+    ModuleEntryThread t = {priority, stack_size, 0u, 0};
     uint32_t error = read_module_sm_option(option, &t, &k_module_start_entry);
     if (error != 0u) return error;
     if (t.stack_size == 0u) t.stack_size = SCE_KERNEL_TH_USER_DEFAULT_STACK;
     t.attr = ((declared_attr | t.attr) & ~0xf0000000u) | SCE_KERNEL_TH_USER_MODE;
     *thread = t;
     return 0u;
+}
+
+/* PSP-HLE-MODULE-SELF-001 (hle-module-self-live, boot 454): module_stop gets a stack copy.
+ * The word past RAM is zero. For a short source, keep the readable bytes and zero the rest
+ * in the argument slot sched_start_thread uses, just below the 0x100-byte k0 block. */
+static int self_stop_args(uint32_t uid, uint32_t len, uint32_t *argp) {
+    SrThreadInfo info;
+    if (sched_thread_info(uid, &info) != 0 || info.stackSize < 0x100u ||
+        len > info.stackSize - 0x100u || !sr_guest_span_writable(info.stack, info.stackSize))
+        return 0;
+    if (*argp && sr_guest_span_readable(*argp, len)) return 1;
+    uint32_t dst = info.stack + info.stackSize - 0x100u - ((len + 15u) & ~15u);
+    if (dst < info.stack || !sr_guest_span_writable(dst, len)) return 0;
+    for (uint32_t i = 0; i < len; ++i)
+        MEM_W8(dst + i, *argp && sr_guest_span_readable(*argp + i, 1u) ? MEM_R8(*argp + i) : 0u);
+    *argp = dst;
+    return 1;
 }
 
 /* module_start and module_stop are module-manager entries, so each runs in a guest thread of
@@ -450,7 +468,7 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
     /* uOFW start-stopModule.c checks the block only when argp is not NULL; a NULL block with
      * a length starts the thread with no argument, as sched_start_thread models it. */
     if (argp != 0u && arglen != 0u && (((argp | arglen | (argp + arglen)) & 0x80000000u) != 0u ||
-                                       !sr_guest_span_readable(argp, arglen)))
+                                       (!thread.self_stop && !sr_guest_span_readable(argp, arglen))))
         return MODULE_MGR_ILLEGAL_ADDR;
     /* The module manager creates the entry thread with sceKernelCreateThread (uOFW
      * modulemgr.c, _PrologueModule and _StopModule), whose user-thread priority range is
@@ -487,6 +505,11 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
         fprintf(stderr, "PRX_MODULE_%s_THREAD_GP_SYNTHETIC: failed to seed $gp; refusing\n",
                 k->tag);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
+    }
+    if (thread.self_stop && arglen && !self_stop_args(thread_uid, arglen, &argp)) {
+        (void)sched_delete_thread(thread_uid);
+        fprintf(stderr, "PRX_SELFSTOP_ARG_COPY: cannot fit %u bytes on the stop stack\n", arglen);
+        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     }
     uint32_t rc = sched_start_thread(thread_uid, arglen, argp);
     if (rc != 0u) {
@@ -2335,14 +2358,7 @@ static uint32_t self_stop_unload(CpuState *s, LoadedModule *mod, uint32_t status
                                  uint32_t argp, uint32_t status_ptr,
                                  ModuleEntryThread stop_thread) {
     const uint32_t modid = mod->uid, thread_uid = sched_current_uid();
-    /* Differs from PSP-HLE-SELFSTOP-001: the PSP took (0, 4, argp past RAM) and ran module_stop
-     * with an argp of its own choosing, which the record does not give (#2397). Until that value
-     * is known, an unreadable argument block is refused by name. */
-    if (arglen != 0u && (!argp || !sr_guest_span_readable(argp, arglen))) {
-        fprintf(stderr, "PRX_SELFSTOP_ARGP_UNREADABLE_SYNTHETIC: arglen=%u argp=0x%08x; refusing "
-                        "(the argp the PSP hands module_stop here is unmeasured)\n", arglen, argp);
-        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    }
+    stop_thread.self_stop = 1;
     if (mod->module_stop != 0u) {
         if (sr_lookup(mod->module_stop) == NULL)
             return SCE_KERNEL_ERROR_CAN_NOT_STOP;
@@ -2621,8 +2637,8 @@ static int module_is_main_program(const LoadedModule *mod) {
  *
  * From a module that a call loaded and that is running, it is self_stop_unload() above, after the
  * checks selfunload.expected and uOFW give: a status pointer in the kernel segment answers
- * 0x800200d3 before module_stop runs. When another thread of the module can still run, the module
- * stays in memory, stopped, and the exit hook names it.
+ * 0x800200d3 before module_stop runs. PSP-HLE-MODULE-SELF-001: the module goes and a sleeping
+ * sibling stays asleep. A ready or running sibling is unmeasured. The exit hook keeps the image.
  *
  * From the main program, only the CALLING thread ends, with the given status: on hardware the
  * kernel stops the program and control never returns to the caller, but a title's main module

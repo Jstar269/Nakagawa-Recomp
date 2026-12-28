@@ -281,7 +281,7 @@ typedef struct {
     int used;
     char name[32];         /* pspautotests tests/threads/vpl/refer.expected prints name=refer */
     VplSpan *free;
-    int nfree, free_cap;
+    int nfree, free_cap, next_free;
     VplAlloc *allocs;
     int nallocs, allocs_cap;
     VplWaiter waiters[VPL_MAX_WAITERS];

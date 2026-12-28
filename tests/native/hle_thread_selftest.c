@@ -2612,7 +2612,7 @@ static uint32_t s_rt_start_words[2];
 static struct {
     uint32_t nid, args[4], result, uid_seen;
     int returned, sibling;   /* sibling: another thread of the module is left ready */
-    uint32_t sibling_uid;
+    uint32_t sibling_uid, sleeper;
 } s_rt_self;
 static uint32_t s_rt_start_result;
 static uint32_t rt_guest_thread(CpuState *s, uint32_t entry, uint32_t priority);
@@ -2644,6 +2644,10 @@ static void rt_alpha_stop(CpuState *s) {
 }
 
 static void rt_alpha_query(CpuState *s) {
+    if (s_rt_self.sleeper && s_rt_self.sleeper == sched_current_uid()) {
+        (void)sr_syscall(s, NID_SCE_KERNEL_SLEEP_THREAD);
+        return;
+    }
     if (s_rt_self.nid) {
         const uint32_t nid = s_rt_self.nid;
         s_rt_self.nid = 0u;
@@ -3175,6 +3179,40 @@ static int rt_import_call(CpuState *cpu, uint32_t nid, uint32_t a0) {
     return answered;
 }
 
+/* PSP-HLE-MODULE-SELF-001, hle-module-self-live (PSP-3000 6.61, boot 454). */
+static void test_self_stop_with_sleeper(const char *path, uint32_t nid, uint32_t status) {
+    CpuState cpu = {0};
+    const uint32_t before = rt_total_free();
+    uint32_t uid = rt_load(path, 0u);
+    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid, "self-stop: module starts");
+    const uint32_t entry = s_rt_alpha_base + RT_QUERY;
+    uint32_t sleeper = rt_guest_thread(&cpu, entry, 0x24u);
+    s_rt_self.sleeper = sleeper;
+    const unsigned stops = s_rt_stop_calls;
+    MEM_W32(RT_STATUS_ADDR, UINT32_MAX);
+    s_rt_self.nid = nid;
+    s_rt_self.args[0] = status;
+    s_rt_self.args[1] = s_rt_self.args[2] = 0u;
+    s_rt_self.args[3] = RT_STATUS_ADDR;
+    s_rt_self.returned = 0;
+    expect(rt_join(rt_guest_thread(&cpu, entry, 0x28u)) == status && !s_rt_self.returned,
+           "self-stop: the caller ends with its status");
+    expect(s_rt_stop_calls == stops + 1u && MEM_R32(RT_STATUS_ADDR) == (nid == 0x8f2df740u ? 0u : UINT32_MAX),
+           "self-stop: module_stop runs once and WithStatus writes zero");
+    SrThreadInfo info;
+    expect(sched_thread_info(sleeper, &info) == 0 && info.status == 4u && info.waitType == PSP_WAIT_SLEEP,
+           "self-stop: the other thread is still asleep");
+    cpu.r[4] = entry;
+    expect(sr_syscall(&cpu, 0xd8b73127u) == 0x8002012eu && !sr_hle_test_image_count() &&
+               !sr_module_code_is_bound(&s_rt_alpha_code, NULL), "self-stop: the image is gone");
+    cpu.r[4] = sleeper;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TERMINATE_THREAD) == 0u && sched_is_dormant(sleeper),
+           "self-stop: the sleeping thread can still be terminated");
+    expect(sched_delete_thread(sleeper) == 0u && rt_total_free() == before,
+           "self-stop: all module and thread memory is back");
+    s_rt_self.sleeper = 0u;
+}
+
 /* A module's own start result and its self-unload, on a module the guest allocator placed.
  * pspautotests tests/modules/selfunload/selfunload.expected: the caller is module code on a thread
  * the main program created and joins.
@@ -3201,6 +3239,10 @@ static void rt_self_unload_main(CpuState *main_cpu) {
         {SELF_STATUS, 0x1234u, 2u, 0x777u, 0x80020138u, 2u, 0, "StopUnloadSelfModuleWithStatus, stop 2"},
         /* PSP-HLE-MODULE-CALLS-002 me-self-stop-refused. */
         {SELF_STATUS, 0x11u, 1u, 0x777u, 0x80020136u, 1u, 0, "StopUnloadSelfModuleWithStatus, stop 1"},
+        /* PSP-HLE-MODULE-SELF-001, hle-module-self-live. */
+        {SELF_STOP, 0x12u, 0u, 0x12u, 0u, UINT32_MAX, 1, "status 0x12"},
+        {SELF_STOP, (uint32_t)-17, 0u, 0x800200d2u, 0u, UINT32_MAX, 1, "status -17"},
+        {SELF_STOP, 0u, 0x44u, 0x777u, 0x80020138u, UINT32_MAX, 0, "stop 0x44"},
     };
     char msg[160];
     CpuState call;
@@ -3241,6 +3283,9 @@ static void rt_self_unload_main(CpuState *main_cpu) {
                        rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                    "self unload: a module that stayed stops and unloads afterwards");
     }
+
+    test_self_stop_with_sleeper(alpha_guest, SELF_STATUS, 0x11u);
+    test_self_stop_with_sleeper(alpha_guest, SELF_STOP, 0u);
 
     /* "StopUnloadSelfModule, kernel status pointer" (the same check, uOFW start-stopModule.c):
      * refused before module_stop runs. Then the main program's own call: only its thread ends. */
@@ -77622,17 +77667,14 @@ static void test_vpl_blocking_waits(void) {
     expect(selftest_vpl_free(vpool, addr1) == 0, "VPL: free reused block succeeds");
     expect(selftest_vpl_delete(vpool) == 0, "VPL: DeleteVpl succeeds");
 
-    /* ---- 1b. A request no block of the pool can ever hold is refused, not waited on ----
-     * A 256-byte pool hands out 224 bytes (PSP-B1-01): 216 bytes fit, 217 or 256 never can.
-     * Their code is UNMEASURED (the pspautotests "more than the pool" code); a blocking allocate
-     * must not wait for space that cannot exist. */
+    /* hle-async-pools: 217 is within poolSize but leaves no room for the header. */
     vpool = selftest_vpl_create(256);
     expect(vpool != 0u && vpool < 0x80000000u, "VPL: CreateVpl for the never-fits cells succeeds");
     MEM_W32(out1, 0xfeedfaceu);
-    expect(selftest_vpl_try_allocate(vpool, 217, out1) == 0x800201b7u &&
+    expect(selftest_vpl_try_allocate(vpool, 217, out1) == VPL_NO_SPACE_ERR &&
                selftest_vpl_try_allocate(vpool, 256, out1) == 0x800201b7u &&
                MEM_R32(out1) == 0xfeedfaceu,
-           "VPL: TryAllocate of a request whose cost exceeds the pool is 0x800201B7");
+           "VPL: TryAllocate distinguishes no space from a request above poolSize");
     expect(selftest_vpl_allocate(vpool, 256, out1, 0) == 0x800201b7u && MEM_R32(out1) == 0xfeedfaceu,
            "VPL: a blocking Allocate that can never fit returns 0x800201B7 instead of waiting");
     expect(selftest_vpl_try_allocate(vpool, 216, out1) == 0u, "VPL: 216 bytes still fit the empty pool");
@@ -77852,14 +77894,14 @@ static void test_fpl_free_bounds_do_not_wrap(void) {
     uint32_t a = MEM_R32(out);
     expect(selftest_fpl_try_allocate(pool, out) == 0u, "FPL bounds: second allocate succeeds");
     uint32_t b = MEM_R32(out);
-    expect(a != 0xfffffffeu && b != 0xfffffffeu && (a < b ? b - a : a - b) == 2u,
+    expect(a != 0xfffffffeu && b != 0xfffffffeu && b - a == 4u,
            "FPL bounds: both blocks lie in the pool, none at the refused address");
     expect(selftest_fpl_try_allocate(pool, out) == FPL_NO_MEMORY_ERR,
            "FPL bounds: the pool holds two blocks, then NO_MEMORY");
     uint32_t lo = a < b ? a : b;
-    expect(selftest_fpl_free(pool, lo + 4u) == POOL_NOT_A_BLOCK_ERR,
+    expect(selftest_fpl_free(pool, lo + 8u) == POOL_NOT_A_BLOCK_ERR,
            "FPL bounds: FreeFpl one block past the end is 0x800201B6");
-    expect(selftest_fpl_free(pool, lo) == 0u && selftest_fpl_free(pool, lo + 2u) == 0u,
+    expect(selftest_fpl_free(pool, lo) == 0u && selftest_fpl_free(pool, lo + 4u) == 0u,
            "FPL bounds: both blocks free");
     (void)selftest_fpl_delete(pool);
 
@@ -79220,11 +79262,10 @@ static void test_fpl_create_alignment_option(void) {
         if ((int32_t)pool > 0) (void)selftest_fpl_delete(pool);
     }
 
-    /* An option pointer the guest cannot read is refused, not ignored (UNMEASURED code, the
-     * project's model; see h_CreateFpl). */
+    /* hle-async-pools: a kernel option address. */
     pool = selftest_fpl_create_opt(0x10u, 2u, 0xfffffff0u);
-    snprintf(msg, sizeof msg, "FPL unreadable option pointer is ILLEGAL_ADDR 0x80000103, got 0x%08x", pool);
-    expect(pool == 0x80000103u, msg);
+    snprintf(msg, sizeof msg, "FPL kernel option pointer is 0x800200D3, got 0x%08x", pool);
+    expect(pool == POOL_KERNEL_ADDR_ERR, msg);
     if ((int32_t)pool > 0) (void)selftest_fpl_delete(pool);
 
     test_fpl_aligned_pool_wakes_waiter_with_aligned_block();
@@ -79729,7 +79770,25 @@ static void test_fpl_calls_are_quiet_without_trace(void) {
     (void)selftest_fpl_delete(pool);
 }
 
+/* hle-async-pools, pool-alarm. */
+static uint32_t s_alarm_fpl, s_alarm_vpl;
+static void pool_alarm(CpuState *s) {
+    expect(selftest_fpl_allocate(s_alarm_fpl, FPL_OUTPTR, 0u) == 0x80020064u,
+           "pool alarm: AllocateFpl is illegal");
+    expect(selftest_vpl_allocate(s_alarm_vpl, 8u, VPL_OUTPTR, 0u) == 0x80020064u,
+           "pool alarm: AllocateVpl is illegal");
+    expect(selftest_fpl_try_allocate(s_alarm_fpl, FPL_OUTPTR) == 0u &&
+               selftest_vpl_try_allocate(s_alarm_vpl, 8u, VPL_OUTPTR) == 0u,
+           "pool alarm: both Try calls work");
+    expect(selftest_fpl_free(s_alarm_fpl, MEM_R32(FPL_OUTPTR)) == 0x80020064u,
+           "pool alarm: FreeFpl is illegal");
+    expect(selftest_vpl_free(s_alarm_vpl, MEM_R32(VPL_OUTPTR)) == 0x80020064u,
+           "pool alarm: FreeVpl is illegal");
+    s->r[2] = 0u;
+}
+
 /* Pool bounds measured on the PSP-3000 (docs/HARDWARE_ORACLE.md, #2397):
+ * - hle-async-pools (6.61, 2026-12-27, boot 453): fpl-*, vpl-* and pool-alarm.
  * - PSP-HLE-KERNEL-STATUS-002 (case hle-kernel-pool-bounds, 2026-11-10, boot 173): partition 2,
  *   attribute 0, NULL options. sceKernelCreateFpl with block size 0 and one block is 0x800201B7,
  *   with block size 0x7FFFFFFF and one block 0x80020190, and neither makes a pool. A 0x1000-byte
@@ -79750,6 +79809,50 @@ static void test_kernel_pool_bounds_measured(void) {
            "pool bounds: CreateFpl of a 0x7FFFFFFF-byte block is 0x80020190 (PSP-HLE-KERNEL-STATUS-002)");
     expect(sr_hle_test_partition_free_block_count() == blocks_before,
            "pool bounds: a refused CreateFpl leaves the partition as it was");
+    expect(selftest_fpl_create(4u, 0u) == 0x800201b7u, "FPL: zero blocks is illegal");
+    static const struct { uint32_t size, option, stride; } strides[] = {
+        {1, 0, 4}, {4, 0, 4}, {5, 0, 8}, {9, 0, 12}, {0x11, 0, 0x14}, {0x42, 0, 0x44},
+        {5, 4, 8}, {5, 7, 32}, {5, 8, 32}, {5, 12, 32}, {5, 0x100, 32},
+    };
+    MEM_W32(VPL_INFO + 4u, 32u);
+    for (size_t i = 0; i < sizeof strides / sizeof strides[0]; ++i) {
+        MEM_W32(VPL_INFO, strides[i].option);
+        uint32_t fpl = selftest_fpl_create_opt(strides[i].size, 2u, VPL_INFO);
+        expect(selftest_fpl_try_allocate(fpl, FPL_OUTPTR) == 0u &&
+                   selftest_fpl_try_allocate(fpl, FPL_OUTPTR + 4u) == 0u &&
+                   MEM_R32(FPL_OUTPTR + 4u) - MEM_R32(FPL_OUTPTR) == strides[i].stride,
+               "FPL: block stride follows the option size and minimum alignment");
+        (void)selftest_fpl_delete(fpl);
+    }
+    uint32_t fpl = selftest_fpl_create(1u, 4u), held[4];
+    const unsigned order[] = {2, 0, 3, 1};
+    for (unsigned i = 0; i < 4; ++i) {
+        expect(selftest_fpl_try_allocate(fpl, FPL_OUTPTR) == 0u, "FPL: take a block");
+        held[i] = MEM_R32(FPL_OUTPTR);
+    }
+    for (unsigned i = 0; i < 4; ++i)
+        expect(selftest_fpl_free(fpl, held[order[i]]) == 0u, "FPL: free out of order");
+    for (unsigned i = 0; i < 4; ++i)
+        expect(selftest_fpl_try_allocate(fpl, FPL_OUTPTR) == 0u && MEM_R32(FPL_OUTPTR) == held[order[i]],
+               "FPL: reuse in free order");
+    (void)selftest_fpl_delete(fpl);
+
+    expect(selftest_vpl_create(0u) == 0x800201b7u, "VPL: zero size is illegal");
+    static const struct { uint32_t size, reported; } sizes[] = {
+        {8, 0xffffffe8u}, {0x20, 0xffffffe8u}, {0x28, 0xffffffe8u}, {0x30, 0xffffffe8u},
+        {0x37, 0x18}, {0x3f9, 0x3e0}, {0x3fc, 0x3e0}, {0x400, 0x3e0},
+        {0x401, 0x3e8}, {0x404, 0x3e8}, {0x407, 0x3e8},
+    };
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        CpuState refer = {0};
+        uint32_t pool = selftest_vpl_create(sizes[i].size);
+        MEM_W32(VPL_INFO, 52u);
+        refer.r[4] = pool;
+        refer.r[5] = VPL_INFO;
+        expect(sr_syscall(&refer, NID_VPL_REFER) == 0u && MEM_R32(VPL_INFO + 40u) == sizes[i].reported,
+               "VPL: measured poolSize");
+        (void)selftest_vpl_delete(pool);
+    }
 
     uint32_t vpl = selftest_vpl_create(0x1000u);
     expect(vpl != 0u && vpl < 0x80000000u, "pool bounds: CreateVpl of 0x1000 bytes returns a UID");
@@ -79798,6 +79901,68 @@ static void test_kernel_pool_bounds_measured(void) {
     expect(sr_syscall(&cpu, NID_VPL_REFER) == 0u && MEM_R32(VPL_INFO + 44) == 992u,
            "pool bounds: freeing every block restores 992 free bytes");
     expect(selftest_vpl_delete(vpl) == 0u, "pool bounds: DeleteVpl of the 1024-byte pool returns 0");
+
+    extern uint32_t sr_hle_test_partition_heap_ptr(void);
+    sr_hle_test_partition_reset();
+    uint32_t base = sr_hle_test_partition_heap_ptr();
+    vpl = selftest_vpl_create(0x400u);
+    expect(selftest_vpl_try_allocate(vpl, 0x3e1u, VPL_OUTPTR) == 0x800201b7u,
+           "VPL: one byte over poolSize is illegal");
+    for (uint32_t n = 0x3d9u; n <= 0x3e0u; ++n)
+        expect(selftest_vpl_try_allocate(vpl, n, VPL_OUTPTR) == VPL_NO_SPACE_ERR,
+               "VPL: the last eight sizes are legal but cannot fit");
+    SelftestPoolWaiterCtx w = {.uid = 0x13au, .pool_uid = vpl, .req_size = 0x3e0u,
+                               .outptr = VPL_OUTPTR, .toptr = VPL_INFO};
+    MEM_W32(w.toptr, 500u);
+    w.tcb = fixture_thread(w.uid, TH_READY, 32);
+    w.tcb->started = 1;
+    w.tcb->coro = sr_coro_create(selftest_vpl_waiter_fiber_body, &w, (size_t)4 << 20);
+    s_cur = (int)(w.tcb - s_tcb);
+    sr_coro_switch(w.tcb->coro);
+    expect(!w.returned && w.tcb->state == TH_WAIT_OBJ, "VPL: a request for poolSize waits");
+    s_vtime_us += 500u;
+    scheduler_service_pending();
+    if (!w.returned) sr_coro_switch(w.tcb->coro);
+    expect(w.returned && w.ret == 0x800201a8u && MEM_R32(w.toptr) == 0u,
+           "VPL: a request for poolSize times out with zero left");
+    sr_coro_destroy(w.tcb->coro);
+    w.tcb->coro = NULL;
+    s_cur = -1;
+    int placed = 1;
+    for (unsigned i = 0; i < 62; ++i)
+        if (selftest_vpl_try_allocate(vpl, i < 2 ? 1u : 8u, VPL_OUTPTR) ||
+            MEM_R32(VPL_OUTPTR) != base + 0x3f0u - 16u * i) placed = 0;
+    expect(placed && selftest_vpl_try_allocate(vpl, 1u, VPL_OUTPTR) == VPL_NO_SPACE_ERR,
+           "VPL: 62 blocks from +0x3f0 down to +0x20 fill the pool");
+    (void)selftest_vpl_delete(vpl);
+
+    /* Exercise the vpl-holes and vpl-fit rule with three separate holes. */
+    vpl = selftest_vpl_create(0x400u);
+    for (unsigned i = 0; i < 6; ++i) {
+        expect(selftest_vpl_try_allocate(vpl, 0x40u, VPL_OUTPTR) == 0u, "VPL: carve 0x40");
+        blocks[i] = MEM_R32(VPL_OUTPTR);
+    }
+    for (unsigned i = 0; i <= 4; i += 2)
+        expect(selftest_vpl_free(vpl, blocks[i]) == 0u, "VPL: free alternate blocks");
+    const uint32_t next[] = {blocks[4] + 0x30u, blocks[4] + 0x18u, blocks[2], blocks[0], blocks[5] - 0x48u};
+    for (unsigned i = 0; i < 5; ++i)
+        expect(selftest_vpl_try_allocate(vpl, i < 2 ? 0x10u : 0x40u, VPL_OUTPTR) == 0u &&
+                   MEM_R32(VPL_OUTPTR) == next[i], "VPL: split the last hole, search up, then wrap");
+    (void)selftest_vpl_delete(vpl);
+
+    alm_fixture();
+    sr_test_register_guest_fn(ALM_HANDLER_ENTRY, pool_alarm);
+    s_alarm_fpl = selftest_fpl_create(4u, 1u);
+    s_alarm_vpl = selftest_vpl_create(0x400u);
+    (void)alm_set(500u, ALM_HANDLER_ENTRY, 0u);
+    s_vtime_us += 500u;
+    scheduler_service_pending();
+    expect(selftest_fpl_free(s_alarm_fpl, MEM_R32(FPL_OUTPTR)) == 0u &&
+               selftest_vpl_free(s_alarm_vpl, MEM_R32(VPL_OUTPTR)) == 0u,
+           "pool alarm: both blocks are still held");
+    (void)selftest_fpl_delete(s_alarm_fpl);
+    (void)selftest_vpl_delete(s_alarm_vpl);
+    sr_test_guest_fn_reset();
 }
 
 /* =========================================================================
@@ -88147,7 +88312,21 @@ static uint32_t s_selfstop_stop_argp;
 static void selfstop_zero_result_stop_fn(CpuState *s) {
     s_lifecycle_stop_calls++;
     s_lifecycle_stop_arglen = s->r[4];
-    s_selfstop_stop_argp = s->r[5]; /* Record the pointer itself, without reading it. */
+    s_selfstop_stop_argp = s->r[5];
+    if (s->r[4]) {
+        uint32_t base, size, p = s->r[5], len = s->r[4];
+        int copied = sched_current_thread_stack_range(&base, &size) && len >= 4u && len <= size &&
+                     p >= base && p - base <= size - len && p != s_selfstop_guest_args[2] &&
+                     sr_guest_span_readable(p, len);
+        expect(copied, "self-stop: module_stop receives a copy on its own stack");
+        if (copied) {
+            expect(MEM_R32(p) == (s_selfstop_guest_args[2] == SR_GUEST_RAM_END ? 0u : 0x11223344u),
+                   "self-stop: the first word is copied or zero past RAM");
+            if (len == 8u)
+                expect(MEM_R32(p + 4u) == (s_selfstop_guest_args[2] == SELFSTOP_ARG_ADDR ? 0x55667788u : 0u),
+                       "self-stop: the second word is copied or zero past RAM");
+        }
+    }
     s->r[2] = 0u;
 }
 
@@ -88157,15 +88336,17 @@ static void test_self_stop_unload_measured_forms(void) {
     const uint32_t entry = LIFECYCLE_MOD_B_BASE + LIFECYCLE_START_OFF;
     const uint32_t address_nid = 0xd8b73127u, export_pc = LIFECYCLE_MOD_B_BASE + LIFECYCLE_PATCH_OFF_A_1;
     const struct {
-        uint32_t first, arglen, argp, refusal;
+        uint32_t first, arglen, argp;
     } cases[] = {
-        {0u, 0u, 0u, 0u}, /* PSP-HLE-SELFSTOP-001: self-stop-arg0 */
-        {1u, 0u, 0u, 0u}, /* PSP-HLE-SELFSTOP-001: self-stop-arg1 */
-        /* PSP-HLE-SELFSTOP-001's past-RAM cell unloaded with a substituted pointer.
-         * The host deliberately refuses an unreadable span instead. */
-        {0u, 4u, SR_GUEST_RAM_END, 0x80000103u},
+        {0u, 0u, 0u}, /* PSP-HLE-SELFSTOP-001: self-stop-arg0 */
+        {1u, 0u, 0u}, /* PSP-HLE-SELFSTOP-001: self-stop-arg1 */
+        /* PSP-HLE-MODULE-SELF-001, hle-module-self-live, boot 454. */
+        {0u, 4u, SR_GUEST_RAM_END},
+        {0u, 8u, SELFSTOP_ARG_ADDR},
+        /* Boundary check inferred from the two measured copies. */
+        {0u, 8u, SR_GUEST_RAM_END - 4u},
         /* A status of 1 with an argument block, as selfunload.expected records it for 0x1234. */
-        {1u, 4u, SELFSTOP_ARG_ADDR, 0u},
+        {1u, 4u, SELFSTOP_ARG_ADDR},
     };
 
     if (!write_lifecycle_prx(path, 0x51570a0bu)) {
@@ -88178,7 +88359,6 @@ static void test_self_stop_unload_measured_forms(void) {
         sr_hle_init();
         sr_test_guest_fn_reset();
         sr_hle_test_module_reset();
-        /* A refusal deliberately leaves its fixed-address partition block allocated. */
         sr_hle_test_partition_reset();
 
         uint32_t uid = sr_hle_test_load_prx_image(path, LIFECYCLE_MOD_B_BASE, LIFECYCLE_EXPORT_B,
@@ -88202,6 +88382,9 @@ static void test_self_stop_unload_measured_forms(void) {
                    sr_hle_test_image_count() == 1u && sr_hle_resolve_late_import(LIFECYCLE_EXPORT_B) == export_pc,
                "self-stop: started module, image and export present before call");
 
+        MEM_W32(SELFSTOP_ARG_ADDR, 0x11223344u);
+        MEM_W32(SELFSTOP_ARG_ADDR + 4u, 0x55667788u);
+        MEM_W32(SR_GUEST_RAM_END - 4u, 0x11223344u);
         s_selfstop_guest_args[0] = cases[i].first;
         s_selfstop_guest_args[1] = cases[i].arglen;
         s_selfstop_guest_args[2] = cases[i].argp;
@@ -88218,23 +88401,13 @@ static void test_self_stop_unload_measured_forms(void) {
                "self-stop: caller runs as a scheduled thread in the started module");
         cpu.r[4] = entry;
         const uint32_t after = sr_syscall(&cpu, address_nid);
-        if (cases[i].refusal != 0u) {
-            expect(s_selfstop_guest_returned && s_selfstop_guest_result == cases[i].refusal &&
-                       s_lifecycle_stop_calls == 0u,
-                   "self-stop: unsupported argument form returns the refusal and runs no stop");
-            expect(after == uid && sr_hle_test_module_count() == 1u && sr_hle_test_image_count() == 1u &&
-                       sr_hle_resolve_late_import(LIFECYCLE_EXPORT_B) == export_pc,
-                   "self-stop: refusal preserves the module, image and export");
-        } else {
-            expect(!s_selfstop_guest_returned && s_selfstop_guest_result == UINT32_MAX,
-                   cases[i].first ? "self-stop with status 1 does not return" : "self-stop (0, 0, NULL) does not return");
-            expect(s_lifecycle_stop_calls == 1u && s_lifecycle_stop_arglen == cases[i].arglen &&
-                       (s_selfstop_stop_argp == 0u) == (cases[i].argp == 0u),
-                   "self-stop: module_stop runs once with the caller's length, and a raw null pointer for NULL");
-            expect(after == 0x8002012eu && sr_hle_test_module_count() == 0u && sr_hle_test_image_count() == 0u &&
-                       sr_hle_resolve_late_import(LIFECYCLE_EXPORT_B) == 0u,
-                   "self-stop: module, image and export retired and address lookup no longer finds the module");
-        }
+        expect(!s_selfstop_guest_returned && s_selfstop_guest_result == UINT32_MAX, "self-stop does not return");
+        expect(s_lifecycle_stop_calls == 1u && s_lifecycle_stop_arglen == cases[i].arglen &&
+                   (s_selfstop_stop_argp == 0u) == (cases[i].argp == 0u),
+               "self-stop: module_stop runs once with the caller's length and NULL for no arguments");
+        expect(after == 0x8002012eu && sr_hle_test_module_count() == 0u && sr_hle_test_image_count() == 0u &&
+                   sr_hle_resolve_late_import(LIFECYCLE_EXPORT_B) == 0u,
+               "self-stop: module, image and export retired and address lookup no longer finds the module");
     }
     s_selfstop_guest_args[0] = 0u;
     s_selfstop_guest_args[1] = 4u;

@@ -1073,7 +1073,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): fpl block: release, delete, cancel and timeout around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_allocate_fpl_context_precedence
 - **`h_AllocateVpl`** (`sceKernel`): `sceKernelAllocateVpl` (0xbed27435)
-  - Limitation: ordinary allocation, one finite timeout, measured pool accounting, one-waiter hand-off and the invalid sizes are covered; a request within the create size that no block can hold is refused with 0x800201B7 instead of waiting (unmeasured for the last 8 bytes below poolSize); invalid output pointers and fragmented-pool behaviour beyond the measured cases are not measured (#341)
+  - Limitation: hle-async-pools (#2397) records a timeout for the last eight sizes through poolSize and ILLEGAL_CONTEXT in an alarm. Invalid output pointers remain unmeasured
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 VPL cells)
   - Evidence: PSPAutotests tests/threads/vpl/allocate.expected (0 bytes, -1 bytes and more than the pool 0x800201B7)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
@@ -1173,9 +1173,8 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_evf_create_and_refer
   - Evidence: tests/native/hle_thread_selftest.c:test_sync_objects_past_the_old_table
 - **`h_CreateFpl`** (`sceKernel`): `sceKernelCreateFpl` (0xc07bb470)
-  - Limitation: valid pool creation, block size 0 and a pool the partition cannot hold are measured; a block count of 0 still becomes 1, and partition, attribute and option error precedence need separate evidence
+  - Limitation: hle-async-pools (#2397) records zero blocks as illegal, four-byte minimum alignment and the kernel option address error. Option sizes 5 and 6 and error precedence are unmeasured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-create and valid pool status/allocation cells)
-  - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics: FPL blocks are blockSize apart)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-002: block size 0 is 0x800201B7, a 0x7FFFFFFF-byte block 0x80020190)
 - **`h_CreateLwMutex`** (`sceKernel`): `sceKernelCreateLwMutex` (0x19cff145)
   - Limitation: the cells cover recursive and non-recursive initialization, workarea fields, and one waiter hand-off; invalid workareas, unsupported attribute bits, negative counts, option data, and multi-waiter ordering are not established
@@ -1210,7 +1209,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 - **`h_CreateVTimer`** (`sceKernel`): `sceKernelCreateVTimer` (0x20fff560)
   - Limitation: the option struct is ignored, as on a PSP (pspautotests vtimers/create.expected at 2ed7c9c5, recorded on a PSP: every declared size creates the same timer), and an unreadable one stops the run by name; 64 creates in a row are measured (PSP-HLE-VTIMER-003), so the table holds 64, while the same PSP-recorded output shows 1024 creates succeed; a NULL name is accepted here, where that output shows 0x80020001; the no-slot code 0x80020190 is unmeasured; the microsecond unit is consistent with PSP-HLE-VTIMER-002, not a precise rate measurement (#325)
 - **`h_CreateVpl`** (`sceKernel`): `sceKernelCreateVpl` (0x56c039b5)
-  - Limitation: valid pool creation and measured accounting are covered; the handler maps size zero to VPL_EXHAUSTED and ignores the partition argument, but the cited valid-pool cells do not establish those edge results or option behavior; a pool the partition cannot hold returns NO_MEMORY as pspautotests threads/vpl/create.expected records
+  - Limitation: hle-async-pools (#2397) records zero size as illegal and rounding up to eight bytes. Partition and option handling remain unmeasured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01 and PSP-B2-01: valid VPL creation, accounting, allocation, and deletion)
 - **`h_DcacheRangeMaintenance`** (`sceKernel`): `sceKernelDcacheWritebackRange` (0x3ee30821), `sceKernelDcacheInvalidateRange` (0xbfa98062)
   - Limitation: guest RAM is one coherent array, so the post-maintenance words the cells check are met, but the pre-maintenance contrast words (an uncached read before writeback, a stale cached read before invalidate) are not reproduced; a title that reads stale data through the cached alias is outside this model
@@ -1333,7 +1332,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/threads/tls/priority.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): waiting threads receive the freed block in arrival order, or by priority with attribute 0x100, and the status right after the free counts it as held
   - Evidence: tests/native/hle_thread_selftest.c:test_tlspl_full_pool_waits
 - **`h_FreeVpl`** (`sceKernel`): `sceKernelFreeVpl` (0xb736e9ff)
-  - Limitation: valid frees under the measured pool accounting and the recorded refusals are covered; that every address with bit 31 set answers as 0xDEADBEEF does is inferred; an address that is not word-aligned (0x800201B6 here; the recording's source says that the PSP crashes), arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established
+  - Limitation: hle-async-pools (#2397) confirms invalid frees and ILLEGAL_CONTEXT in an alarm. The kernel address rule is inferred from 0xDEADBEEF. Unaligned frees can crash the PSP
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: VPL pool accounting, allocation placement, and free sequence)
   - Evidence: PSPAutotests tests/threads/vpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block of the pool 0x800201B6, 0xDEADBEEF 0x800200D3 even with an unknown pool, an unknown pool 0x8002019C
   - Evidence: tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer
@@ -1610,7 +1609,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 - **`h_ReferVTimerStatus`** (`sceKernel`): `sceKernelReferVTimerStatus` (0x5f32beaa)
   - Limitation: return 0, the deleted-UID code, and the active, current, schedule, handler and common states are measured (PR #1003); base equals GetVTimerBase while running and reads 0 once stopped (PSP-HLE-VTIMER-002), and its value (guest time at Start) and the microsecond unit are consistent with that run, not measured exactly; NULL pointer returns ILLEGAL_ADDR as a runtime safety choice after PSP-3000 hung on ReferSystemStatus(NULL) (PSP-HLE-NULL-OUT-001), not a measured VTimer result; the caller-size write rule for size 0 is the sema/evf/mbx rule applied without a VTimer cite (#325)
 - **`h_ReferVplStatus`** (`sceKernel`): `sceKernelReferVplStatus` (0x39810265)
-  - Limitation: the name, size word, wait count, poolSize and freeSize are reproduced; a pool size that is not a multiple of 8 is rounded down here, which is unmeasured (#341)
+  - Limitation: hle-async-pools (#2397) records poolSize as the size rounded up to eight minus 0x20, or 0xFFFFFFE8 for tiny pools. Their freeSize is unmeasured
   - Evidence: PSPAutotests tests/threads/vpl/refer.expected (the name at +4; input size 0 is left alone)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: a 1024-byte VPL reports 992 bytes; each block costs roundup(size, 8) + 8)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
@@ -1649,7 +1648,8 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_rotate_equal_priority_yields_to_peers
   - Evidence: tests/native/sched_selftest.c:test_rotate_ready_queue_moves_head_behind_peers
 - **`h_SelfStopUnloadModule`** (`sceKernel`): `sceKernelSelfStopUnloadModule` (0xd675ebb8)
-  - Limitation: the measured (0, 0, NULL) and (1, 0, NULL) and the recorded argument-block forms are reproduced: module_stop runs once, the caller does not resume, and address lookup returns 0x8002012e after unload. For (0, 4, argp past RAM) the PSP ran module_stop with a substituted pointer and unloaded; the runtime refuses the span with 0x80000103 and preserves the module (#2397). A negative module_stop result follows uOFW; it, a call from the module_start thread, sibling threads and no stop entry remain unmeasured (#341)
+  - Limitation: (0, 0, NULL) and (1, 0, NULL) unload the module. module_stop gets a stack copy with zero for the word past RAM. A sleeping sibling stays asleep. A negative module_stop result, a call from the module_start thread, ready or running siblings and no stop entry remain unmeasured
+  - Evidence: Issue #5656, hle-module-self-live, PSP-3000 firmware 6.61, boot 454
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)
   - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (the calling thread ends with the first argument, 0x1234 or 0x800200D2 for -1; module_stop returning 1 answers 0x80020136 and 2 answers 0x80020138, and the module stays)
   - Evidence: tests/native/hle_thread_selftest.c:test_self_stop_unload_measured_forms
@@ -1738,7 +1738,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle
   - Evidence: tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries
 - **`h_StopUnloadSelfModuleWithStatus`** (`sceKernel`): `sceKernelStopUnloadSelfModuleWithStatus` (0x8f2df740)
-  - Limitation: called by a module's own thread, module_stop runs once with the caller's argument block, its result goes to the status word, and the module goes with the calling thread, whose waiter gets the status passed; a module_stop that returns 1 answers 0x80020136 and one that returns another value 0x80020138, with the module still started, as recorded; the main program's own exit and a module with other threads still running are not measured
+  - Limitation: hle-module-self-live (#5656) confirms that module_stop runs once, writes its result and leaves a sleeping sibling asleep. The caller ends with the supplied status. Ready or running siblings remain unmeasured
   - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): the caller's exit status is the status passed, the call does not return and the module is gone
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-self-stop, me-self-stop-args, me-self-stop-refused)
   - Evidence: tests/native/hle_thread_selftest.c:test_module_stop_join_failure_keeps_stop_single
@@ -1779,12 +1779,12 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_free_sizes_follow_live_blocks
   - Evidence: tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live
 - **`h_TryAllocateFpl`** (`sceKernel`): `sceKernelTryAllocateFpl` (0x623ae665)
-  - Limitation: two valid allocations, the measured exhaustion code, pool status and the recorded allocation order are covered; the order among blocks freed out of address order (the longest free first here) is not recorded; invalid output pointers, invalid UIDs, and other exhaustion/error precedence are not established
+  - Limitation: hle-async-pools (#2397) confirms FIFO reuse and allocation in an alarm. Invalid output pointers and error precedence remain unmeasured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-try-alloc-a, fpl-try-alloc-b, and fpl-try-alloc-exhausted)
   - Evidence: PSPAutotests tests/threads/fpl/tryallocate.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): a freed block is not the next one given out
   - Evidence: tests/native/hle_thread_selftest.c:test_pool_blocks_are_given_out_in_turn
 - **`h_TryAllocateVpl`** (`sceKernel`): `sceKernelTryAllocateVpl` (0xaf36d708)
-  - Limitation: the recorded codes and the measured header accounting are reproduced; where the header bytes sit, a request within the create size but beyond what the pool hands out (0x800201B7 here), and invalid output pointers are unmeasured (#341)
+  - Limitation: hle-async-pools (#2397) records header placement, search from the last hole and NO_MEMORY for the last eight sizes through poolSize. Invalid output pointers remain unmeasured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: 1024-byte VPL accounting and high-down allocation placement)
   - Evidence: PSPAutotests tests/threads/vpl/try.expected (0 bytes, -1 bytes and more than the pool 0x800201B7; a request no free block can hold 0x80020190)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells

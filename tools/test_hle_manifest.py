@@ -2183,12 +2183,13 @@ class LiveManifestTests(unittest.TestCase):
         evidence = meta.HANDLER_EVIDENCE[handler]
         self.assertIn("docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)", evidence)
         self.assertIn("tests/native/hle_thread_selftest.c:test_self_stop_unload_measured_forms", evidence)
-        self.assertFalse(any("self-stop-argp-past-ram" in reference for reference in evidence))
+        self.assertTrue(any("hle-module-self-live" in reference for reference in evidence))
         self._assert_cited_cells_are_manifest_cells(evidence)
         self.assertIn(nid, hle_manifest.selftest_dispatched_nids(hle_manifest.SELFTEST_C.read_text(encoding="utf-8")))
         limitation = meta.HANDLER_LIMITATIONS[handler]
         self.assertTrue(any("selfunload.expected" in reference for reference in evidence))
-        for term in ("(0, 0, NULL)", "(1, 0, NULL)", "0x80000103", "past RAM", "module_start thread",
+        self.assertNotIn("0x80000103", limitation)
+        for term in ("(0, 0, NULL)", "(1, 0, NULL)", "zero", "past RAM", "module_start thread",
                      "negative module_stop result", "unmeasured"):
             self.assertIn(term, limitation)
         self.assertNotIn(nid, meta.PROFILE_ZERO_UNREVIEWED_IMPORTS)

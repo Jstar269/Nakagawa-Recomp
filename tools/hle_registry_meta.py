@@ -3854,17 +3854,15 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_SelfStopUnloadModule": {
         "status": "partial",
         "evidence": [
+            "Issue #5656, hle-module-self-live, PSP-3000 firmware 6.61, boot 454",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
             "PSPAutotests tests/modules/selfunload/selfunload.expected (the calling thread ends with the first argument, 0x1234 or 0x800200D2 for -1; module_stop returning 1 answers 0x80020136 and 2 answers 0x80020138, and the module stays)",
             "tests/native/hle_thread_selftest.c:test_self_stop_unload_measured_forms",
             "tests/native/hle_thread_selftest.c:test_runtime_placed_modules",
         ],
-        "limitation": "the measured (0, 0, NULL) and (1, 0, NULL) and the recorded argument-block forms are "
-        "reproduced: module_stop runs once, the caller does not resume, and address lookup returns "
-        "0x8002012e after unload. For (0, 4, argp past RAM) "
-        "the PSP ran module_stop with a substituted pointer and unloaded; the runtime refuses the span "
-        "with 0x80000103 and preserves the module (#2397). A negative module_stop result follows uOFW; it, "
-        "a call from the module_start thread, sibling threads and no stop entry remain unmeasured (#341)",
+        "limitation": "(0, 0, NULL) and (1, 0, NULL) unload the module. module_stop gets a stack copy "
+        "with zero for the word past RAM. A sleeping sibling stays asleep. A negative module_stop result, "
+        "a call from the module_start thread, ready or running siblings and no stop entry remain unmeasured",
     },
     "h_LoadModule": {
         "status": "partial",
@@ -3957,7 +3955,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-self-stop, me-self-stop-args, me-self-stop-refused)",
             "tests/native/hle_thread_selftest.c:test_module_stop_join_failure_keeps_stop_single",
         ],
-        "limitation": "called by a module's own thread, module_stop runs once with the caller's argument block, its result goes to the status word, and the module goes with the calling thread, whose waiter gets the status passed; a module_stop that returns 1 answers 0x80020136 and one that returns another value 0x80020138, with the module still started, as recorded; the main program's own exit and a module with other threads still running are not measured",
+        "limitation": "hle-module-self-live (#5656) confirms that module_stop runs once, writes its result and leaves a sleeping sibling asleep. The caller ends with the supplied status. Ready or running siblings remain unmeasured",
     },
     "h_LoadExecForUser_362A956B": {
         "status": "partial",
@@ -4163,7 +4161,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells",
             "tests/native/hle_thread_selftest.c:test_vpl_blocking_waits",
         ],
-        "limitation": "ordinary allocation, one finite timeout, measured pool accounting, one-waiter hand-off and the invalid sizes are covered; a request within the create size that no block can hold is refused with 0x800201B7 instead of waiting (unmeasured for the last 8 bytes below poolSize); invalid output pointers and fragmented-pool behaviour beyond the measured cases are not measured (#341)",
+        "limitation": "hle-async-pools (#2397) records a timeout for the last eight sizes through poolSize and ILLEGAL_CONTEXT in an alarm. Invalid output pointers remain unmeasured",
     },
     # Route-A batch 3: each citation was checked against the exact API path in
     # its hardware cell. These handlers remain partial where the cell does not
@@ -4202,10 +4200,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-create and valid pool status/allocation cells)",
-            "docs/HARDWARE_ORACLE.md (Kernel-object semantics: FPL blocks are blockSize apart)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-002: block size 0 is 0x800201B7, a 0x7FFFFFFF-byte block 0x80020190)",
         ],
-        "limitation": "valid pool creation, block size 0 and a pool the partition cannot hold are measured; a block count of 0 still becomes 1, and partition, attribute and option error precedence need separate evidence",
+        "limitation": "hle-async-pools (#2397) records zero blocks as illegal, four-byte minimum alignment and the kernel option address error. Option sizes 5 and 6 and error precedence are unmeasured",
     },
     "h_CreateLwMutex": {
         "status": "partial",
@@ -4234,7 +4231,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-B1-01 and PSP-B2-01: valid VPL creation, accounting, allocation, and deletion)",
         ],
-        "limitation": "valid pool creation and measured accounting are covered; the handler maps size zero to VPL_EXHAUSTED and ignores the partition argument, but the cited valid-pool cells do not establish those edge results or option behavior; a pool the partition cannot hold returns NO_MEMORY as pspautotests threads/vpl/create.expected records",
+        "limitation": "hle-async-pools (#2397) records zero size as illegal and rounding up to eight bytes. Partition and option handling remain unmeasured",
     },
     "h_CancelFpl": {
         "status": "partial",
@@ -4320,7 +4317,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/threads/vpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block of the pool 0x800201B6, 0xDEADBEEF 0x800200D3 even with an unknown pool, an unknown pool 0x8002019C",
             "tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer",
         ],
-        "limitation": "valid frees under the measured pool accounting and the recorded refusals are covered; that every address with bit 31 set answers as 0xDEADBEEF does is inferred; an address that is not word-aligned (0x800201B6 here; the recording's source says that the PSP crashes), arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established",
+        "limitation": "hle-async-pools (#2397) confirms invalid frees and ILLEGAL_CONTEXT in an alarm. The kernel address rule is inferred from 0xDEADBEEF. Unaligned frees can crash the PSP",
     },
     "h_GetThreadmanIdType": {
         "status": "partial",
@@ -4355,7 +4352,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/threads/fpl/tryallocate.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): a freed block is not the next one given out",
             "tests/native/hle_thread_selftest.c:test_pool_blocks_are_given_out_in_turn",
         ],
-        "limitation": "two valid allocations, the measured exhaustion code, pool status and the recorded allocation order are covered; the order among blocks freed out of address order (the longest free first here) is not recorded; invalid output pointers, invalid UIDs, and other exhaustion/error precedence are not established",
+        "limitation": "hle-async-pools (#2397) confirms FIFO reuse and allocation in an alarm. Invalid output pointers and error precedence remain unmeasured",
     },
     "h_TryAllocateVpl": {
         "status": "partial",
@@ -4367,7 +4364,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-002: a 0x1000-byte VPL gives 15 allocations of 0x100, the 16th 0x80020190)",
             "tests/native/hle_thread_selftest.c:test_kernel_pool_bounds_measured",
         ],
-        "limitation": "the recorded codes and the measured header accounting are reproduced; where the header bytes sit, a request within the create size but beyond what the pool hands out (0x800201B7 here), and invalid output pointers are unmeasured (#341)",
+        "limitation": "hle-async-pools (#2397) records header placement, search from the last hole and NO_MEMORY for the last eight sizes through poolSize. Invalid output pointers remain unmeasured",
     },
     # Route-A batch 5: retain only the behaviors named by the existing cells.
     "h_LockMutex": {
@@ -5808,7 +5805,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells",
             "tests/native/hle_thread_selftest.c:test_kernel_pool_bounds_measured",
         ],
-        "limitation": "the name, size word, wait count, poolSize and freeSize are reproduced; a pool size that is not a multiple of 8 is rounded down here, which is unmeasured (#341)",
+        "limitation": "hle-async-pools (#2397) records poolSize as the size rounded up to eight minus 0x20, or 0xFFFFFFE8 for tiny pools. Their freeSize is unmeasured",
     },
     "h_AllocateVplCB": {
         "status": "partial",
