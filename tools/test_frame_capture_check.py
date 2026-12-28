@@ -109,7 +109,8 @@ class XmbMenuTest(unittest.TestCase):
 
     def test_late_or_unfinished_transition(self):
         self.assertEqual(self.check_menu(ready=56), (3, "Inconclusive late transition"))
-        self.assertEqual(self.check_menu(ready=54), (3, "Inconclusive step 2 missing presents"))
+        for ready in (53, 54):  # one present after the marker, and none
+            self.assertEqual(self.check_menu(ready=ready), (3, "Inconclusive step 2 missing presents"))
         self.assertEqual(self.check_menu(second=40), (1, "FAIL step 2 wrong screen"))
 
     def test_route_and_capture_evidence_required(self):
