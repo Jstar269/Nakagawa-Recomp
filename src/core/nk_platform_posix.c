@@ -3455,6 +3455,19 @@ static jmethodID s_android_start_title;
 static jclass s_android_animator_class;
 static jmethodID s_android_animators_enabled;
 static unsigned s_android_launch_serial;
+/* HttpsGet (nk_platform_android_https_get) and its members. */
+static jclass s_android_https_class;
+static jmethodID s_android_https_open;
+static jmethodID s_android_https_answered;
+static jmethodID s_android_https_read;
+static jmethodID s_android_https_close;
+static jfieldID s_android_https_status;
+static jfieldID s_android_https_location;
+static jfieldID s_android_https_type;
+static jfieldID s_android_https_length;
+/* AppUpdate.install (nk_platform_android_install_update). */
+static jclass s_android_update_class;
+static jmethodID s_android_update_install;
 
 static jclass s_disc_host;
 
@@ -3469,11 +3482,19 @@ static void android_disc_init(JNIEnv *env) {
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 }
 
+/* This thread's JNI environment, attaching it when Java does not know it yet (*attached: the
+   caller detaches it when its request is done). NULL, with nothing to detach, when that fails. */
 static JNIEnv *android_thread_env(bool *attached) {
     JNIEnv *env = NULL;
-    *attached = (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK;
-    if (*attached && (*s_android_vm)->AttachCurrentThread(s_android_vm, (void *)&env, NULL) != JNI_OK)
+    *attached = false;
+    if (!s_android_vm) return NULL;
+    jint got = (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6);
+    if (got == JNI_EDETACHED) {
+        if ((*s_android_vm)->AttachCurrentThread(s_android_vm, (void *)&env, NULL) != JNI_OK) return NULL;
+        *attached = true;
+    } else if (got != JNI_OK) {
         return NULL;
+    }
     return env;
 }
 
@@ -3645,6 +3666,48 @@ JNIEXPORT void JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_nativeI
     (void)android_import_environment(env);
 }
 
+/* HttpsGet's members, looked up here where FindClass sees the app's classes. Missing, the player
+   has no HTTPS transport and says so where a feature needs one (NK_HTTPS_UNAVAILABLE in the log). */
+static void android_https_load(JNIEnv *env) {
+    jclass https = (*env)->FindClass(env, "io/github/jstar269/nakagawa/HttpsGet");
+    if (https) {
+        s_android_https_open = (*env)->GetStaticMethodID(
+            env, https, "open", "(Ljava/lang/String;Ljava/lang/String;)Lio/github/jstar269/nakagawa/HttpsGet;");
+        s_android_https_answered = s_android_https_open
+            ? (*env)->GetMethodID(env, https, "answered", "(I)Z") : NULL;
+        s_android_https_read = s_android_https_answered
+            ? (*env)->GetMethodID(env, https, "read", "([BII)I") : NULL;
+        s_android_https_close = s_android_https_read
+            ? (*env)->GetMethodID(env, https, "close", "()V") : NULL;
+        s_android_https_status = s_android_https_close
+            ? (*env)->GetFieldID(env, https, "status", "I") : NULL;
+        s_android_https_location = s_android_https_status
+            ? (*env)->GetFieldID(env, https, "location", "Ljava/lang/String;") : NULL;
+        s_android_https_type = s_android_https_location
+            ? (*env)->GetFieldID(env, https, "contentType", "Ljava/lang/String;") : NULL;
+        s_android_https_length = s_android_https_type
+            ? (*env)->GetFieldID(env, https, "contentLength", "J") : NULL;
+    }
+    if (https && s_android_https_length) {
+        s_android_https_class = (jclass)(*env)->NewGlobalRef(env, https);
+    } else {
+        (*env)->ExceptionClear(env);
+        __android_log_print(ANDROID_LOG_ERROR, "nakagawa",
+                            "NK_HTTPS_UNAVAILABLE: HttpsGet not found; no feature can connect");
+    }
+    if (https) (*env)->DeleteLocalRef(env, https);
+    jclass update = (*env)->FindClass(env, "io/github/jstar269/nakagawa/AppUpdate");
+    jmethodID install = update
+        ? (*env)->GetStaticMethodID(env, update, "install", "(Ljava/lang/String;Ljava/lang/String;)I") : NULL;
+    if (install) {
+        s_android_update_class = (jclass)(*env)->NewGlobalRef(env, update);
+        s_android_update_install = install;
+    } else {
+        (*env)->ExceptionClear(env);
+    }
+    if (update) (*env)->DeleteLocalRef(env, update);
+}
+
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     JNIEnv *env = NULL;
@@ -3665,6 +3728,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
                             "Reduce motion \"Automatic\" does not follow Remove animations");
     }
     if (animator) (*env)->DeleteLocalRef(env, animator);
+    android_https_load(env);
     jclass cls = (*env)->FindClass(env, "io/github/jstar269/nakagawa/LauncherActivity");
     if (!cls) {
         (*env)->ExceptionClear(env);
@@ -4354,6 +4418,201 @@ bool nk_platform_prefers_reduced_motion(void) {
 #else
 bool nk_platform_prefers_reduced_motion(void) {
     return false;
+}
+#endif
+
+#if defined(__ANDROID__)
+/* One request of HttpsGet, used on the thread that made it. */
+#define NK_ANDROID_HTTPS_CHUNK 65536
+#define NK_ANDROID_HTTPS_WAITING (-2)   /* HttpsGet.WAITING */
+#define NK_ANDROID_HTTPS_NO_ANSWER (-1) /* HttpsGet.NO_ANSWER */
+struct NkAndroidHttps {
+    jobject get;          /* the HttpsGet, a global reference */
+    jbyteArray chunk;     /* one read's bytes, a global reference */
+    NkAndroidHttpsGoOn go_on;
+    void *go_on_context;
+    bool ended;           /* a read failed or go_on said no: no later read is made */
+    bool attached;        /* this request attached its thread to Java, and detaches it */
+};
+
+static void android_thread_detach(bool attached) {
+    if (attached) (*s_android_vm)->DetachCurrentThread(s_android_vm);
+}
+
+/* A String member of the answer into out, or `instead` when it does not fit or is not valid text.
+   Empty when null. */
+static void android_https_text(JNIEnv *env, jobject get, jfieldID member, char *out,
+                               size_t out_size, const char *instead) {
+    out[0] = '\0';
+    jstring value = (jstring)(*env)->GetObjectField(env, get, member);
+    if (!value) return;
+    const size_t count = (size_t)(*env)->GetStringLength(env, value);
+    jchar *units = count < out_size ? (jchar *)malloc((count + 1u) * sizeof(*units)) : NULL;
+    if (units && count) (*env)->GetStringRegion(env, value, 0, (jsize)count, units);
+    char *text = units ? android_utf8(units, count) : NULL;
+    snprintf(out, out_size, "%s", text && strlen(text) < out_size ? text : instead);
+    free(text);
+    free(units);
+    (*env)->DeleteLocalRef(env, value);
+}
+
+static bool android_https_goes_on(const NkAndroidHttps *request) {
+    return !request->go_on || request->go_on(request->go_on_context);
+}
+
+/* Waits for the answer in short steps. HttpsGet's own thread is the one the network holds, so
+   this one can ask go_on between two steps and leave (#5211). */
+static bool android_https_answered(JNIEnv *env, const NkAndroidHttps *request, jobject get) {
+    for (;;) {
+        jboolean answered = (*env)->CallBooleanMethod(env, get, s_android_https_answered,
+                                                      (jint)NK_ANDROID_HTTPS_WAIT_MS);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            return false;
+        }
+        if (answered) return true;
+        if (!android_https_goes_on(request)) return false;
+    }
+}
+
+bool nk_platform_android_https_get(const char *url, const char *user_agent,
+                                   NkAndroidHttpsGoOn go_on, void *go_on_context,
+                                   NkAndroidHttpsHead *head, NkAndroidHttps **answer) {
+    bool attached = false;
+    if (!url || !user_agent || !head || !answer) return false;
+    *answer = NULL;
+    memset(head, 0, sizeof(*head));
+    if (!s_android_https_class) return false;
+    JNIEnv *env = android_thread_env(&attached);
+    if (!env) return false;
+    NkAndroidHttps *result = (NkAndroidHttps *)calloc(1u, sizeof(*result));
+    if (result) {
+        result->go_on = go_on;
+        result->go_on_context = go_on_context;
+        result->attached = attached;
+    }
+    /* What the read needs is made first, so a request that is sent can be read. */
+    jbyteArray chunk = result ? (*env)->NewByteArray(env, NK_ANDROID_HTTPS_CHUNK) : NULL;
+    jstring jurl = chunk ? (jstring)nk_platform_android_new_string(env, url, "the request address", false) : NULL;
+    jstring jagent = jurl ? (jstring)nk_platform_android_new_string(env, user_agent, "the user agent", false) : NULL;
+    jobject get = jagent ? (*env)->CallStaticObjectMethod(env, s_android_https_class,
+                                                          s_android_https_open, jurl, jagent)
+                         : NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        get = NULL;
+    }
+    bool ok = get && android_https_answered(env, result, get);
+    if (ok) {
+        head->status = (int)(*env)->GetIntField(env, get, s_android_https_status);
+        ok = head->status != NK_ANDROID_HTTPS_NO_ANSWER;
+    }
+    if (ok) {
+        /* A Location too long to keep is kept empty: the redirect rule then refuses it. */
+        android_https_text(env, get, s_android_https_location, head->location,
+                           sizeof(head->location), "");
+        android_https_text(env, get, s_android_https_type, head->media_type,
+                           sizeof(head->media_type), "?");
+        jlong announced = (*env)->GetLongField(env, get, s_android_https_length);
+        head->has_length = announced >= 0;
+        head->length = announced >= 0 ? (uint64_t)announced : 0u;
+        result->get = (*env)->NewGlobalRef(env, get);
+        result->chunk = (jbyteArray)(*env)->NewGlobalRef(env, chunk);
+        ok = result->get && result->chunk;
+    }
+    if (!ok && get) {
+        (*env)->CallVoidMethod(env, get, s_android_https_close);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    if (get) (*env)->DeleteLocalRef(env, get);
+    if (jagent) (*env)->DeleteLocalRef(env, jagent);
+    if (jurl) (*env)->DeleteLocalRef(env, jurl);
+    if (chunk) (*env)->DeleteLocalRef(env, chunk);
+    if (!ok) {
+        if (result) {
+            if (result->get) (*env)->DeleteGlobalRef(env, result->get);
+            if (result->chunk) (*env)->DeleteGlobalRef(env, result->chunk);
+            free(result);
+        }
+        android_thread_detach(attached);
+        return false;
+    }
+    *answer = result;
+    return true;
+}
+
+bool nk_platform_android_https_read(NkAndroidHttps *answer, unsigned char *buffer,
+                                    size_t capacity, size_t *bytes_read) {
+    JNIEnv *env = NULL;
+    if (bytes_read) *bytes_read = 0;
+    if (!answer || answer->ended || !buffer || !bytes_read || !s_android_vm ||
+        (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
+        return false;
+    }
+    if (capacity == 0) return true;
+    /* At most the caller's capacity, so no byte is read that the caller cannot take. */
+    jint want = capacity < NK_ANDROID_HTTPS_CHUNK ? (jint)capacity : NK_ANDROID_HTTPS_CHUNK;
+    jint n;
+    for (;;) {
+        n = (*env)->CallIntMethod(env, answer->get, s_android_https_read, answer->chunk, want,
+                                  (jint)NK_ANDROID_HTTPS_WAIT_MS);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            n = -1;
+        }
+        if (n != NK_ANDROID_HTTPS_WAITING) break;
+        if (!android_https_goes_on(answer)) break;
+    }
+    if (n < 0 || n > want) {
+        answer->ended = true;
+        return false;
+    }
+    (*env)->GetByteArrayRegion(env, answer->chunk, 0, (jsize)n, (jbyte *)buffer);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        answer->ended = true;
+        return false;
+    }
+    *bytes_read = (size_t)n;
+    return true;
+}
+
+int nk_platform_android_install_update(const char *apk_path, const char *expected_sha256) {
+    bool attached = false;
+    JNIEnv *env = s_android_update_class ? android_thread_env(&attached) : NULL;
+    if (!env || !apk_path) {
+        android_thread_detach(attached);
+        return NK_ANDROID_UPDATE_NO_WINDOW;
+    }
+    int result = NK_ANDROID_UPDATE_FAILED;
+    jstring path = (jstring)nk_platform_android_new_string(env, apk_path, "the update file", false);
+    jstring digest = path && expected_sha256 ? (jstring)nk_platform_android_new_string(env, expected_sha256, "the update checksum", false) : NULL;
+    if (path && digest) {
+        result = (int)(*env)->CallStaticIntMethod(env, s_android_update_class,
+                                                  s_android_update_install, path, digest);
+    }
+    if (digest) (*env)->DeleteLocalRef(env, digest);
+    if (path) (*env)->DeleteLocalRef(env, path);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        result = NK_ANDROID_UPDATE_FAILED;
+    }
+    android_thread_detach(attached);
+    return result;
+}
+
+void nk_platform_android_https_close(NkAndroidHttps *answer) {
+    JNIEnv *env = NULL;
+    if (!answer) return;
+    if (s_android_vm &&
+        (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) {
+        (*env)->CallVoidMethod(env, answer->get, s_android_https_close);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->DeleteGlobalRef(env, answer->get);
+        (*env)->DeleteGlobalRef(env, answer->chunk);
+    }
+    android_thread_detach(answer->attached);
+    free(answer);
 }
 #endif
 

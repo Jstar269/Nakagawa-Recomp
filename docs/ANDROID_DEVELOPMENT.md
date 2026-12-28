@@ -191,8 +191,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
 ## Online play (Experimental)
 
-The app declares `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose. The other
-permissions are [below](#permissions-5103).
+The app declares `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose and the
+opt-in update check can reach GitHub. The other permissions, `android.permission.REQUEST_INSTALL_PACKAGES` for the
+update's Install among them, are [below](#permissions-5103).
 
 [Online play](ONLINE_FEATURES.md#online-play) is off by default. Android grants the permission to the whole app
 at install time. The player still asks you to approve each server. The relay uses unencrypted TCP through

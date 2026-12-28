@@ -28284,6 +28284,138 @@ static void test_update_page_linux_words(void) {
    after Install the page names the data folder and the step to take, and never says the
    data carries over. The per-user copy's text is unchanged. The checks look for single
    words: the text wraps, and each line is a run of its own. */
+static void test_android_update_retry_card(void) {
+    /* `end`: the message's own last words, so none of it was cut off. */
+    static const struct {
+        const char *title; const char *body; const char *step; const char *end;
+    } cases[] = {
+        /* Android 11 closes the app when the player gives the permission: what to do then too. */
+        {NK_UI_STR(UPDATE_INSTALL_PERMISSION_TITLE), NK_UI_STR(UPDATE_INSTALL_PERMISSION_BODY),
+         "choose Install again.", "download it again."},
+        {NK_UI_STR(UPDATE_INSTALL_CANCELLED_TITLE), NK_UI_STR(UPDATE_INSTALL_CANCELLED_BODY),
+         "Choose Install to try again.", "try again."},
+        /* The window was not open: the message says to choose Install again, so Install is there. */
+        {NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), NK_UI_STR(UPDATE_INSTALL_NO_WINDOW_BODY),
+         "Open Nakagawa and choose", "again."},
+    };
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "Android update retry creates its screen");
+        if (!ui) return;
+        set_test_viewport(ui, 1280, 800);
+        PlayerUiSettingsModel model = {0};
+        model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+        model.host = NK_HOST_ANDROID;
+        model.current_version = "0.0.5";
+        model.update_version = "0.0.6";
+        model.update_step = PLAYER_UI_UPDATE_DOWNLOADED;
+        model.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
+        model.update_error_title = cases[i].title;
+        model.update_error_message = cases[i].body;
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)nk_ui_end(ui);
+        }
+        char dump[24000];
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u && strstr(dump, cases[i].title) &&
+              strstr(dump, cases[i].step) && strstr(dump, cases[i].end),
+              "Android update retry shows its distinct outcome and Install instructions");
+        NkUiEvent activate = {0};
+        activate.type = NK_UI_EV_ACTIVATE;
+        activate.down = true;
+        nk_ui_focus(ui, PLAYER_UI_ID_UPDATE_INSTALL);
+        nk_ui_push_event(ui, &activate);
+        nk_ui_begin(ui, 0.0);
+        CHECK(settings_op_is(player_ui_screen_settings(ui, &model), PLAYER_UI_SETTINGS_INSTALL_UPDATE),
+              "Android update retry activates Install on the retained download");
+        (void)nk_ui_end(ui);
+        nk_ui_destroy(ui);
+    }
+}
+
+/* #5381 review: after Android refuses an install, the message says to try again or to get the
+   update from the release page, so the page offers both: Check again and the release page.
+   On a PC a failed install keeps its folder instead, and offers no release page. */
+static void test_android_refused_install_offers_release_page(void) {
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS};
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
+        const bool device = hosts[i] == NK_HOST_ANDROID;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "refused install creates its screen");
+        if (!ui) return;
+        set_test_viewport(ui, 1280, 800);
+        PlayerUiSettingsModel model = {0};
+        model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+        model.host = hosts[i];
+        model.current_version = "0.0.5";
+        model.update_version = "0.0.6";
+        model.update_step = PLAYER_UI_UPDATE_FAILED;
+        model.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
+        model.update_error_title = NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED);
+        model.update_error_message = NK_UI_STR(UPDATE_INSTALL_REFUSED_BODY);
+        model.update_page_url = "https://github.com/Jstar269/nakagawa-recomp/releases/tag/v0.0.6";
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)nk_ui_end(ui);
+        }
+        char dump[24000];
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+              (strstr(dump, "OPEN RELEASE PAGE") != NULL) == device &&
+              strstr(dump, "CHECK AGAIN") != NULL,
+              device ? "Android: a refused install offers Check again and the release page"
+                     : "PC: a failed install offers no release page");
+        if (device) {
+            NkUiEvent activate = {0};
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            nk_ui_focus(ui, PLAYER_UI_ID_UPDATE_PAGE);
+            nk_ui_push_event(ui, &activate);
+            nk_ui_begin(ui, 0.0);
+            CHECK(settings_op_is(player_ui_screen_settings(ui, &model),
+                                 PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE),
+                  "Android: the refused install's release page button opens the page");
+            (void)nk_ui_end(ui);
+            /* A distrusted release still gets no release page. */
+            model.update_distrusted = true;
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                (void)nk_ui_end(ui);
+            }
+            CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                  strstr(dump, "OPEN RELEASE PAGE") == NULL,
+                  "Android: a distrusted release offers no release page after a refused install");
+            /* With the APK still there, Install is offered again (#5821), but no folder:
+               Android keeps the APK itself. */
+            model.update_distrusted = false;
+            model.update_folder = "/data/user/0/io.github.jstar269.nakagawa/files/updates";
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &model);
+                (void)nk_ui_end(ui);
+            }
+            CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u && strstr(dump, "\"INSTALL\"") != NULL &&
+                  strstr(dump, "OPEN FOLDER") == NULL && strstr(dump, "OPEN RELEASE PAGE") != NULL,
+                  "Android: a refused install with its APK offers Install again and no folder");
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_update_page_names_the_data_that_stays(void) {
     static char dump[CASE_DUMP_CAP];
     static const char folder[] = "E:/Games/nakagawa_recomp-0.0.6-windows-x64";
@@ -29360,6 +29492,8 @@ int main(int argc, char **argv) {
     test_cheats_lead_bounds_the_file_name();
     test_saves_back_answers_the_question();
     test_update_page_folder_and_error_text();
+    test_android_update_retry_card();
+    test_android_refused_install_offers_release_page();
     test_update_page_names_the_data_that_stays();
     test_update_page_without_install();
     test_update_page_shows_a_long_data_folder_whole();

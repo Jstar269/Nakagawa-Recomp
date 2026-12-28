@@ -2974,6 +2974,20 @@ typedef struct {
 
 static PlayerUpdateJob *s_update_job;
 
+/* Android ends the player to install an update, and its downloads folder is the app's own, where
+   nobody else can clear up. So the new version removes the APK it came from when it starts.
+   Elsewhere the download is the user's file and stays. */
+static void player_update_clean_up(const PlayerApp *app) {
+    char data_dir[NK_MAX_PATH];
+    char downloads_dir[NK_MAX_PATH];
+    if (nk_platform_host_kind() != NK_HOST_ANDROID ||
+        !nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
+        snprintf(downloads_dir, sizeof(downloads_dir), "%s%cdownloads", data_dir,
+                 nk_platform_path_separator()) >= (int)sizeof(downloads_dir)) {
+        return;
+    }
+    (void)nk_update_remove_installed_apks(downloads_dir, app->player_version);
+}
 
 /* The two keys update signatures are checked with: the ones built into this player
    (update_check.h). The regression build takes TEST-ONLY keys from
@@ -3078,7 +3092,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     /* A download that is unpacked is done with: a check does not keep it, or the page would offer
        an Install that ends in "Already unpacked". */
     if (kind != PLAYER_UPDATE_JOB_CHECK || !app->update.install_dir[0]) {
-        snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
+        memcpy(job->zip_path, app->update.zip_path, sizeof(job->zip_path));
         job->archive_identity = app->update.archive_identity;
     }
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
@@ -3094,9 +3108,11 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                  nk_platform_path_separator()) >= (int)sizeof(job->log_path)) {
         job->log_path[0] = '\0';   /* the unpacker's output then goes nowhere */
     }
+    /* Android installs through the system installer, which needs no folder of its own. */
+    const bool unpacks = nk_platform_host_kind() != NK_HOST_ANDROID;
     /* A portable copy's downloads folder is inside the data the player copies into the
        new version, so that version goes beside this copy instead (#4583). */
-    if (kind == PLAYER_UPDATE_JOB_INSTALL && player_app_uses_portable_data(app) &&
+    if (unpacks && kind == PLAYER_UPDATE_JOB_INSTALL && player_app_uses_portable_data(app) &&
         !nk_update_portable_install_folder(app->install_root, job->release.zip_name,
                                            job->install_dir, sizeof(job->install_dir))) {
         player_update_job_free(job);
@@ -3110,7 +3126,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                                  "copy's data folder.");
         return;
     }
-    if (kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
+    if (unpacks && kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
         !nk_update_install_folder(app->install_root, job->downloads_dir,
                                   job->release.zip_name, job->install_dir,
                                   sizeof(job->install_dir))) {
@@ -3133,6 +3149,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     s_update_job = job;
     job->before = app->update.phase;
     app->update.phase = step;
+    memset(&app->update.error, 0, sizeof(app->update.error));
     app->update.received_bytes = 0;
     app->update.notice = false;
     if (kind == PLAYER_UPDATE_JOB_CHECK) {
@@ -3215,7 +3232,8 @@ static void player_update_poll(PlayerApp *app) {
                 ? PLAYER_UPDATE_CHECKING
                 : job->kind == PLAYER_UPDATE_JOB_DOWNLOAD ? PLAYER_UPDATE_DOWNLOADING
                                                           : PLAYER_UPDATE_INSTALLING;
-            app->update.phase = PLAYER_UPDATE_FAILED;
+            app->update.phase = job->kind == PLAYER_UPDATE_JOB_INSTALL && job->error.retry_install
+                ? PLAYER_UPDATE_DOWNLOADED : PLAYER_UPDATE_FAILED;
         }
     } else if (job->kind == PLAYER_UPDATE_JOB_CHECK) {
         app->update.check = job->check;
@@ -3225,7 +3243,7 @@ static void player_update_poll(PlayerApp *app) {
                            job->check.newest.tag, NK_PLAYER_VERSION);
     } else if (job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
         app->update.refused_tag[0] = '\0';
-        snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
+        memcpy(app->update.zip_path, job->zip_path, sizeof(app->update.zip_path));
         app->update.archive_identity = job->archive_identity;
         app->update.received_bytes = job->release.zip_size;
         app->update.phase = PLAYER_UPDATE_DOWNLOADED;
@@ -13684,6 +13702,7 @@ int main(int argc, char *argv[]) {
        run, only the persisted, user-approved switch may start the RA client. */
     if (run.interactive_window && run.screenshot_path == NULL && run.test_view == NULL &&
         !player_ui_test_active(&run.ui_test)) {
+        player_update_clean_up(&run.app);
         player_achievements_start(&run);
         if (run.app.settings.steam_artwork) player_steam_art_load_key(&run);
     }

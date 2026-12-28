@@ -2025,15 +2025,28 @@ static bool winhttp_open(void *context, const char *url, const char *allowed_hos
 #endif
 
 #if !PACKAGE_HTTP_WINHTTP
-/* The libcurl client reads the cancel flag and Go offline between its short waits: nothing to end. */
+/* The clients here (libcurl, and Android's HttpsGet) read the cancel flag and Go offline between
+   their short waits: nothing to end. */
 void package_http_end_all(void) {
 }
 
 const char *package_builder_native_session_user_agent(const PackageHttpOptions *options,
                                                       char *agent, size_t agent_size) {
-    (void)options;
     if (agent && agent_size) agent[0] = '\0';
+#if defined(__ANDROID__)
+    /* The agent each request of package_http_open_following sends, refused the same way. */
+    const char *user_agent = options && options->user_agent ? options->user_agent
+                                                            : "NakagawaRecomp/PrerequisiteBootstrap";
+    if (strlen(user_agent) >= NK_ACH_USER_AGENT_MAX) {
+        return "refused: the user agent is longer than the transport carries";
+    }
+    if (!agent || agent_size <= strlen(user_agent)) return "refused: no room for the user agent";
+    snprintf(agent, agent_size, "%s", user_agent);
+    return NULL;
+#else
+    (void)options;
     return "refused: this build's transport has no session to read back";
+#endif
 }
 #endif
 
@@ -2707,6 +2720,97 @@ static bool curl_open_request(void *context, const char *url, const char *allowe
 
 static const PackageHttpOpen k_native_open = curl_open;
 static const PackageNativeRequest k_native_request = curl_open_request;
+#elif defined(__ANDROID__)
+/* The system's own HTTPS client (HttpsGet.java through nk_platform_android_https_get), one GET
+   at a time, under the redirect rule every host keeps (http_open_hops). It serves the GET-only
+   features (#5102): the update check and download, cover art, the server list, news and the
+   cheat database, each behind its own switch. A request with a body, or with a key (Add to
+   Steam's pictures, which no Android build offers), is refused.
+   The request's own thread owns the Java answer: it reads the cancel and Go offline between
+   its short waits for the network, and closes the answer itself (#5211). */
+typedef struct {
+    NkAndroidHttps *answer;
+    NkAndroidHttpsHead head;   /* hop->location points into it */
+    PackageHttpCancel *cancel;
+} AndroidHop;
+
+static bool android_http_go_on(void *context) {
+    return !http_cancel_requested((PackageHttpCancel *)context);
+}
+
+static bool android_hop_read(void *context, unsigned char *buffer, size_t capacity,
+                             size_t *bytes_read) {
+    AndroidHop *hop = (AndroidHop *)context;
+    if (!http_cancel_requested(hop->cancel) &&
+        nk_platform_android_https_read(hop->answer, buffer, capacity, bytes_read) &&
+        !http_cancel_requested(hop->cancel)) {
+        return true;
+    }
+    if (bytes_read) *bytes_read = 0;
+    return false;
+}
+
+static void android_hop_close(void *context) {
+    AndroidHop *hop = (AndroidHop *)context;
+    nk_platform_android_https_close(hop->answer);
+    free(hop);
+}
+
+static bool android_get_once(void *context, const char *url, const char *user_agent,
+                             PackageHttpHop *hop) {
+    PackageHttpCancel *cancel = (PackageHttpCancel *)context;
+    memset(hop, 0, sizeof(*hop));
+    if (http_cancel_requested(cancel)) {
+        hop->refused = nk_offline() ? PACKAGE_HTTP_REFUSED_OFFLINE : k_request_cancelled;
+        return false;
+    }
+    AndroidHop *state = (AndroidHop *)calloc(1u, sizeof(*state));
+    if (!state) return false;
+    state->cancel = cancel;
+    const bool answered = nk_platform_android_https_get(url, user_agent, android_http_go_on, cancel,
+                                                        &state->head, &state->answer);
+    if (!answered || http_cancel_requested(cancel)) {
+        /* It may have been sent, so a cancel is a failure here and no refusal. */
+        if (http_cancel_requested(cancel)) hop->failure = k_request_ended;
+        if (answered) android_hop_close(state);
+        else free(state);
+        return false;
+    }
+    hop->status = state->head.status;
+    hop->location = state->head.location[0] ? state->head.location : NULL;
+    hop->has_content_length = state->head.has_length;
+    hop->content_length = state->head.length;
+    snprintf(hop->media_type, sizeof(hop->media_type), "%s", state->head.media_type);
+    hop->context = state;
+    hop->read = android_hop_read;
+    hop->close = android_hop_close;
+    return true;
+}
+
+static bool android_open(void *context, const char *url, const char *allowed_hosts,
+                         PackageHttpResponse *response) {
+    const PackageHttpOptions *options = (const PackageHttpOptions *)context;
+    return http_open_hops(android_get_once, options ? options->cancel : NULL, options, url,
+                          allowed_hosts, response, true, true);
+}
+
+/* The request form the news and cheat database use: GET only, redirects followed, or one
+   request whose answer comes back whatever its status, as curl_open_request's. */
+static bool android_request(void *context, const char *url, const char *allowed_hosts,
+                            PackageHttpResponse *response, const char *method,
+                            const char *content_type, const void *body, size_t body_size,
+                            bool follow_redirects, bool require_success, const char *key) {
+    const PackageHttpOptions *options = (const PackageHttpOptions *)context;
+    (void)content_type;
+    if (!response) return false;
+    memset(response, 0, sizeof(*response));
+    if (!method || strcmp(method, "GET") != 0 || body || body_size != 0u || key) return false;
+    return http_open_hops(android_get_once, options ? options->cancel : NULL, options, url,
+                          allowed_hosts, response, follow_redirects, require_success);
+}
+
+static const PackageHttpOpen k_native_open = android_open;
+static const PackageNativeRequest k_native_request = android_request;
 #else
 static const PackageHttpOpen k_native_open = NULL;
 static const PackageNativeRequest k_native_request = NULL;
