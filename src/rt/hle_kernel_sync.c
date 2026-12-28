@@ -290,7 +290,6 @@ static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is
     if ((is_send && !sr_guest_span_readable(buffer, size)) ||
         (!is_send && !sr_guest_span_writable(buffer, size))) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    if (!poll && !sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     /* An all-or-nothing poll that the waiting threads cannot serve whole moves nothing: the bytes a
      * refused call took would be lost, because the thread on the other side counts them as moved.
      * Inferred, not measured on a zero-buffer pipe: PSP-B3-01 measured the refusal on a buffered one.
@@ -356,7 +355,11 @@ static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is
             remaining = (uint32_t)(deadline - now);
         }
         int timed_out = sched_wait_block(handle, remaining, toptr != 0u);
-        if (sched_wait_take_result(handle, &result)) break;
+        if (sched_wait_take_result(handle, &result)) {
+            /* On success msg_pipe_waiter_moved already wrote the time left at transfer. */
+            if (!result) toptr = 0u;
+            break;
+        }
         p = msg_pipe_find(uid);
         if (!p) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
         if (timed_out) { if (toptr) MEM_W32(toptr, 0u); result = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
@@ -437,7 +440,7 @@ static uint32_t h_TrySendMsgPipe(CpuState *s) {
     /* Measured on a PSP-3000, firmware 6.61 (PSP-B3-01, docs/HARDWARE_ORACLE.md):
      * wait mode 2 is ILLEGAL_MODE (0x80020195). */
     if (A3 > 1u) return 0x80020195u;
-    if ((int32_t)A2 < 0) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    if ((int32_t)A2 < 0) return SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR;
     if (A2 == 0u) return 0u;   /* trysend.expected, "0 length: OK (bytes=0)" */
     if (p->capacity && A2 > p->capacity) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
     if (!p->capacity) {
@@ -497,7 +500,7 @@ static uint32_t h_TryReceiveMsgPipe(CpuState *s) {
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_MPPID;
     /* Measured (PSP-B3-01): wait mode 2 is ILLEGAL_MODE (0x80020195). */
     if (A3 > 1u) return 0x80020195u;
-    if ((int32_t)A2 < 0) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    if ((int32_t)A2 < 0) return SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR;
     if (A2 == 0u) return 0u;   /* tryreceive.expected, "0 length: OK (bytes=0)" */
     if (p->capacity && A2 > p->capacity) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
     if (!p->capacity) return msg_pipe_rendezvous(s, p, 0, 0, 1);
@@ -549,6 +552,10 @@ static int msg_pipe_waiting_ahead(const MsgPipe *p, int is_send, SrWaitHandle se
 }
 
 static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
+    /* pspautotests intr/waits.expected checks a negative size before context and UID. */
+    if ((int32_t)A2 < 0) return SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     /* Public PSPSDK identifies arg6 as timeout and leaves arg5 named unk2.
      * Preserve the current result-size model; arg5 hardware qualification is
      * separate from semantic wait lifetime. */
@@ -562,10 +569,8 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
     if (toptr && !sr_guest_span_writable(toptr, 4u))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (A3 > 1u) return 0x80020195u; /* PSP-B3-01: ILLEGAL_MODE. */
-    if ((int32_t)A2 < 0) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (p->capacity && A2 > p->capacity) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
     if (p->capacity == 0u && A2 != 0u) return msg_pipe_rendezvous(s, p, is_send, is_cb, 0);
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     /* send.expected and receive.expected, "0 length" and "NULL and 0 length": OK (bytes=0), with
      * and without a buffer. */
     if (A2 == 0u) return 0u;
@@ -604,7 +609,6 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
     }
 
     uint32_t cur_thid = sched_current_uid();
-    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (!cur_thid) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     SrWaitHandle waiter_scope = sched_wait_begin(uid, end_time, is_cb,
                                                  msg_pipe_detach_invocation);
@@ -1045,6 +1049,8 @@ static uint32_t h_PollMbx(CpuState *s) {
 }
 
 static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     uint32_t uid = A0, pmsg = A1, toptr = A2;
     Mbx *m = mbx_find(uid);
     if (!m) return SCE_KERNEL_ERROR_UNKNOWN_MBXID;
@@ -1069,10 +1075,7 @@ static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
         has_timeout = 1;
     }
 
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
-
     uint32_t cur_thid = sched_current_uid();
-    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (cur_thid == 0) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     {
         uint32_t stop = mbx_add_waiter(m, cur_thid, pmsg, 0);

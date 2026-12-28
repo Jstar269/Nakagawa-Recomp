@@ -2245,12 +2245,18 @@ class LiveManifestTests(unittest.TestCase):
             "h_StopModule_Trace": "0x80020136",
             "h_MpegRingbufferDestruct": "where the PSP recorded them unchanged",
             "h_DcacheWritebackInvalidateRange": "where the PSP recorded 0x80000104",
-            "h_ReceiveMsgPipeCB": "0x80000103 here where the PSP recorded 0x800200D3",
-            "h_SendMsgPipeCB": "0x80000103 here where the PSP recorded 0x800200D3",
         }
         for handler, needle in differences.items():
             with self.subTest(handler=handler):
                 self.assertIn(needle, meta.HANDLER_LIMITATIONS[handler])
+
+    def test_negative_pipe_size_matches_recording(self) -> None:
+        """PSPAutotests tests/intr/waits.expected, bad size before context."""
+        codes_in = self._handler_result_codes()
+        for handler in ("h_ReceiveMsgPipeCB", "h_SendMsgPipeCB"):
+            with self.subTest(handler=handler):
+                self.assertIn(0x800200D3, codes_in(handler))
+                self.assertNotIn("0x80000103", meta.HANDLER_LIMITATIONS[handler])
 
     # Words an evidence line quotes that the handler itself does not return, each with where it
     # comes from. An entry the check below no longer needs fails it.
@@ -2367,7 +2373,7 @@ class LiveManifestTests(unittest.TestCase):
                     read.add(handler)
                 answered |= {(handler, int(word, 16)) for word in code.findall(recorded)
                              if int(word, 16) in codes_in(handler)}
-        self.assertLessEqual({"h_ReceiveMsgPipeCB", "h_SendMsgPipeCB", "h_AtracGetRemainFrame"}, read)
+        self.assertLessEqual({"h_AtracGetSoundSample", "h_DcacheWritebackInvalidateRange", "h_AtracGetRemainFrame"}, read)
         with self.subTest("a code the handler no longer answers"):
             self.assertEqual(gone, set())
         with self.subTest("a recorded code the handler answers now"):

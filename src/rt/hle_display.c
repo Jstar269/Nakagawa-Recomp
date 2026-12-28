@@ -1205,14 +1205,8 @@ static void dump_fb_fmt(const char *path, uint32_t fbaddr, int fmt, uint32_t str
  * 3..5 us (syscall overhead, no block) with the value 1, while
  * sceDisplayWaitVblankStart waits a full 16.669..16.693 ms period and returns 0.
  *
- * The interrupt/dispatch-disabled rejection is unchanged and still precedes
- * everything: both NIDs return CAN_NOT_WAIT there (matrix L26/L27 and L34/L35,
- * both CONFORMS). Nothing downstream runs on that path -- no thread blocks on
- * VBLANK_WAIT_OBJ and scheduler virtual time is untouched.
- *
- * The interrupt-context split: in an interrupt handler sceDisplayWaitVblank[CB] returns 1
- * (L323, L324: display_wait_vblank_in_interrupt) while the WaitVblankStart forms return
- * ILLEGAL_CONTEXT (L325, L326, L328, L330: hle_wait_refused).
+ * Where the caller cannot wait, only WaitVblank[CB] inside VBLANK can return 1.
+ * WaitVblankStart always needs the next edge (pspautotests display/waitcontext.expected).
  * The callback variants below use the same measured wait split, while the
  * scheduler keeps servicing callbacks until a delivered VBLANK satisfies it. */
 static uint32_t h_DisplayWaitVblankStart(CpuState *s) {
@@ -1307,22 +1301,19 @@ static uint32_t h_DisplayWaitVblankStartMultiCB(CpuState *s) {
     return display_wait_vblank_start_periods(A0, 1);
 }
 
-/* sceDisplayWaitVblank[CB] in an interrupt handler: 1 (waits.expected L323, L324). The recording
- * was made in a VBLANK handler, so inside the vblank interval, where a thread gets 1 too. A GE
- * signal handler can also run outside the interval; the PSP's answer there is not measured, so
- * the run stops by name instead of reporting a wait that did not happen. */
-static uint32_t display_wait_vblank_in_interrupt(const char *name) {
-    if (ge_signal_handler_running() && !sched_display_is_vblank())
+static uint32_t display_wait_vblank_restricted(const char *name, uint32_t refused) {
+    if (sched_display_is_vblank()) return 1u;
+    if (ge_signal_handler_running())
         return hle_unmodelled_stop(name, "called outside the vblank interval while a GE signal "
                                          "handler runs has no measured result");
-    return 1u;
+    return refused;
 }
 
 static uint32_t h_DisplayWaitVblank(CpuState *s) {
     (void)s;
     if (ge_log_on()) fprintf(stderr, "HLE: WaitVblank (vcount=%u)\n", s_vcount);
-    if (sched_servicing_interrupts()) return display_wait_vblank_in_interrupt("sceDisplayWaitVblank");
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return display_wait_vblank_restricted("sceDisplayWaitVblank", refused);
     /* 1 when the caller was already inside the interval and did not block. */
     return (uint32_t)sched_wait_vblank();
 }
@@ -1337,8 +1328,8 @@ static uint32_t h_DisplayWaitVblankStartCB(CpuState *s) {
 
 static uint32_t h_DisplayWaitVblankCB(CpuState *s) {
     (void)s;
-    if (sched_servicing_interrupts()) return display_wait_vblank_in_interrupt("sceDisplayWaitVblankCB");
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return display_wait_vblank_restricted("sceDisplayWaitVblankCB", refused);
     int result = sched_wait_vblank_cb(0);
     return result < 0 ? SCE_KERNEL_ERROR_CAN_NOT_WAIT : (uint32_t)result;
 }

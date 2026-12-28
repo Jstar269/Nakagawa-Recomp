@@ -38925,16 +38925,9 @@ static void test_can_not_wait_semantics(void) {
         cnw_end(0, token);
     }
 
-    /* ---- 4. vblank: the context gate precedes the in-vblank fast return ------- */
-    for (int i = 0; i < 2; i++) {
-        const uint32_t nid = i ? NID_CNW_WAIT_VBLANK_START : NID_CNW_WAIT_VBLANK;
-        const char *who = i ? "sceDisplayWaitVblankStart" : "sceDisplayWaitVblank";
-        TCB *self = cnw_begin(0, &token);
-        /* Put the display INSIDE the vblank interval. That is the one state in
-         * which sceDisplayWaitVblank is entitled to return 1 without blocking
-         * (measured: PSP-DISPLAY-002 `invblank-waitvblank`), so it is the state
-         * that proves the context rejection is evaluated first. Hardware agrees
-         * on both NIDs here: L26/L27 and L34/L35 are CAN_NOT_WAIT. */
+    /* 4. pspautotests tests/display/waitcontext.expected, both disabled contexts. */
+    for (int intr_off = 0; intr_off <= 1; intr_off++) {
+        TCB *self = cnw_begin(intr_off, &token);
         s_vbl_count = 7;
         s_vbl_last_us = s_vtime_us;
         s_vbl_edge_us = s_vtime_us;
@@ -38943,17 +38936,15 @@ static void test_can_not_wait_semantics(void) {
         expect(sched_display_is_vblank(),
                "fixture places the display inside the vblank interval");
         memset(&cpu, 0, sizeof cpu);
-        uint32_t rc = sr_syscall(&cpu, nid);
-
-        char msg[192];
-        snprintf(msg, sizeof msg, "%s returns CAN_NOT_WAIT with dispatch disabled", who);
-        expect(rc == CNW_ERR, msg);
-        snprintf(msg, sizeof msg,
-                 "%s: rejected call did not take the in-vblank fast return", who);
-        expect(rc != 1u, msg);
-        snprintf(msg, sizeof msg, "%s: rejected call did not block on VBLANK_WAIT_OBJ", who);
-        expect(self->state == TH_RUNNING && self->wait_obj == 0, msg);
-        cnw_end(0, token);
+        expect(sr_syscall(&cpu, NID_CNW_WAIT_VBLANK) == 1u, "WaitVblank inside VBLANK returns 1");
+        expect(sr_syscall(&cpu, NID_SCE_DISPLAY_WAIT_VBLANK_CB) == 1u, "WaitVblankCB inside VBLANK returns 1");
+        expect(sr_syscall(&cpu, NID_CNW_WAIT_VBLANK_START) == CNW_ERR, "waiting for the next VBLANK is refused");
+        s_vtime_us += 8000u;
+        expect(!sched_display_is_vblank(), "fixture reaches mid-frame");
+        expect(sr_syscall(&cpu, NID_CNW_WAIT_VBLANK) == CNW_ERR, "WaitVblank mid-frame is refused");
+        expect(sr_syscall(&cpu, NID_SCE_DISPLAY_WAIT_VBLANK_CB) == CNW_ERR, "WaitVblankCB mid-frame is refused");
+        expect(self->state == TH_RUNNING && self->wait_obj == 0, "no display call blocked");
+        cnw_end(intr_off, token);
     }
 
     /* ---- 5. semaphore: object error keeps precedence, count is untouched ------ */
@@ -41484,6 +41475,11 @@ static void test_sync_waits_refuse_unwritable_timeout(void) {
                    RSS_ILLEGAL_ADDR, "WaitEventFlag with an unmapped timeout pointer");
     evt_expect_now(self_idx, 0x1f7u, NID_CNW_WAIT_EVF_CB, evf, 1u, 0u, 0u, bad,
                    RSS_ILLEGAL_ADDR, "WaitEventFlagCB with an unmapped timeout pointer");
+    /* Host span rule, like WaitSema above. No PSP recording covers this address. */
+    evt_expect_now(self_idx, 0x1f8u, NID_CNW_WAIT_THREAD_END, self->uid, SR_GUEST_RAM_END - 2u,
+                   0u, 0u, 0u, RSS_ILLEGAL_ADDR, "WaitThreadEnd with half a timeout word");
+    evt_expect_now(self_idx, 0x1f9u, NID_CNW_WAIT_THREAD_END_CB, self->uid, SR_GUEST_RAM_END - 2u,
+                   0u, 0u, 0u, RSS_ILLEGAL_ADDR, "WaitThreadEndCB with half a timeout word");
     (void)b1_call(NID_B1_DELETE_EVF, evf, 0u, 0u, 0u);
     s_cur = -1;
 }
@@ -41525,6 +41521,23 @@ static void test_evf_zero_timeout_keeps_out_bits(void) {
     expect(s_zero_timeout_out[1] == 0x0cu && s_zero_timeout_left[1] == 0u,
            "an expired WaitEventFlag that had time writes the current pattern and no time left");
     sr_test_guest_fn_reset();
+
+    /* wait.expected "Zero timeout" again. A scheduler wake without a match makes the
+     * same call retry. The recording covers the result, not this internal wake. */
+    TCB *self = wsv_begin();
+    uint32_t evf = b1_call(NID_B1_CREATE_EVF, EVT_NAME, 0u, 0u, 0u);
+    MEM_W32(EVT_TMO, 0u);
+    MEM_W32(EVT_OUT, 0xdeadbeefu);
+    TCB *w = evt_start(0x1f8u, NID_CNW_WAIT_EVF, evf, 0xffffffffu, 0u, EVT_OUT, EVT_TMO);
+    s_cur = (int)(self - s_tcb);
+    int woke = w && sched_wake_one_object_waiter(evf, w->uid);
+    expect(woke, "wake the event waiter without setting its bits");
+    if (woke) rv_resume(w);
+    expect(s_evt_returned && s_evt_ret == SCE_KERNEL_ERROR_WAIT_TIMEOUT &&
+               MEM_R32(EVT_TMO) == 0u && MEM_R32(EVT_OUT) == 0xdeadbeefu,
+           "a zero timeout leaves outBits alone on retry");
+    evt_end(w);
+    (void)b1_call(NID_B1_DELETE_EVF, evf, 0u, 0u, 0u);
     s_cur = -1;
 }
 
@@ -45904,6 +45917,7 @@ enum {
     ALM_MODE_PLAIN = 0,
     ALM_MODE_CANCEL_SELF,
     ALM_MODE_LOCK_MUTEX,
+    ALM_MODE_WAIT_VBLANK,
     ALM_MODE_SET_ANOTHER,
 };
 
@@ -45949,6 +45963,12 @@ static void alm_handler_fn(CpuState *cpu) {
         sc.r[5] = 1u;
         s_alm_lock_rc = sr_syscall(&sc, NID_ALM_LOCK_MUTEX);
         break;
+    case ALM_MODE_WAIT_VBLANK: {
+        const uint32_t want = cpu->r[4] ? 1u : ALM_ILLEGAL_CONTEXT;
+        expect(sr_syscall(&sc, NID_CNW_WAIT_VBLANK) == want, "WaitVblank from an alarm");
+        expect(sr_syscall(&sc, NID_SCE_DISPLAY_WAIT_VBLANK_CB) == want, "WaitVblankCB from an alarm");
+        break;
+    }
     case ALM_MODE_SET_ANOTHER:
         if (n == 0u) s_alm_spawned_uid = alm_set(300u, ALM_HANDLER_ENTRY, 0x99u);
         break;
@@ -46188,6 +46208,19 @@ static void test_alarm_handler_runs_under_interrupt_context_rules(void) {
     scheduler_service_pending();
     expect(s_alm_calls == 2u && s_alm_commons[1] == 0x99u && s_alm_times[1] == 400u,
            "the alarm armed from a handler fires at its own deadline");
+
+    /* pspautotests tests/display/waitcontext.expected, Alarm mid frame and Alarm in vblank. */
+    for (int inside = 0; inside <= 1; inside++) {
+        alm_fixture();
+        s_alm_mode = ALM_MODE_WAIT_VBLANK;
+        s_vbl_edge_valid = 1;
+        uint32_t delay = inside ? 100u : 8000u;
+        alm_set(delay, ALM_HANDLER_ENTRY, inside);
+        s_vtime_us = delay;
+        expect(sched_display_is_vblank() == inside, "alarm fixture has the requested display phase");
+        scheduler_service_pending();
+        expect(s_alm_calls == 1u && s_alm_intr_ctx[0], "the alarm checked both waits in interrupt context");
+    }
 
     /* A blocking wait attempted from the handler gets the interrupt-context refusal. */
     alm_fixture();
@@ -70026,8 +70059,8 @@ static void test_msgpipe_safety(void) {
            "rejected send leaves resultSize zero");
 
     msgpipe_setup(&cpu, uid, GUEST_BUF, 0xffffffffu, 1u, GUEST_OUT);
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == SCE_KERNEL_ERROR_ILLEGAL_ADDR,
-           "TrySend rejects a negative size with ILLEGAL_ADDR");
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR,
+           "TrySend rejects a negative size with 0x800200d3");
     expect(MEM_R32(GUEST_OUT) == 0u,
            "negative TrySend size leaves resultSize zero");
 
@@ -70065,8 +70098,8 @@ static void test_msgpipe_safety(void) {
            "resultSize rejection leaves the pipe undrained");
 
     msgpipe_setup(&cpu, uid, GUEST_OUT, 0xffffffffu, 0u, GUEST_OUT);
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE) == SCE_KERNEL_ERROR_ILLEGAL_ADDR,
-           "TryReceive rejects a negative size with ILLEGAL_ADDR");
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE) == SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR,
+           "TryReceive rejects a negative size with 0x800200d3");
     expect(MEM_R32(GUEST_OUT) == 0u,
            "negative TryReceive size leaves resultSize zero");
 
@@ -70186,9 +70219,8 @@ static void test_msgpipe_failed_call_result_word(void) {
         { gone, 8u, 0u, SCE_KERNEL_ERROR_UNKNOWN_MPPID, "a deleted pipe" },
         { pipe, 17u, 0u, SCE_KERNEL_ERROR_ILLEGAL_SIZE, "a size above the buffer's" },
         { pipe, 17u, 1u, SCE_KERNEL_ERROR_ILLEGAL_SIZE, "a partial size above the buffer's" },
-        /* Recorded as 0x800200D3, which is another code than this one. */
-        { pipe, 0xffffffffu, 0u, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "a negative size" },
-        { direct, 0xffffffffu, 0u, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "a negative size without a buffer" },
+        { pipe, 0xffffffffu, 0u, SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR, "a negative size" },
+        { direct, 0xffffffffu, 0u, SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR, "a negative size without a buffer" },
         { pipe, 8u, 2u, 0x80020195u, "wait mode 2" },
         { pipe, 8u, 0xffffffffu, 0x80020195u, "wait mode -1" },
         { pipe, 8u, 0x101u, 0x80020195u, "wait mode 0x101" },
@@ -70347,8 +70379,8 @@ static void test_msgpipe_blocking(void) {
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_SEND_MSG_PIPE) == 0u,
            "blocking send of zero bytes is OK (send.expected, 0 length)");
     msgpipe_wait_setup(&cpu, pipe, GUEST_OUT, 0xffffffffu, 0u, GUEST_RES, 0u);
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_RECEIVE_MSG_PIPE) == SCE_KERNEL_ERROR_ILLEGAL_ADDR,
-           "blocking receive rejects a negative size with ILLEGAL_ADDR");
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_RECEIVE_MSG_PIPE) == SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR,
+           "blocking receive rejects a negative size with 0x800200d3");
     msgpipe_wait_setup(&cpu, pipe, GUEST_OUT, 5u, 0u, GUEST_RES, 0u);
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_RECEIVE_MSG_PIPE_CB) == SCE_KERNEL_ERROR_ILLEGAL_SIZE,
            "blocking receive CB rejects a size above pipe capacity");
@@ -71128,6 +71160,67 @@ static void mpc_end(uint32_t pipe, SelftestMsgPipeWaiterCtx *w, int n) {
     }
     s_cur = -1;
 }
+/* pspautotests tests/intr/waits.expected L97-107, 143-173, 203-209, 352-355, 368-379, 390-391. */
+static void expect_restricted_call(uint32_t nid, CpuState args, int bad_size, const char *what) {
+    IcProbe probe = { .nid = nid };
+    s_ic_probe_cpu = args;
+    const uint64_t interrupt = ic_call_in_interrupt(&probe);
+    const uint32_t disabled = bad_size ? 0x800200d3u : CNW_ERR;
+    expect(interrupt == (bad_size ? 0x800200d3u : 0x80020064u), what);
+    CpuState cpu = args;
+    uint32_t token = sched_suspend_dispatch();
+    expect(sr_syscall(&cpu, nid) == disabled, what);
+    (void)sched_resume_dispatch(token);
+    token = sched_suspend_interrupts();
+    expect(sr_syscall(&args, nid) == disabled, what);
+    sched_resume_interrupts(token);
+}
+
+static void test_restricted_pipe_mailbox_and_module_calls(void) {
+    const uint32_t direct = mpc_begin(0u, 0u);
+    const uint32_t pipe = selftest_msgpipe_create(MPC_NAME, 0u, 4u);
+    const uint32_t nids[] = { NID_SCE_KERNEL_SEND_MSG_PIPE, NID_SCE_KERNEL_SEND_MSG_PIPE_CB,
+                              NID_SCE_KERNEL_RECEIVE_MSG_PIPE, NID_SCE_KERNEL_RECEIVE_MSG_PIPE_CB };
+    CpuState cpu;
+    MEM_W32(MPC_RES(0), 1337u);
+    for (size_t i = 0; i < sizeof nids / sizeof nids[0]; i++) {
+        msgpipe_wait_setup(&cpu, 0u, MPC_BUF(0), 256u, 0u, MPC_RES(0), 0u);
+        expect_restricted_call(nids[i], cpu, 0, "context precedes pipe lookup");
+        cpu.r[4] = direct;
+        expect_restricted_call(nids[i], cpu, 0, "context precedes a rendezvous");
+        cpu.r[6] = 0xffffffffu;
+        expect_restricted_call(nids[i], cpu, 1, "negative pipe size precedes context");
+    }
+    msgpipe_wait_setup(&cpu, pipe, MPC_BUF(0), 4u, 0u, MPC_RES(0), 0u);
+    expect_restricted_call(NID_SCE_KERNEL_SEND_MSG_PIPE, cpu, 0, "context precedes a buffered send");
+    expect(MEM_R32(MPC_RES(0)) == 1337u && mpc_status(pipe, 4u, 0u, 0u), "refused calls moved no bytes");
+
+    const uint32_t mbx = b1_call(NID_MBX_CREATE, MPC_NAME, 0u, 0u, 0u);
+    expect(b1_call(NID_MBX_SEND, mbx, MPC_BUF(0), 0u, 0u) == 0u, "queued a mailbox packet");
+    for (int cb = 0; cb <= 1; cb++) {
+        uint32_t nid = cb ? NID_MBX_RECV_CB : NID_MBX_RECV;
+        cpu = (CpuState){0};
+        cpu.r[5] = MPC_OUT(0);
+        expect_restricted_call(nid, cpu, 0, "context precedes mailbox lookup");
+        cpu.r[4] = mbx;
+        expect_restricted_call(nid, cpu, 0, "context precedes mailbox delivery");
+    }
+    expect(b1_call(NID_MBX_POLL, mbx, MPC_OUT(0), 0u, 0u) == 0u && MEM_R32(MPC_OUT(0)) == MPC_BUF(0),
+           "the refused receive left the packet queued");
+    (void)b1_call(NID_MBX_DELETE, mbx, 0u, 0u, 0u);
+    cpu = (CpuState){0};
+    const uint32_t saved_base = s_fixture_loaded_base;
+    s_fixture_loaded_base = RT_MAIN_RA & ~0xfffu;
+    cpu.r[31] = RT_MAIN_RA;
+    cpu.r[4] = sr_syscall(&cpu, 0xf0a26395u); /* sceKernelGetModuleId */
+    expect((int32_t)cpu.r[4] > 0, "got the calling module");
+    expect_restricted_call(0x50f0c1ecu, cpu, 0, "context precedes StartModule lookup");
+    expect_restricted_call(0xd1ff982au, cpu, 0, "context precedes StopModule lookup");
+    s_fixture_loaded_base = saved_base;
+    (void)b1_call(NID_SCE_KERNEL_DELETE_MSG_PIPE, pipe, 0u, 0u, 0u);
+    mpc_end(direct, NULL, 0);
+}
+
 static void test_msgpipe_recorded_transfer_cells(void) {
     SelftestMsgPipeWaiterCtx w[4];
     uint32_t pipe;
@@ -71201,7 +71294,16 @@ static void test_msgpipe_recorded_transfer_cells(void) {
             expect(mpc_call(nids[i], pipe, MPC_BUF(9), 0u, 0u) == 0u && MEM_R32(MPC_RES(9)) == 0u &&
                        mpc_call(nids[i], pipe, 0u, 0u, 0u) == 0u && MEM_R32(MPC_RES(9)) == 0u,
                    "msgpipe cell: a send or receive of 0 bytes is OK with 0 bytes moved");
-        mpc_end(pipe, w, 0);
+        /* msgpipe/send.expected reports time left on success. A delayed resume is
+         * unmeasured. Check that it preserves the time already written by the sender. */
+        mpc_wait(w, 0, pipe, 0, 4u, 0u, 0x60);
+        s_vtime_us += 2000u;
+        expect(mpc_call(NID_SCE_KERNEL_SEND_MSG_PIPE, pipe, MPC_BUF(9), 4u, 0u) == 0u &&
+                   MEM_R32(MPC_TMO(0)) == 8000u, "pipe transfer leaves 8000 us");
+        s_vtime_us += 12000u;
+        expect(mpc_done(w, 0u, 4u) && MEM_R32(MPC_TMO(0)) == 8000u,
+               "the receiver keeps the time left at transfer");
+        mpc_end(pipe, w, 1);
     }
 
     /* data.expected, "Using receive priorities": a four-byte pipe with attribute 0x1000 */
@@ -79723,7 +79825,7 @@ static void test_mbx_lifecycle_and_ordering(void) {
     }
     /* The byte is unsigned. MUTANT: compare it as a signed one -- 0x80 comes first. */
     mbx_init_packet(m0, 0x80u);
-    mbx_init_packet(m1, 0x05u);
+    mbx_init_packet(m1, 0x105u);
     for (int i = 0; i < 2; i++)
         expect(selftest_mbx_send(mbx, byte_order[i]) == 0, "MBX: priority Send of 0x80, then 0x05");
     for (int i = 0; i < 2; i++) {
@@ -82606,6 +82708,7 @@ static void check_coroutine_lifecycle(void) {
         extern int s_rv_parks;
         int expected_parks = 1 /* MultiCB waiter */ + 9 + 3 + 3 + 6 + 4 + 1 + 1 + 5 + 5 + 1 + 1 + 6 + 3 + 3 + 5 + 4 /* wc waiters */ + 6 /* semaphore service-order waiters */ + 1 /* released LwMutex waiter */ + 4 /* unwritable-timeout call bodies */ + 2 /* released sleepers */ + 2 /* released delayers */ + 2 /* WaitSemaCB delete bodies */ + s_rv_parks + ic_expected_parks() + s_mtx_parks + s_pool_parks + s_mbx_parks + s_msgpipe_parks + s_vm_parks + s_ctrlc_parks + 2 /* interpreted-loop threads */;
         expected_parks += 20;   /* test_wc_umd_wait_any_state: five blocked waits, four call forms */
+        expected_parks += 3;    /* Two short join timeout words and one event flag retry. */
         char msg[1536];
         snprintf(msg, sizeof msg,
                  "every parking body parked exactly once (3 joiners (including #668) + 1 sema CB body "
@@ -82624,7 +82727,7 @@ static void check_coroutine_lifecycle(void) {
                  "+ 3 event-flag set/cancel waiters "
                  "+ 3 flight thread-snapshot waiters "
                  "+ 6 semaphore service-order waiters + 1 released LwMutex waiter "
-                 "+ 4 unwritable-timeout call bodies + 2 released sleepers + 2 released delayers "
+                 "+ 6 unwritable-timeout call bodies + 1 event retry + 2 released sleepers + 2 released delayers "
                  "+ 2 WaitSemaCB delete bodies "
                  "+ 2 interpreted-loop threads "
                  "+ %d single-call bodies + %d returned conformance legs + %d mutex legs + %d pool legs + %d mailbox legs "
@@ -95952,6 +96055,31 @@ static int vt_name_is(const char *want) {
     return 1;
 }
 
+/* LoadExec isolation with reused UIDs. Fresh objects follow msgpipe/tryreceive.expected
+ * and PSP-HLE-VTIMER-002. The two-program sequence is a runtime regression. */
+static void test_loadexec_pipe_and_timer(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_loadexec_reset_guest_state();
+    uint32_t pipe = mpc_begin(0u, 4u);
+    uint32_t timer = vt_create_named("old");
+    MEM_W32(MPC_BUF(0), 0xabcdf123u);
+    expect(mpc_call(NID_SCE_KERNEL_TRY_SEND_MSG_PIPE, pipe, MPC_BUF(0), 4u, 0u) == 0u,
+           "old program fills its pipe");
+    expect(vt_call(NID_VT_START, timer, 0u) == 0u, "old program starts its timer");
+    expect(sched_reset_for_loadexec(), "LoadExec retires the old threads");
+    sr_hle_loadexec_reset_guest_state();
+    uint32_t fresh = mpc_begin(0u, 4u);
+    uint32_t next = vt_create_named("new");
+    expect(fresh == pipe && next == timer, "LoadExec reused both UIDs");
+    MEM_W32(MPC_OUT(0), 0u);
+    expect(mpc_call(NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE, fresh, MPC_OUT(0), 4u, 0u) ==
+               SCE_KERNEL_ERROR_MPP_EMPTY && MEM_R32(MPC_OUT(0)) == 0u, "new program has an empty pipe");
+    expect(vt_call(NID_VT_START, next, 0u) == 0u, "new program starts a stopped timer");
+    (void)vt_call(NID_VT_DELETE, next, 0u);
+    mpc_end(fresh, NULL, 0);
+}
+
 static void test_vtimer_lifecycle(void) {
     int saved_pace = s_pace_on;
     uint64_t saved_vtime = s_vtime_us;
@@ -102828,6 +102956,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sema_hardware_codes();
     test_sema_refer_status();
     test_fpl_refer_status();
+    test_loadexec_pipe_and_timer();
     test_vtimer_lifecycle();
     test_vtimer_measured_limits_and_base();
     test_vtimer_time_wide_and_setters();
@@ -103022,6 +103151,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psp_oracle_refusal_is_a_fail_record();
     test_guest_module_fixture_path_needs_its_directory();
     test_msgpipe_cancel_and_refer();
+    test_restricted_pipe_mailbox_and_module_calls();
     test_msgpipe_recorded_transfer_cells();
     test_msgpipe_departure_serves_the_next_waiter();
     test_msgpipe_invocation_lifetime();

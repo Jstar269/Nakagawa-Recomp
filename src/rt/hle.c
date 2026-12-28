@@ -2785,6 +2785,11 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
 
     uint64_t deadline = 0u;
     if (toptr) {
+        if (!sr_guest_span_writable(toptr, 4u)) {
+            fprintf(stderr, "HLE: sceKernelWaitThreadEnd%s timeout at 0x%08x needs four writable bytes "
+                            "(0x80000103, unmeasured)\n", is_cb ? "CB" : "", toptr);
+            return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+        }
         sched_vtime_refresh();
         deadline = sched_vtime_deadline_after(MEM_R32(toptr));
     }

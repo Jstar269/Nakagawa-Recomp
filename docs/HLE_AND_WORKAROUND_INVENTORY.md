@@ -507,12 +507,14 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/display/setmode.expected (1a9e6c31, recorded on a PSP): mode 0 at 480x272 returns 0, any other mode 0x80000107, mode 0 at another size 0x80000104, mode checked first
   - Evidence: tests/native/hle_thread_selftest.c:test_title_config_hle_bindings
 - **`h_DisplayWaitVblank`** (`sceDisplay`): `sceDisplayWaitVblank` (0x36cdfade)
-  - Limitation: the in-window and out-of-window results follow the recorded cells; a call from interrupt context is not modelled (#341)
+  - Limitation: a GE signal handler outside VBLANK still stops by name because that case is unmeasured (#341)
   - Evidence: PSPAutotests tests/display/vblankmulti.expected (the Vblank block: the first wait 0; a wait inside the same VBLANK answers 1 without blocking)
+  - Evidence: PSPAutotests tests/display/waitcontext.expected (59f23c04): mid-frame and inside VBLANK from an alarm and with interrupts or dispatch disabled
   - Evidence: tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch
 - **`h_DisplayWaitVblankCB`** (`sceDisplay`): `sceDisplayWaitVblankCB` (0x8eb9ec49)
   - Limitation: as sceDisplayWaitVblank (#341)
   - Evidence: PSPAutotests tests/display/vblankmulti.expected (the VblankCB block, as the Vblank block)
+  - Evidence: PSPAutotests tests/display/waitcontext.expected (59f23c04): mid-frame and inside VBLANK from an alarm and with interrupts or dispatch disabled
   - Evidence: tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch
 - **`h_DisplayWaitVblankStart`** (`sceDisplay`): `sceDisplayWaitVblankStart` (0x984c27e7)
   - Limitation: display-smoke covers ordinary guest-thread waits; interrupt-context behavior and callback wait variants remain outside this route (#341)
@@ -1545,14 +1547,18 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, stoponly-load-query)
   - Evidence: tests/native/hle_thread_selftest.c:test_query_module_info_answers_main_module_record
 - **`h_ReceiveMbx`** (`sceKernel`): `sceKernelReceiveMbx` (0x18260574)
-  - Limitation: delete-while-waited is mailbox-measured on 2026-10-15 (WAIT_DELETE and timeout word rewritten to the remaining time); ILLEGAL_CONTEXT precedence for a blocking receive unmeasured; priority-mailbox circular linking not separately asserted beyond campaign facts (#339, #341)
+  - Limitation: the PSP recorded deletion during a wait and the remaining timeout. Priority mailbox links and refusal with a queued packet need separate measurements (#339, #341)
+  - Evidence: PSPAutotests tests/intr/waits.expected (59f23c04): refusal for bad and empty mailboxes in an interrupt handler and with interrupts or dispatch disabled
+  - Evidence: tests/native/hle_thread_selftest.c:test_restricted_pipe_mailbox_and_module_calls
 - **`h_ReceiveMbxCB`** (`sceKernel`): `sceKernelReceiveMbxCB` (0xf3986382)
-  - Limitation: callback-dispatch interleaving during a mailbox wait unmeasured; ILLEGAL_CONTEXT precedence unmeasured (#339, #341)
+  - Limitation: callback order during a mailbox wait and refusal with a queued packet are unmeasured (#339, #341)
+  - Evidence: PSPAutotests tests/intr/waits.expected (59f23c04): refusal for bad and empty mailboxes in an interrupt handler and with interrupts or dispatch disabled
+  - Evidence: tests/native/hle_thread_selftest.c:test_restricted_pipe_mailbox_and_module_calls
 - **`h_ReceiveMsgPipe`** (`sceKernel`): `sceKernelReceiveMsgPipe` (0x74829b76)
   - Limitation: the cited cell covers a blocked receiver served by a sender; the order of several waiting receivers follows PSPAutotests tests/threads/msgpipe/receive.expected, recorded on a PSP; empty/short receive result sizes, invalid pointers, and timeout precedence are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: blocked receiver is served directly by a sender)
 - **`h_ReceiveMsgPipeCB`** (`sceKernel`): `sceKernelReceiveMsgPipeCB` (0xfbfa697d)
-  - Limitation: a negative size answers 0x80000103 here where the PSP recorded 0x800200D3 for a bad size; the test pins the immediate transfer, the zero-timeout 0x800201A8, the size and buffer refusals and the unchanged pipe after a refusal; the callback cells of the recording and the order of several receivers have no test through this NID
+  - Limitation: the test covers a negative size, immediate transfer, the zero-timeout 0x800201A8, the size and buffer refusals and the unchanged pipe after a refusal. The callback cells of the recording and the order of several receivers have no test through this NID
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad size answers 0x800200D3 before the context check, a valid pipe 0x800201A7 with interrupts or dispatch disabled
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe receive block: release, delete, cancel and timeout around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_blocking
@@ -1653,7 +1659,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Limitation: the cited cells cover no-room refusal, oversize refusal, and a receiver served by a sender; the order of several waiting senders follows PSPAutotests tests/threads/msgpipe/send.expected and data.expected, recorded on a PSP, but which waiting sender goes on when a receive makes room that only a later one fits is inferred from the order recorded for arrivals; result-size pointers, timeout behavior, and all mode/error-precedence combinations are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: no-room, oversize, and blocked-receiver message-pipe cells)
 - **`h_SendMsgPipeCB`** (`sceKernel`): `sceKernelSendMsgPipeCB` (0x7c41f2c2)
-  - Limitation: a negative size answers 0x80000103 here where the PSP recorded 0x800200D3 for a bad size; the test pins the immediate transfer, a callback-aware block on a full pipe and its wake by a receiver; the callback cells of the recording and the order of several senders have no test through this NID
+  - Limitation: the test covers a negative size, immediate transfer, a callback-aware block on a full pipe and its wake by a receiver. The callback cells of the recording and the order of several senders have no test through this NID
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad size answers 0x800200D3 before the context check, a valid pipe 0x800201A7 with interrupts or dispatch disabled
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe send block: release, delete, cancel and timeout around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_blocking

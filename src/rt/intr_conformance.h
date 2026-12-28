@@ -54,7 +54,7 @@
  *   IC_ICTX     -- the call is made from inside a real VBLANK sub-interrupt
  *                  handler: sceKernelRegisterSubIntrHandler(30, ...) +
  *                  sceKernelEnableSubIntr(30) through the production NIDs, then
- *                  sched_raise_interrupt(SCHED_INTR_VBLANK) and a production
+ *                  a VBLANK due under the interrupt mask and a production
  *                  sceKernelCpuResumeIntr, which drives scheduler_service_pending
  *                  -> deliver_vblank -> dispatch(). That is the same registration
  *                  path waits.cpp uses. Compared against the "Inside interrupt"
@@ -251,8 +251,8 @@ static const IcProbe kIcMatrix[] = {
 { "sceKernelSleepThreadCB", 0x82826f70u, "", ICG_NONE, 0,
   {0, 22, 322, 23}, {ICU, CNW, ILCTX, CNW}, {ICB, CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_WOULD_BLOCK},
-/* sceDisplayWaitVblank is the one API in the whole matrix that SUCCEEDS from
- * interrupt context (00000001, L323) instead of returning ILLEGAL_CONTEXT. */
+/* waits.expected L323 runs inside VBLANK. Mid-frame an alarm gets ILLEGAL_CONTEXT
+ * (pspautotests tests/display/waitcontext.expected). */
 { "sceDisplayWaitVblank", 0x36cdfadeu, "", ICG_NONE, 0,
   {0, 26, 323, 27}, {ICU, CNW, IC_RET(1), CNW}, {ICB, CNW, IC_RET(1), CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_NA, IC_PREC_CONTEXT}, IC_HW_WOULD_BLOCK},
@@ -783,6 +783,8 @@ static int ic_dispatch_intercept(uint32_t target) {
     if (target != IC_INTR_ENTRY) return 0;
     if (s_ic_in_intr_probe && !s_ic_intr_ran) {
         s_ic_intr_ran = 1;
+        if (s_ic_probe->nid == NID_CNW_WAIT_VBLANK)
+            expect(sched_display_is_vblank(), "waits.expected L323 runs inside VBLANK");
         CpuState icpu = s_ic_probe_cpu;
         s_ic_intr_result = IC_RET(sr_syscall(&icpu, s_ic_probe->nid));
     }
@@ -813,7 +815,8 @@ static uint64_t ic_call_in_interrupt(const IcProbe *p) {
      * scheduler_service_pending() -> deliver_vblank() -> dispatch(). */
     memset(&ctl, 0, sizeof ctl);
     uint32_t token = sr_syscall(&ctl, NID_IC_CPU_SUSPEND_INTR);
-    sched_raise_interrupt(SCHED_INTR_VBLANK);
+    /* Resume advances time. Let it latch the masked edge and set the display phase. */
+    s_vbl_next_us = s_vtime_us;
     memset(&ctl, 0, sizeof ctl);
     ctl.r[4] = token;
     (void)sr_syscall(&ctl, NID_IC_CPU_RESUME_INTR);

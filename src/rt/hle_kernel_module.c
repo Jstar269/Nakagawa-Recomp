@@ -2079,6 +2079,8 @@ static uint32_t module_stop_answer(uint32_t result) {
 }
 
 static uint32_t h_StopModule_Trace(CpuState *s) {
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     uint32_t modid = A0;
     LoadedModule *mod = find_loaded_module(modid);
     /* libfont's translated module_start runs under the default gate (module_start_policy),
@@ -2783,6 +2785,8 @@ static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy
  * module answers 0x8002013a there and here (hle_module_release_failed_start). A start the host
  * skipped returned no value, so it always keeps the module. */
 static uint32_t h_StartModule(CpuState *s) {
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     uint32_t uid = A0;
     uint32_t arglen = A1;
     uint32_t argp = A2;

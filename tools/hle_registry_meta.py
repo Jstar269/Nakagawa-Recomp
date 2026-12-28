@@ -3169,11 +3169,19 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_ReceiveMbx": {
         "status": "partial",
-        "limitation": "delete-while-waited is mailbox-measured on 2026-10-15 (WAIT_DELETE and timeout word rewritten to the remaining time); ILLEGAL_CONTEXT precedence for a blocking receive unmeasured; priority-mailbox circular linking not separately asserted beyond campaign facts (#339, #341)",
+        "evidence": [
+            "PSPAutotests tests/intr/waits.expected (59f23c04): refusal for bad and empty mailboxes in an interrupt handler and with interrupts or dispatch disabled",
+            "tests/native/hle_thread_selftest.c:test_restricted_pipe_mailbox_and_module_calls",
+        ],
+        "limitation": "the PSP recorded deletion during a wait and the remaining timeout. Priority mailbox links and refusal with a queued packet need separate measurements (#339, #341)",
     },
     "h_ReceiveMbxCB": {
         "status": "partial",
-        "limitation": "callback-dispatch interleaving during a mailbox wait unmeasured; ILLEGAL_CONTEXT precedence unmeasured (#339, #341)",
+        "evidence": [
+            "PSPAutotests tests/intr/waits.expected (59f23c04): refusal for bad and empty mailboxes in an interrupt handler and with interrupts or dispatch disabled",
+            "tests/native/hle_thread_selftest.c:test_restricted_pipe_mailbox_and_module_calls",
+        ],
+        "limitation": "callback order during a mailbox wait and refusal with a queued packet are unmeasured (#339, #341)",
     },
     "h_PollMbx": {
         "status": "partial",
@@ -4404,7 +4412,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe receive block: release, delete, cancel and timeout around a callback",
             "tests/native/hle_thread_selftest.c:test_msgpipe_blocking",
         ],
-        "limitation": "a negative size answers 0x80000103 here where the PSP recorded 0x800200D3 for a bad size; the test pins the immediate transfer, the zero-timeout 0x800201A8, the size and buffer refusals and the unchanged pipe after a refusal; the callback cells of the recording and the order of several receivers have no test through this NID",
+        "limitation": "the test covers a negative size, immediate transfer, the zero-timeout 0x800201A8, the size and buffer refusals and the unchanged pipe after a refusal. The callback cells of the recording and the order of several receivers have no test through this NID",
     },
     "h_ReferEventFlagStatus": {
         "status": "partial",
@@ -4450,7 +4458,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe send block: release, delete, cancel and timeout around a callback",
             "tests/native/hle_thread_selftest.c:test_msgpipe_blocking",
         ],
-        "limitation": "a negative size answers 0x80000103 here where the PSP recorded 0x800200D3 for a bad size; the test pins the immediate transfer, a callback-aware block on a full pipe and its wake by a receiver; the callback cells of the recording and the order of several senders have no test through this NID",
+        "limitation": "the test covers a negative size, immediate transfer, a callback-aware block on a full pipe and its wake by a receiver. The callback cells of the recording and the order of several senders have no test through this NID",
     },
     "h_SetEventFlag": {
         "status": "partial",
@@ -5494,14 +5502,16 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/display/vblankmulti.expected (the Vblank block: the first wait 0; a wait inside the same VBLANK answers 1 without blocking)",
+            "PSPAutotests tests/display/waitcontext.expected (59f23c04): mid-frame and inside VBLANK from an alarm and with interrupts or dispatch disabled",
             "tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch",
         ],
-        "limitation": "the in-window and out-of-window results follow the recorded cells; a call from interrupt context is not modelled (#341)",
+        "limitation": "a GE signal handler outside VBLANK still stops by name because that case is unmeasured (#341)",
     },
     "h_DisplayWaitVblankCB": {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/display/vblankmulti.expected (the VblankCB block, as the Vblank block)",
+            "PSPAutotests tests/display/waitcontext.expected (59f23c04): mid-frame and inside VBLANK from an alarm and with interrupts or dispatch disabled",
             "tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch",
         ],
         "limitation": "as sceDisplayWaitVblank (#341)",
@@ -6051,8 +6061,6 @@ PARTIAL_WITHOUT_EVIDENCE = frozenset({
     "h_PollMbx",
     "h_PsmfGetAudio",
     "h_PsmfGetVideo",
-    "h_ReceiveMbx",
-    "h_ReceiveMbxCB",
     "h_ReferProfilerNull",
     "h_ReferSemaStatus",
     "h_ReferSystemStatus",
