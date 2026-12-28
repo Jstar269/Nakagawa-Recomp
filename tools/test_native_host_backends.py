@@ -21,14 +21,18 @@ job already uses, which is where the POSIX half actually means something.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import inspect
 import os
 import re
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from typing import ClassVar, cast
 from unittest import mock
@@ -114,6 +118,7 @@ def _build_and_run(
     extra_sources: tuple[str, ...] = (),
     extra_runs: tuple[tuple[str, ...], ...] = (),
     passed_marker: str | None = None,
+    args: tuple[str, ...] = (),
 ) -> str:
     owner = type(test_case)
     if shutil.which("gcc") is None:
@@ -171,7 +176,7 @@ def _build_and_run(
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_STATE_HOME": str(home / ".local" / "state"),
     })
-    return _run_harness([str(out)], env, test_case, test_source, profile, extra_runs,
+    return _run_harness([str(out), *args], env, test_case, test_source, profile, extra_runs,
                         passed_marker)
 
 
@@ -575,6 +580,71 @@ class NativeHostBackendTests(unittest.TestCase):
             extra_sources=("src/player/package_builder.c",),
         )
         self.assertIn("ALL PACKAGE BUILDER TESTS PASSED", stdout)
+
+    def test_native_transport_builds(self) -> None:
+        """Only the regression object contains the port switch and plain HTTP route."""
+        source = "src/player/package_builder.c"
+        normal = _compile_object(type(self), source, "normal.o", (
+            "-Isrc/player", "-DNK_UI_WITH_SDL3", "-UNK_PLAYER_STATE_TEST_SEAMS",
+            "-UNK_TITLE_MANIFEST_TEST_SEAMS", "-UNK_SAVES_TEST_SEAMS")).read_bytes()
+        test = self._objects[source].read_bytes()
+        for name in (b"package_builder_test_http_loopback", b"s_http_test_port"):
+            self.assertIn(name, test)
+            self.assertNotIn(name, normal)
+        for name in (b"NK_UI_TEST_HTTP_PORT", b"NK_UI_TEST_NATIVE_HTTP", b"package_http_test_loopback",
+                     b"127.0.0.1", "127.0.0.1".encode("utf-16le")):
+            self.assertNotIn(name, normal)
+
+    @unittest.skipUnless(_WINDOWS or sys.platform == "linux", "needs WinHTTP or libcurl")
+    def test_native_http(self) -> None:
+        """#4760. Only the native client can end the two stalled requests."""
+        requests: list[tuple[str, str, str]] = []
+        stalls: dict[str, float] = {}
+
+        class Server(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                requests.append((self.headers["Host"], self.path, self.headers["User-Agent"]))
+                start = time.monotonic()
+                if self.path == "/file":
+                    self.send_response(302)
+                    self.send_header("Location", "https://two.invalid/answer")
+                    self.end_headers()
+                    return
+                if self.path != "/slow":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "1" if self.path == "/answer" else "2")
+                    self.end_headers()
+                    self.wfile.write(b"x")
+                if self.path in ("/slow", "/cancel"):
+                    self.connection.settimeout(60)
+                    try:
+                        if self.connection.recv(1):
+                            return
+                    except ConnectionResetError:
+                        pass
+                    stalls[self.path] = time.monotonic() - start
+
+        with HTTPServer(("127.0.0.1", 0), Server) as server, socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                _build_and_run(self, "tests/native/test_package_builder.c", "test_package_builder",
+                               extra_sources=("src/player/package_builder.c",),
+                               args=("--native-http", str(server.server_port), str(closed.getsockname()[1])))
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(requests, [(host + ".invalid", "/" + path, "NakagawaRecomp/Test")
+                                    for host, path in (("one", "file"), ("one", "file"), ("two", "answer"),
+                                                       ("one", "file"), ("one", "short"), ("one", "slow"),
+                                                       ("one", "cancel"))])
+        self.assertGreaterEqual(stalls["/slow"], 29)
+        self.assertLess(stalls["/slow"], 45)
+        self.assertLess(stalls["/cancel"], 5)
 
     def test_public_pgf_reader(self) -> None:
         """Synthetic PGF reader contract on the current host compiler."""

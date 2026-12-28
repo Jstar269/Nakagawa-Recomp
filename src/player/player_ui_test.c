@@ -2039,6 +2039,13 @@ static bool player_ui_test_write_enhancement(const PlayerApp *app, const char *d
 
 void player_ui_test_init(PlayerUiTest *t) {
     memset(t, 0, sizeof(*t));
+    const char *port = getenv("NK_UI_TEST_HTTP_PORT");
+    if (port && getenv("NK_UI_TEST_NATIVE_HTTP")) {
+        char *end;
+        long number = strtol(port, &end, 10);
+        if (*end == '\0' && number > 0 && number <= 65535)
+            package_builder_test_http_loopback((unsigned short)number);
+    }
     s_ui_test_main_thread = SDL_GetCurrentThreadID();
     t->events = "";
     t->wait_package_status_target = NK_RUNTIME_PACKAGE_UNKNOWN;
@@ -5028,9 +5035,12 @@ static bool player_ach_test_request(void *options, const char *url, const char *
         }
     }
     if (!dir || !dir[0] || !name[0]) return false;
-    if (getenv("NK_UI_TEST_HTTP_PORT"))
-        return package_http_test_loopback(http, url, allowed_hosts, method, content_type,
-                                          body, body_size, out);
+    if (getenv("NK_UI_TEST_HTTP_PORT")) {
+        if (!package_http_test_loopback(options, url, allowed_hosts, method, content_type,
+                                        body, body_size, out)) return false;
+        if (!post && final_url && final_url[0]) out->final_url = final_url;
+        return true;
+    }
     const int written = snprintf(path, sizeof(path), "%s%c%s%s", dir,
                                  nk_platform_path_separator(), name, post ? ".json" : "");
     if (written <= 0 || (size_t)written >= sizeof(path) ||

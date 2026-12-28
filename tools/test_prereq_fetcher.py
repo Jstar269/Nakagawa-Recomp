@@ -3016,7 +3016,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertIsNotNone(session)
         assert session is not None
         self.assertIn("DWORD access = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;", session.group(1))
-        self.assertIn("if (s_winhttp_test_port) access = WINHTTP_ACCESS_TYPE_NO_PROXY;",
+        self.assertIn("if (s_http_test_port) access = WINHTTP_ACCESS_TYPE_NO_PROXY;",
                       session.group(1))
         self.assertEqual(re.findall(r"\bWinHttpOpen\(user_agent, (\w+), (\w+),\s*(\w+),\s*"
                                     r"(\w+)\)", impl),
@@ -3080,6 +3080,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # file, a header list) is a change to what is sent or trusted and belongs in review.
         options = dict(re.findall(r"\bNK_CURLOPT_(\w+)\s*=\s*(\d+)", impl))
         self.assertEqual(options, {
+            # Only the loopback build can map a connection or bypass the proxy (#4760).
+            "PROXY": "10004", "CONNECT_TO": "10243",
             "WRITEDATA": "10001", "URL": "10002", "USERAGENT": "10018", "LOW_SPEED_LIMIT": "19",
             "LOW_SPEED_TIME": "20", "HEADERDATA": "10029", "FOLLOWLOCATION": "52",
             "SSL_VERIFYPEER": "64", "SSL_VERIFYHOST": "81", "NOSIGNAL": "99",
@@ -3095,7 +3097,14 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertEqual(set_to("SSL_VERIFYHOST"), ["2L"])
         self.assertEqual(set_to("FOLLOWLOCATION"), ["0L"])
         self.assertEqual(set_to("PROTOCOLS_STR"), ['"https"'])
-        self.assertEqual(set_to("PROTOCOLS"), ["(long"])   # (long)NK_CURLPROTO_HTTPS
+        self.assertEqual(set_to("PROTOCOLS"), ["1L", "(long"])  # test HTTP, shipped HTTPS
+        loopback = re.search(r"#ifdef NK_PLAYER_UI_REGRESSION_TEST\n    if \(s_http_test_port\) \{"
+                             r"[^#]+NK_CURLOPT_CONNECT_TO[^#]+#endif", impl)
+        self.assertIsNotNone(loopback)
+        assert loopback is not None
+        for option in ("NK_CURLOPT_PROXY", "NK_CURLOPT_CONNECT_TO", "NK_CURLOPT_PROTOCOLS, 1L"):
+            self.assertIn(option, loopback.group())
+            self.assertNotIn(option, impl.replace(loopback.group(), ""))
         self.assertRegex(impl, r"NK_CURLPROTO_HTTPS\s*=\s*2\b")
         # GET only; any other method sends nothing.
         request = impl.split("static bool curl_open_request(", 1)[1].split("\n}\n", 1)[0]
