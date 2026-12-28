@@ -1111,9 +1111,9 @@ _CARD_STEP_ELSEWHERE = {
 #: off when it gets its step; add one only with the reason.
 _CARD_WITHOUT_STEP = {
     ("player_ui_open_save_folder", "FOLDER_OPEN_FAILED"): "its fallback sentence is #4886's",
-    ("player_ui_saves_add", "SAVES_ADD_FAILED"): "#4886's sentence",
-    ("player_ui_saves_op", "SAVES_BACKUP_FAILED"): "#4886's sentence",
-    ("player_ui_saves_op", "SAVES_RESTORE_FAILED"): "its fallback sentence, beside #4886's",
+    ("player_ui_saves_work_show", "SAVES_ADD_FAILED"): "#4886's sentence",
+    ("player_ui_saves_work_show", "SAVES_BACKUP_FAILED"): "#4886's sentence",
+    ("player_ui_saves_work_show", "SAVES_RESTORE_FAILED"): "its fallback sentence, beside #4886's",
     ("player_ui_saves_set_aside", "SAVES_SET_ASIDE_FAILED"):
         "the reason why the save could not be moved, or a fallback that names no step (#4850)",
     ("player_app_launch_begin", "SAVES_LAYOUT_IO"):

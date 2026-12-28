@@ -62,7 +62,8 @@ def _seam_backend(macro):
     return text[idx:end]
 
 
-_POSIX_FILE_IO_EXTENSIONS = ("sr_cd_mkdir_leaf", "sr_cd_rename_file_ex", "sr_cd_delete_file")
+_POSIX_FILE_IO_EXTENSIONS = ("sr_cd_mkdir_leaf", "sr_cd_rename_file_ex", "sr_cd_rename_leaf",
+                             "sr_cd_delete_file")
 
 
 def _c_function(code, name):

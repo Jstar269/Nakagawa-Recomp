@@ -21356,6 +21356,34 @@ static void test_saves_dialog(void) {
     CHECK(saves_op(action) == PLAYER_UI_SAVES_CONFIRM, "the question's Add anyway confirms");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &saves);
     CHECK(saves_op(action) == PLAYER_UI_SAVES_CANCEL, "the question's Cancel cancels");
+    /* While an older player's save is copied the card says how far it is and has only Cancel;
+       after Cancel it says that the copy stops, and Cancel is off. */
+    {
+        PlayerUiSavesModel copying = saves;
+        copying.ask = PLAYER_UI_SAVES_COPYING;
+        copying.copy_name = "ULUS99999DATA07";
+        copying.copy_percent = 42;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &copying);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_TITLE_SAVES_MOVE_HEADING) && strstr(dump, "ULUS99999DATA07") != NULL &&
+                  strstr(dump, "\"42%\"") != NULL && strstr(dump, "\"CANCEL\"") != NULL &&
+                  strstr(dump, "BACK UP SAVES") == NULL && strstr(dump, "BRING IN") == NULL,
+              "a save on its way in shows its name, how far it is and Cancel alone");
+        action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &copying);
+        CHECK(saves_op(action) == PLAYER_UI_SAVES_CANCEL, "the copy's Cancel cancels");
+        copying.copy_percent = -1;
+        copying.copy_stopping = true;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &copying);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_TITLE_SAVES_MOVE_CANCELLING) && strstr(dump, "%\"") == NULL,
+              "after Cancel the card says that the copy stops, and no share before one is known");
+        action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &copying);
+        CHECK(saves_op(action) == 0u, "Cancel is off once it was chosen");
+    }
     saves.ask = PLAYER_UI_SAVES_ASK_NONE;
     {
         static const char *const unit_lines[] = {
@@ -21367,6 +21395,8 @@ static void test_saves_dialog(void) {
         saves.units_more = 3u;
         saves.units_note = "The shared Memory Stick also holds 2 saves that belong to no game in "
                            "your library.";
+        saves.stick_usage = "The shared Memory Stick holds 1.8 GB of 2.0 GB, for all games together.";
+        saves.stick_low = "Only 200.0 MB is free on the shared Memory Stick.";
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_saves(ui, &saves);
         (void)end_frame(ui);
@@ -21376,6 +21406,10 @@ static void test_saves_dialog(void) {
                   strstr(dump, "and 3 more") != NULL &&
                   strstr(dump, "2 saves that belong to no game") != NULL,
               "on the shared stick the card lists the game's saves and counts the unclaimed ones");
+        CHECK(dump_says(dump, saves.stick_usage) && dump_says(dump, saves.stick_low),
+              "the card says how much of the shared stick is used and that little room is left");
+        saves.stick_usage = NULL;
+        saves.stick_low = NULL;
         saves.units = NULL;
         saves.unit_count = 0u;
         saves.units_more = 0u;

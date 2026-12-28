@@ -133,6 +133,12 @@ extern "C" {
 #define NK_MEMSTICK_LAYOUT_SCHEMA_VERSION 1
 #define NK_MEMSTICK_LAYOUT_KIND "shared-memory-stick"
 
+/* What the shared stick holds, for all games together: the limit the runtime refuses a write past
+   (src/rt/hle_io.c, "The Memory Stick card") and the Saves page shows (#5716). Each file takes
+   whole clusters. */
+#define NK_MEMSTICK_CLUSTERS 1048576u   /* 32 GiB (#5615) */
+#define NK_MEMSTICK_CLUSTER_BYTES 32768u
+
 /* The names in <saves> that belong to the layout. */
 #define NK_MEMSTICK_STICK_NAME "Memory Stick"
 #define NK_MEMSTICK_STAGING_NAME "Memory Stick.moving"
@@ -190,7 +196,10 @@ typedef enum {
     NK_MEMSTICK_COLLISION_PATH_TOO_LONG,
     /* nk_memstick_savedata_bring_in only: the stick's lock file cannot be opened or locked, and
      * nobody holds it. Its code is the one a start gives, SAVES_LAYOUT_IO. */
-    NK_MEMSTICK_COLLISION_LOCK_IO
+    NK_MEMSTICK_COLLISION_LOCK_IO,
+    /* nk_memstick_savedata_bring_in_watched only: its step callback stopped it, and nothing was
+     * brought in. */
+    NK_MEMSTICK_COLLISION_STOPPED
 } NkMemstickCollisionResult;
 
 /* Copy one colliding PSP/SAVEDATA folder from two legacy slots during first migration.
@@ -357,6 +366,22 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
 NkMemstickCollisionResult nk_memstick_savedata_bring_in(const char *saves_root,
                                                        const char *slot,
                                                        const NkMemstickPlanUnit *offer);
+/* The same on a worker that is shown and can be stopped. It reads whole save folders several
+ * times, and at its end it can wait up to three seconds for a program that has a new file open
+ * (nk_rename_wait_utf8), so it never belongs on a UI thread. `step` is asked before each entry and
+ * each block of a file: `done` of `total` bytes, with total 0 while the old folder is looked
+ * through before the copy. False stops it: STOPPED, with nothing left at the save's place. Once
+ * the whole copy is at its place it is not asked again, and the Bring In ends. After a stop, a
+ * full disk or a source that goes away or changes in the middle, no part of the save, no intent
+ * and no empty folder made for it stays. */
+typedef struct {
+    bool (*step)(void *context, uint64_t done, uint64_t total);
+    void *context;
+} NkMemstickBringWatch;
+NkMemstickCollisionResult nk_memstick_savedata_bring_in_watched(const char *saves_root,
+                                                               const char *slot,
+                                                               const NkMemstickPlanUnit *offer,
+                                                               const NkMemstickBringWatch *watch);
 const char *nk_memstick_bring_in_result_code(NkMemstickCollisionResult result);
 
 /* When the offered save and the shared stick's save of the same name were last written, in
@@ -365,6 +390,18 @@ const char *nk_memstick_bring_in_result_code(NkMemstickCollisionResult result);
 NkMemstickCollisionResult nk_memstick_bring_in_times(const char *saves_root,
                                                      const NkMemstickPlanUnit *offer,
                                                      int64_t *offered_at, int64_t *stick_at);
+/* The offer and its two dates in one look, which reads every byte of the old folder's saves: for a
+ * worker. `watch` (NULL for none) is asked before each entry and each block, with a total of 0;
+ * once it says false the look is STOPPED and holds no answer. */
+typedef struct {
+    NkMemstickCollisionResult result; /* as nk_memstick_savedata_bring_in_offer, or STOPPED */
+    NkMemstickPlanUnit offer;
+    bool dated;                       /* offered_at and stick_at were read */
+    int64_t offered_at, stick_at;
+} NkMemstickBringLook;
+NkMemstickCollisionResult nk_memstick_bring_in_look(const char *saves_root, const char *slot,
+                                                    const NkMemstickBringWatch *watch,
+                                                    NkMemstickBringLook *look);
 
 /* An old per-game folder that an older Nakagawa (v0.0.1 to v0.0.4, which still save there)
  * wrote to after the first move (#4585). */
@@ -818,6 +855,14 @@ const char *nk_memstick_ownership_result_code(NkMemstickOwnershipResult result);
 NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
                                                       const NkMemstickOwnerGame *games,
                                                       size_t game_count, size_t game,
+                                                      NkMemstickGameUnits *out, char *err,
+                                                      size_t err_size);
+/* The same, asking `look` (NULL for none; its slot is not used) before each game's record, each receipt
+   and each entry it lists. Once it says true the reading ends with a refusal that is no answer. */
+NkMemstickOwnershipResult nk_memstick_look_game_units(const char *saves_root,
+                                                      const NkMemstickOwnerGame *games,
+                                                      size_t game_count, size_t game,
+                                                      const NkMemstickChangedLook *look,
                                                       NkMemstickGameUnits *out, char *err,
                                                       size_t err_size);
 void nk_memstick_game_units_free(NkMemstickGameUnits *units);

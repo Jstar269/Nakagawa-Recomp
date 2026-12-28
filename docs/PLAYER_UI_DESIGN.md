@@ -721,7 +721,10 @@ aside and straight back, by a rename that a full drive has room for too. When on
 file in it open or the drive has no room even for the rename, nothing is removed and the error card names it. The saves
 themselves go last, together or not at all. One opened since the try sends them all back: they and the game stay, and
 the card says that what Nakagawa made for the game is already deleted. When Nakagawa or the PC stops while a save is on
-its way, the next start puts it back. If a
+its way, the next start puts it back. When it stops while they are deleted, the next start deletes the rest, only
+those the removal named and only with the backup it made still there and whole, and the library says once that they are
+deleted and that the backup is on the Saves page, or that there is none (#6038). With anything unclear, another image
+with the same disc ID included, it deletes nothing and names the folder, or the saves folder when it can't tell which. The game stays in the library either way. If a
 save can't go back, or can't be deleted once it is aside, the error card names the folder it is in (the first six,
 or fewer when their paths are very long, then "and *N* more"; the developer log has them all), and no later removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
 nothing is removed (#4946). A game with nothing
@@ -755,10 +758,18 @@ SAVES on the title page opens a flow card, 640 px wide, over it (#1883). The eye
 from a folder you pick." One row of buttons follows, wrapping at a larger text size: BACK UP SAVES (`PRIMARY`, off
 with no saves), ADD A SAVE, OPEN SAVE FOLDER on desktop and BACK. Android keeps saves in app-private
 storage, so it omits OPEN SAVE FOLDER. Pressing Right from ADD A SAVE goes straight to BACK. A `BODY_S` line
-under them says what the last action did, in `ready` when it worked. A `LABEL_S` `muted` line counts the backups
+under them says what the last action did, in `ready` when it worked, or in `warning` when a backup left out a
+`PSP/GAME` folder that was too big for it, which the line names (#5625). A `LABEL_S` `muted` line counts the backups
 ("BACKUPS 1-4 OF 9, NEWEST FIRST", or NO BACKUPS YET), then a box lists four at a time, each row its date and time in
 `paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal, Before play) and its size in `DATA`
 `muted`, and a small RESTORE button that is never the default focus. NEWER and OLDER under the box turn the page.
+
+A worker reads what the card says: the saves with their sizes, Kept copies and the backups (#6100). The card waits up to
+0.05 seconds for it, which is enough on an ordinary drive. On a slower one the card opens without it: BACK has the focus, the buttons
+that change saves are off, and a `warning` line says "Reading the save folder. Choose Back to cancel." Nothing is
+said about saves or backups before it is known. After each action the list is read again the same way, with the old one shown
+until then. What the action did is said at once, and what the line says of the new backup once the list has it; a player who
+leaves before that finds the whole line on the library. A list that is ready while a question is up waits for the answer, so a row never changes under it.
 
 RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
 are backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE
@@ -775,7 +786,21 @@ Restore and Add a save back the saves up first. A restore whose backup finds tha
 them stops, and nothing is restored (#4946). A restore checks the whole backup before it touches anything, writes it into
 a new folder beside the save folder, and only then renames the save folder to `<folder>-backup-<date>` and puts the
 new one in its place; any failure before that swap leaves the saves as they were, and a failed swap puts the old
-folder back. A failure shows the error card ("Your saves were not backed up", "Your saves were not restored" or "The
+folder back. Add a save makes its copy beside the save folder too.
+
+Back up, Restore and Add a save run on a worker (#6086). Meanwhile the card shows "Copying your saves" in `BODY`
+`paper`, the backup's date or the save's name in `muted`, how far it is as a number and a bar (the bar only sweeps until
+the sizes are known), and CANCEL alone, which has focus. CANCEL or Back stops the work at the next block of a file: the line reads
+"Stopping the copy…" and CANCEL is off until it has stopped, and then the card is back with "Canceled. Nothing was
+changed." A stop leaves the saves and the backups as they were, and so does closing Nakagawa. Once the finished copy
+goes to its place the work can no longer be stopped. Work that is refused, or finds the drive full, with every save
+still in its place takes back the backup it made first too; one the player asked for always stays. A record in the saves folder
+(`.nakagawa-save-work`) names the unfinished copy while there is one, so the next start removes what a kill or a
+power cut left, and only that. A record that is damaged or names anything else removes nothing and is put
+aside; one that can't be read at that moment waits for the next start. Without the Memory Stick's lock a backup still works, but has no record. The page stays until the work ends: a dropped disc waits for the
+library, and no game starts.
+
+A failure shows the error card ("Your saves were not backed up", "Your saves were not restored" or "The
 save was not added") with the reason in plain words, and BACK returns to the card. While the game starts or runs, every
 button that changes the saves is off and a `warning` line says "Stop the game first: it uses its save folder while it
 runs." The save folder is `<saves>/<DISC_ID>`, the game's Memory Stick; backups are store-only ZIP files in
@@ -783,15 +808,28 @@ runs." The save folder is `<saves>/<DISC_ID>`, the game's Memory Stick; backups 
 `-before-add`, `-before-remove` or the `-before-launch` ending for a backup taken before Play. Settings > Game controls
 the number of Before play backups to keep (five by default, Off disables them). After verifying
 a new backup or finding that the save is unchanged, the player prunes older Before play
-backups above the limit. Backups stay on this device. Prompt bar: MOVE, SELECT, BACK.
+backups above the limit. When that backup fails, or leaves out a homebrew program's folder that is too big for it, the
+library names the game and why, or the folder, until a backup of that game works. Backups stay on this device.
+Prompt bar: MOVE, SELECT, BACK.
+
+With a ready shared Memory Stick, a `BODY_S` `muted` line says how much of it is used, for all games together, and
+with less than 512 MB left a `warning` line says so and names its three largest folders (#5716). That walks the whole
+stick, so the worker that reads the card's list does it last. The lines appear when it is done, and nothing on the
+card waits for them.
+On Android the stick is in app-private storage, so these messages leave out each step that needs its folders.
 
 With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN for a
 new or changed save found in that title's legacy folder. The question names the whole
 save folder, with the date the older Nakagawa saved it, and focuses CANCEL first. If the
 shared stick already holds a different save of that name, the stick's save stays active
 and the legacy folder's copy goes to Kept copies; the note gives the stick save's date and
-says which of the two copies is the later one (#4585). An interrupted copy can be confirmed
-again. When an older Nakagawa saved into a title's legacy folder after the first move, the
+says which of the two copies is the later one (#4585). Finding the offer means reading the
+whole legacy folder, so a worker does it after the card has opened (#6085): the rest of the card
+is there at once, and BRING IN appears when the worker has its answer. It then takes the focus the card
+opened with, unless the player moved it. Leaving the page, a game's start and anything that writes
+saves stop the worker first. The copy runs on a worker too, with the card that a backup shows. A copy that is stopped, finds the
+drive full, or whose old folder goes away or changes in the middle leaves nothing behind, and
+BRING IN can be chosen again. When an older Nakagawa saved into a title's legacy folder after the first move, the
 library says so once after the player starts, naming the title and the date, and the
 title's card shows "Save to bring in" until that save is brought in (#4585), whatever the state of its
 build: the title's page shows the build's status and, in a block of its own, the save with its date (#5919).

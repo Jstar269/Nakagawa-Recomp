@@ -2177,7 +2177,8 @@ typedef enum {
     PLAYER_UI_SAVES_ASK_REPLACE,    /* Replace the save named ask_name? */
     PLAYER_UI_SAVES_ASK_BRING_IN,   /* Bring in the older player's save? */
     PLAYER_UI_SAVES_ASK_OTHER_NAME, /* Add the save ask_name, whose name is not this game's? */
-    PLAYER_UI_SAVES_ASK_ASIDE       /* Set the refused save ask_name aside? (#4850) */
+    PLAYER_UI_SAVES_ASK_ASIDE,      /* Set the refused save ask_name aside? (#4850) */
+    PLAYER_UI_SAVES_COPYING     /* no question: a worker copies saves now, with Cancel */
 } PlayerUiSavesAsk;
 
 /* On a READY shared stick the card lists the game's saves there, a few at a time. */
@@ -2204,6 +2205,11 @@ typedef struct {
     const char *bring_in_question; /* the question with the save's date (#4585), or NULL */
     const char *bring_in_note;  /* where the offered save will go */
     const char *bring_in_problem; /* why an older save could not be inspected */
+    bool reading;               /* the list is not read yet: nothing is said of the saves */
+    const char *copy_name;      /* COPYING: the save or the backup's date, or empty */
+    int copy_percent;           /* COPYING: how much of the copy is done, or -1 before it begins */
+    bool copy_stopping;         /* COPYING: Cancel was chosen */
+    double now_s;               /* drives the copy's bar (0 holds it still) */
     const char *const *units;   /* on a READY shared stick, the game's saves there, one line
                                    each ("PSP/SAVEDATA/ULUS10001DATA00 · 120 KB"), or NULL */
     size_t unit_count;          /* lines in units, up to PLAYER_UI_SAVES_UNIT_CAP */
@@ -2218,6 +2224,8 @@ typedef struct {
                                    saves folder ("Kept copies/ULUS10001/PSP/SAVEDATA/X"), or NULL */
     size_t kept_count;          /* lines in kept, up to PLAYER_UI_SAVES_UNIT_CAP */
     size_t kept_more;           /* the game's kept copies not listed */
+    const char *stick_usage;    /* how much of the shared stick is used (#5716), or NULL */
+    const char *stick_low;      /* that little room is left, with the largest folders, or NULL */
     const char *units_problem;  /* why the game's saves there could not be told, or NULL */
     const char *status;         /* what the last action did, or NULL */
     PlayerUiNoteKind status_kind;
@@ -2538,7 +2546,7 @@ bool player_ui_nk_draws_view(int view);
    goes into it, so the host's letter shortcuts and Backspace-as-Back wait. Under Settings
    or a card it keeps its text and takes nothing. */
 bool player_ui_nk_find_open(const PlayerUiNk *player);
-/* A pick belongs to the Saves card that opened it, through both Add questions. */
+/* A pick belongs to the Saves card that opened it, through both Add questions and the copy. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
 /* The launcher's own card (an error, the build tools question) lies over that Saves card: the
    pick waits until it is closed (#5909). */
@@ -2672,10 +2680,24 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app);
 /* Once per loop: looks for saves an older Nakagawa wrote after the move on a worker, once the
    window has shown a frame, and keeps what it found (#5919). The worker only reads. */
 void player_ui_nk_update_older_saves(PlayerUiNk *player, PlayerApp *app);
-/* Stops that worker and waits for it, one file block at most: called before anything that
+/* Stops that worker, and the Saves page's look, and waits for them, one file block at most: called before anything that
    writes or moves saves, starts a game, or closes. A later loop looks again from the start.
    NULL player is a no-op. */
 void player_ui_nk_stop_older_saves(PlayerUiNk *player);
+/* Once per loop: what the Saves page reads, its list (#6100) and then a save to bring in (#6085),
+   starts when the page has no answer yet, is stopped when the page was left, and is shown when it
+   is there. */
+void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app);
+/* Once per loop: a Bring in, Back up, Restore or Add a save that ended on its worker is shown on the
+   Saves page, or in the library's notice when that page was left. */
+void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app);
+/* Closing stops it at its next block and waits for it, at most wait_ms. It leaves the whole save
+   or nothing. False when a slow drive kept it longer: it then ends with the process, and a part of
+   the copy can stay, never at a save's place. NULL player is a no-op. */
+bool player_ui_nk_close_saves_job(PlayerUiNk *player, PlayerApp *app, uint32_t wait_ms);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+bool player_ui_nk_saves_job_runs(const PlayerUiNk *player);
+#endif
 /* True when neither the launcher music, an open game page's clip nor the UI sounds
    hold an audio stream and no worker is decoding a track or clip: a game may start.
    True for a NULL player. */

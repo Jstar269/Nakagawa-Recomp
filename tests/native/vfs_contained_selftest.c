@@ -1301,15 +1301,15 @@ static void case_posix_letter_case(void) {
     CHECK_ST(sr_cd_open_file(&r, "PSP/linkdir", "secret.txt", SR_CD_FILE_READ, &f),
              SR_CD_NOT_CONTAINED);
     CHECK_ST(sr_cd_delete_file(&r, "PSP/link.txt"), SR_CD_NOT_CONTAINED);
-    CHECK_ST(sr_cd_rename_dir(&r, "PSP/linkdir", "MOVED"), SR_CD_NOT_CONTAINED);
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/linkdir", "MOVED"), SR_CD_NOT_CONTAINED);
     CHECK(read_file_equals(path, "secret"), "the outside file is untouched");
 
-    /* sr_cd_rename_dir: inside its own parent, open files and all, never over a name. */
+    /* sr_cd_rename_leaf: inside its own parent, open files and all, never over a name. */
     CHECK_ST(sr_cd_mkdirs(&r, "PSP/DIRS/One"), SR_CD_OK);
     CHECK_ST(sr_cd_mkdirs(&r, "PSP/DIRS/Three"), SR_CD_OK);
     f = NULL;
     CHECK_ST(sr_cd_open_file(&r, "PSP/DIRS/One", "KEEP.TXT", SR_CD_FILE_WRITE_TRUNCATE, &f), SR_CD_OK);
-    CHECK_ST(sr_cd_rename_dir(&r, "psp/dirs/ONE", "Two"), SR_CD_OK);
+    CHECK_ST(sr_cd_rename_leaf(&r, "psp/dirs/ONE", "Two"), SR_CD_OK);
     if (f) {
         fputs("kept", f);
         fclose(f);
@@ -1317,12 +1317,21 @@ static void case_posix_letter_case(void) {
     CHECK(opens_with(&r, "PSP/DIRS/Two", "KEEP.TXT", SR_CD_FILE_READ, "kept"),
           "the folder kept its open file under the new name");
     CHECK_ST(sr_cd_dir_is_contained(&r, "PSP/DIRS/One"), SR_CD_NOT_FOUND);
-    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/Two", "THREE"), SR_CD_ALREADY_EXISTS);
-    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/Two", "Two"), SR_CD_ALREADY_EXISTS);
-    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/Two", "TWO"), SR_CD_ALREADY_EXISTS);
-    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/None", "Four"), SR_CD_NOT_FOUND);
-    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/Two", "../Four"), SR_CD_INVALID_PATH);
-    CHECK_ST(sr_cd_rename_dir(&r, "PSP/DIRS/Two", ".."), SR_CD_INVALID_PATH);
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/DIRS/Two", "THREE"), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/DIRS/Two", "Two"), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/DIRS/Two", "TWO"), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/DIRS/None", "Four"), SR_CD_NOT_FOUND);
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/DIRS/Two", "../Four"), SR_CD_INVALID_PATH);
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/DIRS/Two", ".."), SR_CD_INVALID_PATH);
+    /* A file, by the same rule; a missing source is told apart from a taken name. */
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/DIRS/two/keep.txt", "MOVED.TXT"), SR_CD_OK);
+    CHECK(opens_with(&r, "PSP/DIRS/Two", "MOVED.TXT", SR_CD_FILE_READ, "kept"),
+          "the file kept its bytes under the new name");
+    CHECK_ST(sr_cd_mkdirs(&r, "PSP/DIRS/Two/Sub"), SR_CD_OK);
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/DIRS/Two/MOVED.TXT", "SUB"), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/DIRS/Two/MOVED.TXT", "moved.txt"), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/DIRS/Two/KEEP.TXT", "MOVED.TXT"), SR_CD_NOT_FOUND);
+    CHECK_ST(sr_cd_rename_leaf(&r, "PSP/link.txt", "MOVED.TXT"), SR_CD_NOT_CONTAINED);
 
     sr_cd_root_close(&r);
     nuke(root);
@@ -1701,6 +1710,16 @@ static void case_fat_operations(void) {
     CHECK(st.st_size == 3, "FAT rename without replace keeps the destination's bytes");
     CHECK_ST(sr_cd_fat_stat(&r, "new/nested/moved", &st), SR_CD_OK);
     CHECK_ST(sr_cd_rename_file(&r, "new/nested/moved", "new/nested/other"), SR_CD_ALREADY_EXISTS);
+    /* sceIoRename's rule: another name in the file's own folder, never over one, its own included. */
+    CHECK_ST(sr_cd_rename_leaf(&r, "new/nested/moved", "other"), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_rename_leaf(&r, "new/nested/moved", "MOVED"), SR_CD_ALREADY_EXISTS);
+    CHECK_ST(sr_cd_rename_leaf(&r, "new/nested/none", "third"), SR_CD_NOT_FOUND);
+    CHECK_ST(sr_cd_rename_leaf(&r, "new/nested/none", "NONE"), SR_CD_NOT_FOUND);
+    CHECK_ST(sr_cd_rename_leaf(&r, "new/nested/moved", "../third"), SR_CD_INVALID_PATH);
+    CHECK_ST(sr_cd_rename_leaf(&r, "new/nested", "third"), SR_CD_IS_DIRECTORY);
+    CHECK_ST(sr_cd_rename_leaf(&r, "new/nested/moved", "third"), SR_CD_OK);
+    CHECK_ST(sr_cd_fat_stat(&r, "new/nested/third", &st), SR_CD_OK);
+    CHECK_ST(sr_cd_rename_leaf(&r, "new/nested/third", "moved"), SR_CD_OK);
     CHECK_ST(sr_cd_rename_file_ex(&r, "new/nested/other", "new", 1), SR_CD_IS_DIRECTORY);
     CHECK_ST(sr_cd_dir_is_contained(&r, "new"), SR_CD_OK);
     CHECK_ST(sr_cd_rename_file_ex(&r, "new/nested/other", "new/nested/moved", 1), SR_CD_OK);

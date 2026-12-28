@@ -7,7 +7,9 @@
  * The writer makes ordinary ZIP files (PKWARE APPNOTE 6.3.x): every entry is
  * stored (method 0) with its CRC-32 and sizes in the local header, no data
  * descriptors, no ZIP64, no encryption. Names are relative, with '/' between
- * folders; a folder entry ends in '/'. Any ZIP tool opens them.
+ * folders; a folder entry ends in '/'. A file added from the disk keeps its own
+ * write time, in UTC, in the NTFS extra field of its central entry. Any ZIP tool
+ * opens them.
  *
  * The reader treats every archive as untrusted: it may come from another PC or
  * have been edited by hand. It accepts only what the writer makes and refuses
@@ -102,6 +104,7 @@ typedef enum {
     NK_ZIP_ERR_LEFT_OUT,          /* writing a folder: an entry in it could not be archived */
     NK_ZIP_ERR_INFLATE,           /* a DEFLATE entry's data is damaged (NkZipReadOptions only) */
     NK_ZIP_ERR_CHANGED,           /* writing a folder: an entry changed meanwhile, twice */
+    NK_ZIP_ERR_STOPPED,           /* the caller's NkZipWatch said to stop */
     NK_ZIP_STATUS_COUNT
 } NkZipStatus;
 
@@ -209,24 +212,39 @@ NkZipStatus nk_zip_reader_open_stream_with(NkZipReader **out, FILE *file,
                                            const NkZipReadOptions *options, NkZipError *err);
 /* Checks every CRC first, then writes each entry inside `folder`, which must
    exist. A file already there is refused (NK_ZIP_ERR_EXISTS), never
-   overwritten. On failure part of the archive may have been written: the
+   overwritten. A file gets the write time the archive keeps for it (an older backup has
+   none). On failure part of the archive may have been written: the
    caller extracts into a fresh folder and deletes it on failure. */
 NkZipStatus nk_zip_reader_extract(NkZipReader *reader, const char *folder, NkZipError *err);
+
+/* Work on a slow drive that can be watched and stopped: asked before every entry with 0, and after
+   every block of an entry's contents with the bytes just read, or with 0 while nk_zip_write_folder
+   reads the files a second time to see that none changed. False stops the work with
+   NK_ZIP_ERR_STOPPED, which is a failure like any other: no archive stays, and a folder that was
+   being extracted into is the caller's to delete. */
+typedef struct {
+    bool (*step)(void *ctx, uint64_t bytes);
+    void *ctx;
+} NkZipWatch;
+/* From here on the reader's verify and extract ask `watch`, which must outlive the reader. */
+void nk_zip_reader_watch(NkZipReader *reader, const NkZipWatch *watch);
 
 /* ---- Writer ---- */
 
 typedef struct NkZipWriter NkZipWriter;
 
 /* Creates (or replaces) the archive at `path`. Every entry gets the one DOS
-   date and time given, in MS-DOS form (date 0x0021 is 1980-01-01). Fixed
-   values make the bytes depend on the names and contents alone. */
+   date and time given, in MS-DOS form (date 0x0021 is 1980-01-01). With fixed
+   values the bytes depend on the names, the contents and the write times of the
+   files added from the disk alone. */
 NkZipStatus nk_zip_writer_open(NkZipWriter **out, const char *path, uint16_t dos_date,
                                uint16_t dos_time, NkZipError *err);
 /* A folder entry; the trailing '/' is added when missing. */
 NkZipStatus nk_zip_writer_add_folder(NkZipWriter *writer, const char *name, NkZipError *err);
 NkZipStatus nk_zip_writer_add_bytes(NkZipWriter *writer, const char *name, const void *data,
                                     size_t size, NkZipError *err);
-/* Streams the host file at host_path into the archive under `name`. */
+/* Streams the host file at host_path into the archive under `name`, with its
+   write time when the host gives one. */
 NkZipStatus nk_zip_writer_add_file(NkZipWriter *writer, const char *name, const char *host_path,
                                    NkZipError *err);
 /* Writes the central directory and closes the file; frees the writer either
@@ -267,6 +285,19 @@ NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16
 NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, size_t count,
                                const char *zip_path, uint16_t dos_date, uint16_t dos_time,
                                size_t *out_entries, uint64_t *out_bytes, NkZipError *err);
+
+/* nk_zip_write_paths, or nk_zip_write_folder with NULL `paths`, that asks `watch` (NULL for none). */
+NkZipStatus nk_zip_write_watched(const char *folder, const char *const *paths, size_t count,
+                                 const char *zip_path, uint16_t dos_date, uint16_t dos_time,
+                                 size_t *out_entries, uint64_t *out_bytes,
+                                 const NkZipWatch *watch, NkZipError *err);
+
+/* What nk_zip_write_paths would archive, from the listings and file sizes alone: no file is read
+   and nothing is written. TOO_MANY_ENTRIES or TOO_LARGE, naming the entry that passed the cap,
+   when it would not fit; STOPPED when `watch` (NULL for none) says so. */
+NkZipStatus nk_zip_measure_paths(const char *folder, const char *const *paths, size_t count,
+                                 size_t *out_entries, uint64_t *out_bytes,
+                                 const NkZipWatch *watch, NkZipError *err);
 
 /* SHA-256 over the relative paths and contents in writer order, with archive
  * CRC verification. A folder and its archive from nk_zip_write_folder match,

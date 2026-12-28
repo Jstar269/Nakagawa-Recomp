@@ -705,11 +705,15 @@ void nk_platform_file_lock_drop(NkFileLock *lock);
 void nk_platform_sleep_ms(unsigned ms);
 
 #ifdef NK_PLATFORM_MOVE_WAIT
-/* The waiting moves' one loop, for the hosts' own files alone: each defines the three below it. */
+/* The waiting moves' one loop, for the hosts' own files alone: each defines what is below it. */
 static uint64_t move_clock_ms(void);
 static bool move_waits_ended(void);
 /* One try. *held: a program has one of the two open, so a later try may do. */
 static int move_try(const char *from, const char *to, int (*move)(const char *, const char *), bool *held);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* The error of a move that a test's file refuses. */
+static void move_refused_as_held(void);
+#endif
 
 static int move_wait(const char *from, const char *to, int (*move)(const char *, const char *),
                      NkMoveWait *wait) {
@@ -720,7 +724,7 @@ static int move_wait(const char *from, const char *to, int (*move)(const char *,
         const bool on_test_clock = g_nk_platform_test_move_held != NULL;
         if (on_test_clock && g_nk_platform_test_move_held(from, to, g_nk_platform_test_move_clock_ms)) {
             held = true;
-            errno = EACCES;
+            move_refused_as_held();
         } else
 #endif
         {
@@ -1330,10 +1334,10 @@ int nk_platform_last_stream_error(void);
    path is too long. */
 bool nk_platform_os_error_is_disk_full(int os_error);
 bool nk_platform_os_error_is_path_too_long(int os_error);
-/* Whether the OS error code of a failed rename can mean that a program has the file, or a file in
-   the folder, open. Win32: a sharing or lock violation, and access denied, which a folder's rename
-   reports for an open file in it, but which can also be a missing permission. POSIX: never, since
-   an open file stops no rename there. */
+/* Whether the OS error code of a move or a delete that failed can mean that a program has the file, or
+   a file in the folder, open. Win32: a sharing or lock violation, and access denied, which a folder's
+   rename reports for an open file in it, but which can also be a missing permission. POSIX: never,
+   since an open file stops neither there. */
 bool nk_platform_os_error_is_held(int os_error);
 /* Stops the calling thread for about this long: for a wait between tries, never on the UI thread. */
 void nk_platform_pause(unsigned int milliseconds);
