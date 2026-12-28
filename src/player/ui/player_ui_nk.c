@@ -4937,6 +4937,7 @@ void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app) {
     }
 #endif
     if (!SDL_GetAtomicInt(&job->done)) return;
+    if (!player->saves_closing && app->active_view == VIEW_ERROR) return;
     if (job->thread) SDL_WaitThread(job->thread, NULL);
     player->saves_job = NULL;
     if (job->bring_in) {
@@ -5020,19 +5021,21 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
 static void player_ui_saves_work(PlayerUiNk *player, PlayerApp *app, int index, PlayerSavesJob kind,
                                  const char *path, bool replace, bool other_name,
                                  const char *name) {
-    PlayerUiSavesJob *job = player->saves_job ? NULL : (PlayerUiSavesJob *)calloc(1, sizeof(*job));
+    bool available = !player->saves_job;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (getenv("NK_UI_TEST_SAVES_NO_MEMORY")) available = false;
+#endif
+    PlayerUiSavesJob *job = available ? (PlayerUiSavesJob *)calloc(1, sizeof(*job)) : NULL;
     /* It reads in the folders that this writes to. */
     if (kind != PLAYER_SAVES_JOB_BACK_UP || player->saves_list_due) player_ui_nk_stop_older_saves(player);
-    if (!job || !player_app_saves_work_begin(app, index, kind, path, replace, other_name,
-                                             &job->saves)) {
-        PlayerSavesWork *refused = job ? &job->saves : (PlayerSavesWork *)calloc(1, sizeof(*refused));
-        if (refused) {
-            refused->job = kind;
-            (void)snprintf(refused->disc_id, sizeof(refused->disc_id), "%s",
-                           app->games[index].disc_id);
-            player_ui_saves_work_show(player, app, refused, name, PLAYER_SAVES_FAILED);
-        }
-        if (!job) free(refused);
+    if (!player_app_saves_work_begin(app, index, kind, path, replace, other_name,
+                                     job ? &job->saves : NULL)) {
+        /* Reporting an allocation failure cannot depend on another allocation. */
+        PlayerSavesWork fallback = {0};
+        PlayerSavesWork *refused = job ? &job->saves : &fallback;
+        refused->job = kind;
+        (void)snprintf(refused->disc_id, sizeof(refused->disc_id), "%s", app->games[index].disc_id);
+        player_ui_saves_work_show(player, app, refused, name, PLAYER_SAVES_FAILED);
         free(job);
         return;
     }

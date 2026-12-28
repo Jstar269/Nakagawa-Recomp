@@ -88,6 +88,7 @@ enum {
     PLAYER_UI_TEST_ACTION_SETTINGS_WRITABLE,
     PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED,
     PLAYER_UI_TEST_ACTION_PRESENT_FAILS,
+    PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL,
     PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK,
     PLAYER_UI_TEST_ACTION_WAIT_COVER_ART,
     PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK,
@@ -271,7 +272,7 @@ void player_ui_test_report_post_build_validation(int status, const char *reason,
 void player_ui_test_report_post_build_transition(PlayerApp *app, const char *disc_id,
                                                  int current_index);
 void player_ui_test_hold_disc_check(void);
-/* The removal worker waits NK_UI_TEST_REMOVE_HOLD_MS before it starts, or until stop is set. */
+/* The removal worker waits NK_UI_TEST_REMOVE_HOLD_MS or until PLAYER_UI_TEST_RELEASE_REMOVAL or stop. */
 void player_ui_test_hold_removal(SDL_AtomicInt *stop);
 /* The host file picker, answered by the script's PICK_FILE=<path> the way SDL answers it: the
    callback runs on a thread of its own, as SDL's dialog thread calls it on Windows. False, and

@@ -904,6 +904,8 @@ static bool keep_unreadable_profile(InputSettingsState *state, const char *path)
         state->keep_unreadable = false;
         return true;
     }
+    /* Leave files outside the reader's bound in place for the save guard. */
+    if (nk_platform_get_file_size(path) > NK_INPUT_PROFILE_MAX_FILE_BYTES) return true;
     char aside[NK_MAX_PATH + 32];
     int written = snprintf(aside, sizeof(aside), "%s.unreadable.bak", path);
     if (written <= 0 || (size_t)written >= sizeof(aside) || nk_rename_utf8(path, aside) != 0) {
