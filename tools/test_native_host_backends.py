@@ -451,6 +451,10 @@ class NativeHostBackendTests(unittest.TestCase):
         cls._objects["src/player/player_state.c"] = _compile_object(
             cls, "src/player/player_state.c", "player_state.o", ("-Isrc/player",)
         )
+        cls._objects["src/player/cheat_db.c"] = _compile_object(
+            cls, "src/player/cheat_db.c", "cheat_db.o", ("-Isrc/player",)
+        )
+        cls._objects["src/core/nk_cheats.c"] = _compile_object(cls, "src/core/nk_cheats.c", "nk_cheats.o")
         cls._objects["src/player/discord_presence.c"] = _compile_object(
             cls, "src/player/discord_presence.c", "discord_presence.o", ("-Isrc/player",)
         )
@@ -535,6 +539,8 @@ class NativeHostBackendTests(unittest.TestCase):
             self, "tests/native/test_player_state.c", "test_player_state",
             extra_sources=(
                 "src/player/player_state.c",
+                "src/player/cheat_db.c",
+                "src/core/nk_cheats.c",
                 "src/player/discord_presence.c",
                 "src/player/cover_art.c",
                 "src/player/input_settings.c",
