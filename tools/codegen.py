@@ -2329,15 +2329,18 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
 # handed_sp_state finds the entries of an image that need it. Every other body is emitted as if there
 # were nothing to hand on.
 
-#: "The chain may have left its frame", kept beside the marks of the GPRs, at $sp's own bit.
+#: "The chain may have left its frame by a move of a loaded word", kept beside the marks of the GPRs,
+#: at $sp's own bit.
 _AWAY = 1 << 29
-_CALL_SAVED_MARKS = _AWAY | sum(1 << reg for reg in _CALL_SAVED_GPRS)
+#: "$sp may be another stack's by any write of this body": a copy of it counts as a loaded word there.
+_ELSEWHERE = 1 << 32
+_CALL_SAVED_MARKS = _AWAY | _ELSEWHERE | sum(1 << reg for reg in _CALL_SAVED_GPRS)
 
 
 @dataclass(frozen=True)
 class _Way:
     """A way on from a word that the code itself names (_static_ways), and what it does to marks:
-    bit r of a mask is set while GPR r may hold a loaded word, and _AWAY."""
+    bit r of a mask is set while GPR r may hold a loaded word, with _AWAY and _ELSEWHERE."""
     target: int | None     # None where a register jump leads
     word: int | None       # the word that runs on the way: a transfer's is its delay slot, if any
     link: int = 0          # the register a transfer links in before that, as a mask
@@ -2347,25 +2350,28 @@ class _Way:
         """The marks at the target, from those before the word: _frame_step's reading of them."""
         marks &= ~self.link
         if (w := self.word) is not None:
-            op, held = w >> 26, marks >> _copy_source(w) & 1
-            marks &= ~sum(1 << reg for reg in _walk_writes(w) if reg != 29) & ~1
+            source, target = _copy_source(w), rd(w) if w >> 26 == 0 else rt(w)
+            held = marks & (_AWAY | _ELSEWHERE if source == 29 else 1 << source)
+            marks &= ~sum(1 << reg for reg in _walk_writes(w) if reg != 29)
             if held and _moves_into_sp(w):
                 marks |= _AWAY
-            elif held or op == 0x23 and rt(w) != 29:
-                marks |= 1 << (rd(w) if op == 0 else rt(w))
-            marks &= ~1
+            elif _sets_sp(w) and not _moves_into_sp(w):
+                marks |= _ELSEWHERE
+            elif held or w >> 26 == 0x23:
+                marks |= 1 << target
+            marks &= ~1   # $zero holds nothing
         return marks & _CALL_SAVED_MARKS if self.calls else marks
 
     def before(self, wanted):
-        """The registers whose marks before the word decide one of ``wanted`` at the target, or a
-        move into $sp on the way."""
+        """The marks before the word that decide one of ``wanted`` at the target, or a move into $sp
+        on the way."""
         wanted = wanted & _CALL_SAVED_MARKS if self.calls else wanted
         if (w := self.word) is not None:
             source, target = _copy_source(w), rd(w) if w >> 26 == 0 else rt(w)
-            decides = source not in (0, 29) and (_moves_into_sp(w) or wanted >> target & 1)
+            decides = source and (_moves_into_sp(w) or wanted >> target & 1)
             wanted &= ~sum(1 << reg for reg in _walk_writes(w))
             if decides:
-                wanted |= 1 << source
+                wanted |= _ELSEWHERE if source == 29 else 1 << source
         return wanted & ~self.link
 
     def judges(self, wanted):
@@ -2413,11 +2419,12 @@ def handed_sp_state(elf, ranges, entries):
     ``entries`` are the addresses where a body ends (function_flow's boundaries). The marks follow the
     ways the code names (_static_ways). Backwards from each move into $sp they give the registers
     that decide one (``wanted``); forwards, from the loads of such a register, what may arrive where.
-    A chain leaves its frame by such a move. One that leaves by a `lw sp` is not followed: the free
-    of an alloca looks the same, and the pieces after it are right without this. A register jump
-    names no way, so nothing is found behind one (docs/ARCHITECTURE.md). A branch into an entry
-    counts: a body that is not split there holds that code itself, but the interpreter hands over to
-    the entry's body.
+    A copy of $sp that a body takes on another stack counts as a loaded word too. A chain leaves its
+    frame by such a move. One that leaves by a `lw sp` is not followed to its next body: the free of
+    an alloca looks the same, and the pieces after it are right without this. A register jump names
+    no way, so nothing is found behind one (docs/ARCHITECTURE.md). A branch into an entry counts: a
+    body that is not split there holds that code itself, but the interpreter hands over to the
+    entry's body.
     """
     moves = [addr for addr, w in _iter_code_words(elf, ranges) if _moves_into_sp(w)]
     if not moves:
@@ -2436,6 +2443,10 @@ def handed_sp_state(elf, ranges, entries):
         # The words from which some way may lead to addr.
         return [at for at in (addr - 4, addr - 8, *transfers.get(addr, ())) if at in spans]
 
+    def within(target, marks):
+        # _ELSEWHERE ends with a body: the next one starts on its own stack.
+        return marks & ~_ELSEWHERE if target in entries else marks
+
     def running(words):
         # Where each word runs: at its own address, and on the way of the transfer whose slot it is.
         # Read on its own, a slot that nothing else reaches runs on into code that never follows it.
@@ -2453,7 +2464,7 @@ def handed_sp_state(elf, ranges, entries):
         addr = pending.pop()
         need = wanted.get(addr, 0)
         for way in ways(addr):
-            need |= way.before(wanted.get(way.target, 0))
+            need |= way.before(within(way.target, wanted.get(way.target, 0)))
         if need != wanted.get(addr, 0):
             wanted[addr] = need
             pending.extend(leading_to(addr))
@@ -2465,7 +2476,8 @@ def handed_sp_state(elf, ranges, entries):
         while pending:
             addr = pending.pop()
             for way in ways(addr):
-                arrive = way.after(marks.get(addr, 0)) & (wanted.get(way.target, 0) | _AWAY)
+                arrive = within(way.target, way.after(marks.get(addr, 0)) & (
+                    wanted.get(way.target, 0) | _AWAY))
                 if way.target is not None and arrive & ~marks.get(way.target, 0):
                     marks[way.target] = marks.get(way.target, 0) | arrive
                     pending.append(way.target)
@@ -2487,8 +2499,8 @@ def handed_sp_state(elf, ranges, entries):
         return {entry: frozenset(reg for reg in range(32) if mask >> reg & 1)
                 for entry, mask in masks.items() if mask}
 
-    loads = [addr for addr in seen
-             if any(way.after(0) & wanted.get(way.target, 0) for way in ways(addr))]
+    loads = [addr for addr in seen if any(
+        within(way.target, way.after(0) & wanted.get(way.target, 0)) for way in ways(addr))]
     if not (handed := needed(arriving(loads))):
         return {}
     # Some of the loads may be data that reads as code. Only what the entries lead to runs.

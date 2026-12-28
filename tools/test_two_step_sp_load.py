@@ -1256,15 +1256,83 @@ def _cut_shapes() -> dict[str, Shape]:
 
 def _chain_shapes() -> dict[str, Shape]:
     """More chains whose bodies need to know what those before them did to $sp."""
-    shapes = {}
+    load, move = boundary._lw(_A1, 0x10, _S1), boundary._addu(_SP, _A1, 0)
+    save, back, call = boundary._addu(_S0, _SP, 0), boundary._addu(_SP, _S0, 0), [_jal("G"), _NOP]
+
+    def other(offset: int, slot: int = 0x10) -> list[Item]:
+        """The pointer of the stack ``offset`` from $sp, in F's frame."""
+        return [boundary._addiu(_T8, _SP, offset), boundary._sw(_T8, slot, _S1)]
+
+    def leaf(*slot: Item) -> list[Item]:
+        """Back to the caller on the stack $sp is on, or gets to in the slot of the return."""
+        return [boundary._lw(_RA, 0x1C, _S1), boundary._addiu(_V0, 0, 0x5A), boundary._jr(_RA),
+                *(slot or (_NOP,))]
+
+    def go(target: str) -> list[Item]: return [_j(target), _NOP]
+
+    below, there = [*_FRAME, *other(_BELOW)], ((0x5A, _BELOW - 0x20),)
+    stays = [boundary._addiu(_V0, 0, 0), *_epilogue(0x20, 0x5B)]
+    shapes = {
+        # The ways from the load to the move, besides the plain `j` of the cuts.
+        "a load and a move in delay slots": Shape(
+            [*below, _j("X"), load, "X", *leaf(move)], ("X",), there),
+        "a move that F runs on into": Shape([*below, load, "X", move, *leaf()], ("X",), there),
+        "a load held across a call": Shape(
+            [*below, boundary._lw(_S0, 0x10, _S1), *call, "X", back, *leaf()], ("X",), there),
+        "a loaded word that the body between copies": Shape(
+            [*below, load, *go("Y"), "Y", boundary._addu(_A2, _A1, 0), *go("X"),
+             "X", boundary._addu(_SP, _A2, 0), *leaf()], ("Y", "X"), there),
+        "a branch to the move": Shape(
+            [*below, load, _branch(0x04, _A0, 0, "X"), _NOP, *stays, "X", move, *leaf()],
+            ("X",), (*there, (0x5B, 0))),
+        "a likely branch with the load in its slot": Shape(
+            [*below, _branch(0x14, _A0, 0, "X"), load, *stays, "X", move, *leaf()],
+            ("X",), (*there, (0x5B, 0))),
+        # Only the run tells whether X moves a loaded word, a switch, or F's own lowered $sp, an
+        # alloca that U frees.
+        "a move of a word that one of two ways loaded": Shape(
+            [*below, _if_a0("ON"), _NOP, load, *go("X"), "ON", boundary._addiu(_A1, _SP, -0x40), *go("X"),
+             "X", move, _if_a0("FREE"), _NOP, *go("T"), "FREE", *go("U"), "T", *leaf(),
+             "U", boundary._addiu(_SP, _SP, 0x40), *stays], ("X", "T", "U"), (*there, (0x5B, 0))),
+        # F goes there by `lw sp`, takes a copy of $sp and comes back. X goes there by that copy.
+        "a copy of the other stack's $sp that the next body moves": Shape(
+            [*below, save, boundary._lw(_SP, 0x10, _S1), boundary._addu(_S2, _SP, 0), *call, back,
+             *go("X"), "X", boundary._addu(_SP, _S2, 0), *leaf()], ("X",), there),
+        # X leaves F's frame for the first stack. Z goes on to the lowest and from there to the
+        # highest, which is no way back to F's frame.
+        "on through other stacks in the next body": Shape(
+            [*below, *other(2 * _BELOW, 0x14), *other(_BELOW // 2, 0x18), load,
+             boundary._lw(_A2, 0x14, _S1), boundary._lw(_S2, 0x18, _S1), *go("X"), "X", move, *go("Z"),
+             "Z", boundary._addu(_SP, _A2, 0), boundary._addu(_SP, _S2, 0), *leaf()],
+            ("X", "Z"), ((0x5A, _BELOW // 2 - 0x20),)),
+        # X goes round once more: it leaves the first stack for one below that.
+        "a body that moves a loaded word in every round": Shape(
+            [*below, *other(2 * _BELOW, 0x14), boundary._addiu(_S2, 0, 1), load, *go("X"),
+             "X", move, _branch(0x04, _S2, 0, "OUT"), boundary._addiu(_S2, _S2, -1),
+             _j("X"), boundary._lw(_A1, 0x14, _S1), "OUT", *leaf()],
+            ("X",), ((0x5A, 2 * _BELOW - 0x20),)),
+    }
     for offset, where in ((_BELOW, "below"), (_ABOVE, "above")):
+        away, pop = [*_FRAME, save, *other(offset)], _epilogue(0x20, 0x3A)
         # X comes back to exactly F's entry $sp and makes another frame, which P frees.
         shapes[f"{where}, back to the entry $sp, then a new frame"] = Shape(
-            [boundary._addu(_S0, _SP, 0), *_FRAME, boundary._addiu(_T8, _SP, offset),
-             boundary._sw(_T8, 0x10, _S1), boundary._lw(_A1, 0x10, _S1), _j("X"), _NOP,
-             "X", boundary._addu(_SP, _A1, 0), _jal("G"), _NOP, boundary._addu(_SP, _S0, 0),
-             boundary._addiu(_SP, _SP, -0x20), _j("P"), _NOP, "P", *_epilogue(0x20, 0x3A)],
-            ("X", "P"), ((0x5A, 0),))
+            [save, *_FRAME, *other(offset), load, *go("X"), "X", move, *call, back,
+             boundary._addiu(_SP, _SP, -0x20), *go("P"), "P", *pop], ("X", "P"), ((0x5A, 0),))
+        # The frame goes on above X's entry $sp. Only the chain around it says so where Y, which
+        # loads the word, starts a chain of its own: after a register jump, or below F interpreted.
+        for name, jump in (("a jump", go("Y")), ("a register jump", _to("Y"))):
+            shapes[f"{where}, back above the entry $sp, loaded after {name}"] = Shape(
+                [*away, boundary._addiu(_SP, _SP, -0x10), *jump, "Y", load, *go("X"),
+                 "X", move, *call, back, *go("P"), "P", *pop], ("Y", "X", "P"), ((0x5A, 0),))
+        # The bodies there make a frame on the other stack, and the last one leaves it behind.
+        shapes[f"{where}, back past a frame there"] = Shape(
+            [*away, load, *go("X"), "X", move, *go("Y"), "Y", boundary._addiu(_SP, _SP, -0x20), *call,
+             *go("Z"), "Z", back, *go("P"), "P", *pop], ("X", "Y", "Z", "P"), ((0x5A, 0),))
+        # It comes back and leaves for good by a word that F loaded.
+        shapes[f"{where}, back and there again"] = Shape(
+            [*away, load, boundary._addu(_S2, _A1, 0), *go("X"), "X", move, *call, *go("Y"), "Y", back,
+             *go("Z"), "Z", boundary._addu(_SP, _S2, 0), *leaf()], ("X", "Y", "Z"),
+            ((0x5A, offset - 0x20),))
     return shapes
 
 
