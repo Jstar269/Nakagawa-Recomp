@@ -111,6 +111,7 @@ class TestRouting(unittest.TestCase):
         deleted = ["docs/no_such_page" + ".md", "tools/no_such_tool.py", "tools/test_no_such_tool.py"]
         gate = contrib_check.Gate("x", contrib_check.NOT_RUN)
         with mock.patch.object(contrib_check, "changed_paths", return_value=deleted), \
+                mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
                 mock.patch.object(contrib_check, "ruff_gate", return_value=gate) as ruff, \
                 mock.patch.object(contrib_check, "unit_gate", return_value=gate) as unit, \
                 mock.patch.object(contrib_check, "markdown_gate", return_value=gate) as markdown, \
