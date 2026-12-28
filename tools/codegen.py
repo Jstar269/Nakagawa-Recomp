@@ -2693,11 +2693,10 @@ def _sp_checked_line(addr, w, line, indent="    "):
     if notes is None:
         return _sp_load_check(line, indent, adjust=adjust, moved=moved)
     loads, source = addr in notes.foreign, _copy_source(w) if addr in notes.mixed else None
-    returns = bool(notes.again or notes.chain is not None)
-    if returns and _sets_sp(w):
+    if notes.again and _sets_sp(w):
         line = _sp_set_check(line, w, indent, loads=loads, source=source)
     elif loads:
-        line = _sp_load_check(line, indent, adjust=adjust, returns=returns, source=source,
+        line = _sp_load_check(line, indent, adjust=adjust, returns=bool(notes.again), source=source,
                               moved=moved)
     mark = _sp_mark(addr, w, notes)
     return f"{line}\n{indent}{mark}" if mark else line

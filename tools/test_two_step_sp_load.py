@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import struct
 import unittest
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -35,9 +36,11 @@ from typing import NamedTuple
 try:
     from tools import scratch_dir
     from tools import test_dispatch_call_boundary as boundary
+    from tools.test_codegen_runtime_modules import ladder
 except ModuleNotFoundError:
     import scratch_dir  # type: ignore[no-redef]
     import test_dispatch_call_boundary as boundary  # type: ignore[no-redef]
+    from test_codegen_runtime_modules import ladder  # type: ignore[no-redef]
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -754,6 +757,11 @@ class Shape(NamedTuple):
     census: bool = True
 
 
+def _word(item: Item) -> int:
+    assert isinstance(item, int), "a label or a transfer to one has no word of its own"
+    return item & 0xFFFFFFFF
+
+
 def _to(target: str) -> list[Item]:
     """A computed jump to ``target``, as a jump table's."""
     return [(lambda _here, at: boundary._ori(_T9, 0, at), target), boundary._jr(_T9), _NOP]
@@ -1328,16 +1336,26 @@ def _chain_shapes() -> dict[str, Shape]:
         shapes[f"{where}, back to the entry $sp, then a new frame"] = Shape(
             [save, *_FRAME, *other(offset), load, *go("X"), "X", move, *call, back,
              boundary._addiu(_SP, _SP, -0x20), *go("P"), "P", *pop], ("X", "P"), ((0x5A, 0),))
-        # The frame goes on above X's entry $sp. Only the chain around it says so where Y, which
-        # loads the word, starts a chain of its own: after a register jump, or below F interpreted.
+        # The frame goes on above X's entry $sp, or Y's. Only the chain around it says so where Y,
+        # which loads the word, starts a chain of its own: after a register jump, or below F
+        # interpreted. Y leaves the frame itself, or leaves that to X.
         for name, jump in (("a jump", go("Y")), ("a register jump", _to("Y"))):
+            start = [*away, boundary._addiu(_SP, _SP, -0x10), *jump, "Y", load]
             shapes[f"{where}, back above the entry $sp, loaded after {name}"] = Shape(
-                [*away, boundary._addiu(_SP, _SP, -0x10), *jump, "Y", load, *go("X"),
-                 "X", move, *call, back, *go("P"), "P", *pop], ("Y", "X", "P"), ((0x5A, 0),))
+                [*start, *go("X"), "X", move, *call, back, *go("P"), "P", *pop],
+                ("Y", "X", "P"), ((0x5A, 0),))
+            shapes[f"{where}, back above the entry $sp, left after {name}"] = Shape(
+                [*start, move, *call, *go("X"), "X", back, *go("P"), "P", *pop],
+                ("Y", "X", "P"), ((0x5A, 0),))
         # The bodies there make a frame on the other stack, and the last one leaves it behind.
         shapes[f"{where}, back past a frame there"] = Shape(
             [*away, load, *go("X"), "X", move, *go("Y"), "Y", boundary._addiu(_SP, _SP, -0x20), *call,
              *go("Z"), "Z", back, *go("P"), "P", *pop], ("X", "Y", "Z", "P"), ((0x5A, 0),))
+        # Y only takes a copy of $sp there. Z comes back, and P leaves for good by that copy.
+        shapes[f"{where}, back and there again by a copy"] = Shape(
+            [*away, load, *go("X"), "X", move, *go("Y"), "Y", boundary._addu(_S2, _SP, 0), *call, *go("Z"),
+             "Z", back, *go("P"), "P", boundary._addu(_SP, _S2, 0), *leaf()], ("X", "Y", "Z", "P"),
+            ((0x5A, offset - 0x20),))
         # It comes back and leaves for good by a word that F loaded.
         shapes[f"{where}, back and there again"] = Shape(
             [*away, load, boundary._addu(_S2, _A1, 0), *go("X"), "X", move, *call, *go("Y"), "Y", back,
@@ -1394,6 +1412,81 @@ class ChainTests(unittest.TestCase):
                         # The entry body is split too, and then gives its $sp back only from below.
                         del found["r29"], want["r29"]
                     self.assertEqual(found, want)
+
+    def test_a_body_in_a_chain_walks_a_frame_of_its_own(self) -> None:
+        # W and X lead to the same code at R, which is no entry, and entries that share code share
+        # one walk of its frame. X alone is entered with a loaded word, and W is walked first. The
+        # stack census builds no image in which two bodies hold the same code.
+        shape = Shape(
+            [*_FRAME, boundary._addiu(_T8, _SP, _BELOW), boundary._sw(_T8, 0x10, _S1),
+             _if_a0("ON"), _NOP, boundary._lw(_A1, 0x10, _S1), _j("X"), _NOP,
+             "ON", boundary._addu(_A1, _SP, 0), _j("W"), _NOP,
+             "W", _branch(0x04, 0, 0, "R"), _NOP, "X", _branch(0x04, 0, 0, "R"), _NOP,
+             boundary._jr(_RA), _NOP, "R", boundary._addu(_SP, _A1, 0),
+             boundary._lw(_RA, 0x1C, _S1), boundary._addiu(_V0, 0, 0x5A), boundary._jr(_RA), _NOP],
+            ("W", "X"), ((0x5A, _BELOW - 0x20),))
+        for interpreted in ((), ("F",), ("W",), ("X",), ("F", "W", "X")):
+            with self.subTest(interpreted=interpreted):
+                self.assertEqual(self._ends(shape, interpreted=interpreted), (0x5A, _BELOW - 0x20))
+        self.assertEqual(self._ends(shape, mutate={"codegen.py": (
+            "if isinstance(insns, _RegionWords) and chain is None else None)",
+            "if isinstance(insns, _RegionWords) else None)")}), (0x5A, 0), "MUTANT_SURVIVED")
+
+    def test_a_guest_module_hands_on_too(self) -> None:
+        # F runs on into X in a module: one that the build translates at a fixed address, which F of
+        # the main image enters, and one that the game places when it loads it.
+        there = _BELOW - 0x20
+        load = [*_FRAME, boundary._addiu(_T8, _SP, _BELOW), boundary._sw(_T8, 0x10, _S1),
+                boundary._lw(_A1, 0x10, _S1)]
+        move = [boundary._addu(_SP, _A1, 0), boundary._lw(_RA, 0x1C, _S1), boundary._addiu(_V0, 0, 0x5A),
+                boundary._jr(_RA), _NOP]
+        unhanded = "options=options, handed=extra_handed,"
+        for mutate, moved in (({}, there), ({"codegen.py": (unhanded, "options=options,")}, 0)):
+            with self.subTest("at a fixed address", mutate=mutate), \
+                    scratch_dir.TemporaryDirectory(prefix="chain_module_") as tmp:
+                base, module = 0x2000, Path(tmp) / "module.elf"
+                boundary._write_minimal_elf(module, tuple(map(_word, (*load, *move))), base=base,
+                                            exported_entries=(base, base + 4 * len(load)))
+                shape = Shape([boundary._ori(_T9, 0, base), boundary._jr(_T9), _NOP], (), ((0x5A, moved),))
+                self.assertEqual(self._ends(shape, (f"--extra-elf={module}@0x{base:x}",), mutate=mutate),
+                                 (0x5A, moved))
+        # X is the function at the address after F's in the module's text.
+        base, entry = 0x09000000, ladder.OVERLAY_MIX_OFF
+        size = (ladder.OVERLAY_TABLE_TARGET_OFF - entry) // 4
+        words = tuple(map(_word, (*load, *[_NOP] * (size - len(load)), *move)))
+        image = bytearray(ladder.build_overlay_prx(ladder.OVERLAYS[0]))
+        struct.pack_into(f"<{len(words)}I", image, ladder.OVERLAY_TEXT_FILE_OFFSET + entry, *words)
+        unhanded = "flow=flow, options=options, handed=handed))\n                    nwords"
+        for mutate, moved in (({}, there), ({"codegen.py": (
+                unhanded, unhanded.replace(", handed=handed", ""))}, 0)):
+            with self.subTest("placed by the game", mutate=mutate), \
+                    scratch_dir.TemporaryDirectory(prefix="chain_module_") as tmp:
+                module = Path(tmp) / "module.prx"
+                module.write_bytes(image)
+                exe, output = boundary._build_depth_probe(
+                    (boundary._jr(_RA), _NOP), Path(tmp), codegen_args=(f"--extra-elf={module}@runtime",),
+                    runtime_module=(entry, base + entry + 0xC, words), mutate=mutate)
+                if exe is None:
+                    self.fail(f"BUILD_FAILED\n{output}")
+                rc, output, fields = boundary._run_depth_probe(exe, 0, "host-entry", hex(base + entry))
+                self.assertEqual(rc, 0, output)
+                self.assertEqual((fields["interp"], fields["v0"], fields["sp"] - _PROBE_SP),
+                                 (0, 0x5A, moved), output)
+
+    def _ends(self, shape: Shape, extra: tuple[str, ...] = (), *, interpreted: tuple[str, ...] = (),
+              mutate: dict[str, tuple[str, str]] | None = None) -> tuple[int, int]:
+        """What F gives with a0 = 0 in an image of ``shape`` alone: v0, and how far $sp ends above
+        the caller's. ``interpreted`` names the bodies left to the interpreter."""
+        words, functions, _firsts, others = _image_of({"": shape})
+        at = dict(zip(("F", *shape.entries), (*functions, *others[1:]), strict=True))
+        with scratch_dir.TemporaryDirectory(prefix="chain_") as tmp:
+            exe, output = boundary._build_depth_probe(words, Path(tmp), mutate=mutate, codegen_args=(
+                *extra, *(f"--omit-aot=0x{at[name]:08x}" for name in interpreted)))
+            if exe is None:
+                self.fail(f"BUILD_FAILED\n{output}")
+            rc, output, fields = boundary._run_depth_probe(exe, 0)
+            self.assertEqual(rc, 0, output)
+        return fields["r2"], fields["r3"] - _PROBE_SP
 
 
 if __name__ == "__main__":
