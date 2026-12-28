@@ -1183,7 +1183,10 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             switch (step) {
                 case PLAYER_UI_UPDATE_AVAILABLE:
                     if (model->update_can_download &&
-                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_DOWNLOAD, NK_UI_STR(SETTINGS_DOWNLOAD),
+                        /* The question's Download is a button of its own, so NK_UI_BUTTON_FINAL's
+                           second starts with the question: a double click doesn't answer it. */
+                        nk_ui_button(ui, asks ? PLAYER_UI_ID_UPDATE_DOWNLOAD_ANYWAY : PLAYER_UI_ID_UPDATE_DOWNLOAD,
+                                     NK_UI_STR(SETTINGS_DOWNLOAD),
                                      NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL | connects)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE);
                     }

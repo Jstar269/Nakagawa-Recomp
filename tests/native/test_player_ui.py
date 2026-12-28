@@ -15548,7 +15548,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 expected = [download, cancel] + ([] if case == "asked" else [download])
                 self.assertEqual(focus[-len(expected):], expected, "the question opens on Cancel")
         _, steps, requests = self.update_run(
-            "updates", asks + ("KEY_LEFT", "KEY_RETURN",
+            "updates", asks + ("WAIT_MS=1200", "KEY_LEFT", "KEY_RETURN",
                                f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}"),
             {}, env_extra={"NK_UI_TEST_CONNECTION_MAY_CHARGE": "1"})
         self.assertEqual([step["update"] for step in steps], ["available", "downloaded"])
