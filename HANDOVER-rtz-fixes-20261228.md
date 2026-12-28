@@ -11,6 +11,7 @@ No pull request is opened from this branch.
 | Issue | Commit | Tests |
 | --- | --- | --- |
 | #6084 Build for 3DS: export folder replacement | `e549ab544` | see below |
+| #4027 Waves rest after 30 s without input (part of #4027) | `d70306944639` | see below |
 
 ### #6084
 
@@ -33,13 +34,29 @@ No pull request is opened from this branch.
   newest of several leftovers, link elsewhere, space check, plain name and `NK_BUILD_ROOT` in
   the route). The issue's done line (a failing test for each of the three) is met without them.
 
+### #4027 (the waves' rest only; the issue stays open for its other items)
+
+- `src/ui/nk_ui.c`: the waves keep their own clock. After 30 s without a press, pointer move or
+  stick push (`NK_UI_WAVES_REST_S` in `src/ui/nk_ui.h`) they hold and `nk_ui_next_wake` sets no
+  wake; the next input moves them on from where they stopped. A device plugged in is no press.
+- Commit says "Refs #4027", not Closes: the -O2 UI build (item 5 of the issue) is still open.
+- Run: `make GAME_NAME=ci BUILD_DIR=build/linux-runtime CC=gcc nk-ui-core-selftest`: passed;
+  `test_waves_rest_without_input` fails on the code before the fix.
+  `make ... -j4 nk-ui-player-screens-selftest`: passed (goldens unchanged).
+- Mutants killed: no rest check in the wake (rest begins 1 s late: fails at 30 s); a plugged-in
+  device counted as a press (the refusal); the rested time not left out of the clock (a jump).
+- `python tools/contrib_refresh.py --base <the handover commit before it>`: OK, 4 paths.
+- NOT_RUN: `make CC=gcc contrib-check`, `make CC=gcc PYTHON=python player-ui-regressions` and the
+  Windows and Android runs on the branch; a device check that an idle launcher's CPU use drops.
+
 ## In progress
 
-- #4027: the waves behind the launcher stop after 30 seconds without input and move again at
-  the next press (owner's decision of 2026-12-28). Being written in `src/ui/nk_ui.c`.
+- Nothing half done. This lane is moving to a new session on 2026-12-28.
 
 ## Next, in order
 
+- Run on the branch: `make CC=gcc contrib-check` and `make CC=gcc PYTHON=python
+  player-ui-regressions` (needs SDL3 3.4.22 and SDL3_ttf 3.2.2 built from source).
 - #4009: "Build games when added" starts switched on (owner's decision of 2026-12-28).
 - #4817: the refused online server line becomes "Not used: %s." (owner's decision of 2026-12-28).
 - #5103: before an update downloads on a connection that may charge for data, Android asks
@@ -48,5 +65,7 @@ No pull request is opened from this branch.
 
 ## Needs Jason
 
-- New player text is only the owner's own wording above; nothing else is new.
+- New player text: only the owner's own wording for #6084 above. One fallback is new and mine:
+  "size not read", shown in that sentence's brackets when the kept folder's size cannot be read.
+- Landing: this branch sits on #6149's tree, so it lands after #6149 or in the joint pull request.
 - The rights box and landing are his.
