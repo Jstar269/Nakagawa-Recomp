@@ -10141,11 +10141,7 @@ static void test_build_identity_opens_sources_side_by_side(void) {
     char root[NATIVE_TEST_PATH_MAX + 64];
     snprintf(root, sizeof(root), "%s%cbuild-identity-many", native_test_get_root(),
              nk_platform_path_separator());
-    static const char *const tools[] = {"tools/analyze.py", "tools/analyze_cfg.py",
-                                        "tools/codegen.py", "tools/title_codegen_plan.py"};
-    for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
-        write_tree_file(root, tools[i], "tool\n");
-    }
+    write_translator_files(root, "\n");
     for (int i = 0; i < SOURCES; i++) {
         char relative[64], text[64];
         snprintf(relative, sizeof(relative), "src/rt/part%d/file%02d.c", i % 4, i);
