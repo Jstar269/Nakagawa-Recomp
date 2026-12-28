@@ -5090,6 +5090,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES:
             player_app_toggle_share_system_libraries(app);
             break;
+        case PLAYER_UI_SETTINGS_TOGGLE_BUILD_WHEN_ADDED:
+            player_app_toggle_build_when_added(app);
+            break;
         case PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED: player_app_cycle_build_speed(app); break;
         case PLAYER_UI_SETTINGS_CHOOSE_TEXPACK: player_app_begin_texpack_pick(app); break;
         case PLAYER_UI_SETTINGS_REMOVE_TEXPACK: player_app_clear_enhanced_page_pack(app); break;

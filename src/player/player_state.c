@@ -1186,6 +1186,8 @@ static void player_library_restore(NkLibrary *lib, const NkLibrary *before) {
 static uint64_t player_rebuild_image_key(const char *iso_path);
 static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game,
                                             uint64_t old_image);
+static void player_added_game_note(PlayerApp *app, const GameRecord *game);
+static void player_added_game_forget(PlayerApp *app, int game_index);
 
 /* The library took the file of `game` for the image whose record named another file before
    (old_image, the key of that file, as for the queue): the same image, moved. What names that
@@ -1203,6 +1205,11 @@ static void player_named_image_moved(PlayerApp *app, const GameRecord *game, uin
         strcmp(app->recording_game.disc_id, game->disc_id) == 0 &&
         player_rebuild_image_key(app->recording_game.iso_path) == old_image)
         app->recording_game = player_game_identity(game);
+    for (int i = 0; i < app->added_game_count; i++) {
+        PlayerGameIdentity *added = &app->added_games[i];
+        if (strcmp(added->disc_id, game->disc_id) == 0 &&
+            player_rebuild_image_key(added->iso_path) == old_image) *added = player_game_identity(game);
+    }
     ErrorState *error = &app->last_error;
     if (error->subject_iso_path[0] && strcmp(error->subject_disc_id, game->disc_id) == 0 &&
         player_rebuild_image_key(error->subject_iso_path) == old_image) {
@@ -1284,6 +1291,7 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
         }
         player_named_image_moved(app, game, old_image);
         player_rebuild_queue_disc_added(app, game, old_image);
+        player_added_game_note(app, game);
         if (left_file) app->imports_cleanup_due = true;
         player_app_clean_imports(app);
         (void)player_app_disc_check_queue(app, game);
@@ -2081,6 +2089,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->online_news = false;
     settings->online_reports = false;
     settings->share_system_libraries = true;
+    settings->build_when_added = true;
     settings->build_speed = PACKAGE_BUILD_SPEED_BALANCED;
     settings->check_updates_at_start = false;
     settings->update_question_asked = false;
@@ -3122,6 +3131,12 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         app->settings.share_system_libraries = share_val;
     }
 
+    NkJsonNode *added_node = nk_json_obj_get(root, "build_when_added");
+    bool added_val = true;
+    if (added_node && nk_json_get_bool(added_node, &added_val)) {
+        app->settings.build_when_added = added_val;
+    }
+
     /* A speed this build does not know keeps the default, Balanced. */
     (void)package_build_speed_from_key(
         nk_json_get_string(nk_json_obj_get(root, "build_speed")), &app->settings.build_speed);
@@ -3697,6 +3712,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
                                  ? app->settings.library_sort : PLAYER_LIBRARY_SORT_PLAYED]);
     fprintf(f, "  \"share_system_libraries\": %s,\n",
             app->settings.share_system_libraries ? "true" : "false");
+    fprintf(f, "  \"build_when_added\": %s,\n",
+            app->settings.build_when_added ? "true" : "false");
     fprintf(f, "  \"build_speed\": \"%s\",\n",
             package_build_speed_key(app->settings.build_speed));
     fprintf(f, "  \"check_updates_at_start\": %s,\n",
@@ -7060,6 +7077,13 @@ void player_app_discord_shutdown(PlayerApp *app) {
 void player_app_toggle_share_system_libraries(PlayerApp *app) {
     if (!app) return;
     app->settings.share_system_libraries = !app->settings.share_system_libraries;
+    app->settings_result[0] = '\0';
+    maybe_persist_settings(app);
+}
+
+void player_app_toggle_build_when_added(PlayerApp *app) {
+    if (!app) return;
+    app->settings.build_when_added = !app->settings.build_when_added;
     app->settings_result[0] = '\0';
     maybe_persist_settings(app);
 }
@@ -16120,7 +16144,8 @@ int player_app_package_status_pick(const PlayerApp *app, bool shown_only, const 
         }
     }
     for (int i = 0; i < app->game_count; i++) {
-        if (requested[i] && (!shown_only || force_requested[i])) return i;
+        if (requested[i] && (!shown_only || force_requested[i] ||
+                             player_app_added_game_waits(app, i))) return i;
     }
     return -1;
 }
@@ -25476,7 +25501,10 @@ void player_app_wizard_add_experimental(PlayerApp *app) {
 /* Only the successful library transaction starts a build. Back never repeats it. */
 void player_app_wizard_added(PlayerApp *app) {
     int i = player_app_find_added_game(app, &app->inspecting_game);
-    if (i < 0 || app->wizard.extraction_complete) return;
+    if (i < 0) return;
+    /* The setup asks whether to build, so "Build games when added" doesn't answer for it (#4009). */
+    player_added_game_forget(app, i);
+    if (app->wizard.extraction_complete) return;
     app->selected_game_index = i;
     app->wizard.extraction_complete = true;
     app->wizard.step = WIZARD_STEP_LOOK;
@@ -31601,12 +31629,13 @@ static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const 
     return true;
 }
 
-static bool player_rebuild_queue_start(PlayerApp *app, int added) {
+/* `resume`: the person asked, so a queue that paused because a build could not start goes on. */
+static bool player_rebuild_queue_start(PlayerApp *app, int added, bool resume) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
-    bool resumed = queue->active && queue->paused;
+    bool resumed = resume && queue->active && queue->paused;
     if (added == 0 && !resumed) return false;
+    if (resume || !queue->active) queue->paused = false;
     queue->active = true;
-    queue->paused = false;
     if (!player_app_rebuild_queue_save(app)) {
         player_dev_log_add(app, "rebuild", "the rebuild queue could not be saved; "
                            "it will not resume after a restart");
@@ -31626,15 +31655,14 @@ static bool player_rebuild_enqueue(PlayerApp *app, const char *disc_id, const ch
     player_rebuild_queue_begin_run(app);
     int added = player_rebuild_queue_add(app, disc_id, iso_path, PLAYER_QUEUE_REBUILD) ? 1 : 0;
     if (added) player_dev_log_add(app, "rebuild", "%s queued for a rebuild", disc_id);
-    return player_rebuild_queue_start(app, added);
+    return player_rebuild_queue_start(app, added, true);
 }
 
 bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id) {
     return app && player_rebuild_enqueue(app, disc_id, NULL);
 }
 
-bool player_app_build_queue_add(PlayerApp *app, int game_index) {
-    if (!app || game_index < 0 || game_index >= app->game_count) return false;
+static bool player_build_queue_add(PlayerApp *app, int game_index, bool resume) {
     const GameRecord *game = &app->games[game_index];
     PlayerQueueKind kind = player_app_game_is_outdated(app, game) ? PLAYER_QUEUE_REBUILD
                                                                     : PLAYER_QUEUE_BUILD;
@@ -31644,7 +31672,64 @@ bool player_app_build_queue_add(PlayerApp *app, int game_index) {
     int place = player_app_build_queue_place(app, game->disc_id, &total);
     player_dev_log_add(app, "rebuild", "%s added to the build queue (%d of %d)",
                        game->disc_id, place, total);
-    return player_rebuild_queue_start(app, 1);
+    return player_rebuild_queue_start(app, 1, resume);
+}
+
+bool player_app_build_queue_add(PlayerApp *app, int game_index) {
+    if (!app || game_index < 0 || game_index >= app->game_count) return false;
+    return player_build_queue_add(app, game_index, true);
+}
+
+/* Settings > Build games when added (#4009). The game was just written to the library: whether it
+   needs a build shows once its package check has ended (player_added_games_step). */
+static void player_added_game_note(PlayerApp *app, const GameRecord *game) {
+    if (!app->settings.build_when_added || app->added_game_count >= MAX_LIBRARY_GAMES ||
+        !title_page_can_build_here(nk_platform_host_kind())) return;
+    app->added_games[app->added_game_count++] = player_game_identity(game);
+}
+
+static void player_added_game_forget(PlayerApp *app, int game_index) {
+    int left = 0;
+    for (int i = 0; i < app->added_game_count; i++) {
+        if (player_app_resolve_game(app, &app->added_games[i]) != game_index)
+            app->added_games[left++] = app->added_games[i];
+    }
+    app->added_game_count = left;
+}
+
+bool player_app_added_game_waits(const PlayerApp *app, int game_index) {
+    if (!app || game_index < 0 || game_index >= app->game_count) return false;
+    for (int i = 0; i < app->added_game_count; i++) {
+        if (player_app_resolve_game(app, &app->added_games[i]) == game_index) return true;
+    }
+    return false;
+}
+
+/* A game just added that BUILD GAME would build goes into the queue, as Add to queue puts it there.
+   One that already has a build, or whose own files stop the build (its page says which), does not.
+   A queue the person paused, or that waits because the build tools were refused, stays paused. */
+static void player_added_games_step(PlayerApp *app) {
+    int left = 0;
+    for (int i = 0; i < app->added_game_count; i++) {
+        const PlayerGameIdentity added = app->added_games[i];
+        const int index = player_app_resolve_game(app, &added);
+        if (index < 0 || !app->settings.build_when_added) continue;
+        const GameRecord *game = &app->games[index];
+        const PlayerRuntimePackageCacheEntry *check = player_runtime_cache_for_game(app, game);
+        if (player_app_runtime_package_check_failed(app, game)) continue;
+        if (!check || !check->status_valid || check->validation_pending) {
+            app->added_games[left++] = added;
+            continue;
+        }
+        if (check->status != NK_RUNTIME_PACKAGE_MISSING) continue;
+        if (!player_app_build_package_preflight(app, index, false)) {
+            player_dev_log_add(app, "rebuild", "%s: its build inputs are not complete; not queued",
+                               game->disc_id);
+            continue;
+        }
+        (void)player_build_queue_add(app, index, false);
+    }
+    app->added_game_count = left;
 }
 
 static bool player_rebuild_waiting(const PlayerRebuildEntry *entry) {
@@ -31883,7 +31968,7 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id, const char
     else app->outdated.reminder_visible = false;
     app->outdated.scan_requested = true;
     player_dev_log_add(app, "rebuild", "%d outdated packages queued", added);
-    return player_rebuild_queue_start(app, added);
+    return player_rebuild_queue_start(app, added, true);
 }
 
 /* Rebuild all found no disc that the package of disc_id and variant was built from: the
@@ -31933,7 +32018,7 @@ bool player_app_rebuild_all(PlayerApp *app) {
         }
     }
     player_dev_log_add(app, "rebuild", "Rebuild all: %d titles queued", added);
-    return player_rebuild_queue_start(app, added);
+    return player_rebuild_queue_start(app, added, true);
 }
 
 bool player_app_rebuild_queue_owns_build(const PlayerApp *app) {
@@ -32099,6 +32184,7 @@ static PlayerRebuildEntry *player_rebuild_queue_to_front(PlayerRebuildQueue *que
 void player_app_rebuild_queue_step(PlayerApp *app) {
     if (!app) return;
     player_rebuild_reminder_close_if_building(app);
+    player_added_games_step(app);
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     ErrorState *card = &app->last_error;
     if (app->active_view == VIEW_ERROR && card->retry_failed_entry) {

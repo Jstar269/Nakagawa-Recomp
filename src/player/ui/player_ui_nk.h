@@ -746,6 +746,7 @@ typedef struct {
        line pointing to Settings, PSP fonts (#4031). */
     bool fonts_hint;
     bool build_unavailable;
+    bool builds_when_added;         /* the game joins the build queue by itself (#4009) */
     /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
     const char *import_line;
 } PlayerUiDiscModel;
@@ -849,6 +850,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE,
     PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES,
+    PLAYER_UI_SETTINGS_TOGGLE_BUILD_WHEN_ADDED, /* Build tools and cache: Build games when added (#4009) */
     PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES,
     PLAYER_UI_SETTINGS_KEEP_TOOLS,         /* the removal check, back to build tools and cache */
     PLAYER_UI_SETTINGS_OPEN_FONTS,         /* Settings > PSP fonts */
@@ -1161,6 +1163,7 @@ typedef struct {
     const char *preset_notice;
     /* Build tools and cache: builds share compiled system libraries (#1306) */
     bool share_system_libraries;
+    bool build_when_added;          /* a game just added joins the build queue (#4009) */
     const char *build_speed;        /* "Background", "Balanced" or "Fastest" */
     const char *build_speed_sentence;   /* what that speed does, one sentence */
     /* Updates (VIEW_UPDATES): what the last step found, in words */
@@ -2020,6 +2023,7 @@ enum {
     PLAYER_UI_ID_ONLINE_CHECK_START = 0x45C3u,        /* its page: CHECK NOW, or CANCEL */
     PLAYER_UI_ID_SETTINGS_CROSS_PLAY = 0x45C4u,       /* Settings > Online: Play with PSP and PPSSPP players */
     PLAYER_UI_ID_SETTINGS_GO_OFFLINE = 0x45E4u,       /* Settings > Online: Go offline (#4959) */
+    PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED = 0x45E5u, /* Build tools and cache: Build games when added */
     PLAYER_UI_ID_SETTINGS_MOVE_SHOW = 0x45F0u,
     PLAYER_UI_ID_SETTINGS_MOVE_NEXT = 0x45F1u,
     PLAYER_UI_ID_SETTINGS_MOVE_USE = 0x45F2u,

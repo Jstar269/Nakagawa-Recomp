@@ -1081,6 +1081,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_BUILD_CACHE_SHARE_LIBRARIES_EXPLANATION "Builds keep each compiled library and reuse it for another game " "with the same one, so those builds finish sooner."
 #define NK_UI_EN_SETTINGS_BUILD_SPEED "Build speed"
 #define NK_UI_EN_SETTINGS_BUILD_TOOLS_AND_CACHE "Build tools and cache"
+#define NK_UI_EN_SETTINGS_BUILD_WHEN_ADDED "Build games when added"
+#define NK_UI_EN_SETTINGS_BUILD_WHEN_ADDED_EXPLANATION "A game you add goes into the build queue by itself. " "When this is off, choose BUILD GAME on the game's page."
 #define NK_UI_EN_SETTINGS_BUILD_TOOLS_AND_THEIR_LICENCES "Build tools and their licenses"
 #define NK_UI_EN_SETTINGS_CANCEL "Cancel"
 #define NK_UI_EN_SETTINGS_CASUAL_MODE_ONLY "Casual Mode only"

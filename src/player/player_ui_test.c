@@ -2538,6 +2538,9 @@ void player_ui_test_apply_motion(const PlayerUiTest *t, PlayerApp *app) {
 
 void player_ui_test_apply_update_settings(PlayerApp *app) {
     if (getenv("NK_UI_TEST_CHECK_AT_START") != NULL) app->settings.check_updates_at_start = true;
+    /* A scripted run that adds a game looks at its page: no build starts by itself, unless the
+       test is about that (#4009). */
+    if (getenv("NK_UI_TEST_BUILD_WHEN_ADDED") == NULL) app->settings.build_when_added = false;
 }
 
 void player_ui_test_set_next_ui(const PlayerUiNk *next_ui) {
