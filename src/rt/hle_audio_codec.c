@@ -231,12 +231,15 @@ static void atrac_stream_window_consume(Atrac *a, uint32_t bytes) {
     a->streamWindowQueued -= bytes;
 }
 #define ATRAC_ERROR_BAD_CODEC_PARAMS 0x80630008u
+/* A first piece below 44 bytes is refused with 0x80630011 by the calls that take an ID and by those that
+ * give one.  MEASURED for ATRAC3 with sceAtracSetData, SetDataAndGetID, SetHalfwayBuffer and
+ * SetHalfwayBufferAndGetID (PSP-AT3-006, #6158); ATRAC3+ and the MOut calls follow, INFERRED. */
+#define ATRAC_FIRST_PIECE_MIN 44u
 /* Whether a track's first piece, of 44 bytes or more, ends before the header of its data chunk, though the
  * file goes on: the Set calls refuse it with 0x80630011 (#5930).  INFERRED: setdata.expected has that code
- * for no bytes at all, and no recording has a longer piece that is still too short.  Under 44 bytes the
- * calls that take an ID answer 0x80630011 and those that give one 0x80630006; not measured either. */
+ * for no bytes at all, and #6158 names it for fewer than 44 (ATRAC_FIRST_PIECE_MIN). */
 static int atrac_piece_too_short(uint32_t buf, uint32_t size) {
-    if (size < 44u || !sr_guest_span_readable(buf, size) || MEM_R32(buf) != 0x46464952u /* 'RIFF' */ ||
+    if (size < ATRAC_FIRST_PIECE_MIN || !sr_guest_span_readable(buf, size) || MEM_R32(buf) != 0x46464952u /* 'RIFF' */ ||
         MEM_R32(buf + 8u) != 0x45564157u /* 'WAVE' */)
         return 0;
     const uint64_t file_end = 8u + (uint64_t)MEM_R32(buf + 4u);
@@ -918,8 +921,13 @@ static void atrac_end_early(Atrac *a) {
     a->posSample = a->endSample;
     a->at3SkipApplied = 0;
 }
-/* A loop count set after the track returned its last sample: the next call starts with the loop,
- * UNMEASURED. */
+/* Whether the track returned its last sample and no loop is to come. */
+static int atrac_track_ended(const Atrac *a) {
+    return a->posSample >= a->endSample && a->loopNum == 0;
+}
+/* A track at its last sample with a loop to go: its data ran out before that sample, or the game wrote the
+ * count into the ID's context after the end.  The next call starts with the loop, UNMEASURED.
+ * sceAtracSetLoopNum cannot lead here: it is refused after the end. */
 static int atrac_loop_after_end(const Atrac *a) {
     return a->leadSamples && a->loopNum != 0 && a->posSample - a->at3SkipApplied >= a->endSample;
 }
@@ -1062,7 +1070,8 @@ static uint32_t atrac_log_set_refusal(uint32_t ret, const char *call, uint32_t b
 static uint32_t atrac_set_new_body(uint32_t buf, uint32_t readSize, uint32_t bufSize,
                                    int mono, const char *call) {
     if (readSize > bufSize) return ATRAC_ERROR_INCORRECT_READ_SIZE;
-    if ((bufSize > readSize && !sr_guest_span_readable(buf, bufSize)) || atrac_piece_too_short(buf, readSize))
+    if (readSize < ATRAC_FIRST_PIECE_MIN || (bufSize > readSize && !sr_guest_span_readable(buf, bufSize)) ||
+        atrac_piece_too_short(buf, readSize))
         return ATRAC_ERROR_SIZE_TOO_SMALL;
     uint32_t codec = atrac_riff_codec(buf, readSize);
     uint32_t refusal = 0;
@@ -1357,7 +1366,7 @@ static uint32_t atrac_set_existing_body(uint32_t id, uint32_t buf, uint32_t read
     Atrac *a = atrac_sas_state(id) ? &s_atrac[id] : atrac_of(id);
     if (!a) return ATRAC_ERROR_BAD_ATRACID;
     if (readSize > bufSize) return ATRAC_ERROR_INCORRECT_READ_SIZE;
-    if (!buf || readSize < 44u || !sr_guest_span_readable(buf, bufSize) || atrac_piece_too_short(buf, readSize))
+    if (!buf || readSize < ATRAC_FIRST_PIECE_MIN || !sr_guest_span_readable(buf, bufSize) || atrac_piece_too_short(buf, readSize))
         return ATRAC_ERROR_SIZE_TOO_SMALL;
     /* A track of the other codec.  MEASURED for an ATRAC3 track on an ATRAC3+ ID (PSP-AT3-004); PSPAutotests
      * tests/audio/atrac/setdata.expected (49ed32cd, recorded on a PSP) has an ATRAC3+ track on an ATRAC3 ID. */
@@ -1718,7 +1727,7 @@ static uint32_t atrac_decode_data(CpuState *s) {
      * is left as the caller set it.  MEASURED for ATRAC3, in memory and streamed (PSP-AT3-004).
      * PSP-recorded for ATRAC3+, streamed, halfway and after its last loop: pspautotests 49ed32cd,
      * tests/audio/atrac/stream.expected, whose remaining frames read as after the call before. */
-    if (a->posSample >= a->endSample && a->loopNum == 0) {
+    if (atrac_track_ended(a)) {
         if (decAddr) MEM_W32(decAddr, 0u);
         if (finAddr) MEM_W32(finAddr, 1u);
         return ATRAC_ERROR_DECODE_DATA_AFTER_END;
@@ -2119,7 +2128,9 @@ static uint32_t h_AtracGetLoopStatus(CpuState *s) {
  * A track without a loop is refused with 0x80630021, whatever the count (0 included), and plays once.
  * PSP-recorded for ATRAC3+: pspautotests 49ed32cd, tests/audio/atrac/stream.expected, replay.expected
  * (count 0, streamed and halfway) and atractest.expected (count 2, loaded whole).  MEASURED for ATRAC3 with
- * count 0 (PSP-AT3-004); every other count follows, INFERRED.  Tracks with a loop take their count. */
+ * count 0 (PSP-AT3-004); every other count follows, INFERRED.  Tracks with a loop take their count while they
+ * play.  After the end the call answers 0x80630021 for them too, and the track stays ended.  MEASURED for a
+ * whole ATRAC3 track and count 1 (PSP-AT3-006, #6158); streams, ATRAC3+ and other counts follow, INFERRED. */
 #define ATRAC_ERROR_NO_LOOP_INFORMATION 0x80630021u
 static uint32_t h_AtracSetLoopNum(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
@@ -2130,6 +2141,16 @@ static uint32_t h_AtracSetLoopNum(CpuState *s) {
             noted = 1;
             fprintf(stderr, "HLE: sceAtracSetLoopNum(%d) on ID %u returns 0x%08x: the track has no "
                             "loop and plays once\n", (int)A1, (unsigned)(a - s_atrac),
+                    ATRAC_ERROR_NO_LOOP_INFORMATION);
+        }
+        return ATRAC_ERROR_NO_LOOP_INFORMATION;
+    }
+    if (atrac_track_ended(a)) {
+        static int noted;
+        if (!noted && A1 != 0u) {
+            noted = 1;
+            fprintf(stderr, "HLE: sceAtracSetLoopNum(%d) on ID %u returns 0x%08x: the track has ended, "
+                            "and stays so, as on a PSP\n", (int)A1, (unsigned)(a - s_atrac),
                     ATRAC_ERROR_NO_LOOP_INFORMATION);
         }
         return ATRAC_ERROR_NO_LOOP_INFORMATION;
