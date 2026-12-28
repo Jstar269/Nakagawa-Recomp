@@ -264,6 +264,16 @@ static uint32_t h_GetVTimerBase(CpuState *s) {
     return 0;
 }
 
+/* sceKernelGetVTimerBaseWide(uid): GetVTimerBase's value in $v0/$v1. PSPAutotests
+ * tests/threads/vtimers/getbase.expected (rev 49ed32cd, recorded on a PSP): the time at Start while
+ * running, 0 before a start and after a stop, and -1 for a NULL, invalid or deleted id. */
+static uint32_t h_GetVTimerBaseWide(CpuState *s) {
+    const VTimer *t = vtimer_lookup(A0);
+    const uint64_t base = t ? vtimer_base_us(t) : UINT64_MAX;
+    s->r[3] = (uint32_t)(base >> 32);
+    return (uint32_t)base;
+}
+
 static uint32_t h_ReferVTimerStatus(CpuState *s) {
     /* a0=uid, a1=info. The caller's size word selects the write: 0 writes nothing, otherwise
      * min(size, 0x48) bytes. That is the rule the sema, event-flag and mailbox status calls
@@ -463,6 +473,7 @@ void hle_register_unregistered_import_kernel_time_2(void) {
     sr_hle_register(0xd0aeee87u, "sceKernelStopVTimer", h_StopVTimer);
     sr_hle_register(0x328f9e52u, "sceKernelDeleteVTimer", h_DeleteVTimer);
     sr_hle_register(0xb3a59970u, "sceKernelGetVTimerBase", h_GetVTimerBase);
+    sr_hle_register(0xb7c18b77u, "sceKernelGetVTimerBaseWide", h_GetVTimerBaseWide);
     sr_hle_register(0x5f32beaau, "sceKernelReferVTimerStatus", h_ReferVTimerStatus);
     /* VTimer time: the Wide getter and both setters (pspautotests-recorded; see their header). */
     sr_hle_register(0xc0b3ffd2u, "sceKernelGetVTimerTimeWide", h_GetVTimerTimeWide);

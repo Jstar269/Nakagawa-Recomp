@@ -149,8 +149,8 @@ static const UtilityModuleInfo s_utility_modules[] = {
     {UTILITY_NET_INET, "net_inet", {0}},
     {0x103, "net_parse_uri", {0}},
     {0x104, "net_parse_http", {0}},
-    {0x105, "net_http", {0x102, 0x103, 0x104, 0}},
-    {0x106, "net_ssl", {0x102, 0}},
+    {UTILITY_NET_HTTP, "net_http", {0x102, 0x103, 0x104, 0}},
+    {UTILITY_NET_SSL, "net_ssl", {0x102, 0}},
     {0x107, "unk_0x107", {0}},
     {0x108, "usb_pspcm", {0x100, 0x102, 0x103, 0x104, 0x105}},
     {0x200, "usb_mic", {0}},
@@ -219,6 +219,7 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
     if ((module == UTILITY_NET_COMMON || module == UTILITY_NET_INET) && hle_net_inet_initialized())
         return hle_unmodelled_stop(api, "while sceNetInet is initialized (UNMEASURED teardown order)");
     s_utility_module_loaded[index] = 0u;
+    hle_net_module_unloaded(module);
     fprintf(stderr, "%s: recognized %s (utility module state unloaded)\n", api,
             s_utility_modules[index].name);
     fflush(stderr);
@@ -325,6 +326,12 @@ static int utility_slot_active_locked(void);    /* fwd: asks the holder's own st
  * One value serves every type, as only the slot's holder has a step in progress. Written under
  * dialog_lock. */
 static uint32_t s_utility_step_vcount;
+/* The web browser's notice in the window gives way to a dialog that starts, whatever its kind
+ * (h_HtmlViewerInit). The browser is outside the slot, so one can start beside it, and the window
+ * shows one thing: with the notice still there a save list would not open, and the game would
+ * save over the row it marked as if nobody were at the window. Every InitStart that took the slot
+ * calls it. */
+static void html_viewer_notice_gives_way(void);
 /* Take the slot for `type`, or refuse while its holder is active. Caller holds dialog_lock. */
 static uint32_t utility_slot_claim_locked(int type) {
     if (utility_slot_active_locked()) {
@@ -413,6 +420,7 @@ static uint32_t h_SavedataInitStart(CpuState *s) {
     MEM_W32(A0 + 0x1c, 0);
     dialog_unlock();
     sr_savelist_overlay_abandon();       /* the slot was free: a list still open is nobody's */
+    html_viewer_notice_gives_way();
     if (getenv("SR_DLGLOG")) { static int n=0; fprintf(stderr, "** SavedataInitStart #%d **\n", ++n);
         uint32_t p = A0;
         char gn[16], sn[24];
@@ -643,6 +651,7 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
     s_utility_step_vcount = sr_display_vcount();
     MEM_W32(param + 0x1c, 0);
     dialog_unlock();
+    html_viewer_notice_gives_way();
     return 0;
 }
 /* With nobody at a visible window (a hidden, headless or automated run), the runtime presses
@@ -1125,6 +1134,114 @@ static uint32_t utility_dialog_abort(UtilityDialog *d) {
     return 0;
 }
 static uint32_t h_MsgDialogAbort(CpuState *s);
+/* sceUtilityHtmlViewer*, the PSP's web browser. Nakagawa has none, so the viewer comes up, says in the
+ * window that the page can't be shown, and ends as it does when a person closes it. Nothing connects
+ * to the internet and the address the game gave is not used.
+ *
+ * PSPAutotests tests/utility/dialog/htmlviewer.expected (rev 49ed32cd, recorded on a PSP): InitStart takes the
+ * sizes 0x70, 0x78, 0x80, 0x98, 0xA4 and 0xA8 and answers any other with INVALID_PARAM_SIZE; it takes 3.5 MB of
+ * user memory, and 0x800200d9 when that isn't free; a refused viewer leaves every call WRONG_TYPE; and it has
+ * a state of its own, so a message dialog doesn't make it busy. No recording has one that starts.
+ * PPSSPP-derived, not PSP-measured, said once in the log (hrydgard/ppsspp
+ * 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655, Core/Dialog/PSPHtmlViewerDialog.cpp, PSPHtmlViewerDialog::Init,
+ * Update and Shutdown, and HtmlViewerWorkSize): INVALID_STATUS for a call in the wrong state, 4.5 MB from size
+ * 0x98 on with option 0x400, result 0 in the common result word (+0x1c) for a browser the person left, and
+ * the memory given back at ShutdownStart. The steps follow this file's dialog model (one vblank from INIT
+ * to RUNNING and from SHUTDOWN to NONE). */
+#define HTML_VIEWER_OPTIONS        0x4cu
+#define HTML_VIEWER_OPTION_MORE    0x400u
+static struct {
+    uint32_t param, memory, step_vcount;
+    int status;          /* as the other dialogs: 0 NONE, 1 INIT, 2 RUNNING, 3 FINISHED, 4 SHUTDOWN */
+    unsigned started : 1;   /* one has started since boot: until then every call is WRONG_TYPE */
+    unsigned told : 1;      /* the first Update has run */
+    unsigned notice : 1;    /* the window shows its notice, and the person has not closed it */
+} s_html_viewer;
+static const char k_html_viewer_notice[] =
+    "This game asked to open a page in the PSP's web browser. Nakagawa has no web browser. The game "
+    "goes on as if you had closed it.";
+void hle_htmlviewer_reset_locked(void) { memset(&s_html_viewer, 0, sizeof s_html_viewer); }
+static void html_viewer_notice_gives_way(void) {
+    if (!s_html_viewer.notice) return;
+    s_html_viewer.notice = 0;            /* the viewer ends at its next Update, as closed */
+    sr_msgdialog_overlay_abandon();
+}
+static void html_viewer_settle(void) {
+    if (sr_display_vcount() == s_html_viewer.step_vcount) return;
+    if (s_html_viewer.status == 1) s_html_viewer.status = 2;
+    else if (s_html_viewer.status == 4) s_html_viewer.status = 0;
+}
+static uint32_t h_HtmlViewerInit(CpuState *s) {
+    static const uint32_t sizes[] = { 0x70u, 0x78u, 0x80u, 0x98u, 0xa4u, 0xa8u };
+    static int noted;
+    html_viewer_settle();
+    if (s_html_viewer.status != 0) return SCE_ERROR_UTILITY_INVALID_STATUS;
+    if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
+    const int more = MEM_R32(A0) >= 0x98u && (MEM_R32(A0 + HTML_VIEWER_OPTIONS) & HTML_VIEWER_OPTION_MORE);
+    if (!partition_block_record_free())
+        return hle_unmodelled_stop("sceUtilityHtmlViewerInitStart", "with every memory block record in use");
+    const uint32_t memory = alloc_block(more ? 0x480000u : 0x380000u);
+    if (memory == 0xffffffffu) return 0x800200d9u;   /* SCE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED */
+    hle_htmlviewer_reset_locked();
+    s_html_viewer.param = A0;
+    s_html_viewer.memory = memory;
+    s_html_viewer.status = 1;
+    s_html_viewer.started = 1;
+    s_html_viewer.step_vcount = sr_display_vcount();
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: what sceUtilityHtmlViewer answers from a valid "
+                        "InitStart on\n");
+    }
+    return 0;
+}
+/* Tell the person once. 1 while the window shows it; 0 when nobody is there or another dialog, the
+ * game's own included, has the window. */
+static int html_viewer_open_notice(void) {
+    uint16_t text[MSGDIALOG_TEXT_MAX];
+    size_t n = 0;
+    for (; k_html_viewer_notice[n] && n + 1u < MSGDIALOG_TEXT_MAX; n++)
+        text[n] = (uint16_t)(unsigned char)k_html_viewer_notice[n];
+    text[n] = 0;
+    const int shown = !utility_slot_busy() && dialog_ui_host() && sr_dialog_ui_msg_open(text, 0, 0u, 0u, 0);
+    fprintf(stderr, "HTML_VIEWER_UNAVAILABLE: the game asked for the PSP's web browser, which Nakagawa doesn't "
+            "have; nothing was opened and it goes on as if the person had closed it (%s)\n",
+            shown ? "the window tells the player" : "no notice shown");
+    return shown;
+}
+static uint32_t h_HtmlViewerUpdate(CpuState *s) {
+    (void)s;
+    if (!s_html_viewer.started) return SCE_ERROR_UTILITY_WRONG_TYPE;
+    html_viewer_settle();
+    if (s_html_viewer.status != 2) return SCE_ERROR_UTILITY_INVALID_STATUS;
+    if (!s_html_viewer.told) {
+        s_html_viewer.told = 1;
+        s_html_viewer.notice = html_viewer_open_notice() != 0;
+        return 0;
+    }
+    if (s_html_viewer.notice && !sr_msgdialog_overlay_poll() && sr_msgdialog_overlay_active()) return 0;
+    s_html_viewer.notice = 0;
+    s_html_viewer.status = 3;
+    if (sr_guest_span_writable(s_html_viewer.param, 0x20u)) MEM_W32(s_html_viewer.param + 0x1cu, 0u);
+    return 0;
+}
+static uint32_t h_HtmlViewerStatus(CpuState *s) {
+    (void)s;
+    if (!s_html_viewer.started) return SCE_ERROR_UTILITY_WRONG_TYPE;
+    html_viewer_settle();
+    return (uint32_t)s_html_viewer.status;
+}
+static uint32_t h_HtmlViewerShutdown(CpuState *s) {
+    (void)s;
+    if (!s_html_viewer.started) return SCE_ERROR_UTILITY_WRONG_TYPE;
+    html_viewer_settle();
+    if (s_html_viewer.status != 3) return SCE_ERROR_UTILITY_INVALID_STATUS;
+    (void)free_block(s_html_viewer.memory);
+    s_html_viewer.memory = 0u;
+    s_html_viewer.status = 4;
+    s_html_viewer.step_vcount = sr_display_vcount();
+    return 0;
+}
 /* PSPAutotests tests/utility/dialog/sizes.expected: the message dialog accepts the 0x23c (V1),
  * 0x244 (V2) and 0x2c4 (V3) blocks and every other size from 0 to 0x800 is INVALID_PARAM_SIZE;
  * larger sizes are UNMEASURED and refused the same way. */
@@ -1162,12 +1279,11 @@ static uint32_t utility_storage_init(UtilityDialog *d, uint32_t param) {
 static uint32_t h_GamedataDialogInit(CpuState *s) { return utility_storage_init(&s_gamedata_dialog, A0); }
 /* The install itself is declined at its first Update (gamedata_install_decline, #3387). */
 UTILITY_DIALOG_HANDLERS(h_GamedataDialog, s_gamedata_dialog)
-/* sceUtilityHtmlViewerGetStatus and sceUtilityScreenshotGetStatus: the runtime has no HTML viewer
- * or screenshot dialog (their InitStart imports are not registered and stop the run), so neither
- * type can hold the dialog slot, and a GetStatus for a type that does not hold it is WRONG_TYPE.
- * pspautotests utility/dialog/status.expected and htmlviewer.expected (rev 1a9e6c31, recorded on
- * a PSP): "html=WRONG_TYPE shot=WRONG_TYPE" at boot, while a message dialog runs, and after it. */
-static uint32_t h_HtmlViewerStatus(CpuState *s) { (void)s; return SCE_ERROR_UTILITY_WRONG_TYPE; }
+/* sceUtilityScreenshotGetStatus: the runtime has no screenshot dialog (its InitStart import is not
+ * registered and stops the run), so that type never holds the dialog slot, and a GetStatus for a type
+ * that does not hold it is WRONG_TYPE. pspautotests utility/dialog/status.expected and
+ * htmlviewer.expected (rev 1a9e6c31, recorded on a PSP): "shot=WRONG_TYPE" at boot, while a message
+ * dialog runs, and after it. */
 static uint32_t h_ScreenshotStatus(CpuState *s) { (void)s; return SCE_ERROR_UTILITY_WRONG_TYPE; }
 static uint32_t h_SharingDialogInit(CpuState *s) { return utility_storage_init(&s_sharing_dialog, A0); }
 UTILITY_DIALOG_HANDLERS(h_SharingDialog, s_sharing_dialog)
@@ -1537,6 +1653,7 @@ static uint32_t h_OskInitStart(CpuState *s) {
         s_osk_notice = OSK_NOTICE_NONE;                    /* and tells the person afresh */
     }
     dialog_unlock();
+    if (!claim) html_viewer_notice_gives_way();
     return claim;
 }
 
@@ -1633,7 +1750,10 @@ void hle_register_utility_dialog_handlers(void) {
     sr_hle_register(0x4aecd179, "sceUtilityGamedataInstallUpdate", h_GamedataDialogUpdate);
     sr_hle_register(0xb57e95d9, "sceUtilityGamedataInstallGetStatus", h_GamedataDialogStatus);
     sr_hle_register(0x32e32dcb, "sceUtilityGamedataInstallShutdownStart", h_GamedataDialogShutdown);
+    sr_hle_register(0xcdc3aa41u, "sceUtilityHtmlViewerInitStart", h_HtmlViewerInit);
     sr_hle_register(0xbda7d894, "sceUtilityHtmlViewerGetStatus", h_HtmlViewerStatus);
+    sr_hle_register(0x05afb9e4u, "sceUtilityHtmlViewerUpdate", h_HtmlViewerUpdate);
+    sr_hle_register(0xf5ce1134u, "sceUtilityHtmlViewerShutdownStart", h_HtmlViewerShutdown);
     sr_hle_register(0xd81957b7, "sceUtilityScreenshotGetStatus", h_ScreenshotStatus);
     sr_hle_register(0xc492f751, "sceUtilityGameSharingInitStart", h_SharingDialogInit);
     sr_hle_register(0x7853182d, "sceUtilityGameSharingUpdate", h_SharingDialogUpdate);
