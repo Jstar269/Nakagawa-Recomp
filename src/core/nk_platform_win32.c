@@ -3084,6 +3084,10 @@ int nk_platform_last_os_error(void) {
     return (int)GetLastError();
 }
 
+void nk_platform_set_last_os_error(int os_error) {
+    SetLastError((DWORD)os_error);
+}
+
 void nk_platform_clear_stream_error(void) {
     errno = 0;
     (void)_set_doserrno(0);

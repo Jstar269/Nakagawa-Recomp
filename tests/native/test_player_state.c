@@ -23147,6 +23147,132 @@ static void test_saves_removal_stops_when_its_record_cannot_be_written(void) {
     printf("PASS: saves: a removal stops when its record can't be written, except on a full drive\n");
 }
 
+/* Somebody else's marker comes to the record's place just before the record gets its name. */
+static const char *s_saves_test_marker;
+static bool saves_test_marker_appears(void) {
+    write_text_file(s_saves_test_marker, "somebody else's marker\n");
+    return false;
+}
+
+/* #5969: Restore over saves that are there and Add a save over one that is there, in the game's old
+   folder and on the shared stick. The record that brings the save back after a stop gets its name
+   first. On a drive with neither hard links nor a no-replace rename, which refuses both for a file,
+   each works. A record that is already there is never replaced: the action stops with the save in its
+   place. So it does when the record can't be made or written, and the reason is the system's own
+   words for that step, with no word of a program that uses a file.
+   Failing before: the reason was the one of the last clean-up ("No such file or directory" for a
+   record that could not be made), and Restore asked to close a program. */
+static void test_saves_swaps_on_a_drive_without_hard_links(void) {
+    enum { WORKS, MARKER_THERE, NOT_MADE, NOT_WRITTEN, CASES };
+#ifdef SAVES_TEST_PLAIN_DRIVE
+    const int drives = 2;
+#else
+    const int drives = 1;
+    puts("[PLAYER_STATE_TEST] SKIP the drive without hard links: a test plays one on Linux only");
+#endif
+    for (int mode = 0; mode < CASES * 4 * drives; ++mode) {
+        const int kind = mode % CASES;
+        const bool shared = mode / CASES % 2 != 0, add = mode / CASES / 2 % 2 != 0;
+        const bool plain = mode / CASES / 4 != 0;
+        StickFixture s = {0};
+        char error[NK_MAX_PATH * 2 + 512] = "", reason[160] = "", backup[NK_MAX_PATH], disc[16];
+        char marker[NK_MAX_PATH * 2], kept[NK_MAX_PATH] = "", added[72] = "", own[96], name[32];
+        char pick[NK_MAX_PATH * 2], left[NK_MAX_PATH * 2], step[32];
+        PlayerSavesResult result;
+        snprintf(disc, sizeof(disc), "SV%c05969", "ABCDEFGH"[mode / CASES]);
+        snprintf(name, sizeof(name), "%sDATA00", disc);
+        if (shared) {
+            stick_fixture_make(&s, disc);
+        } else {
+            removal_fixture_make(&s.f, disc);
+            s.app = removal_test_app(&s.f, disc);
+            assert(nk_memstick_layout_paths(s.f.saves_root, &s.paths));
+            assert(player_app_save_backup_folder(&s.app->games[0], s.backups, sizeof(s.backups)));
+            snprintf(own, sizeof(own), "PSP/SAVEDATA/%s/PARAM.SFO", name);
+            stick_test_file(s.f.saves, own, "PSF own save");
+        }
+        const char *root = shared ? s.paths.stick : s.f.saves;
+        snprintf(own, sizeof(own), "PSP/SAVEDATA/%s/DATA.BIN", name);
+        stick_test_file(root, own, "own old");
+        stick_test_path(marker, sizeof(marker), s.f.saves_root, ".nakagawa-save-swap");
+        assert(player_app_back_up_saves(s.app, 0, "20261227-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                        sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+        stick_test_file(root, own, "newer");
+        removal_test_path(pick, sizeof(pick), native_test_get_root(), "pick5969", name, NULL);
+        stick_test_sfo(pick, "PARAM.SFO");
+        stick_test_file(pick, "DATA.BIN", "added");
+
+#ifdef SAVES_TEST_PLAIN_DRIVE
+        s_saves_test_plain_drive = plain;
+#else
+        assert(!plain);
+#endif
+        s_saves_test_marker = marker;
+        memset(&s_record_file, 0, sizeof(s_record_file));
+        s_record_file.step = kind == NOT_MADE ? PLAYER_RECORD_STEP_MAKE : PLAYER_RECORD_STEP_WRITE;
+        s_record_file.nth = 1u;
+        s_record_file.error = kind == NOT_MADE ? SAVES_TEST_BROKEN : SAVES_TEST_FULL;
+        if (kind == MARKER_THERE) g_player_saves_test_refuse_record_name = saves_test_marker_appears;
+        if (kind == NOT_MADE || kind == NOT_WRITTEN)
+            g_player_saves_test_refuse_record_file = saves_test_refuse_record_file;
+        result = add ? player_app_add_save(s.app, 0, pick, true, true, "20261227-100100", added,
+                                           sizeof(added), error, sizeof(error))
+                     : player_app_restore_saves(s.app, 0, backup, "20261227-100100", kept,
+                                                sizeof(kept), error, sizeof(error));
+        g_player_saves_test_refuse_record_name = NULL;
+        g_player_saves_test_refuse_record_file = NULL;
+#ifdef SAVES_TEST_PLAIN_DRIVE
+        s_saves_test_plain_drive = false;
+#endif
+        if (kind == WORKS) {
+            if (result != PLAYER_SAVES_DONE) fprintf(stderr, "swap %d: %s\n", mode, error);
+            assert(result == PLAYER_SAVES_DONE && nk_platform_path_missing(marker));
+            assert(stick_test_has_text(root, own, add ? "added" : "own old"));
+            /* What it replaced: beside the old folder, or in Kept copies. */
+            if (!shared && !add) snprintf(left, sizeof(left), "%s-backup-20261227-100100", s.f.saves);
+            else snprintf(left, sizeof(left), "%s/%s-%s-20261227-100100", s.paths.kept_copies, disc,
+                          add ? "add" : "restore");
+            assert(shared || !add ? stick_test_has_text(left, own, "newer")
+                                  : nk_platform_path_missing(left));
+        } else {
+            assert(result == PLAYER_SAVES_FAILED && stick_test_has_text(root, own, "newer"));
+            nk_platform_set_last_os_error(s_record_file.error);
+            if (kind == MARKER_THERE) {
+#if defined(_WIN32) || defined(_WIN64)
+                nk_platform_set_last_os_error(ERROR_ALREADY_EXISTS);
+#else
+                nk_platform_set_last_os_error(EEXIST);
+#endif
+            }
+            assert(nk_platform_describe_os_error(nk_platform_last_os_error(), reason, sizeof(reason)));
+            player_saves_test_drop_full_stop(reason);
+            snprintf(step, sizeof(step), "moved %s: ", shared ? "to Kept copies" : "aside");
+            if (!strstr(error, reason) || !strstr(error, step))
+                fprintf(stderr, "swap %d: \"%s\" without \"%s%s\"\n", mode, error, step, reason);
+            assert(strstr(error, step) && strstr(error, reason) > strstr(error, step));
+            assert(!strstr(error, "program"));
+            if (kind == MARKER_THERE) {
+                assert(saves_test_has_text(marker, "somebody else's marker\n"));
+                assert(nk_remove_utf8(marker) == 0);
+            }
+            assert(nk_platform_path_missing(marker));
+            assert(saves_test_entries_named(s.f.saves_root, ".nakagawa-save-swap") == 0u);
+        }
+        (void)nk_platform_remove_tree(pick, NULL);
+        (void)nk_platform_remove_tree(s.backups, NULL);
+        if (shared) {
+            stick_fixture_free(&s);
+        } else {
+            snprintf(left, sizeof(left), "%s-backup-20261227-100100", s.f.saves);
+            (void)nk_platform_remove_tree(left, NULL);
+            (void)nk_platform_remove_tree(s.f.saves, NULL);
+            remove(s.app->library.library_path);
+            free(s.app);
+        }
+    }
+    printf("PASS: saves: a restore and an added save need no hard links, and replace no record\n");
+}
+
 /* No free name for a record, no memory for one, and more saves than it can name: no save moves. */
 static void test_saves_removal_stops_without_room_for_its_record(void) {
     for (unsigned mode = 0u; mode < 6u; ++mode) {
@@ -44721,6 +44847,7 @@ static int run_player_state_test(int argc, char **argv) {
         native_test_isolate_user_data_roots();
         test_saves_interrupted_swaps();
         test_saves_set_aside();
+        test_saves_swaps_on_a_drive_without_hard_links();
         return 0;
     }
 #endif
@@ -45105,6 +45232,7 @@ static int run_player_state_test(int argc, char **argv) {
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_set_aside();
+    test_saves_swaps_on_a_drive_without_hard_links();
     test_saves_ready_stick_removal_asks_when_no_backup_can_be_made();
     test_saves_ready_stick_removal_is_all_or_nothing();
     test_waiting_moves();

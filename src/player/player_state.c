@@ -14250,7 +14250,7 @@ static bool player_saves_remove_tree(const char *path) {
 #endif
 
 static bool player_swap_begin(const char *root, bool shared, const char *live, const char *aside,
-                              char *marker, size_t size);
+                              char *marker, size_t size, bool *no_record);
 static void player_swap_finish(const char *marker);
 static bool player_swap_recover_locked(const char *root, char *error, size_t error_size,
                                        const char *disc_id, PlayerSaveUnitSummary *summary);
@@ -15361,15 +15361,18 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
         had = false;
     }
     if (had) {
+        bool no_record = false;
         snprintf(base, sizeof(base), "%s-backup-%s", folder, stamp);
         if (!player_saves_free_path(aside, sizeof(aside), base, "", 1u, 99u) ||
-            !player_swap_begin(parent, false, folder, aside, marker, sizeof(marker))) {
+            !player_swap_begin(parent, false, folder, aside, marker, sizeof(marker), &no_record)) {
             player_saves_os_reason(reason, sizeof(reason));
             player_saves_refused(app, temp, full ? folder : NULL, safety);
+            /* No program is in the way of a record that could not be written (#5969). */
             player_saves_error(error, error_size,
-                               "Your save folder could not be moved aside%s%s. A program may be "
-                               "using a file in it: close it and try again. Nothing was restored.",
-                               reason[0] ? ": " : "", reason);
+                               "Your save folder could not be moved aside%s%s.%s Nothing was "
+                               "restored.", reason[0] ? ": " : "", reason,
+                               no_record ? "" : " A program may be using a file in it: close it "
+                                                "and try again.");
             return PLAYER_SAVES_FAILED;
         }
     }
@@ -16333,22 +16336,24 @@ static bool player_swap_delete(const char *path) {
    when no save may move: the record couldn't be made or written, was refused its name, or the drive
    didn't confirm it. Only a drive with no room for a record is no trouble (#5807). A file under its
    first name that can't go is: the next start would read it, also when its saves are half deleted by
-   then. */
+   then. On false the system's last error is the failed step's own, or 0 when it gave none. */
 static bool player_swap_write(const char *root, const char *text, const char *marker, NkMoveWait *wait,
                               PlayerRecordTrouble *trouble) {
     NkMoveWait once = {0u, false};
     char temp[NK_MAX_PATH * 2];
-    int why;
+    int why, cause = 0;
     if (!player_saves_free_path(temp, sizeof(temp), marker, PLAYER_SWAP_NEW, 1u, PLAYER_SWAP_PARTS)) {
         if (trouble) *trouble = PLAYER_RECORD_UNCONFIRMED;
+        nk_platform_set_last_os_error(cause);
         return false;
     }
     bool ok = player_swap_fill(temp, text, &why);
     if (!ok) {
+        cause = why;
         fprintf(stderr, "[PLAYER] Save recovery: could not write %s (error %d)\n", temp, why);
         if (trouble && !nk_platform_os_error_is_disk_full(why)) *trouble = PLAYER_RECORD_UNCONFIRMED;
     } else if (player_swap_name(temp, marker, wait ? wait : &once) != 0) {
-        why = nk_platform_last_os_error();
+        cause = why = nk_platform_last_os_error();
         ok = player_saves_moved_anyway(temp, marker);
         if (!ok) {
             fprintf(stderr, "[PLAYER] Save recovery: could not name %s (error %d)\n", marker, why);
@@ -16360,22 +16365,26 @@ static bool player_swap_write(const char *root, const char *text, const char *ma
         why = nk_platform_last_os_error();
         fprintf(stderr, "[PLAYER] Save recovery: could not clear %s (error %d)\n", temp, why);
         if (trouble) *trouble = player_record_trouble(why);
+        if (ok) cause = why;
     }
-    if (!ok) return false;
-    if (!gone && trouble) {
-        player_swap_finish(marker);
-        return false;
+    if (ok && (gone || !trouble)) {
+        if (player_saves_sync_dir(root)) return true;
+        cause = nk_platform_last_os_error();
+        if (trouble) *trouble = PLAYER_RECORD_UNCONFIRMED;
     }
-    if (player_saves_sync_dir(root)) return true;
-    if (trouble) *trouble = PLAYER_RECORD_UNCONFIRMED;
-    player_swap_finish(marker);
+    if (ok) player_swap_finish(marker);
+    nk_platform_set_last_os_error(cause);
     return false;
 }
 
+/* On false nothing has moved, and the system's last error says why. `no_record`, when given, says
+   that it is the record that could not be written, and not the save that could not move (#5969). */
 static bool player_swap_begin(const char *root, bool shared, const char *live, const char *aside,
-                              char *marker, size_t size) {
+                              char *marker, size_t size, bool *no_record) {
     char relative[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2];
     size_t offset = strlen(root) + 1u;
+    if (no_record) *no_record = false;
+    nk_platform_set_last_os_error(0);
     if (!player_stick_join(root, PLAYER_SWAP_MARKER, marker, size) ||
         !player_path_within(aside, root) || strlen(aside) <= offset ||
         strlen(aside + offset) >= sizeof(relative)) return false;
@@ -16385,10 +16394,15 @@ static bool player_swap_begin(const char *root, bool shared, const char *live, c
     }
     if (!player_swap_live(relative, shared, target, sizeof(target)) ||
         !player_path_within(live, root) || strlen(live) <= offset ||
-        strcmp(live + offset, target) != 0 ||
-        !player_swap_write(root, relative, marker, NULL, NULL)) return false;
+        strcmp(live + offset, target) != 0) return false;
+    if (!player_swap_write(root, relative, marker, NULL, NULL)) {
+        if (no_record) *no_record = true;
+        return false;
+    }
     if (player_saves_rename(live, aside) != 0) {
+        const int why = nk_platform_last_os_error();
         player_swap_finish(marker);
+        nk_platform_set_last_os_error(why);
         return false;
     }
     return true;
@@ -19323,7 +19337,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             break;
         }
         if (unit->replace) {
-            if (!player_swap_begin(stick.paths.saves, true, to, aside, marker, sizeof(marker))) {
+            if (!player_swap_begin(stick.paths.saves, true, to, aside, marker, sizeof(marker), NULL)) {
                 player_saves_os_reason(reason, sizeof(reason));
                 player_saves_error(error, error_size,
                                    "The save %s could not be moved to Kept copies%s%s, so the "
@@ -19552,7 +19566,7 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
             !player_stick_join(kept_dir, stick_relative, aside, sizeof(aside)) ||
             !player_path_parent_folder(aside, parent, sizeof(parent)) ||
             !player_saves_aside_mkdir(parent) ||
-            !player_swap_begin(stick.paths.saves, true, target, aside, marker, sizeof(marker))) {
+            !player_swap_begin(stick.paths.saves, true, target, aside, marker, sizeof(marker), NULL)) {
             player_saves_os_reason(reason, sizeof(reason));
             if (kept_fresh != 0u && aside[0] && player_path_parent_folder(aside, parent, sizeof(parent)))
                 player_saves_remove_fresh(parent, kept_fresh);
@@ -19758,7 +19772,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     if (exists) {
         snprintf(base, sizeof(base), "%s%c.%s-replaced-%s", savedata, sep, name, stamp);
         if (!player_saves_free_path(old, sizeof(old), base, "", 1u, 99u) ||
-            !player_swap_begin(root, false, target, old, marker, sizeof(marker))) {
+            !player_swap_begin(root, false, target, old, marker, sizeof(marker), NULL)) {
             player_saves_os_reason(reason, sizeof(reason));
             player_saves_refused(app, temp, exists ? target : NULL, safety);
             player_saves_error(error, error_size,
@@ -20175,7 +20189,7 @@ static bool player_saves_move_aside(const char *saves, bool shared, const char *
         if (!cut || strlen(up) <= strlen(saves)) break;
         ready = player_saves_sync_dir(up);
     }
-    if (!ready || !player_swap_begin(saves, shared, live, aside, marker, sizeof(marker))) {
+    if (!ready || !player_swap_begin(saves, shared, live, aside, marker, sizeof(marker), NULL)) {
         player_saves_os_reason(reason, sizeof(reason));
         player_saves_drop_empty(saves, made);
         player_saves_error(error, error_size, "\"%s\" could not be moved%s%s. Nothing was "

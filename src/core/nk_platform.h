@@ -1294,6 +1294,8 @@ size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx
 /* The OS error code of the last failed nk_platform or nk_*_utf8 file call on this thread:
    GetLastError() on Win32, errno on POSIX. Read it straight after the failing call. */
 int nk_platform_last_os_error(void);
+/* Makes `os_error` the last one again, for a caller that reads it after a clean-up of its own. */
+void nk_platform_set_last_os_error(int os_error);
 /* The same for a C stream call (fopen, fwrite, fflush, fclose), which Win32 reports apart from
    GetLastError(); 0 when the call named none. Clear it just before the call: a call that works
    leaves an older error in place. */

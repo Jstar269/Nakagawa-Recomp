@@ -111,6 +111,12 @@ int nk_rename_utf8(const char *from, const char *to) {
     return rename(from, to);
 }
 
+/* A check found something at the new name: the answer 1, with the error the system gives for it. */
+static int move_name_taken(void) {
+    errno = EEXIST;
+    return 1;
+}
+
 /* rename() lets a folder take the place of an empty folder only, never of a file or of a folder
  * with something in it, so for a folder it keeps the promise of nk_rename_noreplace_utf8 even
  * when an entry appears between the check and the move. */
@@ -119,7 +125,7 @@ static int rename_folder_noreplace(const char *from, const char *to) {
     if (nk_platform_inspect_entry(from, &size) != NK_ENTRY_DIRECTORY) return -1;
     NkEntryKind there = nk_platform_inspect_entry(to, &size);
     if (there == NK_ENTRY_UNKNOWN) return -1;
-    if (there != NK_ENTRY_MISSING) return 1;
+    if (there != NK_ENTRY_MISSING) return move_name_taken();
     if (rename(from, to) == 0) return 0;
     if (errno == EEXIST || errno == ENOTEMPTY) return 1;
     /* A file is there now, or a part of the path is a file and nothing can be there. */
@@ -167,7 +173,7 @@ int nk_rename_noreplace_locked_utf8(const char *from, const char *to) {
     if (!no_links || nk_platform_inspect_entry(from, &size) != NK_ENTRY_FILE)
         return rename_folder_noreplace(from, to);
     NkEntryKind there = nk_platform_inspect_entry(to, &size);
-    if (there != NK_ENTRY_MISSING) return there == NK_ENTRY_UNKNOWN ? -1 : 1;
+    if (there != NK_ENTRY_MISSING) return there == NK_ENTRY_UNKNOWN ? -1 : move_name_taken();
     return rename(from, to) == 0 ? 0 : -1;
 }
 
@@ -3164,6 +3170,10 @@ void nk_platform_local_pipe_close(NkLocalPipe *pipe) {
 
 int nk_platform_last_os_error(void) {
     return errno;
+}
+
+void nk_platform_set_last_os_error(int os_error) {
+    errno = os_error;
 }
 
 void nk_platform_clear_stream_error(void) {
