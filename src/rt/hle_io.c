@@ -1357,8 +1357,6 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
     return rc;
 }
 
-static void io_chdir_resolve(char *path);
-
 /* Insert the FAT entries ahead of even names that sort before ".". Resolve the
  * parent by shortening the guest name, never by walking ".." on the host. */
 static uint32_t ms0_dot_entries(const char *path, SrVfsDirList *list) {
@@ -1366,7 +1364,8 @@ static uint32_t ms0_dot_entries(const char *path, SrVfsDirList *list) {
     size_t n = strlen(path);
     if (n >= sizeof(folder)) return 0x80010024u;
     memcpy(folder, path, n + 1u);
-    io_chdir_resolve(folder);
+    /* io_guest_path resolved the dots already and can only leave one slash at the end. */
+    if (n && folder[n - 1u] == '/') folder[n - 1u] = '\0';
     const char *tail;
     if (sr_ms0_classify(folder, &tail) != SR_MS0_OWNED) return 0;
     if (*tail == '/') tail++;
