@@ -2334,13 +2334,6 @@ _AWAY = 1 << 29
 _CALL_SAVED_MARKS = _AWAY | sum(1 << reg for reg in _CALL_SAVED_GPRS)
 
 
-def _leaves_for_another_stack(w):
-    """True when ``w`` sets $sp from a word of memory or from the sum of two registers, as a switch
-    to another stack does. A load through $fp or $sp reads the frame's own slot, as the free of an
-    alloca does: the piece of the frame that runs next is as right as it was without a chain."""
-    return _sets_sp(w) and not _moves_into_sp(w) and (w >> 26 != 0x23 or rs(w) not in (29, 30))
-
-
 @dataclass(frozen=True)
 class _Way:
     """A way on from a word that the code itself names (_static_ways), and what it does to marks:
@@ -2356,7 +2349,7 @@ class _Way:
         if (w := self.word) is not None:
             op, held = w >> 26, marks >> _copy_source(w) & 1
             marks &= ~sum(1 << reg for reg in _walk_writes(w) if reg != 29) & ~1
-            if held and _moves_into_sp(w) or _leaves_for_another_stack(w):
+            if held and _moves_into_sp(w):
                 marks |= _AWAY
             elif held or op == 0x23 and rt(w) != 29:
                 marks |= 1 << (rd(w) if op == 0 else rt(w))
@@ -2419,18 +2412,15 @@ def handed_sp_state(elf, ranges, entries):
 
     ``entries`` are the addresses where a body ends (function_flow's boundaries). The marks follow the
     ways the code names (_static_ways). Backwards from each move into $sp they give the registers
-    that decide one (``wanted``); forwards, from the loads of such a register and from the words that
-    may leave the frame, what may arrive where. A register jump names no way, so nothing is found
-    behind one (docs/ARCHITECTURE.md). A branch into an entry counts: a body that is not split there
-    holds that code itself, but the interpreter hands over to the entry's body.
+    that decide one (``wanted``); forwards, from the loads of such a register, what may arrive where.
+    A chain leaves its frame by such a move. One that leaves by a `lw sp` is not followed: the free
+    of an alloca looks the same, and the pieces after it are right without this. A register jump
+    names no way, so nothing is found behind one (docs/ARCHITECTURE.md). A branch into an entry
+    counts: a body that is not split there holds that code itself, but the interpreter hands over to
+    the entry's body.
     """
-    moves, leaves = [], []
-    for addr, w in _iter_code_words(elf, ranges):
-        if _moves_into_sp(w):
-            moves.append(addr)
-        elif _leaves_for_another_stack(w):
-            leaves.append(addr)
-    if not moves and not leaves:
+    moves = [addr for addr, w in _iter_code_words(elf, ranges) if _moves_into_sp(w)]
+    if not moves:
         return {}
     spans, found = span_index(ranges), {}
     transfers = {target: list(sources) for target, sources in direct_j_edges(elf, ranges).items()}
@@ -2469,9 +2459,9 @@ def handed_sp_state(elf, ranges, entries):
             pending.extend(leading_to(addr))
             seen.update(leading_to(addr))
 
-    def arriving(sources):
-        # The marks before each word that a chain may run after one of the sources.
-        marks, pending = {}, list(sources)
+    def arriving(loads):
+        # The marks before each word that a chain may run after one of the loads.
+        marks, pending = {}, list(loads)
         while pending:
             addr = pending.pop()
             for way in ways(addr):
@@ -2497,20 +2487,18 @@ def handed_sp_state(elf, ranges, entries):
         return {entry: frozenset(reg for reg in range(32) if mask >> reg & 1)
                 for entry, mask in masks.items() if mask}
 
-    sources = [addr for addr in {*seen, *running(leaves)} if any(
-        way.after(0) & (wanted.get(way.target, 0) | _AWAY) for way in ways(addr))]
-    if not (handed := needed(arriving(sources))):
+    loads = [addr for addr in seen
+             if any(way.after(0) & wanted.get(way.target, 0) for way in ways(addr))]
+    if not (handed := needed(arriving(loads))):
         return {}
-    # Some of the sources may be data that reads as code. Only what the entries lead to runs.
+    # Some of the loads may be data that reads as code. Only what the entries lead to runs.
     runs, pending = set(), [entry for entry in entries if entry in spans]
     while pending:
         addr = pending.pop()
         if addr not in runs:
             runs.add(addr)
             pending += [way.target for way in ways(addr) if way.target is not None and way.target in spans]
-    if not runs.issuperset(sources):
-        handed = needed(arriving(runs.intersection(sources)))
-    return handed
+    return handed if runs.issuperset(loads) else needed(arriving(runs.intersection(loads)))
 
 
 @dataclass(frozen=True)
