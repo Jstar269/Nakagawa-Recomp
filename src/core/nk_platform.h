@@ -1443,6 +1443,10 @@ static inline const char *nk_device_form_name(int form) {
 }
 
 NkDeviceForm nk_platform_device_form(void);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* Test builds only: nk_platform_device_form answers this NkDeviceForm; -1 ends it. */
+void nk_platform_test_set_device_form(int form);
+#endif
 
 /* Linux Steam integration: discover the common per-user Steam root and conservatively check
    `$HOME/.steam/steam.pid`. The supplied account check distinguishes usable roots from ones

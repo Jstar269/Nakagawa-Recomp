@@ -4782,7 +4782,14 @@ static const char *device_sys_line(const char *path, char *out, size_t size) {
     return out;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+static int s_test_device_form = -1;
+#endif
+
 NkDeviceForm nk_platform_device_form(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+    if (s_test_device_form >= 0) return (NkDeviceForm)s_test_device_form;
+#endif
     static int form = -1;
     if (form < 0) {
         char vendor[64], product[64];
@@ -4803,6 +4810,10 @@ static int s_test_host_kind = -1;
 
 void nk_platform_test_set_host_kind(NkHostKind host) {
     s_test_host_kind = (int)host;
+}
+
+void nk_platform_test_set_device_form(int form) {
+    s_test_device_form = form;
 }
 #endif
 
