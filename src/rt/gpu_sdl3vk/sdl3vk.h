@@ -329,6 +329,8 @@ Sdl3VkPresentPlan sdl3vk_present_plan_inset(int mode, int srcw, int srch, int dw
 /* The game window's cutout insets in a dw x dh image of it, as the last input poll read them
  * from Android; all zero on other hosts and before the first poll. */
 Sdl3VkInsets sdl3vk_present_inset(int dw, int dh);
+/* The live and frozen game picture, above the pad in Android portrait (#5862). */
+Sdl3VkPresentPlan sdl3vk_window_plan(int srcw, int srch, int dw, int dh);
 
 /* Whether the game window is made fullscreen (#4001), for the SR_FULLSCREEN value (Settings >
  * Fullscreen) and whether the host is Android. On a desktop the setting chooses: set and not 0

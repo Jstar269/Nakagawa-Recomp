@@ -76,9 +76,11 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    touched. If the library has two entries for the same disc ID, they share the package and the page offers
    no replacement ([below](#import-a-pc-package-for-a-disc-in-the-library)).
 
-6. **Play and pause.** In the game, use the on-screen pad: L and R above, D-pad and stick on the left,
-   face buttons on the right, and Select and Start below. The stick starts where your thumb lands, on it or
-   beside it, and comes along if the thumb slides past its edge.
+6. **Play and pause.** Hold your phone upright to put the picture above the controls.
+   The game follows your screen rotation setting.
+   On the touch pad, L and R are above, the D-pad and stick on the left, the face buttons on the right, and
+   Select and Start below. The stick starts where your thumb lands, on it or beside it, and comes along if the
+   thumb slides past its edge.
    The touch pad hides when you connect a game controller, press one of its buttons or move its stick. Touch
    the screen to bring it back: the first touch only shows it, the next one presses. If the controller you are
    playing with disconnects, the game pauses; if you are playing by touch, it goes on.
@@ -156,15 +158,17 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
   an edge shows them for a moment, over the game), and the window covers the whole display, the
   bars' places and a display cutout included (SDL asks Android for every edge of the cutout as
-  it applies the fullscreen style). The picture is fitted to that
-  window by Settings > Scaling, as in a desktop's fullscreen: on a 1920x1080 screen, Sharp and
+  it applies the fullscreen style). In portrait (#5862), the picture starts below any top cutout.
+  The pad sits at the bottom of the safe area, below the picture. The pause menu uses the whole
+  window and keeps the frozen picture at the top. In landscape, Settings > Scaling fits the
+  picture as on a desktop. On a 1920x1080 screen, Sharp and
   Bilinear draw 1905x1080, leaving 7 pixels at each side because the PSP's 480x272 picture is
   slightly narrower than 16:9, and Integer draws 1440x816. A cutout's strip stays clear of it
   (#4038): `NakagawaHost.Surface` keeps the cutout's safe insets, and the presenter fits the
   picture to the area beside them and centres it on the screen, moved only as far as it must be,
   so an 80-pixel cutout at the left of that screen gives Sharp 1840x1042 at x = 80. A display
-  with no cutout draws as before; the gesture areas, which stay set while the bars are hidden,
-  are not counted.
+  with no cutout draws as before. The gesture strips, which stay set while the bars are hidden,
+  limit the touch pad only, not the picture.
 - **The launcher** uses the same immersive mode in Compact landscape. Swipe from an edge to show
   the bars. The launcher keeps the camera cutout clear and shows its own clock and battery.
   Portrait keeps the system bars. Roomy landscape follows the launcher's Fullscreen setting.
@@ -1151,14 +1155,14 @@ needs route B.
 
 - **Launcher start.** It opens, draws the library screen and responds to touch or a gamepad.
 - **A showcase demo** (route B). The library lists both demos, and **Play** starts one; it
-  animates, with sound, and returning leaves no "Game couldn't start" message. Note whether it
-  turns to landscape: in the portrait emulator it stayed portrait, letterboxed. If the library is empty, the log says why
+  animates, with sound, and returning leaves no "Game couldn't start" message. If the library is empty, the log says why
   (`Showcase <disc> (<id>) skipped: ...`).
-- **Rotate** the device while the demo runs. A handheld with its own buttons and a home screen fixed
+- **Rotate, fold and unfold** during play and with the pause menu open (#5862). Try a phone with a
+  camera cutout too. Check that the picture keeps its shape and clears the cutout. In portrait,
+  check that the pad stays below it. Tap Cross, Pause and Resume after each change.
+  A handheld with its own buttons and a home screen fixed
   to landscape keeps one rotation, its home screen's (`HANDHELD_LANDSCAPE` in the log: 0 or 8, or
-  -1 on every other device, which turns as before; #5470).
-- **Fold and unfold** while the demo runs. The screen size changes, so the presenter has to
-  recreate its swapchain.
+  -1 on other devices, which follow the user's setting, #5470).
 - **Background and return.** Press Home while the demo runs, wait ten seconds, and switch back;
   then do it once more. Before the presenter replaced a lost surface, the demo in the emulator
   kept running unseen and did not draw again after returning. With that change (the Lifecycle

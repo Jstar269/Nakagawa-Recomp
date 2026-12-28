@@ -4241,8 +4241,7 @@ static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, int w,
         if (!tex || !SDL_UpdateTexture(tex, NULL, s_px, PSP_W * 4)) {
             ok = 0;
         } else {
-            Sdl3VkPresentPlan plan = sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,
-                                                               sdl3vk_present_inset(w, h), INT32_MAX);
+            Sdl3VkPresentPlan plan = sdl3vk_window_plan(PSP_W, PSP_H, w, h);
             if (plan.w > 0 && plan.h > 0) {
                 const int same = cw == w && ch == h;
                 const float sx = same ? 1.0f : (float)cw / (float)w;
@@ -4913,6 +4912,7 @@ static void gui_pause_input(const void *event, void *user) {
         }
         break;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
     case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
         s_pause_dirty = 1;
         s_pause_base_dirty = 1;
@@ -7566,9 +7566,11 @@ static void selftest_pause_loop_presents_only_changes(void) {
         assert(pause_test_run(500) == 1u && s_pt.base_uploads == 2u);
         pause_test_event(10, SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED);
         assert(pause_test_run(500) == 1u && s_pt.base_uploads == 3u);
+        pause_test_event(10, SDL_EVENT_WINDOW_SAFE_AREA_CHANGED);
+        assert(pause_test_run(500) == 1u && s_pt.base_uploads == 4u);
         for (size_t i = 0; i < sizeof(exposing) / sizeof(exposing[0]); i++) {
             pause_test_event(10, exposing[i]);
-            assert(pause_test_run(500) == 1u && s_pt.base_uploads == 3u);
+            assert(pause_test_run(500) == 1u && s_pt.base_uploads == 4u);
         }
         gui_pause_leave();
 
@@ -9928,14 +9930,11 @@ Sdl3VkInsets sdl3vk_present_inset(int dw, int dh) {
     (void)dh;
     return s_stub_inset;
 }
-int sdl3vk_present_scaling(void) { return SDL3VK_SCALING_BILINEAR; }
 /* The picture beside the strips; the real fit is sdl3vk.c's, tested there. */
-Sdl3VkPresentPlan sdl3vk_present_plan_inset(int mode, int srcw, int srch, int dw, int dh,
-                                            Sdl3VkInsets inset, int max_dim) {
-    (void)mode;
+Sdl3VkPresentPlan sdl3vk_window_plan(int srcw, int srch, int dw, int dh) {
     (void)srcw;
     (void)srch;
-    (void)max_dim;
+    const Sdl3VkInsets inset = s_stub_inset;
     return (Sdl3VkPresentPlan){ .x = inset.left, .y = inset.top, .w = dw - inset.left - inset.right,
                                 .h = dh - inset.top - inset.bottom, .prescale = 1 };
 }

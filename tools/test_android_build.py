@@ -1909,11 +1909,8 @@ class AndroidAppContractTests(unittest.TestCase):
             return "portrait"
         return "full-user" if resizable else "by-window-shape"
 
-    def test_the_title_keeps_landscape_when_sdl_requests_a_rotation(self) -> None:
-        """The runtime's game window is resizable, and SDL then asks the activity for a rotation
-        of its own, which replaces the manifest's: with no list of orientations it asks for every
-        one, so a phone turned upright rotated the title to portrait. TitleActivity names the
-        orientations in that request."""
+    def test_the_title_allows_portrait_when_sdl_requests_a_rotation(self) -> None:
+        """#5862: SDL replaces the manifest request when it creates the resizable game window."""
         source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
                   / "TitleActivity.java").read_text(encoding="utf-8")
         override = re.search(r"@Override\s+public void setOrientationBis\(int w, int h, boolean resizable, "
@@ -1922,22 +1919,22 @@ class AndroidAppContractTests(unittest.TestCase):
         assert override is not None
         self.assertEqual(re.sub(r"\s+", " ", override.group(1)).strip(),
                          "if (NakagawaHost.holdHandheldLandscape(this)) return; "
-                         "super.setOrientationBis(w, h, resizable, LANDSCAPE_ORIENTATIONS);")
-        orientations = re.search(r'static final String LANDSCAPE_ORIENTATIONS = "([^"]*)";', source)
+                         "super.setOrientationBis(w, h, resizable, TITLE_ORIENTATIONS);")
+        orientations = re.search(r'static final String TITLE_ORIENTATIONS = "([^"]*)";', source)
         self.assertIsNotNone(orientations)
         assert orientations is not None
-        # What SDL does with that value, against what it does with none (the failure).
-        self.assertEqual(self._sdl_orientation_request(orientations.group(1), True), "landscape")
-        self.assertIn("LandscapeLeft", orientations.group(1))
-        self.assertIn("LandscapeRight", orientations.group(1))
+        hint = orientations.group(1)
+        self.assertEqual(self._sdl_orientation_request(hint, True), "landscape-and-portrait")
+        self.assertEqual(set(hint.split()), {"LandscapeLeft", "LandscapeRight", "Portrait", "PortraitUpsideDown"})
         self.assertEqual(self._sdl_orientation_request("", True), "full-user")
 
-    def test_the_manifest_asks_the_title_for_sensor_landscape_and_handles_its_own_rotation(self) -> None:
+    def test_the_title_follows_user_rotation_and_handles_size_changes(self) -> None:
         manifest = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
         title = re.search(r'<activity\s+android:name="\.TitleActivity"(.*?)/>', manifest, re.S)
         self.assertIsNotNone(title)
         assert title is not None
-        self.assertIn('android:screenOrientation="sensorLandscape"', title.group(1))
+        self.assertIn('android:screenOrientation="fullUser"', title.group(1))
+        self.assertIn("smallestScreenSize", title.group(1))
         # SDL, not an activity restart, sees the rotation, so the surface is the same one.
         self.assertRegex(title.group(1), r'android:configChanges="[^"]*orientation[^"]*screenSize')
 
@@ -2675,9 +2672,11 @@ class Host {
         pause = gui[gui.index("static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, "
                               "int w, int h) {"):]
         pause = pause[:pause.index("\n}\n")]
-        self.assertIn("sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,\n"
-                      "                                                               "
-                      "sdl3vk_present_inset(w, h), INT32_MAX)", pause)
+        self.assertIn("sdl3vk_window_plan(PSP_W, PSP_H, w, h)", pause)
+        self.assertIn("return window_picture(s_scaling, srcw, srch, dw, dh);", sdl3vk)
+        plan = sdl3vk.split("static Sdl3VkPresentPlan window_picture(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("sdl3vk_present_inset(dw, dh)", plan)
+        self.assertIn("sdl3vk_present_plan_inset(mode, srcw, srch, dw, dh, in,", plan)
         # A turned phone keeps its size, so the pause loop asks after each poll whether the cutout
         # moved (#5939). gui-present-selftest checks the answer and the picture, not this call.
         frame = gui[gui.index("SrPauseFrame gui_pause_frame(void) {"):]
@@ -4232,7 +4231,7 @@ class AndroidDeviceMetadataTests(unittest.TestCase):
 
     def test_the_app_is_declared_a_game(self) -> None:
         """appCategory="game" is the flag the system reads (isGame is the older one): it groups the
-        app with games, and it keeps TitleActivity's landscape on a large screen, where Android 16
+        app with games and preserves its orientation request on large screens, where Android 16
         and later ignore the orientation of an app that targets API 36 or later."""
         application = self._application()
         self.assertEqual(application.get(f"{ANDROID_NS}appCategory"), "game")

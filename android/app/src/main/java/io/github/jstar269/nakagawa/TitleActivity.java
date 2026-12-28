@@ -302,23 +302,13 @@ public class TitleActivity extends SDLActivity {
         System.exit(status);
     }
 
-    /**
-     * The orientations SDL may turn a title's window to: both landscapes, never portrait. SDL
-     * asks the activity for a rotation each time it creates a resizable window (the runtime's
-     * game window is one), and with no list of orientations it asks for every rotation, which
-     * would override the manifest's sensorLandscape and let a phone turned upright show the
-     * title's 480x272 picture sideways.
-     */
-    static final String LANDSCAPE_ORIENTATIONS = "LandscapeLeft LandscapeRight";
+    /** SDL asks for fullUser on a resizable window that allows both orientations (#5862). */
+    static final String TITLE_ORIENTATIONS = "LandscapeLeft LandscapeRight Portrait PortraitUpsideDown";
 
-    /**
-     * SDL's request for the window's rotation, always with {@link #LANDSCAPE_ORIENTATIONS}, unless
-     * the device is a handheld held one way up.
-     */
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
         if (NakagawaHost.holdHandheldLandscape(this)) return;
-        super.setOrientationBis(w, h, resizable, LANDSCAPE_ORIENTATIONS);
+        super.setOrientationBis(w, h, resizable, TITLE_ORIENTATIONS);
     }
 
     private boolean mResumed, mPlaying, mFocusHeld;

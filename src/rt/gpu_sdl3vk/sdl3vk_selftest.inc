@@ -4620,6 +4620,57 @@ static int touch_controls_run(void) {
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 13, circle_x, circle_y);
     (void)mbtn_test_sample(&lx, &ly);
 
+    /* #5862, host layout only. The 480x272 display and scaling examples are in
+     * docs/ANDROID_DEVELOPMENT.md. Turn a phone, then open its foldable screen. */
+    {
+        const int host = s_host_android, scaling = s_scaling;
+        const Sdl3VkInsets cutout = s_cutout;
+        s_cutout = (Sdl3VkInsets){ 0, 80, 0, 0 };
+        s_scaling = SDL3VK_SCALING_INTEGER;
+        s_host_android = 0;
+        Sdl3VkPresentPlan p = sdl3vk_window_plan(480, 272, 1080, 2400);
+        TOUCH_CHECK(p.y == 928, "a tall desktop window lost its centred picture");
+        s_host_android = 1;
+        p = sdl3vk_window_plan(480, 272, 1080, 2400);
+        TOUCH_CHECK(p.x == 60 && p.y == 80 && p.w == 960 && p.h == 544 && p.nearest,
+                    "Integer missed the top of the phone");
+        s_scaling = SDL3VK_SCALING_SHARP;
+        for (int fold = 0; fold < 2; fold++) {
+            const int w = fold ? 1800 : 1080, h = fold ? 1900 : 2400;
+            if (fold) s_cutout = (Sdl3VkInsets){ 0 };
+            s_touch_test_window.w = (float)w;
+            s_touch_test_window.h = (float)h;
+            s_touch_test_window.area = (NkTouchArea){ 20, 80, w - 40, h - 140 };
+            p = sdl3vk_window_plan(480, 272, w, h);
+            TOUCH_CHECK(p.x == 0 && p.y == (fold ? 0 : 80) && p.w == w && p.h == (fold ? 1020 : 612),
+                        "wrong portrait picture at %dx%d", w, h);
+            NkTouchPadView view = {0};
+            NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+            TOUCH_CHECK(sdl3vk_touch_pad_view(w, h, &view) && view.area.y >= p.y + p.h &&
+                        view.area.y + view.area.h == h - 60 && view.area.w == w - 40 &&
+                        view.area.w >= 1.25f * view.area.h, "pad overlaps at %dx%d", w, h);
+            nk_touch_zones(&view.area, z);
+            const NkTouchZone *pause = &z[NK_TOUCH_ZONE_PAUSE], *c = &z[NK_TOUCH_ZONE_CROSS];
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 20, 0.1f, 0.1f);
+            TOUCH_CHECK(mbtn_test_sample(&lx, &ly) == 0, "a finger on the picture pressed a button");
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 20, 0.1f, 0.1f);
+            TOUCH_CHECK(touch_test_menu_tap(screen, pause->cx / w, pause->cy / h) ==
+                        SDL3VK_PAUSE_REQUEST_USER, "drawn Pause missed at %dx%d", w, h);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 20, c->cx / w, c->cy / h);
+            TOUCH_CHECK(mbtn_test_sample(&lx, &ly) == cross, "drawn Cross missed at %dx%d", w, h);
+            touch_test_app_event(SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
+            TOUCH_CHECK(mbtn_test_sample(&lx, &ly) == 0, "Cross stayed down after a resize");
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 20, 0, 0);
+            (void)mbtn_test_sample(&lx, &ly);
+        }
+        s_cutout = (Sdl3VkInsets){ 80, 0, 0, 0 };
+        p = sdl3vk_window_plan(480, 272, 1920, 1080);
+        TOUCH_CHECK(p.x == 80 && p.y == 19 && p.w == 1840 && p.h == 1042, "landscape did not return");
+        s_host_android = host;
+        s_scaling = scaling;
+        s_cutout = cutout;
+    }
+
     /* The pad the in-game UI draws (#4211), in a 2400 x 1080 window with a cutout strip on its
      * left and the system's gesture strip along its bottom: the view's area is the window's
      * safe area in the image's pixels, at the window's size and at half of it, and a finger the

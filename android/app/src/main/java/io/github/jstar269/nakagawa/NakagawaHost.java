@@ -213,7 +213,7 @@ final class NakagawaHost {
 
     /**
      * Asks for the handheld's own landscape and returns true, or returns false where the activity
-     * keeps the orientation it asks for today. Decided once in each process, so a controller
+     * follows the user's rotation setting, including portrait. Decided once per process so a controller
      * connected or removed later never turns the screen. Each activity calls it before SDL starts
      * and again in place of SDL's own request, which would let the sensor turn the window.
      */

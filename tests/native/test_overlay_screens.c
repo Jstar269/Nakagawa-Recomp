@@ -1331,6 +1331,7 @@ static int caption_lines(const NkUiDrawList *list, int top, int bottom, char *jo
    "and N more", and the game's name and RESUME stay whole with RESUME focused. */
 static void test_ace_caption_every_part(void) {
     static const struct { int w; int h; float scale; } sizes[] = {
+        {1080, 2400, 3.0f}, {1800, 1900, 2.0f},
         {960, 600, 1.0f}, {1280, 800, 1.0f}, {1920, 1200, 1.5f}, {960, 544, 1.0f}, {960, 540, 1.0f},
         {1280, 720, 1.0f}, {1280, 720, 1.25f}, {1920, 1080, 1.0f}, {1920, 1080, 1.5f}
     };

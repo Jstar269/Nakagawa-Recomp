@@ -2674,11 +2674,17 @@ Sdl3VkInsets sdl3vk_present_inset(int dw, int dh) {
     return in;
 }
 
-/* Where the window's picture goes in a dw x dh swapchain image: the present scaling's fit, clear
- * of a display cutout (#4038). */
-static Sdl3VkPresentPlan sdl3vk_window_plan(int srcw, int srch, int dw, int dh) {
-    return sdl3vk_present_plan_inset(s_scaling, srcw, srch, dw, dh, sdl3vk_present_inset(dw, dh),
-                                     (int)s_max_image_dim);
+/* Keep the picture at the top even while the pause menu or a controller hides the pad. */
+static Sdl3VkPresentPlan window_picture(int mode, int srcw, int srch, int dw, int dh) {
+    const Sdl3VkInsets in = sdl3vk_present_inset(dw, dh);
+    Sdl3VkPresentPlan p = sdl3vk_present_plan_inset(mode, srcw, srch, dw, dh, in, (int)s_max_image_dim);
+    if (s_host_android && dh > dw && p.h > 0)
+        p.y = in.top <= dh - p.h ? in.top : 0;
+    return p;
+}
+
+Sdl3VkPresentPlan sdl3vk_window_plan(int srcw, int srch, int dw, int dh) {
+    return window_picture(s_scaling, srcw, srch, dw, dh);
 }
 
 /* The game window, created centred on the launcher's display so it never appears on
@@ -4087,7 +4093,7 @@ static void touch_apply_setting(void) {
  * system's gesture strips), so no zone lies where the system takes the touches. The display's
  * scale says how large the area is on the glass (nk_touch_per_mm, #5859). With no window, the PSP
  * screen's shape at unit height, no strips and no known size. */
-static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
+static void touch_safe_area(float *win_w, float *win_h, NkTouchArea *area) {
     int pw = 0, ph = 0, w = 0, h = 0;
     SDL_Rect safe;
     if (s_touch_test_window.w > 0.0f) {
@@ -4118,15 +4124,32 @@ static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
     }
 }
 
-/* A finger's position in the pad's area, and the area's shape, for the touch controls. SDL
- * divides an Android position, which has a fraction, by the window's size less one and does not
- * clamp it, so a finger inside the last pixel comes a little past 1 (#5951): it is on the edge. */
-static void touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, NkTouchShape *shape) {
+/* The pad's area: the safe area, and on a device held upright only what is below the picture. */
+static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
+    touch_safe_area(win_w, win_h, area);
+    if (!s_host_android || *win_h <= *win_w) return;
+    /* Reserve the full PSP fit. Integer and wider sources can leave more room. */
+    const int w = (int)*win_w, h = (int)*win_h;
+    const Sdl3VkPresentPlan p = window_picture(SDL3VK_SCALING_BILINEAR, PSP_W, PSP_H, w, h);
+    const float bottom = area->y + area->h;
+    if (area->y < p.y + p.h) area->y = (float)(p.y + p.h);
+    /* Zones are sized in pad heights. Keep the stick clear of Select on tall phones. */
+    if (bottom - area->y > 0.75f * area->w) area->y = bottom - 0.75f * area->w;
+    area->h = bottom - area->y;
+}
+
+/* A finger's position in the pad's area, and the area's shape, for the touch controls; false when
+ * the picture leaves the pad no room. SDL divides an Android position, which has a fraction, by
+ * the window's size less one and does not clamp it, so a finger inside the last pixel comes a
+ * little past 1 (#5951): it is on the edge. */
+static bool touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, NkTouchShape *shape) {
     float ww = 0.0f, wh = 0.0f;
     NkTouchArea area;
     touch_window_area(&ww, &wh, &area);
+    if (area.h <= 0.0f) return false;
     nk_touch_area_point(&area, ww, wh, SDL_clamp(t->x, 0.0f, 1.0f), SDL_clamp(t->y, 0.0f, 1.0f),
                         x, y, shape);
+    return true;
 }
 
 int sdl3vk_touch_routed(void) {
@@ -4174,7 +4197,7 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
         uint32_t before = 0, after = 0;
         float x = 0.0f, y = 0.0f;
         NkTouchShape shape;
-        touch_area_point(t, &x, &y, &shape);
+        if (!touch_area_point(t, &x, &y, &shape)) return;
         nk_touch_controls_sample(&s_touch, &before, NULL, NULL);
         if (nk_touch_controls_finger_down(&s_touch, (int64_t)t->fingerID, x, y, shape)) {
             pause_request_latch(SDL3VK_PAUSE_REQUEST_USER);
@@ -4187,8 +4210,10 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
     case SDL_EVENT_FINGER_MOTION: {
         float x = 0.0f, y = 0.0f;
         NkTouchShape shape;
-        touch_area_point(t, &x, &y, &shape);
-        nk_touch_controls_finger_motion(&s_touch, (int64_t)t->fingerID, x, y, shape);
+        if (touch_area_point(t, &x, &y, &shape))
+            nk_touch_controls_finger_motion(&s_touch, (int64_t)t->fingerID, x, y, shape);
+        else
+            nk_touch_controls_finger_up(&s_touch, (int64_t)t->fingerID);
         break;
     }
     default:   /* SDL_EVENT_FINGER_UP, SDL_EVENT_FINGER_CANCELED */
@@ -4661,6 +4686,9 @@ static void poll_input_on_this_stack(void *arg) {
         app_edges_apply(ev.common.timestamp);   /* the edges before this event, so it meets the right state */
         back_key_as_escape(&ev);
         if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) osk_key_reset();
+        if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || ev.type == SDL_EVENT_WINDOW_SAFE_AREA_CHANGED ||
+            ev.type == SDL_EVENT_DISPLAY_ORIENTATION)
+            nk_touch_controls_init(&s_touch);
         /* Device bookkeeping and quit are the window's own, claimed or not. */
         switch (ev.type) {
         case SDL_EVENT_QUIT: s_quit_requested = 1; break;
