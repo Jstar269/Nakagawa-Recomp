@@ -7331,7 +7331,7 @@ static int pgd_fixture_mac(NkPspCtx *ctx, int type, int end, const uint8_t *key)
     if (sceDrmBBMacInit(ctx, &mac, type) ||
         sceDrmBBMacUpdate(ctx, &mac, s_pgd_fixture, end) ||
         sceDrmBBMacFinal(ctx, &mac, tag, key)) return 0;
-    return type == 1 || kirk4(ctx, tag, tag, 16, 0x63) == KIRK_OPERATION_SUCCESS;
+    return type != 3 || kirk4(ctx, tag, tag, 16, 0x63) == KIRK_OPERATION_SUCCESS;
 }
 
 static int pgd_fixture_make(NkPspCtx *ctx, int type, uint8_t block, const uint8_t *key) {
@@ -7342,7 +7342,8 @@ static int pgd_fixture_make(NkPspCtx *ctx, int type, uint8_t block, const uint8_
     memset(h, 0, sizeof(s_pgd_fixture));
     memcpy(h, "\0PGD", 4);
     h[4] = type == 1 ? 1 : 2;
-    h[8] = 1;
+    int drm = type == 2 ? 2 : 1;
+    h[8] = (uint8_t)drm;
     for (unsigned i = 0; i < 16; i++) {
         h[0x10 + i] = (uint8_t)(42 + i);
         h[0x30 + i] = (uint8_t)(90 - i);
@@ -7351,10 +7352,10 @@ static int pgd_fixture_make(NkPspCtx *ctx, int type, uint8_t block, const uint8_
     h[0x48] = block;
     h[0x4c] = 0x90;
     for (unsigned i = 0; i < 69; i++) h[0x90 + i] = (uint8_t)(3 * i + 7);
-    return !sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x30, key, 0) &&
+    return !sceDrmBBCipherInit(ctx, &cipher, drm, 2, h + 0x30, key, 0) &&
            !sceDrmBBCipherUpdate(ctx, &cipher, h + 0x90, 80) &&
            !sceDrmBBCipherFinal(&cipher) &&
-           !sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x10, key, 0) &&
+           !sceDrmBBCipherInit(ctx, &cipher, drm, 2, h + 0x10, key, 0) &&
            !sceDrmBBCipherUpdate(ctx, &cipher, h + 0x30, 0x30) &&
            !sceDrmBBCipherFinal(&cipher) &&
            pgd_fixture_mac(ctx, type, 0x70, key) &&
@@ -7398,7 +7399,87 @@ static uint32_t pgd_open_fixture(void) {
     return fd;
 }
 
+/* #5126: type 2 uses the console for both operations. See psdevwiki's KIRK key mesh
+ * and the synthetic reference in tools/test_psp_decrypt.py. No PSP measurement. */
+static void test_pgd_console(NkKeystore *ks, const uint8_t *key) {
+    char dir[512], root[1024], path[1200], fuse[17], wrong[17], json[256];
+    snprintf(dir, sizeof(dir), HLE_BUILD_ROOT "/pgd-console-%lu", nk_platform_process_id());
+    if (nk_platform_mkdir_exclusive_private(dir)) {
+        expect(0, "PGD private test directory");
+        return;
+    }
+    if (!nk_platform_absolute_path(dir, root, sizeof(root)) ||
+        !hle_test_setenv("SR_USER_DATA_ROOT", root)) {
+        expect(0, "PGD test data root");
+        goto finish;
+    }
+    snprintf(path, sizeof(path), "%s/keys", root);
+    expect(!nk_platform_mkdir_exclusive_private(path), "PGD test keys directory");
+    snprintf(path, sizeof(path), "%s/keys/console_fuse_id.json", root);
+    for (unsigned i = 0; i < 8; i++) {
+        snprintf(fuse + 2 * i, 3, "%02x", 11u + 23u * i);
+        snprintf(wrong + 2 * i, 3, "%02x", 12u + 23u * i);
+    }
+    const char *format = "{\"format\":\"" NK_KEYSTORE_FORMAT "\",\"entries\":{\"console.fuse_id\":\"%s\"}}";
+    snprintf(json, sizeof(json), format, fuse);
+    NkPspCtx ctx;
+    nk_psp_ctx_init(&ctx, ks);
+    if (nk_keystore_load_json(ks, json, strlen(json), NULL, 0) || !pgd_fixture_make(&ctx, 2, 32, key)) {
+        expect(0, "PGD type 2 synthetic header and blocks");
+        goto finish;
+    }
+    memcpy(s_edata_fixture, "\0PSPEDAT", 8);
+    memcpy(s_edata_fixture + 0x90, s_pgd_fixture, sizeof(s_pgd_fixture));
+    const struct { const char *value; SrPgdError want; const char *what; } cases[] = {
+        {NULL, SR_PGD_CONTEXT_REQUIRED, "PGD and EDAT need the console file"},
+        {"bad", SR_PGD_CONTEXT_REQUIRED, "PGD and EDAT refuse a damaged console file"},
+        {wrong, SR_PGD_MAC_MISMATCH, "PGD and EDAT reject another console's ID"},
+        {fuse, SR_PGD_ERROR_COUNT, "PGD type 2 reads all three blocks with the right ID"},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (cases[i].value) {
+            FILE *f = nk_platform_fopen_private(path, "wb");
+            if (!f) {
+                expect(0, "PGD test console file");
+                break;
+            }
+            int written = fprintf(f, format, cases[i].value);
+            expect(!fclose(f) && written > 0, "PGD test console file written");
+        }
+        uint32_t fd = pgd_open_fixture();
+        FILE *capture = NULL;
+        int saved = -1;
+        char output[2048] = "";
+        int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+        uint32_t rc = pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16);
+        SrPgdError error;
+        SrPgd *p = sr_pgd_open_edata(s_edata_fixture, sizeof(s_edata_fixture), NULL, &error);
+        if (capturing) hle_data_stderr_capture_end(capture, saved, output, sizeof(output));
+        expect(capturing && !strstr(output, root) && !strstr(output, NK_CONSOLE_FILE_NAME) &&
+               !strstr(output, fuse) && !strstr(output, wrong), "PGD logs omit the file and both IDs");
+        if (cases[i].value == fuse) {
+            expect(p && sr_pgd_data_size(p) == 69, "EDAT type 2 recovers the version key");
+            int same = !rc && ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 69) == 69;
+            for (unsigned j = 0; same && j < 69; j++)
+                if (MEM_R8(MS_CELL_BACK + j) != 3 * j + 7) same = 0;
+            expect(same, cases[i].what);
+            s_edata_fixture[0x98] = 3;
+            SrPgd *unknown = sr_pgd_open_edata(s_edata_fixture, sizeof(s_edata_fixture), NULL, &error);
+            expect(!unknown && error == SR_PGD_CONTEXT_REQUIRED, "EDAT refuses unknown DRM types");
+            sr_pgd_free(unknown);
+        } else {
+            expect(rc == 0x80510204u && !p && error == cases[i].want, cases[i].what);
+        }
+        sr_pgd_free(p);
+        (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    }
+finish:
+    expect(nk_platform_remove_tree(dir, NULL), "PGD test directory removed");
+}
+
 static void test_io_ioctl_pgd(void) {
+    char *saved_root = hle_test_env_save("SR_USER_DATA_ROOT");
+    hle_test_setenv("SR_USER_DATA_ROOT", NULL);
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
     s_umd_io_synthetic_enabled = 1;
@@ -7484,7 +7565,9 @@ static void test_io_ioctl_pgd(void) {
     expect(ms_cell_fd_call(MS_CELL_WRITE, fd, MS_CELL_BACK, sizeof(s_pgd_fixture)) ==
            sizeof(s_pgd_fixture), "PGD host fixture has authentic ciphertext");
     pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_DISC_REQUIRED");
+    test_pgd_console(ks, key);
 finish:
+    hle_test_env_restore("SR_USER_DATA_ROOT", saved_root);
     nk_keystore_free(ks);
     (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
     (void)ms_cell_path_call(MS_CELL_REMOVE, "ms0:/PGDTEST.BIN", 0);
