@@ -3426,7 +3426,10 @@ static void test_runtime_placed_upper_case_libfont(void) {
  * driver's LoadExec loop.
  * MUTANT: take only ms0: in loadexec_declared_program -- the declared disc program is refused.
  * MUTANT: drop the device check there -- the declared flash0: module passes the path check.
- * MUTANT: drop the other disc name -- the umd0: spelling is refused. */
+ * MUTANT: drop the other disc name -- the umd0: spelling is refused.
+ * MUTANT: drop loadexec_missing_on_disc -- a program the disc does not have stops the run.
+ * MUTANT: drop its sceIoOpen probe -- a program the disc has, but the package does not run, is
+ * answered as missing. */
 #define RT_PROGRAM_OLD_ENTRY 0x09300000u
 #define RT_PROGRAM_STAGE 0x08908000u
 static uint32_t s_rt_program_base;
@@ -3507,6 +3510,36 @@ static void test_loadexec_disc_program(void) {
         expect(rc == 0x80020002u && strstr(out, paths[i].want) != NULL &&
                    sr_hle_test_unmodelled_stops() == stops + refused, paths[i].what);
     }
+
+    /* With the disc mounted, a program it does not have is an error the title can handle. One it
+     * has and the package does not run still stops the run, as does a path on another device. */
+    static const struct { const char *guest; uint32_t rc; const char *want, *what; } mounted[] = {
+        {"disc0:/PSP_GAME/USRDIR/missing.prx", 0x8002012fu,
+         "LOAD_EXEC_PROGRAM_NOT_ON_DISC: the first sceKernelLoadExec of a missing program, "
+         "'disc0:/PSP_GAME/USRDIR/missing.prx', returns 0x8002012f (PPSSPP-derived, not PSP-measured)",
+         "LoadExec disc program: a program missing from the disc returns NOFILE and is reported"},
+        {"umd0:/PSP_GAME/USRDIR/missing.prx", 0x8002012fu,
+         "sceKernelLoadExec(\"umd0:/PSP_GAME/USRDIR/missing.prx\") -> 0x8002012f (not on the disc)",
+         "LoadExec disc program: a second missing program returns the same and is logged by path"},
+        {"disc0:/UMD_DATA.BIN", 0x80020002u,
+         "LOAD_EXEC_PACKAGE_PATH_REFUSED: program 'disc0:/UMD_DATA.BIN'",
+         "LoadExec disc program: a file the disc has and the package does not run is refused"},
+        {"ms0:/PSP/GAME/missing.prx", 0x80020002u,
+         "LOAD_EXEC_PACKAGE_PATH_REFUSED: program 'missing.prx'",
+         "LoadExec disc program: an undeclared Memory Stick program is refused"},
+    };
+    s_umd_io_synthetic_enabled = 1;
+    for (size_t i = 0; i < sizeof(mounted) / sizeof(mounted[0]); i++) {
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        CpuState cpu;
+        memset(&cpu, 0, sizeof(cpu));
+        rt_capture_begin();
+        const uint32_t rc = rt_loadexec(&cpu, mounted[i].guest, 0u);
+        out = rt_capture_end();
+        expect(rc == mounted[i].rc && strstr(out, mounted[i].want) != NULL &&
+                   sr_hle_test_unmodelled_stops() == stops + (rc == 0x80020002u), mounted[i].what);
+    }
+    s_umd_io_synthetic_enabled = 0;
 
     s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
     sr_hle_test_partition_reset();
