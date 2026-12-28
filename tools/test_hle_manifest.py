@@ -2370,6 +2370,8 @@ class LiveManifestTests(unittest.TestCase):
                                 "0x%08x (0x%08x, not PSP-measured)",
         "h_KernelUtilsMt19937Init": "sceKernelUtilsMt19937Init refused a context that cannot be written, "
                                     "0x%08x (0x%08x, not PSP-measured)",
+        "h_StartModule": "its library is registered by the instance uid=0x%x; %s "
+                         "(uOFW-read, not PSP-measured)",
     }
 
     def test_a_recorded_handler_does_not_report_itself_as_unmeasured(self) -> None:

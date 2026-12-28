@@ -2972,7 +2972,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_runtime_placed_second_instance",
             "tests/native/hle_thread_selftest.c:test_runtime_placed_library_holder",
         ],
-        "limitation": "a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; the refusal of a second load by a single-load module (uOFW), the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed",
+        "limitation": "a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; the refusal of a second load by a single-load module (0x80020139, uOFW), the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed",
     },
     "h_LoadModuleBufferUsbWlan": {
         "status": "partial",
@@ -4312,15 +4312,19 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/intr/releasesub.expected and enablesub.expected at f573fe8c (the code for every line and VBLANK sub-interrupt -2 to 69; NOTFOUND_HANDLER for a number never registered, released or NULL-registered; Release clears the enable state)",
+            "PSPAutotests tests/intr/releaseself.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38 (a handler that releases itself or a later number inside the interrupt: 0, and the released one does not run again, in that VBLANK either)",
             "tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes",
+            "tests/native/hle_thread_selftest.c:test_vblank_subintr_changed_inside_the_interrupt",
         ],
-        "limitation": "the recorded codes are reproduced; the GE interrupt (line 25) stops the run by name, and a Release from inside the handler being released is not measured (#341)",
+        "limitation": "the recorded codes are reproduced; the GE interrupt (line 25) stops the run by name",
     },
     "h_EnableSubIntr": {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/intr/enablesub.expected at f573fe8c (0 for a registered number, a second time and a number with no handler; Enable before Register delivers once the handler is registered; an invalid line or sub-interrupt answers ILLEGAL_INTRCODE)",
+            "PSPAutotests tests/intr/disablepending.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38 (a handler that enables a later number inside the interrupt: 0, and that one runs in the same VBLANK)",
             "tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes",
+            "tests/native/hle_thread_selftest.c:test_vblank_subintr_changed_inside_the_interrupt",
         ],
         "limitation": "VBLANK (line 30) sub-interrupts follow the recorded cells; lines other than 30 that the cells do not record stop the run by name (#341)",
     },
@@ -4328,10 +4332,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/intr/enablesub.expected at f573fe8c (Disable answers as Enable does; a disabled handler is not delivered)",
+            "PSPAutotests tests/intr/disablepending.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38 (a handler that disables a later number inside the interrupt: 0, and that one does not run in the same VBLANK)",
             "tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes",
+            "tests/native/hle_thread_selftest.c:test_vblank_subintr_changed_inside_the_interrupt",
             "tests/native/hle_thread_selftest.c:test_td24b_cheap_hle_batch",
         ],
-        "limitation": "as sceKernelEnableSubIntr; whether a Disable during the VBLANK being delivered stops that delivery is not measured (#341)",
+        "limitation": "as sceKernelEnableSubIntr",
     },
     "h_CheckCallback": {
         "status": "partial",
