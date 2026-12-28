@@ -2843,7 +2843,7 @@ def _package_codegen_options(manifest: dict, environment: dict[str, str]) -> dic
     spans = executable.get("extra_executable_spans", [])
     title_extra_spans = ""
     if spans:
-        title_extra_spans = ",".join(
+        title_extra_spans = ":".join(
             f"0x{int(span['start']):08x},0x{int(span['end']):08x}" for span in spans
         )
     options = {

@@ -41,12 +41,15 @@ moves or deletes it.
 
 **Expected result:** Pass if the window opens with the title "Nakagawa Recomp" on a dark background (`#0B0F14`), at 1280x720 (larger when the Windows display scale is above 100%, and never larger than the screen), without crashing or printing assertion errors in the console.
 
-### Step 3: Empty-library first run
+### Step 3: First run and the empty library
 
-1. Look at the first screen, with no games added.
-2. Check the empty-library card and the tabs at the top.
+1. Look at the first screen, with no games added and no settings saved. The Nakagawa mark opens it for a moment.
+   A key or a click skips the mark.
+2. On **Welcome to Nakagawa**, check the three buttons **ADD A GAME**, **TRY A DEMO** and **LOOK AROUND**, then choose
+   **LOOK AROUND**.
+3. Check the empty-library card and the tabs at the top.
 
-**Expected result:** Pass if the **LIBRARY** heading says "No games yet", and the card says "Add your first game" with a **START SETUP WIZARD** button, a **CHOOSE A DISC IMAGE** button and the note "Or drop a disc image onto this window." (The `O` key also adds a disc image.)
+**Expected result:** Pass if **Welcome to Nakagawa** opens after the mark with its three buttons, **LOOK AROUND** opens the library, the **LIBRARY** heading says "No games yet", and the card says "Add your first game" with a **START SETUP WIZARD** button, a **CHOOSE A DISC IMAGE** button and the note "Or drop a disc image onto this window." (The `O` key also adds a disc image.)
 
 ### Step 4: Settings persist across a restart
 

@@ -587,9 +587,8 @@ typedef struct {
     const char *verify_notice;
     bool verify_offers_cancel;
     /* The host (nk_platform_host_kind): whether a file can be dropped onto the window
-       (player_ui_host_is_pc), and with the device's form (nk_platform_device_form) the layout. */
+       (player_ui_host_is_pc). */
     NkHostKind host;
-    NkDeviceForm form;
     bool build_unavailable;     /* no games are built here (title_page_can_build_here) */
     /* For each title index, when another card has its disc ID (#4415): the end of its
        image's path that tells the two apart (player_app_image_labels), which its card shows
@@ -1336,7 +1335,6 @@ typedef struct {
     /* As PlayerUiLibraryModel.host: PSP fonts tells a device to copy the files to itself,
        and offers Get fonts from my PSP only on a PC (#4031). */
     NkHostKind host;
-    NkDeviceForm form;
     bool build_unavailable;
 } PlayerUiSettingsModel;
 
@@ -1717,7 +1715,6 @@ typedef struct {
     /* What the last pick of the game's own files left out (#4871), or NULL. */
     const char *input_note;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
-    NkDeviceForm form;
     bool build_unavailable;
     /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
        can show that tier from its status alone, which nobody has tried (#5355). */
@@ -2563,7 +2560,6 @@ typedef struct {
     bool held;                  /* the person paused it: Resume goes on */
     bool building;              /* a game builds now (it finishes while paused) */
     NkHostKind host;            /* as PlayerUiLibraryModel.host */
-    NkDeviceForm form;
     float logical_width;
     float logical_height;
 } PlayerUiQueueModel;

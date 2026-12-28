@@ -4319,6 +4319,19 @@ class NanTrapCacheKeyTests(unittest.TestCase):
                     self.assertNotIn("nan_trap", cli)
                     self.assertNotIn("nan_trap", planner)
 
+    def test_both_option_builders_write_several_spans_alike(self):
+        # Failing before: the CLI joined the spans with commas and the planner with colons, so a
+        # finished build of a title with two spans never matched the key the launcher looks for.
+        spans = [{"start": 0x08810000, "end": 0x08810100}, {"start": 0x08820000, "end": 0x08820040}]
+        for count, expected in ((0, ""), (1, "0x08810000,0x08810100"),
+                                (2, "0x08810000,0x08810100:0x08820000,0x08820040")):
+            with self.subTest(spans=count):
+                executable = {**self.MANIFEST["executable"], "extra_executable_spans": spans[:count]}
+                cli = nk_cli._package_codegen_options({"executable": executable}, {})
+                rendered = title_codegen_plan._span_environment({"executable": executable})
+                self.assertEqual(rendered["TITLE_EXTRA_SPANS"], expected)
+                self.assertEqual(cli["title_extra_spans"], expected)
+
     def test_ace_mode_never_changes_codegen_or_the_package_key(self):
         # Ace Mode (src/rt/ace.h) is a runtime launch line only: no codegen option, native
         # flag or package cache key may read it (invariant A6).

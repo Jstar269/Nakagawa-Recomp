@@ -251,7 +251,8 @@ FIRST_FRAME = re.compile(r"BOOT_EVENT phase=first_frame source="
 STOP_LINES = ("BOOT_EVENT phase=stop ", "SEMANTIC_BOUNDARY: ", "TITLE_LIBRARY_LOAD_FAILED ",
               "TITLE_ACTIVITY refused ", "TITLE_MAIN_NOT_RUN ", "BUNDLED_FILES_UNPACK_FAILED ")
 # What the launcher calls the page it opens on, when that is not the library.
-START_PAGES = {"setup": "the first-run setup is open", "nickname_question": "the nickname question is open",
+START_PAGES = {"setup": "the first-run setup is open", "welcome": "the welcome page is open",
+               "nickname_question": "the nickname question is open",
                "update_question": "the question about newer versions is open"}
 # Seconds each state may take. The boot and the app's first start (which unpacks its files) are slow
 # under software rendering; the others are far above what a working app needs. Together they stay

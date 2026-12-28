@@ -2033,7 +2033,6 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     PlayerUiSettingsModel model;
     memset(&model, 0, sizeof(model));
     model.host = player_ui_nk_host();
-    model.form = nk_platform_device_form();
     /* Settings > Online and developer builds its Discord status row from these (#4896); they
        are set for every page, not only Updates. */
     model.go_offline = nk_offline();
@@ -3170,7 +3169,6 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
     player->queue_follow_button = 0u;
     memset(&model, 0, sizeof(model));
     model.host = nk_platform_host_kind();
-    model.form = nk_platform_device_form();
     model.rows = player->queue_rows;
     model.row_count = shown;
     model.first_row = player->queue_first;
@@ -7367,7 +7365,6 @@ static PlayerUiLibraryModel player_ui_library_view(const PlayerUiNk *player, siz
     view.grid = player->library_grid;
     view.grid_count = player->library_grid_count;
     view.host = nk_platform_host_kind();
-    view.form = nk_platform_device_form();
     view.build_unavailable = !title_page_can_build_here(view.host);
     view.image_labels = player->image_labels;
     return view;
@@ -8683,7 +8680,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             const GameRecord *game = &app->games[index];
             memset(&model, 0, sizeof(model));
             model.host = player_ui_host();
-            model.form = nk_platform_device_form();
             const bool can_build = title_page_can_build_here(model.host);
             model.build_unavailable = !can_build;
             model.vulkan_missing = app->vulkan_missing;
