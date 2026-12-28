@@ -1214,6 +1214,11 @@ static const char *player_ui_controller_label(const PlayerSettings *settings) {
 static bool player_ui_unrecorded_experimental(const GameRecord *game);
 
 /* The setup wizard's model, from the player's wizard state. */
+static unsigned wizard_omitted(const PlayerApp *app) {
+    return (app->wizard.controls ? 0u : 1u << 2) | (app->wizard.name ? 0u : 1u << 3) |
+           (app->wizard.updates ? 0u : 1u << 4);
+}
+
 static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app,
                                               NkUiScale scale) {
     const NkUiTheme *theme = nk_ui_theme(player->ui);
@@ -1225,12 +1230,40 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     model.form = nk_platform_device_form();
     model.build_unavailable = !title_page_can_build_here(model.host);
     model.step = (int)app->wizard.step;
+    model.omitted = wizard_omitted(app);
     model.logical_width = scale.logical_w;
     model.logical_height = scale.logical_h;
     model.disc_id = game->disc_id;
     model.title_name = game->title_name;
     model.developer_mode = app->settings.developer_mode;
     switch (app->wizard.step) {
+        case WIZARD_STEP_LOOK: {
+            int i = player_app_find_added_game(app, game);
+            model.enhanced = app->settings.enhanced.library == PLAYER_PLAY_ENHANCED;
+            model.ace_available = i >= 0 && app->title_enhancements[i].available;
+            model.ace = model.ace_available && player_app_title_play_mode(app, i) == PLAYER_PLAY_ACE;
+            model.text_size = player_text_size_label(app->settings.text_size_pct);
+            break;
+        }
+        case WIZARD_STEP_CONTROLS:
+            model.confirm_east = app->settings.confirm_east;
+            model.unknown_pad = app->input_settings.pad_setup_offer == INPUT_PAD_SETUP_OFFER_NEW;
+            break;
+        case WIZARD_STEP_PLAY: {
+            int i = player_app_find_added_game(app, game);
+            if (i < 0) break;
+            game = &app->games[i];
+            bool running = player_app_game_build_running(app, game);
+            model.building = running || player_app_build_queue_place(app, game->disc_id, NULL) > 0;
+            model.runtime_ready = !model.building && player_app_cached_game_has_runtime(app, game);
+            if (running) {
+                PackageBuildHostState status;
+                package_builder_host_state(&app->build_session, &status);
+                model.percent = status.percent > 0 ? status.percent : 0;
+                model.summary_line = app->build_session.current_stage_name;
+            }
+            break;
+        }
         case WIZARD_STEP_SELECT_GAME:
             model.has_iso = game->iso_path[0] != '\0';
             model.iso_selected = app->wizard.iso_selected;
@@ -2060,6 +2093,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.game_music = app->settings.launcher_game_music;
     model.launcher_fullscreen = app->settings.launcher_fullscreen;
     model.nickname = app->settings.nickname;
+    model.language = player_language_label(app->settings.game_language);
     model.build_speed = package_build_speed_name(app->settings.build_speed);
     switch (app->settings.build_speed) {
     case PACKAGE_BUILD_SPEED_BACKGROUND:
@@ -3247,7 +3281,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 /* CANCEL COPY is never the default focus either: a second Enter or South would
                    stop the copy the first one started (#5594). */
                 if (app->wizard.step != WIZARD_STEP_INSPECT_VERIFY || !app->wizard.is_extracting) {
-                    focus = PLAYER_UI_ID_WIZARD_PRIMARY;
+                    bool second = (app->wizard.step == WIZARD_STEP_LOOK &&
+                                   app->settings.enhanced.library == PLAYER_PLAY_ENHANCED) ||
+                                  (app->wizard.step == WIZARD_STEP_CONTROLS && app->settings.confirm_east);
+                    focus = second ? PLAYER_UI_ID_WIZARD_SECOND : PLAYER_UI_ID_WIZARD_PRIMARY;
                 }
                 break;
             case VIEW_BUILDING_PACKAGE:
@@ -7649,7 +7686,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     /* The question about newer versions (#5840) follows player_state the same way, over the
        library only. Another view, a game or a build takes it down unanswered. */
     const bool update_question = !intro && !leaving_intro && !opening->moving &&
-                                 player_app_update_question_visible(app);
+                                 !opening->welcomed && player_app_update_question_visible(app);
     if (player->update_question_pushed && route != PLAYER_UI_ROUTE_UPDATE_QUESTION) {
         player->update_question_pushed = false;
         if (update_question) {
@@ -7704,6 +7741,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (!player->nickname_open && player_app_nickname_prompt_visible(app)) {
         player->nickname_return_focus = nk_ui_focused(player->ui);
         player_ui_nickname_open(player, true, false);
+        if (app->active_view == VIEW_SETUP_WIZARD) player->nickname_focus = PLAYER_UI_ID_LANGUAGE;
     } else if (!player->nickname_open && player->nickname_return_focus != 0u) {
         nk_ui_focus_return(player->ui, player->nickname_return_focus);
         player->nickname_return_focus = 0u;
@@ -7722,6 +7760,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->nickname_focus = 0u;
         }
         model.first_launch = player->nickname_first_launch;
+        if (model.first_launch && app->active_view == VIEW_SETUP_WIZARD) {
+            model.language = player_language_label(app->settings.game_language);
+            model.omitted = wizard_omitted(app);
+            player->nickname_return_focus = 0;
+        }
         model.server_mode = player->nickname_is_server;
         model.local_play_mode = player->nickname_is_local_play;
         model.port_mode = player->nickname_is_port;
@@ -7755,6 +7798,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         action = player_ui_screen_nickname(player->ui, &model);
+        if (action.kind == PLAYER_UI_ACTION_WIZARD) player_ui_nickname_close(player);
         if (action.kind == PLAYER_UI_ACTION_NICKNAME &&
             (unsigned)action.primary == PLAYER_UI_NICKNAME_EDITED) {
             player->nickname_refused = false;
@@ -7834,6 +7878,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player->nickname_return_focus = PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW;
             }
             if (done) {
+                if (model.language) player_app_wizard_next(app);
                 player_ui_nickname_close(player);
             } else {
                 player->nickname_refused = true;
@@ -8070,6 +8115,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                               opening->page == PLAYER_OPEN_START);
             if (action.kind == PLAYER_UI_ACTION_WELCOME) {
                 opening->welcome = false;
+                opening->welcomed = true;
                 opening->demo = action.choice_index == 1;
             }
         } else {

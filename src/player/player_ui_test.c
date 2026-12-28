@@ -1458,6 +1458,11 @@ static const char *player_ui_test_wizard_step_name(WizardStep step) {
     case WIZARD_STEP_INSPECT_VERIFY: return "inspect_verify";
     case WIZARD_STEP_SYSTEM_FONTS: return "system_fonts";
     case WIZARD_STEP_ONLINE_OPTIONS: return "online_options";
+    case WIZARD_STEP_LOOK: return "look";
+    case WIZARD_STEP_CONTROLS: return "controls";
+    case WIZARD_STEP_NAME: return "name";
+    case WIZARD_STEP_UPDATES: return "updates";
+    case WIZARD_STEP_PLAY: return "play";
     case WIZARD_STEP_READY_LAUNCH: return "ready_launch";
     default: return "unknown";
     }

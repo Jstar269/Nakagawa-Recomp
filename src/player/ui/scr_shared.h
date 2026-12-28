@@ -223,6 +223,7 @@ void scr_input_guide_box(NkUi *ui, NkUiId base, const PlayerUiInputGuide *guide,
 /* Setting rows (scr_form.c). */
 float scr_check_column_width(NkUi *ui, const PlayerUiCheckRow *checks, size_t count, bool status,
                              NkUiTypeRole role, const char *fallback, float design);
+void scr_wizard_steps(NkUi *ui, int step, unsigned omitted, float inner);
 bool scr_wizard_box_begin(NkUi *ui, uint32_t edge);
 WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, float width,
                               bool stack_at_design_size);

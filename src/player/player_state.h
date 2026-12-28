@@ -698,6 +698,8 @@ typedef struct {
        is shown once. */
     char nickname[NK_NICKNAME_MAX_BYTES + 1];
     bool nickname_asked;
+    int game_language; /* 0 is automatic, 1..12 are PSP language IDs plus one. */
+    int device_language;
 } PlayerSettings;
 
 /* Check for updates (update_check.h). Each step runs on its own worker thread,
@@ -1003,7 +1005,12 @@ typedef enum {
     WIZARD_STEP_SELECT_GAME,
     WIZARD_STEP_INSPECT_VERIFY,
     WIZARD_STEP_SYSTEM_FONTS,
-    WIZARD_STEP_READY_LAUNCH
+    WIZARD_STEP_READY_LAUNCH,
+    WIZARD_STEP_LOOK,
+    WIZARD_STEP_CONTROLS,
+    WIZARD_STEP_NAME,
+    WIZARD_STEP_UPDATES,
+    WIZARD_STEP_PLAY
 } WizardStep;
 
 typedef enum {
@@ -1158,6 +1165,9 @@ typedef enum {
 
 typedef struct {
     WizardStep step;
+    bool setup_copy, skip_build, waiting_tools, mapping;
+    bool controls, name, updates, notifications;
+    ErrorState build_error;
     bool iso_selected;
     bool font_confirmed;
     char status_message[256];
@@ -3427,6 +3437,9 @@ void player_app_cycle_high_contrast_focus(PlayerApp *app);
 void player_app_toggle_confirm_button(PlayerApp *app);
 void player_app_cycle_interface_size(PlayerApp *app);
 void player_app_cycle_text_size(PlayerApp *app);
+void player_app_cycle_language(PlayerApp *app);
+int player_device_language(const char *language, const char *country);
+const char *player_language_label(int choice);
 /* "Standard", "Large" or "Larger" for a text size; "Standard" for anything else. */
 const char *player_text_size_label(int text_size_pct);
 /* "Automatic", "On" or "Off". */
@@ -4004,6 +4017,7 @@ typedef struct {
     bool save_backup_worked;
     char save_backup_left_out[400]; /* PSP/GAME folders too big for that backup, by name */
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
+    bool timing_enabled;
     PlayerPlayMode play_mode;
     unsigned run_changes;      /* PLAYER_RUN_*: what else changes the game in it */
     /* The shared stick's first move (#2744): the player's version for the layout record, the
@@ -4280,6 +4294,9 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
 
 /* Setup Wizard API */
 void player_app_start_setup_wizard(PlayerApp *app);
+void player_app_wizard_look(PlayerApp *app, bool enhanced, bool ace);
+void player_app_wizard_added(PlayerApp *app);
+bool player_wizard_controller(const PlayerApp *app);
 void player_app_wizard_next(PlayerApp *app);
 /* An async pick can complete only in the same flow that started it. */
 bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,

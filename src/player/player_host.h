@@ -115,7 +115,8 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
  * while the screen is off or another app is in front, and shows the title and percent in its
  * notification; the first start asks for notifications, and a refusal leaves the build running
  * without one. Called only when something changed. Other hosts do nothing. */
-void player_host_build_state(bool running, const char *title, int percent, int process_id);
+bool player_host_setup_notifications(bool show);
+void player_host_build_state(bool running, const char *title, int percent, int process_id, bool setup);
 
 /* Local play was turned on (#5103): ask the host for what Local play's sockets need. Android 17
  * and later, for an app that targets it, block TCP and UDP to the home network unless the user

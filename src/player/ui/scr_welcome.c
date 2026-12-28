@@ -63,7 +63,8 @@ void player_ui_opening_frame(PlayerOpening *o, NkUi *ui, NkUiScale scale, double
     }
     float target = page == PLAYER_OPEN_WELCOME || (page == PLAYER_OPEN_START && o->welcome);
     if (page >= PLAYER_OPEN_SETUP)
-        target = fmaxf(0, 1 - (float)(page - PLAYER_OPEN_SETUP) / (PLAYER_UI_WIZARD_ROUTE_STEPS - 1));
+        target = 1 - (float)(player_ui_wizard_chip(page - PLAYER_OPEN_SETUP) + 1) /
+                         PLAYER_UI_WIZARD_ROUTE_STEPS;
     if (!o->drawn || reduce) o->level = target;
     else if (!change && tick > o->tick && o->level != target) {
         o->level = target + (o->level - target) * powf(0.93f, (float)(tick - o->tick));

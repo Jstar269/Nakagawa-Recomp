@@ -1966,6 +1966,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->local_play_consent[0] = '\0';
     snprintf(settings->nickname, sizeof(settings->nickname), "%s", NK_NICKNAME_DEFAULT);
     settings->nickname_asked = false;
+    settings->device_language = 1;
     /* Authentic until the player chooses Enhanced; the parts keep their values while it
        is not chosen. */
     player_enhanced_defaults(&settings->enhanced);
@@ -3163,6 +3164,9 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     if (nk_nickname_valid(nickname)) {
         snprintf(app->settings.nickname, sizeof(app->settings.nickname), "%s", nickname);
     }
+    int64_t language;
+    if (nk_json_get_int64(nk_json_obj_get(root, "game_language"), &language) &&
+        language >= 0 && language <= 11) app->settings.game_language = (int)language + 1;
     NkJsonNode *asked_node = nk_json_obj_get(root, "nickname_asked");
     bool asked_val = false;
     if (asked_node && nk_json_get_bool(asked_node, &asked_val)) {
@@ -3473,6 +3477,9 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     player_settings_write_string(f, "rebuild_prompt_version",
                                  app->settings.rebuild_prompt_version);
     player_settings_write_string(f, "nickname", app->settings.nickname);
+    if (app->settings.game_language)
+        fprintf(f, "  \"game_language\": %d,\n", app->settings.game_language - 1);
+    else player_settings_write_string(f, "game_language", "auto");
     fprintf(f, "  \"nickname_asked\": %s,\n", app->settings.nickname_asked ? "true" : "false");
     fprintf(f, "  \"master_volume\": %d\n", app->settings.master_volume);
     fprintf(f, "}\n");
@@ -4251,6 +4258,30 @@ void player_app_cycle_interface_size(PlayerApp *app) {
     maybe_persist_settings(app);
 }
 
+int player_device_language(const char *language, const char *country) {
+    static const char *const codes[] = {"ja", "en", "fr", "es", "de", "it", "nl", "pt", "ru", "ko"};
+    if (!language) return 1;
+    for (int i = 0; i < 10; i++) if (!strcmp(language, codes[i])) return i;
+    if (!strcmp(language, "zh"))
+        return country && (!strcmp(country, "TW") || !strcmp(country, "HK") ||
+                           !strcmp(country, "MO")) ? 10 : 11;
+    return 1;
+}
+
+const char *player_language_label(int choice) {
+    static const char *const names[] = {
+        NK_UI_STR(SETTINGS_AUTOMATIC), NK_UI_STR(LANG_JA), NK_UI_STR(LANG_EN), NK_UI_STR(LANG_FR),
+        NK_UI_STR(LANG_ES), NK_UI_STR(LANG_DE), NK_UI_STR(LANG_IT), NK_UI_STR(LANG_NL),
+        NK_UI_STR(LANG_PT), NK_UI_STR(LANG_RU), NK_UI_STR(LANG_KO), NK_UI_STR(LANG_TW), NK_UI_STR(LANG_CN)
+    };
+    return names[choice >= 0 && choice <= 12 ? choice : 0];
+}
+
+void player_app_cycle_language(PlayerApp *app) {
+    app->settings.game_language = (app->settings.game_language + 1) % 13;
+    maybe_persist_settings(app);
+}
+
 void player_app_cycle_text_size(PlayerApp *app) {
     static const int sizes[] = {100, 125, 150};
     const size_t count = sizeof(sizes) / sizeof(sizes[0]);
@@ -4809,6 +4840,16 @@ static void player_app_select_package_variant(PlayerApp *app, int game_index) {
                 player_app_title_cull_on_play(app, game_index, &play, logic_60_on);
     /* Never a build the package builder would refuse: the title page says why. */
     if (logic_60 && enhancement->cull_conflict) cull = false;
+    /* The timing package also contains the stock instructions. Keep an existing
+       stock package and the separate, independently selected culling variants. */
+    if (enhancement->available && !logic_60 && !enhancement->cull_available &&
+        title_page_can_build_here(nk_platform_host_kind())) {
+        char root[NK_MAX_PATH], path[NK_MAX_PATH], key[PLAYER_DISC_ID_KEY_LEN];
+        if (player_app_data_root(app, root, sizeof(root)) && player_disc_id_key(game->disc_id, key)) {
+            int n = snprintf(path, sizeof(path), "%s/packages/%s/package.json", root, key);
+            logic_60 = n > 0 && (size_t)n < sizeof(path) && nk_platform_path_missing(path);
+        }
+    }
     char before[sizeof(game->enhancement_package_id)];
     memcpy(before, game->enhancement_package_id, sizeof(before));
     player_app_choose_package_variant(game, enhancement, logic_60, cull);
@@ -5252,6 +5293,7 @@ void player_play_config_session(const PlayerSettings *settings, const char *disc
         play.on = false;
     }
     /* Sharper enlarging (#2122): nk_launch exports it as SR_PRESENT_UPSCALE. */
+    config->timing_enabled = logic_60_package && play.on;
     config->present_upscale = player_play_present_upscale(&play);
     config->fast_forward_speed = player_play_fast_forward_speed(&play);
     /* The texture pack (11.3.4): its folder, which nk_launch exports as SR_TEX_REPLACE only while
@@ -6349,7 +6391,7 @@ const char *player_app_achievements_block(const PlayerApp *app, int game_index) 
         ? &app->games[game_index] : NULL;
     return achievements_block_reason(achievements_game_moved(game),
                                      app->settings.cheats || app->cheats_session,
-                                     player_game_has_timing_package(game));
+                                     player_app_title_60hz_on(app, game_index));
 }
 
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index) {
@@ -6384,7 +6426,7 @@ const char *player_launch_achievements_block(const PlayerLaunchWork *work) {
     if (!work) return NULL;
     return achievements_block_reason(achievements_game_moved(&work->game),
                                      work->settings.cheats || work->cheats_session,
-                                     player_game_has_timing_package(&work->game));
+                                     work->timing_enabled);
 }
 
 void player_app_set_achievements_start_status(PlayerApp *app, const char *text) {
@@ -10601,6 +10643,8 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     app->launch_session.config.gui_mode = !app->launch_headless;
     work->game_index = game_index;
     player_app_select_launch_game(app, game, &work->game);
+    work->timing_enabled = player_game_has_timing_package(&work->game) &&
+                           player_app_title_60hz_on(app, game_index);
     work->check_older_save = game->disc_id[0] && app->older_saves_state != PLAYER_OLDER_SAVES_KNOWN &&
                              !player_app_older_save(app, game_index);
     work->hold_for_older_save = work->check_older_save;
@@ -11064,7 +11108,7 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     {
         PlayerPlayResolved ace;
         player_play_config_session(&work->settings, game->disc_id,
-                                   player_game_has_timing_package(game),
+                                   work->timing_enabled,
                                    work->headless_accept_presented_frames > 0u, &session->config,
                                    &ace);
         if (strstr(session->config.ace_spec, ";wideshape=") &&
@@ -11943,6 +11987,7 @@ bool player_app_register_staged_game(PlayerApp *app) {
     int index = player_app_find_added_game(app, &app->inspecting_game);
     if (index < 0) return false;
     app->selected_game_index = index;
+    if (app->wizard.setup_copy) return true;
     app->wizard.step = WIZARD_STEP_READY_LAUNCH;
     app->active_view = PLAYER_VIEW_READY_LIBRARY;
     return true;
@@ -12125,6 +12170,8 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
         }
     }
     config->cheats = settings->cheats;
+    config->game_language = settings->game_language ? settings->game_language - 1
+                                                    : settings->device_language;
     snprintf(config->nickname, sizeof(config->nickname), "%s", settings->nickname);
     config->reduce_motion = settings->performance_mode ||
                                     settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON
@@ -14252,7 +14299,8 @@ void player_app_prereq_complete(PlayerApp *app) {
     app->prerequisite_fetcher_started = false;
     app->prerequisite_bootstrap_ready = false;
     app->prerequisite_cancel_sent = false;
-    app->active_view = VIEW_LIBRARY;
+    app->active_view = app->wizard.waiting_tools ? VIEW_SETUP_WIZARD : VIEW_LIBRARY;
+    app->wizard.waiting_tools = false;
 }
 
 static void player_prereq_set_failed(PlayerApp *app, const char *code, const char *message) {
@@ -14376,7 +14424,15 @@ void player_app_prereq_finish_cancel(PlayerApp *app) {
     app->prerequisite_fetcher_started = false;
     app->prerequisite_bootstrap_ready = false;
     app->prerequisite_cancel_sent = false;
-    app->active_view = VIEW_LIBRARY;
+    if (app->wizard.waiting_tools) {
+        app->wizard.waiting_tools = false;
+        app->active_view = VIEW_SETUP_WIZARD;
+        int active = player_rebuild_active_index(&app->rebuild_queue);
+        if (active >= 0 && !app->rebuild_queue.build_generation) {
+            app->rebuild_queue.entries[active].state = PLAYER_REBUILD_PENDING;
+            player_app_build_queue_edit(app, active, 0);
+        }
+    } else app->active_view = VIEW_LIBRARY;
     player_app_note_cancel(app, NK_UI_STR(LIBRARY_TOOLS_CANCELED));
 }
 
@@ -22051,7 +22107,12 @@ void player_app_start_setup_wizard(PlayerApp *app) {
     }
     app->content_flow_serial++;
     memset(&app->wizard, 0, sizeof(app->wizard));
-    app->wizard.step = WIZARD_STEP_WELCOME;
+    app->wizard.step = WIZARD_STEP_SELECT_GAME;
+    app->wizard.controls = player_wizard_controller(app);
+    app->wizard.name = !app->settings.nickname_asked && !app->settings_newer_schema;
+    app->wizard.updates = !app->settings.update_question_asked && !app->settings.check_updates_at_start &&
+                          !app->settings_newer_schema && !app->settings_unreadable &&
+                          !app->update_question_held && nk_platform_host_kind() != NK_HOST_ANDROID;
     app->wizard.extraction_result = NK_OK;
     app->wizard.iso_selected = (app->inspecting_game.iso_path[0] != '\0');
     /* The status line stays empty until something happens: the Game step
@@ -22059,10 +22120,63 @@ void player_app_start_setup_wizard(PlayerApp *app) {
     app->active_view = VIEW_SETUP_WIZARD;
 }
 
+bool player_wizard_controller(const PlayerApp *app) {
+    return app->settings.controller_connected || app->input_settings.pad_setup_offer == INPUT_PAD_SETUP_OFFER_NEW;
+}
+
+void player_app_wizard_look(PlayerApp *app, bool enhanced, bool ace) {
+    int i = player_app_find_added_game(app, &app->inspecting_game);
+    if (i < 0) return;
+    if ((app->settings.enhanced.library == PLAYER_PLAY_ENHANCED) != enhanced)
+        player_app_toggle_library_play_mode(app);
+    PlayerTitlePlay entry;
+    if (app->title_enhancements[i].available && title_play_entry(app, i, &entry)) {
+        entry.mode = enhanced && ace ? PLAYER_PLAY_ACE : PLAYER_PLAY_LIBRARY;
+        if (player_app_title_play_store(app, &entry)) {
+            maybe_persist_settings(app);
+            player_app_title_play_changed(app, i);
+        }
+    }
+}
+
+/* Only the successful library transaction starts a build. Back never repeats it. */
+void player_app_wizard_added(PlayerApp *app) {
+    int i = player_app_find_added_game(app, &app->inspecting_game);
+    if (i < 0 || app->wizard.extraction_complete) return;
+    app->selected_game_index = i;
+    app->wizard.extraction_complete = true;
+    app->wizard.step = WIZARD_STEP_LOOK;
+    app->active_view = VIEW_SETUP_WIZARD;
+    if (app->settings.enhanced.library == PLAYER_PLAY_ENHANCED &&
+        app->title_enhancements[i].available && !player_settings_title_play(&app->settings, app->games[i].disc_id))
+        player_app_wizard_look(app, true, true);
+    if (!app->wizard.skip_build && title_page_can_build_here(nk_platform_host_kind()) &&
+        !player_app_game_has_runtime(app, &app->games[i]) &&
+        !player_app_game_build_running(app, &app->games[i]) &&
+        !player_app_build_queue_place(app, app->games[i].disc_id, NULL) &&
+        player_app_build_queue_add(app, i)) {
+        player_app_rebuild_queue_step(app);
+    }
+}
+
+static void wizard_move(PlayerApp *app, int direction) {
+    int step = app->wizard.step;
+    do {
+        step += direction;
+    } while ((step == WIZARD_STEP_CONTROLS && !app->wizard.controls) ||
+             (step == WIZARD_STEP_NAME && !app->wizard.name) ||
+             (step == WIZARD_STEP_UPDATES && !app->wizard.updates));
+    app->wizard.step = step < WIZARD_STEP_LOOK ? WIZARD_STEP_INSPECT_VERIFY : (WizardStep)step;
+    if (step == WIZARD_STEP_PLAY && app->wizard.build_error.error_code[0]) {
+        app->last_error = app->wizard.build_error;
+        app->active_view = VIEW_ERROR;
+    }
+}
+
 static void player_app_wizard_step_forward(PlayerApp *app) {
     switch (app->wizard.step) {
         case WIZARD_STEP_WELCOME:
-            app->wizard.step = WIZARD_STEP_ONLINE_OPTIONS;
+            app->wizard.step = WIZARD_STEP_SELECT_GAME;
             break;
         case WIZARD_STEP_ONLINE_OPTIONS:
             app->wizard.step = WIZARD_STEP_SELECT_GAME;
@@ -22077,9 +22191,10 @@ static void player_app_wizard_step_forward(PlayerApp *app) {
             break;
         case WIZARD_STEP_INSPECT_VERIFY:
             if (app->wizard.extraction_complete) {
-                app->wizard.step = WIZARD_STEP_SYSTEM_FONTS;
-            } else if (app->inspecting_game.status == NK_STATUS_VERIFIED &&
-                       !app->wizard.is_extracting) {
+                app->wizard.step = WIZARD_STEP_LOOK;
+            } else if ((app->inspecting_game.status == NK_STATUS_VERIFIED ||
+                        app->inspecting_game.is_experimental) && !app->wizard.is_extracting) {
+                app->wizard.setup_copy = true;
                 player_app_wizard_begin_extraction(app);
             } else if (app->wizard.is_extracting) {
                 /* The only action exposed while the worker is active is
@@ -22089,6 +22204,15 @@ static void player_app_wizard_step_forward(PlayerApp *app) {
                 app->wizard.step = WIZARD_STEP_SELECT_GAME;
                 app->request_file_picker = true;
             }
+            break;
+        case WIZARD_STEP_LOOK:
+        case WIZARD_STEP_CONTROLS:
+        case WIZARD_STEP_NAME:
+        case WIZARD_STEP_UPDATES:
+            wizard_move(app, 1);
+            break;
+        case WIZARD_STEP_PLAY:
+            player_app_wizard_cancel(app);
             break;
         case WIZARD_STEP_SYSTEM_FONTS:
             app->wizard.font_confirmed = true;
@@ -22483,7 +22607,14 @@ void player_app_wizard_back(PlayerApp *app) {
             app->wizard.step = WIZARD_STEP_WELCOME;
             break;
         case WIZARD_STEP_SELECT_GAME:
-            app->wizard.step = WIZARD_STEP_ONLINE_OPTIONS;
+            player_app_wizard_cancel(app);
+            break;
+        case WIZARD_STEP_LOOK:
+        case WIZARD_STEP_CONTROLS:
+        case WIZARD_STEP_NAME:
+        case WIZARD_STEP_UPDATES:
+        case WIZARD_STEP_PLAY:
+            wizard_move(app, -1);
             break;
         case WIZARD_STEP_INSPECT_VERIFY:
             if (app->wizard.is_extracting) {
@@ -22563,6 +22694,8 @@ void player_app_wizard_reset_extraction(PlayerApp *app) {
     app->inspecting_game.extracted_audio_count = 0;
     app->inspecting_game.extracted_visual_count = 0;
     app->inspecting_game.extracted_layout_count = 0;
+    app->wizard.setup_copy = app->wizard.skip_build = app->wizard.notifications = false;
+    memset(&app->wizard.build_error, 0, sizeof(app->wizard.build_error));
     app->wizard.extraction_percent = 0;
     app->wizard.files_extracted = 0;
     app->wizard.total_files = 0;
@@ -22612,6 +22745,13 @@ void player_app_wizard_finish_extraction(PlayerApp *app, NkResult result,
     app->wizard.extraction_requested = false;
     app->wizard.extraction_cancel_requested = false;
     if (result == NK_OK) {
+        if (app->wizard.setup_copy && app->inspecting_game.assets_staged &&
+            app->inspecting_game.prepared_root[0]) {
+            app->wizard.extraction_failed = false;
+            app->wizard.extraction_percent = 100;
+            player_app_wizard_added(app);
+            return;
+        }
         app->wizard.extraction_complete = true;
         app->wizard.extraction_failed = false;
         app->wizard.extraction_percent = 100;
@@ -27859,6 +27999,16 @@ void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok) {
     PlayerRebuildEntry *entry = &queue->entries[active];
     if (player_app_rebuild_queue_owns_build(app) && app->build_session.is_cancelled)
         ok = false;
+    if (!ok && !app->build_session.is_cancelled && app->active_view == VIEW_SETUP_WIZARD &&
+        app->wizard.extraction_complete &&
+        player_rebuild_entry_game(app, entry) == player_app_find_added_game(app, &app->inspecting_game)) {
+        if (app->build_session.is_failed)
+            player_app_set_build_error(app, app->build_session.current_stage_name,
+                                       app->build_session.failure_boundary, app->build_session.log_file_path);
+        else player_app_set_package_revalidation_error(app, NULL, app->build_session.log_file_path);
+        app->wizard.build_error = app->last_error;
+        if (app->wizard.step != WIZARD_STEP_PLAY) app->active_view = VIEW_SETUP_WIZARD;
+    }
     entry->state = ok ? PLAYER_REBUILD_DONE : PLAYER_REBUILD_FAILED;
     /* The queue's own build is checked once, here: its check has reported. */
     if (queue->build_generation != 0 &&
@@ -28118,7 +28268,15 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                 continue;
             }
         }
-        if (!player_app_build_package_preflight(app, index, true)) {
+        /* A restart can leave a finished build in the queue before the cache is warm. */
+        if (entry->kind == PLAYER_QUEUE_BUILD && !entry->pinned &&
+            !player_runtime_cache_for_game(app, game) && player_app_game_has_runtime(app, game)) {
+            player_rebuild_queue_drop(queue, i--);
+            continue;
+        }
+        bool own = app->active_view == VIEW_SETUP_WIZARD && app->wizard.extraction_complete &&
+                   index == player_app_find_added_game(app, &app->inspecting_game);
+        if (!own && !player_app_build_package_preflight(app, index, true)) {
             /* This title's own inputs refuse the build (its card shows why);
                the rest of the queue goes on. */
             entry->state = PLAYER_REBUILD_FAILED;
@@ -28133,8 +28291,14 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         player_dev_log_add(app, "rebuild", "%s: %s started", entry->disc_id,
                            entry->kind == PLAYER_QUEUE_BUILD ? "build" : "rebuild");
         const PlayerView before = app->active_view;
-        bool in_setup = player_view_sets_up_disc(before);
+        bool in_setup = player_view_sets_up_disc(before) && !own;
         if (!player_app_start_package_build_view(app, index, false, NULL, entry)) {
+            if (own && app->active_view == VIEW_ERROR) {
+                app->last_error.return_view = VIEW_SETUP_WIZARD;
+                entry->state = PLAYER_REBUILD_FAILED;
+                player_rebuild_queue_settle(app);
+                return;
+            }
             if (in_setup && app->active_view == VIEW_ERROR) {
                 queue->deferred_start_error = app->last_error;
                 app->active_view = before;
@@ -28144,6 +28308,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
             (void)player_app_rebuild_queue_save(app);
             return;
         }
+        if (own && app->active_view == VIEW_PREREQ_CONSENT) app->wizard.waiting_tools = true;
         if (in_setup && app->active_view == VIEW_PREREQ_CONSENT) {
             /* The build needs the tools download. Its question waits until the disc is set
                up: this start is undone, and the next one, over the library, asks (#5910). */
@@ -28320,6 +28485,8 @@ bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
 }
 
 bool player_app_nickname_prompt_visible(const PlayerApp *app) {
+    if (app && app->active_view == VIEW_SETUP_WIZARD)
+        return app->wizard.step == WIZARD_STEP_NAME;
     return app && !app->settings.nickname_asked && !app->settings_newer_schema &&
            !app->nickname_prompt_held;
 }
@@ -28352,7 +28519,7 @@ bool player_app_update_question_visible(const PlayerApp *app) {
 void player_app_update_question_answer(PlayerApp *app, bool yes) {
     if (!app) return;
     app->settings.update_question_asked = true;
-    if (yes) app->settings.check_updates_at_start = true;
+    app->settings.check_updates_at_start = yes;
     player_dev_log_add(app, "settings", "question about newer versions answered: %s",
                        yes ? "Yes" : "No");
     maybe_persist_settings(app);

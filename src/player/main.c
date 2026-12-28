@@ -2002,6 +2002,14 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     if (use_next_ui && (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                         event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) &&
         player_ui_skip_start(player_ui_opening(next_ui))) return true;
+    if (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_CONTROLS &&
+        event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+        (event->gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH || event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST)) {
+        if (app->settings.confirm_east != (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST))
+            player_app_toggle_confirm_button(app);
+        player_app_wizard_next(app);
+        return true;
+    }
     event = player_back_as_escape(app, next_ui, event, &escape);
     if (use_next_ui && player_ui_opening(next_ui)->page == PLAYER_OPEN_WELCOME &&
         (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN))
@@ -2310,7 +2318,37 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
         case PLAYER_UI_WIZARD_OPEN_INPUT_FOLDER:
             player_ui_open_inspected_input_folder(app);
             break;
+        case PLAYER_UI_WIZARD_TEXT:
+            player_app_cycle_text_size(app);
+            break;
+        case PLAYER_UI_WIZARD_AUTHENTIC:
+        case PLAYER_UI_WIZARD_ENHANCED:
+        case PLAYER_UI_WIZARD_ACE: {
+            int i = player_app_find_added_game(app, &app->inspecting_game);
+            bool ace = i >= 0 && player_app_title_play_mode(app, i) == PLAYER_PLAY_ACE;
+            bool enhanced = op != PLAYER_UI_WIZARD_AUTHENTIC;
+            bool selected = enhanced == (app->settings.enhanced.library == PLAYER_PLAY_ENHANCED);
+            player_app_wizard_look(app, enhanced, op == PLAYER_UI_WIZARD_ACE ? !ace : !selected || ace);
+            if (op != PLAYER_UI_WIZARD_ACE && selected) player_app_wizard_next(app);
+            break;
+        }
+        case PLAYER_UI_WIZARD_EAST:
+        case PLAYER_UI_WIZARD_SOUTH:
+            if (app->settings.confirm_east != (op == PLAYER_UI_WIZARD_EAST))
+                player_app_toggle_confirm_button(app);
+            player_app_wizard_next(app);
+            break;
+        case PLAYER_UI_WIZARD_SKIP_BUILD:
         case PLAYER_UI_WIZARD_NEXT:
+            if (app->wizard.step == WIZARD_STEP_INSPECT_VERIFY && !app->wizard.is_extracting &&
+                !app->wizard.extraction_complete) {
+                app->wizard.skip_build = op == PLAYER_UI_WIZARD_SKIP_BUILD;
+                if (app->inspecting_game.is_experimental && !player_app_inspected_game_needs_staging(app)) {
+                    if (player_app_add_game(app, &app->inspecting_game)) player_app_wizard_added(app);
+                    else player_app_set_library_write_error(app);
+                    break;
+                }
+            }
             player_app_wizard_next(app);
             break;
         case PLAYER_UI_WIZARD_BACK:
@@ -2329,7 +2367,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             break;
         case PLAYER_UI_WIZARD_ADD_EXPERIMENTAL:
             if (player_app_add_game(app, &app->inspecting_game)) {
-                player_app_set_view(app, VIEW_LIBRARY);
+                player_app_wizard_added(app);
             } else {
                 player_app_set_library_write_error(app);
             }
@@ -2351,6 +2389,12 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             player_app_fonts_import_from_psp(app);
             break;
         case PLAYER_UI_WIZARD_FINISH: {
+            if (app->wizard.step == WIZARD_STEP_PLAY) {
+                int index = player_app_find_added_game(app, &app->inspecting_game);
+                player_app_wizard_cancel(app);
+                if (index >= 0) player_app_request_launch(app, index);
+                break;
+            }
             bool runtime_ready = app->inspecting_game.is_prepared;
             int idx = player_ui_wizard_save_title(app);
             if (idx >= 0 && runtime_ready) player_app_request_launch(app, idx);
@@ -2358,7 +2402,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             break;
         }
         case PLAYER_UI_WIZARD_GO_TO_LIBRARY:
-            (void)player_ui_wizard_save_title(app);
+            if (app->wizard.step != WIZARD_STEP_PLAY) (void)player_ui_wizard_save_title(app);
             if (app->active_view != VIEW_ERROR) player_app_wizard_cancel(app);
             break;
         case PLAYER_UI_WIZARD_TOGGLE_DEVELOPER:
@@ -3907,6 +3951,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_set_view(app, VIEW_ACCESSIBILITY_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE: player_app_cycle_interface_size(app); break;
+        case PLAYER_UI_SETTINGS_LANGUAGE: player_app_cycle_language(app); break;
         case PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE: player_app_cycle_text_size(app); break;
         case PLAYER_UI_SETTINGS_OPEN_ACE: player_app_set_view(app, VIEW_ACE_SETTINGS); break;
         case PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE: player_app_enhanced_page_cycle_mode(app); break;
@@ -4277,7 +4322,13 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_WIZARD) {
-        player_ui_wizard_apply(app, (PlayerUiWizardOp)action->primary);
+        if ((unsigned)action->primary == PLAYER_UI_WIZARD_MAP) {
+            player_pad_setup_begin(run);
+            if (input_settings_pad_setup_active(&app->input_settings)) {
+                app->wizard.mapping = true;
+                player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
+            }
+        } else player_ui_wizard_apply(app, (PlayerUiWizardOp)action->primary);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_DISC) {
@@ -4470,6 +4521,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_UPDATE_QUESTION) {
         const bool yes = action->choice_index == 1;
         player_app_update_question_answer(app, yes);
+        if (app->active_view == VIEW_SETUP_WIZARD) player_app_wizard_next(app);
         /* The check at start, now. A check already made in this run keeps its result. */
         if (yes && app->update.phase == PLAYER_UPDATE_IDLE) {
             app->update.from_start = true;
@@ -4492,11 +4544,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_WELCOME) {
         app->settings.welcome_done = true;
         (void)player_app_persist_settings(app);
-        if (action->choice_index == 0) {
-            player_app_start_setup_wizard(app);
-            player_app_wizard_next(app);
-            if (app->wizard.step == WIZARD_STEP_ONLINE_OPTIONS) player_app_wizard_next(app);
-        }
+        if (action->choice_index == 0) player_app_start_setup_wizard(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_START_WIZARD) {
@@ -10460,6 +10508,10 @@ static int player_open_window(PlayerRun *run) {
         player_show_start_failure(run, NK_UI_STR(ADAPTER_START_SDL_FAILED));
         return 1;
     }
+    SDL_Locale **locales = SDL_GetPreferredLocales(NULL);
+    if (locales && locales[0])
+        run->app.settings.device_language = player_device_language(locales[0]->language, locales[0]->country);
+    SDL_free(locales);
     /* SDL keeps the display awake from video start. The launcher is a menu that can stay open
        for hours, so the display and the PC may sleep as the system says (#3750); a game keeps
        the display awake only while it is played (sdl3vk_set_play_paused). */
@@ -10979,6 +11031,11 @@ static void player_pad_setup_finish(PlayerRun *run) {
 /* Once a frame. Leaving the page, by any way out, ends it. */
 static void player_frame_pad_setup(PlayerRun *run) {
     InputSettingsState *input = &run->app.input_settings;
+    if (run->app.wizard.mapping && !input_settings_pad_setup_active(input)) {
+        run->app.wizard.mapping = false;
+        if (run->app.active_view == VIEW_CONTROLLER_SETTINGS)
+            player_app_set_view(&run->app, VIEW_SETUP_WIZARD);
+    }
     if (!run->setup_joystick) return;
     if (!input_settings_pad_setup_active(input) || run->app.active_view != VIEW_CONTROLLER_SETTINGS) {
         player_pad_setup_close(run);
@@ -11365,8 +11422,29 @@ static void player_frame_events(PlayerRun *run) {
 static void player_build_host_tick(PlayerRun *run) {
     PackageBuildHostState now;
     package_builder_host_state(&run->app.build_session, &now);
+    PlayerApp *app = &run->app;
+    if (app->active_view == VIEW_SETUP_WIZARD) {
+        app->wizard.controls = player_wizard_controller(app);
+        if (!app->wizard.controls && app->wizard.step == WIZARD_STEP_CONTROLS)
+            player_app_wizard_next(app);
+    }
+    bool setup = nk_platform_host_kind() == NK_HOST_ANDROID && app->active_view == VIEW_SETUP_WIZARD &&
+                 app->wizard.extraction_complete && !strcmp(app->build_session.disc_id, app->inspecting_game.disc_id);
+    if (setup) {
+        bool running = now.running;
+        if (!running) app->wizard.updates = false;
+        else if (!app->wizard.notifications) {
+            app->wizard.notifications = true;
+            app->wizard.updates = player_host_setup_notifications(false);
+        }
+        if (app->wizard.step == WIZARD_STEP_UPDATES) {
+            if (running && app->wizard.updates) player_host_setup_notifications(true);
+            app->wizard.updates = false;
+            player_app_wizard_next(app);
+        }
+    }
     if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;
-    player_host_build_state(now.running, now.title, now.percent, now.process_id);
+    player_host_build_state(now.running, now.title, now.percent, now.process_id, setup);
     run->build_host_state = now;
 }
 
@@ -12230,7 +12308,8 @@ int main(int argc, char *argv[]) {
         player_apply_test_view(&run.app, run.test_view);
         player_ui_test_prepare_app(&run.ui_test, &run.app);
         player_ui_test_apply_motion(&run.ui_test, &run.app);
-        /* Only the named editor opens by itself. The update question waits for the library. */
+        /* The setup asks for the nickname; over the library only its own test view does. The
+           question about newer versions is there for a player whom the setup has not asked. */
         const bool first_start =
             run.test_view != NULL && strcmp(run.test_view, "first-start") == 0;
         const bool named_page = run.screenshot_path != NULL || run.test_view != NULL ||

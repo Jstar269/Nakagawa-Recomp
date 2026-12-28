@@ -3252,15 +3252,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertNotEqual(code.value, 259, "the hung child is still running")
 
     def test_empty_library_wizard_picker_and_font_confirmation(self) -> None:
-        run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN", "KEY_RETURN", "KEY_RETURN"))
+        run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN"))
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["view"], "library")
         self.assertEqual(frames[1]["view"], "wizard")
-        self.assertEqual(frames[1]["wizard_step"], "welcome")
-        self.assertEqual(frames[2]["wizard_step"], "online_options")
-        self.assertEqual(frames[3]["wizard_step"], "select_game")
-        self.assertEqual(frames[4]["picker"], "1")
+        self.assertEqual(frames[1]["wizard_step"], "select_game")
+        self.assertEqual(frames[2]["picker"], "1")
         self.assertNotEqual(frames[0]["pixels"], frames[1]["pixels"])
 
         fonts = self.run_player("wizard4", ("KEY_RETURN",))
@@ -13876,19 +13874,25 @@ class NativePlayerUiTests(unittest.TestCase):
         _, focus, requests, _ = self.update_question_run(settings=settings)
         self.assertEqual((focus, requests), ([], []), "a restart does not ask again")
 
-    def test_update_question_follows_welcome_on_a_first_start(self) -> None:
-        """#6152: holding Enter on a library choice never answers the update question."""
+    def test_the_run_that_showed_welcome_asks_nothing_over_the_library(self) -> None:
+        """#6152: TRY A DEMO and LOOK AROUND, held or not, open the library without a question. The
+        next start asks about newer versions, for a player whom the setup has not asked."""
         for steps in (1, 2):
             with self.subTest(steps=steps):
-                run, focus, requests, _ = self.update_question_run(
+                run, _, requests, _ = self.update_question_run(
                     *(("KEY_RIGHT", "WAIT_MS=100") * steps), "KEY_RETURN_HOLD",
                     "WAIT_MS=800", "KEY_RETURN_REPEAT", "KEY_RETURN_REPEAT", "WAIT_MS=200", settings={})
                 trail = self.focus_trail(run)
+                self.assertIn(str(0x67000010), trail)
                 self.assertNotIn(self.NICKNAME_KEY_Q, trail)
-                self.assertLess(trail.index(str(0x67000010)), trail.index(self.UPDATE_QUESTION_YES), trail)
-                self.assertTrue(run["settings"]["welcome_done"])
-                self.assertEqual((focus, requests), ([self.UPDATE_QUESTION_YES], []))
-                self.assertTrue(self.update_question_open_at_the_end(run))
+                self.assertNotIn(self.UPDATE_QUESTION_YES, trail)
+                self.assertEqual(requests, [])
+                self.assertFalse(self.update_question_open_at_the_end(run))
+                settings = run["settings"]
+                self.assertTrue(settings["welcome_done"])
+                self.assertFalse(settings["update_question_asked"])
+        again = self.update_question_run("WAIT_MS=800", settings={"welcome_done": True, "nickname_asked": True})[0]
+        self.assertTrue(self.update_question_open_at_the_end(again))
 
     def test_update_question_stays_down_where_it_does_not_belong(self) -> None:
         """#5840: not with Check at start on, a game running, no way to check (Android), nor in
@@ -15290,14 +15294,12 @@ class NativePlayerUiTests(unittest.TestCase):
     # empty library, Settings, the file picker and quit.
 
     def test_empty_library_starts_the_setup_wizard(self) -> None:
-        run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN", "KEY_RETURN"))
+        run = self.run_player("empty", ("KEY_RETURN",))
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["view"], "library")
         self.assertEqual(frames[1]["view"], "wizard")
-        self.assertEqual(frames[1]["wizard_step"], "welcome")
-        self.assertEqual(frames[2]["wizard_step"], "online_options")
-        self.assertEqual(frames[3]["wizard_step"], "select_game")
+        self.assertEqual(frames[1]["wizard_step"], "select_game")
 
     def test_library_shortcuts_reach_settings_picker_and_quit(self) -> None:
         settings = self.run_player("library", ("KEY_S",))
@@ -15378,15 +15380,36 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["wizard_step"], "select_game")
         self.assertEqual(frames[-1]["developer_mode"], "0", "Skip turns developer mode back off")
 
+    def test_wizard_skip_build_and_back(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            disc = Path(tmp) / "test.iso"
+            create_test_iso_with_executables(disc, build_plain_mips_elf(), disc_id="TEST00043",
+                                             title="Synthetic Disc")
+            for w, h, pct in ((1280, 720, 100), (960, 540, 150)):
+                with self.subTest(width=w):
+                    wait = "WAIT_LAID_OUT=5000"
+                    run = self.run_player("wizard2", (
+                        f"DROP_FILE={disc}", wait, f"MOUSE_ON={0x4304}", "TOUCH_DOWN", "TOUCH_UP",
+                        wait, "KEY_RETURN", wait, "KEY_ESCAPE", wait, "KEY_RETURN", wait,
+                        f"MOUSE_ON={0x430D}", "TOUCH_DOWN", "TOUCH_UP", "PAD_START", wait,
+                        "KEY_RIGHT", "KEY_RETURN",
+                    ), width=w, height=h, settings={"text_size": pct})
+                    frames, settings = run["frames"], run["settings"]
+                    assert isinstance(frames, list) and isinstance(settings, dict)
+                    steps = [step for step, _ in itertools.groupby(f["wizard_step"] for f in frames)]
+                    self.assertEqual(steps, ["select_game", "inspect_verify", "look", "name",
+                                             "look", "name", "updates", "play"])
+                    self.assertEqual(settings["game_language"], 0)
+                    self.assertTrue(settings["nickname_asked"] and settings["update_question_asked"])
+                    self.assertFalse(settings["check_updates_at_start"])
+
     def test_next_ui_wizard_runs_the_first_run_path(self) -> None:
-        run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN", "KEY_RETURN", "KEY_RETURN"))
+        run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN"))
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[1]["view"], "wizard")
-        self.assertEqual(frames[1]["wizard_step"], "welcome")
-        self.assertEqual(frames[2]["wizard_step"], "online_options")
-        self.assertEqual(frames[3]["wizard_step"], "select_game")
-        self.assertEqual(frames[4]["picker"], "1",
+        self.assertEqual(frames[1]["wizard_step"], "select_game")
+        self.assertEqual(frames[2]["picker"], "1",
                          "Choose a disc image is the focused action on Select game")
 
         fonts = self.run_player("wizard4", ("KEY_RETURN",))

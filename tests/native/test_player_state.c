@@ -14360,6 +14360,15 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     player_app_prereq_cancel(app);
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_LIBRARY && queue->paused);
+    assert(player_app_build_queue_remove(app, app->games[0].disc_id));
+    player_app_start_setup_wizard(app);
+    app->inspecting_game = app->games[0];
+    player_app_wizard_added(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+    player_app_prereq_cancel(app);
+    assert(!queue->active && app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+    assert(player_app_build_queue_add(app, 0));
+    player_app_build_queue_pause(app);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     package_builder_test_download_available = false;
 #endif
@@ -14371,6 +14380,30 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_SETUP_WIZARD && queue_case_builds(app, 0));
     queue_case_finish_build(app, true);
+    queue_case_end(app);
+    /* The wizard's own game goes into the durable queue once. */
+    app = queue_case_begin(root, 1);
+    app->inspecting_game = app->games[0];
+    player_app_start_setup_wizard(app);
+    app->wizard.skip_build = true;
+    player_app_wizard_added(app);
+    assert(app->wizard.step == WIZARD_STEP_LOOK && !app->rebuild_queue.active);
+    player_app_start_setup_wizard(app);
+    player_app_wizard_added(app);
+    assert(queue_case_builds(app, 0));
+    player_app_wizard_back(app);
+    player_app_wizard_next(app);
+    assert(app->rebuild_queue.count == 1 && queue_case_builds(app, 0));
+    PlayerApp *restart = calloc(1, sizeof(*restart));
+    assert(restart);
+    snprintf(restart->runtime_root, sizeof(restart->runtime_root), "%s", root);
+    snprintf(restart->settings_path, sizeof(restart->settings_path), "%s", app->settings_path);
+    assert(player_app_rebuild_queue_load(restart) && restart->rebuild_queue.count == 1);
+    assert(restart->rebuild_queue.entries[0].state == PLAYER_REBUILD_PENDING);
+    free(restart);
+    queue_case_finish_build(app, false);
+    while (app->wizard.step != WIZARD_STEP_PLAY) player_app_wizard_next(app);
+    assert(app->active_view == VIEW_ERROR && app->last_error.error_code[0]);
     queue_case_end(app);
     puts("[PLAYER_STATE_TEST] the queue's build tools question waits for a disc setup PASS");
 }
@@ -33102,7 +33135,7 @@ static void assert_cull_build_matches_line(const PlayerApp *app, int index) {
     memset(&config, 0, sizeof(config));
     PlayerPlayResolved play;
     player_play_config_session(&app->settings, game->disc_id,
-                               player_game_has_timing_package(game), false, &config, &play);
+                               player_app_title_60hz_on(app, index), false, &config, &play);
     bool line_cull = strstr(config.ace_spec, ";cull=on") != NULL;
     bool usable = app->title_enhancements[index].cull_available;
     if (with_hook != (line_cull && usable)) {
@@ -33585,7 +33618,8 @@ static void test_play_mode_settings(void) {
         assert(app->settings.enhanced.part[PLAYER_PART_CULL] == 0);
         player_app_cycle_title_play_mode(app, 2);                     /* Ace -> library */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_LIBRARY);
-        assert(!app->games[2].enhancement_package_id[0]);
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !player_app_title_60hz_on(app, 2));
         /* The library's play mode reselects every title's build: with the session's 60 FPS
            switch, a title following the library on Enhanced runs its timing package, and the
            library turned to Authentic runs none. Failing before: the toggle kept the timing
@@ -33595,13 +33629,14 @@ static void test_play_mode_settings(void) {
         assert(player_game_has_timing_package(&app->games[2]));
         player_app_toggle_library_play_mode(app);                     /* Enhanced -> Authentic */
         assert(app->settings.enhanced.library == PLAYER_PLAY_AUTHENTIC);
-        assert(!app->games[2].enhancement_package_id[0] &&
-               !player_game_has_timing_package(&app->games[2]));
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !player_app_title_60hz_on(app, 2));
         player_app_toggle_library_play_mode(app);                     /* Authentic -> Enhanced */
         assert(app->settings.enhanced.library == PLAYER_PLAY_ENHANCED);
         assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         player_app_set_experimental_60hz_session(app, false);
-        assert(!app->games[2].enhancement_package_id[0]);
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !player_app_title_60hz_on(app, 2));
         /* The culling package alone carries no timing package. */
         GameRecord hook_only = app->games[2];
         snprintf(hook_only.enhancement_package_id, sizeof(hook_only.enhancement_package_id),
@@ -33657,9 +33692,10 @@ static void test_play_mode_settings(void) {
     app->settings.enhanced.library = PLAYER_PLAY_AUTHENTIC;
     player_app_set_experimental_60hz_session(app, true);
     assert(!player_app_title_60hz_on(app, 2));
-    assert(app->games[2].enhancement_package_id[0] == '\0');
+    assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+           !player_app_title_60hz_on(app, 2));
     player_play_resolve(&app->settings, "TEST90003", &r);
-    player_play_apply_logic_60(&r, app->games[2].enhancement_package_id[0] != '\0');
+    player_play_apply_logic_60(&r, player_app_title_60hz_on(app, 2));
     assert(!r.on && r.mode == PLAYER_PLAY_AUTHENTIC && !r.logic_60);
     assert(player_play_launch_line(&r, line, sizeof(line)) && strcmp(line, "off") == 0);
     player_app_set_experimental_60hz_session(app, false);
@@ -33671,14 +33707,15 @@ static void test_play_mode_settings(void) {
     assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
     player_play_resolve(&app->settings, "TEST90003", &r);
     assert(r.mode == PLAYER_PLAY_ENHANCED && !r.logic_60);
-    player_play_apply_logic_60(&r, app->games[2].enhancement_package_id[0] != '\0');
+    player_play_apply_logic_60(&r, player_app_title_60hz_on(app, 2));
     assert(r.on && r.mode == PLAYER_PLAY_ACE && r.logic_60 && r.part[PLAYER_PART_SMOOTH] == 0);
     assert(player_play_launch_line(&r, line, sizeof(line)) &&
            strcmp(line, "v1;tier=ace;af=16;text=off;readout=on;notice=on;wide=off;"
                         "smooth=off;sas=off;tess=off;twin=off") == 0);
     assert(!player_app_title_60hz_on(app, 1) && app->games[1].enhancement_package_id[0] == '\0');
     player_app_set_experimental_60hz_session(app, false);
-    assert(app->games[2].enhancement_package_id[0] == '\0');
+    assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+           !player_app_title_60hz_on(app, 2));
     /* Ace's own off switch on a title that follows the library is an entry of its own: it is
        kept and saved (section 10.9), and holds once the title chooses Ace. */
     player_app_set_title_60hz(app, 1, false);
@@ -40371,7 +40408,7 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
         assert(!app->is_game_running);
     }
 
-    /* The valid timing package must never answer a missing stock package. */
+    /* The headless acceptance checkpoint still requires the stock executable. */
     write_text_file(declaration, timing_declaration);
     player_app_refresh_title_enhancements(app);
     assert(strcmp(app->games[0].enhancement_package_id, timing_id) == 0);
@@ -40385,6 +40422,24 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
     assert(nk_platform_path_missing(report_path) && !app->is_game_running);
     assert(player_app_title_60hz_saved(app, disc_id));
 
+    /* With only the timing package, all three modes use its executable. */
+    app->headless_accept_presented_frames = 0;
+    for (int mode = 0; mode < 3; mode++) {
+        app->inspecting_game = app->games[0];
+        player_app_wizard_look(app, mode != 0, mode == 2);
+        player_app_refresh_title_enhancements(app);
+        assert(strcmp(app->games[0].enhancement_package_id, timing_id) == 0);
+        assert(player_app_launch_game(app, 0));
+        assert(strstr(app->launch_session.executable_path, "-enhanced-fixture-60hz"));
+        assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+        RepeatLaunchReport report = read_repeat_launch_report(report_path);
+        assert(report.valid && remove(report_path) == 0);
+        assert(strcmp(report.logic_60, mode == 2 ? "1" : "0") == 0);
+        assert(mode == 0 ? strcmp(report.ace, "off") == 0 :
+               strstr(report.ace, mode == 2 ? "tier=ace" : "tier=enhanced") != NULL);
+        app->launch_time_ms = 1000u;
+        assert(player_app_monitor_game_session(app, 1600u));
+    }
     native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", NULL);
     native_test_set_env("SR_EXPERIMENTAL_60HZ", NULL);
     native_test_set_env("SR_ACE", NULL);
@@ -40406,6 +40461,7 @@ static const struct { const char *name, *why; } k_authentic_settings[] = {
     {"SR_PRESENT_SCALING", "how the finished picture is fitted to the window"},
     {"SR_VSYNC", "how the finished picture is shown"},
     {"SR_MASTER_VOLUME", "the volume, as on a PSP"},
+    {"SR_GAME_LANGUAGE", "the PSP system language"},
     {"SR_NICKNAME", "the PSP's own setting"},
     {"SR_REDUCE_MOTION", "Nakagawa's menus over the game"},
     {"SR_RENDER_SCALE_NOT_KEPT", "Performance mode: what a row of Nakagawa's pause menu says"},
@@ -40521,7 +40577,7 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"welcome_done", "true"},
     {"check_updates_at_start", "true"}, {"update_question_asked", "true"}, {"discord_presence", "true"},
     {"achievements_enabled", "true"}, {"download_cover_art", "true"}, {"cheats", "true"},
-    {"rebuild_prompt_version", "\"0.1.0\""}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},
+    {"rebuild_prompt_version", "\"0.1.0\""}, {"game_language", "7"}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},
     {"master_volume", "35"}, {"pause_in_background", "true"}, {"confirm_button", "\"east\""},
     {"steam_artwork", "true"},
     {"performance_mode", "true"},   /* in a start of its own: it would hide what it holds */
@@ -40719,6 +40775,7 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
     /* The settings: the library's Authentic and the game's own, with online play and local play, then
        the game's own once more in Performance mode. */
     char *fresh = authentic_start(&w);
+    authentic_expect(fresh, "SR_GAME_LANGUAGE", "1");
     authentic_stop(&w);
     for (int round = 0; round < 3; round++) {
         NkDiscordActivity activity;
@@ -40729,6 +40786,7 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
         assert(dev_log_contains(w.app, "started TEST00001 (Synthetic walk), Authentic"));
         authentic_expect(env, "SR_RESOLUTION_SCALE", "1");
         authentic_expect(env, "SR_ACE", "off");
+        authentic_expect(env, "SR_GAME_LANGUAGE", "7");
         authentic_expect(env, "SR_TEX_REPLACE", "");
         authentic_expect(env, "SR_CHEATS", "0");
         authentic_expect(env, "SR_FAST_FORWARD_SPEED", "3");
@@ -41185,6 +41243,12 @@ static void test_player_nickname(void) {
     player_app_init(app);
     assert(player_app_load_settings(app, path) == NK_OK);
     assert(strcmp(app->settings.nickname, "Player") == 0 && app->settings.nickname_asked);
+
+    assert(player_device_language("zh", "HK") == 10 && player_device_language("zh", "CN") == 11);
+    assert(player_device_language("ja", NULL) == 0 && player_device_language("xx", NULL) == 1);
+    assert(app->settings.game_language == 0);
+    player_app_cycle_language(app);
+    assert(player_app_load_settings(back, path) == NK_OK && back->settings.game_language == 1);
 
     /* A true first run, with no settings.json at all: "Player", and the prompt asks. */
     nk_remove_utf8(path);
@@ -44037,7 +44101,7 @@ static void test_missing_file_to_add_says_so(void) {
     assert(!app->wizard.extraction_requested && !app->wizard.extraction_cancel_requested);
     player_app_wizard_reset_extraction(app);
     player_app_start_setup_wizard(app);
-    assert(app->wizard.step == WIZARD_STEP_WELCOME && !app->wizard.is_extracting);
+    assert(app->wizard.step == WIZARD_STEP_SELECT_GAME && !app->wizard.is_extracting);
 
     /* A file that is there, a folder and no path at all are not missing. */
     (void)snprintf(kept, sizeof(kept), "%s", "player_state_missing_file_kept.iso");
@@ -50433,16 +50497,11 @@ static int run_player_state_test(int argc, char **argv) {
 
         player_app_start_setup_wizard(wiz);
         assert(wiz->active_view == VIEW_SETUP_WIZARD);
-        assert(wiz->wizard.step == WIZARD_STEP_WELCOME);
+        assert(wiz->wizard.step == WIZARD_STEP_SELECT_GAME);
         /* The Game step draws the status line as the reason no disc is chosen:
            a new wizard has nothing to report (the walkthrough saw a welcome
            sentence there in the warning colour). */
         assert(wiz->wizard.status_message[0] == '\0');
-
-        player_app_wizard_next(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_next(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_SELECT_GAME);
 
         /* Moving next without selected ISO requests file picker */
         wiz->request_file_picker = false;
@@ -50494,7 +50553,7 @@ static int run_player_state_test(int argc, char **argv) {
         assert(wiz->game_count == 1);
         assert(player_app_find_game_by_disc_id(wiz, "UCUS98701") == 0);
         assert(wiz->games[0].extracted_asset_count == 4);
-        assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
+        assert(wiz->active_view == VIEW_SETUP_WIZARD);
         static NkLibrary persisted;  /* too large for the stack (NK_MAX_GAMES) */
         assert(nk_library_load(&persisted, staged_library_path) == NK_OK);
         const NkGameEntry *persisted_game = nk_library_find_by_disc_id(&persisted, "UCUS98701");
@@ -50502,22 +50561,26 @@ static int run_player_state_test(int argc, char **argv) {
         assert(persisted_game->assets_staged == true);
         assert(persisted_game->extracted_audio_count == 1);
         player_app_wizard_finish_extraction(wiz, NK_OK, NULL);
-        assert(wiz->wizard.step == WIZARD_STEP_READY_LAUNCH);
-        assert(wiz->wizard.extraction_complete == true);
-        assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
-
-        /* Back navigation */
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_SYSTEM_FONTS);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_SELECT_GAME);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_WELCOME);
-        player_app_wizard_back(wiz);
+        assert(wiz->wizard.step == WIZARD_STEP_LOOK && wiz->wizard.extraction_complete);
+        assert(wiz->active_view == VIEW_SETUP_WIZARD);
+        for (int mask = 0; mask < 8; mask++) {
+            wiz->wizard.controls = (mask & 1) != 0;
+            wiz->wizard.name = (mask & 2) != 0;
+            wiz->wizard.updates = (mask & 4) != 0;
+            for (int bit = 0; bit < 3; bit++) {
+                if (!(mask & (1 << bit))) continue;
+                player_app_wizard_next(wiz);
+                assert(wiz->wizard.step == WIZARD_STEP_CONTROLS + bit);
+            }
+            player_app_wizard_next(wiz);
+            assert(wiz->wizard.step == WIZARD_STEP_PLAY);
+            while (wiz->wizard.step > WIZARD_STEP_LOOK) player_app_wizard_back(wiz);
+            player_app_wizard_back(wiz);
+            assert(wiz->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+            player_app_wizard_next(wiz);
+            assert(wiz->wizard.step == WIZARD_STEP_LOOK && !wiz->wizard.extraction_requested);
+        }
+        player_app_wizard_cancel(wiz);
         assert(wiz->active_view == VIEW_LIBRARY);
         remove(staged_library_path);
         {
@@ -53811,7 +53874,7 @@ static int run_player_state_test(int argc, char **argv) {
             assert(!x_app->title_enhancements[1].available);
             assert(x_app->title_enhancements[1].problem[0] == '\0');
             assert(!player_app_title_60hz_on(x_app, 0));
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             assert(x_app->games[1].enhancement_package_id[0] == '\0');
             /* Remove from library also plans the title's enhanced build. */
             {
@@ -53841,7 +53904,7 @@ static int run_player_state_test(int argc, char **argv) {
                Authentic, and never saved. With the library's default Authentic it selects
                nothing (docs/ENHANCEMENT_CONTRACT.md section 10.5); on Enhanced, it does. */
             player_app_set_experimental_60hz_session(x_app, true);
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             x_app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
             player_app_set_experimental_60hz_session(x_app, true);
             assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
@@ -53854,7 +53917,7 @@ static int run_player_state_test(int argc, char **argv) {
             assert(x_reload->settings.vsync == x_app->settings.vsync);
             assert(x_reload->settings.title_play_count == 0);
             player_app_set_experimental_60hz_session(x_app, false);
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             x_app->settings.enhanced.library = PLAYER_PLAY_AUTHENTIC;
 
             /* The per-title switch: Ace with its 60 FPS game logic, saved,
@@ -53931,7 +53994,7 @@ static int run_player_state_test(int argc, char **argv) {
 
             /* Off again: the authentic package, and Ace saved with that part off. */
             player_app_set_title_60hz(x_app, 0, false);
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             memset(x_reload, 0, sizeof(*x_reload));
             assert(player_app_load_settings(x_reload, test_settings_path) == NK_OK);
             assert(!player_app_title_60hz_saved(x_reload, "TEST80001"));
@@ -55296,10 +55359,13 @@ static int run_player_state_test(int argc, char **argv) {
             block_work.game.enhancement_hook_only = true;
             assert(player_launch_achievements_block(&block_work) == NULL);
             block_work.game.enhancement_hook_only = false;
+            assert(player_launch_achievements_block(&block_work) == NULL);
+            block_work.timing_enabled = true;
             assert(player_launch_achievements_block(&block_work) != NULL &&
                    strstr(player_launch_achievements_block(&block_work), "60 FPS") != NULL);
             assert(player_launch_achievements_block(NULL) == NULL);
             block_work.game.enhancement_package_id[0] = '\0';
+            block_work.timing_enabled = false;
 
             /* #5659: a title file that loads its game at address 0 (Hot Shots Tennis is the one
                here) keeps the game's memory outside the PSP addresses the achievements read, so
@@ -55349,6 +55415,7 @@ static int run_player_state_test(int argc, char **argv) {
                 } else {
                     snprintf(block_work.game.enhancement_package_id,
                              sizeof(block_work.game.enhancement_package_id), "synthetic-60");
+                    block_work.timing_enabled = true;
                 }
                 const char *why = player_launch_achievements_block(&block_work);
                 assert(why != NULL);
@@ -55873,19 +55940,10 @@ static int run_player_state_test(int argc, char **argv) {
         dev->settings.developer_mode = true;
         dev->active_view = VIEW_ONLINE_SETTINGS;
 
-        /* The wizard step: Welcome -> Developer -> Select game, and skipping
-           turns developer mode off. Every first run passes through it: it needs no game. */
-        dev->active_view = VIEW_SETUP_WIZARD;
-        dev->wizard.step = WIZARD_STEP_WELCOME;
-        player_app_wizard_next(dev);
-        assert(dev->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_skip_options(dev);
-        assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME);
-        assert(!dev->settings.developer_mode);
+        player_app_start_setup_wizard(dev);
+        assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME && dev->settings.developer_mode);
         player_app_wizard_back(dev);
-        assert(dev->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_next(dev);
-        assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME);
+        assert(dev->active_view == VIEW_LIBRARY && dev->settings.developer_mode);
         assert(dev->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
         free(dev);
     }
@@ -58103,23 +58161,16 @@ static int run_player_state_test(int argc, char **argv) {
             assert(rep->launch_session.output_relay != NULL);
             rep->launch_time_ms = 52000;
             assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
-            assert(nk_launch_test_feed_output(hold_event_path, flood, sizeof(flood)));
-            assert(append_runtime_event(hold_event_path,
-                                        "BOOT_EVENT phase=window_ready backend=vulkan t_ns=1\n"));
-            for (int i = 1; i <= 70; ++i) {
-                char probe[48];
-                snprintf(probe, sizeof(probe), "BOOT_EVENT phase=probe n=%d\n", i);
-                assert(append_runtime_event(hold_event_path, probe));
-            }
-            for (size_t sent = 0; sent <= NK_LAUNCH_RUN_LOG_MAX_BYTES; sent += sizeof(flood)) {
-                assert(nk_launch_test_feed_output(hold_event_path, flood, sizeof(flood)));
-            }
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_LINES", "");
+            set_environment_value("NK_REPEAT_LAUNCH_BOOT_PHASE", "");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_EVENTS", "");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_BYTES", "");
             assert(player_app_monitor_game_session(rep, 53000));
             assert(strcmp(rep->last_error.error_code, "RUNTIME_ERROR_EXIT") == 0);
             assert(strcmp(rep->last_error.log_file_path, run_log_last) == 0);
             char *kept = read_text_file(run_log_last);
             assert(strstr(kept, "phase=window_ready") == NULL &&
-                   strstr(kept, "BOOT_EVENT phase=probe n=70\n") != NULL);
+                   strstr(kept, "BOOT_EVENT phase=synthetic-later n=70\n") != NULL);
             free(kept);
             assert(player_app_format_error_report(rep, "test", report_text,
                                                   sizeof(report_text)) > 0);

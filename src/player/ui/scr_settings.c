@@ -3530,7 +3530,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 account_sentence = nk_ui_text_break(ui, nk_ui_frame_text(ui, sentence),
                                                     &sentence_style, inner - 32.0f);
             }
-            WizardRow rows[12]; /* includes Discord status, Show news and the account row */
+            const char *language = safe_text(model->language, NK_UI_STR(SETTINGS_AUTOMATIC));
+            WizardRow rows[13]; /* includes Discord status, Show news and the account row */
             /* Steam artwork (#2810): only where Add to Steam can work, or while it is stored On. */
             const bool steam_art_row = model->steam_art_available || model->steam_art;
             size_t row_count = 0u;
@@ -3542,6 +3543,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                                 settings_on_off(model->discord_presence),
                                                 discord_sentence};
             }
+            rows[row_count++] = (WizardRow){NK_UI_STR(GAME_LANGUAGE), language, ""};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_NICKNAME), "", SCR_NICKNAME_SENTENCE};
             rows[row_count++] = (WizardRow){settings_online_play_name(model), online_play_value,
                                             online_play_sentence};
@@ -3584,6 +3586,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_DEVELOPER;
             if (discord_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_DISCORD;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NICKNAME;
+            nav.order[nav.count++] = PLAYER_UI_ID_LANGUAGE;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
             if (cover_art_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
@@ -3625,6 +3628,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     *result = settings_op(PLAYER_UI_SETTINGS_EDIT_NICKNAME);
                 }
             }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_LANGUAGE);
+            if (scr_wizard_value(ui, PLAYER_UI_ID_LANGUAGE, SET_ID_TEXT + 0xBE0u, NK_UI_STR(GAME_LANGUAGE),
+                                 language, "", false, inner - 32.0f, &column))
+                *result = settings_op(PLAYER_UI_SETTINGS_LANGUAGE);
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY);
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY, SET_ID_TEXT + 0xA8u,
                                  settings_online_play_name(model), online_play_value, online_play_sentence,
