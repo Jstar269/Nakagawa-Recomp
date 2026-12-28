@@ -265,8 +265,10 @@ def _function_body(source: str, head: str) -> str:
 _GDI_CAPTION_HARNESS = r'''
 #include "recomp.h"
 #include <windows.h>
+#include "dialog_ui.h"   /* DIALOG_UI_WINDOW_MIN_W and _H */
 #include <wchar.h>
 static void gui_render_notice_dismiss(void) {}
+static int gui_gdi_dialog_take_key(WPARAM key, LPARAM state) { (void)key; (void)state; return 0; }
 @FUNCTIONS@
 static int check(const char *title, const wchar_t *want) {
     wchar_t got[256] = L"";
