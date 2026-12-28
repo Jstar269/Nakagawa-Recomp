@@ -673,16 +673,18 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                             : can_build ? NK_UI_STR(WIZARD_FILES_STAGED_TITLE)
                                         : NK_UI_STR(WIZARD_DISC_BADGE_STAGED),
                     NK_UI_TYPE_TITLE_XL, theme->paper);
-        if (scr_wizard_box_begin(ui, model->runtime_ready ? theme->ready : theme->warning)) {
+        const uint32_t tone = model->building ? theme->accent_dark
+                            : model->runtime_ready ? theme->ready : theme->warning;
+        if (scr_wizard_box_begin(ui, tone)) {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_2);
             if (nk_ui_begin_container(ui, WIZ_ID_TEXT + 0x20u, &row, NULL)) {
                 (void)snprintf(line, sizeof(line), NK_UI_STR(ADAPTER_QUEUE_BUILD_PROGRESS), model->percent);
                 nk_ui_status_pill(ui, WIZ_ID_TEXT + 0x21u,
-                                  model->runtime_ready ? FLOW_MARK_DOT : FLOW_MARK_TRIANGLE,
+                                  model->building ? FLOW_MARK_DIAMOND
+                                      : model->runtime_ready ? FLOW_MARK_DOT : FLOW_MARK_TRIANGLE,
                                   model->building ? line : model->runtime_ready ? NK_UI_STR(WIZARD_READY_TO_PLAY)
-                                                                 : NK_UI_STR(WIZARD_DISC_BADGE_STAGED),
-                                  model->runtime_ready ? theme->ready : theme->warning);
+                                                                 : NK_UI_STR(WIZARD_DISC_BADGE_STAGED), tone);
                 if (model->disc_id != NULL && model->disc_id[0] != '\0') {
                     nk_ui_tag(ui, WIZ_ID_TEXT + 0x22u, model->disc_id);
                 }
