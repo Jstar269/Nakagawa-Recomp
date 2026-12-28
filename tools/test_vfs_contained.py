@@ -298,12 +298,21 @@ class TestSeamPortability(unittest.TestCase):
         self.assertIn("defined(O_DIRECTORY)", text,
                       "backend selection must be a capability probe, not a platform guess")
 
+    def test_windows_chstat_preserves_missing_path_errors(self):
+        # #5622. Check the verified open even on hosts without Windows.
+        seam = SEAM_H.read_text(encoding="utf-8")
+        chstat = seam.split("sr_cd_chstat(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("sr_vfs_open_verified_wide(", chstat)
+        self.assertIn("ERROR_FILE_NOT_FOUND", chstat)
+        self.assertIn("ERROR_PATH_NOT_FOUND", chstat)
+        self.assertIn("SR_CD_NOT_FOUND", chstat)
+
     def test_linux_guest_file_io_uses_the_containment_seam(self):
         hle = hle_sources.text()
         self.assertIn("ms0_fopen_guest_utf8(path, mode, existence, &open_status)", hle)
         self.assertIn("sr_cd_rename_leaf(&root, old_rel, slash ? slash + 1 : new_rel)", hle)
         self.assertIn("sr_cd_mkdir_leaf(&root, rel)", hle)
-        self.assertIn("sr_cd_delete_file(&root, rel)", hle)
+        self.assertIn("sr_cd_delete_file_ex(&root, rel, 1)", hle)
         self.assertIn("return sr_cd_psp_error(status);", hle)
 
 

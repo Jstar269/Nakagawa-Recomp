@@ -44,6 +44,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -377,6 +378,7 @@ static int write_launch_environment_probe(void) {
     const char *scale_not_kept = getenv("SR_RENDER_SCALE_NOT_KEPT");
     const char *confirm_button = getenv("SR_CONFIRM_BUTTON");
     const char *ace = getenv("SR_ACE");
+    const char *captions = getenv("SR_MOVIE_CAPTIONS");
     const char *ace_load_auto = getenv("SR_ACE_LOAD_AUTO");
     const char *ff_speed = getenv("SR_FAST_FORWARD_SPEED");
     const char *ace_report = getenv("SR_ACE_REPORT");
@@ -433,6 +435,7 @@ static int write_launch_environment_probe(void) {
                      "SR_RENDER_SCALE_NOT_KEPT=%s\n"
                      "SR_CONFIRM_BUTTON=%s\n"
                      "SR_ACE=%s\n"
+                     "SR_MOVIE_CAPTIONS=%s\n"
                      "SR_ACE_LOAD_AUTO=%s\n"
                      "SR_FAST_FORWARD_SPEED=%s\n"
                      "SR_ACE_REPORT=%s\n"
@@ -485,6 +488,7 @@ static int write_launch_environment_probe(void) {
                      scale_not_kept ? scale_not_kept : "<unset>",
                      confirm_button ? confirm_button : "<unset>",
                      ace ? ace : "<unset>",
+                     captions ? captions : "<unset>",
                      ace_load_auto ? ace_load_auto : "<unset>",
                      ff_speed ? ff_speed : "<unset>",
                      ace_report ? ace_report : "<unset>",
@@ -780,6 +784,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     char *old_ace = capture_environment_value("SR_ACE", &had_ace);
     set_environment_value("SR_ACE", "v1;af=16;text=on;readout=on;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off");
     bool had_ace_load_auto;
+    bool had_captions;
+    char *old_captions = capture_environment_value("SR_MOVIE_CAPTIONS", &had_captions);
+    set_environment_value("SR_MOVIE_CAPTIONS", "parent.txt");
     char *old_ace_load_auto = capture_environment_value("SR_ACE_LOAD_AUTO", &had_ace_load_auto);
     set_environment_value("SR_ACE_LOAD_AUTO", "1");
     bool had_ace_report;
@@ -1087,6 +1094,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "poisoned-parent-choices") == NULL);
     assert(strcmp(session.config.ace_spec, "off") == 0);   /* prepare_session's default */
     assert(strstr(observed, "SR_ACE=off\n") != NULL);
+    assert(strstr(observed, "SR_MOVIE_CAPTIONS=\n"));
     assert(strstr(observed, "SR_ACE_REPORT=\n") != NULL);   /* the parent's path is masked */
     assert(strstr(observed, "poisoned-parent-report") == NULL);
     assert(strstr(observed, "SR_TEX_REPLACE=\n") != NULL);  /* and the parent's pack */
@@ -1130,6 +1138,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     /* An enhanced session (prepare copies the id from the entry) turns 60 Hz on. */
     snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id),
              "fixture-60hz");
+    session.config.timing_enabled = true;
     session.config.developer_mode = true;
     session.config.reduce_motion = NK_REDUCE_MOTION_OFF;
     session.config.render_scale_not_kept = true;
@@ -1505,10 +1514,13 @@ static void test_no_iso_child_environment(const char *test_executable,
         session.config.low_latency = false;
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_LOW_LATENCY=measure\n") != NULL);
+        /* Authentic: the clocks off as well as every part. */
+        session.config.timing_enabled = false;
         snprintf(session.config.ace_spec, sizeof(session.config.ace_spec), "off");
         session.enhancement_package_id[0] = '\0';
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_LOW_LATENCY=off\n") != NULL);
+        session.config.timing_enabled = true;
         memcpy(session.config.ace_spec, ace_line, sizeof(ace_line));
         memcpy(session.enhancement_package_id, package, sizeof(package));
         set_environment_value("SR_LOW_LATENCY", "on");
@@ -1519,6 +1531,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     restore_environment_value("SR_CODE_CAPTURE", old_code_capture, had_code_capture);
     free(old_code_capture);
     session.enhancement_package_id[0] = '\0';
+    session.config.timing_enabled = false;
     /* An offset past 65535 keeps Online play off for the launch, file and all. */
     session.config.online_play_port_offset = 70000u;
     run_probe(&session, report_path, observed, sizeof(observed));
@@ -1613,6 +1626,7 @@ static void test_no_iso_child_environment(const char *test_executable,
        (an enhancement package or Ace, not both): one launch with each. */
     session.config.movie_upscale = NK_MOVIE_UPSCALE_ANIME4K;
     for (int only = 0; only < 2; only++) {
+        session.config.timing_enabled = only == 0;
         if (only == 0) {
             snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id),
                      "fixture-60hz");
@@ -1651,6 +1665,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id), "%s",
                  hook_only ? "fixture-cull" : "fixture-60hz+fixture-cull");
         session.enhancement_hook_only = hook_only != 0;
+        session.config.timing_enabled = !hook_only;
         set_environment_value("SR_EXPERIMENTAL_60HZ", "1");
         assert(nk_launch_start(&session) == NK_OK);
         child_exit = nk_launch_wait(&session, -1);
@@ -1665,6 +1680,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, hook_only ? "SR_EXPERIMENTAL_60HZ=0\n"
                                           : "SR_EXPERIMENTAL_60HZ=1\n") != NULL);
     }
+    session.config.timing_enabled = false;
     session.enhancement_package_id[0] = '\0';
     session.enhancement_hook_only = false;
 
@@ -1728,6 +1744,13 @@ static void test_no_iso_child_environment(const char *test_executable,
             snprintf(expected, sizeof(expected), "SR_ACE=v1;tier=%s;%s;texscale=4;smart2d=on\n", tiers[i], rest);
             assert(strstr(observed, expected) != NULL);
             assert(strstr(observed, "SR_ACE_LOAD_AUTO=1\n") != NULL);
+            assert(strstr(observed, "SR_MOVIE_CAPTIONS=\n"));
+            snprintf(session.config.ace_spec, sizeof(session.config.ace_spec),
+                     "v1;tier=%s;%s;captions=on", tiers[i], rest);
+            run_probe(&session, report_path, observed, sizeof(observed));
+            char path[NK_MAX_PATH + 64];
+            snprintf(path, sizeof(path), "SR_MOVIE_CAPTIONS=%s%ccaptions.txt\n", per_user_root, sep);
+            assert(strstr(observed, path));
         }
         set_environment_value("SR_ACE_LOAD_AUTO", "1");
         static const char *const loads[] = { "fast", "off", "auto;load=off", "automatic" };
@@ -2270,6 +2293,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_ace);
     restore_environment_value("SR_ACE_LOAD_AUTO", old_ace_load_auto, had_ace_load_auto);
     free(old_ace_load_auto);
+    restore_environment_value("SR_MOVIE_CAPTIONS", old_captions, had_captions);
+    free(old_captions);
     restore_environment_value("SR_TEX_REPLACE", old_texpack, had_texpack);
     free(old_texpack);
     restore_environment_value("SR_TEX_DUMP", old_texdump, had_texdump);
@@ -3217,6 +3242,36 @@ static bool relay_test_leave_holder(const char *pid_path) {
     return ok;
 }
 
+/* #4253: race each event against a burst of newline-free stdout. */
+static void relay_test_flood(void *arg) {
+    atomic_uint *round = arg;
+    char block[256];
+    memset(block, 'x', sizeof(block));
+    for (unsigned n = 1; n <= NK_LAUNCH_RUN_LOG_GAP_EVENTS; n++) {
+        while (atomic_load(round) != 2 * n - 1) {}
+        for (int i = 0; i < 32; i++) {
+            assert(fwrite(block, 1, sizeof(block), stdout) == sizeof(block));
+            assert(fflush(stdout) == 0);
+        }
+        atomic_store(round, 2 * n);
+    }
+}
+
+static void relay_test_race(void) {
+    NkThread *thread;
+    atomic_uint round = 0;
+    assert(nk_platform_thread_start(&thread, relay_test_flood, &round));
+    for (unsigned n = 1; n <= NK_LAUNCH_RUN_LOG_GAP_EVENTS; n++) {
+        char id[16];
+        snprintf(id, sizeof(id), "%u", n);
+        atomic_store(&round, 2 * n - 1);
+        if (n % 2) nk_shared_timing_run_observed(true, "TEST", "1", "a", id, "c", "d");
+        else nk_shared_relayed_stop("race", n);
+        while (atomic_load(&round) != 2 * n) {}
+    }
+    nk_platform_thread_join(thread);
+}
+
 static bool relay_test_write_output(void) {
     /* What the runtime's main does first (driver.c). */
     nk_shared_output_relay_prepare();
@@ -3241,6 +3296,7 @@ static bool relay_test_write_output(void) {
     for (uint64_t at = 0u; at < total || (events && at == events_at);) {
         if (events && at == events_at) {
             if (fflush(stdout) != 0) return false;
+            if (getenv("NK_LAUNCH_TEST_OUTPUT_RACE")) relay_test_race();
             /* Through the runtime's writer, as a game's events reach the launcher. */
             for (uint64_t n = 1u; n <= event_count; n++) {
                 if (n == event_count) {
@@ -3272,6 +3328,7 @@ static bool relay_test_write_output(void) {
 
 typedef struct {
     unsigned lines;
+    unsigned race_events;
     unsigned probe_events;
     unsigned edge_events;
     bool stop_seen;
@@ -3282,6 +3339,16 @@ static void relay_test_take_line(void *context, const char *line, size_t length)
     assert(strlen(line) == length);
     seen->lines++;
     if (strncmp(line, "BOOT_EVENT phase=probe-flood n=", 31u) == 0) seen->probe_events++;
+    if (strstr(line, "phase=timing_package") || strstr(line, "boundary=race ")) {
+        char expected[256];
+        unsigned n = ++seen->race_events;
+        snprintf(expected, sizeof(expected), n % 2 ?
+                 "BOOT_EVENT phase=timing_package mode=timing "
+                 "disc_id=TEST disc_version=1 executable_sha256=a declaration_id=%u "
+                 "declaration_sha256=c symbol_map_sha256=d" :
+                 "BOOT_EVENT phase=stop reason=semantic-boundary boundary=race issue=%u", n);
+        assert(strcmp(line, expected) == 0);
+    }
     /* The edge run's events, each once and in order. */
     if (strncmp(line, RELAY_EDGE_PREFIX, sizeof(RELAY_EDGE_PREFIX) - 1u) == 0) {
         assert(strtoul(line + sizeof(RELAY_EDGE_PREFIX) - 1u, NULL, 10) ==
@@ -3642,8 +3709,12 @@ static void test_left_behind_run_files(const char *root, char sep, int dead_pid)
     assert(removed == 1u && in_use == 0u && failed == 0u);
     assert(!relay_test_exists(held_path));
     assert(!nk_launch_remove_left_behind_run_files("", own, &removed, &in_use, &failed));
+    /* A link is refused by name too: on Linux the folder's list leaves links out. */
+    if (file_link) assert(nk_platform_remove_left_behind_file(link_path) == NK_LEFT_BEHIND_NOT_PLAIN);
 
 #if !defined(_WIN32) && !defined(_WIN64)
+    const int free_before = dup(0);
+    assert(free_before >= 0 && close(free_before) == 0);
     /* Every step stays in the folder the path names: here that is the current one, one that is
        not there, and a path that names no file in it. A pipe is no file a launcher left. */
     char here[PATH_MAX];
@@ -3656,6 +3727,9 @@ static void test_left_behind_run_files(const char *root, char sep, int dead_pid)
     assert(mkfifo("pipe.events", 0600) == 0);
     assert(nk_platform_remove_left_behind_file("pipe.events") == NK_LEFT_BEHIND_NOT_PLAIN);
     assert(unlink("pipe.events") == 0 && chdir(here) == 0);
+    /* No folder stays open: the next free descriptor is the one from before. */
+    const int free_after = dup(0);
+    assert(free_after == free_before && close(free_after) == 0);
 #endif
 
     if (file_link) assert(remove(link_path) == 0);
@@ -3748,6 +3822,53 @@ static void test_bounded_game_output(const char *test_executable, const char *ba
     assert(nk_platform_can_relay_game_output());
     assert(nk_launch_runtime_relays_output(session.executable_path));
 
+#if defined(NK_RELAY_TEST_SEAMS)
+    /* #4178: one operation on the run file fails and every later one would work again, so an
+       attempt after the failure is seen. The events still arrive and the error is reported. */
+    NkLaunchTestFileFault faults[] = {
+        {NK_RUN_WRITE, 2, ENOSPC, 0, 0, 0},
+        {NK_RUN_SEEK, 2, EIO, 0, 0, 0},
+        {NK_RUN_TRUNCATE, 1, EACCES, 0, 0, 0},
+    };
+    for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
+        NkLaunchTestFileFault *fault = &faults[i];
+        const bool child_writes = fault->operation == NK_RUN_TRUNCATE;
+        (void)remove(run_path);
+        copy_field(session.boot_event_file_path, sizeof(session.boot_event_file_path), run_path);
+        if (child_writes) {
+            set_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", "20971520");
+            set_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS_AT", "19922944");
+            set_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS", "2");
+        }
+        nk_launch_test_file_fault = fault;
+        assert(nk_launch_start(&session) == NK_OK);
+        assert(nk_launch_wait(&session, -1) == 0);
+        if (child_writes) {
+            restore_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", NULL, false);
+            restore_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS_AT", NULL, false);
+            restore_environment_value("NK_LAUNCH_TEST_OUTPUT_EVENTS", NULL, false);
+        } else {
+            static const char *const parts[] = {"head\n", "lost\n",
+                                                "BOOT_EVENT phase=probe-flood n=1\n",
+                                                RELAY_TEST_STOP_LINE "\n"};
+            nk_launch_test_join_output(&session);
+            for (size_t j = 0; j < sizeof(parts) / sizeof(parts[0]); j++)
+                assert(nk_launch_test_feed_output(run_path, parts[j], strlen(parts[j])));
+        }
+        memset(&run, 0, sizeof(run));
+        nk_launch_output_finish(&session, relay_test_take_line, &run.lines, 10000u, &run.report);
+        nk_launch_stop(&session);
+        nk_launch_test_file_fault = NULL;
+        assert(run.report.write_error == fault->error);
+        assert(run.report.reached_end && !run.report.read_error && !run.report.dropped_lines);
+        assert(run.lines.lines == 2 && run.lines.probe_events == 1 && run.lines.stop_seen);
+        assert(fault->opens == 1 && fault->calls == fault->nth && !fault->after_failure);
+        assert(run.report.file_bytes == relay_test_file_size(run_path));
+        assert(run.report.file_bytes <= NK_LAUNCH_RUN_LOG_MAX_BYTES);
+        assert(child_writes ? run.report.output_bytes > 20971520u : run.report.file_bytes == 5u);
+    }
+#endif
+
     /* Under the bound, and exactly at it: the file is the output, byte for byte. */
     relay_test_run(&session, run_path, 100000u, false, -1, 0u, &run);
     assert(run.file_size == 100000u && run.report.left_out_bytes == 0u);
@@ -3827,6 +3948,36 @@ static void test_bounded_game_output(const char *test_executable, const char *ba
     restore_environment_value("NK_LAUNCH_TEST_OUTPUT_MARK", NULL, false);
     assert(run.lines.stop_seen && run.lines.probe_events == 2u && run.lines.lines == 3u);
     assert(relay_test_file_holds(run_path, "SR_MARK BOOT_EVENT phase=window_ready ", &count) && count == 1u);
+
+    /* Run once whole and once with every event between the retained head and tail.
+       Read the actual file back through the same exact-line check as the queue. */
+    set_environment_value("NK_LAUNCH_TEST_OUTPUT_RACE", "1");
+    assert(NK_EVENT_LINE_MAX == NK_LAUNCH_OUTPUT_LINE_MAX);
+    for (int cut = 0; cut <= 1; cut++) {
+        uint64_t bytes = (cut ? 17u : 3u) * 1024u * 1024u;
+        relay_test_run(&session, run_path, bytes, true, 2 * 1024 * 1024, 0, &run);
+        assert(run.lines.race_events == NK_LAUNCH_RUN_LOG_GAP_EVENTS);
+        assert(run.report.dropped_lines == 0 && run.report.left_out_events == 0);
+        assert((run.report.left_out_bytes > 0) == cut);
+        FILE *file = fopen(run_path, "rb");
+        assert(file);
+        RelayTestLines seen = {0};
+        char line[NK_LAUNCH_OUTPUT_LINE_MAX + 2];
+        bool start = true;
+        while (fgets(line, sizeof(line), file)) {
+            size_t length = strlen(line);
+            bool end = line[length - 1] == '\n';
+            if (strstr(line, "BOOT_EVENT")) {
+                assert(start && end);
+                line[--length] = '\0';
+                relay_test_take_line(&seen, line, length);
+            }
+            start = end;
+        }
+        assert(!ferror(file) && fclose(file) == 0);
+        assert(seen.race_events == NK_LAUNCH_RUN_LOG_GAP_EVENTS);
+    }
+    restore_environment_value("NK_LAUNCH_TEST_OUTPUT_RACE", NULL, false);
 
     /* A process the game left running still holds the pipe after the game exits: the final
        read waits only as long as it is given, says the output did not reach its end, and

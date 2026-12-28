@@ -50,7 +50,7 @@ class TestPythonLockfileHostileInputs(unittest.TestCase):
             [(p["name"], p["version"], len(p["declared_sha256"])) for p in packages],
             [("compiledb", "0.10.7", 2), ("ruff", "0.17.8", 18),
              ("click", "8.5.1", 2), ("bashlex", "0.18", 2),
-             ("coverage", "7.18.0", 119)],
+             ("coverage", "7.18.0", 119), ("cmake", "4.5.2", 19)],
         )
 
     def test_valid_intentionally_empty_lockfile_parses_to_empty_inventory(self):
@@ -115,7 +115,7 @@ class TestPythonLockfileHostileInputs(unittest.TestCase):
 class TestRepositoryLockfileStaysValid(unittest.TestCase):
     def test_repository_python_lockfile_parses(self):
         packages = generate_sbom.parse_python_lockfile(PY_LOCK)
-        self.assertEqual(len(packages), 5)
+        self.assertEqual(len(packages), 6)
         self.assertTrue(all(package["name"] and package["version"] for package in packages))
 
 

@@ -1218,6 +1218,14 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
     return false;
 }
 
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+static unsigned short s_http_test_port;
+
+void package_builder_test_http_loopback(unsigned short port) {
+    s_http_test_port = port;
+}
+#endif
+
 #if PACKAGE_HTTP_TEST_LOOPBACK
 /* The scripted player's HTTP fixtures (#4757). Only the port is configurable. Use the
    normal host and redirect checks, with one plain TCP exchange per hop on this PC. */
@@ -1311,6 +1319,13 @@ failed:
 bool package_http_test_loopback(const PackageHttpOptions *options, const char *url,
                                 const char *hosts, const char *method, const char *type,
                                 const void *body, size_t size, PackageHttpResponse *out) {
+    /* Only achievements supplies a method. Linux has no native POST. */
+    if (method && s_http_test_port &&
+        (PACKAGE_HTTP_WINHTTP || (PACKAGE_HTTP_SYSTEM_CURL && strcmp(method, "GET") == 0))) {
+        PackageHttpOptions native = options ? *options : (PackageHttpOptions){0};
+        return package_builder_native_transport_request(&native, url, hosts, method, type,
+                                                        body, size, out);
+    }
     TestRequest request = {method ? method : "GET", type, body, size};
     return http_open_hops(test_http_hop, &request, options, url, hosts, out, !method, false);
 }
@@ -1505,14 +1520,7 @@ static void CALLBACK winhttp_status(HINTERNET handle, DWORD_PTR context, DWORD s
 }
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-/* Test only (package_builder.h): the loopback port every request goes to, without TLS, or 0;
-   and the thread that closed a request's handle last. */
-static INTERNET_PORT s_winhttp_test_port;
 static volatile LONG s_winhttp_test_close_thread;
-
-void package_builder_test_winhttp_loopback(unsigned short port) {
-    s_winhttp_test_port = (INTERNET_PORT)port;
-}
 
 unsigned long package_builder_test_winhttp_close_thread(void) {
     return (unsigned long)InterlockedExchange(&s_winhttp_test_close_thread, 0);
@@ -1731,7 +1739,7 @@ static const char *winhttp_user_agent(const PackageHttpOptions *options,
 static HINTERNET winhttp_open_session(const WinHttpUserAgent user_agent) {
     DWORD access = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    if (s_winhttp_test_port) access = WINHTTP_ACCESS_TYPE_NO_PROXY;
+    if (s_http_test_port) access = WINHTTP_ACCESS_TYPE_NO_PROXY;
 #endif
     return WinHttpOpen(user_agent, access, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
                        WINHTTP_FLAG_ASYNC);
@@ -1866,9 +1874,9 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
         INTERNET_PORT connect_port = INTERNET_DEFAULT_HTTPS_PORT;
         DWORD request_flags = WINHTTP_FLAG_SECURE;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-        if (s_winhttp_test_port) {
+        if (s_http_test_port) {
             connect_host = L"127.0.0.1";
-            connect_port = s_winhttp_test_port;
+            connect_port = s_http_test_port;
             request_flags = 0u;
         }
 #endif
@@ -1889,6 +1897,15 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
         ReleaseSRWLockExclusive(&s_winhttp_open_lock);
         DWORD_PTR call_context = (DWORD_PTR)call;
         DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        if (s_http_test_port) {
+            wchar_t header[272];
+            if (swprintf(header, 272, L"Host: %ls\r\n", host) < 0 ||
+                !WINHTTP_REQUEST_CALL(state, WinHttpAddRequestHeaders(WINHTTP_REQUEST(state),
+                        header, (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)))
+                return winhttp_open_failed(state, response, 0, state->error);
+        }
+#endif
         /* Each call starts only while no cancel came (WINHTTP_REQUEST_CALL), and each wait ends
            the request when one comes (winhttp_await); a cancel before the send means nothing
            was sent. The callback is set before the handle is told the call, so that the handle
@@ -2088,6 +2105,11 @@ typedef struct {
     bool has_location;
     char location[2048];    /* the size the redirect rule carries; "" when it was longer */
     char media_type[96];
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* CURLOPT_CONNECT_TO borrows this one-entry curl_slist until cleanup. */
+    struct TestCurlList { char *data; struct TestCurlList *next; } connect_to;
+    char destination[32];
+#endif
 } PackageCurlRequest;
 
 typedef char package_curl_pointer_sizes_match[sizeof(void *) == sizeof(void (*)(void)) ? 1 : -1];
@@ -2423,6 +2445,23 @@ static bool curl_request_configure(PackageCurlRequest *request, const char *url,
         api->easy_setopt(easy, NK_CURLOPT_WRITEDATA, (void *)request) != 0) {
         return false;
     }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (s_http_test_port) {
+        /* Keep the logical host, including on each redirect. Map every connection to
+           loopback and ignore proxy settings. curl_url_sendable already checked HTTPS. */
+        enum { NK_CURLOPT_PROXY = 10004, NK_CURLOPT_CONNECT_TO = 10243 };
+        char local[2048];
+        int n = snprintf(local, sizeof local, "%.4s%s", url, url + strlen("https"));
+        snprintf(request->destination, sizeof request->destination, "::127.0.0.1:%u",
+                 (unsigned)s_http_test_port);
+        request->connect_to.data = request->destination;
+        return n > 0 && (size_t)n < sizeof local &&
+               api->easy_setopt(easy, NK_CURLOPT_PROXY, "") == 0 &&
+               api->easy_setopt(easy, NK_CURLOPT_CONNECT_TO, &request->connect_to) == 0 &&
+               api->easy_setopt(easy, NK_CURLOPT_URL, local) == 0 &&
+               api->easy_setopt(easy, NK_CURLOPT_PROTOCOLS, 1L) == 0; /* CURLPROTO_HTTP */
+    }
+#endif
     /* HTTPS and nothing else: by name where libcurl has that option (7.85), by bit before. */
     protocols = api->easy_setopt(easy, NK_CURLOPT_PROTOCOLS_STR, "https");
     if (protocols == NK_CURLE_UNKNOWN_OPTION) {

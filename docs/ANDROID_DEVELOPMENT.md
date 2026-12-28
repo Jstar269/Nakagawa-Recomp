@@ -27,8 +27,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    Android asks for a permission only when a feature needs it: [each one and why](#permissions-5103).
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
    Choose **Choose a disc image**: the button on an empty library, or the line on **Add a disc image you own**
-   once the library lists games. Pick the image; the page shows how far its copy is, with **Cancel copying**,
-   and then checks the disc. Check the title and disc ID, then choose **Add to library** if offered: the
+   once the library lists games. Pick the image. Leave a picked ISO in place and keep its SD card inserted.
+   If the app needs a copy, the page shows progress and **Cancel copying** before it checks the disc.
+   Check the title and disc ID, then choose **Add to library** if offered: the
    game's page opens. Let any copying finish. A supported disc that is ready to
    add shows **Game found**. An untested disc can show **Not tested yet** and still offer **Add to library**.
    If the card shows **Needs your files**, Nakagawa couldn't decrypt some of the disc's program files. Put
@@ -76,15 +77,18 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    touched. If the library has two entries for the same disc ID, they share the package and the page offers
    no replacement ([below](#import-a-pc-package-for-a-disc-in-the-library)).
 
-6. **Play and pause.** In the game, use the on-screen pad: L and R above, D-pad and stick on the left,
-   face buttons on the right, and Select and Start below. The stick starts where your thumb lands, on it or
-   beside it, and comes along if the thumb slides past its edge.
+6. **Play and pause.** Hold your phone upright to put the picture above the controls.
+   The game follows your screen rotation setting.
+   On the touch pad, L and R are above, the D-pad and stick on the left, the face buttons on the right, and
+   Select and Start below. The stick starts where your thumb lands, on it or beside it, and comes along if the
+   thumb slides past its edge.
    The touch pad hides when you connect a game controller, press one of its buttons or move its stick. Touch
    the screen to bring it back: the first touch only shows it, the next one presses. If the controller you are
    playing with disconnects, the game pauses; if you are playing by touch, it goes on.
    In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it and stop its buttons from
    responding to touch, for all games or just the game whose mapping you're editing.
    When a game asks a question or shows its saves, tap the answer or the save. Drag a long list to see the rest.
+   Music from another app stops while you play and comes back when you pause.
    To pause, tap the two bars between L and R, or beside L on a tablet. Android’s **Back** button or gesture
    also opens the pause menu if it reaches the game. If Back dismisses a keyboard first, use Back again
    after the keyboard closes. A controller's **Guide** button also opens the menu if Android delivers it to
@@ -103,7 +107,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    If it opens the game’s Memory Stick folder instead, look in `PSP/SAVEDATA` inside it. Choose the folder
    that directly contains `PARAM.SFO`, copy it to a location Android’s picker can read, and keep the PC copy.
    If you use a custom `SR_MEMSTICK`, check that location instead.
-   Android normally keeps the active saves under `saves/<DISC_ID>/PSP/SAVEDATA` inside the app's private data,
+   Android normally keeps the active saves under `saves/Memory Stick/PSP/SAVEDATA` inside the app's private data,
    not in `package-import`. **Back up saves** is a local backup inside the app, not a copy you can move to a PC.
    To take a copy out, use **Copy to a folder** (next step). There is no sync or **Open save folder** on Android.
    Do not clear app data or uninstall to fix a package or update. Clearing app data erases the app’s saves and
@@ -146,21 +150,29 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   before it loads the library (#5952). A stop of a title that runs leaves the same file before it
   kills the process: when Android starts the killed activity again, with the same launch, that
   process ends itself the same way and does not play.
+- **The shared Memory Stick** has the [lock it has on a desktop](SETUP.md#your-saves-the-shared-memory-stick). The
+  title asks the launcher for the locked descriptor over Binder before it loads any game code, and holds the stick
+  until its process ends, even if Android ends the launcher's first (#3919). A title that gets no lock logs
+  `STICK_HANDOFF_FAILED` and ends itself, and so does one that Android starts again without the launcher.
 - **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
   (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
   an edge shows them for a moment, over the game), and the window covers the whole display, the
   bars' places and a display cutout included (SDL asks Android for every edge of the cutout as
-  it applies the fullscreen style). The picture is fitted to that
-  window by Settings > Scaling, as in a desktop's fullscreen: on a 1920x1080 screen, Sharp and
+  it applies the fullscreen style). In portrait (#5862), the picture starts below any top cutout.
+  The pad sits at the bottom of the safe area, below the picture. The pause menu uses the whole
+  window and keeps the frozen picture at the top. In landscape, Settings > Scaling fits the
+  picture as on a desktop. On a 1920x1080 screen, Sharp and
   Bilinear draw 1905x1080, leaving 7 pixels at each side because the PSP's 480x272 picture is
   slightly narrower than 16:9, and Integer draws 1440x816. A cutout's strip stays clear of it
   (#4038): `NakagawaHost.Surface` keeps the cutout's safe insets, and the presenter fits the
   picture to the area beside them and centres it on the screen, moved only as far as it must be,
   so an 80-pixel cutout at the left of that screen gives Sharp 1840x1042 at x = 80. A display
-  with no cutout draws as before; the gesture areas, which stay set while the bars are hidden,
-  are not counted. The
-  launcher keeps the system bars, as other Android apps do; its own Fullscreen setting hides them.
+  with no cutout draws as before. The gesture strips, which stay set while the bars are hidden,
+  limit the touch pad only, not the picture.
+- **The launcher** uses the same immersive mode in Compact landscape. Swipe from an edge to show
+  the bars. The launcher keeps the camera cutout clear and shows its own clock and battery.
+  Portrait keeps the system bars. Roomy landscape follows the launcher's Fullscreen setting.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
   ordinary route; the default APK contains no C compiler, Make or CPython, while
@@ -172,8 +184,10 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   folder (`TitleLibrary.java`); it refuses any other library, and its process ends with exit
   status 126. A title that does not start ends with exit status 127, so the player never waits for a
   run that did not begin: SDL cannot load its library, the library has no `nk_android_title_main`,
-  or its process ID could not be recorded, without which the player could not stop it. However long either takes, the card is "Game couldn't start", and its
-  details name both codes (`player_early_exit_details`).
+  its process ID could not be recorded, without which the player could not stop it, or it did not get
+  the shared Memory Stick's lock. It writes which one beside the 127 (`TitleLibrary.StartFailure`).
+  However long either takes, the card is "Game couldn't start", and its details name the code and
+  the reason (`player_early_exit_details`).
 
 ## Online play (Experimental)
 
@@ -607,7 +621,7 @@ The same build also writes `<DISC_ID>.nkandroid` into the export folder, beside 
 uncompressed archive of exactly their files, the same bytes every time for the same package (no dates, nothing
 from the PC). On the game's page the app's **Choose exported file** reads it through Android's own file picker
 (`ACTION_OPEN_DOCUMENT`: no storage permission and no network) and asks **Add this game build?**. Only after **Add**
-does it copy the file to private storage with the checked copy a picked disc image gets, and unpack it into
+does it copy the file to private storage, check the copy and unpack it into
 `files/package-import/`. Import then runs unchanged on what was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
 says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
 cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
@@ -740,8 +754,9 @@ python -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests
 Without the APK or the NDK it reports `NOT_RUN` as a skip. Hosted CI's Android launcher build runs it on the APK
 it builds, with `NK_ANDROID_EXPORT_REQUIRED=1`, which makes a missing APK or NDK a failure.
 
-For the default app ID on the primary Android user, a PC with USB debugging can run this, as long as no
-exported file was ever chosen in the app: after that, only the app can write in its inbox:
+For the default app ID on the primary Android user, a PC with USB debugging can run this. Open the app once
+first, so that the app makes its own folder: a folder that `adb` makes before that may stay closed to the app. It works as
+long as no exported file was ever chosen in the app: after that, only the app can write in its inbox:
 
 ```bash
 inbox=/sdcard/Android/data/io.github.jstar269.nakagawa/files/package-import
@@ -906,6 +921,17 @@ launcher names in the same `logs` folder.
 image runs through its ARM translation layer: a functional check of the arm64 build, not a
 measurement of a real device. An APK built for arm64-v8a alone, such as the `nk.demos` APK,
 installs with plain `adb install` and runs the same way.
+
+A nightly job in hosted CI is written to play a source-owned game this way; it has no green run yet
+([Android emulator smoke](CI.md#android-emulator-smoke)).
+The same check runs locally on an emulator that doesn't have the app yet. The first command, with the NDK
+installed, writes the game and its export; the second installs the app and plays it:
+
+```bash
+NK_ANDROID_EXPORT_APK=<Nakagawa APK> NK_ANDROID_SMOKE_DIR=<new folder> \
+python -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests
+python tools/android_test_runner.py app-smoke --apk <Nakagawa APK> --payload <new folder> --artifacts <folder>
+```
 
 Runs of the `nk.demos` APK this way (Android 17 x86_64 image, ARM translation, SwiftShader, no
 host GPU) are an emulator check of the demo route, not a device result. The last one measured:
@@ -1130,14 +1156,14 @@ needs route B.
 
 - **Launcher start.** It opens, draws the library screen and responds to touch or a gamepad.
 - **A showcase demo** (route B). The library lists both demos, and **Play** starts one; it
-  animates, with sound, and returning leaves no "Game couldn't start" message. Note whether it
-  turns to landscape: in the portrait emulator it stayed portrait, letterboxed. If the library is empty, the log says why
+  animates, with sound, and returning leaves no "Game couldn't start" message. If the library is empty, the log says why
   (`Showcase <disc> (<id>) skipped: ...`).
-- **Rotate** the device while the demo runs. A handheld with its own buttons and a home screen fixed
+- **Rotate, fold and unfold** during play and with the pause menu open (#5862). Try a phone with a
+  camera cutout too. Check that the picture keeps its shape and clears the cutout. In portrait,
+  check that the pad stays below it. Tap Cross, Pause and Resume after each change.
+  A handheld with its own buttons and a home screen fixed
   to landscape keeps one rotation, its home screen's (`HANDHELD_LANDSCAPE` in the log: 0 or 8, or
-  -1 on every other device, which turns as before; #5470).
-- **Fold and unfold** while the demo runs. The screen size changes, so the presenter has to
-  recreate its swapchain.
+  -1 on other devices, which follow the user's setting, #5470).
 - **Background and return.** Press Home while the demo runs, wait ten seconds, and switch back;
   then do it once more. Before the presenter replaced a lost surface, the demo in the emulator
   kept running unseen and did not draw again after returning. With that change (the Lifecycle
@@ -1166,7 +1192,12 @@ needs route B.
   always finishes. While the system keyboard is open, the window should move up so the game
   keyboard's bottom row (OK) and the controls line stay above it. Report whether each of these
   happens.
-- **Back.** While the demo runs, press Back or swipe in from a side edge: the pause menu should
+- **Touch and sound.** Start the demo while another app plays music. Check whether the music
+  stops and resumes when paused. The game asks for unbuffered touches and asks Android to
+  keep Back away from the shoulders, D-pad, stick and Circle while the pad is active. Android
+  limits how much of each edge it protects. Try steering from the edge, then hide the pad
+  and try Back there. Check on a device. The host tests use a fake activity.
+- **Back.** While the demo runs, press Back or swipe in from a free side edge. The pause menu should
   open, and the demo should keep its place. Back again in the menu goes back or resumes, as Esc
   does on a PC. Before this change, Back could end the demo. Report what Back does on each device,
   and its Android version.
@@ -1395,9 +1426,16 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 
 ### Picked discs and fonts
 
-The system document picker can supply a display name independently of its document ID. The
-launcher uses that name and checks the provider's declared length when one is available,
-including for a non-seekable stream. The disc wizard and the library's disc picker show the same copy and
+For a picked `.iso`, the app asks Android to keep read access if the provider allows random reads.
+The library stores a key derived from the document address. The address stays in private app settings.
+The launcher and game open the document by that key. A build on the device can inherit the open file.
+If the image moves or access ends, choose the image again. If its SD card is out, put it back.
+Android can report a missing card separately for its external storage provider. Other providers may
+give the same error for a moved file and unavailable storage. A cloud provider may download the file.
+
+Other formats and providers that cannot keep read access or seek use the checked copy.
+The launcher uses the provider's display name and checks its declared length when available.
+The disc wizard and the library's disc picker show the same copy and
 local write-check progress. In the library, use **Choose a disc image**: the button when it is empty, or the line on the
 **Add a disc image you own** card when it already lists games.
 
@@ -1418,7 +1456,7 @@ change holds the cache, the operation
 reports that it is busy and can be retried. On a device this pick is not yet measured: the
 checks are host tests of the same code.
 
-A picked disc stays pending until the library saves the title. Refusing the disc or leaving
+A copied disc stays pending until the library saves the title. Refusing the disc or leaving
 the setup disc flow clears the pending copy. Startup and the next disc import recover an
 interrupted copy. A disc already saved in the library keeps its copy. Title removal lists any
 imported copy it will reclaim, by its write record, its identity and its size. Before it deletes the copy, the
@@ -1565,7 +1603,7 @@ first download on Android, and vibration with a rumble feature, which no platfor
 | Area | Status |
 | --- | --- |
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
-| Disc import | The system document picker (SAF) hands the launcher a document URI. A background copy checks the provider's length when available and checks the local write against the bytes received. A second file with the same name is refused. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
+| Disc import | The app reads a seekable ISO in place with lasting read access. Otherwise a background copy checks the provider's length when available and checks the local write against the bytes received. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
 | Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); four retail games built this way have been imported on one phone and reached their first screens; none was played beyond those screens in that test. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **IMPORT AND PLAY** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the device | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |

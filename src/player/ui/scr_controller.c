@@ -446,9 +446,10 @@ typedef struct {
 /* The row of buttons under the cards, from left to right. The second stick's button and Back sit at
    its right end, under the stick card, so Down from Calibrate reaches one of them rather than a
    binding in the grid; Left and Right stay in the row. A page at a larger text size is full to its
-   last line, so the row can't become two. The page of a game's own mapping has the most buttons;
-   where they don't fit, the menus' button gives way (`menus` false): it is part of no mapping and
-   stands on the global mapping's page, which the button beside it opens. */
+   last line, so the row can't become two, except on a small screen, whose page scrolls
+   (controller_actions_two_rows). The page of a game's own mapping has the most buttons; where they
+   don't fit, the menus' button gives way (`menus` false): it is part of no mapping and stands on
+   the global mapping's page, which the button beside it opens. */
 static size_t controller_action_list(const PlayerUiControllerModel *model, bool menus,
                                      ControllerAction list[PAD_ACTIONS_MAX]) {
     size_t count = 0u;
@@ -502,16 +503,24 @@ static size_t controller_action_list(const PlayerUiControllerModel *model, bool 
     return count;
 }
 
-/* What the row takes with every word whole; the spacer between its two groups has a gap on both
-   of its sides. */
+/* A small screen with larger text has the buttons of the row's right end in a row of their own. */
+static bool controller_actions_two_rows(NkUi *ui) {
+    return nk_ui_bar_status(ui)->compact && nk_ui_text_scale(ui) > 1.0f;
+}
+
+/* What the row takes with every word whole, the wider one of two; the spacer between its two
+   groups has a gap on both of its sides. */
 static float controller_actions_width(NkUi *ui, const PlayerUiControllerModel *model, bool menus) {
     ControllerAction list[PAD_ACTIONS_MAX];
     const size_t count = controller_action_list(model, menus, list);
-    float width = NK_UI_SPACE_3;
+    const bool two = controller_actions_two_rows(ui);
+    float rows[2] = {0.0f, 0.0f};
     for (size_t i = 0u; i < count; ++i) {
-        width += nk_ui_button_width(ui, list[i].label, NK_UI_BUTTON_ROW) + (i > 0u ? NK_UI_SPACE_3 : 0.0f);
+        float *row = &rows[two && list[i].end ? 1 : 0];
+        *row += nk_ui_button_width(ui, list[i].label, NK_UI_BUTTON_ROW) + (*row > 0.0f ? NK_UI_SPACE_3 : 0.0f);
     }
-    return width;
+    if (two) return rows[0] > rows[1] ? rows[0] : rows[1];
+    return rows[0] + NK_UI_SPACE_3;
 }
 
 /* `room`: the row's width. A row that is full to its end stands closer together. */
@@ -519,12 +528,18 @@ static void controller_actions(NkUi *ui, const PlayerUiControllerModel *model, b
                                float room, PlayerUiAction *result) {
     ControllerAction list[PAD_ACTIONS_MAX];
     const size_t count = controller_action_list(model, menus, list);
-    bool ended = controller_actions_width(ui, model, menus) > room; /* no spacer */
+    const bool two = controller_actions_two_rows(ui);
+    const bool full = controller_actions_width(ui, model, menus) > room;
+    bool ended = full && !two; /* no spacer */
     NkUiLayout layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
-                                    ended ? NK_UI_SPACE_2 : NK_UI_SPACE_3);
+                                    full ? NK_UI_SPACE_2 : NK_UI_SPACE_3);
     if (nk_ui_begin_container(ui, PAD_ID_ACTIONS, &layout, NULL)) {
         for (size_t i = 0u; i < count; ++i) {
-            if (list[i].end && !ended) {
+            if (list[i].end && !ended && two) {
+                ended = true;
+                nk_ui_end_container(ui);
+                if (!nk_ui_begin_container(ui, PAD_ID_SPACER, &layout, NULL)) return;
+            } else if (list[i].end && !ended) {
                 nk_ui_spacer(ui, PAD_ID_SPACER, sizing_grow(), sizing_fixed(1.0f));
                 ended = true;
             }
@@ -883,7 +898,8 @@ static void controller_aim(NkUi *ui, const PlayerUiControllerModel *model, float
     NkUiLayout row;
     if (card > 720.0f) card = 720.0f;
     inner = card - 56.0f;
-    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    if (!nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card,
+                                   nk_ui_bar_status(ui)->compact ? scr_flow_room(model->logical_height) : 0)) return;
     (void)snprintf(eyebrow, sizeof(eyebrow), NK_UI_STR(CONTROLLER_MOUSE_AIM_SCOPE_FORMAT),
                    safe_text(model->scope, NK_UI_STR(CONTROLLER_GLOBAL_MAPPING)));
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, eyebrow,
@@ -963,7 +979,8 @@ static void controller_second_stick(NkUi *ui, const PlayerUiControllerModel *mod
     NkUiLayout row;
     if (card > 720.0f) card = 720.0f;
     inner = card - 56.0f;
-    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    if (!nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card,
+                                   nk_ui_bar_status(ui)->compact ? scr_flow_room(model->logical_height) : 0)) return;
     (void)snprintf(eyebrow, sizeof(eyebrow), NK_UI_STR(CONTROLLER_SECOND_STICK_SCOPE_FORMAT),
                    safe_text(model->scope, NK_UI_STR(CONTROLLER_GLOBAL_MAPPING)));
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, eyebrow,
@@ -1041,7 +1058,8 @@ static void controller_setup(NkUi *ui, const PlayerUiControllerModel *model, flo
     NkUiLayout row;
     if (card > 720.0f) card = 720.0f;
     inner = card - 56.0f;
-    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    if (!nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card,
+                                   nk_ui_bar_status(ui)->compact ? scr_flow_room(model->logical_height) : 0)) return;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, safe_text(model->setup_step, ""), theme->accent_dark);
     {
         NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
@@ -1119,7 +1137,8 @@ static void controller_calibration(NkUi *ui, const PlayerUiControllerModel *mode
             primary_op = PLAYER_UI_CONTROLLER_CALIBRATION_ACCEPT;
             break;
     }
-    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    if (!nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card,
+                                   nk_ui_bar_status(ui)->compact ? scr_flow_room(model->logical_height) : 0)) return;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, step, theme->accent_dark);
     nk_ui_text_role(ui, FLOW_ID_TITLE, title, NK_UI_TYPE_TITLE, theme->paper);
     {
@@ -1211,6 +1230,7 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         layout.align_y = NK_UI_ALIGN_CENTER;
         layout.padding_top = layout.padding_bottom = NK_UI_SPACE_4;
     } else {
+        layout.scroll = nk_ui_bar_status(ui)->compact;
         columns = controller_columns(ui, model, width - 2.0f * (width < NK_UI_NARROW_WIDTH
                                                                     ? NK_UI_GUTTER_NARROW
                                                                     : NK_UI_GUTTER));

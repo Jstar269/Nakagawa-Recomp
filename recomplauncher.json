@@ -22,7 +22,7 @@
       "--expect-disc=UCUS98701",
       "--game={input:game}"
     ],
-    "label": "Building Hot Shots Tennis for your PC from your disc",
+    "label": "Building Hot Shots Tennis for this device from your disc",
     "done": ["{data}/packages/UCUS98701/package.json"]
   },
   "start": {

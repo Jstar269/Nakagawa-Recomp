@@ -36,15 +36,15 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **639** (declared in `recomp.h`: 550)
-- reach class: emitter-reached 111, production-runtime-only 486, selftest-only 0, address-only 6, none 36
-- provenance class of the home definition: declared-only 1, project_authored_attested 92, upstream_derived 546
+- helpers: **648** (declared in `recomp.h`: 559)
+- reach class: emitter-reached 114, production-runtime-only 491, selftest-only 0, address-only 6, none 37
+- provenance class of the home definition: declared-only 2, project_authored_attested 95, upstream_derived 551
 
 ## Helpers
 
 | helper | defined in | recomp.h | reach | provenance |
 | --- | --- | --- | --- | --- |
-| `SDL_GetTicksNS` | none | no | production-runtime-only | declared-only (no definition under `src/`) |
+| `SR_HOST_CLOCK` | none | no | production-runtime-only | declared-only (no definition under `src/`) |
 | `aot_return_stop` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `code_capture_note` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `code_capture_put32` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
@@ -97,40 +97,40 @@ does not make this file stale. `--details` prints them to stdout.
 | `ge_timing_set_enabled` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_transition_trace_check` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
 | `ge_watch_cpu_scanout` | `rt/ge.c` | yes | production-runtime-only | `rt/ge.c`: upstream_derived |
-| `gui_ace_vblank` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_analog` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_buttons` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_consume_button_pulses` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_dialog_host` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_display_refused` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_ace_vblank` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_analog` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_buttons` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_consume_button_pulses` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_dialog_host` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_display_refused` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
 | `gui_graphics_losses` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_guest_memory_channel_install` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_headless_acceptance_complete` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_headless_acceptance_presented_frames` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_headless_acceptance_ready` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_headless_acceptance_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_init` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_input_poll_ns` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_interactive` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_on` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_pad_present` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_pad_pulses_take` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_pause_busy_reason` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_pause_enter` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_pause_frame` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_pause_leave` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_pause_presenter` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_present` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_present_again` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_pump` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_quit_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_running_menu_frame` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_running_menu_open` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_shutdown` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_stick_dead_zone` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_stop_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_toast` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
-| `gui_window_refused` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_guest_memory_channel_install` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_headless_acceptance_complete` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_headless_acceptance_presented_frames` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_headless_acceptance_ready` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_headless_acceptance_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_init` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_input_poll_ns` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_interactive` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_on` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_pad_present` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_pad_pulses_take` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_pause_busy_reason` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_pause_enter` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_pause_frame` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_pause_leave` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_pause_presenter` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_present` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_present_again` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_pump` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_quit_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_running_menu_frame` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_running_menu_open` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_shutdown` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_stick_dead_zone` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_stop_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_toast` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
+| `gui_window_refused` | `platform/n3ds/lite_present.c`, `rt/gui.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived; `rt/harness_stubs.c`: project_authored_attested |
 | `nk_ace_load_skip_wait` | `rt/hle_display.c` | yes | emitter-reached (direct) | `rt/hle_display.c`: upstream_derived |
 | `nk_ace_load_update` | `rt/ace.c` | yes | emitter-reached (direct) | `rt/ace.c`: project_authored_attested |
 | `prof_find` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
@@ -337,9 +337,13 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_asin_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_asin_quantum` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_asin_truncate` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
-| `sr_audio_cleanup` | `rt/audio_sdl3.c` | yes | production-runtime-only | `rt/audio_sdl3.c`: project_authored_attested |
-| `sr_audio_dump_finish` | `rt/audio_sdl3.c` | yes | production-runtime-only | `rt/audio_sdl3.c`: project_authored_attested |
-| `sr_audio_dump_stats` | `rt/audio_sdl3.c` | yes | production-runtime-only | `rt/audio_sdl3.c`: project_authored_attested |
+| `sr_audio_cleanup` | `rt/audio_sdl3.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `rt/audio_sdl3.c`: project_authored_attested; `rt/harness_stubs.c`: project_authored_attested |
+| `sr_audio_dump_finish` | `rt/audio_sdl3.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `rt/audio_sdl3.c`: project_authored_attested; `rt/harness_stubs.c`: project_authored_attested |
+| `sr_audio_dump_stats` | `rt/audio_sdl3.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `rt/audio_sdl3.c`: project_authored_attested; `rt/harness_stubs.c`: project_authored_attested |
+| `sr_audio_host_pull_frames` | `rt/audio_sdl3.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `rt/audio_sdl3.c`: project_authored_attested; `rt/harness_stubs.c`: project_authored_attested |
+| `sr_audio_init` | `rt/audio_sdl3.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `rt/audio_sdl3.c`: project_authored_attested; `rt/harness_stubs.c`: project_authored_attested |
+| `sr_audio_queued` | `rt/audio_sdl3.c`, `rt/harness_stubs.c` | yes | production-runtime-only | `rt/audio_sdl3.c`: project_authored_attested; `rt/harness_stubs.c`: project_authored_attested |
+| `sr_audio_set_latency_frames` | `rt/hle_audio.c` | yes | none | `rt/hle_audio.c`: upstream_derived |
 | `sr_audio_vbl` | `rt/hle.c` | yes | production-runtime-only | `rt/hle.c`: upstream_derived |
 | `sr_begin_impl` | `rt/recomp.c` | yes | emitter-reached (via `sr_begin`) | `rt/recomp.c`: upstream_derived |
 | `sr_bitrev` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
@@ -558,6 +562,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_resume_validate` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_rsqrt_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_rsqrt_floor22` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `sr_runtime_run` | none | yes | production-runtime-only | declared-only (no definition under `src/`) |
 | `sr_set_heap_watch` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_sin_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_sin_quantum` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
@@ -565,6 +570,9 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_size_add_ok` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_size_mul_ok` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_slice_tick` | `rt/recomp.h` | yes | emitter-reached (via `SR_YIELD`, via `SR_YIELD_PARK`) | `rt/recomp.h`: upstream_derived |
+| `sr_sp_may_be_away` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
+| `sr_sp_set_away` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
+| `sr_sp_sum_from` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_sqrt_fixed` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_stack_census_begin` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
 | `sr_stack_census_enter` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
@@ -648,6 +656,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_vfpu_rsqrt` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
 | `sr_vfpu_sbn` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_vfpu_scalar_read` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
+| `sr_vfpu_scalar_row_note` | `rt/vfpu_interp.c` | yes | production-runtime-only | `rt/vfpu_interp.c`: upstream_derived |
 | `sr_vfpu_sin` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
 | `sr_vfpu_socp` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |
 | `sr_vfpu_sop` | `rt/recomp.h` | yes | emitter-reached (direct) | `rt/recomp.h`: upstream_derived |

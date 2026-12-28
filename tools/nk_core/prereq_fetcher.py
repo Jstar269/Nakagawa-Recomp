@@ -10,6 +10,7 @@ import errno
 import hashlib
 import io
 import json
+import lzma
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -18,7 +19,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from typing import Any, Callable, Generator
+from typing import Any, Callable, Generator, IO
 from urllib.parse import urljoin, urlsplit
 import zipfile
 
@@ -1370,7 +1371,9 @@ def verify_bundle(manifest_path: Path, bundle_root: Path) -> dict:
 # leaves a source behind is refused.
 
 SOURCE_ARCHIVE_NOTICE = "SOURCES.txt"
-# Fixed member metadata, so the archive's bytes depend only on the pinned files.
+_MINGW_ARCHIVE = "mingw-w64.tar.xz"
+_MINGW_SOURCES = {"mingw-w64-crt", "mingw-w64-headers", "mingw-w64-winpthreads"}
+# Fixed member metadata for reproducible archives.
 _SOURCE_ARCHIVE_TIME = (1980, 1, 1, 0, 0, 0)
 
 
@@ -1450,7 +1453,7 @@ def _pinned_sources(manifest: dict, *, allow_http: bool) -> list[dict]:
         _validated_item(source, allow_http=allow_http)
         filename = source.get("filename")
         if (not isinstance(filename, str) or PurePosixPath(filename).name != filename or "\\" in filename
-                or filename in {".", "..", SOURCE_ARCHIVE_NOTICE}):
+                or filename in {".", "..", SOURCE_ARCHIVE_NOTICE, _MINGW_ARCHIVE}):
             raise PrerequisiteFetchError(f"MANIFEST_INVALID: source {source['id']} needs a simple file name.")
         if not isinstance(source.get("version"), str) or not source["version"]:
             raise PrerequisiteFetchError(f"MANIFEST_INVALID: source {source['id']} has no version.")
@@ -1495,9 +1498,10 @@ def _source_notice(manifest_bytes: bytes, manifest: dict, sources: list[dict]) -
         f"Manifest SHA-256: {hashlib.sha256(manifest_bytes).hexdigest()}",
     ]
     for source in sources:
+        lines += ["", source["filename"]]
+        if source["id"] in _MINGW_SOURCES:
+            lines.append(f"  In: {_MINGW_ARCHIVE}")
         lines += [
-            "",
-            source["filename"],
             f"  SHA-256: {source['sha256'].lower()}",
             f"  Size: {source['size_bytes']} bytes",
             f"  From: {source['url']}",
@@ -1622,6 +1626,18 @@ def _source_archive_info(name: str, size: int) -> zipfile.ZipInfo:
     return info
 
 
+def _pack_mingw(output: IO[bytes], files: list[tuple[dict, Path]]) -> None:
+    # The first and third copies of the Git pack are about 123 MiB apart (#5994).
+    filters = [{"id": lzma.FILTER_LZMA2, "preset": 1, "dict_size": 128 << 20}]
+    with lzma.open(output, "wb", filters=filters) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w") as archive:
+            for source, path in files:
+                info = tarfile.TarInfo(source["filename"])
+                info.size = source["size_bytes"]
+                with path.open("rb") as stream:
+                    archive.addfile(info, stream)
+
+
 def stage_sources(
     manifest_path: Path,
     archive_path: Path,
@@ -1635,8 +1651,9 @@ def stage_sources(
 
     Every pinned source file is downloaded into download_cache/sources (or reused
     from it) and checked against its pinned size and SHA-256, then stored unchanged
-    in one zip under a single folder named after the archive, with SOURCES.txt. The
-    archive is verified again, contents included, before returning.
+    in one zip under a single folder named after the archive, with SOURCES.txt; the
+    MinGW-w64 packages go together into _MINGW_ARCHIVE in that folder. The archive is
+    verified again, contents included, before returning.
     """
     manifest_path = Path(manifest_path)
     manifest_bytes = manifest_path.read_bytes()
@@ -1664,7 +1681,13 @@ def stage_sources(
     try:
         with zipfile.ZipFile(partial, "w", allowZip64=True) as archive:
             archive.writestr(_source_archive_info(f"{root}/{SOURCE_ARCHIVE_NOTICE}", len(notice)), notice)
+            mingw = [(source, path) for source, path in files if source["id"] in _MINGW_SOURCES]
+            if mingw:
+                with archive.open(_source_archive_info(f"{root}/{_MINGW_ARCHIVE}", 0), "w") as output:
+                    _pack_mingw(output, mingw)
             for source, path in files:
+                if source["id"] in _MINGW_SOURCES:
+                    continue
                 info = _source_archive_info(f"{root}/{source['filename']}", path.stat().st_size)
                 with path.open("rb") as stream, archive.open(info, "w") as output:
                     shutil.copyfileobj(stream, output, CHUNK_SIZE)
@@ -1674,11 +1697,44 @@ def stage_sources(
     return verify_source_archive(manifest_path, archive_path)
 
 
+def _verify_source_file(source: dict, stream: IO[bytes]) -> None:
+    digest = hashlib.sha256()
+    size = 0
+    while block := stream.read(CHUNK_SIZE):
+        digest.update(block)
+        size += len(block)
+    if size != source["size_bytes"] or digest.hexdigest() != source["sha256"].lower():
+        raise PrerequisiteFetchError(
+            f"SOURCE_ARCHIVE_INVALID: {source['filename']} does not match its pinned size and SHA-256.")
+
+
+def _verify_mingw(stream: IO[bytes], sources: list[dict]) -> None:
+    remaining = {source["filename"]: source for source in sources}
+    with lzma.open(stream, "rb", format=lzma.FORMAT_XZ) as decoded:
+        with tarfile.open(fileobj=decoded, mode="r:") as archive:
+            for member in archive:
+                source = remaining.pop(member.name, None)
+                if source is None or not member.isfile() or member.size != source["size_bytes"]:
+                    raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: unexpected member {member.name}.")
+                body = archive.extractfile(member)
+                if body is None:
+                    raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: cannot read {member.name}.")
+                with body:
+                    _verify_source_file(source, body)
+        if remaining:
+            raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: {min(remaining)} is missing.")
+        # Read through the XZ checksum. Only tar padding may follow the end marker.
+        tail = decoded.read(tarfile.RECORDSIZE + 1)
+        if len(tail) > tarfile.RECORDSIZE or any(tail):
+            raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: extra data in {_MINGW_ARCHIVE}.")
+
+
 def verify_source_archive(manifest_path: Path, archive_path: Path) -> dict:
     """Check a corresponding-source archive against the manifest's source pins.
 
     The archive must hold one top-level folder with exactly SOURCES.txt, matching the
-    manifest, and every pinned source file with its pinned size and SHA-256.
+    manifest, and every pinned source file with its pinned size and SHA-256, the
+    MinGW-w64 packages in _MINGW_ARCHIVE.
     """
     manifest_bytes = Path(manifest_path).read_bytes()
     manifest = json.loads(manifest_bytes)
@@ -1697,7 +1753,11 @@ def verify_source_archive(manifest_path: Path, archive_path: Path) -> dict:
         if len(roots) != 1 or len(set(names)) != len(names) or any(name.count("/") != 1 for name in names):
             raise PrerequisiteFetchError("SOURCE_ARCHIVE_INVALID: the archive must hold its files in one folder.")
         root = roots.pop()
-        expected = {f"{root}/{SOURCE_ARCHIVE_NOTICE}"} | {f"{root}/{source['filename']}" for source in sources}
+        mingw = [source for source in sources if source["id"] in _MINGW_SOURCES]
+        direct = [source for source in sources if source["id"] not in _MINGW_SOURCES]
+        expected = {f"{root}/{SOURCE_ARCHIVE_NOTICE}"} | {f"{root}/{source['filename']}" for source in direct}
+        if mingw:
+            expected.add(f"{root}/{_MINGW_ARCHIVE}")
         missing = sorted(expected - set(names))
         if missing:
             raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: {missing[0]} is missing.")
@@ -1709,17 +1769,13 @@ def verify_source_archive(manifest_path: Path, archive_path: Path) -> dict:
                     manifest_bytes, manifest, sources).encode("utf-8"):
                 raise PrerequisiteFetchError(
                     f"SOURCE_ARCHIVE_INVALID: {SOURCE_ARCHIVE_NOTICE} does not match the manifest.")
-            for source in sources:
-                digest = hashlib.sha256()
-                size = 0
+            if mingw:
+                with package.open(f"{root}/{_MINGW_ARCHIVE}") as stream:
+                    _verify_mingw(stream, mingw)
+            for source in direct:
                 with package.open(f"{root}/{source['filename']}") as stream:
-                    while block := stream.read(CHUNK_SIZE):
-                        digest.update(block)
-                        size += len(block)
-                if size != source["size_bytes"] or digest.hexdigest() != source["sha256"].lower():
-                    raise PrerequisiteFetchError(
-                        f"SOURCE_ARCHIVE_INVALID: {source['filename']} does not match its pinned size and SHA-256.")
-        except (OSError, zipfile.BadZipFile) as exc:
+                    _verify_source_file(source, stream)
+        except (OSError, EOFError, lzma.LZMAError, tarfile.TarError, zipfile.BadZipFile) as exc:
             raise PrerequisiteFetchError(f"SOURCE_ARCHIVE_INVALID: the archive cannot be read: {exc}") from exc
     return {
         "schema_version": 1,

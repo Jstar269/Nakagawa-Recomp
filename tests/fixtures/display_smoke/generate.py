@@ -3013,13 +3013,14 @@ def _videorec_frames(video: Path, frames: int) -> list[int]:
     return shown
 
 
-def _require_partial_stripe(picture: bytes) -> None:
-    previous = _expected_present_pixels(0)
-    upcoming = _expected_present_pixels(1)
+def _is_partial_stripe(picture: bytes, label: str) -> bool:
+    """Whether *picture* is one guest frame drawn part way over the frame before it, and not whole."""
+    upcoming = _expected_present_pixels(picture[0])
     cut = next((i for i in range(0, len(upcoming), 3) if picture[i:i+3] != upcoming[i:i+3]),
                len(upcoming))
-    if cut in (0, len(upcoming)) or picture[cut:] != previous[cut:]:
-        raise RuntimeError("VBLANK 3 capture is not an exact partial draw over the previous stripe")
+    if cut < len(upcoming) and picture[cut:] != _expected_present_pixels(picture[0] - 1)[cut:]:
+        raise RuntimeError(f"{label} capture is not an exact partial draw over the previous stripe")
+    return cut < len(upcoming)
 
 
 def _recorded_present_images(video: Path, vcounts: list[int], capture_dir: Path, bundle: dict) -> list[int]:
@@ -3033,10 +3034,14 @@ def _recorded_present_images(video: Path, vcounts: list[int], capture_dir: Path,
     expected = {f"frame_v{vcount}.ppm" for vcount in presented_vblanks}
     if not observed or observed != expected:
         raise RuntimeError("present captures do not match the accepted VBLANKs")
-    tick_three = [event["kind"] for event in events if event["arg3"] == 3]
-    if tick_three != [FLIGHT_KIND_PRESENT_FRAME, FLIGHT_KIND_PRESENT_SET_FRAMEBUF]:
-        raise RuntimeError("VBLANK 3 must submit the active image before the next guest flip")
-    _require_partial_stripe(_present_pixels(capture_dir / "frame_v3.ppm", "in-place VBLANK 3"))
+    partial = next((vcount for vcount in sorted(presented_vblanks) if _is_partial_stripe(
+        _present_pixels(capture_dir / f"frame_v{vcount}.ppm", f"in-place VBLANK {vcount}"),
+        f"VBLANK {vcount}")), None)
+    if partial is None:
+        raise RuntimeError("no submitted picture is a partial draw over the previous stripe")
+    if [event["kind"] for event in events if event["arg3"] == partial] != [
+            FLIGHT_KIND_PRESENT_FRAME, FLIGHT_KIND_PRESENT_SET_FRAMEBUF]:
+        raise RuntimeError(f"VBLANK {partial} must submit the active image before the next guest flip")
 
     size = DISPLAY_WIDTH * DISPLAY_HEIGHT * 4
     data = video.read_bytes()
@@ -3052,8 +3057,8 @@ def _recorded_present_images(video: Path, vcounts: list[int], capture_dir: Path,
         if not pixels or _recorded_rgb(data[index * size:(index + 1) * size]) != pixels:
             raise RuntimeError(f"recorded VBLANK {vcount} does not match its submitted picture")
         seen.append(latest)
-    if 3 not in seen:
-        raise RuntimeError("the recorder did not include the VBLANK 3 partial picture")
+    if partial not in seen:
+        raise RuntimeError(f"the recorder did not include the VBLANK {partial} partial picture")
     return seen
 
 
@@ -3131,8 +3136,7 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
     ``encoder_write_ms``, and the recording holds one exact guest picture per VBLANK with a
     silent WAV exactly as long as the video. The alternating-surface fixture
     checks complete stripe frames. The one-surface control checks every recorder
-    tick against the actual submitted picture, including the partial draw at
-    VBLANK 3.
+    tick against the actual submitted picture, including the first partial draw.
     """
     build_dir = build_dir.resolve()
     fake_ffmpeg = fake_ffmpeg.resolve()
@@ -3147,6 +3151,9 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
     extra_env = dict(_DETERMINISTIC)
     if in_place:
         extra_env["SR_FPS_CAP"] = "0"
+        # The guest draws a frame in 139 slices of this clock. At the default 100 us that is 14 ms,
+        # done before the next VBLANK; at 200 us a VBLANK falls inside the drawing (#6101).
+        extra_env["SR_DETERMINISTIC_SLICE_US"] = "200"
     capture_env: dict[str, str | None] = {}
     if in_place:
         capture_env.update(SR_FBSNAP_WINDOWS="0-4096", SR_FBDUMP=None, SR_FBSNAP=None, SR_FBSNAP_AFTER=None)

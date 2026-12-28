@@ -835,7 +835,8 @@ bool nk_ui_clay_text_styled(void *opaque_clay, NkUiId id, const char *text, size
     text_config.lineHeight = line_height;
     text_config.wrapMode = style->wrap ? CLAY_TEXT_WRAP_WORDS : CLAY_TEXT_WRAP_NONE;
     text_config.userData = (void *)(uintptr_t)id;
-    text_config.textAlignment = CLAY_TEXT_ALIGN_LEFT;
+    declaration.layout.childAlignment.x = style->center ? CLAY_ALIGN_X_CENTER : CLAY_ALIGN_X_LEFT;
+    text_config.textAlignment = style->center ? CLAY_TEXT_ALIGN_CENTER : CLAY_TEXT_ALIGN_LEFT;
     contents.isStaticallyAllocated = false;
     contents.length = (int32_t)length;
     contents.chars = text;

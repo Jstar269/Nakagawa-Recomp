@@ -1438,14 +1438,17 @@ def _a_scheduler_resuming_a_coroutine() -> tuple[int, ...]:
     return words
 
 
-def _alloca_tail_end(*, saved_through_a_copy: bool = False) -> tuple[int, ...]:
+def _alloca_tail_end(*, saved_through_a_copy: bool = False, then: int | None = None) -> tuple[int, ...]:
     """A function that frees an alloca in the delay slot of a `j` to its own epilogue.
 
     TAIL is an entry of its own and does not load $sp. It sets $sp from $fp, entered at a
-    $sp that is not its caller's, so only F's record can give F's caller its $sp back.
+    $sp that is not its caller's, so only F's record can give F's caller its $sp back. ``then``
+    is a word F runs once it has saved its $sp.
     """
     save = ([_addu(_T8, _SP, 0), _sw(_T8, 0x10, _FP)] if saved_through_a_copy
             else [_sw(_SP, 0x10, _FP)])
+    if then is not None:
+        save.append(then)
     tail = 0x1030 + 4 * len(save)
     words = _probe_program([
         _addiu(_SP, _SP, -0x20), _sw(_RA, 0x1C, _SP),        # 0x1010 F
@@ -3071,6 +3074,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
         other = [_lui(_T8, 0x09E0), _addiu(_T9, 0, 0x40), _addu(_SP, _T8, _T9)]
         operands = "if (rs == 29u || (fn <= 0x21u && rt == 29u)) return SR_SP_WRITE_ADJUST;"
         verdict = "if (adjusts) return frame_sp == NULL || (after >= *frame_sp && (adds || after > before));"
+        every = "|| after < *frame_sp ? SR_TAIL_RELEASES_ALL"
         kept = -0x60                                                # the alloca's $sp, handed out
         rows = (
             ("alloca subu", (), [_addiu(_T8, 0, 0x40), _subu(_SP, _SP, _T8)], 0, (
@@ -3086,7 +3090,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
             ("two other registers", (), other, 0x09E00020 - _PROBE_SP, (
                 ("W4", ("return SR_SP_WRITE_REPLACE;", "return SR_SP_WRITE_NONE;"), 0),)),
             ("two other registers, owing head", owing, other, 0x09E00020 - _PROBE_SP, (
-                ("B4", ("(replaces && after < before)", "(loads && after < before)"), 0),)),
+                ("B4", (every, every.replace("after < *", "loads && after < *")), 0),)),
             ("trapping add up", (), [_addiu(_T8, 0, 0x40), sub(_addu(_SP, _SP, _T8))], 0x20, (
                 ("W7", ("fn < 0x20u || fn > 0x23u", "fn < 0x21u || fn > 0x23u"), 0),)),
             ("free to the entry", (),
@@ -3097,7 +3101,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
             ("up, then down in a live outer frame", live,
              [_addiu(_T8, 0, 0x80), _addu(_SP, _SP, _T8),
               _addiu(_T8, 0, -0x40), _addu(_SP, _SP, _T8)], 0, (
-                ("B6", ("(replaces && after < before)", "(after < before)"), -0xE0),)),
+                ("B6", (every, every.replace("*frame_sp", "before")), -0xE0),)),
         )
         for shape, lead, writes, moved, mutants in rows:
             words = _a_body_that_writes_sp_and_hands_on(*writes, lead=lead)
@@ -3962,18 +3966,15 @@ class GeneratedCallDepthTests(unittest.TestCase):
         # The tail end's only exit is a TAIL, where the run-time check of a load the walk
         # gives the guest owes the same restore (#1935); the stack census keeps the walk's
         # verdict there (it wraps F only when the walk owns its exits), so it is that tier.
+        # The scoped arrays function is right with this mutant in every tier since #5991: it
+        # holds the epilogue it jumps to, and such a `j` now carries the run-time verdict.
         _generated, results = self._probe(_alloca_tail_end(), (0,), codegen_args=_CENSUS)
         rc, output, fields = results[0]
         self.assertEqual(rc, 0, output)
         self.assertEqual(fields.get("v1"), _PROBE_SP, output)
-        for name, fixture, iteration, codegen_args in (
-                ("S1-own-slot-is-foreign-tail-end", _alloca_tail_end(), 0, _CENSUS),
-                ("S1-own-slot-is-foreign-scoped-arrays", _scoped_arrays_function(), 2, ())):
-            self._assert_mutant_fails(
-                name, fixture, (iteration,), loads_are_foreign,
-                lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP,
-                codegen_args=codegen_args,
-            )
+        self._assert_mutant_fails(
+            "S1-own-slot-is-foreign-tail-end", _alloca_tail_end(), (0,), loads_are_foreign,
+            lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP, codegen_args=_CENSUS)
 
     def test_scoped_arrays_keep_the_callers_sp_on_both_ways_out(self):
         # The shape of real code: one load frees three arrays, on the way to a shared epilogue
@@ -3987,17 +3988,21 @@ class GeneratedCallDepthTests(unittest.TestCase):
         # F1: a VFPU word is taken to clobber the registers: the walk loses $fp, F records no
         # restore and the epilogue's own entry $sp reaches the caller.
         # F6: a store below the saved slot is taken to reach it, as a vector store would.
-        self._assert_mutant_fails(
-            "F6-a-word-store-reaches-the-next-slot", _scoped_arrays_function(), (2,),
-            {"codegen.py": ("width = 16 if op in (0x3D, 0x3E) else 4", "width = 16")},
-            lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP,
-        )
-        self._assert_mutant_fails(
-            "F1-vfpu-word-clobbers-the-frame", _scoped_arrays_function(), (2,),
-            {"codegen.py": ("frozenset() if op in _VFPU_OPCODES else frozenset(range(32))",
-                            "frozenset(range(32))")},
-            lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP,
-        )
+        # Each word stands after the save in the tail end, under the census (see S1).
+        for name, word, mutation in (
+                ("F6-a-word-store-reaches-the-next-slot", _sw(0, 0x04, _FP),
+                 ("width = 16 if op in (0x3D, 0x3E) else 4", "width = 16")),
+                ("F1-vfpu-word-clobbers-the-frame", 0xDC00E4E4,       # vpfxs, the identity
+                 ("frozenset() if op in _VFPU_OPCODES else frozenset(range(32))",
+                  "frozenset(range(32))"))):
+            words = _alloca_tail_end(then=word)
+            _generated, results = self._probe(words, (0,), codegen_args=_CENSUS)
+            rc, output, fields = results[0]
+            self.assertEqual(rc, 0, output)
+            self.assertEqual(fields.get("v1"), _PROBE_SP, output)
+            self._assert_mutant_fails(
+                name, words, (0,), {"codegen.py": mutation},
+                lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP, codegen_args=_CENSUS)
 
     def test_a_save_through_a_register_copy_is_the_frames_own(self):
         # `move t8, sp; sw t8, n(fp)` saves the same value as `sw sp, n(fp)`. F2 shows under
@@ -4123,8 +4128,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 "_sp_named = SR_TAIL_RELEASES_ALL;")}),
             # B3: the interpreter's release leaves every frame.
             ("B3-an-interpreted-load-releases-every-frame", (p,), {"guest_interp.c": (
-                "const uint32_t bound = frame_sp == NULL || (replaces && after < before)\n"
-                "        ? SR_TAIL_RELEASES_ALL : after;",
+                "const uint32_t bound = frame_sp == NULL || after < *frame_sp ? SR_TAIL_RELEASES_ALL : after;",
                 "const uint32_t bound = SR_TAIL_RELEASES_ALL;")}),
             # B4: an interpreted caller's continuation ignores the release's bound.
             ("B4-the-continuation-ignores-the-release-bound", (f,), {"guest_interp.c": (

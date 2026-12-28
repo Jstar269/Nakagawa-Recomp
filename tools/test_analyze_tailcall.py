@@ -213,6 +213,7 @@ def _trailing_leaf_words(la_hi, la_lo):
 LUI_A1_0 = 0x3C050000          # lui $a1, 0
 ADDIU_A1_LEAF = 0x24A51020     # addiu $a1, $a1, 0x1020
 NOP = 0x00000000
+BREAK = 0x0000000D
 
 
 class TestAddressTakenEntries(unittest.TestCase):
@@ -307,6 +308,72 @@ class TestAddressTakenEntries(unittest.TestCase):
     def test_pointer_outside_text_to_a_non_entry_word_is_ignored(self):
         starts, _ = analyze.analyze(self._fini_elf(0x8C820000))  # lw $v0, 0($a0)
         self.assertNotIn(0x1048, starts)
+
+
+class TestCodeThatRunsOffTheNamedSections(unittest.TestCase):
+    """A straight line that runs off the end of .text makes the next word an entry, as a jump
+    there does, when code follows that no section names."""
+
+    LEAF = (0x24420001, 0x03E00008, 0)  # addiu $v0, $v0, 1; jr $ra; nop
+
+    def _analyzed(self, named, after, section=None, report=None):
+        words = {0x1000 + 4 * i: word for i, word in enumerate((*named, *after))}
+        elf = FakeElf(words)
+        elf.sections[0]["size"] = 4 * len(named)
+        if section is not None:
+            elf.sections.append({"nm": section, "typ": 1, "flags": 2, "addr": 0x1000 + 4 * len(named),
+                                 "off": 4 * len(named), "size": 4 * len(after)})
+        return analyze.analyze(elf, report=report)
+
+    def test_every_straight_line_makes_the_next_word_an_entry(self):
+        load = 0x24020001  # addiu $v0, $zero, 1
+        for name, named in (("word", (load,)), ("call", (_jal(0x1000), 0)),
+                            ("call in the last word", (_jal(0x1000),)),
+                            ("jalr", (0x0080F809, 0)), ("bne", (0x1480FFFF, 0)),
+                            ("bnel", (0x5480FFFF, 0)), ("bal", (0x0411FFFF, 0))):
+            with self.subTest(name):
+                # The slot of a transfer in the last word stands after the section.
+                slot = (0,) if name == "call in the last word" else ()
+                entry = 0x1000 + 4 * len((*named, *slot))
+                starts, ranges = self._analyzed(named, (*slot, *self.LEAF, load, load))
+                self.assertIn(entry, starts)
+                self.assertEqual(ranges, [(0x1000, entry + 12)])  # only what it reaches
+
+    def test_a_line_that_a_transfer_ends_makes_none(self):
+        for name, named in (("jr", (0x03E00008, 0)), ("jr, then a return", (0x03E00008, 0)),
+                            ("j", (0x08000400, 0)), ("b", (0x1000FFFF, 0)), ("jalr $zero", (0x00800009, 0)),
+                            ("eret", (0x42000018,))):
+            with self.subTest(name):
+                after = self.LEAF[1:] if name == "jr, then a return" else self.LEAF
+                starts, ranges = self._analyzed(named, after)
+                self.assertEqual(starts, {0x1000})
+                self.assertEqual(ranges, [(0x1000, 0x1000 + 4 * len(named))])
+
+    def test_bytes_that_are_no_code_make_none(self):
+        load = 0x24020001
+        for name, after, section in (("a data section", self.LEAF, ".rodata"), ("the end", (), None),
+                                     ("padding before the end", (0, BREAK, 0xFFFFFFFF), None)):
+            with self.subTest(name):
+                self.assertEqual(self._analyzed((load,), after, section), ({0x1000}, [(0x1000, 0x1004)]))
+
+    def test_padding_between_the_section_and_the_code_is_run_through(self):
+        starts, ranges = self._analyzed((0x24020001,), (0, 0, *self.LEAF))
+        self.assertEqual(starts, {0x1000, 0x1004})
+        self.assertEqual(ranges, [(0x1000, 0x1018)])
+
+    def test_padding_that_ends_the_section_is_no_line(self):
+        # Nothing reaches the words after the return, so they do not make what follows code. A
+        # call that reaches them does, and so does a gap that is more than padding.
+        for name, fill in (("nop", 0), ("break", BREAK), ("break 7", 0x0007000D), ("erased", 0xFFFFFFFF)):
+            with self.subTest(name):
+                padded, report = (0x03E00008, 0, fill, fill), {}
+                self.assertEqual(self._analyzed(padded, self.LEAF, report=report),
+                                 ({0x1000, 0x1008}, [(0x1000, 0x1010)]))
+                self.assertEqual(report["covered"], set(range(0x1000, 0x1010, 4)))
+                starts, _ranges = self._analyzed((_jal(0x1010), 0, *padded), self.LEAF)
+                self.assertEqual(starts, {0x1000, 0x1010, 0x1018})
+        starts, _ranges = self._analyzed((0x03E00008, 0, 0, 0x24020001), self.LEAF)
+        self.assertEqual(starts, {0x1000, 0x1008, 0x100C, 0x1010})
 
 
 class TestPaddingAfterAReturn(unittest.TestCase):

@@ -141,6 +141,7 @@ import shutil
 import re
 import secrets
 import stat
+import string
 import struct
 import subprocess
 import sys
@@ -1353,16 +1354,79 @@ def _scaled_pi(bits: int) -> int:
     return 4 * (4 * arctan_inverse(5) - arctan_inverse(239)) >> 32
 
 
+def _prime_root_fractions(count: int, bits: int) -> list[int]:
+    """The first ``bits`` bits of the fractions of the cube roots of the first ``count`` primes."""
+    primes: list[int] = []
+    for number in itertools.count(2):
+        if len(primes) == count:
+            break
+        if all(number % prime for prime in primes):
+            primes.append(number)
+    words = []
+    for prime in primes:
+        root, scaled = 0, prime << (3 * bits)  # the cube root of prime * 2**(3 * bits), rounded down
+        for bit in reversed(range(bits + 4)):
+            if (root | 1 << bit) ** 3 <= scaled:
+                root |= 1 << bit
+        words.append(root & ((1 << bits) - 1))
+    return words
+
+
+def _reversed_bits(value: int, bits: int) -> int:
+    return sum((value >> bit & 1) << (bits - 1 - bit) for bit in range(bits))
+
+
+def _deflate_tables() -> dict[str, bytes]:
+    """The tables of RFC 1951 that the scan has reported, in the form in which zlib keeps them."""
+    length_extra = [0] * 8 + [extra for extra in range(1, 6) for _ in range(4)] + [0]
+    length_base = [3 + sum(1 << extra for extra in length_extra[:code]) for code in range(28)] + [258]
+    distance_extra = [0] * 4 + [extra for extra in range(1, 14) for _ in range(2)]
+    distance_base = [1 + sum(1 << extra for extra in distance_extra[:code]) for code in range(30)]
+    # Section 3.2.6: the fixed code of every literal and length, as (bits, first code) of its range.
+    fixed = [(bits, first + symbol - start) for start, end, bits, first in (
+        (0, 144, 8, 0x30), (144, 256, 9, 0x190), (256, 280, 7, 0), (280, 288, 8, 0xC0)) for symbol in range(start, end)]
+    # inffixed.h: what the next 9 (5) bits decode to, as operation, code bits and value.
+    literals = [(0, symbol) for symbol in range(256)] + [(96, 0)]
+    literals += [(16 + extra, base) for extra, base in zip(length_extra, length_base, strict=True)] + [(64, 0)] * 2
+    lengths = [b""] * 512
+    for (bits, code), (operation, value) in zip(fixed, literals, strict=True):
+        for index in range(_reversed_bits(code, bits), 512, 1 << bits):
+            lengths[index] = struct.pack("<BBH", operation, bits, value)
+    distances = [(16 + extra, base) for extra, base in zip(distance_extra, distance_base, strict=True)] + [(64, 0)] * 2
+    decoded = [struct.pack("<BBH", distances[code][0], 5, distances[code][1])
+               for code in (_reversed_bits(index, 5) for index in range(32))]
+    return {
+        "RFC 1951, inflate's fixed literal and length table (zlib's inffixed.h, lenfix)": b"".join(lengths),
+        "RFC 1951, inflate's fixed distance table (zlib's inffixed.h, distfix)": b"".join(decoded),
+        "RFC 1951, deflate's fixed literal and length codes (zlib's trees.h, static_ltree)":
+            b"".join(struct.pack("<2H", _reversed_bits(code, bits), bits) for bits, code in fixed),
+        "RFC 1951, deflate's fixed distance codes (zlib's trees.h, static_dtree)":
+            b"".join(struct.pack("<2H", _reversed_bits(code, 5), 5) for code in range(30)),
+        "RFC 1951, length bases (zlib's inftrees.c, lbase)": struct.pack("<31H", *length_base, 0, 0),
+        "RFC 1951, distance bases (zlib's inftrees.c, dbase)": struct.pack("<32H", *distance_base, 0, 0),
+    }
+
+
 def _public_tables() -> dict[str, bytes]:
     """The reviewed exceptions of the original bytes scan, by their public source.
 
     C runtimes and common libraries carry these tables, so a game and this package can both hold one.
     Each is computed from its definition or written as numbers, never copied from a game. Add one only
-    when a public source defines every byte of it.
+    when the scan has reported it and a public source defines every byte of it.
     """
     crc = list(range(256))
     for _bit in range(8):
         crc = [value >> 1 ^ (0xEDB88320 if value & 1 else 0) for value in crc]
+    slices = [crc]  # slices[k][n] is the CRC of byte n with k zero bytes after it
+    for _slice in range(7):
+        slices.append([crc[value & 0xFF] ^ value >> 8 for value in slices[-1]])
+    forward = [value << 24 for value in range(256)]
+    for _bit in range(8):
+        forward = [(value << 1 ^ (0x04C11DB7 if value >> 31 else 0)) & 0xFFFFFFFF for value in forward]
+    # The diagonals of an 8 by 8 block from the first coefficient to the last, every other one upwards.
+    zigzag = sorted(range(64), key=lambda at: (at // 8 + at % 8, at % 8 if (at // 8 + at % 8) % 2 == 0 else at // 8))
+    places = [zigzag.index(at) for at in range(64)]
+    pi_words = _scaled_pi(32 * 1042) & ((1 << 32 * 1042) - 1)
     two_over_pi = (2 << 3200) // _scaled_pi(1600)  # 2/pi * 2**1600
     half_pi = _scaled_pi(1599)  # pi/2 * 2**1600
     multiples = [n * math.pi / 2 for n in range(1, 33)]
@@ -1376,7 +1440,21 @@ def _public_tables() -> dict[str, bytes]:
             struct.pack("<23d", *(float(10 ** power) for power in range(23))),
         "the three constants of dtoa's first estimate, after 1.5 (David M. Gay's dtoa.c)":
             struct.pack("<4d", 1.5, 0.289529654602168, 0.1760912590558, 0.301029995663981),
-        "CRC-32, reflected polynomial 0xEDB88320 (ISO 3309, RFC 1952 section 8)": struct.pack("<256I", *crc),
+        **{f"CRC-32, reflected polynomial 0xEDB88320 (ISO 3309, RFC 1952 section 8), {count} zero byte(s) after each":
+           struct.pack("<256I", *table) for count, table in enumerate(slices)},
+        "CRC-32, polynomial 0x04C11DB7 from the top bit (ISO 13818-1 annex A; bzip2 and Ogg)":
+            struct.pack("<256I", *forward),
+        "SHA-256 K (FIPS 180-4 section 4.2.2)": struct.pack("<64I", *_prime_root_fractions(64, 32)),
+        "SHA-512 K (FIPS 180-4 section 4.2.3)": struct.pack("<80Q", *_prime_root_fractions(80, 64)),
+        "Blowfish P and S: the fraction of pi (Schneier 1993)":
+            struct.pack("<1042I", *(pi_words >> 32 * (1041 - word) & 0xFFFFFFFF for word in range(1042))),
+        "base64 alphabet (RFC 4648 section 4)":
+            (string.ascii_uppercase + string.ascii_lowercase + string.digits + "+/").encode("ascii"),
+        "the bits of every byte reversed": bytes(_reversed_bits(value, 8) for value in range(256)),
+        "masks of 0 to 32 low bits": struct.pack("<33I", *((1 << bits) - 1 for bits in range(33))),
+        "zigzag order of an 8 by 8 block (ITU-T T.81 figure A.6)": bytes(zigzag),
+        "places of an 8 by 8 block in the zigzag order (ITU-T T.81 figure A.6)": bytes(places),
+        **_deflate_tables(),
         "MD5 T[1] to T[64] (RFC 1321 section 3.4)":
             struct.pack("<64I", *(int(abs(math.sin(n)) * 2 ** 32) for n in range(1, 65))),
         "2/pi in 24-bit digits (Sun fdlibm e_rem_pio2.c, two_over_pi)":
@@ -1425,12 +1503,17 @@ def _has_constant_step(block: bytes) -> bool:
     return False
 
 
-def _is_plain(block: bytes) -> bool:
-    """Whether 32 bytes say nothing even in a long stretch: one pattern repeated every 16 bytes or
-    less, one constant step, or a piece of a public table. Few byte values alone are not plain."""
+def _is_regular(block: bytes) -> bool:
+    """Whether 32 bytes are one pattern repeated every 16 bytes or less, or have one constant step."""
     return (any(block[period:] == block[:-period] for period in range(9, 17))  # 9 to 16 hold a multiple of 1 to 8
             or len({(b - a) & 0xFF for a, b in itertools.pairwise(block)}) == 1
-            or _has_constant_step(block) or block in _public_blocks())
+            or _has_constant_step(block))
+
+
+def _is_plain(block: bytes) -> bool:
+    """Whether 32 bytes say nothing even in a long stretch: they are regular or a piece of a public
+    table. Few byte values alone are not plain."""
+    return _is_regular(block) or block in _public_blocks()
 
 
 def _is_common(block: bytes) -> bool:
@@ -1455,18 +1538,21 @@ def _long_run_outline(run: bytes) -> bytes | None:
     """None when a long ``run`` says something by itself, however few byte values it has: what is left of
     it outside its plain parts still needs ``_ORIGINAL_LONG_DEFLATED`` bytes after deflate.
 
-    Otherwise its outline, for ``_say_enough_together``: that rest, and of every plain part the first 16
-    bytes and the length. A whole ramp or table is one short entry there, a flat picture one for each edge.
+    Otherwise its outline, for ``_say_enough_together``: that rest, and of every regular part the first 16
+    bytes and the length. A whole ramp is one short entry there, a flat picture one for each edge. A piece of
+    a public table that is not regular is none, or a file with many tables would say enough.
     """
     rest, outline = bytearray(), bytearray()
     kept, enough = 0, 4096  # everything before ``kept`` is in ``rest`` or plain
-    first = last = -_ORIGINAL_BLOCK  # where the first and the latest plain block of the current plain part begin
+    first = last = -_ORIGINAL_BLOCK  # where the first and the latest block of the current regular part begin
     for at in range(len(run) - _ORIGINAL_BLOCK + 1):
         if _is_plain(run[at:at + _ORIGINAL_BLOCK]):
             rest += run[kept:at]
             outline += run[kept:at]
             kept = at + _ORIGINAL_BLOCK
-            if at - last > 8:  # a number ramp is plain only where a whole number begins
+            if not _is_regular(run[at:kept]):
+                continue
+            if at - last > 8:  # a number ramp is regular only where a whole number begins
                 outline += (last - first).to_bytes(4, "little") + run[at:at + _ORIGINAL_BLOCK // 2]
                 first = at
             last = at
@@ -1493,28 +1579,31 @@ def _say_enough_together(simple: dict[_OriginalRun, bytes]) -> bool:
 
 #: The whole note that the player keeps beside a copy it decrypted (#5583): the SHA-256 of the disc's file
 #: and of the copy.
-_DECRYPTED_COPY_NOTE = re.compile(rb"sha256:[0-9a-f]{64} sha256:([0-9a-f]{64})\n")
+_DECRYPTED_COPY_NOTE = re.compile(rb"sha256:([0-9a-f]{64}) sha256:([0-9a-f]{64})\n")
 _DECRYPTED_COPY_NOTE_BYTES = 144
 
 
-def _is_decrypted_copy_note(path: Path) -> bool:
-    """Whether a file is the note beside a decrypted copy, and that copy is the one it names.
+def _decrypted_copy_source(path: Path) -> str | None:
+    """The SHA-256 of the disc's file in the note beside a decrypted copy, or None when a file is no such
+    note or that copy is not the one it names.
 
     Only then is its content known without trusting its name: the copy itself is an original input.
     """
     copy = path.with_suffix("")
     if path.suffix != ".source" or any(file.is_symlink() or not file.is_file() for file in (path, copy)):
-        return False
+        return None
     with path.open("rb") as stream:
         note = _DECRYPTED_COPY_NOTE.fullmatch(stream.read(_DECRYPTED_COPY_NOTE_BYTES + 1))
-    return note is not None and note[1].decode("ascii") == sha256_file(copy)
+    if note is None or note[2].decode("ascii") != sha256_file(copy):
+        return None
+    return note[1].decode("ascii")
 
 
 def _is_project_record(path: Path) -> bool:
     """Whether a file is one of this project's own records, which a title's folder keeps beside its modules:
     a JSON record, or the note beside a decrypted copy. A release carries that copy's checksum too, in an
     enhancement declaration."""
-    if _is_decrypted_copy_note(path):
+    if _decrypted_copy_source(path) is not None:
         return True
     if path.suffix.lower() != ".json":
         return False
@@ -1525,32 +1614,40 @@ def _is_project_record(path: Path) -> bool:
     return isinstance(record, dict) and type(record.get("schema_version")) is int
 
 
-def _encrypted_module(path: Path) -> tuple[bytes, int] | None:
-    """The module name and decrypted size in the ``~PSP`` header of an encrypted module, also behind a
-    ``~SCE`` header (whose second word is its own size), or None when it has no such header."""
+def _encrypted_module(path: Path) -> tuple[bytes, set[int]] | None:
+    """The module name in the ``~PSP`` header of an encrypted module, also behind a ``~SCE`` header (whose
+    second word is its own size), and the sizes its decrypted file may have, or None without such a header.
+
+    Those are the module's size in the header and, unless the data is compressed (bit 0 at 0x06), the size of
+    the encrypted data at 0xB0: a decryptor writes that much (``finish_cmd1`` in src/core/nk_psp_prx.c)."""
     with path.open("rb") as stream:
-        header = stream.read(0x30)
+        header = stream.read(0xB4)
         if header.startswith(b"~SCE") and len(header) >= 8:
             stream.seek(int.from_bytes(header[4:8], "little"))
-            header = stream.read(0x30)
+            header = stream.read(0xB4)
     if len(header) < 0x30 or not header.startswith(b"~PSP"):
         return None
-    return header[0x0A:0x26].split(b"\0")[0], int.from_bytes(header[0x28:0x2C], "little")
+    sizes = {int.from_bytes(header[0x28:0x2C], "little")}
+    if len(header) == 0xB4 and not header[0x06] & 1:
+        sizes.add(int.from_bytes(header[0xB0:0xB4], "little"))
+    return header[0x0A:0x26].split(b"\0")[0], sizes
 
 
 def _without_decrypted(encrypted: list[Path], decrypted: list[Path]) -> list[int]:
     """The places in ``encrypted`` (from 1) of the modules that no file of ``decrypted`` is.
 
-    A decrypted module has the size that the encrypted header gives and holds the module's name.
+    A decrypted module has a size that the encrypted header gives and holds the module's name, or the
+    note beside it names the encrypted file by its checksum.
     """
-    sizes: dict[int, list[Path]] = {}
+    by_size: dict[int, list[Path]] = {}
     for path in decrypted:
-        sizes.setdefault(path.stat().st_size, []).append(path)
+        by_size.setdefault(path.stat().st_size, []).append(path)
+    noted = {_decrypted_copy_source(path.with_name(f"{path.name}.source")) for path in decrypted}
     missing = []
     for place, path in enumerate(encrypted, 1):
-        module = _encrypted_module(path)
-        if module is None or not module[0] or not any(module[0] + b"\0" in other.read_bytes()
-                                                      for other in sizes.get(module[1], ())):
+        name, sizes = _encrypted_module(path) or (b"", set())
+        if not (name and any(name + b"\0" in other.read_bytes() for size in sizes for other in by_size.get(size, ()))
+                or sha256_file(path) in noted):
             missing.append(place)
     return missing
 
@@ -2581,7 +2678,7 @@ def main(argv=None) -> int:
                         help="separately reconstructed pinned prerequisites for a layout reference")
     parser.add_argument("--original-bytes", action="append", type=Path, metavar="PATH", default=[],
                         help="with --portable-zip, --portable-tar or --scan-package: an uncompressed disc image, a "
-                             "decrypted module or a folder of them, on this PC only; a package file that shares "
+                             "decrypted module or a folder of them, on this device only; a package file that shares "
                              f"{ORIGINAL_RUN_BYTES} or more bytes in a row with one is refused, filler and public tables "
                              f"left out; simple data, such as masks and flat pictures, counts only when there "
                              "is enough of it (limits: docs/PREVIEW_RELEASE.md; repeat for each input)")

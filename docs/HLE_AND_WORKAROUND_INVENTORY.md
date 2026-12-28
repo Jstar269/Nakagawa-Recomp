@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **827** (dedicated **791**, fake_success **3**, controlled_unsupported **33**).
-Semantic handler census: **765** handlers across **33** API families, covering **795** handler-associated NID registrations.
+Registered NIDs: **832** (dedicated **797**, fake_success **2**, controlled_unsupported **33**).
+Semantic handler census: **771** handlers across **33** API families, covering **801** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 25 |
-| `partial` | 725 | 742 |
+| `partial` | 731 | 748 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 4 |
 | `unreviewed` | 22 | 23 |
@@ -81,10 +81,10 @@ Semantic handler census: **765** handlers across **33** API families, covering *
 | `sceNet` | 0 | 85 | 0 | 0 | 0 | 85 | 85 |
 | `sceNp` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
 | `sceOpen` | 0 | 1 | 0 | 0 | 0 | 1 | 1 |
-| `scePower` | 0 | 19 | 0 | 0 | 0 | 19 | 24 |
+| `scePower` | 0 | 20 | 0 | 0 | 0 | 20 | 25 |
 | `scePsmf` | 0 | 18 | 0 | 0 | 0 | 18 | 18 |
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
-| `sceRtc` | 5 | 30 | 0 | 0 | 0 | 35 | 35 |
+| `sceRtc` | 5 | 35 | 0 | 0 | 0 | 40 | 40 |
 | `sceSas` | 0 | 28 | 0 | 1 | 2 | 31 | 32 |
 | `sceSsl` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceUmd` | 0 | 13 | 1 | 0 | 0 | 14 | 14 |
@@ -92,7 +92,7 @@ Semantic handler census: **765** handlers across **33** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **725** | **1** | **3** | **22** | **765** | **795** |
+| **Total** | **14** | **731** | **1** | **3** | **22** | **771** | **801** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -401,8 +401,9 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): an unreserved channel with a bad length answers 0x80260006
   - Evidence: tests/native/hle_thread_selftest.c:test_audio_regular_contract_safety
 - **`h_AudiocodecCheckNeedMem`** (`sceAudiocodec`): `sceAudiocodecCheckNeedMem` (0x9d3f790c)
-  - Limitation: codec 0x1000 (ATRAC3plus) only; the wrapper checks follow uofw, except that an in-range codec other than 0x1000 (0x1001-0x1005) is refused with 0x80000004, a project-chosen synthetic code (uofw goes on; the W-LLE-1 read returned 0 for 0x1001 and 0x1002, synthetic); every call writes +0 = 0x05100601 as uofw does; the words are synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture, for the three halfwords at +40 it was given: 0x5C28 (+16 = 0x7BC0, +52 = 44100, +60 = 2, +64 = 0x2E8), 0x5C5C (+16 = 0x1F6C0, +52 = 48000, +60 = 7, +64 = 0x2E8), and 0 (0x807F00FD; +8 = 0x20F, +52 = 0x7D00, +64 = 8); any other halfword is refused
+  - Limitation: PSP-VCODEC-001 boot 414 (captured only) gives +16 = 0x3de0 for 0x1001 and 0x3b68 for 0x1002. Later calls for both are refused. For 0x1000 the three recorded halfwords at +40 are 0x5C28, 0x5C5C and 0. Other values and codecs are refused
   - Evidence: tests/native/videocodec_selftest.c:test_audiocodec
+  - Evidence: tests/native/hle_thread_selftest.c:test_codec_setup_words
 - **`h_AudiocodecDecode`** (`sceAudiocodec`): `sceAudiocodecDecode` (0x70a703f8)
   - Limitation: codec 0x1000 only, PSMF frames with the 0x0FD0 header only; mono or stereo input into one stereo 16-bit block of 2048 samples (JPCSP's sceAudiocodecInit output; a mono frame is duplicated); uofw's +56/+72 size rule is written at +36 and does not choose the layout; synchronous decode; the +28 and +36 words and the refusal code are synthetic pending W-LLE-1
   - Evidence: tests/native/videocodec_selftest.c:test_audiocodec
@@ -914,8 +915,9 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
   - Evidence: tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places
 - **`h_IoChstat`** (`sceIo`): `sceIoChstat` (0xb8a740f4)
-  - Limitation: only the mode field is supported; attribute, size, and timestamp fields fail closed with IO_CHSTAT_NON_MODE_FIELDS
+  - Limitation: Supports mode, read-only and hidden attributes, creation and modification times. Last access stays unchanged. A size-only Memory Stick request succeeds without resizing the file. Mixed size masks are unmeasured and refused. Linux and Android need user extended attributes to store creation time and hidden status.
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
+  - Evidence: tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat
 - **`h_IoClose`** (`sceIo`): `sceIoClose` (0x810c4bc3)
   - Limitation: the measured cells establish close result 0 for one freshly written host0 file and for the eleven successful fixed UMD/disc/msstor0p1 opens; PSP-HLE-STDIO-001 measures sceIoClose of the Stdout handle as refused with nothing closed in both launch contexts, 0x800200d1 from the XMB and 0x80020325 in the game context (one launch); the runtime answers the game context's 0x80020325 because it starts its programs as games, and the Stdin and Stderr handles answer that refusal as a modelled, unmeasured result; double close, directory descriptors, the descriptors 0, 1 and 2 named by number and error precedence are not hardware measured, and the refusal while an asynchronous request is pending (ASYNC_BUSY) is covered by the host selftest only (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-IO-001: io-write)
@@ -938,20 +940,22 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: PSPAutotests tests/io/directory/directory.expected (recorded on a PSP): a missing folder, named relative to the current one, answers 0x80010002
   - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
 - **`h_IoDread`** (`sceIo`): `sceIoDread` (0xe3eb004c)
-  - Limitation: the PSP lists '.' and '..' (with a 4096-byte '..'), upper-cases 8.3 names and fills times; the runtime's listing order, size of directory entries, names' case and timestamps are not compared, d_private is zeroed where a PSP leaves the caller's pointer, st_private[0] carries the LBA, and only ms0:, fatms0: and device-less listings take the FAT mode/attr: disc0 and flash0 listings keep their 0x124 mode bits, which no cell measures (#341)
+  - Limitation: Memory Stick listings start with dot entries below the root. Short-name case, folder sizes and the order of other names remain unverified. Disc and flash0 listings keep their unmeasured 0x124 permission bits.
   - Evidence: PSPAutotests tests/io/directory/directory.expected (2ed7c9c5, recorded on a PSP): a bad descriptor returns 0x80020323; tests/io/stat/stat.expected (1a9e6c31): the listing reports the same mode and attr as sceIoGetstat
   - Evidence: tests/native/hle_thread_selftest.c:test_fd_namespace
   - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
+  - Evidence: tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat
 - **`h_IoGetAsyncStat`** (`sceIo`): `sceIoGetAsyncStat` (0xcb05f8d6)
   - Limitation: the pending interval is a deterministic synthetic import-boundary policy, not PSP-measured timing
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
 - **`h_IoGetstat`** (`sceIo`): `sceIoGetstat` (0xace946e8)
-  - Limitation: only the Memory Stick host leg is held to the recorded shape; the PSP's ctime/atime/mtime are written as zero, the disc, data-archive and flash0 legs have no recorded stat cell, and the SceIoStat pointer is not validated (#341)
+  - Limitation: Memory Stick timestamps use the console time zone. Creation falls back to modification time where no birth time is available. Disc, archive and flash0 dates remain unmeasured.
   - Evidence: PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): an ms0 file reports mode 0x21ff attr 0x0020 and its size, a directory mode 0x11ff attr 0x0010, bytes [0..63] are written and st_private is left untouched
   - Evidence: PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): the ms0 volume root returns 0x80010016
   - Evidence: PSP-3000 6.61, probe case hle-io-names (#5619, #5622): an ms0 folder or file named with a slash at the end returns 0x80010016
   - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
   - Evidence: tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places
+  - Evidence: tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat
 - **`h_IoIoctl`** (`sceIo`): `sceIoIoctl` (0x63632449)
   - Limitation: this status covers the sceIoIoctl cells of PSP-HLE-IO-SEEK-001 and PSP-HLE-IO-OPEN-001 only: on a probe-owned 16-byte Memory Stick file opened read-write, the seek 0x01010005 (a 16-byte record: the offset, a reserved word of 0, SEEK_SET; no output) to -1, 8, 16 and 32 from a position of 0, and the queries 0x01020004, 0x01020003, 0x01020006 and 0x01020007 (no input, an 8-byte output) from a position of 8 and 0x01030008 (no input, a 4-byte output) from a position of 0, each return 0x80020325 and change neither the position, the output nor the file; on disc0:/UMD_DATA.BIN opened read-only, from a position of 8, the same seek to -1 and to the size + 1 returns 0x80010005 and to the size returns 0, and the position query 0x01020004 with an 8-byte output returns 0 and writes only the low out word; PSP-HLE-IO-SEEK-001 recorded that on one PSP-3000 (system software 6.6.0 as reported by pspver) in one acceptance-eligible launch in the XMB context (boot 156, the probe built from 59520eb0, 2026-11-08), and the selftest makes the same calls through sr_syscall (test_io_memory_stick_cells_through_syscall for the Memory Stick file, a synthetic 2048-byte disc file for disc0:); the record publishes neither the low out word's value nor the position after a disc0: seek, so the selftest's positions are runtime checks; the selftest also runs Memory Stick offsets and buffer sizes the probe did not, which the runtime refuses the same way, unmeasured; PSP-HLE-IO-OPEN-001 measures on a read-only ms0: file that 0x01010005 with SEEK_CUR, SEEK_END, a nonzero reserved word and a short or missing input, 0x01020004 with a short output or an input, 0x01020007 with a short output, 0x01030008 with an input, and 0x01020001, 0x01020002, 0x01d20001, 0x01f30003 and 0x01f100a6 in one form each return 0x80020325 with the position and output unchanged; refusing every other form of these commands the same way, an unreadable pointer included, is inferred; it also measures 0x80020325 for the PGD commands 0x04100001, 0x04100002 and 0x04100010 on a file that is not a PGD, opened without the protected-file flag, where the runtime still gives its PPSSPP-derived PGD answers, because no cell measures a file opened with that flag; every other command (the DRM commands among them, PPSSPP-derived), other devices and files are not measured and not reviewed here; sceIoIoctlAsync is a separate handler (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-001: io-seek-ms-*, io-seek-umd-*)
@@ -1005,9 +1009,10 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
   - Evidence: tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall
 - **`h_IoOpenAsync`** (`sceIo`): `sceIoOpenAsync` (0x89aa9906)
-  - Limitation: open runs its host lookup at submission to return the PSP-visible fd, then completes as a pending request on the import-boundary service and notifies the fd's async callback; async timing and callback ordering are synthetic, not hardware-measured, and a failed open returns its error directly instead of an fd carrying it
+  - Limitation: The host lookup runs at submission. Missing files, folders and exclusive-create collisions return their errors through the descriptor. Completion timing and callback order remain synthetic.
   - Evidence: tests/native/hle_thread_selftest.c:test_fd_namespace
   - Evidence: tests/native/hle_thread_selftest.c:test_io_open_async_notifies_later_callback
+  - Evidence: tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat
 - **`h_IoPollAsync`** (`sceIo`): `sceIoPollAsync` (0x3251ea56)
   - Limitation: the pending interval is a deterministic synthetic import-boundary policy, not PSP-measured timing
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
@@ -1248,7 +1253,8 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
   - Evidence: tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch
 - **`h_DelayThread`** (`sceKernel`): `sceKernelDelayThread` (0xceadeb47)
-  - Limitation: a zero delay returning 0 without yielding to an equal-priority ready thread or dispatching a pending callback is measured; nonzero delays block for the modeled microsecond duration, whose rounding and wake latency are not measured (#325)
+  - Limitation: a zero delay returning 0 without yielding to an equal-priority ready thread or dispatching a pending callback is measured; nonzero delays use the requested duration or an opt-in fit (SR_WAIT_TIMING=1, #6101), with wake order unmeasured (#325)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-KINDS-001: cost-222-*, cost-333-*) 10 and 500 us
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-002: delay-thread-zero)
   - Evidence: tests/native/hle_thread_selftest.c:test_delay_zero_probe_semantics
 - **`h_DelayThreadCB`** (`sceKernel`): `sceKernelDelayThreadCB` (0x68da9e36)
@@ -1894,7 +1900,8 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_evf_cb_immediate
   - Evidence: tests/native/hle_thread_selftest.c:test_evf_typed_uids_and_delete
 - **`h_WaitSema`** (`sceKernel`): `sceKernelWaitSema` (0x4e3a1105)
-  - Limitation: the cited cells cover selected count, signal/cancel, and timeout outcomes; the arrival order on a FIFO semaphore follows PSPAutotests tests/threads/semaphores/fifo.expected, recorded on a PSP; invalid timeout pointers, negative counts, an arrival on a priority semaphore (attribute 0x100) that others wait on, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured
+  - Limitation: SR_WAIT_TIMING=1 extends signal eligibility to the fitted timeout (unmeasured); the arrival order on a FIFO semaphore follows PSPAutotests tests/threads/semaphores/fifo.expected, recorded on a PSP; invalid timeout pointers, negative counts, an arrival on a priority semaphore (attribute 0x100) that others wait on, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-KINDS-001: cost-222-*, cost-333-*) 10 and 500 us
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: semaphore signal/cancel before deadline and late dispatch)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: semaphore count and wait results)
 - **`h_WaitSemaCB`** (`sceKernel`): `sceKernelWaitSemaCB` (0x6d212bac)
@@ -1981,13 +1988,16 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
   - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
 - **`h_Mp3LowLevelDecode`** (`sceMp3`): `sceMp3LowLevelDecode` (0xe3ee2c81)
-  - Limitation: PPSSPP-derived, not PSP-measured. Bytes used are the leading zero bytes plus the frame, as PPSSPP's bundled FFmpeg and JPCSP both report (a PPSSPP build on libavcodec 57.48.101 or later reports the whole window). A non-header start, too few bytes or an ID3v1 tag returns 0 with no PCM as in PPSSPP, where JPCSP returns 0x80672001. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).
+  - Limitation: PPSSPP-derived, not PSP-measured. For a complete frame, the count includes leading zeros and the frame, as in PPSSPP's bundled FFmpeg and JPCSP. With libavcodec 57.48.101 or later, PPSSPP counts the whole input packet when it receives a frame. A bad header, fewer than four bytes after leading zeros or an ID3v1 tag gives 0 with no PCM here. JPCSP passes 10000 bytes to its decoder and returns 0x80672001 on decoder error. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).
   - Evidence: PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelDecode, one frame from at most 4096 source bytes into stereo s16, the bytes used and PCM bytes written, result 0
-  - Evidence: PPSSPP bundled FFmpeg b87f7c6d522d (libavcodec 57.24.102) libavcodec/mpegaudiodec_template.c decode_frame: leading zero bytes plus one frame are the bytes used; JPCSP 00ac4d6daedd Mp3Decoder.java agrees
+  - Evidence: PPSSPP v2.0 (30ac244e) Core/HLE/sceMp3.cpp and Core/HW/SimpleAudioDec.cpp: up to 4096 readable bytes, with the count depending on the decoder
+  - Evidence: PPSSPP bundled FFmpeg b87f7c6d522d (libavcodec 57.24.102) libavcodec/mpegaudiodec_template.c decode_frame: leading zero bytes plus one complete frame
+  - Evidence: JPCSP 00ac4d6daedd src/jpcsp/HLE/modules/sceMp3.java and src/jpcsp/media/codec/mp3/Mp3Decoder.java: input length, frame byte count and error handling
   - Evidence: tests/native/hle_thread_selftest.c:test_mp3_low_level
 - **`h_Mp3LowLevelInit`** (`sceMp3`): `sceMp3LowLevelInit` (0x1b839b83)
   - Limitation: PPSSPP-derived, not PSP-measured. Takes any handle number without sceMp3InitResource and ignores its second argument, as the #2640 checklist asks; JPCSP instead requires a reserved handle 0 or 1. A low-level context does not count against the two reserved handles, and the stream and format calls answer its number as an unused one.
   - Evidence: PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelInit, a context under any caller-chosen handle number, replacing one already held there
+  - Evidence: JPCSP 00ac4d6daedd src/jpcsp/HLE/modules/sceMp3.java checkInitId: both low-level calls require a reserved handle
   - Evidence: tests/native/hle_thread_selftest.c:test_mp3_low_level
 - **`h_Mp3NotifyAddStreamData`** (`sceMp3`): `sceMp3NotifyAddStreamData` (0x0db149f4)
   - Limitation: the count follows the size as recorded; bytes past the stream area are not taken and are reported by name, which is not measured
@@ -2559,10 +2569,15 @@ Semantic handler census: **765** handlers across **33** API families, covering *
 - **`h_NpDrmSetLicenseeKey`** (`sceNp`): `sceNpDrmSetLicenseeKey` (0xa1336091)
   - Limitation: records the 16-byte key and returns 0; the 0x80550902 refusal of a null or unreadable key follows PPSSPP and is not hardware measured; sceNpDrmEdataSetupKey only checks that a key was set, as PPSSPP does, and does not decrypt with its bytes
 - **`h_OpenPSIDGetOpenPSID`** (`sceOpen`): `sceOpenPSIDGetOpenPSID` (0xc69bebce)
-  - Limitation: answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's
+  - Limitation: answers 0 with the 16 profile bytes. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is the runtime's.
   - Evidence: public ABI (PSPSDK pspopenpsid.h: sceOpenPSIDGetOpenPSID)
   - Evidence: probe case hle-user-misc, row misc-psid (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): answers 0, writes 16 bytes and nothing behind them, the same both times; the bytes were not recorded
   - Evidence: tests/native/hle_thread_selftest.c:test_console_profile_identity
+- **`h_PowerCheckWlanCoexistenceClock`** (`scePower`): `scePowerCheckWlanCoexistenceClock` (0xa85880d0)
+  - Limitation: VSH uses the installed model (PSP-1000 or PSP-2000). Games keep the PSP-1000 limit.
+  - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_power_battery_20261024
+  - Evidence: PPSSPP 7fab97c05f9568b17ac79c235b945f568eaf6384 scePower.cpp (model-dependent capability)
+  - Evidence: docs.rs/pspsdk sys::power::scePowerCheckWlanCoexistenceClock and WlanCoexistenceClock
 - **`h_PowerGetBatteryChargingStatus`** (`scePower`): `scePowerGetBatteryChargingStatus` (0xb4432bc8)
   - Limitation: reports the modeled charging state, measured 0 on AC with a full battery and on battery; the status of a charging battery is not measured
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_power_battery_20261024
@@ -2788,6 +2803,10 @@ Semantic handler census: **765** handlers across **33** API families, covering *
 - **`h_RtcFormatRFC3339Local`** (`sceRtc`): `sceRtcFormatRFC3339LocalTime` (0x27f98543)
   - Limitation: the RFC 3339 text with the system profile's offset; PPSSPP-derived, not PSP-measured, and logged once per run for an offset other than 0
   - Evidence: src/rt/hle_rtc.c:rtc_format
+- **`h_RtcGetAlarmTick`** (`sceRtc`): `sceRtcGetAlarmTick` (0xc2ddbeb5)
+  - Limitation: only the zero tick with no alarm is measured. An invalid pointer follows the other tick writers
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm
+  - Evidence: #5334, hle-rtc-callback, boot 456 (menu, no alarm set)
 - **`h_RtcGetCurrentClockLocal`** (`sceRtc`): `sceRtcGetCurrentClockLocalTime` (0xe7c27d1b)
   - Limitation: applies the time zone and daylight saving of the system profile, the registry keys sceUtilityGetSystemParamInt reports; on the first run the setting starts from the host's local time zone (SR_HOST_TIME_ZONE) and is retained, else the seed is the oracle console's measured setting, not a factory default; the 60-minute daylight-saving shift is the setting's meaning, not measured (#1382, #341)
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_local_time_follows_the_system_profile
@@ -2818,6 +2837,10 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
 - **`h_RtcGetWin32FileTime`** (`sceRtc`): `sceRtcGetWin32FileTime` (0xcf561893)
   - Limitation: cold-first-call error reporting may differ from firmware (PSPAutotests convert.c notes errors report properly only after a prior error and that the rules are hard to determine); component bounds beyond the measured year/epoch/day-carry cases stay fail-closed rather than measured (#341)
+- **`h_RtcIsAlarmed`** (`sceRtc`): `sceRtcIsAlarmed` (0x81fcda34)
+  - Limitation: only the no-alarm state is measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm
+  - Evidence: #5334, hle-rtc-callback, boot 456 (menu, no alarm set)
 - **`h_RtcIsLeapYear`** (`sceRtc`): `sceRtcIsLeapYear` (0x42307a17)
   - Limitation: years 1 to 9999 by the Gregorian rule; twelve years recorded; any other year is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
@@ -2827,6 +2850,14 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Limitation: a fraction other than .00, an RFC 2822 zone other than +0000 and a first word that is no weekday are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, rtcParseRFC3339 and rtcParseRFC2822), and logged once per run; a zone is taken as it stands, +99:99 as well, which is inferred; a date that does not exist and a NULL pointer stop the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_parse_date_time_autotest
   - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): fourteen texts
+- **`h_RtcRegisterCallback`** (`sceRtc`): `sceRtcRegisterCallback` (0xfb3b18cd)
+  - Limitation: boot 456 found a taken slot. One free slot in a game and release on callback deletion are inferred. No alarm delivery
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm
+  - Evidence: #5334, hle-rtc-callback, boot 456 (menu, no alarm set)
+- **`h_RtcSetAlarmTick`** (`sceRtc`): `sceRtcSetAlarmTick` (0x7d1fbed3)
+  - Limitation: setting an alarm and delivery are unmeasured and stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm
+  - Evidence: #5334, hle-rtc-callback, boot 456 (menu, no alarm set)
 - **`h_RtcSetDosTime`** (`sceRtc`): `sceRtcSetDosTime` (0xf006f264)
   - Limitation: the MS-DOS fields as they stand, month 0, day 0 and hour 24 included (recorded); a NULL or unmapped pointer is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
@@ -2881,6 +2912,10 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: PSPAutotests tests/rtc/arithmetic.expected (2ed7c9c5, recorded on a PSP): checkRtcTickAddYears
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-addyears-y10000-plus-0, rtc-addyears-y10000-plus-1, rtc-addyears-y10000-minus-1, rtc-addyears-y10001-minus-2)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
+- **`h_RtcUnregisterCallback`** (`sceRtc`): `sceRtcUnregisterCallback` (0x6a676d2d)
+  - Limitation: compares the UID only. Successful removal without cancelling a notification is inferred. No alarm delivery
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm
+  - Evidence: #5334, hle-rtc-callback, boot 456 (menu, no alarm set)
 - **`h_SasConcatenateATRAC3`** (`sceSas`): `__sceSasConcatenateATRAC3` (0x7497ea85)
   - Limitation: Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)
@@ -3127,7 +3162,7 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SYSPARAM-001: int-id-2..int-id-9, int-unknown-0, int-unknown-10, int-unknown-64)
   - Evidence: tests/native/hle_thread_selftest.c:test_sysreg_virtual_registry
 - **`h_GetSystemParamString`** (`sceUtility`): `sceUtilityGetSystemParamString` (0x34b78343)
-  - Limitation: the nickname (id 1) copy with its NUL, which writes the string and its NUL only and nothing past them in the 128-byte field, and the short-buffer 0x80110102 refusal that writes nothing are measured; other string ids, a null buffer and len <= 0 return 0x80110103 without a measurement; the nickname is the registry value, by default the user-chosen SR_NICKNAME or the neutral "Player" (never derived from the OS), not the console's; the player's 32-byte cap is the project's setting limit (PPSSPP's Nickname editor also caps at 32), below the PSP's 128-byte field (127 characters and the NUL), and how long a nickname the PSP's own System Settings accepts is unmeasured
+  - Limitation: The measured nickname read (id 1) writes only the string and NUL. A short buffer gets 0x80110102 and no write. Other ids, a null buffer and len <= 0 return 0x80110103 (unmeasured). The registry defaults to SR_NICKNAME if supplied, otherwise empty for VSH or "Player" for games. The player limits names to 32 bytes, as PPSSPP does. The PSP field holds 128 bytes including the NUL. The System Settings limit is unmeasured.
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SYSPARAM-001: string-id-1-len-0x80, string-id-1-len-0x04)
   - Evidence: tests/native/hle_thread_selftest.c:test_sysparam_nickname_string
   - Evidence: tests/native/hle_thread_selftest.c:test_sysparam_nickname_from_launcher
@@ -3303,12 +3338,13 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Limitation: synthetic context word from JPCSP pending W-LLE-1 (JPCSP cites its own JpcspTrace record); writes context +4 = 0x78 and returns 0; codec type 0 only
   - Evidence: tests/native/videocodec_selftest.c:test_version_sei
 - **`h_VideocodecInit`** (`sceVideocodec`): `sceVideocodecInit` (0x17099f0a)
-  - Limitation: words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0): writes +12 = +20 and +8 = 0 and nothing else
+  - Limitation: PSP-VCODEC-001 boot 414 (captured only) clears +8 and writes +12 from +20, adding eight for type 1. No type 1 picture was decoded
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
 - **`h_VideocodecOpen`** (`sceVideocodec`): `sceVideocodecOpen` (0xc01ec829)
-  - Limitation: words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and the later calls on a type 1 context are refused; other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures
+  - Limitation: words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and retains the setup context. Type 1 decode, version, SEI and reopen are unmeasured. Other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
   - Evidence: tests/native/videocodec_selftest.c:test_reopen_after_release
+  - Evidence: tests/native/hle_thread_selftest.c:test_codec_setup_words
 - **`h_VideocodecReleaseEDRAM`** (`sceVideocodec`): `sceVideocodecReleaseEDRAM` (0x4f160bf4)
   - Limitation: clears +20 and +92 and leaves +12, the rule synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0), and frees the host ME RAM allocation
   - Evidence: tests/native/videocodec_selftest.c:test_teardown
@@ -3316,10 +3352,10 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Limitation: accepts the call and writes nothing; no context word changed in that read either (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0, zeroed +64..+76); the meaning of words +64..+76 is not modelled
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
 - **`h_VideocodecStop`** (`sceVideocodec`): `sceVideocodecStop` (0xa2f0564e)
-  - Limitation: before any decode returns 0x806201FE and changes nothing (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0); after a decode drops the host decoder and returns 0 (JPCSP, synthetic pending W-LLE-1); whether the PSP drains pending pictures is not measured
+  - Limitation: before decode, boot 414 captured 0x806201FE for type 0 and 0 for type 1. After decode, dropping the host decoder is synthetic (JPCSP). Draining pictures is unmeasured
   - Evidence: tests/native/videocodec_selftest.c:test_teardown
 - **`h_WlanGetEtherAddr`** (`sceWlan`): `sceWlanGetEtherAddr` (0x0c622081)
-  - Limitation: answers 0 with the address of the console profile, never a real one's; the refusal of NULL or an unwritable output is not measured
+  - Limitation: answers 0 with the profile address. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is unmeasured.
   - Evidence: PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): 0 with the switch on
   - Evidence: tests/native/hle_thread_selftest.c:test_console_profile_identity
 - **`h_WlanOn`** (`sceWlan`): `sceWlanDevIsPowerOn` (0x93440b11), `sceWlanGetSwitchState` (0xd7763699)

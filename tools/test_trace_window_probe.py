@@ -170,10 +170,10 @@ class TraceWindowProbeTests(unittest.TestCase):
         self.assertIn("if (!s_tw_armed || s_tw_complete || !s_tw_fp) return;", note)
 
     def test_window_is_armed_before_guest_execution(self):
-        main = body_of(DRIVER_C, "int main(int argc, char **argv)")
-        trace_open = main.index("sr_trace_open(out")
-        configure = main.index("sr_trace_window_configure();")
-        guest_start = main.index("sched_run(")
+        run = body_of(DRIVER_C, "int sr_runtime_run(const SrRuntimeArgs *args)")
+        trace_open = run.index("sr_trace_open(out")
+        configure = run.index("sr_trace_window_configure();")
+        guest_start = run.index("sched_run(")
         self.assertLess(trace_open, configure)
         self.assertLess(configure, guest_start,
                         "a guest busy-loop before its first vblank must still be traceable")

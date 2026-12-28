@@ -1208,7 +1208,7 @@ error and the next poll uses the same host rules.
 ### The message dialog and the save list in the game window
 
 A game's message dialog (`sceUtilityMsgDialog`) and its savedata
-list (`LISTLOAD`, `LISTSAVE`, `LISTDELETE`) are drawn in the game window. On the SDL3/Vulkan
+list (`LISTLOAD`, `LISTSAVE`, `LISTDELETE`, `LISTALLDELETE`) are drawn in the game window. On the SDL3/Vulkan
 presenter they stand over the dimmed frame
 (`src/rt/msgdialog_overlay.c` and `src/rt/dialog_ui.c` for the state, `src/rt/gpu_sdl3vk/ace_ui.c`
 for the drawing), and a person answers them:
@@ -1256,14 +1256,20 @@ for the drawing), and a person answers them:
   dialog is open, Esc answers it instead of closing the window. The panel is on the window only,
   never in a capture or a recording. This window takes no controller, touch or mouse. Where the
   system's text is too large for the window (a text size of 250 % in a 480 x 272 window), the
-  dialog's letters are made smaller until the question and its buttons fit.
+  dialog's letters are made smaller until the question and its buttons fit. If the game asks
+  before it sets a framebuffer, the window shows the question on black until the first frame.
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. It shows up
   to six rows, fewer in a small window or under the notes at the top. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
-  chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog
-  whose game gave no save list shows the one save it would act on as its only row, so that
+  chosen on the list asks "Delete this save data?"; both questions start on No. In modes 4 to 6,
+  a game that gave no save list sees the one save it would act on as its only row, so that
   delete or overwrite is asked about too. The modes that are not list dialogs (`SAVE`,
   `DELETE` and the rest) show nothing and ask nothing, as before.
+- **Making room (`LISTALLDELETE`, mode 7).** The list shows up to 99 saves in name order under
+  `PSP/SAVEDATA` whose folder names start with the requested `gameName`. It ignores `saveNameList`.
+  Each confirmed deletion refreshes the list. Deleting the last save finishes with result 0.
+  Circle returns 1 and leaves earlier deletions in place. An empty list or an unattended run
+  also returns 1, even with `SR_SAVEDATA_LIST_SELECT`. These results are unmeasured on PSP.
 - **Touch.** On any touch screen, a tap on Yes, No or OK gives that answer, and one tap on a save
   chooses it, as a tap opens a game in the launcher; an overwrite or a delete is still asked about.
   A tap acts as the finger lifts from the thing it went down on, on the picture in the window: a
@@ -1329,6 +1335,19 @@ and later Yes/No questions answer No, whatever their default button, and the log
 the player backs out, and nothing is loaded, saved or deleted (`sceUtilitySavedata: the window could
 not show the save list; cancelled`). That host fallback is unmeasured on a
 PSP. OK-only dialogs keep their default answer.
+
+To try the GDI question without Vulkan, run this in a Windows MinGW shell with SDL3 on the
+compiler's search path and its DLL on `PATH`. In the visible window, wait for "Overwrite?",
+press Right to move from Yes to No, then Enter. The other two runs need no input.
+
+```sh
+gcc -O2 -flto -DSR_DIALOG_UI_SELFTEST -DSR_GDI_DIALOG_SELFTEST -Isrc/rt -Isrc/core -Isrc/ui \
+    tests/native/dialog_ui_selftest.c src/rt/gui.c src/rt/dialog_ui.c src/rt/msgdialog_overlay.c \
+    src/core/nk_shared_helpers.c -o build/question.exe -lSDL3 -lgdi32 -luser32
+build/question.exe
+SR_WINDOW_HIDDEN=1 build/question.exe
+SR_PAD=1 build/question.exe
+```
 
 ### Scripted keyboard answers
 
@@ -1482,6 +1501,65 @@ Two habits keep a program honest. Gate every screen *transition* with `WAIT`, an
 only for input cadence inside one screen — a `DELAY` standing in for a transition is the
 fixed-vblank bet again. And put an `EXPECT` after a press whose effect you care about: `WAIT`
 proves you arrived, `EXPECT` proves the press did what the route claims.
+
+### Check an XMB path and cancel
+
+Run `python tools/xmb_menu_check.py menus.json MODEL RUNTIME [args...]` with the absolute path to a
+local runtime that can run your menu. Supply its inputs by absolute path too. Keep the JSON, firmware,
+signatures, pictures and results private. The tool runs offscreen in a temporary folder and discards
+the script, log and captures afterwards.
+
+Give each model its own entry. Replace these placeholders with your observations from a learning run.
+Use the default 12 by 8 `ROUTE_SIG` hex and matching `frame_v` pictures. Image paths are relative to the JSON.
+
+```json
+{
+  "MODEL": {
+    "path": [
+      {"signature": "HOME_HEX", "image": "home.ppm"},
+      {"press": "RIGHT", "signature": "PARENT_HEX", "image": "parent.ppm"},
+      {"press": "CROSS", "signature": "PAGE_HEX", "image": "page.ppm"}
+    ],
+    "cancel": "CIRCLE", "neighbors": ["next.ppm"],
+    "limit": 600, "within": 60, "threshold": 0
+  }
+}
+```
+
+Use 2 to 32 distinct screens. Each press after the first screen takes one sample and waits for a guest
+read. Use a direction, CROSS or CIRCLE. Cancel uses CROSS or CIRCLE and must return to the previous screen.
+`limit` ends capture at that vblank. Each move must reach its screen within `within` vblanks of the
+previous confirmation. Each screen can set a signature `tolerance` (default 0).
+
+After each `WAIT` succeeds, the route releases the pad for eight samples and checks the screen again
+with `EXPECT`. Only presents strictly between those markers count. At least two must be available.
+Every one must match just the expected picture among all path and neighbor pictures. Each pixel's RGB
+distance must be at most `threshold` (default 0). A unique wrong match is `FAIL` (exit 1). Overlapping
+matches, no match, late transitions and missing evidence are `Inconclusive` (3). Only a complete route
+with a verified return gets `PASS` (0).
+
+### Start a translated menu with a model check
+
+The native driver can start an already translated menu module with the scheduler
+([#5326](https://github.com/Jstar269/nakagawa-recomp/issues/5326)). Only synthetic inputs have been tested.
+Use a runtime built for that module. The font importer does not create menu images.
+
+| Command | Required guest RAM |
+| --- | --- |
+| `driver --vsh=PSP-1000 menu.bin` | 32 MiB (compact build) |
+| `driver --vsh=PSP-2000 menu.bin` | 64 MiB (Slim, standard build) |
+
+The private image starts with `NKVSH1` and two zero bytes. Five little-endian 32-bit words follow in order.
+They give the installed model (1000 or 2000), RAM in bytes, load address, entry address and payload size in
+bytes. The rest is the relocated module, including zero-filled data. Its entry must be word-aligned inside
+the image. The image must fit in main RAM with room for the heap below `0x0a000000` on either model.
+
+The driver checks the header against the selection and build before loading guest memory or registering
+modules. It refuses `SR_HEAP_BASE` and `SR_PARTITION_TOP` overrides. It leaves the boot argument empty
+unless you set `SR_BOOT_PATH`. VSH reads only a registry selected with `SR_SYSTEM_REGISTRY`. It does
+not save host settings on first use. Without a supplied nickname it leaves the name empty. Calls that
+need a missing MAC address or OpenPSID stop by name. No console identity goes in the image.
+The model selects the WLAN clock limit. Ordinary games keep the PSP-1000 limit.
 
 ### Widths in guest reads
 
@@ -2008,8 +2086,10 @@ with too many threads, prints `RECORDING_STOPPED:` and the game goes on.
 The launcher sets this for **Record the next session** on a game's page (Experimental, on a PC, off by
 default). It records one start, with cheats, Online play and Local play off for that session, a checkpoint
 every 3600 vblanks (about a minute, since hashing the memory holds the game up for a moment), and the file
-in `logs/recordings/<DISC_ID>-<date>-<time>.nkrec`. The problem report never includes that file; the
-launcher's log in it gives the file's name.
+in `logs/recordings/<DISC_ID>-<date>-<time>.nkrec`. A second start in the same second adds a number
+before `.nkrec`. The problem report never includes that file, nor a log that holds recorded lines; the
+launcher's log in it gives the file's name. The report link gives only how the last recording ended, its
+size and, for a complete one, the last frame.
 
 To replay one, start the same package's program with `SR_REPLAY` set to the file, `SR_DETERMINISTIC_CLOCK=1`
 and the settings the session had (disc ID, play mode, nickname, language). A replay runs the game again, so
@@ -2313,6 +2393,7 @@ capture.
 | `SR_WATCHDOG_EXIT=N` | Abort after N vblanks with no new frame; a firing is a NO-NEW-FLIP observation, not a hang verdict -- classify it with the display counters, thread dump, and MPEG/PSMF activity the watchdog prints |
 | `SR_GE_THREAD=1` | Developer switch (issue [#4276](https://github.com/Jstar269/nakagawa-recomp/issues/4276)), off by default: in a paced run, display lists run on a host thread of their own beside the guest ([The GE thread](ARCHITECTURE.md#the-ge-thread)). The turbo and deterministic clocks, a verify build, a GE capture, a draw observer, a store watch, the GE flight-recorder events, the enqueue and transition traces, a scene consumer, a motion tap and the movie texture measurement keep the synchronous path and say so. Startup prints `GE_THREAD: on, ...`; the run ends with one `GE_THREAD: lists= runs= run_ms= waits ...` line that names, for each reason, how often and for how long the guest's thread waited for the GE. `SR_PERF` counts nothing the GE thread does: its `run_ms` is that line's |
 | `SR_GE_TIMING=1` | Opt-in GE completion timing (issue #1296), off by default. A display list that reached its END completes -- finish callback, `sceGeDrawSync`, `sceGeListSync` -- only once guest time passes its cost on one serial GE timeline; the callback is delivered as an interrupt, and the peeks read 2 until it is handled. The cost model in `src/rt/ge.c` is in GE clocks (the bus clock, converted at the emulated bus clock) and every coefficient was measured on a PSP-3000 with `CASE=ge-timing` (PR #1321): per list, command word and PRIM, per vertex by format, per span by width and fill state, texel fetch, CLUT loads and block transfers. Classes the measurement did not cover are charged as the nearest measured class and tagged `UNMEASURED_NEAREST` in the source. Startup prints `GE_TIMING: on, GE time model measured on PSP-3000 ...` |
+| `SR_WAIT_TIMING=1` | Opt in to fitted deadlines for `sceKernelDelayThread` and timed `sceKernelWaitSema` in any mode (#6101). Only `1` enables it. PSP-WAIT-KINDS-001 measured 10 and 500 us at 222 and 333 MHz. A 10 us delay targets 231 and 220 us respectively. Other inputs are estimates. A signal can win until the extended timeout, an unmeasured choice. Time left uses the original limit. Actual dispatch can be later. Other calls and internal waits keep their own deadlines. |
 | `SR_AUDIO_DISABLED=1` | Disable audio output (null backend). `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`) does the same; `SR_AUDIO_BACKEND=dummy` keeps the device open on SDL's dummy driver. `SR_HEADLESS=1` also selects the null backend unless `SR_AUDIO_BACKEND` is set |
 | `SR_AUDIODUMP=PATH` | Debug only, off by default. Write the device mix (every channel's stream after the master gain, as SDL is about to submit it) to a 16-bit PCM WAV at the device's own rate and channel count. The header is patched once per second of audio data and at close, and a stats line (`AUDIODUMP: ... frames= silent_frames= clipped_samples= peak= dropped_frames=`) is printed there. `dropped_frames` counts the frames the dump was offered but did not write, whether past its size limit, after a changed device format, or after a failed write; the first refusal prints one line. The file is closed at a normal exit and at `SR_EXIT_AT_VBLANK`, with or without `SR_AUDIOSTAT`; a runtime that is killed, crashes, or ends on another path that skips `atexit` (`sceKernelExitGame`, the watchdog, a route failure) keeps the last once-a-second patch, so up to a second at the end lies past the header's length. It runs on SDL's audio thread and does file I/O there, so it changes host pacing; never compare timing with it on. Audit the file for silence, clipping, gaps and sample rate |
 | `SR_HEAP_BASE=HEX` | Override heap base address |
@@ -3191,6 +3272,11 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
 - **Run one native self-test the way CI does.** `mingw32-make GAME_NAME=ci BUILD_DIR=build/windows-runtime CC=gcc
   hle-thread-selftest` (likewise `psmf-media-selftest`). Each prints a `<name>: N checks, M failures` summary; there is
   no per-test filter, so run the whole target.
+- **Check a renamed save in a backup.** Build `player-state-test-bin` and `hle-thread-selftest-build`.
+  Run `build/test_player_state --renamed-save-backup build/headless/hle_thread_selftest.exe` on Linux
+  with `BUILD_DIR=build/headless`. On Windows use `build/test_player_state.exe` and the HLE executable
+  in your build directory. The game writes a temporary file on a test stick. The check reads the
+  game's record and the ZIP made by **Back up saves**.
 - **Record a video.** `SR_VIDEOREC_DIR=<private folder>` plus `SR_DETERMINISTIC_CLOCK=1`,
   `SR_VIDEOREC_SIZE=3840x2160`, a route
   (`SR_PADSCRIPT`) and `SR_EXIT_AT_VBLANK`; `record.json` says `PASS` and `recording.mkv` holds picture
@@ -3410,9 +3496,9 @@ retail title is private: keep it out of the repository and every upload.
    Limits: the probe runs only while the GUI is on and its first probe is at
    vblank 300, so a run shorter than that whose first frame was black has no `first_content` event and still
    fails as `frame-content-unvalidated`. A game that stays dark for the whole capture fails the same way.
-7. The shared event writer (`nk_shared_boot_event_vwrite`) writes each `BOOT_EVENT` line, its
-   `t_ns=` field and its line end in one write, so another thread's or process's output cannot land inside it. An event
-   longer than 1023 bytes is not cut: the line is then
+7. Each relayed `BOOT_EVENT`, including a timing record or a semantic stop, goes to stderr in one write.
+   It includes a leading newline, the event, its optional `t_ns=` field and the final newline.
+   If the text and timestamp exceed 1023 bytes, the runtime reports
    `BOOT_EVENT phase=event_not_written reason=too_long bytes=<n> limit=1023 event=<its first 96 bytes>`.
 
 ### Crash on startup

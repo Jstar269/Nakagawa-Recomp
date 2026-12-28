@@ -26,6 +26,53 @@ CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang") or shuti
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestNativeDriverHardening(unittest.TestCase):
+    def check_vsh_launch(self, desktop, compact, directory):
+        # PSP Developer Wiki, https://www.psdevwiki.com/psp/Hardware (RAM Memory).
+        # The installed image header is Nakagawa's. No firmware or console data.
+        image = directory / "menu.bin"
+        registry = directory / "system.json"
+        registry.write_bytes(b"{}\n")
+        env = dict(os.environ, SR_SYSTEM_REGISTRY=str(registry))
+        for name in ("SR_BOOT_PATH", "SR_PARTITION_TOP", "SR_HEAP_BASE", "SR_QUIET"):
+            env.pop(name, None)
+
+        def launch(exe, selected, installed, mib, refusal=None, *, entry=0x08000010, magic=b"NKVSH1",
+                   size=256, **settings):
+            data = struct.pack("<8s5I", magic, installed, mib << 20, 0x08000000, entry, size) + bytes(256)
+            image.write_bytes(data)
+            args = [f"--vsh=PSP-{selected}", image] if selected else [
+                "--image", image, "08000000", "08000010", "none", "none", "--sched"]
+            with self.subTest(selected=selected, installed=installed, ram=mib, refusal=refusal):
+                result = subprocess.run([exe, "vsh", *args], env=env | settings, capture_output=True, text=True)
+                self.assertEqual(registry.read_bytes(), b"{}\n")
+                self.assertEqual(image.read_bytes(), data)
+                if refusal:
+                    self.assertIn("model=0 init=0 loads=0 register=0 calls=0", result.stderr)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(refusal, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"model={selected} init=1 loads=1 register=1 calls=1", result.stderr)
+                    if "SR_BOOT_PATH" in settings:
+                        self.assertIn("path=" + settings["SR_BOOT_PATH"], result.stderr)
+                    else:
+                        self.assertIn("args=0 ptr=0", result.stderr)
+
+        launch(desktop, None, 2000, 64, "VSH_MODEL_REQUIRED")
+        launch(compact, 1000, 1000, 32)
+        launch(desktop, 2000, 2000, 64)
+        launch(desktop, 2000, 2000, 64, SR_BOOT_PATH="flash0:/vsh/module/menu.prx")
+        launch(desktop, 2000, 2000, 64, "VSH_MEMORY_OVERRIDE", SR_PARTITION_TOP="0c000000")
+        launch(compact, 1000, 1000, 64, "PSP-1000 needs 32 MiB")
+        launch(desktop, 2000, 2000, 32, "PSP-2000 needs 64 MiB")
+        launch(desktop, 2000, 1000, 32, "VSH_MODEL_MISMATCH")
+        launch(desktop, 3000, 3000, 64, "VSH_MODEL_UNSUPPORTED")
+        launch(compact, 2000, 2000, 64, "VSH_RUNTIME_RAM_MISMATCH")
+        launch(desktop, 1000, 1000, 32, "VSH_RUNTIME_RAM_MISMATCH")
+        launch(desktop, 2000, 2000, 64, "VSH_METADATA_INVALID", magic=b"")
+        launch(desktop, 2000, 2000, 64, "VSH_IMAGE_INVALID", entry=0x08000100)
+        launch(desktop, 2000, 2000, 64, "VSH_IMAGE_INVALID", size=257)
+
     def check_compact_loads(self, exe, directory, image):
         # The launcher's entry point, with the same registration/scheduling mocks as the flat
         # desktop tests below. A refused launch must never initialize RAM or load a segment.
@@ -131,6 +178,8 @@ class TestNativeDriverHardening(unittest.TestCase):
 
 static uint8_t g_mock_ram[0x0c000000];
 uint8_t *g_mem = g_mock_ram + 0x08000000;
+SrVshModel sr_vsh_model;
+static int g_registrations, g_module_calls;
 static int g_mem_init_calls = 0;
 static int g_segment_loads = 0;
 static int g_check_all_or_nothing = 0;
@@ -199,7 +248,7 @@ uint32_t sched_current_uid(void) {{ return 0; }}
 void sr_debug_init_watches(void) {{}}
 int sr_debug_streams_init(void) {{ return 0; }}
 void sr_profile_init(void) {{}}
-void sr_register_all(void) {{}}
+void sr_register_all(void) {{ g_registrations++; }}
 /* The package's file patches (contract 9.6.1): HARNESS_FILE_PATCHES is what checking them answers. */
 int sr_file_patches_start(int wanted) {{
     const char *answer = getenv("HARNESS_FILE_PATCHES");
@@ -310,7 +359,8 @@ void ge_thread_gate_slow(GeThreadWait why) {{ (void)why; }}
 void ge_capture_exit_set_deferred(int deferred) {{ (void)deferred; }}
 /* No GE, so no texture dump to finish where the run ends (ge.c, ge_shared.h). */
 void sr_texdump_exit_finish(void) {{}}
-/* No cheat file is loaded (sr_cheats_init is gui.c's), so the run's end has no hold counts. */
+/* No cheat file is loaded (sr_cheats_init is gui.c's): nothing to translate, and no hold counts at the end. */
+bool sr_cheats_patch_ready(void) {{ return true; }}
 void sr_cheats_run_end(void) {{}}
 void sr_mods_start(void) {{}}
 int (*sr_sched_stop_requested)(void) = NULL;
@@ -380,6 +430,7 @@ static uint32_t mock_loaded_end;
 uint32_t sr_loaded_end(void) {{ return mock_loaded_end; }}
 void sr_loaded_end_set(uint32_t end) {{ mock_loaded_end = end; }}
 static void synthetic_module_start(uint32_t args, uint32_t argp) {{
+    g_module_calls++;
     g_module_start_arglen = args;
     g_module_start_argp = argp;
     if (args == 0 || argp == 0 || args > sizeof(g_module_start_arg)) return;
@@ -433,6 +484,12 @@ int sr_hle_sas_set_wide_mix(int on) {{ (void)on; return 0; }}
 int ge_patch_tess_init(int factor) {{ (void)factor; return 1; }}
 /* No software renderer here, so no twin allocation for driver.c's refusal report to hear about (#2150). */
 void ge_set_twin_refusal_report(void (*report)(void)) {{ (void)report; }}
+
+static void report_vsh(void) {{
+    fprintf(stderr, "model=%u init=%d loads=%d register=%d calls=%d args=%u ptr=%u path=%s\\n",
+            (unsigned)sr_vsh_model, g_mem_init_calls, g_segment_loads, g_registrations,
+            g_module_calls, g_module_start_arglen, g_module_start_argp, g_module_start_arg);
+}}
 
 static void check_all_or_nothing_on_exit(void) {{
     if (g_check_all_or_nothing) {{
@@ -500,6 +557,10 @@ static VOID CALLBACK stack_top_fiber(LPVOID unused) {{
 int main(int argc, char **argv) {{
     if (argc < 2) return 90;
     const char *mode = argv[1];
+    if (strcmp(mode, "vsh") == 0) {{
+        atexit(report_vsh);
+        return driver_main(argc - 1, argv + 1);
+    }}
     if (strcmp(mode, "compact_launch") == 0 || strcmp(mode, "compact_refusal") == 0) {{
         if (strcmp(mode, "compact_refusal") == 0) {{
             g_check_all_or_nothing = 1;
@@ -1137,6 +1198,7 @@ int main(int argc, char **argv) {{
             build_harness(exe, [])
             lite = tmpdir / "lite.exe"
             build_harness(lite, ["-DSR_LITE_COMPACT_MEMORY"])
+            self.check_vsh_launch(exe, lite, tmpdir)
             self.check_compact_loads(lite, tmpdir, sample_img)
             lite_title = tmpdir / "lite-title.exe"
             layout = tmpdir / "title-layout.h"

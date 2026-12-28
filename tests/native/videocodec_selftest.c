@@ -460,8 +460,9 @@ static uint32_t s_edram_raw, s_edram;
 static void test_context_words(void) {
     memset(host(G_CTX), 0, 96u);
     CHECK(call(NID_OPEN, G_CTX, 1u, 0, 0) == 0x80628001u && MEM_R32(G_CTX) == 0x05100601u &&
-              MEM_R32(G_CTX + 8u) == 0x80000000u && MEM_R32(G_CTX + 24u) == 0x264Cu && !vc_find(G_CTX),
-          "open: codec type 1 returns 0x80628001 after writing +0, +8 and +24, and stays unopened (unrecorded read)");
+              MEM_R32(G_CTX + 8u) == 0x80000000u && MEM_R32(G_CTX + 24u) == 0x264Cu && vc_find(G_CTX),
+          "PSP-VCODEC-001 boot 414: type 1 keeps its context despite the Open error");
+    CHECK(call(NID_DELETE, G_CTX, 1u, 0, 0) == 0u && !vc_find(G_CTX), "delete closes type 1");
     CHECK(call(NID_OPEN, G_CTX, 2u, 0, 0) == VC_ERR_TYPE, "open: codec type 2 is refused");
     memset(host(G_CTX), 0, 96u);
     memset(host(G_CTX2), 0, 96u);
@@ -1070,9 +1071,11 @@ static void test_audiocodec(void) {
     CHECK(call(NID_AC_NEEDMEM, G_AC, 0x0FFFu, 0, 0) == AC_ERR_NOT_SUPPORTED &&
               call(NID_AC_NEEDMEM, G_AC, 0x1006u, 0, 0) == AC_ERR_NOT_SUPPORTED,
           "audiocodec: a codec type outside 0x1000-0x1005 is refused as not supported");
-    CHECK(call(NID_AC_NEEDMEM, G_AC, 0x1001u, 0, 0) == AC_ERR_NOT_MODELLED && MEM_R32(G_AC) == 0u,
-          "audiocodec: an in-range codec other than ATRAC3plus is refused (project-chosen; the unrecorded read returned 0) "
-          "and the work area is untouched");
+    CHECK(call(NID_AC_NEEDMEM, G_AC, 0x1001u, 0, 0) == 0u && MEM_R32(G_AC + 16u) == 0x3de0u,
+          "PSP-VCODEC-001 boot 414: codec 0x1001 needs 0x3de0 bytes");
+    CHECK(call(NID_AC_NEEDMEM, G_AC, 0x1003u, 0, 0) == AC_ERR_NOT_MODELLED && MEM_R32(G_AC) == 0u,
+          "audiocodec: an unmodelled codec is refused and the work area is untouched");
+    memset(host(G_AC), 0, 0x100u);
     CHECK(call(NID_AC_NEEDMEM, 0u, AC_CODEC, 0, 0) == AC_ERR_NOT_RAM &&
               call(NID_AC_NEEDMEM, G_AC + 2u, AC_CODEC, 0, 0) == AC_ERR_NOT_RAM,
           "audiocodec: a null or unaligned work area is refused");

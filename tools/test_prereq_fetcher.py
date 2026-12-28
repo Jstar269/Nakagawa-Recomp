@@ -11,6 +11,7 @@ import errno
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import lzma
 import os
 import re
 from pathlib import Path, PurePosixPath
@@ -1614,6 +1615,52 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         self.assertEqual(again["archive_sha256"], result["archive_sha256"])
         self.assertEqual(verify_source_archive(manifest, archive_path), result)
 
+    def test_mingw_sources_share_compression_but_keep_each_package(self) -> None:
+        # #5994, maintainer decision of 28 December. Only the Git pack repeats.
+        shared = hashlib.shake_256(b"synthetic Git pack").digest(128 * 1024)
+        packages = {f"mingw-w64-{part}": (f"{part}.src.tar.zst", part.encode() + shared + b"COPYING")
+                    for part in ("crt", "headers", "winpthreads")}
+
+        def add_artifacts(data: dict) -> None:
+            for name in packages:
+                data["artifacts"].append({**data["artifacts"][1], "id": name, "source": name})
+
+        manifest = self.bundle_manifest(extra_sources=packages, edit=add_artifacts)
+        path = self.root / "sources.zip"
+        result = stage_sources(manifest, path, self.root / "cache", allow_http=True)
+        self.assertEqual(result["source_count"], 5)
+        self.assertLess(result["archive_bytes"], 2 * len(shared))
+        with zipfile.ZipFile(path) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        packed = files.pop("sources/mingw-w64.tar.xz")
+        notice = files["sources/SOURCES.txt"].decode()
+        members = dict(packages.values())
+        with tarfile.open(fileobj=io.BytesIO(packed), mode="r:xz") as inner:
+            self.assertEqual(inner.getnames(), list(members))
+            for filename, body in members.items():
+                self.assertIn(f"{filename}\n  In: mingw-w64.tar.xz\n", notice)
+                stream = inner.extractfile(filename)
+                if stream is None:
+                    self.fail(filename)
+                self.assertEqual(stream.read(), body)
+        again = stage_sources(manifest, self.root / "again" / path.name, self.root / "cache", allow_http=True)
+        self.assertEqual(again, result)
+
+        for case, replacement in (
+            ("missing", self._tar({k: v for k, v in members.items() if k != "headers.src.tar.zst"}, "w:xz")),
+            ("changed", self._tar({**members, "crt.src.tar.zst": b"CRT" + shared + b"COPYING"}, "w:xz")),
+            ("extra", self._tar({**members, "extra": b"x"}, "w:xz")),
+            ("truncated", packed[:-10]),
+            ("appended", lzma.compress(lzma.decompress(packed) + b"x")),
+        ):
+            with self.subTest(case=case):
+                with zipfile.ZipFile(path, "w") as archive:
+                    for name, body in files.items():
+                        archive.writestr(name, body)
+                    archive.writestr("sources/mingw-w64.tar.xz", replacement)
+                with self.assertRaisesRegex(PrerequisiteFetchError, "SOURCE_ARCHIVE_INVALID"):
+                    verify_source_archive(manifest, path)
+
     def test_source_archive_refuses_unsafe_outputs_and_changed_archives(self) -> None:
         manifest = self.bundle_manifest()
         cache = self.root / "cache"
@@ -2971,7 +3018,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertIsNotNone(session)
         assert session is not None
         self.assertIn("DWORD access = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;", session.group(1))
-        self.assertIn("if (s_winhttp_test_port) access = WINHTTP_ACCESS_TYPE_NO_PROXY;",
+        self.assertIn("if (s_http_test_port) access = WINHTTP_ACCESS_TYPE_NO_PROXY;",
                       session.group(1))
         self.assertEqual(re.findall(r"\bWinHttpOpen\(user_agent, (\w+), (\w+),\s*(\w+),\s*"
                                     r"(\w+)\)", impl),
@@ -3035,6 +3082,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # file, a header list) is a change to what is sent or trusted and belongs in review.
         options = dict(re.findall(r"\bNK_CURLOPT_(\w+)\s*=\s*(\d+)", impl))
         self.assertEqual(options, {
+            # Only the loopback build can map a connection or bypass the proxy (#4760).
+            "PROXY": "10004", "CONNECT_TO": "10243",
             "WRITEDATA": "10001", "URL": "10002", "USERAGENT": "10018", "LOW_SPEED_LIMIT": "19",
             "LOW_SPEED_TIME": "20", "HEADERDATA": "10029", "FOLLOWLOCATION": "52",
             "SSL_VERIFYPEER": "64", "SSL_VERIFYHOST": "81", "NOSIGNAL": "99",
@@ -3050,7 +3099,14 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertEqual(set_to("SSL_VERIFYHOST"), ["2L"])
         self.assertEqual(set_to("FOLLOWLOCATION"), ["0L"])
         self.assertEqual(set_to("PROTOCOLS_STR"), ['"https"'])
-        self.assertEqual(set_to("PROTOCOLS"), ["(long"])   # (long)NK_CURLPROTO_HTTPS
+        self.assertEqual(set_to("PROTOCOLS"), ["1L", "(long"])  # test HTTP, shipped HTTPS
+        loopback = re.search(r"#ifdef NK_PLAYER_UI_REGRESSION_TEST\n    if \(s_http_test_port\) \{"
+                             r"[^#]+NK_CURLOPT_CONNECT_TO[^#]+#endif", impl)
+        self.assertIsNotNone(loopback)
+        assert loopback is not None
+        for option in ("NK_CURLOPT_PROXY", "NK_CURLOPT_CONNECT_TO", "NK_CURLOPT_PROTOCOLS, 1L"):
+            self.assertIn(option, loopback.group())
+            self.assertNotIn(option, impl.replace(loopback.group(), ""))
         self.assertRegex(impl, r"NK_CURLPROTO_HTTPS\s*=\s*2\b")
         # GET only; any other method sends nothing.
         request = impl.split("static bool curl_open_request(", 1)[1].split("\n}\n", 1)[0]

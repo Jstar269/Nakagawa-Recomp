@@ -340,9 +340,22 @@ int nk_rename_locked_within_utf8(const char *from, const char *to, NkMoveWait *w
     return move_wait(from, to, nk_rename_noreplace_locked_utf8, wait);
 }
 
+#if defined(__ANDROID__)
+int nk_android_disc_stat(const char *path, struct stat *st) {
+    int fd = nk_android_open_disc(path, NULL, -1);
+    if (fd < 0) return -1;
+    int result = fstat(fd, st);
+    close(fd);
+    return result;
+}
+#endif
+
 bool nk_platform_file_exists(const char *path) {
     if (!path || !*path) return false;
     struct stat st;
+#if defined(__ANDROID__)
+    if (nk_disc_document(path)) return nk_android_disc_stat(path, &st) == 0;
+#endif
     if (stat(path, &st) != 0) return false;
     return S_ISREG(st.st_mode);
 }
@@ -362,6 +375,9 @@ bool nk_platform_dir_usable(const char *path) {
 bool nk_platform_path_missing(const char *path) {
     struct stat st;
     if (!path || !*path) return false;
+#if defined(__ANDROID__)
+    if (nk_disc_document(path)) return !nk_platform_file_exists(path);
+#endif
     if (lstat(path, &st) == 0) return false;
     return errno == ENOENT || errno == ENOTDIR;
 }
@@ -1289,6 +1305,9 @@ void nk_platform_list_drive_roots(NkDirFileFn fn, void *ctx) {
 int64_t nk_platform_get_file_size(const char *path) {
     if (!path) return -1;
     struct stat st;
+#if defined(__ANDROID__)
+    if (nk_disc_document(path)) return nk_android_disc_stat(path, &st) == 0 ? st.st_size : -1;
+#endif
     if (stat(path, &st) != 0) return -1;
     return (int64_t)st.st_size;
 }
@@ -2117,6 +2136,15 @@ bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volu
 
 FILE *nk_platform_open_regular_file(const char *path) {
     if (!path || !*path) return NULL;
+#if defined(__ANDROID__)
+    if (nk_disc_document(path)) {
+        int fd = nk_android_open_disc(path, NULL, -1);
+        if (fd < 0) return NULL;
+        FILE *file = fdopen(fd, "rb");
+        if (!file) close(fd);
+        return file;
+    }
+#endif
     /* O_NONBLOCK: opening a FIFO must not wait for a writer before it is refused. */
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return NULL;
@@ -2359,6 +2387,9 @@ static bool posix_child_spawn(
     NkProcessPriority priority,
     int inherited_lock_fd,
     int input_fd,
+#if defined(__ANDROID__)
+    const char *disc_key,
+#endif
     bool ends_with_launcher,
     NkProcessHandle *out_process
 ) {
@@ -2470,11 +2501,19 @@ static bool posix_child_spawn(
         char * const default_argv[] = { (char *)executable_path, NULL };
         char * const *exec_argv = argv ? (char * const *)argv : default_argv;
         if (child_input >= 0) {
+#if defined(__ANDROID__)
+            /* Only the builder inherits this disc. Its library lookup still uses the key. */
+            char value[NK_MAX_PATH + 32];
+            int n = snprintf(value, sizeof(value), "%d:%s", child_input, disc_key);
+            if (n < 0 || (size_t)n >= sizeof(value) || fcntl(child_input, F_SETFD, 0) < 0 ||
+                setenv("NK_ANDROID_DISC", value, 1) != 0) posix_child_fail(status_pipe[1]);
+#else
             if (dup2(child_input, STDIN_FILENO) < 0 || fcntl(STDIN_FILENO, F_SETFD, 0) < 0) {
                 posix_child_fail(status_pipe[1]);
             }
             execve(executable_path, exec_argv, (char *const *)envp);
             posix_child_fail(status_pipe[1]);
+#endif
         }
 
         /* If custom envp provided, apply it. The entries are const (callers pass
@@ -3334,6 +3373,10 @@ void nk_platform_close_process(NkProcessHandle *process) {
  * A stop of a title that runs leaves the file too, before the kill: Android may start a killed
  * process's activity again with the same launch, and that process then ends itself the same way.
  *
+ * A title on the shared Memory Stick holds the stick's lock too (#3919), since Android may end the
+ * launcher's process while it plays. TitleActivity asks for the locked descriptor over Binder
+ * (LauncherActivity.StickLock) before it loads any game code, and ends itself without it.
+ *
  * The app's own tool programs are the exception (nk_platform_spawn_tool). The APK ships them as
  * lib*.so files in its native library folder, the one place an app may execute from (measured on
  * an Android 16 device for #360: a program there runs, a program the app wrote is denied
@@ -3388,10 +3431,19 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
         out_process->spawn_error = EACCES;
         return false;
     }
-    if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path, -1,
-                           priority, -1, -1, false, out_process)) {
+    const char *disc = NULL;
+    for (size_t i = 0; argv && argv[i]; i++) {
+        if (!strcmp(argv[i], "--iso-path") && nk_disc_document(argv[i + 1])) disc = argv[i + 1];
+    }
+    int fd = disc ? nk_android_open_disc(disc, NULL, -1) : -1;
+    if (disc && fd < 0) {
+        out_process->spawn_error = EIO;
         return false;
     }
+    bool started = posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
+                                     -1, priority, -1, fd, disc, false, out_process);
+    if (fd >= 0) close(fd);
+    if (!started) return false;
     out_process->tool_child = true;
     return true;
 }
@@ -3403,6 +3455,71 @@ static jmethodID s_android_start_title;
 static jclass s_android_animator_class;
 static jmethodID s_android_animators_enabled;
 static unsigned s_android_launch_serial;
+
+static jclass s_disc_host;
+
+static void android_disc_init(JNIEnv *env) {
+    if (s_disc_host) return;
+    (*env)->GetJavaVM(env, &s_android_vm);
+    jclass host = (*env)->FindClass(env, "io/github/jstar269/nakagawa/NakagawaHost");
+    if (host) {
+        s_disc_host = (*env)->NewGlobalRef(env, host);
+        (*env)->DeleteLocalRef(env, host);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+static JNIEnv *android_thread_env(bool *attached) {
+    JNIEnv *env = NULL;
+    *attached = (*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK;
+    if (*attached && (*s_android_vm)->AttachCurrentThread(s_android_vm, (void *)&env, NULL) != JNI_OK)
+        return NULL;
+    return env;
+}
+
+int nk_android_open_disc(const char *key, const char *picked, int64_t expected) {
+    /* The builder's disc-member helper has no JVM. Python passes only this image. */
+    if (!s_android_vm && !picked) {
+        const char *value = getenv("NK_ANDROID_DISC");
+        if (!value) return -1;
+        char *end;
+        long fd = strtol(value, &end, 10);
+        if (fd < 3 || fd > INT_MAX || *end != ':' || strcmp(end + 1, key) ||
+            lseek((int)fd, 0, SEEK_SET) != 0) return -1;
+        return fcntl((int)fd, F_DUPFD_CLOEXEC, 3);
+    }
+    if (!s_disc_host || !s_android_vm) return -1;
+    bool attached;
+    JNIEnv *env = android_thread_env(&attached);
+    if (!env) return -1;
+    int fd = -1;
+    jmethodID method = (*env)->GetStaticMethodID(env, s_disc_host, "openDisc",
+        "(Ljava/lang/String;Ljava/lang/String;J)I");
+    jstring name = method ? nk_platform_android_new_string(env, key, "disc key", false) : NULL;
+    jstring uri = name && picked
+        ? nk_platform_android_new_string(env, picked, "the document address", true) : NULL;
+    if (name && (!picked || uri))
+        fd = (*env)->CallStaticIntMethod(env, s_disc_host, method, name, uri, (jlong)expected);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        fd = -1;
+    }
+    if (uri) (*env)->DeleteLocalRef(env, uri);
+    if (name) (*env)->DeleteLocalRef(env, name);
+    if (attached) (*s_android_vm)->DetachCurrentThread(s_android_vm);
+    return fd;
+}
+
+const char *nk_android_disc_error(const char *path) {
+    if (!nk_disc_document(path)) return NULL;
+    int fd = nk_android_open_disc(path, NULL, -1);
+    if (fd == -2) return "The disc image may have moved or been deleted. Choose it again.";
+    if (fd == -3) return "Nakagawa lost permission to read the disc image. Choose it again.";
+    if (fd == -4) return "The SD card is unavailable. Put it back and try again.";
+    if (fd < 0) return "Nakagawa couldn't read the original disc image. Check it or add the disc again.";
+    close(fd);
+    return NULL;
+}
 
 void *nk_platform_android_new_string(void *jni_env, const char *text, const char *what,
                                      bool from_java) {
@@ -3513,6 +3630,7 @@ bool nk_platform_android_import_environment(void *jni_env) {
                             "variables are not applied to this library");
         return false;
     }
+    android_disc_init((JNIEnv *)jni_env);
     return android_import_environment((JNIEnv *)jni_env);
 }
 
@@ -3532,6 +3650,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     JNIEnv *env = NULL;
     s_android_vm = vm;
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK || !env) return JNI_VERSION_1_6;
+    android_disc_init(env);
     (void)android_import_environment(env);
     jclass animator = (*env)->FindClass(env, "android/animation/ValueAnimator");
     jmethodID enabled = animator
@@ -3553,7 +3672,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     }
     jmethodID start = (*env)->GetStaticMethodID(env, cls, "startTitle",
         "(Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;"
-        "Ljava/lang/String;)Z");
+        "Ljava/lang/String;I)Z");
     if (!start) {
         (*env)->ExceptionClear(env);
         (*env)->DeleteLocalRef(env, cls);
@@ -3563,6 +3682,36 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     s_android_start_title = start;
     (*env)->DeleteLocalRef(env, cls);
     return JNI_VERSION_1_6;
+}
+
+/* A duplicate of the launcher's locked descriptor, kept for the title of launch
+   s_android_stick_launch until it takes it (on a Binder thread) or is seen to end. */
+static pthread_mutex_t s_android_stick_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int s_android_stick_fd = -1;
+static unsigned s_android_stick_launch;
+
+static bool android_stick_offer(unsigned launch, int lock_fd) {
+    const int fd = fcntl(lock_fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return false;
+    pthread_mutex_lock(&s_android_stick_mutex);
+    s_android_stick_fd = fd;   /* an earlier one is gone: this launch could lock the stick */
+    s_android_stick_launch = launch;
+    pthread_mutex_unlock(&s_android_stick_mutex);
+    return true;
+}
+
+/* The descriptor kept for `launch`, now the caller's to close, or -1. */
+static int android_stick_take(unsigned launch) {
+    pthread_mutex_lock(&s_android_stick_mutex);
+    const int fd = launch == s_android_stick_launch ? s_android_stick_fd : -1;
+    if (fd >= 0) s_android_stick_fd = -1;
+    pthread_mutex_unlock(&s_android_stick_mutex);
+    return fd;
+}
+
+static void android_stick_withdraw(unsigned launch) {
+    const int fd = android_stick_take(launch);
+    if (fd >= 0) close(fd);
 }
 
 static bool android_launch_file(unsigned serial, const char *suffix, char *out, size_t out_size) {
@@ -3623,7 +3772,7 @@ static jobjectArray android_string_array(JNIEnv *env, const char * const *items,
 static bool android_start_title(JNIEnv *env, const char *executable_path, const char * const *argv,
                                 const char * const *envp, const char *working_directory,
                                 const char *output_log_path, const char *pid_env,
-                                const char *exit_env) {
+                                const char *exit_env, unsigned stick_launch) {
     const bool has_cwd = working_directory && working_directory[0];
     const bool has_log = output_log_path && output_log_path[0];
     if ((*env)->PushLocalFrame(env, 64) != 0) {
@@ -3646,7 +3795,8 @@ static bool android_start_title(JNIEnv *env, const char *executable_path, const 
     }
     if (environment && (cwd || !has_cwd) && (log || !has_log)) {
         ok = (*env)->CallStaticBooleanMethod(env, s_android_launcher_class, s_android_start_title,
-                                             library, args, environment, cwd, log) == JNI_TRUE;
+                                             library, args, environment, cwd, log,
+                                             (jint)stick_launch) == JNI_TRUE;
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
             ok = false;
@@ -3669,34 +3819,25 @@ bool nk_platform_spawn_process(
                                                  NK_PROCESS_PRIORITY_NORMAL, out_process);
 }
 
-/* The title is an app process of its own: no descriptor reaches it, so the lock stays in the
-   launcher's process, which Android may end while the title plays. Until the lock is handed
-   to the title process, a package launch here keeps the game's own save folder (nk_platform.h,
-   SHARED_STICK_DEFERRED). */
 bool nk_platform_title_holds_launch_lock(void) {
-    return false;
+    return true;
 }
 
-/* The title runs in its own app process, not a child: the launcher's descriptor holds the
-   stick's lock, checked held here, as on Win32. */
-bool nk_platform_spawn_locked_process(const char *executable_path,
-                                      const char *const *argv, const char *const *envp,
-                                      const char *working_directory, const char *output_log_path,
-                                      const NkFileLock *lock, NkProcessHandle *out_process) {
-    return lock && lock->held &&
-           nk_platform_spawn_process(executable_path, argv, envp, working_directory,
-                                     output_log_path, out_process);
+/* LauncherActivity.StickLock: the title of `launch` asks for the stick's locked descriptor. */
+JNIEXPORT jint JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_takeStickLock(
+    JNIEnv *env, jclass cls, jint launch);
+JNIEXPORT jint JNICALL Java_io_github_jstar269_nakagawa_LauncherActivity_takeStickLock(
+    JNIEnv *env, jclass cls, jint launch) {
+    (void)env;
+    (void)cls;
+    return (jint)android_stick_take((unsigned)launch);
 }
 
-bool nk_platform_spawn_process_at_priority(
-    const char *executable_path,
-    const char * const *argv,
-    const char * const *envp,
-    const char *working_directory,
-    const char *output_log_path,
-    NkProcessPriority priority,
-    NkProcessHandle *out_process
-) {
+/* Starts the title, which gets the stick's lock when lock_fd is its descriptor (-1: none). */
+static bool android_spawn_title(const char *executable_path, const char *const *argv,
+                                const char *const *envp, const char *working_directory,
+                                const char *output_log_path, NkProcessPriority priority,
+                                int lock_fd, NkProcessHandle *out_process) {
     if (!executable_path || !out_process) return false;
     memset(out_process, 0, sizeof(*out_process));
     /* A title starts as an Android activity, which takes no priority: a low one is
@@ -3726,33 +3867,59 @@ bool nk_platform_spawn_process_at_priority(
     snprintf(pid_env, sizeof(pid_env), "NK_ANDROID_PID_FILE=%s", pid_file);
     snprintf(exit_env, sizeof(exit_env), "NK_ANDROID_EXIT_FILE=%s", exit_file);
 
-    JNIEnv *env = NULL;
-    bool attached = false;
-    if ((*s_android_vm)->GetEnv(s_android_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
-        if ((*s_android_vm)->AttachCurrentThread(s_android_vm, &env, NULL) != JNI_OK) {
-            out_process->spawn_error = ENOSYS;
-            return false;
-        }
-        attached = true;
-    }
-    const bool ok = android_start_title(env, executable_path, argv, envp, working_directory,
-                                        output_log_path, pid_env, exit_env);
-    if (attached) (*s_android_vm)->DetachCurrentThread(s_android_vm);
-    if (!ok) {
-        out_process->spawn_error = ECHILD;
+    bool attached;
+    JNIEnv *env = android_thread_env(&attached);
+    if (!env) {
+        out_process->spawn_error = ENOSYS;
         return false;
     }
+    const bool locked = lock_fd >= 0;
+    if (locked && !android_stick_offer(serial, lock_fd)) {
+        out_process->spawn_error = errno;
+    } else if (!android_start_title(env, executable_path, argv, envp, working_directory,
+                                    output_log_path, pid_env, exit_env, locked ? serial : 0u)) {
+        out_process->spawn_error = ECHILD;
+        android_stick_withdraw(serial);
+    }
+    if (attached) (*s_android_vm)->DetachCurrentThread(s_android_vm);
+    if (out_process->spawn_error != 0) return false;
     out_process->native_handle = (void *)(uintptr_t)serial;
     out_process->process_id = 0;   /* learned from the pid file */
     out_process->is_active = true;
     return true;
 }
 
-static bool android_read_int(const char *path, int *out) {
+bool nk_platform_spawn_process_at_priority(const char *executable_path, const char *const *argv,
+                                           const char *const *envp, const char *working_directory,
+                                           const char *output_log_path, NkProcessPriority priority,
+                                           NkProcessHandle *out_process) {
+    return android_spawn_title(executable_path, argv, envp, working_directory, output_log_path,
+                               priority, -1, out_process);
+}
+
+bool nk_platform_spawn_locked_process(const char *executable_path,
+                                      const char *const *argv, const char *const *envp,
+                                      const char *working_directory, const char *output_log_path,
+                                      const NkFileLock *lock, NkProcessHandle *out_process) {
+    return lock && lock->held &&
+           android_spawn_title(executable_path, argv, envp, working_directory, output_log_path,
+                               NK_PROCESS_PRIORITY_NORMAL, lock->fd, out_process);
+}
+
+static bool android_read_int(const char *path, int *out, NkProcessHandle *title) {
     FILE *f = fopen(path, "r");
     if (!f) return false;
     int value = 0;
     bool ok = fscanf(f, "%d", &value) == 1;
+    if (ok && title && value == 127 && fgetc(f) == ' ') {
+        char *reason = title->android_start_failure;
+        size_t n = fread(reason, 1, sizeof(title->android_start_failure), f);
+        if (n && feof(f) && !ferror(f) && reason[n - 1] == '\n' && !memchr(reason, '\0', n)) {
+            reason[n - 1] = '\0';
+        } else {
+            reason[0] = '\0';
+        }
+    }
     fclose(f);
     if (ok) *out = value;
     return ok;
@@ -3803,7 +3970,7 @@ static bool android_learn_pid(NkProcessHandle *process) {
     int value = 0;
     if (process->process_id <= 0 &&
         android_launch_file((unsigned)(uintptr_t)process->native_handle, "pid", path, sizeof(path)) &&
-        android_read_int(path, &value) && value > 0) {
+        android_read_int(path, &value, NULL) && value > 0) {
         process->process_id = value;
     }
     return process->process_id > 0;
@@ -3826,34 +3993,35 @@ bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPrior
     return false;
 }
 
+/* The title is gone, and with it the offer of a stick lock that it never took. */
+static bool android_title_ended(NkProcessHandle *process, int exit_code) {
+    android_stick_withdraw((unsigned)(uintptr_t)process->native_handle);
+    process->cached_exit_code = exit_code;
+    process->has_cached_exit = true;
+    process->is_active = false;
+    return false;
+}
+
 bool nk_platform_is_process_running(NkProcessHandle *process) {
     if (android_tool_child(process)) return posix_child_is_running(process);
     if (!process || !process->is_active) return false;
     unsigned serial = (unsigned)(uintptr_t)process->native_handle;
     char path[NK_MAX_PATH];
     int value = 0;
-    if (android_launch_file(serial, "exit", path, sizeof(path)) && android_read_int(path, &value)) {
+    if (android_launch_file(serial, "exit", path, sizeof(path)) && android_read_int(path, &value, process)) {
         /* It recorded its end, which it does last. After a stop, a process that is still
            there all the same gets the kill too: nobody would look at it again. */
         if (process->stop_requested && android_learn_pid(process) &&
             android_title_state(process->process_id) == ANDROID_TITLE_RUNNING) {
             (void)kill((pid_t)process->process_id, SIGKILL);
         }
-        process->cached_exit_code = value;
-        process->has_cached_exit = true;
-        process->is_active = false;
-        return false;
+        return android_title_ended(process, value);
     }
     if (!android_learn_pid(process)) {
         /* The title process has not started yet. After a stop it must not start any more; while
            that cannot be recorded it still counts as running, and the next look tries again. */
         if (!process->stop_requested || !android_refuse_start(process)) return true;
-        if (!android_learn_pid(process)) {
-            process->cached_exit_code = -1;
-            process->has_cached_exit = true;
-            process->is_active = false;
-            return false;
-        }
+        if (!android_learn_pid(process)) return android_title_ended(process, -1);
     }
     /* Android reuses a process number, so one that answers is the title only by its name
        (#5574). After a stop each look sends the kill, so a pid learned late is not missed; it
@@ -3870,14 +4038,9 @@ bool nk_platform_is_process_running(NkProcessHandle *process) {
         return true;
     }
     /* Gone. It may have recorded its status between the first check and now. */
-    if (android_launch_file(serial, "exit", path, sizeof(path)) && android_read_int(path, &value)) {
-        process->cached_exit_code = value;
-    } else {
-        process->cached_exit_code = -1;
-    }
-    process->has_cached_exit = true;
-    process->is_active = false;
-    return false;
+    const bool recorded = android_launch_file(serial, "exit", path, sizeof(path)) &&
+                          android_read_int(path, &value, process);
+    return android_title_ended(process, recorded ? value : -1);
 }
 
 int nk_platform_wait_process(NkProcessHandle *process, int timeout_ms) {
@@ -3938,6 +4101,7 @@ void nk_platform_close_process(NkProcessHandle *process) {
     process->is_active = false;
     process->has_cached_exit = false;
     process->cached_exit_code = 0;
+    process->android_start_failure[0] = '\0';
     process->stop_requested = false;
     process->stop_forced_ms = 0u;
 }

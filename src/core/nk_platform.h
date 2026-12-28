@@ -19,6 +19,15 @@
 extern "C" {
 #endif
 
+/* A runtime with no child processes must not even include spawn.h. */
+#ifndef NK_HAS_SPAWN
+#if defined(__3DS__) || defined(NK_NEWLIB_DATA)
+#define NK_HAS_SPAWN 0
+#else
+#define NK_HAS_SPAWN 1
+#endif
+#endif
+
 /* Standardized structured data directory categories */
 typedef enum {
     NK_PATH_CONFIG,  /* User preferences & settings */
@@ -966,6 +975,9 @@ typedef struct {
        code on demand, so it never sets these. */
     bool has_cached_exit;
     int cached_exit_code;
+    /* Android: the word the title's process recorded with exit status 127 (TitleLibrary.StartFailure),
+       or "". */
+    char android_start_failure[16];
     /* Why the last nk_platform_spawn_process into this handle failed, as the
        OS said it: GetLastError() after CreateProcessW on Win32, errno on POSIX,
        where a failed exec (EACCES, ENOENT, ENOEXEC) or child set-up fails the
@@ -1024,9 +1036,10 @@ bool nk_platform_spawn_process(
 
 /* Start a game while its launcher holds the shared Memory Stick's lock (#2744). POSIX desktop
  * gives the child a duplicate of the locked descriptor across exec, so the stick stays held
- * while the runtime lives even if the launcher ends first. Win32 and Android start the child
- * as nk_platform_spawn_process does: the launcher's handle holds the lock, and on Win32 the
- * child runs in the launcher's kill-on-close job. The caller keeps its own reference until it
+ * while the runtime lives even if the launcher ends first. On Android the title asks the launcher
+ * for one before it loads any game code, and ends itself (127, STICK_HANDOFF_FAILED in its log)
+ * without it. On Win32 the launcher's handle holds the lock, and the child runs in the
+ * launcher's kill-on-close job. The caller keeps its own reference until it
  * sees the child exit. False, starting nothing, when the lock is not held.
  *
  * A game started by this call or by nk_platform_spawn_process ends with its launcher, however
@@ -1040,12 +1053,10 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                                       const NkFileLock *lock, NkProcessHandle *out_process);
 
 /* Whether a game started by nk_platform_spawn_locked_process keeps the shared Memory Stick
- * held for as long as it runs, even when its launcher ends first (#2744): true on POSIX
- * desktop (the child inherits the locked descriptor) and Win32 (the child dies with the
- * launcher's job). False on Android, where the game is an app process of its own and the lock
- * stays in the launcher's, which Android may end while the game plays: there a package launch
- * keeps the game's own save folder (SHARED_STICK_DEFERRED). The player's Saves page does not
- * ask: with no first move there is no layout record, so it shows the per-game folders too. */
+ * held for as long as it runs, even when its launcher ends first (#2744): true on POSIX desktop
+ * (the child inherits the locked descriptor), Android (the title takes a duplicate of it, #3919)
+ * and Win32 (the child dies with the launcher's job). Where it is false, a package launch keeps
+ * the game's own save folder (SHARED_STICK_DEFERRED). */
 bool nk_platform_title_holds_launch_lock(void);
 
 /* The scheduling priority a spawned process starts at. Its children inherit it, so a
@@ -1381,18 +1392,6 @@ static inline const char *nk_device_form_name(int form) {
 
 NkDeviceForm nk_platform_device_form(void);
 
-/* This is a desktop computer, so words for the person say "this PC"; on any other device they
-   say "this device" (#5109). NK_DEVICE_UNKNOWN goes by the host alone, as before. For wording
-   only: whether this host can build games or take a dropped file is a question of the host. */
-static inline bool nk_device_is_pc(NkHostKind host, NkDeviceForm form) {
-    return host != NK_HOST_ANDROID && (form == NK_DEVICE_UNKNOWN || form == NK_DEVICE_DESKTOP);
-}
-
-/* The one word for this machine inside a sentence: "PC" or "device". */
-static inline const char *nk_device_word(NkHostKind host, NkDeviceForm form) {
-    return nk_device_is_pc(host, form) ? "PC" : "device";
-}
-
 /* Linux Steam integration: discover the common per-user Steam root and conservatively check
    `$HOME/.steam/steam.pid`. The supplied account check distinguishes usable roots from ones
    containing only a userdata directory. These POSIX helpers return false on non-Linux hosts. */
@@ -1560,6 +1559,27 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep);
    False, after an NK_ENV_IMPORT_FAILED line in the system log, when a variable could not be
    applied. Everywhere else it does nothing and returns true. */
 bool nk_platform_android_import_environment(void *jni_env);
+
+/* The library holds a key for a picked ISO. The URI stays in Android's private preferences. */
+#define NK_DISC_DOCUMENT "/nk-disc/"
+#if defined(__ANDROID__)
+struct stat;
+static inline bool nk_disc_document(const char *path) {
+    return path && strncmp(path, NK_DISC_DOCUMENT, sizeof(NK_DISC_DOCUMENT) - 1u) == 0;
+}
+int nk_android_disc_stat(const char *path, struct stat *st);
+int nk_android_open_disc(const char *key, const char *picked, int64_t expected);
+const char *nk_android_disc_error(const char *path);
+#else
+static inline bool nk_disc_document(const char *path) {
+    (void)path;
+    return false;
+}
+static inline const char *nk_android_disc_error(const char *path) {
+    (void)path;
+    return NULL;
+}
+#endif
 
 /* Android only, and defined only there: the Java string (a jstring local reference) for UTF-8
    `text`, through jni_env, the calling thread's JNIEnv. JNI's NewStringUTF wants Modified UTF-8 and

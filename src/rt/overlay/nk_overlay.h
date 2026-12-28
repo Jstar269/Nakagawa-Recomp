@@ -12,6 +12,7 @@
    action the frame returns. docs/PLAYER_UI_DESIGN.md "In-game overlay (C9c)" is the
    visual spec. */
 
+#include "nk_cheats.h"
 #include "nk_input_profile.h"
 #include "nk_ui.h"
 #include "nk_ui_widgets.h"
@@ -49,6 +50,7 @@ typedef enum {
     NK_OVERLAY_SCREEN_VRAM,      /* developer mode only (#314) */
     NK_OVERLAY_SCREEN_PROFILE,   /* developer mode only (#314) */
     NK_OVERLAY_SCREEN_MARK,      /* mark a problem for the local problem report (#3404) */
+    NK_OVERLAY_SCREEN_CHEATS,
     NK_OVERLAY_SCREEN_COUNT
 } NkOverlayScreen;
 
@@ -57,6 +59,7 @@ typedef enum {
     NK_OVERLAY_ACT_RESUME,       /* close the overlay; the game goes on */
     NK_OVERLAY_ACT_QUIT,         /* confirmed: end the run, back to the library */
     NK_OVERLAY_ACT_SET_SCALING,  /* value: the new game scaling (NK_OVERLAY_SCALING_*) */
+    NK_OVERLAY_ACT_TOGGLE_CHEAT,
     NK_OVERLAY_ACT_SET_HUD,      /* value: 1 shows the performance HUD, 0 hides it */
     NK_OVERLAY_ACT_SET_READOUT,  /* value: 1 shows Ace Mode's speed readout, 0 hides it */
     NK_OVERLAY_ACT_SET_FULLSCREEN, /* value: 1 makes the game window fullscreen, 0 windowed */
@@ -247,6 +250,8 @@ typedef struct {
     bool pad_connected;          /* a controller is connected now */
     const NkOverlayControlRow *controls;
     size_t control_count;
+    size_t cheat_count;
+    bool (*cheat_info)(size_t index, NkCheatInfo *out);
     bool developer;              /* developer mode: the VRAM and Profile pages are offered */
     const NkOverlayVram *vram;   /* NULL: the VRAM page says there is nothing to show */
     const NkOverlayProfile *profile;
@@ -295,6 +300,7 @@ typedef struct {
 typedef struct {
     bool open;
     NkOverlayScreen screen;
+    size_t cheat_index;
     NkUiId restore_focus;         /* focused on the next frame, then cleared */
     bool turned;                  /* another page is up: the next frame shows it from its top */
     NkOverlayVramView vram;       /* the VRAM viewer's window */
@@ -322,6 +328,7 @@ const char *nk_overlay_scaling_label(int scaling);
 #define NK_OVERLAY_ID_VRAM NK_OVERLAY_ID(0x000105u)          /* developer mode only */
 #define NK_OVERLAY_ID_PROFILE NK_OVERLAY_ID(0x000106u)       /* developer mode only */
 #define NK_OVERLAY_ID_MARK NK_OVERLAY_ID(0x000107u)          /* where a mark can be reported */
+#define NK_OVERLAY_ID_CHEATS NK_OVERLAY_ID(0x000108u)        /* while the game's cheat file is loaded */
 #define NK_OVERLAY_ID_SCALING NK_OVERLAY_ID(0x000201u)      /* + 1 + NK_OVERLAY_SCALING_* per option */
 #define NK_OVERLAY_ID_SCALING_SPAN 0x8u
 #define NK_OVERLAY_ID_HUD NK_OVERLAY_ID(0x000210u)
@@ -404,6 +411,7 @@ typedef enum {
 bool nk_overlay_row_open(NkUi *ui, NkUiId id, const NkUiLayout *layout);
 NkOverlayRowInput nk_overlay_row_input(NkUi *ui, NkUiId id, bool focused, NkUiNavDir *dir);
 
+NkOverlayAction nk_overlay_page_cheats(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model);
 NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model);
 NkOverlayAction nk_overlay_page_controls(NkUi *ui, NkOverlayState *state,
                                          const NkOverlayModel *model);

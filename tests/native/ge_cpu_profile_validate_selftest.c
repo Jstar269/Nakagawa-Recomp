@@ -2925,7 +2925,8 @@ static void test_ge_wide_fill(void) {
  * leaves it, blended once; a case with none must leave both wings as the background clear did, or,
  * where the frame was shown between two strips (SM_SHOWN), black: a new frame has begun. */
 #define STRIP_C 0x80c08040u   /* half transparent, so an effect drawn twice shows */
-enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16, SM_MASK = 32, SM_TRI = 64, SM_XFORM = 128, SM_SHOWN = 256 };
+enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16, SM_MASK = 32, SM_TRI = 64, SM_XFORM = 128, SM_SHOWN = 256,
+       SM_LOW = 512 };
 typedef struct { float x0, x1; int s0, s1; uint32_t c; int mode; } WideStrip;   /* s0..s1: its clip columns */
 typedef struct { const char *name; uint32_t left, right; int n; WideStrip s[8]; } WideStripCase;
 static const WideStripCase k_wide_strip_cases[] = {
@@ -3001,6 +3002,16 @@ static const WideStripCase k_wide_strip_cases[] = {
     { "a menu's clip area",
       0u, 0u, 1, {
       { 0.0f, 480.0f, 100, 163, STRIP_C, SM_SHORT } } },
+    /* Fill rules in ENHANCEMENT_CONTRACT.md section 10.8 (#5870). */
+    { "a full-width menu clipped to part of the screen height",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_SHORT } } },
+    { "a full-width menu clipped to the lower part of the screen",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_LOW } } },
+    { "one textured whole-screen sprite",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_TEX } } },
     { "a panel over the left edge, full height",
       0u, 0u, 1, {
       { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
@@ -3155,7 +3166,7 @@ static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, 
         W(0x21, 1u);
         W(0xDF, (s[i].mode & SM_ADD) ? 0xA2u : 0x32u);          /* source alpha, then 1 - alpha or FIX */
         W(0x1E, (s[i].mode & SM_TEX) ? 1u : 0u);
-        W(0xD4, (uint32_t)s[i].s0);
+        W(0xD4, ((s[i].mode & SM_LOW) ? 72u << 10 : 0u) | (uint32_t)s[i].s0);
         W(0xD5, ((s[i].mode & SM_SHORT) ? 200u << 10 : 271u << 10) | (uint32_t)s[i].s1);
         at = s_wide_vc;
         wide_vtx(s[i].c, s[i].x0, 0.0f);
@@ -4928,6 +4939,73 @@ static void test_ge_prim_continue_state(void) {
             }
             expect(drawn >= 20u, name, "vacuous: the PRIM draws nothing");
         }
+    s_aal_transform = 0;
+}
+
+/* #5776, PSP-3000 6.61, boot 452 (ge-exact-prims, nx-*). Compare a strip split at
+ * column 32 with one drawn whole. Only fog-col uses the new colour for the reference.
+ * The PSP drew them in transform mode; through mode follows the same rule here. */
+static void test_ge_prim_continue_strip(int transform) {
+    static const struct { const char *name; uint32_t cmd, before, after; } cases[] = {
+        { "to-flat",   0x50, 1, 0 }, { "to-smooth", 0x50, 0, 1 },
+        { "fog-on",    0x1F, 0, 1 }, { "fog-off",   0x1F, 1, 0 },
+        { "tex-on",    0x1E, 0, 1 }, { "tex-off",   0x1E, 1, 0 },
+        { "lit-amb",   0x5C, 0x80, 0xFF }, { "fog-col", 0xCF, 0x00FF00, 0xFF0000 },
+    };
+    s_aal_transform = transform;
+    aal_textures();
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const uint32_t cmd = cases[k].cmd, after = cases[k].after;
+        if (!transform && cmd != 0x50 && cmd != 0x1E) continue;   /* no light and no fog there */
+        char name[48];
+        snprintf(name, sizeof name, "prim_continue_strip[%s-%s]", cases[k].name, transform ? "transform" : "through");
+        uint32_t whole[16][64];
+        for (int split = 0; split < 2; split++) {
+            aal_fill(aal_black, 16);
+            aal_begin(0);
+            if (cmd == 0x1E) aal_texture(AAL_COORD, 9u, 9u, 0u, 3u);
+            if (cmd == 0x1F || cmd == 0xCF) {
+                W(0x1F, 1); W(0xCD, 0); W(0xCE, f24(1.0f)); W(0xCF, 0x00FF00);
+            }
+            if (cmd == 0x5C) {
+                W(0x17, 1); W(0x53, 0); W(0x54, 0); W(0x55, 0xFFFFFF);
+                W(0x58, 0xFF); W(0x5D, 0xFF);
+            }
+            W(cmd, !split && cmd == 0xCF ? after : cases[k].before);
+            for (int i = 0; i < 6; i++) {
+                const float x = (float)(i / 2) * 32.0f;
+                aal_vtx(i & 1 ? 0xFF0000FFu : 0xFFFFFFFFu, transform ? x / 512.0f : x, 0, x, i & 1 ? 16.0f : 0);
+            }
+            prim(4, split ? 4 : 6, WIDE_VERTS);
+            if (split) {
+                W(cmd, after);
+                W(0x04, (7u << 16) | 2u);
+            }
+            W(0x0F, 0); W(0x0C, 0);
+            expect(ge_run_list(LIST_WIDE, 0) == 0, name, "list did not reach END");
+            if (!split) {
+                for (int y = 0; y < 16; y++)
+                    for (int x = 0; x < 64; x++) whole[y][x] = aal_px(x, y);
+                expect(whole[8][47] != 0, name, "the reference strip is empty");
+            }
+        }
+        const GeState *g = ge_state_ptr();
+        if (cmd == 0x50) expect(g->shade_gouraud == (int)after, name, "shade mode not restored");
+        if (cmd == 0x1F) expect(g->fog_enable == (int)after, name, "fog enable not restored");
+        if (cmd == 0x1E) expect(g->tex_enable == (int)after, name, "texture enable not restored");
+        if (cmd == 0x5C) {
+            expect((aal_px(32, 8) & 255u) == 129 && (aal_px(47, 8) & 255u) == 189 &&
+                   (aal_px(63, 8) & 255u) == 253, name, "wrong red ramp across the new half");
+            continue;
+        }
+        unsigned differ = 0;
+        for (int y = 0; y < 16; y++)
+            for (int x = cmd == 0xCF ? 32 : 0; x < 64; x++) {
+                const int held = cmd == 0x1E && !after && x >= 32;
+                differ += aal_px(x, y) != whole[y][held ? 32 : x];
+            }
+        expect(!differ, name, "continued strip differs from the PSP result");
+    }
     s_aal_transform = 0;
 }
 
@@ -8801,6 +8879,8 @@ int main(int argc, char **argv) {
     test_ge_prim_continue();
     test_ge_prim_continue_nothing(0);
     test_ge_prim_continue_state();
+    test_ge_prim_continue_strip(1);
+    test_ge_prim_continue_strip(0);
     test_ge_prim_continue_between_pixels();
     test_ge_prim_continue_projected();
     test_ge_prim_continue_tnl();

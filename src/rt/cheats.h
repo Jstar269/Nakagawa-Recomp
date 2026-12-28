@@ -97,7 +97,13 @@
  * is the seam for it: while it is set nothing is applied and no marker shows. Clearing it, which
  * would apply the cheats again, is refused during an online session (#5841). */
 
-#include <stdint.h>
+#include "../core/nk_cheats.h"
+
+size_t sr_cheats_count(void);
+bool sr_cheats_info(size_t index, NkCheatInfo *out);
+bool sr_cheats_toggle(size_t index);
+void sr_cheats_register_patch(void);
+bool sr_cheats_patch_ready(void);
 
 /* The marker's longest text, with its terminator. */
 #define SR_CHEATS_MARKER_MAX 64

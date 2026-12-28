@@ -11,19 +11,26 @@ part of the rule has a fixture here that a mutant of that part fails: the move i
 or outside one, a copy of the loaded word, and a loaded word later overwritten by another
 value, which is no longer a loaded one.
 
+StackShapeTests has every way back to a frame a body left (#5961, #5992), and a body that leaves
+for code it also holds (#5991), in one image. It runs translated, in the interpreter and in mixes.
+
 The fixtures run through the depth probe of tools/test_dispatch_call_boundary.py: generated,
 compiled and run natively, and with one body left to the interpreter (`--omit-aot`). A mutant
 is applied to a scratch copy of its source, never to the checkout.
 
-RareShapeTests runs three rare shapes of code translated and in the interpreter, and compares
-every register at the end (#5961).
+RareShapeTests runs rare shapes of code translated and in the interpreter, and compares every
+register at the end (#5961), or the name both stop by.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import unittest
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     from tools import scratch_dir
@@ -42,6 +49,7 @@ MUTATED_SOURCES = {
 }
 
 _A1, _A2, _S0, _S1, _S2, _S3, _T8, _T9, _SP, _V0, _RA = 5, 6, 16, 17, 18, 19, 24, 25, 29, 2, 31
+_A0, _T0, _T1, _FP = 4, 8, 9, 30
 _NOP = 0
 _PROBE_SP = boundary._PROBE_SP
 _SWITCHED = _PROBE_SP - 0x60   # the other stack's $sp each switch below loads
@@ -524,19 +532,67 @@ def _branch_out_of_the_named_code(branch: int, taken_from: int) -> tuple[tuple[i
     return words, (x - boundary._PROBE_BASE) // 4, x
 
 
+#: How a straight line runs off the end of the .text section (_runs_off_the_named_code).
+_WAYS_OFF = ("word", "call", "branch", "likely", "slot", "labelled slot", "later block")
+#: SPECIAL function 0x05: no instruction (analyze.reserved_encoding).
+_RESERVED = 0x00000005
+
+
+def _runs_off_the_named_code(way: str, after: tuple[int, ...] | None = None
+                             ) -> tuple[tuple[int, ...], int, int]:
+    """F sets up its frame, v0 = 0x20, and its straight line runs off the end of the .text
+    section to X, executable words that nothing else names; the words, how many of them .text
+    names, and X. X takes the frame down and returns, v0 = 0x5A, unless ``after`` is given.
+
+    ``way`` is what ends .text: a plain "word", a "call" that returns to X, a "branch" that a0 =
+    0 does not take or a "likely" one, a branch whose "slot" stands after the section, a branch
+    whose "labelled slot" F also jumps to, or a word in a body that owns a "later block" after X
+    (a0 not 0 goes there, v0 = 0x7F)."""
+    def branch(here: int, target: int, op: int = 0x05) -> int:                 # bne a0, $zero
+        return boundary._i(op, 4, 0, (target - here - 4) >> 2)
+
+    load, half = boundary._addiu(_V0, 0, 0x20), boundary._addiu(_V0, _V0, 0x10)
+    named = {
+        "word": [load, _NOP],
+        "call": [boundary._beq(0, 0, 0x1018, 0x1028), _NOP,
+                 boundary._jr(_RA), load,                                      # 0x1020 the callee
+                 boundary._jal(0x1020), _NOP],
+        "branch": [load, branch(0x101C, 0x1018), _NOP],
+        "likely": [load, branch(0x101C, 0x1018, 0x15), boundary._addiu(_V0, 0, 0x7F)],
+        "slot": [boundary._addiu(_V0, 0, 0x10), branch(0x101C, 0x1018)],
+        "labelled slot": [boundary._addiu(_V0, 0, 0x10), branch(0x101C, 0x1028, 0x04), _NOP,
+                          branch(0x1024, 0x1018, 0x04), half],
+        "later block": [branch(0x1018, 0x1034), _NOP, load],
+    }[way]
+    leave = [boundary._lw(_RA, 0x1C, _SP), boundary._addiu(_V0, _V0, 0x3A),
+             boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x20)]
+    body = [boundary._addiu(_SP, _SP, -0x20), boundary._sw(_RA, 0x1C, _SP), *named]  # 0x1010 F
+    slot = [half] if way == "slot" else []
+    later = [boundary._lw(_RA, 0x1C, _SP), boundary._addiu(_V0, 0, 0x7F), *leave[2:]]
+    text_words = 4 + len(body)
+    words = boundary._probe_program([*body, *slot, *(leave if after is None else after),
+                                     *(later if way == "later block" else [])])
+    return words, text_words, boundary._PROBE_BASE + 4 * (text_words + len(slot))
+
+
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated depth probe")
 class RareShapeTests(unittest.TestCase):
-    """Three rare shapes of code, each translated and in the interpreter (#5961)."""
+    """Rare shapes of code, each translated and in the interpreter (#5961)."""
 
-    def _registers(self, words: tuple[int, ...], a0: int, codegen_args: tuple[str, ...] = (),
-                   text_words: int | None = None) -> dict[str, int]:
-        """r0..r31, hi and lo at the end of a run, and how many instructions it interpreted."""
+    def _run(self, words: tuple[int, ...], a0: int, codegen_args: tuple[str, ...] = (),
+             text_words: int | None = None) -> tuple[int, str, dict[str, int]]:
+        """A run's exit status, its output and what it printed of the registers."""
         with scratch_dir.TemporaryDirectory(prefix="rare_shape_") as tmp:
             exe, output = boundary._build_depth_probe(
                 words, Path(tmp), codegen_args=codegen_args, text_words=text_words)
             if exe is None:
                 self.fail(f"BUILD_FAILED\n{output}")
-            rc, output, fields = boundary._run_depth_probe(exe, a0)
+            return boundary._run_depth_probe(exe, a0)
+
+    def _registers(self, words: tuple[int, ...], a0: int, codegen_args: tuple[str, ...] = (),
+                   text_words: int | None = None) -> dict[str, int]:
+        """r0..r31, hi and lo at the end of a run, and how many instructions it interpreted."""
+        rc, output, fields = self._run(words, a0, codegen_args, text_words)
         self.assertEqual(rc, 0, output)
         return {name: fields[name] for name in
                 ("interp", "hi", "lo", *(f"r{r}" for r in range(32)))}
@@ -620,6 +676,553 @@ class RareShapeTests(unittest.TestCase):
             with self.subTest(name):
                 words, text_words, x = _branch_out_of_the_named_code(branch, 0)
                 self._assert_as_interpreted(words, (x,), 0x5A, _PROBE_SP, text_words=text_words)
+
+    def test_code_that_runs_off_the_named_sections_goes_on(self) -> None:
+        # Translated, F used to return to its caller at the end of .text with v0 = 0x20, or go on
+        # in a later block of its own (v0 = 0x7F). Interpreted, it stopped there.
+        for way in _WAYS_OFF:
+            with self.subTest(way):
+                words, text_words, x = _runs_off_the_named_code(way)
+                self._assert_as_interpreted(
+                    words, (x,), 0x5A, _PROBE_SP, text_words=text_words,
+                    also={"word": (("--stack-census",),),
+                          "branch": (("--region-split-threshold=0",),)}.get(way, ()))
+        for way, v0 in (("labelled slot", 0x5A), ("later block", 0x7F)):
+            with self.subTest(way, a0=1):
+                words, text_words, x = _runs_off_the_named_code(way)
+                self._assert_as_interpreted(words, (x,), v0, _PROBE_SP, a0=1, text_words=text_words)
+
+    def test_an_entry_that_ends_text_in_a_branch_to_shared_words_goes_on(self) -> None:
+        # F calls G, whose first line ends .text with a branch that a0 = 0 does not take. The words
+        # it would go to come from a walk that entries share (#3462), which does not know G's exit.
+        g, x = 0x103C, 0x1048
+        words = boundary._probe_program([
+            boundary._addu(_T9, _RA, 0), boundary._jal(g), _NOP,                             # 0x1010 F
+            boundary._addu(_RA, _T9, 0), boundary._jr(_RA), _NOP,
+            boundary._addiu(_V0, 0, 0x7F), boundary._jr(_RA), _NOP, boundary._jr(_RA), _NOP,  # 0x1028
+            boundary._addiu(_V0, 0, 0x20), boundary._i(0x05, 4, 0, (0x1028 - g - 8) >> 2), _NOP,
+            boundary._addiu(_V0, _V0, 0x3A), boundary._jr(_RA), _NOP])
+        for a0, v0 in ((0, 0x5A), (1, 0x7F)):
+            with self.subTest(a0=a0):
+                self._assert_as_interpreted(words, (g, x), v0, _PROBE_SP, a0=a0,
+                                            text_words=(x - boundary._PROBE_BASE) // 4)
+
+    def test_code_that_runs_off_the_named_sections_into_no_code_stops_by_name(self) -> None:
+        # The words after .text hold a reserved encoding, so the analysis withdraws them. The
+        # translated body used to return to its caller there.
+        for way in ("word", "call", "branch"):
+            words, text_words, _x = _runs_off_the_named_code(way, (_RESERVED, _NOP))
+            for codegen_args in ((), (_F,)):
+                with self.subTest(way, codegen_args=codegen_args):
+                    rc, output, _fields = self._run(words, 0, codegen_args, text_words)
+                    self.assertNotEqual(rc, 0, output)
+                    self.assertIn("SEMANTIC_BOUNDARY: incomplete-executable-span", output)
+
+    def test_a_guest_module_that_runs_off_its_named_sections_stops_as_a_jump_there_does(self) -> None:
+        # A build owns only the named code of a guest module, so a `j` out of it stops by name.
+        base = 0x2000
+        load, leave = boundary._addiu(_V0, 0, 0x20), (boundary._addiu(_V0, _V0, 0x3A), boundary._jr(_RA), _NOP)
+        caller = boundary._probe_program([boundary._ori(_T9, 0, base), boundary._jr(_T9), _NOP])
+        for way, named in (("j", (load, boundary._j(base + 0xC), _NOP)), ("word", (load, _NOP)),
+                           ("branch", (load, boundary._i(0x05, 4, 0, -2), _NOP))):
+            with self.subTest(way), scratch_dir.TemporaryDirectory(prefix="rare_shape_module_") as tmp:
+                module = Path(tmp) / "module.elf"
+                boundary._write_minimal_elf(module, (*named, *leave), base=base, exported_entries=(base,),
+                                            text_words=len(named))
+                rc, output, _fields = self._run(caller, 0, (f"--extra-elf={module}@0x{base:x}",))
+                self.assertNotEqual(rc, 0, output)
+                self.assertIn("SEMANTIC_BOUNDARY: incomplete-executable-span", output)
+
+
+# --- every way back to a frame, and code a body holds twice (#5961, #5992, #5991) ---------------
+
+#: A word, a transfer to a label (its encoder, from the word's address and the label's), or the
+#: name of the word that follows.
+Item = int | tuple[Callable[[int, int], int], str] | str
+
+
+class Shape(NamedTuple):
+    """A function F of its own in the image. ``entries`` are its other labels that are entries,
+    and ``ends`` gives v0 and how far $sp ends above the caller's, for each a0 it is called with.
+    ``resumed`` is a shape whose rest runs in the interpreter in every tier, and ``census`` one
+    the stack census leaves to end like the others: it restores the entry $sp of a body that
+    loads no $sp, and gives a body whose only load is its last write of $sp the walk's verdict."""
+    code: list[Item]
+    entries: tuple[str, ...]
+    ends: tuple[tuple[int, int], ...]
+    resumed: bool = False
+    census: bool = True
+
+
+def _to(target: str) -> list[Item]:
+    """A computed jump to ``target``, as a jump table's."""
+    return [(lambda _here, at: boundary._ori(_T9, 0, at), target), boundary._jr(_T9), _NOP]
+
+
+def _j(target: str) -> Item: return (lambda _here, at: boundary._j(at), target)
+def _jal(target: str) -> Item: return (lambda _here, at: boundary._jal(at), target)
+
+
+def _branch(op: int, rs: int, rt: int, target: str) -> Item:
+    return (lambda here, at: boundary._i(op, rs, rt, (at - here - 4) >> 2), target)
+
+
+def _if_a0(target: str) -> Item: return _branch(0x05, _A0, 0, target)   # bne a0, $zero, target
+
+
+#: F's prologue: a frame of 0x20 with $ra, and s1, a copy of $sp the frame walk does not follow.
+_FRAME: list[Item] = [boundary._addiu(_SP, _SP, -0x20), boundary._sw(_RA, 0x1C, _SP),
+                      boundary._ori(_S1, _SP, 0)]
+
+
+#: An alloca that a load frees, through an address the frame walk does not follow either.
+_ALLOCA: list[Item] = [boundary._sw(_SP, 0x10, _S1), boundary._addiu(_SP, _SP, -0x30),
+                       boundary._lw(_SP, 0x10, _S1)]
+
+
+def _leave(offset: int, *, by: str = "load") -> list[Item]:
+    """To another stack, ``offset`` from $sp: by `lw sp`, or by a register F did not load."""
+    if by == "argument":
+        return [boundary._addiu(_T8, _SP, offset), boundary._ori(_A2, _T8, 0),
+                boundary._addu(_SP, _A2, 0)]
+    return [boundary._addiu(_T8, _SP, offset), boundary._sw(_T8, 0x10, _S1),
+            boundary._lw(_SP, 0x10, _S1)]
+
+
+def _epilogue(size: int, v0: int) -> list[Item]:
+    """Free ``size`` bytes, with $ra in the frame's last word, and return."""
+    return [boundary._lw(_RA, size - 4, _SP), boundary._addiu(_V0, _V0, v0), boundary._jr(_RA),
+            boundary._addiu(_SP, _SP, size)]
+
+
+_BELOW, _ABOVE = -0x200, 0x200
+
+
+def _there_and_back_shapes(offset: int) -> dict[str, Shape]:
+    """F runs G on another stack, ``offset`` away, comes back and leaves through a jump table to P,
+    which frees the frame: v0 = 0x5A at the caller's $sp. Each way back but the first two also
+    lowers $sp by 0x20."""
+    moves: dict[str, tuple[list[Item], list[Item], int]] = {
+        "move": ([boundary._addu(_S0, _SP, 0)], [boundary._addu(_SP, _S0, 0)], 0),
+        "load": ([boundary._sw(_SP, 0x14, _S1)], [boundary._lw(_SP, 0x14, _S1)], 0),
+        "addiu": ([boundary._addu(_S0, _SP, 0)], [boundary._addiu(_SP, _S0, -0x20)], 0x20),
+        "addiu of a loaded word": ([boundary._sw(_SP, 0x14, _S1)],
+                                   [boundary._lw(_A1, 0x14, _S1), boundary._addiu(_SP, _A1, -0x20)],
+                                   0x20),
+        "addiu of the entry $sp": ([boundary._addiu(_S0, _SP, 0x20)],
+                                   [boundary._addiu(_SP, _S0, -0x40)], 0x20),
+        "sum": ([boundary._addu(_S0, _SP, 0)],
+                [boundary._addiu(_T0, 0, -0x20), boundary._addu(_SP, _T0, _S0)], 0x20),
+        "difference": ([boundary._addu(_S0, _SP, 0)],
+                       [boundary._addiu(_T0, 0, 0x20), boundary._subu(_SP, _S0, _T0)], 0x20),
+    }
+    return {name: Shape([*_FRAME, *keep, *_leave(offset), _jal("G"), _NOP, *back, *_to("P"),
+                         "P", *_epilogue(0x20 + lowered, 0x3A)], ("P",), ((0x5A, 0),))
+            for name, (keep, back, lowered) in moves.items()}
+
+
+def _piece_shapes() -> dict[str, Shape]:
+    """P is a piece of F, entered by a jump table in F's live frame, and hands on to Q, which frees
+    it: v0 = 0x5A at the caller's $sp. P leaves for another stack and comes back."""
+    save, load = boundary._sw(_SP, 0x14, _S1), boundary._lw(_SP, 0x14, _S1)
+    away = [_jal("G"), _NOP]
+
+    def piece(head: list[Item], *body: Item) -> Shape:
+        return Shape([*_FRAME, *head, *_to("P"), "P", *body, _j("Q"), _NOP,
+                      "Q", *_epilogue(0x20, 0x3A)], ("P", "Q"), ((0x5A, 0),))
+
+    alloca: list[Item] = [boundary._addiu(_SP, _SP, -0x40)]
+    return {
+        # P has no frame of its own, so it comes back to exactly its entry $sp.
+        "a piece without a frame, below": piece([], save, *_leave(_BELOW), *away, load),
+        "a piece without a frame, above": piece([], save, *_leave(_ABOVE), *away, load),
+        # It comes back above its entry $sp, past F's alloca, and frees that in the same move.
+        "a piece that comes back above its entry": piece([save, *alloca], *_leave(_BELOW), *away, load),
+        # The same by a register that P did not load.
+        "a piece that comes back above its entry by a register": piece(
+            [boundary._addu(_S0, _SP, 0), *alloca], *_leave(_BELOW), *away, boundary._addu(_SP, _S0, 0)),
+        # It frees F's alloca first, so it leaves from above its entry $sp.
+        "a piece that leaves from above its entry": piece(
+            alloca, boundary._addiu(_SP, _SP, 0x40), save, *_leave(_BELOW), *away, load),
+        # It frees the frame it was handed and takes it back by a load: that goes down, but not
+        # below its entry $sp, so F's restore stands.
+        "a piece that takes the frame it freed back": piece(
+            [], *away, save, boundary._addiu(_SP, _SP, 0x20), load),
+        # P frees F's alloca by a load, so it stands above its entry $sp, and pushes a frame of its
+        # own. A copy it takes there is no other stack's, though P goes back down to it later.
+        "a piece that goes back to a copy it took after a free": piece(
+            [save, *alloca], *away, load, boundary._addiu(_SP, _SP, -0x80), boundary._addu(_S0, _SP, 0),
+            boundary._addiu(_SP, _SP, 0x20), boundary._addiu(_SP, _S0, -0x20),
+            boundary._addiu(_SP, _SP, 0xA0)),
+        # It takes a copy above its entry $sp, comes back, frees past that copy and lowers $sp from it.
+        "a piece that lowers $sp from above its entry": piece(
+            [save, *alloca], *away, boundary._sw(_SP, 0x18, _S1), load, boundary._addu(_S0, _SP, 0),
+            boundary._lw(_SP, 0x18, _S1), boundary._addiu(_SP, _SP, 0x48),
+            boundary._addiu(_SP, _S0, -0x60), boundary._addiu(_SP, _SP, 0x60)),
+        # It loads the $sp it has, pushes a frame of its own and leaves from there.
+        "a piece that lowers $sp after a load": piece(
+            [], save, load, boundary._addiu(_SP, _SP, -0x40), boundary._addu(_S0, _SP, 0),
+            *_leave(_BELOW), *away, boundary._addu(_SP, _S0, 0), boundary._addiu(_SP, _SP, 0x40)),
+        # The same with an alloca through a register, which is no switch.
+        "a piece with an alloca after a load": piece(
+            [], save, load, boundary._addiu(_T0, 0, 0x40), boundary._subu(_A1, _SP, _T0),
+            boundary._addu(_SP, _A1, 0), *away, boundary._addiu(_SP, _SP, 0x40)),
+    }
+
+
+def _frame_shapes() -> dict[str, Shape]:
+    """The rest of the rule for a frame that F leaves, or does not leave."""
+    leaf = [boundary._lw(_RA, 0x1C, _S1), boundary._jr(_RA), boundary._addiu(_V0, 0, 0x5C)]
+    hand_on = [_j("T"), _NOP, "T", boundary._lw(_RA, 0x1C, _S1), boundary._addiu(_SP, _SP, -0x20),
+               boundary._sw(_RA, 0x1C, _SP), _j("U"), _NOP, "U", *_epilogue(0x20, 0x3B)]
+    longjmp: list[Item] = [
+        # O fills a jump buffer with its $sp and SETJMP's return address, and calls D, which jumps
+        # back there with v0 = 0x20.
+        *_FRAME, boundary._sw(_SP, 0x10, _S1), _jal("SETJMP"), _NOP,
+        _branch(0x05, _V0, 0, "REST"), _NOP, _jal("D"), _NOP,
+        "SETJMP", boundary._sw(_RA, 0x14, _S1), boundary._jr(_RA), boundary._addiu(_V0, 0, 0),
+        "D", boundary._addiu(_SP, _SP, -0x60), boundary._lw(_RA, 0x14, _S1),
+        boundary._lw(_SP, 0x10, _S1), boundary._jr(_RA), boundary._addiu(_V0, 0, 0x20),
+        # O's rest moves its stack where D's frame was: an alloca, a copy of $sp, and its free.
+        "REST", boundary._addiu(_SP, _SP, -0x40), boundary._addu(_S0, _SP, 0),
+        boundary._addiu(_SP, _SP, -0x40), _jal("G"), _NOP, boundary._addu(_SP, _S0, 0),
+        *_to("P"), "P", *_epilogue(0x60, 0x3A)]
+    return {
+        # F never leaves its frame. Only the run tells, under the census too, where a later word may
+        # set $sp again: after the jump, taken to reach any label, and on one of two ways out.
+        "an alloca freed by a load, then a jump table": Shape(
+            [*_FRAME, _if_a0("ON"), _NOP, "ON", *_ALLOCA, _jal("G"), _NOP, *_to("P"),
+             "P", *_epilogue(0x20, 0x3A)], ("P",), ((0x5A, 0),)),
+        "an alloca freed by a load, then two ways out": Shape(
+            [*_FRAME, *_ALLOCA, _jal("G"), _NOP, _if_a0("OUT"), _NOP, _j("P"), _NOP,
+             "OUT", boundary._addu(_SP, _S1, 0), *_epilogue(0x20, 0x3B), "P", *_epilogue(0x20, 0x3A)],
+            ("P",), ((0x5A, 0), (0x5B, 0))),
+        # P follows, so F hands its frame on by running on into it.
+        "back, then running on": Shape(
+            [*_FRAME, boundary._addu(_S0, _SP, 0), *_leave(_BELOW), _jal("G"), _NOP,
+             boundary._addu(_SP, _S0, 0), "P", *_epilogue(0x20, 0x3A)], ("P",), ((0x5A, 0),)),
+        # F frees its frame in the move that brings it back, and makes another one to hand on.
+        "back to the entry $sp, then a new frame": Shape(
+            [*_FRAME, boundary._addiu(_S0, _SP, 0x20), *_leave(_BELOW), _jal("G"), _NOP,
+             boundary._addu(_SP, _S0, 0), boundary._addiu(_SP, _SP, -0x20), *_to("P"),
+             "P", *_epilogue(0x20, 0x3A)], ("P",), ((0x5A, 0),)),
+        # F adds a negative size to $sp on the stack above, an alloca there, and is no nearer.
+        "an alloca by a sum on the stack above": Shape(
+            [*_FRAME, boundary._addu(_S0, _SP, 0), *_leave(_ABOVE), boundary._addiu(_T0, 0, -0x40),
+             boundary._addu(_SP, _SP, _T0), _jal("G"), _NOP, boundary._addu(_SP, _S0, 0), *_to("P"),
+             "P", *_epilogue(0x20, 0x3A)], ("P",), ((0x5A, 0),)),
+        # An argument is no loaded word, so nothing says that F leaves; it comes back by a load.
+        "up through an argument, back by a load": Shape(
+            [*_FRAME, boundary._sw(_SP, 0x14, _S1), *_leave(_ABOVE, by="argument"), _jal("G"), _NOP,
+             boundary._lw(_SP, 0x14, _S1), *_to("P"), "P", *_epilogue(0x20, 0x3A)],
+            ("P",), ((0x5A, 0),)),
+        # A load says that F leaves, so T stays on the stack below.
+        "up through an argument, then down by a load for good": Shape(
+            [*_FRAME, *_leave(_ABOVE, by="argument"), *_leave(2 * _BELOW), *_to("T"), "T", *leaf],
+            ("T",), ((0x5C, _BELOW - 0x20),)),
+        # Q, the second piece of F, leaves for the stack above and returns there.
+        "a second piece that returns on the stack above": Shape(
+            [*_FRAME, *_to("P"), "P", _j("Q"), _NOP, "Q", *_leave(_ABOVE), *leaf], ("P", "Q"),
+            ((0x5C, _ABOVE - 0x20),), census=False),
+        # The sum starts on the first stack below, not in F's frame.
+        "from one stack below to the next by a sum": Shape(
+            [*_FRAME, *_leave(_BELOW), boundary._addu(_S2, _SP, 0), boundary._addiu(_T0, 0, _BELOW),
+             boundary._addu(_SP, _T0, _S2), *_to("T"), "T", *leaf], ("T",), ((0x5C, 2 * _BELOW - 0x20),)),
+        # F lowers $sp from its own saved word without having left.
+        "a loaded word lowered in the frame": Shape(
+            [*_FRAME, boundary._sw(_SP, 0x14, _S1), boundary._addiu(_V0, 0, 0x20),
+             boundary._lw(_A1, 0x14, _S1), boundary._addiu(_SP, _A1, -0x20), *_to("P"),
+             "P", *_epilogue(0x40, 0x3A)], ("P",), ((0x5A, 0),), census=False),
+        # F comes back and leaves again by a copy of $sp it took up there: T's frame on that
+        # stack, which U frees, is T's to give back, so nothing F owed may come before it.
+        "left again by a copy taken above": Shape(
+            [*_FRAME, boundary._addu(_S0, _SP, 0), *_leave(_ABOVE), boundary._addu(_S2, _SP, 0),
+             _jal("G"), _NOP, boundary._addu(_SP, _S0, 0), boundary._addu(_SP, _S2, 0), *hand_on],
+            ("T", "U"), ((0x5B, _ABOVE - 0x20),)),
+        # The rest of a frame that a longjmp returns into runs in the interpreter (#2016).
+        "a longjmp, then the outer function's own moves": Shape(
+            longjmp, ("D", "SETJMP", "P"), ((0x5A, 0),), resumed=True),
+    }
+
+
+def _held_code_shapes() -> dict[str, Shape]:
+    """F's two ways join at J, an entry, so F holds J's code too: with a0 = 1 F branches to it, and
+    with a0 = 0 it gets there by a `j`, by running on, or by a call that returns there (#5991)."""
+    ways: dict[str, tuple[list[Item], int]] = {
+        "j": ([boundary._addiu(_V0, _V0, 1), _j("J"), _NOP, _NOP], 0x12),
+        "running on": ([boundary._addiu(_V0, _V0, 1)], 0x12),
+        "a call": ([_jal("G"), _NOP], 0x20),
+    }
+    choose = [_if_a0("J"), boundary._addiu(_V0, 0, 0x11)]
+    shapes = {}
+    for name, (way, v0) in ways.items():
+        # F frees an alloca, and J frees F's frame.
+        shapes[f"{name} to a join, after an alloca"] = Shape(
+            [*_FRAME, *_ALLOCA, *choose, *way, "J", *_epilogue(0x20, 0)], ("J",), ((v0, 0), (0x11, 0)))
+        # F leaves for good and J, a leaf, stays there. With a0 = 2 F returns before that.
+        shapes[f"{name} to a join, on another stack"] = Shape(
+            [*_FRAME, boundary._addiu(_T0, 0, 2), _branch(0x05, _A0, _T0, "GO"), _NOP,
+             boundary._addiu(_V0, 0, 0), *_epilogue(0x20, 0x33), "GO", *_leave(_BELOW),
+             *choose, *way, "J", boundary._lw(_RA, 0x1C, _S1), boundary._jr(_RA), _NOP],
+            ("J",), ((v0, _BELOW - 0x20), (0x11, _BELOW - 0x20), (0x33, 0)))
+    # H owes its caller's $sp when it hands on to F. F leaves for good and goes round by `j F`, its
+    # own entry, once: that jump releases H's restore, or the chain ends back at the caller's $sp.
+    shapes["j to its own entry, on another stack"] = Shape(
+        [boundary._addiu(_S0, 0, 1), boundary._addiu(_T8, _SP, _BELOW), boundary._addu(_S2, _RA, 0),
+         boundary._sw(_T8, -8, _SP), boundary._addiu(_S1, _SP, -8), _j("LOOP"), _NOP,
+         "LOOP", boundary._lw(_SP, 0, _S1), _branch(0x04, _S0, 0, "OUT"),
+         boundary._addiu(_V0, _V0, 0x2D), boundary._addiu(_S0, _S0, -1), _j("LOOP"), _NOP,
+         "OUT", boundary._addu(_RA, _S2, 0), boundary._jr(_RA), _NOP],
+        ("LOOP",), ((0x5A, _BELOW),), census=False)
+    return shapes
+
+
+def _stack_shapes() -> dict[str, Shape]:
+    shapes = {f"back from {'below' if offset < 0 else 'above'}, {name}": shape
+              for offset in (_BELOW, _ABOVE) for name, shape in _there_and_back_shapes(offset).items()}
+    return {**shapes, **_piece_shapes(), **_frame_shapes(), **_held_code_shapes()}
+
+
+def _image_of(shapes: dict[str, Shape]
+              ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    """One image with every shape: the words, and the address of each F, of the first of each
+    shape's other entries, and of all of those.
+
+    The entry body calls the F that a0 / 4 numbers with a0 % 4 and copies $sp to v1 when it
+    returns. G, which they all call, sets v0 to 0x20."""
+    count = len(shapes)
+    out = 3 + 7 * count
+    entry: list[Item] = [boundary._i(0x00, 0, _A0, (_T1 << 11) | (2 << 6) | 0x02),   # srl t1, a0, 2
+                         boundary._i(0x0C, _A0, _A0, 3)]                              # andi a0, a0, 3
+    for number in range(count):
+        entry += [boundary._addiu(_T0, 0, number), _branch(0x04, _T1, _T0, f"CALL {number}"), _NOP]
+    entry += [boundary._BREAK]
+    for number in range(count):
+        entry += [f"CALL {number}", _jal(f"F {number}"), _NOP, _branch(0x04, 0, 0, "OUT"), _NOP]
+    entry += ["OUT", boundary._jr(_RA), boundary._addu(3, _SP, 0),
+              "G", boundary._jr(_RA), boundary._addiu(_V0, 0, 0x20)]
+    assert out == sum(not isinstance(item, str) for item in entry) - 4, "the entry body's size moved"
+
+    def local(number: int, label: str) -> str: return label if label == "G" else f"{label} {number}"
+
+    items, firsts, others = list(entry), [], ["G"]
+    for number, shape in enumerate(shapes.values()):
+        items.append(f"F {number}")
+        items += [local(number, item) if isinstance(item, str) else
+                  (item[0], local(number, item[1])) if isinstance(item, tuple) else item
+                  for item in shape.code]
+        firsts.append(local(number, shape.entries[0]))
+        others += [local(number, label) for label in shape.entries]
+    items += [word for label in others for word in (_jal(label), _NOP)]      # each is an entry
+    labels: dict[str, int] = {}
+    at = boundary._PROBE_BASE
+    for item in items:
+        if isinstance(item, str):
+            labels[item] = at
+        else:
+            at += 4
+    words: list[int] = []
+    for item in items:
+        if isinstance(item, tuple):
+            words.append(item[0](boundary._PROBE_BASE + 4 * len(words), labels[item[1]]))
+        elif isinstance(item, int):
+            words.append(item)
+    return (tuple(words), tuple(labels[f"F {number}"] for number in range(count)),
+            tuple(labels[label] for label in firsts), tuple(labels[label] for label in others))
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated depth probe")
+class StackShapeTests(unittest.TestCase):
+    """Each shape of _stack_shapes, translated and in the interpreter.
+
+    With every F and every other entry in the interpreter nothing but the guest's own
+    instructions sets $sp, so that run is what a PSP does. What it ends with is also what the
+    calling convention says: a function gives $sp back as it got it, unless it left for another
+    stack for good. Every mix of translated and interpreted bodies has to end like it.
+    """
+
+    shapes: dict[str, Shape]
+    words: tuple[int, ...]
+    functions: tuple[int, ...]
+    firsts: tuple[int, ...]
+    others: tuple[int, ...]
+    but_the_first: tuple[int, ...]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.shapes = _stack_shapes()
+        cls.words, cls.functions, cls.firsts, cls.others = _image_of(cls.shapes)
+        cls.but_the_first = tuple(entry for entry in (*cls.functions, *cls.others)
+                                  if entry not in cls.firsts)
+
+    def _runs(self, omitted: tuple[int, ...] = (), extra: tuple[str, ...] = (),
+              mutate: dict[str, tuple[str, str]] | None = None,
+              only: tuple[str, ...] = ()) -> dict[tuple[str, int], dict[str, int]]:
+        """The registers each shape ends with for each a0, by one build of the image."""
+        results = {}
+        with scratch_dir.TemporaryDirectory(prefix="stack_shapes_") as tmp:
+            exe, output = boundary._build_depth_probe(
+                self.words, Path(tmp), mutate=mutate,
+                codegen_args=(*extra, *(f"--omit-aot=0x{entry:08x}" for entry in omitted)))
+            if exe is None:
+                self.fail(f"BUILD_FAILED\n{output}")
+            for number, (name, shape) in enumerate(self.shapes.items()):
+                for a0 in range(len(shape.ends)) if not only or name in only else ():
+                    rc, output, fields = boundary._run_depth_probe(exe, 4 * number + a0)
+                    self.assertEqual(rc, 0, f"{name}, a0 = {a0}\n{output}")
+                    results[name, a0] = {field: fields[field] for field in
+                                         ("interp", "hi", "lo", *(f"r{r}" for r in range(32)))}
+        return results
+
+    def test_every_mix_of_translated_and_interpreted_code_ends_alike(self) -> None:
+        every = (*self.functions, *self.others)
+        expected = self._runs(every)
+        for name, shape in self.shapes.items():
+            for a0, (v0, moved) in enumerate(shape.ends):
+                with self.subTest(name, a0=a0, interpreted="everything"):
+                    found = expected[name, a0]
+                    self.assertGreater(found.pop("interp"), 0)
+                    self.assertEqual((found["r2"], found["r3"]), (v0, _PROBE_SP + moved))
+        tiers = (("nothing", (), ()), ("each F", self.functions, ()), ("the first piece", self.firsts, ()),
+                 ("every piece", self.others, ()), ("all but the first piece", self.but_the_first, ()),
+                 ("nothing, census", (), ("--stack-census",)))
+        with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+            runs = list(pool.map(lambda tier: self._runs(*tier[1:]), tiers))
+        for (tier, omitted, extra), run in zip(tiers, runs, strict=True):
+            for (name, a0), found in run.items():
+                shape = self.shapes[name]
+                if extra and not shape.census:
+                    continue
+                with self.subTest(name, a0=a0, interpreted=tier):
+                    interpreted = found.pop("interp")
+                    if not omitted and not shape.resumed:
+                        self.assertEqual(interpreted, 0)
+                    self.assertEqual(found, expected[name, a0])
+
+    def test_each_part_of_the_rule_decides_a_shape(self) -> None:
+        """Each mutant breaks one part, and a shape then ends at another $sp than its own, the
+        one the broken part gives. "generated" runs every body translated, "census" under the
+        stack census, "interpreted" each F in the interpreter, "piece" the first piece of each and
+        "the rest" all but that piece; recomp.h's rule is mutated for generated code alone, since
+        the interpreter's own copy of the header is not."""
+        kept = "if ((from < after ? from : after) <= entry && (from < after ? after : from) >= *left) {"
+        copied = "return named == SR_TAIL_RELEASES_ALL || sp >= entry;"
+        mutants = (
+            # The frame walk and the emitter agree which edges leave a body.
+            ("a j to code the body holds is no exit", "generated", "codegen.py",
+             "if op == 2 and edges is not None and edges.jumps_out(addr, jump_target(addr, w)):",
+             "if False:", "j to a join, after an alloca", -0x20),
+            ("a j to the body's own entry is no exit", "generated", "codegen.py",
+             "if op == 2 and edges is not None and edges.jumps_out(addr, jump_target(addr, w)):",
+             "if False:", "j to its own entry, on another stack", 0),
+            ("running on into code the body holds is no exit", "generated", "codegen.py",
+             "if edges is not None and after in insns and edges.continuations.get(addr) == after:",
+             "if False:", "running on to a join, after an alloca", -0x20),
+            ("running on into another entry is a return", "generated", "codegen.py",
+             "returns=exit_at is None and (edges is None or edges.continuations.get(here) != addr))",
+             "returns=exit_at is None)", "back, then running on", -0x20),
+            # The rule both tiers call.
+            ("only the place it lands counts", "generated", "recomp.h", kept,
+             "if (after <= entry && after >= *left) {", "back from below, addiu", -0x40),
+            ("no way back from above", "generated", "recomp.h", kept,
+             kept.replace("if (", "if (before <= entry && ", 1), "back from above, move", -0x20),
+            ("a load while away releases nothing", "generated", "recomp.h",
+             "} else if (loaded || (*verdict == SR_TAIL_RELEASES && after >= entry)) {",
+             "} else if (*verdict == SR_TAIL_RELEASES && after >= entry) {",
+             "up through an argument, then down by a load for good", 0),
+            ("a move above the entry keeps the bound of the load before it", "generated", "recomp.h",
+             "} else if (loaded || (*verdict == SR_TAIL_RELEASES && after >= entry)) {", "} else if (loaded) {",
+             "a piece that comes back above its entry by a register", -0x20),
+            ("a sum starts from its first operand", "generated", "recomp.h",
+             "return to_a <= to_b ? a : b;", "return a;", "from one stack below to the next by a sum", 0),
+            ("a sum starts where it lands", "generated", "recomp.h",
+             "return to_a <= to_b ? a : b;", "return sp;", "back from below, sum", -0x40),
+            ("the entry $sp is outside the frame", "generated", "recomp.h", kept,
+             kept.replace("<= entry", "< entry"), "back to the entry $sp, then a new frame", -0x20),
+            ("away from the frame every restore is void", "generated", "recomp.h",
+             "*named = after >= entry ? after : SR_TAIL_RELEASES_ALL;", "*named = SR_TAIL_RELEASES_ALL;",
+             "a piece that comes back above its entry", -0x20),
+            ("what a body pushes after a load is not its frame", "generated", "recomp.h",
+             "if (before < *left && *named != SR_TAIL_RELEASES_ALL) *left = before;", "(void)before;",
+             "a piece that lowers $sp after a load", -0x20),
+            ("an alloca through a register is a switch", "generated", "recomp.h",
+             "} else if (loaded || (*verdict == SR_TAIL_RELEASES && after >= entry)) {", "} else {",
+             "a piece with an alloca after a load", -0x20),
+            ("a load down to the entry $sp voids every restore", "generated", "recomp.h",
+             "if (after < before && after < named) return SR_TAIL_RELEASES_ALL;",
+             "if (after < before) return SR_TAIL_RELEASES_ALL;",
+             "a piece that takes the frame it freed back", -0x20),
+            # The rule for a copy of $sp, which both tiers call too.
+            ("a copy of $sp taken above is no loaded word", "generated", "recomp.h", copied,
+             "return named == SR_TAIL_RELEASES_ALL;", "left again by a copy taken above", _ABOVE - 0x40),
+            ("a copy of $sp is a loaded word on the body's own stack", "generated", "recomp.h", copied,
+             "return 1;", "a piece that goes back to a copy it took after a free", -0x20),
+            # What generated code gives that rule.
+            ("a loaded word lowered in the frame is a switch", "generated", "codegen.py",
+             'below = ("s->r[29] < _sp_load" if moved == 29 else', 'below = ("s->r[29] < _sp_load" if True else',
+             "a loaded word lowered in the frame", -0x40),
+            ("a move above the entry leaves no trace", "generated", "codegen.py",
+             'above = "if (s->r[29] > _sp_entry) _sp_left = _sp_load;"', 'above = ";"',
+             "up through an argument, back by a load", -0x20),
+            ("a move on the other stack counts as leaving again", "generated", "codegen.py",
+             "if (_sp_left == 0u) _sp_left = _sp_load;", "_sp_left = _sp_load;",
+             "an alloca by a sum on the stack above", -0x20),
+            ("a loaded word above the entry points below the frame", "generated", "codegen.py",
+             " && {R(moved)} < _sp_entry)", ")", "a piece that lowers $sp from above its entry", -0x20),
+            # Which bodies keep the run-time verdict under the census.
+            ("a computed jump after a load is judged by the walk", "census", "codegen.py",
+             "            jumps_away |= rs(w) != 31 and _STAYED not in after[0]\n", "",
+             "an alloca freed by a load, then a jump table", -0x20),
+            ("a body that sets $sp again is judged by the walk", "census", "codegen.py",
+             "notes.later = bool(again) or jumps_away", "notes.later = jumps_away",
+             "an alloca freed by a load, then two ways out", -0x20),
+            # The same in the interpreter.
+            ("an interpreted body never comes back", "interpreted", "guest_interp.c",
+             "    if (sets) {\n", "    if (0) {\n", "back from above, move", -0x20),
+            ("an interpreted sum starts where it lands", "interpreted", "guest_interp.c",
+             "*from = sr_sp_sum_from(s->r[29], s->r[rs], s->r[rt]);", "*from = s->r[29];",
+             "back from below, difference", -0x40),
+            ("an interpreted move on the other stack counts as leaving again", "interpreted",
+             "guest_interp.c", "    if (*left_sp == 0u) *left_sp = before;\n", "    *left_sp = before;\n",
+             "an alloca by a sum on the stack above", -0x20),
+            ("an interpreted loaded word lowered in the frame is a switch", "interpreted", "guest_interp.c",
+             "    if (sets && write != SR_SP_WRITE_REPLACE && (from >= before || from >= *frame_sp) &&\n"
+             "        after < before && after < *frame_sp) return;\n", "",
+             "a loaded word lowered in the frame", -0x40),
+            ("an interpreted move above the entry leaves no trace", "interpreted", "guest_interp.c",
+             "        if (sets && after > *frame_sp) *left_sp = before;\n", "",
+             "up through an argument, back by a load", -0x20),
+            ("an interpreted load down to the entry $sp voids every restore", "piece", "guest_interp.c",
+             "const uint32_t bound = frame_sp == NULL || after < *frame_sp ?",
+             "const uint32_t bound = frame_sp == NULL || after < before ?",
+             "a piece that takes the frame it freed back", -0x20),
+            ("an interpreted copy of $sp is a loaded word on the run's own stack", "piece", "guest_interp.c",
+             "return loaded_sp && frame_sp != NULL && sr_sp_may_be_away(*frame_sp, s->r[29], release_sp);",
+             "return loaded_sp;", "a piece that goes back to a copy it took after a free", -0x20),
+            ("an interpreted loaded word above the entry points below the frame", "piece", "guest_interp.c",
+             "(from >= before || from >= *frame_sp) &&", "from >= before &&",
+             "a piece that lowers $sp from above its entry", -0x20),
+            ("an interpreted return from the stack above says nothing", "the rest", "guest_interp.c",
+             "                    note_step_return(tail_step, loaded_sp, release_sp);\n"
+             "                    return SR_GUEST_INTERP_CALL_RETURN;\n",
+             "                    return SR_GUEST_INTERP_CALL_RETURN;\n",
+             "a second piece that returns on the stack above", 0),
+        )
+
+        def run(mutant: tuple[str, str, str, str, str, str, int]) -> dict[str, int]:
+            _name, tier, source, old, new, shape, _wrong = mutant
+            omitted = {"interpreted": self.functions, "piece": self.firsts,
+                       "the rest": self.but_the_first}.get(tier, ())
+            extra = ("--stack-census",) if tier == "census" else ()
+            return self._runs(omitted, extra, {source: (old, new)}, (shape,))[shape, 0]
+
+        with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+            found = list(pool.map(run, mutants))
+        for (name, _tier, _source, _old, _new, shape, wrong), registers in zip(mutants, found, strict=True):
+            with self.subTest(name, shape=shape):
+                v0, moved = self.shapes[shape].ends[0]
+                self.assertNotEqual(moved, wrong)
+                self.assertEqual((registers["r2"], registers["r3"]), (v0, _PROBE_SP + wrong))
 
 
 if __name__ == "__main__":

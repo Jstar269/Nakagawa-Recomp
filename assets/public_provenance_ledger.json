@@ -4581,6 +4581,17 @@
       }
     },
     {
+      "path": "src/player/ui/scr_welcome.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "welcome_page_6152_20261228",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "src/player/ui/scr_wizard.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -24177,6 +24188,17 @@
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "title-input-and-asset-tooling-20260909",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/xmb_menu_check.py",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "xmb_menu_check_5328_20261228",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null

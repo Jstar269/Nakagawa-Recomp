@@ -665,7 +665,7 @@ static void record_setup(const char *path) {
     }
     s_rec_fp = rr_fopen("SR_RECORD", path, "wb");
     if (!s_rec_fp) {
-        fprintf(stderr, "SR_RECORD: '%s'\n", path);
+        if (!s_rec_played) fprintf(stderr, "SR_RECORD: '%s'\n", path);
         record_refused("SR_RECORD: cannot create that file");
         return;
     }

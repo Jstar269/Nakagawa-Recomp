@@ -1972,6 +1972,7 @@ static void test_played_recording(void) {
     CHECK(st == 0 && strstr(log, "RECORDING_STOPPED: the recording did not start;") != NULL &&
               strstr(log, "CHILD_FINAL ") != NULL,
           "a played run with no folder: exit %d: %.300s", st, log);
+    CHECK(!strstr(log, "no-such-folder"), "the played run logged its private recording path");
     free(log);
 
     rr_env("", "");
@@ -2701,6 +2702,17 @@ int main(int argc, char **argv) {
         return 1;
     }
     install_program();
+    /* The player-state test launches this decoder as its synthetic package (#4969). */
+    if (argc > 1 && strcmp(argv[1], "--image") == 0) {
+        const char *clock = getenv("SR_DETERMINISTIC_CLOCK");
+        const char *replay = getenv("SR_REPLAY");
+        g_child_host_clock = !clock || strcmp(clock, "1") != 0;
+        g_child.dialogs = 1;
+        g_child.no_window = replay && *replay;
+        g_child.date = g_child.no_window ? 9999u : 5555u;
+        g_child.pad_seed = g_child.no_window ? 2u : 1u;
+        return rr_child();
+    }
     if (argc == 2 && strncmp(argv[1], "--rr-child", 10) == 0) {
         if (!parse_child_options(argv[1])) {
             fprintf(stderr, "nkstate_selftest: bad child option '%s'\n", argv[1]);

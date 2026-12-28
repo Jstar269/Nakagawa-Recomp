@@ -33,6 +33,8 @@ import analyze  # noqa: E402
 import codegen  # noqa: E402
 import miss_seeds  # noqa: E402
 from test_codegen_entry_semantics import _synthetic_elf  # noqa: E402
+import test_codegen_pairs  # noqa: E402
+from test_codegen_pairs import pspsdk_build  # noqa: E402
 
 ENTRY = 0x00010000
 TARGET = 0x00010028
@@ -1211,6 +1213,93 @@ class SymbolSeedTests(_Fixture):
         with self.assertRaisesRegex(miss_seeds.SymbolEvidenceError, "relocations"):
             miss_seeds.dwarf_frame_ranges(analyze.Elf(relocatable))
 
+    #: Functions written for this test: `start` calls `helper`; nothing calls `quiet`, which only a
+    #: symbol names (after two breaks, as in WORDS). The last four symbols are each bad in one way.
+    PSPSDK_SOURCE = """
+        .macro function name
+        .type \\name, @function
+\\name:
+        .cfi_startproc
+        .endm
+        .macro end name
+        .cfi_endproc
+        .size \\name, . - \\name
+        .endm
+        .set noreorder
+        .cfi_sections .debug_frame
+        .globl start
+        function start
+        addiu $sp, $sp, -16
+        sw $ra, 0($sp)
+        jal helper
+        nop
+        lw $ra, 0($sp)
+        jr $ra
+        addiu $sp, $sp, 16
+        end start
+        function helper
+        jr $ra
+        addiu $v0, $a0, 1
+        end helper
+        break
+        break
+        function quiet
+        addu $v0, $a1, $a2
+        jr $ra
+        nop
+        end quiet
+        .type outer, @function
+        .type inner, @function
+        .type empty, @function
+        .type spill, @function
+outer:  nop
+inner:
+empty:
+spill:  jr $ra
+        nop
+        .size outer, 12
+        .size inner, 8
+        .size empty, 0
+        .size spill, 64
+    """
+    PSPSDK_BUILD = ("psp-gcc -c guest.S -o guest.o; ld='psp-gcc -nostdlib -Wl,-Ttext=0x08900000'; "
+                    "$ld -Wl,-e,start guest.o -o guest.elf; $ld -Wl,-r guest.o -o section.o; "
+                    "psp-strip guest.elf -o bare.elf")
+
+    def test_a_pspsdk_built_image(self):
+        """The same rules on what PSPSDK's own assembler and linker write (built here, or NOT_RUN)."""
+        pspsdk_build(self.work, "guest.S", self.PSPSDK_SOURCE, self.PSPSDK_BUILD)
+        elf = analyze.Elf(str(self.work / "guest.elf"))
+        start, helper, quiet = 0x08900000, 0x0890001C, 0x0890002C
+        functions = {start: helper, helper: helper + 8, quiet: quiet + 12}
+        evidence = miss_seeds.symbol_evidence(elf)
+        self.assertEqual(evidence.accepted, functions)
+        self.assert_reconciled(evidence)
+        self.assertEqual({reason: count for reason, count in evidence.rejected.items()
+                          if reason != miss_seeds.NOT_A_FUNCTION},
+                         {miss_seeds.ZERO_SIZED: 1, miss_seeds.OUTSIDE_SECTION: 1, miss_seeds.OVERLAPPING: 2})
+        self.assertEqual(miss_seeds.dwarf_frame_ranges(elf), functions)
+
+        # A relocatable link keeps the section address but writes each value as an offset into it.
+        # Read that way only `spill` leaves the section. The file has no segment to hold the rest.
+        relocatable = miss_seeds.symbol_evidence(analyze.Elf(str(self.work / "section.o")))
+        self.assertEqual(relocatable.accepted, {})
+        self.assert_reconciled(relocatable)
+        self.assertEqual({reason: count for reason, count in relocatable.rejected.items()
+                          if reason != miss_seeds.NOT_A_FUNCTION},
+                         {miss_seeds.ZERO_SIZED: 1, miss_seeds.OUTSIDE_SECTION: 1, miss_seeds.OUTSIDE_SEGMENT: 5})
+
+        plain, plain_spans = analyze.analyze(elf)
+        seeded, spans = analyze.analyze(elf, seeds=set(functions), seed_check=codegen.emitter_seed_check(elf))
+        self.assertNotIn(quiet, plain)
+        self.assertEqual(seeded, plain | {quiet})
+
+        def owned(ranges):
+            return {address for lo, hi in ranges for address in range(lo, hi, 4)}
+        self.assertLessEqual(owned(plain_spans), owned(spans))
+        # The symbol table alone changes nothing: the stripped image analyzes the same.
+        self.assertEqual(analyze.analyze(analyze.Elf(str(self.work / "bare.elf"))), (plain, plain_spans))
+
     def test_the_symbols_command_writes_a_list_the_build_takes(self):
         elf, seeds = self.work / "with_symbols.elf", self.work / "symbol_seeds.txt"
         elf.write_bytes(_with_sections(self.elf_path.read_bytes(), self.GOOD, _debug_frame(((ENTRY, 32),))))
@@ -1836,6 +1925,20 @@ class EndToEndTests(_Fixture):
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertIn("RESULT v0=42", second.stdout)
         self.assertNotIn("SEMANTIC_BOUNDARY", second.stderr)
+
+
+class PspsdkRoutineTests(unittest.TestCase):
+    """The routine pairs of test_codegen_pairs, for the CI part that has PSPDEV and Unicorn (#3913).
+
+    A workflow may name only a test file that has a record of its own, as this one has."""
+
+    @unittest.skipUnless(test_codegen_pairs.unicorn, "NOT_RUN: the unicorn Python package is not installed")
+    def test_the_routine_pairs(self):
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(test_codegen_pairs.RoutinePairTests)
+        result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(suite)
+        self.assertTrue(result.testsRun and result.wasSuccessful(), "see the routine pairs above")
+        if result.skipped:
+            self.skipTest(result.skipped[0][1])
 
 
 if __name__ == "__main__":

@@ -572,6 +572,20 @@ class ContribRefreshDocumentationClassRuleTests(unittest.TestCase):
             rc = contrib_refresh.main(["--repo", str(self.root), "--base", self.fixture.base])
         return rc, out.getvalue() + err.getvalue()
 
+    def test_new_forms_titles_and_packages_match_the_trusted_refresh(self):
+        files = test_provenance_ledger.DeclarationRuleTests.FILES
+        self.fixture._write(files)
+        _git(self.root, "add", *files)
+        rc, output = self._run()
+        self.assertEqual(rc, 0, output)
+        self.assertNotIn("test-file", output)
+        reference = provenance_refresh.generate_controls(
+            repo=self.root, base_rev=self.fixture.base, candidate_tree=_git(self.root, "write-tree").stdout.strip(),
+            trusted_ledger=self.fixture.trusted_ledger, workdir=self.fixture.work / "rule-reference",
+        )
+        self.assertEqual(reference.rule_test_added, tuple(sorted(files)))
+        self.assertEqual((self.root / LEDGER).read_bytes(), reference.committed_ledger_bytes)
+
     def test_a_new_page_is_published_as_the_trusted_side_generates_it(self) -> None:
         self.fixture._write({self.PAGE: test_provenance_ledger.RULE_GOOD_MD})
         _git(self.root, "add", self.PAGE)

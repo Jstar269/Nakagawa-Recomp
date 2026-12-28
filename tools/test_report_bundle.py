@@ -640,7 +640,7 @@ class BundleTests(unittest.TestCase):
         plan = rb.build_plan(self.fx.inputs(), identity, ROOT, now=NOW, doctor=no_doctor,
                              gpu=lambda: ["game GPU"], memory=lambda: None)
         about = next(e for e in plan.entries if e.arcname == "about.txt").data.decode()
-        self.assertIn("your account name as <user> and this PC's\n", about)
+        self.assertIn("your account name as <user> and this device's\n", about)
         self.assertIn("name as <host>. Game files, saves, dumps, traces and keys", about)
         self.assertIn("Title name: ", about)
         self.assertIn("GPU and driver: <user> GPU\n", about)
@@ -836,9 +836,21 @@ class BundleTests(unittest.TestCase):
         plan = build(self.fx.inputs())
         with self.written(plan) as archive:
             self.assertIn(name.encode(), archive.read("logs/developer-log.txt"))
+            self.assertIn(b"whole, 27 bytes", archive.read("logs/developer-log.txt"))
             for info in archive.infolist():
                 self.assertNotIn(".nkrec", info.filename)
-                self.assertNotIn(b"typed-text", archive.read(info), info.filename)
+                data = archive.read(info)
+                for private in (b"typed-text", b"SAVE-MARKER", WIN_HOME.encode(), POSIX_HOME.encode()):
+                    self.assertNotIn(private, data, info.filename)
+            self.assertIsNotNone(rb.exclusion_reason(name))
+        # Its lines are plain text: a log that holds one of any kind is left out, without the first line too.
+        for kind in ("NKREC", "NKPAD", "NKANSW", "NKDLG", "NKCLK", "NKCKPT", "NKREC_END"):
+            with self.subTest(kind):
+                (self.fx.logs / "game-TEST00001-prev.txt").write_text(
+                    f"a log line\n{kind} typed-text\n", encoding="utf-8")
+                with self.written(build(self.fx.inputs())) as archive:
+                    for info in archive.infolist():
+                        self.assertNotIn(b"typed-text", archive.read(info), info.filename)
 
     def test_a_binary_renamed_to_a_log_is_skipped(self) -> None:
         (self.fx.logs / "game-TEST00001-prev.txt").write_bytes(b"~PSP\x00\x00" + bytes(range(256)))

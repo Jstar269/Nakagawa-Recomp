@@ -1280,11 +1280,8 @@ class TestReleaseDocumentation(unittest.TestCase):
             return all(re.search(rf"\.{kind}\b", text, re.I) for kind in kinds)
 
         english = launcher_english_catalog(ROOT)
-        requirement = english["WIZARD_DISC_REQUIREMENT"]
-        for kind in kinds:
-            self.assertRegex(requirement, rf"(?i)\.{kind}\b",
-                             f"the wizard's requirement line does not name .{kind}")
-        # Any other sentence that says .iso either names every kind too, or speaks of the
+        self.assertTrue(names_every_kind(picker[0]), "the picker label must list all its formats")
+        # A sentence that says .iso either names every kind too, or speaks of the
         # expanded copy the player makes on the device, which is always an .iso.
         expanded_copy = {"WIZARD_EXPAND_FORMAT", "WIZARD_EXPAND_DEVICE_FORMAT"}
         iso_only = sorted(key for key, value in english.items()
@@ -1339,9 +1336,9 @@ class TestReleaseDocumentation(unittest.TestCase):
         # The player decrypts the user's disc itself (#295), so the setup wizard asks for
         # a disc image, not a decrypted one.
         wizard = launcher_c_source(ROOT / "src/player/ui/scr_wizard.c")
-        self.assertRegex(wizard, r"\bwizard_text\(ui,\s*3u,\s*"
-                                  r"NK_UI_STR\(WIZARD_DISC_REQUIREMENT\)\s*,")
-        self.assertIn("A disc image of a PSP game you own", english["WIZARD_DISC_REQUIREMENT"])
+        self.assertRegex(wizard, r"\bwizard_text\(ui,\s*1u,\s*"
+                                  r"NK_UI_STR\(WIZARD_CHOOSE_DISC_INTRO\)\s*,")
+        self.assertIn("a disc image of a PSP game you own", english["WIZARD_CHOOSE_DISC_INTRO"])
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("A decrypted .iso", wizard_copy)
         for text in (readme, glance, quick_start):
@@ -1960,8 +1957,9 @@ class TestReadOnlyProgram(unittest.TestCase):
         assert decrypted is not None
         self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), self.route.executable_bytes)
         tools = self.user_root / "cache" / "build-shared" / "tools"
-        self.assertEqual(sorted(path.name for path in tools.rglob("*") if path.is_file()),
-                         ["nk_decrypt", "nk_disc_expand"])
+        # One folder for each program, with the record of its size and checksum beside it.
+        self.assertEqual(sorted(sorted(path.name for path in folder.iterdir()) for folder in tools.iterdir()),
+                         [[".complete", "nk_decrypt"], [".complete", "nk_disc_expand"]])
         self.assertEqual(self._program_files(), self.before)
 
     def test_a_game_builds_from_a_program_that_never_changes(self) -> None:
@@ -2779,7 +2777,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         output = completed.stdout + completed.stderr
         self.assertEqual(completed.returncode, 4, output)
         self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
-        self.assertIn("Building the game for this PC.", completed.stdout)
+        self.assertIn("Building the game for this device.", completed.stdout)
         failed = re.search(r"^\[PLAYER\] PREPARE_RESULT status=FAIL disc_id=TEST00007 "
                            r"stage=(\S+) exit=(-?\d+)$", completed.stdout, re.M)
         self.assertIsNotNone(failed, output)

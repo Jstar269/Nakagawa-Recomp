@@ -232,6 +232,9 @@ videorec-selftest:
 	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt -DSR_VIDEOREC_SELFTEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		-o $(BUILD_DIR)/videorec_selftest.exe tests/native/videorec_selftest.c src/rt/videorec.c
 	$(BUILD_DIR)/videorec_selftest.exe $(BUILD_DIR)/videorec_selftest
+	$(CC) -std=c11 -Wall -Wextra -Werror -Isrc/rt -DSR_VIDEOREC_SELFTEST -DNK_HAS_SPAWN=0 \
+		-o $(BUILD_DIR)/videorec_disabled.exe tests/native/videorec_selftest.c src/rt/videorec.c
+	$(BUILD_DIR)/videorec_disabled.exe $(BUILD_DIR)/videorec_disabled
 
 # osk-text-entry-selftest - the on-screen keyboard's text entry (src/rt/osk_text_entry.c)
 # with a fake native input box: a poll never waits for the person, the box runs off the

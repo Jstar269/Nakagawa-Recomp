@@ -289,6 +289,8 @@ void player_ui_test_hold_disc_check(void);
 void player_ui_test_hold_build_disc_check(void);
 /* Before each removal's thread starts: a release belongs to one removal. */
 void player_ui_test_begin_removal(void);
+/* The removal's thread is joined; stopped says that it ended early at a safe point. */
+void player_ui_test_removal_ended(bool stopped);
 /* NK_UI_TEST_REMOVE_HOLD_MS holds the worker for a time or until RELEASE_REMOVAL. Stop cancels either. */
 void player_ui_test_hold_removal(SDL_AtomicInt *stop);
 /* The host file picker, answered by the script's PICK_FILE=<path> the way SDL answers it: the
@@ -490,6 +492,7 @@ static inline void player_ui_test_report_post_build_transition(PlayerApp *app,
 static inline void player_ui_test_hold_disc_check(void) {}
 static inline void player_ui_test_hold_build_disc_check(void) {}
 static inline void player_ui_test_begin_removal(void) {}
+static inline void player_ui_test_removal_ended(bool stopped) { (void)stopped; }
 static inline void player_ui_test_hold_removal(SDL_AtomicInt *stop) { (void)stop; }
 static inline bool player_ui_test_answer_picker(SDL_DialogFileCallback callback,
                                                 void *userdata) {

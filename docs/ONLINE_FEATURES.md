@@ -1,14 +1,14 @@
 # Online features and developer mode (design)
 
-The setup wizard and developer log are built. [Update check](#update-check), [Discord status](#discord-status),
+The developer log is built. [Update check](#update-check), [Discord status](#discord-status),
 [RetroAchievements](#retroachievements) and [News](#news) each have their own opt-in. The launcher can open a
 report in your browser. Sending a report from inside the player is planned. See [Network use](SETUP.md#network-use)
 for the hosts and data each feature uses.
 
 ## Principles
 
-- **Separate switches.** The wizard offers Developer mode. Each network feature has its own control in Settings
-  and starts off. There is no master Online mode switch: it gated nothing and was removed (#4834).
+- **Separate switches.** Developer mode and each network feature have their own control in Settings and start off.
+  There is no master Online mode switch: it gated nothing and was removed (#4834).
 - **Documented hosts.** Each opt-in feature uses its own hosts. Network use in `docs/SETUP.md` lists every host
   and connection.
 - **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic, each
@@ -33,11 +33,6 @@ for the hosts and data each feature uses.
 - **Games stay offline.** The PSP network services a game calls stay fail-closed. Only two separate opt-ins,
   both Experimental, connect a game's ad hoc networking: [Online play](#online-play), only to the server its card
   names, and [Local play](#local-play), only to the home-network address its card names.
-
-## Setup wizard step: "Developer mode"
-
-Shown right after Welcome, before the game step. The wizard says "Turn on online features in Settings." The
-Developer mode switch starts off. Skipping the step keeps developer mode off.
 
 ## Settings > Online and developer
 
@@ -116,10 +111,11 @@ already are.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
-- **The question** "Tell me when a newer version is out?" (#5840) opens once on the library, after the nickname
-  prompt on a first start, and once after an update from a version that did not ask it. Under it stands "Nakagawa
-  checks GitHub when it starts. You can turn this off in Settings." Yes turns Check at start on
-  and checks right away. No, Back and closing the window leave it off. Nothing connects before the answer.
+- **The question** "Tell me when a newer version is out?" (#5840) is asked once. The setup asks it in its UPDATES
+  step. A player whom the setup has not asked gets it on the library, after the nickname prompt, but never in the run
+  that showed the welcome page. Under it stands "Nakagawa checks GitHub when it starts. You can turn this off in
+  Settings." Yes turns Check at start on and checks right away. No, Back and closing the window leave it off. Nothing
+  connects before the answer.
   `update_question_asked` in `settings.json` records that it was answered, or that Check at start was used. It does
   not open while Check at start is on, while a game or a build runs, or where the player cannot check for updates
   (Android).
@@ -935,12 +931,44 @@ request. A failure is one sentence that says what to do, with its code small und
 [**Go offline**](#go-offline) is on, the page says so, **CHECK NOW** is off and each feature that is on reads
 **Offline**. Discord status and Local play are not on the page: neither uses a server on the internet.
 
+### Offline timing test
+
+Run `hle_thread_selftest.exe --adhoc-timing` for [#3681](https://github.com/Jstar269/nakagawa-recomp/issues/3681).
+Two players share one guest clock on loopnet. A four-player run checks every pair without faults.
+After a clean join and ping, each sends an 8-byte state per peer per tick (30 Hz) and echoes received
+states for 42 seconds. Each cell is the first tested setting that triggered the column on either side.
+A dash means none. Loss and jitter use fixed seeds and can give different results at higher settings.
+
+| Setting | Matching | Gone | Buffer | >1 | >3 | >10 | >30 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Delay (ticks) | 616 | 300 | - | 2 | 4 | 11 | 31 |
+| Jitter (ticks) | 1200 | - | 7 | 2 | 4 | 15 | 120 |
+| Loss (%) | 30 | 99 | - | 1 | 20 | 75 | 90 |
+| Slowdown | 4 | 301 | 8 | 3 | 5 | 10 | 20 |
+
+Delay is one way. Jitter adds zero to the listed ticks per packet. At slowdown N one player sends and
+reads every N ticks and spaces its pings N times farther apart. At 4 the fast player alone dropped the
+slow one. With normal pings at the same slowdown neither did. The lobby still listed the peer in every run.
+
+**Library rules.** In `src/rt/hle_network.c`, `h_NetAdhocMatchingCreate` and `matching_thread_body`
+give a 30.5 s guest timeout (10 s keepalive times three plus 0.5 s, with a 5 s discovery hello).
+Expiry precedes reading queued pings. The timeout less one keepalive is 20.5 s, or 615 ticks. Where a ping
+falls within a tick can move the crossing by one tick, so the test takes 613 and 616.
+Buffer counts drops by `adhoc_pdp_queue_datagram` beyond the requested 64 bytes. Loopnet lost none.
+
+**Test rules.** Gone means 300 ticks without receiving state. The last four columns use the greatest
+age in ticks of the newest state seen, starting with a shared state at tick zero. These are synthetic
+results. They do not measure a game, hardware, a TCP relay or the LAN host's separate lobby idle timer.
+
 ## Testing online features
 
 - The scripted player tests in `tests/native/test_player_ui.py` serve synthetic answers on
   `127.0.0.1` for covers, the server picker, cheats and achievements. Only the test build accepts
   `NK_UI_TEST_HTTP_PORT`. The tests use plain HTTP on loopback and the player's host checks.
-  They do not exercise TLS. A failed refresh keeps the previous list, cover or database.
+  With `NK_UI_TEST_NATIVE_HTTP` set too, WinHTTP sends the sign-in and badge requests.
+  On Linux, libcurl sends the badge request. The test client still sends the sign-in because
+  the Linux transport only supports GET. Plain HTTP leaves TLS certificate checks untested.
+  A failed refresh keeps the previous list, cover or database.
 - When present, Content-Type must match the download. Server lists and achievements replies use
   JSON, covers and badges use PNG, and raw GitHub cheat files use plain text or binary. The source
   list also accepts JSON. The readers still check the body when the header is missing.
@@ -988,14 +1016,12 @@ cover art again before release.
 
 ## Implementation order
 
-1. Settings fields, the wizard step and the developer log panel (no network). **Built.**
-   - Developer mode can be set in Settings > Online and developer and on the wizard step "Developer mode"
-     (right after Welcome). The wizard tells the user to turn on online features in Settings (#4259).
-     CONTINUE is the default focus, so Enter never flips a switch. SKIP turns off developer mode.
+1. Settings fields and the developer log panel (no network). **Built.**
+   - Developer mode can be set in Settings > Online and developer (#4259).
    - The developer log (F12, or Select + R on a controller, with developer mode on) holds the player's errors,
      launches, setting changes, a stopped run's named boundary and, when a game exits on its own, its exit code and
      the first 48 lines of its output (the runtime's log lines and boot events), redacted as they are added. COPY puts it on the clipboard; SAVE writes `developer-log.txt` in
-     the logs folder. Tests: `tests/native/test_player_state.c` (redaction, the ring, the panel, the step) and
+     the logs folder. Tests: `tests/native/test_player_state.c` (redaction, the ring, the panel) and
      `tests/native/test_player_ui.py`.
 2. A small HTTPS client behind a host allowlist. **Built** on Windows: the WinHTTP transport the build-tool download
    uses (`src/player/package_builder.c`) takes each caller's own allowed hosts and serves the update check, cover

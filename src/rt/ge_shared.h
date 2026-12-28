@@ -1247,7 +1247,7 @@ int       sr_video_frame_recent(uint32_t addr, uint32_t bytes);
 void      sr_texdump_exit_hook(void (*finish)(void));
 void      sr_texdump_exit_finish(void);
 /* Movie provenance (#2111): which guest pixels hold a decoded movie picture, for the movie
- * upscaler (SR_MOVIE_UPSCALE) on the GE renderer. Host-side metadata only: nothing here reads
+ * upscaler and captions. Host-side metadata only: nothing here reads
  * or writes guest-visible state beyond hashing the picture's own bytes, and with tracking off
  * (the default, and always in an authentic run) every call is a no-op and nothing matches.
  * The media HLE (mpeg.c's sceMpegAvcDecode and 8888 sceMpegAvcCsc, hle_mpeg.c's PSMF player
@@ -1283,6 +1283,7 @@ typedef struct SrMoviePicture {
     uint64_t first;                        /* seq when its first strip was noted; seq for one strip */
     uint64_t hash;                         /* of the rows when noted */
     int one_colour;                        /* every pixel is the same: never matched as a copy */
+    uint64_t caption;                      /* ace_captions_current at decode */
 } SrMoviePicture;
 void      sr_movie_set_tracking(int on);
 int       sr_movie_tracking(void);
@@ -1299,9 +1300,12 @@ void      sr_movie_note_picture(uint32_t owner, uint32_t addr, uint32_t stride, 
 typedef struct SrMovieRows { uint32_t at, below, height; } SrMovieRows;
 /* The same for a conversion of some of a picture's rows. Rows of one owner right below a held
  * note's, in the decoded picture and in guest memory alike, extend that note, up to the picture's
- * height. rows NULL: a whole picture, which no strip extends. */
+ * height. rows NULL: a whole picture, which no strip extends. caption: ace_captions_current when the
+ * picture was decoded. */
 void      sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
-                              uint32_t width, uint32_t height, const SrMovieRows *rows);
+                              uint32_t width, uint32_t height, const SrMovieRows *rows, uint64_t caption);
+/* The caption of the movie picture in a frame the CPU shows, 0 for none. */
+uint64_t  sr_movie_frame_caption(uint32_t addr, uint32_t stride, uint32_t fmt);
 void      sr_movie_forget_owner(uint32_t owner);
 /* 1 when the note with this sequence number is still held (not replaced, forgotten or dropped);
  * its bytes are not re-hashed. */

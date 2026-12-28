@@ -46,13 +46,14 @@ publishes a **new documentation page** the same way when the trusted documentati
 class rule (``provenance_ledger.rule_refusal_for_doc_file``) covers it: a Markdown
 page in ``docs/`` or an allow-listed area of it with no notice, origin or quotation
 wording, quoted block, inlined data or active HTML (a removed page still needs a
-maintainer). A new file neither rule covers is still ``NEW_PUBLIC_PATH``.
+maintainer). The same applies to qualifying issue forms, title manifests and
+Ace packages. A new file no rule covers is still ``NEW_PUBLIC_PATH``.
 
 It **refuses** (named code, non-zero exit, nothing written) every case it cannot
 describe safely:
 
 * ``NEW_PUBLIC_PATH`` -- a changed path has no committed public entry, so there
-  is no claim to carry forward, and neither class rule covers it (the refusal
+  is no claim to carry forward, and no class rule covers it (the refusal
   names the reason of the rule whose shape the path has);
 * ``REMOVED_PUBLIC_PATH`` -- a changed path left the tree, so the refresh would
   have to decide that a published path stops being published, and it is not a
@@ -224,8 +225,7 @@ def _rule_profile(
     """The staged profile with the files the class rules cover added, and rule tests dropped.
 
     Returns ``(profile bytes, rule-added paths, rule-removed paths)``. A new tracked file the
-    staged profile does not classify is added when the test-file or the documentation class rule
-    admits it; a path the profile
+    staged profile does not classify is added when a class rule admits it. A path the profile
     includes whose file is gone is dropped when the base ledger lists it under the rule (it has
     no path-specific record; a recorded test's removal withdraws its record, which only a
     maintainer can do). Whatever the result, the
@@ -265,8 +265,7 @@ def _rule_profile(
     if split.residual_policy_bytes is not None or not (split.added or split.removed):
         raise RefreshRefused(
             "POLICY_CHANGED", POLICY,
-            "the publication profile changes beyond the files the test-file and documentation class rules "
-            "cover; that "
+            "the publication profile changes beyond the files the class rules cover. That "
             "needs the externally blessed policy and policy-delta authority, which only a maintainer has; "
             "revert the profile or explain the change in the pull request",
         )
@@ -319,7 +318,7 @@ def _generate(repo: Path, base: str | None) -> tuple[bytes, bytes, bytes, list[t
             continue
         if path not in base_blobs:
             reason = ledger_tool.rule_refusal_for_new_file(path, candidate_blobs)
-            rule = "documentation" if path.startswith("docs/") else "test-file"
+            rule = ledger_tool.new_file_rule(path)
             raise RefreshRefused(
                 "NEW_PUBLIC_PATH", path,
                 f"this file has no committed public entry, so it cannot be refreshed, and the {rule} "
@@ -363,7 +362,7 @@ def _generate(repo: Path, base: str | None) -> tuple[bytes, bytes, bytes, list[t
         for path in rule_added:
             classification, evidence = ledger_tool._class_for(path, None, candidate_blobs)
             entries.append({"path": path, "classification": classification, "evidence": evidence})
-            rule = "documentation" if ledger_tool.is_rule_doc_path(path) else "test-file"
+            rule = ledger_tool.new_file_rule(path)
             kept.append((path, f"{classification}, new under the {rule} class rule"))
         kept.extend((path, "dropped under the test-file class rule") for path in rule_removed)
         new_ledger["entries"] = sorted(entries, key=lambda entry: entry["path"])

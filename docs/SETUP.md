@@ -11,7 +11,7 @@ Windows 11 x64 remains the supported desktop baseline. A Linux x64 archive is Ex
 ## Prerequisites
 
 **Using the release ZIP?** It carries the build tools, so you need only item 1 of this list, and item 7 once you
-want to play a game of your own. The two showcase demos in the library's **Test this PC** row need no game. Go to
+want to play a game of your own. The two showcase demos in the library's **Test this device** row need no game. Go to
 [Install, update and uninstall](#install-update-and-uninstall-windows).
 
 Everything a new Windows machine needs to build from source, in one list (item 7 is needed only to play a game
@@ -251,7 +251,7 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   the cache in `~/.cache/nakagawa-recomp` and the logs in `~/.local/state/nakagawa-recomp/logs` (or under
   `$XDG_CACHE_HOME` and `$XDG_STATE_HOME`); an XDG variable that is not an absolute path is ignored, as
   the XDG specification says. Without `HOME` (or an absolute `$XDG_DATA_HOME`) there is no data folder,
-  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. Desktop games launched from packages
+  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. Games launched from packages
   normally use one shared Memory Stick in the active profile's `saves` folder:
   [Your saves: the shared Memory Stick](#your-saves-the-shared-memory-stick).
   v0.0.4 and older keep each game's saves in its own `saves/<DISC_ID>` folder.
@@ -322,7 +322,7 @@ Two known limits:
 
 ### Your saves: the shared Memory Stick
 
-Desktop games launched from built packages normally use the same Memory Stick: the `Memory Stick` folder in
+Games launched from built packages normally use the same Memory Stick: the `Memory Stick` folder in
 Nakagawa's `saves` folder ([#2744](https://github.com/Jstar269/nakagawa-recomp/issues/2744)). On Windows that is
 `%LOCALAPPDATA%\Nakagawa\saves\Memory Stick`, beside the `data` folder and not inside it; in
 [portable mode](#portable-mode-portabletxt) or with `--user-data-root` it is `saves\Memory Stick` inside that data
@@ -331,7 +331,7 @@ folder. The `saves` folder holds:
 | In `saves/` | What it is |
 | --- | --- |
 | `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds saves for games using this stick |
-| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick. When an older player saves into one after the copy, or makes a new one for a game it had not played before, Nakagawa says so when it starts and marks the game in the library, with the date of that save, and the game's **Saves** page offers **Bring in** ([#4585](https://github.com/Jstar269/nakagawa-recomp/issues/4585)) |
+| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4, on Android also in v0.1.0. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick. When an older player saves into one after the copy, or makes a new one for a game it had not played before, Nakagawa says so when it starts and marks the game in the library, with the date of that save, and the game's **Saves** page offers **Bring in** ([#4585](https://github.com/Jstar269/nakagawa-recomp/issues/4585)) |
 | `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, a file whose name is a folder in another old folder, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active, or that you set aside |
 | `.<DISC_ID>-remove-<date>`, which your file manager may hide | a game's saves while a removal deletes them. If Nakagawa or the PC stops then, the next start puts them all back, or, once their deletion has begun, deletes the rest and says so in the library. It deletes only when the backup made before the removal is still there and reads whole, or you chose to go without one. If it isn't, or something else is unclear, it deletes nothing and names the folder. The folder also stays when a save in it couldn't be deleted. You can delete it yourself (from an unpacked disc copy they are in `data/games/.<DISC_ID>-memstick-remove-<date>` instead) |
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
@@ -351,7 +351,7 @@ that Nakagawa can't recover. The game then can't load or save it. Nakagawa keeps
 and again in the library after you quit. The game's **Saves** page then offers **Set this save
 aside** for that save until you close Nakagawa or play the game again without the problem. It moves the save's whole
 folder, unchanged, to `Kept copies/<DISC_ID>-aside-<date>/PSP/SAVEDATA/`, so the game can make a new save. For a game
-that still uses its own folder, as on Android, `<DISC_ID>-aside-<date>` is beside that folder. Nothing is deleted.
+that still uses its own folder, `<DISC_ID>-aside-<date>` is beside that folder. Nothing is deleted.
 A save that another game uses too can't be set aside. An encrypted save, or one whose `PARAM.SFO` can't be read, is
 also left unchanged, but only a message in the game says so: the library and the **Saves** page don't show it.
 
@@ -374,7 +374,7 @@ folder the file belongs in.
 
 **The first start copies your saves.** The first time a built game starts, Nakagawa copies the saves
 from the old per-game folders onto the shared stick before the game starts. The start screen shows
-"Moving your saves to the shared Memory Stick" and how many saves are copied. **Cancel** stops
+"Copying your saves" and the count while copies remain. **Cancel** stops
 after the save being copied and goes back to the library; the next start carries on from there,
 and so does the next start after a crash. The old folders are only read, and they stay your saves
 until the copy finishes, so when one changed in between (an older player saved into it, say), the
@@ -387,6 +387,25 @@ move finishes, the game starts, and from then on each game's Saves page works on
 shared stick. When two old folders held different versions of one save, the library says once which
 copy is on the stick and where the other is kept, and the game's Saves page lists its kept copies.
 Two old folders with the same version share one kept copy, which each game's Saves page lists.
+
+**Settings > Saves.** If the move stopped because Nakagawa could not check its record or a copy,
+back up the whole `saves` folder first. Choose **Restart the copy** if offered and confirm. This sets
+the unfinished stick, kept copies and move record aside together under `.nakagawa-migration`.
+The next start copies from the old folders. An existing `Memory Stick` stays in place. If the
+restart fails, leave everything intact and use **Copy details** on the launch error.
+
+After the move, this page shows counts from the first copy and how many old folders remain.
+Use **Next** to browse different versions by path and source folder. **Use the other copy**
+checks the selected version against the move record. Confirming changes the whole save for all
+games. The previous version stays in `Kept copies/Move-add-<date>`. A file that conflicts with
+a folder cannot replace it.
+
+After checking your saves in the game, you can confirm **Remove the old per-game save folders**.
+Keep a backup for older players. Nakagawa checks the moved folders and their copies on the stick
+or in `Kept copies` against the first move. If a game has saved again since the move, the first
+version of that save goes to `Kept copies` first. A change in an old folder blocks removal.
+Skipped folders stay.
+If cleanup stops partway, keep any `set-aside-` folders under `.nakagawa-migration`.
 
 **Start without these saves.** If the first copy stops because old folders cannot be read or have changed,
 the game does not start. If Nakagawa knows which folders to skip, it lists them or shows a count.
@@ -454,12 +473,10 @@ before switching versions again.
 default, without the shared-stick copy or lock. If the checks refuse the folder, Nakagawa does not fall back to
 the default. On POSIX, these checks do not identify the volume as local, removable or network-backed.
 
-**Android keeps each game's own folder for now.** On Android the game runs in an app process of
-its own. The shared stick's lock stays in the launcher's process, which Android may end while
-the game is still playing. So that a Saves action or a second launcher never writes the stick
-under a running game, an Android launch keeps the game's own folder, `saves/<DISC_ID>`, as
-before. The log names this once with `SHARED_STICK_DEFERRED`. The shared stick comes to Android
-when the lock can be handed to the game's process.
+**On Android**, versions up to v0.1.0 keep each game's own folder. Later ones share the stick: the game runs in an
+app process of its own, which holds the stick's lock too, so the stick stays in use while the game runs, even if
+Android ends the launcher first. A game that can't get the lock doesn't start, and the system log names
+`STICK_HANDOFF_FAILED`.
 
 ## Install, update and uninstall (Windows)
 
@@ -471,9 +488,21 @@ program, holds nothing you create, so installing and removing it never touches y
 somewhere safe before you delete or replace a portable copy.
 
 **Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a folder you can't
-write to works too: games are built in your data folder) and start `bin\nakagawa_player.exe`. On the first start the player asks for a nickname (**Skip** keeps
-**Player**) and whether to tell you when a newer version is out ([Network use](#network-use)), then opens the
-library; [`FIRST_GAME.md`](FIRST_GAME.md) goes on from there with a demo and your first game. For a Start-menu or Desktop entry, right-click the executable and
+write to works too: games are built in your data folder) and start `bin\nakagawa_player.exe`. Choose **Add a game** on Welcome or
+**Start setup wizard** in the empty library and pick your disc image.
+**Build game** queues the build. **Skip** adds the game so you can build later
+from the library. On a device that cannot build games, import a package built on your computer.
+While the game builds, choose how games look, set up a connected controller, choose a nickname and game
+language, and decide whether to hear about newer versions ([Network use](#network-use)). You can play
+when ready or go to the library and let the build finish. See [`FIRST_GAME.md`](FIRST_GAME.md) for a demo.
+
+**Game language** in Settings beside Nickname sets the language many PSP games start in. In
+`settings.json`, `"game_language": "auto"` uses the device language if the PSP supports it and English
+otherwise. A number from 0 to 11 selects a PSP language. The player passes the number in
+`SR_GAME_LANGUAGE`. A saved system registry language takes precedence. Without the variable the
+registry still defaults to English.
+
+For a Start-menu or Desktop entry, right-click the executable and
 choose **Pin to Start**, or send a shortcut to the Desktop. From a source checkout,
 `python tools/stage_install.py --dest "<folder>" --start-menu-shortcut --desktop-shortcut` stages the same layout and writes
 both shortcuts with the player's taskbar identity, so the player and the games it starts share one taskbar
@@ -786,7 +815,7 @@ no network.
    and pick a Proton version). The first run used Wine 9.0 only; no minimum version is claimed.
 3. Optional, the one step that needs a disc: pick a folder of your own discs in the library and confirm the
    scan lists them. Without a disc, record this step as `NOT_RUN`.
-4. Run a showcase demo from **TEST THIS PC** (they ship in `bin\demos\` and need no disc) and confirm it
+4. Run a showcase demo from **TEST THIS DEVICE** (they ship in `bin\demos\` and need no disc) and confirm it
    draws and runs. The repository's `display-smoke` target needs the MSYS2 toolchain from a source checkout
    and is not part of the ZIP.
 
@@ -949,7 +978,7 @@ The archive's glibc minimum comes from its bundled programs, not from the build 
 `objdump -p` and takes the newest `GLIBC_` version any of them needs. The launcher refuses an older glibc with
 `LINUX_PORTABLE_GLIBC_TOO_OLD` and names that version. It can be older than the build system's glibc:
 one built on Ubuntu 24.04 (glibc 2.39) needs glibc 2.38 and is refused on Ubuntu 22.04 (glibc 2.35).
-Build on an older distribution to reach older systems. Building a game for this PC still uses the
+Build on an older distribution to reach older systems. Building a game for this device still uses the
 system's build tools, or [a container's](#build-games-on-a-read-only-system) where the system is read-only. No Steam Deck and no
 game disc has been tried with the archive. `tools/test_linux_portable.py` checks the archive and the
 launcher; its module docstring names the switch that also runs `make linux-portable` and checks every
@@ -1272,7 +1301,7 @@ An NPUMDIMG image whose block table marks a block as made by a packaging tool, n
 
 **Experimental.** You can try importing the 18 system fonts from an updater you own
 ([#4314](https://github.com/Jstar269/nakagawa-recomp/issues/4314)). Installing or running the rest of the
-firmware is not available yet ([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)).
+firmware in the player is not available yet ([#4143](https://github.com/Jstar269/nakagawa-recomp/issues/4143)).
 
 Select a disc you added to your library. Open **Settings > PSP fonts**, check the selected disc and press
 **Get fonts from a game disc**. Adding or starting a game never starts this import. The disc must have
@@ -1538,7 +1567,7 @@ Exit codes of a start from the command line (`--help` prints the same list; a co
 - `0`: Done. A game that was started returns its own exit code instead, whatever it is.
 - `1`: The launcher window could not be created, a UI test failed, a --screenshot could not be saved, the manifest overlay could not be loaded, or a --stage-only, --prepare or --headless-launch run could not read, convert or inspect the disc image.
 - `2`: The command line, the data folder, the --launch-title name or the library entry was refused, staging needs a supported --iso, or the --prepare disc is not the one --expect-disc names.
-- `3`: The game has no runtime prepared for this PC (build it in Nakagawa Recomp), or staging (--stage-only, --prepare, or --launch-now with --headless-launch) cannot set it up (not in the catalog, no profile, out of memory), or --prepare has no build tools it may use without asking.
+- `3`: The game has no runtime prepared for this device (build it in Nakagawa Recomp), or staging (--stage-only, --prepare, or --launch-now with --headless-launch) cannot set it up (not in the catalog, no profile, out of memory), or --prepare has no build tools it may use without asking.
 - `4`: The game or the launcher could not start (a missing SDL3_ttf.dll included), an experimental profile could not be made, staging (--stage-only, --prepare, or --launch-now with --headless-launch) failed, or a --prepare build failed.
 - `5`: The game's window request was lost.
 - `6`: The game ended abnormally (a crash), or in staging (--stage-only, --prepare, or --launch-now with --headless-launch) the game's folder path is too long for the library record.
@@ -1702,7 +1731,7 @@ To verify that system fonts are in place:
    - **CHOOSE FONT FILES** opens a file picker; the import reads every `.pgf` file in the folder of the files you pick.
    - **REMOVE IMPORTED FONTS** asks first, then removes the imports. It is off while there is nothing to remove.
 
-   Each button reports its outcome on that page. The setup wizard has no fonts step: its steps are Welcome, Developer, Game and Verify, so import your fonts on this Settings page after it. The page works with a keyboard, a mouse or a controller.
+   Each button reports its outcome on that page. Import fonts here after setup. The page works with a keyboard, a mouse or a controller.
 4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. On Android the first button is **CHOOSE FONT FILES**, which opens **Settings > PSP fonts** and its file picker. The game starts either way.
 
 ## 3. Build
@@ -2102,9 +2131,14 @@ your own cheat file and one for the database, and your cheat file is never rewri
   start it with cheats on and choices saved, and says to rebuild the package.
 - `--cheats-file=<path>` reads the file you name as it is written; choices do not apply to it.
 
-The panel checks each cheat for a PSP's memory layout. Two refusals are known only to a running
-game and appear in its window's marker and its log, not in the panel: a write into code the
-recompiler translated, and an address in a game whose image is not where a PSP has it.
+**While playing.** Start with Cheats on and a file for this game. Pause and choose **Cheats**.
+Use **Next** and **Previous** to check each entry. The page shows the line and reason for a
+refusal or a write held on the last frame, including writes into translated code. The library
+cannot check those addresses before launch. A file refused as a whole has no list. Check the log.
+
+**Turn on** and **Turn off** change the next frame and last until you close the game. Turning a
+cheat off stops further writes. It cannot undo earlier changes to the game or its saves. Use the
+library to save choices for later starts. The menu has no Cheats page during online play.
 
 **Turning them on.** Either of:
 
@@ -2232,9 +2266,8 @@ The other cheats in the file still run.
 | Code lines past the 262,144 the reader keeps for one disc; cheats past the first 4,096 for one disc are not read and are counted | a file cannot make the game start with gigabytes of cheat records (the bound is about 20 MiB at the peak of reading a file and about 17 MiB after it, beside the file's own text; a file over 64 MiB is refused whole) |
 | A write that lands in the game's code (a "code write") | a recompiled game runs the code translated when its package was built and does not read its code from memory again, so the write could not change what the game does |
 
-The last row is the difference from an emulator that matters most: cheats that patch instructions
-(many "60 FPS" and "widescreen" codes) cannot work here, and are refused instead of doing nothing
-quietly. Cheats that write values (health, money, items, timers the game stores as data) work.
+Instruction changes need a separate build. See [Private code patches](TITLE_CODEGEN_PLAN.md#private-code-patches).
+The pause menu changes data writes only.
 
 **Runs that refuse every cheat**, each with a `CHEATS:` line saying so:
 
@@ -2404,7 +2437,8 @@ component and received/total bytes. **Cancel** stops this request and returns to
 installer stops. The installer cleans up an unfinished download or extraction, but verified archives and tools
 already installed can remain. A later build asks again if it needs tools and can reuse verified downloads.
 A successful install resumes the requested build. **Rebuild all** continues in the background instead of
-opening the standalone build screen. If a queued build would open a start-error card while the setup wizard is
+opening the standalone build screen. Setup shows the tools question and start errors for its own game.
+If another queued build would open a start-error card while setup is
 open, the queue pauses, setup stays on screen, and the error appears when you return to the library. Named error
 cards explain offline, redirect, size, hash, and disk errors and offer a retry.
 
@@ -2519,7 +2553,7 @@ artwork and hold no user data; a token replaced outside the player leaves them u
 password is not saved. The token is kept in Windows Credential Manager. Other platforms without that
 credential store refuse sign-in. Nakagawa identifies a game by hashing the raw `PSP_GAME/PARAM.SFO` and
 `PSP_GAME/SYSDIR/EBOOT.BIN` bytes from your readable disc image, in that order; it does not decrypt them for
-this check. Game files, saves and guest memory stay on this PC. Offline unlocks wait in an owner-only file
+this check. Game files, saves and guest memory stay on this device. Offline unlocks wait in an owner-only file
 under the player data folder until they can be submitted. The file names its account by a tag (a hash of
 the account name, not the name), and only that account's session sends its unlocks: **Sign out** discards
 the unlocks still waiting, after asking you first, and unlocks another account left are discarded and reported, never sent for
@@ -2719,7 +2753,7 @@ appears when the build carries a valid Discord application ID and the host suppo
 Windows. Linux and macOS builds show the switch only if the stored setting is On, so it can be turned off
 ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#discord-status)).
 
-Enhanced and Ace (Settings > Enhanced) make no network connection: its features run on this PC, and its per-game report
+Enhanced and Ace (Settings > Enhanced) make no network connection: its features run on this device, and its per-game report
 stays in the user data folder.
 
 Links the player shows, such as a release page, **Read more** in News, **Report this game**, **See existing reports** and a

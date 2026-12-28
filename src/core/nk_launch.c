@@ -573,12 +573,9 @@ static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *c
     const char *what = named ? "SR_MEMSTICK names" : "The save folder Nakagawa chose for this game is";
     const char *fix = named
         ? "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
-          "this computer's own disk, such as a new folder in your Documents."
-        : nk_platform_host_kind() == NK_HOST_ANDROID
-        ? "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
-          "own on this device's own disk and start the game again."
+          "this device's own disk, such as a new folder in your Documents."
         : "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
-          "own on this computer's own disk and start the game again.";
+          "own on this device's own disk and start the game again.";
     const char *where = "";
     switch (verdict) {
         case NK_MEMSTICK_ROOT_REFUSED_VOLUME_ROOT:
@@ -591,10 +588,10 @@ static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *c
             break;
         case NK_MEMSTICK_ROOT_REFUSED_REMOTE:
             where = "a folder on a network drive or share. Nakagawa keeps its emulated Memory "
-                    "Stick on this computer";
+                    "Stick on this device";
             break;
         case NK_MEMSTICK_ROOT_REFUSED_OTHER_VOLUME:
-            where = "a folder on a drive that is not this computer's own disk (a CD or DVD "
+            where = "a folder on a drive that is not this device's own disk (a CD or DVD "
                     "drive, or a drive whose type Windows could not tell)";
             break;
         default:
@@ -1764,6 +1761,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.master_volume = 100;
     snprintf(session->config.ace_spec, sizeof(session->config.ace_spec), "off");
     session->config.ace_report_path[0] = '\0';
+    session->config.game_language = 1;
     snprintf(session->config.nickname, sizeof(session->config.nickname), "%s", NK_NICKNAME_DEFAULT);
     session->config.online_play_port_offset = NK_RELAY_PORT_OFFSET;
     session->config.adhoc_cross_play = true;
@@ -2119,6 +2117,12 @@ NkResult nk_launch_prepare_session_with_declarations(
     /* 6. Resolve ISO path */
     if (nk_platform_file_exists(game->iso_path)) {
         snprintf(session->iso_path, sizeof(session->iso_path), "%s", game->iso_path);
+    } else if (nk_disc_document(game->iso_path)) {
+        const char *problem = nk_android_disc_error(game->iso_path);
+        snprintf(session->last_error, sizeof(session->last_error), "%s",
+                 problem ? problem : "The original disc image is missing. Put it back or add the disc again.");
+        nk_title_catalog_snapshot_release(&title_snapshot);
+        return NK_ERROR_FILE_NOT_FOUND;
     } else {
         /* Check fallback under prepared_root/disc/game.iso. The checked join
            refuses an empty prepared root (which would name the filesystem
@@ -2742,9 +2746,9 @@ static void launch_stick_give_back(NkLaunchSession *session) {
     nk_platform_file_lock_drop(&session->shared_stick_lock);
 }
 
-/* No enhanced build, and the Ace line off (docs/ENHANCEMENT_CONTRACT.md section 10.2). */
+/* The same executable can run all three modes. */
 static bool launch_is_authentic(const NkLaunchSession *session) {
-    return !session->enhancement_package_id[0] &&
+    return !session->config.timing_enabled &&
            (!session->config.ace_spec[0] || strcmp(session->config.ace_spec, "off") == 0);
 }
 
@@ -2837,14 +2841,14 @@ struct NkOutputRelay {
 
     unsigned char read_buffer[LAUNCH_RELAY_CHUNK_BYTES];
     unsigned char copy_buffer[LAUNCH_RELAY_CHUNK_BYTES];
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
     NkMutex *test_feed;
     char test_path[NK_MAX_PATH];
     NkOutputRelay *test_next;
 #endif
 };
 
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
 static NkOutputRelay *s_test_live_relays;
 #endif
 
@@ -2867,6 +2871,25 @@ static const LaunchEventLine *launch_ring_at(const LaunchEventRing *ring, unsign
     return &ring->lines[(ring->first + index) % NK_LAUNCH_RUN_LOG_GAP_EVENTS];
 }
 
+#if defined(NK_RELAY_TEST_SEAMS)
+NkLaunchTestFileFault *nk_launch_test_file_fault;
+
+static bool launch_test_fail(unsigned operation) {
+    NkLaunchTestFileFault *fault = nk_launch_test_file_fault;
+    if (!fault) return false;
+    if (operation == NK_RUN_OPEN) fault->opens++;
+    if (fault->calls >= fault->nth) fault->after_failure++;
+    if (operation != (unsigned)fault->operation || ++fault->calls != fault->nth) return false;
+    errno = fault->error;
+    return true;
+}
+
+#define nk_platform_run_file_open(path) \
+    (launch_test_fail(NK_RUN_OPEN) ? NULL : nk_platform_run_file_open(path))
+#else
+#define launch_test_fail(operation) false
+#endif
+
 static void launch_relay_write_failed(NkOutputRelay *relay) {
     if (relay->write_error == 0) relay->write_error = errno != 0 ? errno : EIO;
 }
@@ -2876,8 +2899,8 @@ static bool launch_relay_write_at(NkOutputRelay *relay, uint64_t at, const void 
     if (relay->write_error != 0) return false;
     if (length == 0u) return true;
     errno = 0;
-    if (nk_fseek64(relay->file, (int64_t)at, SEEK_SET) != 0 ||
-        fwrite(data, 1u, length, relay->file) != length) {
+    if (launch_test_fail(NK_RUN_SEEK) || nk_fseek64(relay->file, (int64_t)at, SEEK_SET) != 0 ||
+        launch_test_fail(NK_RUN_WRITE) || fwrite(data, 1u, length, relay->file) != length) {
         launch_relay_write_failed(relay);
         return false;
     }
@@ -2886,7 +2909,7 @@ static bool launch_relay_write_at(NkOutputRelay *relay, uint64_t at, const void 
 
 static bool launch_relay_read_at(NkOutputRelay *relay, uint64_t at, void *data, size_t length) {
     errno = 0;
-    if (nk_fseek64(relay->file, (int64_t)at, SEEK_SET) != 0 ||
+    if (launch_test_fail(NK_RUN_SEEK) || nk_fseek64(relay->file, (int64_t)at, SEEK_SET) != 0 ||
         fread(data, 1u, length, relay->file) != length) {
         launch_relay_write_failed(relay);
         return false;
@@ -3035,7 +3058,7 @@ static bool launch_relay_cut(NkOutputRelay *relay) {
         at += piece;
     }
     errno = 0;
-    if (!nk_platform_file_truncate(relay->file, at)) {
+    if (launch_test_fail(NK_RUN_TRUNCATE) || !nk_platform_file_truncate(relay->file, at)) {
         launch_relay_write_failed(relay);
         return false;
     }
@@ -3111,7 +3134,7 @@ static void launch_relay_line_done(NkOutputRelay *relay) {
 }
 
 static void launch_relay_feed(NkOutputRelay *relay, const unsigned char *data, size_t length) {
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
     /* The child can have exited while the pipe still holds its last lines. Serialize
        those with test input, independently of the lock the reader needs to drain. */
     nk_platform_mutex_lock(relay->test_feed);
@@ -3129,7 +3152,7 @@ static void launch_relay_feed(NkOutputRelay *relay, const unsigned char *data, s
         }
     }
     launch_relay_write(relay, data, length);
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
     nk_platform_mutex_unlock(relay->test_feed);
 #endif
 }
@@ -3210,7 +3233,7 @@ static NkOutputRelay *launch_relay_create(const char *path, char *error, size_t 
     relay->write_error = 0;
     relay->stream = (uint64_t)existing;
     relay->file_size = (uint64_t)existing;
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
     relay->test_feed = nk_platform_mutex_create();
     if (!relay->test_feed) {
         snprintf(error, error_size, "No memory for the game's output relay.");
@@ -3226,7 +3249,14 @@ static NkOutputRelay *launch_relay_create(const char *path, char *error, size_t 
     return relay;
 }
 
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
+#undef nk_platform_run_file_open
+
+void nk_launch_test_join_output(NkLaunchSession *session) {
+    nk_platform_thread_join(session->output_relay->thread);
+    session->output_relay->thread = NULL;
+}
+
 bool nk_launch_test_feed_output(const char *run_file_path, const char *bytes, size_t length) {
     for (NkOutputRelay *relay = s_test_live_relays; relay; relay = relay->test_next) {
         if (run_file_path && strcmp(relay->test_path, run_file_path) == 0) {
@@ -3240,7 +3270,7 @@ bool nk_launch_test_feed_output(const char *run_file_path, const char *bytes, si
 
 static void launch_relay_free(NkOutputRelay *relay) {
     if (!relay) return;
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_RELAY_TEST_SEAMS)
     nk_platform_mutex_destroy(relay->test_feed);
     for (NkOutputRelay **link = &s_test_live_relays; *link; link = &(*link)->test_next) {
         if (*link == relay) {
@@ -3531,10 +3561,12 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_disc_id[NK_MAX_DISC_ID_LEN + 16];
     char env_ace[sizeof(session->config.ace_spec) + 8];
     char env_ace_report[NK_MAX_PATH + 16];
+    char env_captions[NK_MAX_PATH + 40];
     char env_ff_speed[32];
     char env_texpack[NK_MAX_PATH + 24];
     char env_ui_root[NK_MAX_PATH + 16];
     char env_launcher_display[96];
+    char env_language[40];
     char env_nickname[sizeof(session->config.nickname) + 16];
     char env_adhoc_enabled[32];
     char env_adhoc_server[sizeof(session->config.online_play_server) + 24];
@@ -3691,8 +3723,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
        authentic session (no enhanced build, Ace Mode off) always runs them off
        (docs/ENHANCEMENT_CONTRACT.md section 10.1); an enhanced or Ace Mode session follows the settings. */
     {
-        const char *ace_line = session->config.ace_spec[0] ? session->config.ace_spec : "off";
-        bool authentic = !session->enhancement_package_id[0] && strcmp(ace_line, "off") == 0;
+        bool authentic = launch_is_authentic(session);
         envp[env_count++] = !authentic && session->config.present_upscale == NK_PRESENT_UPSCALE_FSR1
                                 ? "SR_PRESENT_UPSCALE=fsr1" : "SR_PRESENT_UPSCALE=off";
         const int movie = authentic ? NK_MOVIE_UPSCALE_OFF : session->config.movie_upscale;
@@ -3742,7 +3773,8 @@ static NkResult launch_start_child(NkLaunchSession *session) {
        read it (docs/ENHANCEMENT_CONTRACT.md section 9.1); the authentic package and
        a build of a code-hook package alone, whose site runs on its own SR_ACE key
        (section 11.3.6), always run with it off. */
-    envp[env_count++] = session->enhancement_package_id[0] && !session->enhancement_hook_only
+    envp[env_count++] = session->config.timing_enabled && session->enhancement_package_id[0] &&
+                        !session->enhancement_hook_only
         ? "SR_EXPERIMENTAL_60HZ=1" : "SR_EXPERIMENTAL_60HZ=0";
     /* Likewise developer mode (#314): the game's developer HUD and pause pages follow the
        launcher's setting, never an inherited value. */
@@ -3846,6 +3878,14 @@ static NkResult launch_start_child(NkLaunchSession *session) {
             snprintf(env_ace, sizeof(env_ace), "SR_ACE=%s", ace);
         }
         envp[env_count++] = env_ace;
+        /* One file can name every movie. Never inherit a different file from the parent. */
+        if (ace_on && strstr(ace, ";captions=on") && session->user_data_root[0]) {
+            snprintf(env_captions, sizeof(env_captions), "SR_MOVIE_CAPTIONS=%s%ccaptions.txt",
+                     session->user_data_root, nk_platform_path_separator());
+            envp[env_count++] = env_captions;
+        } else {
+            envp[env_count++] = "SR_MOVIE_CAPTIONS=";
+        }
         envp[env_count++] = load_auto ? "SR_ACE_LOAD_AUTO=1" : "SR_ACE_LOAD_AUTO=0";
         const int ff_speed = session->config.fast_forward_speed;
         snprintf(env_ff_speed, sizeof(env_ff_speed), "SR_FAST_FORWARD_SPEED=%d",
@@ -3928,6 +3968,8 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     /* The console nickname (#2197), always exported so an inherited value cannot name it. */
     snprintf(env_nickname, sizeof(env_nickname), "SR_NICKNAME=%s", session->config.nickname);
     envp[env_count++] = env_nickname;
+    snprintf(env_language, sizeof(env_language), "SR_GAME_LANGUAGE=%d", session->config.game_language);
+    envp[env_count++] = env_language;
     snprintf(env_guest_memory_channel, sizeof env_guest_memory_channel,
              "SR_GUEST_MEMORY_CHANNEL=%s", session->config.guest_memory_channel);
     envp[env_count++] = env_guest_memory_channel;
@@ -4733,7 +4775,7 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->message, sizeof(out->message),
                      "Windows refused to start %s (access denied). This is often a Microsoft "
                      "Defender attack surface reduction rule, which blocks programs new to "
-                     "Windows; Nakagawa builds each game on this PC from your own disc, so each "
+                     "Windows; Nakagawa builds each game on this device from your own disc, so each "
                      "is new. Protection history in Windows Security names the rule. Check your "
                      "Nakagawa download against the SHA-256 on its release page and rebuild the "
                      "game's package. If it happens again, report it on Nakagawa's issue "
@@ -4747,7 +4789,7 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->message, sizeof(out->message),
                      "Windows Security says %s contains a threat, so Windows would not start it. "
                      "Protection history in Windows Security names the detection. Nakagawa "
-                     "builds each game on this PC from your own disc. Check your Nakagawa "
+                     "builds each game on this device from your own disc. Check your Nakagawa "
                      "download against the SHA-256 on its release page and rebuild the game's "
                      "package. If it is still flagged, report a possible false positive on "
                      "Nakagawa's issue tracker and to Microsoft. Don't turn Windows Security off.",
@@ -4758,8 +4800,8 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
             snprintf(out->code, sizeof(out->code), "WINDOWS_POLICY_BLOCKED");
             snprintf(out->title, sizeof(out->title), "Windows blocked the %s", program_title);
             snprintf(out->message, sizeof(out->message),
-                     "A Windows policy on this PC does not allow %s to start. Whoever manages "
-                     "this PC sets that policy (AppLocker, App Control or a software restriction "
+                     "A Windows policy on this device does not allow %s to start. Whoever manages "
+                     "this device sets that policy (AppLocker, App Control or a software restriction "
                      "policy), and only they can change it. Show them this message and its "
                      "details. Don't turn Windows Security off.",
                      program);

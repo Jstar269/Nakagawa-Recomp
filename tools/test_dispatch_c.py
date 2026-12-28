@@ -377,7 +377,7 @@ class HostEntriesReturnToTheHost(unittest.TestCase):
             ("sched.c", "coro_body"),                        # thread entries
             (HLE, "hle_dispatch_guest_scoped"),              # VTimer and GE callbacks
             ("mpeg.c", "call_guest3"),                       # the ringbuffer callback
-            ("driver.c", "main"),                            # the scheduler-less boot entry
+            ("driver.c", "sr_runtime_run"),                  # the scheduler-less boot entry
         },
         # A linked export (the importer's $ra) and a trace replay (the traced $ra).
         "sr_call_body": {

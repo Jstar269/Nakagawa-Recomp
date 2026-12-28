@@ -302,6 +302,13 @@ _Static_assert(sizeof(CpuState) == 1000u, "CpuState size drift");
  * lands inside the allocation. Keeping SR_RAM_BASE at 0x08000000 means the recompiled code's
  * MEM_* macros are unchanged (no rebuild of the big object). */
 extern uint8_t *g_mem;
+/* The driver binds this once before a VSH session. Games leave it unset. */
+typedef enum SrVshModel {
+    SR_VSH_NONE = 0,
+    SR_VSH_PSP_1000 = 1000,
+    SR_VSH_PSP_2000 = 2000
+} SrVshModel;
+extern SrVshModel sr_vsh_model;
 #define SR_RAM_BASE 0x08000000u
 #define SR_PHYS(a)  ((a) & 0x1FFFFFFFu)
 #define SR_VRAM_CPU_BASE 0x04000000u
@@ -1346,9 +1353,12 @@ static inline uint32_t sr_vfpu_pfx_outside(uint32_t prefix, int n) {
     return lanes;
 }
 
-/* vadd, vsub, vmul and vscl, and the last lane of the forms below: a lane with an operand from
- * outside the width is +0, not a result over 0 (prefix_ctrl.expected and prefix_sat.expected:
- * vadd.s/.p/.t; the others share the rule by extension). */
+/* A lane with an operand from outside the width is +0, not a result over 0 and whatever its negate bit says:
+ * vadd, vsub, vmul, vscl, vmov, vabs, vneg, vsat0, vsat1, vmin, vmax, vscmp, vsge, vslt and vcmov, the last column
+ * of vmscl and vmmov, and the last lane of the forms below. Recorded: vadd.s/.p/.t (prefix_ctrl.expected and
+ * prefix_sat.expected) and, at .t, vmov to vslt and vcmovt with conditions 1 and 6 (PSP-VFPU-PREFIX-003; vneg.t is
+ * its one negated lane). By extension: vsub, vmul, the other widths and conditions, vcmovf, and vscl and vmscl under
+ * a scalar that would make the product -0 or a NaN. docs/HARDWARE_ORACLE.md lists where PPSSPP differs. */
 static inline void sr_vfpu_zero_outside(float *d, int n, uint32_t sp, uint32_t tp) {
     const uint32_t lanes = sr_vfpu_pfx_outside(sp, n) | sr_vfpu_pfx_outside(tp, n);
     for (int i = 0; i < n && lanes != 0u; i++)
@@ -1402,19 +1412,30 @@ static inline void sr_vfpu_const_read(float *r, const CpuState *s, int n, uint32
     sr_vread(r, s, any, n, (prefix & 0xf0f00u) | SR_VFPU_PFX_CONST | idx);
 }
 
-/* The T operand of vscl: one register in every lane, each lane's swizzle read as x, constants
- * included, and the abs, constant and negate bits as given (prefix_consume.expected vscl.q,
- * prefixes.expected checkVScl). */
+/* The T operand of vscl and of vmscl's last column: one register in every lane, under the prefix's abs, constant and
+ * negate bits. The swizzle is the scalar's own row, not the prefix's, so a constant lane is entry `row` of the table:
+ * 0 (3 with abs) in row 0, then 1 (1/3), 2 (1/4) and 1/2 (1/6). Every record has its scalar in row 0
+ * (prefix_consume.expected vscl.q, prefixes.expected checkVScl, PSP-VFPU-PREFIX-002 and -003). Rows 1 to 3 are
+ * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0,
+ * Core/MIPS/MIPSIntVFPU.cpp Int_VScl and Int_Vmscl. sr_vfpu_scalar_row_note logs the first use once per run. */
+void sr_vfpu_scalar_row_note(void);
 static inline void sr_vfpu_scalar_read(float *r, const CpuState *s, uint8_t idx, int n, uint32_t prefix) {
     const uint8_t lanes[4] = {idx, idx, idx, idx};
-    sr_vread(r, s, lanes, n, (prefix & ~0xffu) ? prefix & ~0xffu : SR_VFPU_PFX_ID);
+    const uint32_t row = idx & 3u, constants = (prefix >> 12) & ((1u << n) - 1u);
+    prefix &= ~0xffu;
+    if (row != 0u && constants != 0u) {
+        for (int i = 0; i < n; i++)
+            if ((constants >> i) & 1u) prefix |= row << (2 * i);
+        sr_vfpu_scalar_row_note();
+    }
+    sr_vread(r, s, lanes, n, prefix ? prefix : SR_VFPU_PFX_ID);
 }
 
 /* vneg sets every lane's negate bit, so a lane the prefix already negates stays negated, and
- * vabs sets the abs bit under the prefix's own negate (prefix_consume.expected). A constant
- * lane's abs bit selects another constant; vabs leaves it as given. */
+ * vabs sets the abs bit under the prefix's own negate (prefix_consume.expected). In a constant lane that
+ * bit selects the other constant, so vabs of the constant 0 is 3 (PSP-VFPU-PREFIX-003, vabs.t). */
 static inline uint32_t sr_vfpu_neg_prefix(uint32_t sp) { return sp | 0xf0000u; }
-static inline uint32_t sr_vfpu_abs_prefix(uint32_t sp) { return sp | (0xf00u & ~((sp >> 4) & 0xf00u)); }
+static inline uint32_t sr_vfpu_abs_prefix(uint32_t sp) { return sp | 0xf00u; }
 
 /* vcrs.t is vmul.t with both swizzles fixed, S to y,z,x and T to z,x,y; the other fields keep
  * their lanes (prefix_consume.expected vcrs.t records the S swizzle being ignored and a negate on
@@ -1435,9 +1456,9 @@ static inline int sr_vfpu_unpack_unrecorded(uint32_t sp, int n) { return sr_vfpu
 
 /* The prefix a form reads where the PSP fixes some of its fields (PSP-VFPU-PREFIX-002). vhdp and
  * vhtfm: lane k is the constant 1 under the user's abs and negate. vqmul's last lane and z of vcrsp.t:
- * T's swizzle and negate bits are the form's. vdet.p: T's lanes 0 and 1 are (y, x), with lane 1's negate
+ * T's swizzle and negate bits are the form's. vdet: T's lanes 0 and 1 are (y, x), with lane 1's negate
  * bit always set; the rest is the user's (pspautotests 49ed32cd prefix_lanes.expected has constants in
- * lanes 2 and 3). */
+ * lanes 2 and 3 of vdet.p; PSP-VFPU-PREFIX-003 has .t and .q). */
 static inline uint32_t sr_vfpu_one_lane(uint32_t prefix, int k) {
     return (prefix & ~(3u << (2 * k))) | (1u << (2 * k)) | (0x1000u << k);
 }
@@ -1451,7 +1472,7 @@ static inline uint32_t sr_vfpu_vdet_t(uint32_t tp) { return (tp & 0xffff0u) | 0x
  * 1000.199951, 0x447a0ccc, where a rounded product and a rounded subtract give 0x447a0ccd),
  * nan_gen.expected's 0x7f800001 for inf * 0 and inf - inf, signed_zero.expected's +0 for every
  * zero sum and 0xc0000000 for 1 - 1, and undefined.expected's one .p, .t and .q word each.
- * This is the form with no prefix; vdet.p under one is sr_vfpu_dot4 with sr_vfpu_vdet_t. */
+ * This is the form with no prefix; under one it is sr_vfpu_dot4 with sr_vfpu_vdet_t. */
 static inline float sr_vfpu_det(const float *fs, const float *ft, int n) {
     float t[4];
     uint32_t tx;
@@ -2478,11 +2499,56 @@ static inline void sr_tail_record(CpuState *s, uint32_t target, RecompFn fn,
 }
 /* The bound of the release a generated body's checked $sp load from `before` to `after` makes
  * (_sp_load_check in tools/codegen.py), given the SP the body named so far, its entry SP or
- * an earlier release's bound: a load below where $sp was leaves every frame, and one at or
- * above the entry SP the frames whose restore is at or below `after` (#1935). */
+ * an earlier release's bound: a load below where $sp was, and below the entry SP, leaves every
+ * frame, and one at or above the entry SP the frames whose restore is at or below `after`
+ * (#1935). */
 static inline uint32_t sr_tail_release_bound(uint32_t named, uint32_t before, uint32_t after) {
-    if (after < before) return SR_TAIL_RELEASES_ALL;
+    if (after < before && after < named) return SR_TAIL_RELEASES_ALL;
     return after > named ? after : named;
+}
+/* The word that a sum or difference of the registers `a` and `b` set $sp from: the one nearer to
+ * `sp`, the result, since the other is the distance. */
+static inline uint32_t sr_sp_sum_from(uint32_t sp, uint32_t a, uint32_t b) {
+    const uint32_t to_a = sp - a < a - sp ? sp - a : a - sp;
+    const uint32_t to_b = sp - b < b - sp ? sp - b : b - sp;
+    return to_a <= to_b ? a : b;
+}
+/* Where a body stands after it set $sp away from its frame (#5961, #5992): the one rule of
+ * generated code (_sp_set_check in tools/codegen.py) and of the interpreter (note_sp_load).
+ *
+ * `*left` is where $sp was when the body left its frame, and 0 in it: the function then does
+ * nothing and returns 0. `entry` is its entry $sp. The write moved $sp from `before` to `after`,
+ * and `from` is the word it set $sp from, a loaded one or another register's, to which an
+ * `addiu $sp, reg, imm` or a sum (sr_sp_sum_from) adds a distance. `loaded` is 0 for a move of a
+ * register that holds no loaded word, an ordinary frame adjustment.
+ *
+ * When that move starts in, lands in or crosses the frame the body kept, from `*left` up to
+ * `entry`, the body is back in it and owes its restore as if it had never left. The frame was
+ * live all along, so no other stack, above it or below, holds those addresses. Anywhere else the
+ * body is still away, and where it stands decides which earlier restores are void: at or above
+ * `entry` those at or below $sp, and on a stack below the frame every one. A body that went up
+ * may have stayed on its own stack, as an alloca free in a piece does, and pushed a frame there
+ * since: the frame it keeps then reaches down to `before`. */
+static inline int sr_sp_set_away(uint32_t entry, uint32_t before, uint32_t from, uint32_t after,
+                                 int loaded, uint32_t *left, uint32_t *verdict, uint32_t *named) {
+    if (*left == 0u) return 0;
+    if (before < *left && *named != SR_TAIL_RELEASES_ALL) *left = before;
+    if ((from < after ? from : after) <= entry && (from < after ? after : from) >= *left) {
+        *left = 0u;
+        *verdict = SR_TAIL_OWES;
+        *named = entry;
+    } else if (loaded || (*verdict == SR_TAIL_RELEASES && after >= entry)) {
+        *verdict = SR_TAIL_RELEASES;
+        *named = after >= entry ? after : SR_TAIL_RELEASES_ALL;
+    }
+    return 1;
+}
+/* Whether a body that left its frame and releases the restores up to `named` may be on another
+ * stack, so that a copy of $sp it takes counts as a loaded word (#5961): on a stack below, where
+ * every restore is void, or at or above its entry $sp. One that went up and has pushed its way
+ * back below `entry` never left its own stack, since no stack above reaches down there. */
+static inline int sr_sp_may_be_away(uint32_t entry, uint32_t sp, uint32_t named) {
+    return named == SR_TAIL_RELEASES_ALL || sp >= entry;
 }
 /* A guest exit that returns with no record: `verdict` and `sp` are the body's _sp_kept and
  * _sp_named (#1935). */
@@ -2603,19 +2669,21 @@ extern uint32_t g_ge_stall_addr;
  * at that command; ge_take_signal_fault names it once. */
 extern uint32_t g_ge_signal_stack_limit;
 extern uint32_t g_ge_signal_handler;
+typedef struct {
+    uint32_t pending;   /* PAUSE or SYNC word waiting for FINISH */
+    uint32_t after_end;
+    int finish_seen, standing;
+} GeSignalState;
+extern GeSignalState g_ge_signal_state;
 int ge_take_signal_fault(char *detail, size_t size);
-/* A SIGNAL HANDLER_SUSPEND (0x01) or HANDLER_CONTINUE (0x02) the run met while its list had a
- * signal callback (g_ge_signal_handler != 0): the SIGNAL's 16-bit argument, the behaviour and
- * the address of the word after the END that follows it. The run does not call the guest: it
- * queues these, up to GE_SIGNAL_DISPATCH_MAX a run, and the caller makes the calls once the run
- * has returned (hle_ge.c ge_list_run). A HANDLER_SUSPEND, or the dispatch that fills the queue,
- * stops the run at the word after its END, as a stall does; the run resumes there. */
-enum { GE_SIGNAL_DISPATCH_MAX = 8 };
+/* The caller dispatches the SIGNAL after the run returns. For PAUSE, after_end
+ * follows the FINISH pair and the list pauses even without a handler. */
+enum { GE_SIGNAL_DISPATCH_MAX = 1, GE_SIGNAL_BEFORE_FINISH = 2 };
 typedef struct {
     uint32_t id, behaviour, after_end;
 } GeSignalDispatch;
 /* Move the dispatches the last run queued into out[] (at most `max`) and return how many;
- * *suspended is 1 when the run stopped after one of them rather than at a stall or its END. */
+ * *suspended is nonzero for an interrupt stop, GE_SIGNAL_BEFORE_FINISH at FINISH. */
 unsigned ge_take_signal_dispatches(GeSignalDispatch *out, unsigned max, int *suspended);
 /* Diagnostic counters the watchdog and statistics reports print (hle.c). The GE ones
  * are kept by ge.c, the MPEG ones by mpeg.c. */
@@ -2639,6 +2707,16 @@ uint32_t ge_get_cmd(uint32_t cmd);
  * as 24-bit float words. Returns the number of words, 12 or 16, or 0 for a type that names none. */
 enum { GE_MTX_WORLD = 8, GE_MTX_VIEW = 9, GE_MTX_PROJECTION = 10, GE_MTX_TEXGEN = 11 };
 uint32_t ge_get_matrix(uint32_t type, uint32_t words[16]);
+
+/* One run per process. The driver can exit and installs process exit handlers. */
+typedef struct SrRuntimeArgs {
+    int argc;
+    char **argv;
+    size_t stack_required;  /* deepest native guest chain in bytes, before unwind space */
+} SrRuntimeArgs;
+int sr_runtime_run(const SrRuntimeArgs *args);
+
+#define SR_DISPATCH_STACK_SAFETY_MARGIN ((size_t)128u << 10)
 
 /* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the explicit
  * offscreen sink; gui_present accepts a frame from sceDisplaySetFrameBuf and samples live input.
@@ -3425,6 +3503,11 @@ void     sched_scanout_invalidate(void);
 uint32_t sr_ctrl_live_buttons(void);
 /* The guest VBLANK count (hle.c) and the host audio backend's statistics dump. */
 uint32_t sr_audio_vbl(void);
+int      sr_audio_init(void);
+int      sr_audio_queued(int ch);
+int      sr_audio_host_pull_frames(void);
+/* Host refill window in 44100 Hz mixer frames. Zero restores the display-period default. */
+void     sr_audio_set_latency_frames(uint16_t frames);
 void     sr_audio_dump_stats(void);
 void     sr_audio_dump_finish(void);
 void     sr_audio_cleanup(void);                   /* close the host device even on an immediate exit */

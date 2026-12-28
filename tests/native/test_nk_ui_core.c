@@ -1243,8 +1243,20 @@ static int test_wave_caps(void) {
         CHECK(nk_ui_waves_palette(tint, &palette), "load base or monthly wave palette");
         CHECK(palette.cap > 0.0f && palette.cap <= NK_UI_WAVES_ALPHA_CAP_MAX + 1e-6f,
               "wave alpha cap remains at or under 0.24");
-        CHECK(fabsf(palette.cap - nk_ui_waves_compute_cap(&palette, surface)) < 1e-6f,
+        CHECK(fabsf(palette.cap - nk_ui_waves_compute_cap(&palette, surface, 0.0399f, 0.24f)) < 1e-6f,
               "wave cap is derived from its exact palette");
+        CHECK(palette.welcome_cap == nk_ui_waves_compute_cap(&palette, surface, 0.11f, 0.6f) &&
+              palette.welcome_cap > palette.cap && palette.welcome_cap <= 0.6f, "welcome cap");
+        const NkUiTheme *theme = nk_ui_theme_n1();
+        uint32_t colors[] = {theme->paper, theme->welcome_intro, theme->welcome_edge};
+        for (int i = 0; i < 3; i++) {
+            uint32_t c = colors[i];
+            float l = luminance((c >> 24) / 255.f, ((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f);
+            /* Even white behind the buttons' scrim is brighter than the strongest wave. */
+            float a = (theme->scrim & 255) / 255.f;
+            float back = i < 2 ? 0.11f : luminance(1-a+a*surface_r, 1-a+a*surface_g, 1-a+a*surface_b);
+            CHECK((l + 0.05f) / (back + 0.05f) >= (i < 2 ? 4.5f : 3.f), "welcome contrast");
+        }
         CHECK(nk_ui_waves_contrast_ok(&palette, surface, NK_UI_WAVES_LUMINANCE_MAX),
               "wave palette stays below the contrast luminance limit");
         CHECK(nk_ui_waves_render_rgba(&palette, 37.0, 160u, 96u,
@@ -3695,7 +3707,17 @@ static int test_wait_follows_motion(void) {
     CHECK(nk_ui_wait_s(ui, 40.0, 0.05) == 0.05, "nothing moving: the idle wait");
     nk_ui_begin(ui, 40.01);
     CHECK(nk_ui_waves_element(ui, 9u, (NkUiRect){0.0f, 0.0f, 64.0f, 64.0f}, 0u), "queue the waves");
-    CHECK(nk_ui_end(ui) != NULL, "draw a frame with the waves");
+    const NkUiDrawList *list = nk_ui_end(ui);
+    CHECK(list && list->ncmd == 1, "draw a frame with the waves");
+    NkUiWavePalette palette;
+    NkUiWavesCommand plain;
+    uint8_t a[64 * 64 * 4], b[sizeof(a)];
+    CHECK(nk_ui_waves_palette(0, &palette), "library palette");
+    nk_ui_waves_command(40, 64, 64, &palette, &plain);
+    CHECK(!memcmp(&plain, list->cmd[0].custom, sizeof(plain)), "unchanged level zero command");
+    CHECK(nk_ui_waves_render_rgba(&palette, 40, 64, 64, a, 256) &&
+          nk_ui_waves_render_command(list->cmd[0].custom, 64, 64, b, 256) &&
+          !memcmp(a, b, sizeof(a)), "unchanged level zero pixels");
     CHECK(fabs(nk_ui_wait_s(ui, 40.01, 0.05) - (1201.0 / 30.0 - 40.01)) < 1e-9,
           "the waves: until their next 30 Hz step");
     CHECK(nk_ui_wait_s(ui, 40.01, 0.01) == 0.01, "never past the idle wait");

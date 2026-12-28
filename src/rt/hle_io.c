@@ -10,6 +10,9 @@
 /* File I/O: sceIo (IoFileMgrForUser) over the game image, the memory stick and host data.
  * Extracted from hle.c on 2026-10-31 (#307). */
 
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* statx birth time when the host provides it */
+#endif
 #include "hle_internal.h"
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "../core/nk_shared_helpers.h"
@@ -408,7 +411,7 @@ uint32_t h_IoWrite(CpuState *s) {
     if (fd >= (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) || !s_fds[fd].used)
         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     Fd *f = &s_fds[fd];
-    if (f->async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+    if (io_async_busy(fd)) return SCE_ERROR_KERNEL_ASYNC_BUSY;
     if (hle_fd_is_std(fd)) {                          /* std streams: dump to stderr */
         uint8_t buf[1024]; uint32_t n = count < sizeof(buf) ? count : sizeof(buf) - 1;
         for (uint32_t k = 0; k < n; k++) buf[k] = (uint8_t)MEM_R8(src + k);
@@ -509,14 +512,14 @@ static uint32_t io_read_payload(CpuState *s) {
     if (fd < 3 && s_fds[fd].used && s_fds[fd].kind == FD_KIND_STD)
         return 0x80010009; /* baseline behavior preserved for standard streams */
     if (hle_fd_is_raw_umd(fd)) {
-        if (s_fds[fd].async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+        if (io_async_busy(fd)) return SCE_ERROR_KERNEL_ASYNC_BUSY;
         return hle_io_raw_umd_read(fd, dst, count);
     }
     uint32_t raw_error = hle_io_raw_fd_boundary(fd, IO_RAW_BOUNDARY_READ, "sceIoRead");
     if (raw_error != 0u) return raw_error;
     if (!hle_fd_is_file(fd)) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     Fd *f = &s_fds[fd];
-    if (f->async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+    if (io_async_busy(fd)) return SCE_ERROR_KERNEL_ASYNC_BUSY;
     uint64_t perf_started = sr_perf_now_ns();
     if (f->enhancement_data) {
         if (f->off >= f->size || count == 0u) return 0u;
@@ -740,7 +743,7 @@ static int io_disc_read_span(uint32_t fd, uint32_t dst, uint32_t count, uint32_t
                              uint32_t *offset, uint32_t *bytes) {
     if (fd >= (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) || !s_fds[fd].used) return 0;
     const Fd *f = &s_fds[fd];
-    if (f->async.state == IO_ASYNC_PENDING || count == 0u) return 0;
+    if (io_async_busy(fd) || count == 0u) return 0;
     if (f->kind == FD_KIND_RAW_DEVICE && f->raw_umd) {
         if (count > UINT32_MAX / IO_UMD_SECTOR_BYTES ||
             !sr_guest_span_writable(dst, count * IO_UMD_SECTOR_BYTES))
@@ -916,7 +919,7 @@ static uint32_t io_lseek32(CpuState *s, int synchronous) {
     if (fd < 3 && s_fds[fd].used && s_fds[fd].kind == FD_KIND_STD)
         return 0x80010009; /* baseline behavior preserved for standard streams */
     if (hle_fd_is_raw_umd(fd)) {
-        if (s_fds[fd].async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+        if (io_async_busy(fd)) return SCE_ERROR_KERNEL_ASYNC_BUSY;
         uint32_t position = 0;
         uint32_t rc = hle_io_raw_umd_seek(&s_fds[fd], off, whence, &position);
         return rc != 0u ? rc : position;
@@ -927,7 +930,7 @@ static uint32_t io_lseek32(CpuState *s, int synchronous) {
     if (!hle_fd_is_file(fd)) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     if (whence >= 3u) return SCE_ERROR_KERNEL_INVALID_ARGUMENT;
     Fd *f = &s_fds[fd];
-    if (f->async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+    if (io_async_busy(fd)) return SCE_ERROR_KERNEL_ASYNC_BUSY;
     uint32_t position = 0;
     uint32_t refused = io_seek_destination(f, off, whence,
                                            synchronous ? "sceIoLseek32" : "sceIoLseek32Async",
@@ -947,7 +950,7 @@ static uint32_t h_IoLseek(CpuState *s) {
         return 0x80010009; /* baseline behavior preserved for standard streams */
     }
     if (hle_fd_is_raw_umd(fd)) {
-        if (s_fds[fd].async.state == IO_ASYNC_PENDING) {
+        if (io_async_busy(fd)) {
             s->r[3] = 0xffffffffu;
             return SCE_ERROR_KERNEL_ASYNC_BUSY;
         }
@@ -963,7 +966,7 @@ static uint32_t h_IoLseek(CpuState *s) {
     if (!hle_fd_is_file(fd)) { s->r[3] = 0xFFFFFFFF; return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR; }
     int64_t off = (int64_t)(((uint64_t)A3 << 32) | A2);
     uint32_t whence = stack_arg(s, 0);
-    if (s_fds[fd].async.state == IO_ASYNC_PENDING) {
+    if (io_async_busy(fd)) {
         s->r[3] = 0xFFFFFFFF;
         return SCE_ERROR_KERNEL_ASYNC_BUSY;
     }
@@ -984,9 +987,9 @@ static uint32_t h_IoClose(CpuState *s) {
     uint32_t fd = hle_io_guest_fd(A0);
     if (fd >= (uint32_t)(sizeof(s_fds) / sizeof(s_fds[0])) || !s_fds[fd].used)
         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
-    if (s_fds[fd].kind == FD_KIND_DIRECTORY)
+    if (s_fds[fd].kind == FD_KIND_DIRECTORY || s_fds[fd].kind == FD_KIND_FAILED_OPEN)
         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
-    if (s_fds[fd].async.state == IO_ASYNC_PENDING)
+    if (io_async_busy(fd))
         return SCE_ERROR_KERNEL_ASYNC_BUSY;
     /* PSP-HLE-STDIO-001 (docs/HARDWARE_ORACLE.md, PSP-3000): in both measured launch contexts
      * closing the Stdout handle is refused and closes nothing; a later write still returns its
@@ -1004,6 +1007,69 @@ static uint32_t h_IoClose(CpuState *s) {
     hle_fd_release(&s_fds[fd], s_fds[fd].kind == FD_KIND_STD);
     s_closed_res[fd] = 0;
     return 0;
+}
+
+static int ms0_stat_contained(const char *path, SrVfsDirEntry *entry, uint32_t *error);
+
+#ifdef _WIN32
+static int64_t ms0_file_seconds(FILETIME time) {
+    uint64_t ticks = ((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime;
+    return (int64_t)(ticks / 10000000u) - 11644473600LL;
+}
+
+static void ms0_windows_metadata(SrVfsDirEntry *entry, DWORD attr, FILETIME created,
+                                 FILETIME accessed, FILETIME modified) {
+    entry->attributes = attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+    entry->created = ms0_file_seconds(created);
+    entry->accessed = ms0_file_seconds(accessed);
+    entry->modified = ms0_file_seconds(modified);
+}
+#elif defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS)
+static void ms0_posix_metadata(SrVfsDirEntry *entry, const struct stat *info,
+                               int parent, const char *leaf) {
+    entry->attributes = (info->st_mode & 0222) ? 0u : 1u;
+    entry->accessed = info->st_atime;
+    entry->modified = info->st_mtime;
+    /* POSIX ctime is the last inode change. Use mtime if there is no birth time. */
+    entry->created = info->st_mtime;
+#if defined(SR_CD_BACKEND_POSIX_AT) && defined(__linux__)
+    if (!S_ISREG(info->st_mode) && !S_ISDIR(info->st_mode)) return;
+    int fd = openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat bound;
+    if (!fstat(fd, &bound) && bound.st_dev == info->st_dev && bound.st_ino == info->st_ino) {
+        int64_t created;
+        uint8_t hidden;
+        if (fgetxattr(fd, SR_CD_HIDDEN, &hidden, sizeof(hidden)) == sizeof(hidden) && hidden)
+            entry->attributes |= 2u;
+        if (fgetxattr(fd, SR_CD_CREATED, &created, sizeof(created)) == sizeof(created))
+            entry->created = created;
+#if defined(STATX_BTIME) && defined(AT_EMPTY_PATH) && !defined(__ANDROID__)
+        else {
+            struct statx birth;
+            if (!statx(fd, "", AT_EMPTY_PATH, STATX_BTIME, &birth) && (birth.stx_mask & STATX_BTIME))
+                entry->created = birth.stx_btime.tv_sec;
+        }
+#endif
+    }
+    close(fd);
+#else
+    (void)parent;
+    (void)leaf;
+#endif
+}
+#endif
+
+/* The same FAT fields go to SceIoStat and SceIoDirent. Leave st_private to the caller. */
+static void ms0_stat_write(uint32_t st, const SrVfsDirEntry *entry) {
+    uint32_t permissions = entry->attributes & 1u ? 0555u : 0777u;
+    MEM_W32(st, (entry->is_dir ? 0x1000u : 0x2000u) | permissions);
+    MEM_W32(st + 4u, (entry->is_dir ? 0x10u : 0x20u) | entry->attributes);
+    MEM_W32(st + 8u, (uint32_t)entry->size);
+    MEM_W32(st + 12u, (uint32_t)(entry->size >> 32));
+    rtc_write_file_time(st + 0x10u, entry->created, 0);
+    rtc_write_file_time(st + 0x20u, entry->accessed, 1);
+    rtc_write_file_time(st + 0x30u, entry->modified, 0);
 }
 
 /* Classify the initial FindFirstFileW result for an existing, contained host
@@ -1105,6 +1171,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
         }
 #endif
         int is_dir = S_ISDIR(child.st_mode);
+        size_t before = list->count;
         if (!is_dir && (uint64_t)child.st_size > UINT32_MAX) {
             nk_guest_log("sceIoDopen: host file '%s' exceeds the guest size limit; "
                             "skipping one entry\n", entry->d_name);
@@ -1113,6 +1180,12 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
                                          is_dir ? 0u : (uint64_t)child.st_size)) {
             rc = 0x80010008u; /* SCE_KERNEL_ERROR_NO_MEMORY */
             break;
+        } else if (list->count > before) {
+#ifdef SR_CD_BACKEND_3DS
+            ms0_posix_metadata(&list->entries[before], &child, -1, NULL);
+#else
+            ms0_posix_metadata(&list->entries[before], &child, dirfd(dir), entry->d_name);
+#endif
         }
     }
     closedir(dir);
@@ -1194,9 +1267,14 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                                 list->skipped++;
                                 free(child);
                             } else {
+                                size_t before = list->count;
                                 if (!sr_vfs_dirlist_merge(list, child, is_dir,
                                                           is_dir ? 0u : (uint64_t)fd.nFileSizeLow))
                                     rc = 0x80010008u; /* SCE_KERNEL_ERROR_NO_MEMORY */
+                                else if (list->count > before)
+                                    ms0_windows_metadata(&list->entries[before], fd.dwFileAttributes,
+                                                         fd.ftCreationTime, fd.ftLastAccessTime,
+                                                         fd.ftLastWriteTime);
                                 free(child);
                             }
                         }
@@ -1277,6 +1355,37 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
     free(root);
     free(hp);
     return rc;
+}
+
+/* Insert the FAT entries ahead of even names that sort before ".". Resolve the
+ * parent by shortening the guest name, never by walking ".." on the host. */
+static uint32_t ms0_dot_entries(const char *path, SrVfsDirList *list) {
+    char folder[512];
+    size_t n = strlen(path);
+    if (n >= sizeof(folder)) return 0x80010024u;
+    memcpy(folder, path, n + 1u);
+    /* io_guest_path resolved the dots already and can only leave one slash at the end. */
+    if (n && folder[n - 1u] == '/') folder[n - 1u] = '\0';
+    const char *tail;
+    if (sr_ms0_classify(folder, &tail) != SR_MS0_OWNED) return 0;
+    if (*tail == '/') tail++;
+    if (!*tail) return 0;
+    if (!sr_vfs_dirlist_reserve(list, list->count + 2u)) return 0x80010008u;
+    SrVfsDirEntry *dots = list->entries;
+    memmove(dots + 2, dots, list->count * sizeof(*dots));
+    list->count += 2u;
+    memset(dots, 0, 2u * sizeof(*dots));
+    for (int i = 0; i < 2; i++) {
+        uint32_t error = 0;
+        if (ms0_stat_contained(*folder ? folder : "ms0:", &dots[i], &error) <= 0)
+            return error ? error : 0x80010002u;
+        strcpy(dots[i].name, i ? ".." : ".");
+        if (!i) {
+            const char *slash = strrchr(tail, '/');
+            folder[(slash ? slash : tail) - folder] = '\0';
+        }
+    }
+    return 0;
 }
 
 static uint32_t h_io_dopen_path(const char *path) {
@@ -1431,6 +1540,10 @@ static uint32_t h_io_dopen_path(const char *path) {
                 "namespace cannot represent\n", path, d->list.skipped);
     }
     sr_vfs_dirlist_sort(&d->list);
+    if (overlay_found) {
+        uint32_t error = ms0_dot_entries(path, &d->list);
+        if (error) { hle_dirfd_release_descriptor(i); return error; }
+    }
     return i;
 }
 
@@ -1448,32 +1561,24 @@ static uint32_t h_IoDread(CpuState *s) {
     if (!hle_fd_is_directory(fd)) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     DirFd *d = &s_dirfds[fd];
     if (!de) return 0x80010009u; /* preserve baseline behavior for null pointer */
-    IsoDirEntry e;
-    /* A Memory Stick directory reports the FAT shape PSPAutotests tests/io/stat/stat.expected records
-     * on a PSP ("dread vs getstat": mode 0x21ff attr 0x0020 for a file, 0x11ff attr 0x0010 for a
-     * directory, equal to sceIoGetstat's). Every other device (disc0, flash0) keeps its 0x124 bits: no
-     * cell measures them. The device is the one the directory was opened on: every listing is the
-     * merged namespace, materialized at Dopen. */
-    const int ms_shape = d->path && sr_ms0_classify(d->path, NULL) == SR_MS0_OWNED;
-    /* The listing was materialized and bounded at Dopen: every name fits
-     * e.name and every size fits the guest's 32-bit field, so this walk
-     * has no failure mode of its own and simply runs out of entries. */
-    if (d->index >= d->list.count) return 0;
+    if (d->index >= d->list.count) {
+        if (!sr_guest_span_writable(de, 0x59u)) return 0x80010016u;
+        MEM_W8(de + 0x58u, 0);
+        return 0;
+    }
+    if (!sr_guest_span_writable(de, 0x158u)) return 0x80010016u;
     const SrVfsDirEntry *ve = &d->list.entries[d->index++];
-    memset(&e, 0, sizeof(e));
-    memcpy(e.name, ve->name, strlen(ve->name) + 1u);
-    e.is_dir = ve->is_dir;
-    e.size = (uint32_t)ve->size;
-    e.lba = ve->lba;
-    /* Clear d_stat (0x00-0x57) and d_name (0x58-0x157) only. d_private at 0x158 is the caller's
-     * pointer (the Memory Stick driver writes the long name through it), set once before a
-     * Dread loop, so the entry write must leave it and the word after it alone. */
+    /* Clear d_stat and d_name only. The caller sets d_private at 0x158 once per loop. */
     for (uint32_t i = 0; i < 0x158u; i++) MEM_W8(de + i, 0);
-    MEM_W32(de + 0x00, (e.is_dir ? 0x1000u : 0x2000u) | (ms_shape ? 0x01ffu : 0x0124u));
-    MEM_W32(de + 0x04, e.is_dir ? 0x0010u : 0x0020u);
-    MEM_W32(de + 0x08, e.size); MEM_W32(de + 0x0c, 0);
-    MEM_W32(de + 0x40, e.lba);
-    for (uint32_t i = 0; i < sizeof(e.name) && e.name[i]; i++) MEM_W8(de + 0x58 + i, (uint8_t)e.name[i]);
+    if (sr_ms0_classify(d->path, NULL) == SR_MS0_OWNED) {
+        ms0_stat_write(de, ve);
+    } else {
+        MEM_W32(de, (ve->is_dir ? 0x1000u : 0x2000u) | 0x0124u);
+        MEM_W32(de + 4u, ve->is_dir ? 0x0010u : 0x0020u);
+        MEM_W32(de + 8u, (uint32_t)ve->size);
+    }
+    MEM_W32(de + 0x40u, ve->lba);
+    for (uint32_t i = 0; ve->name[i]; i++) MEM_W8(de + 0x58u + i, (uint8_t)ve->name[i]);
     return 1;
 }
 
@@ -2140,11 +2245,12 @@ static uint32_t io_async_submit(uint32_t fd, IoAsyncOp op, uint32_t a1,
     }
     if (fd >= sizeof(s_fds) / sizeof(s_fds[0]) || !s_fds[fd].used ||
         (s_fds[fd].kind != FD_KIND_FILE && !raw_umd_queued &&
+         !(s_fds[fd].kind == FD_KIND_FAILED_OPEN && op == IO_ASYNC_OPEN) &&
          !(s_fds[fd].kind == FD_KIND_STD &&
            (op == IO_ASYNC_WRITE || op == IO_ASYNC_CLOSE))))
         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     IoAsyncRequest *request = &s_fds[fd].async;
-    if (request->state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+    if (io_async_busy(fd)) return SCE_ERROR_KERNEL_ASYNC_BUSY;
     int32_t priority = request->priority;
     uint32_t callback_uid = request->callback_uid;
     uint32_t callback_arg = request->callback_arg;
@@ -2166,6 +2272,8 @@ static uint32_t io_async_submit(uint32_t fd, IoAsyncOp op, uint32_t a1,
     return 0u;
 }
 
+static int io_path_device_known(const char *path);
+
 static uint32_t h_IoOpenAsync(CpuState *s) {
     char path[512];
     uint32_t rc = io_guest_path(A0, path, sizeof(path));
@@ -2186,10 +2294,27 @@ static uint32_t h_IoOpenAsync(CpuState *s) {
      * callback waited forever (#308). PPSSPP's sceIoOpenAsync likewise returns
      * the fd and completes the open on its async I/O thread, notifying the
      * callback then. */
-    uint32_t fd = h_IoOpen(s);
+    if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
+    uint32_t fd = h_io_open_path(path, A1, -1);
+    if ((fd == 0x80010002u || fd == 0x80010016u || fd == 0x80010015u) &&
+        sr_ms0_device_path(path) && io_memstick_open_denied(path, 0))
+        fd = 0x8001000du;
+    /* PSP-HLE-IO-NAMES-001. A failed open owns a slot but has no file to read or write.
+     * Keep manager errors and unsupported device operations at submission. */
+    if (fd == 0x80010002u || fd == 0x8001000du || fd == 0x80010011u) {
+        int slot = hle_fd_allocate();
+        if (slot < 0) return SCE_ERROR_KERNEL_TOO_MANY_OPEN_FILES;
+        Fd *entry = &s_fds[slot];
+        memset(entry, 0, sizeof(*entry));
+        entry->used = 1;
+        entry->kind = FD_KIND_FAILED_OPEN;
+        rc = io_async_submit((uint32_t)slot, IO_ASYNC_OPEN, fd, 0u, 0u, 0u, 0u);
+        if (rc) hle_fd_release(entry, 0);
+        return rc ? rc : (uint32_t)slot;
+    }
     if (fd < sizeof(s_fds) / sizeof(s_fds[0]) && s_fds[fd].used &&
         ((hle_fd_is_raw_device(fd) && !hle_fd_is_raw_umd(fd)) ||
-         io_async_submit(fd, IO_ASYNC_OPEN, 0u, 0u, 0u, 0u, 0u) != 0u)) {
+         io_async_submit(fd, IO_ASYNC_OPEN, fd, 0u, 0u, 0u, 0u) != 0u)) {
         /* A descriptor kind the request queue does not hold (the UMD with no disc image
          * open, as for sceIoOpen) completes at once. */
         s_fds[fd].async.state = IO_ASYNC_COMPLETE;
@@ -2205,7 +2330,7 @@ static uint32_t h_IoReadAsync(CpuState *s) {
     if (fd >= sizeof(s_fds) / sizeof(s_fds[0]))
         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     if (!s_fds[fd].used)
-        return s_fds[fd].async.state == IO_ASYNC_PENDING ?
+        return io_async_busy(fd) ?
                SCE_ERROR_KERNEL_ASYNC_BUSY : SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     uint32_t raw_error = hle_io_raw_async_fd_boundary(
         fd, IO_RAW_BOUNDARY_READ_ASYNC, "sceIoReadAsync");
@@ -2234,7 +2359,7 @@ static uint32_t h_IoWriteAsync(CpuState *s) {
     if (fd >= sizeof(s_fds) / sizeof(s_fds[0]))
         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     if (!s_fds[fd].used)
-        return s_fds[fd].async.state == IO_ASYNC_PENDING ?
+        return io_async_busy(fd) ?
                SCE_ERROR_KERNEL_ASYNC_BUSY : SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     uint32_t raw_error = hle_io_raw_fd_boundary(
         fd, IO_RAW_BOUNDARY_WRITE_ASYNC, "sceIoWriteAsync");
@@ -2246,7 +2371,7 @@ static uint32_t h_IoWriteAsync(CpuState *s) {
      * (io-write-async-host); here host0: only names extracted disc files, so it queues the write
      * like any other device, a known difference. */
     if (s_fds[fd].kind == FD_KIND_FILE && !s_fds[fd].writable &&
-        s_fds[fd].async.state != IO_ASYNC_PENDING && sr_ms0_device_path(s_fds[fd].guest_path))
+        !io_async_busy(fd) && sr_ms0_device_path(s_fds[fd].guest_path))
         return 0x80020323u;
     if (A2 != 0u && !sr_guest_span_readable(A1, A2)) return 0x80010016u;
     return io_async_submit(fd, IO_ASYNC_WRITE, A1, A2, 0u, 0u, 0u);
@@ -2256,7 +2381,7 @@ static uint32_t h_IoLseekAsync(CpuState *s) {
     uint32_t fd = hle_io_guest_fd(A0);
     if (fd >= sizeof(s_fds) / sizeof(s_fds[0]) || !s_fds[fd].used)
         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
-    if (s_fds[fd].async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+    if (io_async_busy(fd)) return SCE_ERROR_KERNEL_ASYNC_BUSY;
     uint32_t raw_error = hle_io_raw_async_fd_boundary(
         fd, IO_RAW_BOUNDARY_LSEEK64_ASYNC, "sceIoLseekAsync");
     if (raw_error != 0u) return raw_error;
@@ -2271,7 +2396,7 @@ static uint32_t h_IoIoctlAsync(CpuState *s) {
     uint32_t fd = hle_io_guest_fd(A0), in = A2, inlen = A3;
     if (fd >= sizeof(s_fds) / sizeof(s_fds[0]) || !s_fds[fd].used)
         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
-    if (s_fds[fd].async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+    if (io_async_busy(fd)) return SCE_ERROR_KERNEL_ASYNC_BUSY;
     uint32_t raw_error = hle_io_raw_fd_boundary(
         fd, IO_RAW_BOUNDARY_IOCTL_ASYNC, "sceIoIoctlAsync");
     if (raw_error != 0u) return raw_error;
@@ -2309,10 +2434,9 @@ static uint32_t io_async_query(uint32_t fd, uint32_t result_addr, int wait,
         MEM_W32(result_addr, (uint32_t)result);
         MEM_W32(result_addr + 4u, (uint32_t)((uint64_t)result >> 32));
     }
-    if (!s_fds[fd].used) {
-        s_closed_async_state[fd] = IO_ASYNC_IDLE;
-        s_closed_res[fd] = 0;
-    }
+    *state = IO_ASYNC_IDLE;
+    if (s_fds[fd].kind == FD_KIND_FAILED_OPEN) hle_fd_release(&s_fds[fd], 0);
+    if (!s_fds[fd].used) s_closed_res[fd] = 0;
     return 0u;
 }
 
@@ -2793,7 +2917,7 @@ static const char *io_memstick_below(const char *path, const char *name) {
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST
-/* Test-only: the comparison itself, as only Windows opens a path with a "." part (#5619). */
+/* Test the comparison with paths that have not gone through io_guest_path. */
 const char *sr_hle_test_io_memstick_below(const char *path, const char *name) {
     return io_memstick_below(path, name);
 }
@@ -3094,7 +3218,7 @@ static uint32_t h_IoRemove(CpuState *s) {
         free(hp);
         return 0x80010002u;
     }
-    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) || io_memstick_file_is_open(path)) {
+    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) || io_memstick_file_is_open(path)) {
         free(hp);
         return IO_ERROR_ACCESS;
     }
@@ -3122,7 +3246,11 @@ static uint32_t h_IoRemove(CpuState *s) {
     sr_cd_root root;
     st = ms0_posix_root_open(&root);
     if (st == SR_CD_OK) {
+#ifdef SR_CD_BACKEND_POSIX_AT
+        st = sr_cd_delete_file_ex(&root, rel, 1);
+#else
         st = sr_cd_delete_file(&root, rel);
+#endif
         sr_cd_root_close(&root);
     }
     io_memstick_changed();
@@ -3151,44 +3279,10 @@ static uint32_t h_IoRmdir(CpuState *s) {
     return sr_cd_psp_error(status);
 }
 
-/* Resolve ".", ".." and repeated slashes after the device name, as sceIoChdir does on a PSP
- * (PSPAutotests tests/io/cwd/cwd.expected: from ms0:/PSP/GAME, ".." goes to ms0:/PSP and
- * "../SAVEDATA" to ms0:/PSP/SAVEDATA). Recorded on the Memory Stick only; the other devices take
- * the same rule. A path that climbs above its device is unmeasured and left as it is. */
-static void io_chdir_resolve(char *path) {
-    char out[512];
-    const char *colon = strchr(path, ':');
-    size_t base = colon ? (size_t)(colon - path) + 1u : 0u;
-    if (strlen(path) >= sizeof(out)) return;
-    memcpy(out, path, base);
-    const char *p = path + base;
-    if (*p == '/' || *p == '\\') out[base++] = '/';
-    size_t n = base;
-    while (*p) {
-        while (*p == '/' || *p == '\\') p++;
-        const char *part = p;
-        while (*p && *p != '/' && *p != '\\') p += sr_vfs_sjis_pair(p) ? 2 : 1;
-        const size_t length = (size_t)(p - part);
-        if (length == 0u || (length == 1u && part[0] == '.')) continue;
-        if (length == 2u && part[0] == '.' && part[1] == '.') {
-            if (n == base) return;
-            while (n > base && out[n - 1u] != '/') n--;
-            if (n > base) n--;
-            continue;
-        }
-        if (n > base) out[n++] = '/';
-        memcpy(out + n, part, length);
-        n += length;
-    }
-    out[n] = '\0';
-    memcpy(path, out, n + 1u);
-}
-
 static uint32_t h_IoChdir(CpuState *s) {
     char path[512];
-    uint32_t rc = io_guest_path(A0, path, sizeof(path));
+    uint32_t rc = io_guest_path_mode(A0, path, sizeof(path), true);
     if (rc != 0u) return rc;
-    io_chdir_resolve(path);
     uint32_t dirfd = h_io_dopen_path(path);
     if (!hle_fd_is_directory(dirfd))
         return dirfd;
@@ -3202,7 +3296,6 @@ static uint32_t h_IoChdir(CpuState *s) {
     return 0u;
 }
 
-#define IO_CSTAT_MODE 0x00000001u
 #define IO_MODE_TYPE_MASK 0x0000f000u
 #define IO_MODE_REGULAR 0x00002000u
 #define IO_MODE_DIRECTORY 0x00001000u
@@ -3215,17 +3308,35 @@ static uint32_t h_IoChstat(CpuState *s) {
     if (sr_flash0_font_is_device_path(guest))
         return sr_flash0_font_refuse_write(guest, "change attributes");
     uint32_t bits = A2;
-    if ((bits & ~IO_CSTAT_MODE) != 0u) {
-        fprintf(stderr,
-                "SEMANTIC_BOUNDARY: IO_CHSTAT_NON_MODE_FIELDS: sceIoChstat fields "
-                "other than mode are not supported yet (0x80010086)\n");
+    /* PSP-HLE-IO-NAMES-001: size alone checks the file but leaves it unchanged. */
+    const int size_only = bits == 4u && sr_ms0_device_path(guest);
+    if (!size_only && (bits & ~(SR_CD_MODE | SR_CD_ATTR | SR_CD_CREATED_TIME |
+                               SR_CD_ACCESS_TIME | SR_CD_MODIFIED_TIME))) {
+        fprintf(stderr, "SEMANTIC_BOUNDARY: sceIoChstat unsupported fields 0x%x (0x80010086)\n", bits);
         return 0x80010086u;
     }
     if (bits == 0u) return 0u;
-    if (!A1 || !sr_guest_span_readable(A1, 4u)) return 0x80010016u;
-    uint32_t requested_mode = MEM_R32(A1);
-    uint32_t type = requested_mode & IO_MODE_TYPE_MASK;
-    if (type != IO_MODE_REGULAR && type != IO_MODE_DIRECTORY)
+    uint32_t span = bits & SR_CD_MODIFIED_TIME ? 0x40u : bits & SR_CD_ACCESS_TIME ? 0x30u :
+                    bits & SR_CD_CREATED_TIME ? 0x20u : size_only ? 0x10u :
+                    bits & SR_CD_ATTR ? 8u : 4u;
+    if (!A1 || !sr_guest_span_readable(A1, span)) return 0x80010016u;
+    sr_cd_changes change = {0};
+    change.fields = size_only ? 0u : bits;
+    if (bits & SR_CD_MODE) {
+        change.mode = MEM_R32(A1);
+        uint32_t type = change.mode & IO_MODE_TYPE_MASK;
+        if (type && type != IO_MODE_REGULAR && type != IO_MODE_DIRECTORY) return 0x80010016u;
+    }
+    if (bits & SR_CD_ATTR) {
+        change.attr = MEM_R32(A1 + 4u);
+        if (change.attr & ~0x33u) return 0x80010016u;
+        change.mode &= ~0222u;
+        if (!(change.attr & 1u)) change.mode |= 0222u;
+    }
+    /* PSP-HLE-IO-NAMES-001: the last-used date survives a change of all three dates. */
+    if ((bits & SR_CD_CREATED_TIME) && !rtc_read_file_time(A1 + 0x10u, &change.created))
+        return 0x80010016u;
+    if ((bits & SR_CD_MODIFIED_TIME) && !rtc_read_file_time(A1 + 0x30u, &change.modified))
         return 0x80010016u;
     uint32_t lba, size;
     if (iso_lookup(guest, &lba, &size) == 0) return 0x8001001eu;
@@ -3234,7 +3345,7 @@ static uint32_t h_IoChstat(CpuState *s) {
     sr_cd_root root;
     status = sr_cd_root_open(sr_ms0_root(), &root);
     if (status == SR_CD_OK) {
-        status = sr_cd_set_mode(&root, rel, requested_mode);
+        status = sr_cd_chstat(&root, rel, &change);
         sr_cd_root_close(&root);
     }
     return sr_cd_psp_error(status);
@@ -3329,28 +3440,12 @@ static int data_folder_stat_write(uint32_t st) {
     return 1;
 }
 
-/* Memory Stick FAT shape, PSPAutotests tests/io/stat/stat.expected (recorded on a PSP): file mode
- * 0x21ff attr 0x0020, directory mode 0x11ff attr 0x0010; bytes [0..0x3f] are written and
- * st_private is left as the caller had it. */
-static void ms0_stat_write(const char *path, uint32_t st, int is_dir, uint64_t fsize) {
-    if (io_statlog_on())
-        nk_guest_log("Getstat(%s) -> ms0 host size=0x%llx dir=%d\n",
-                path, (unsigned long long)fsize, is_dir);
-    for (int i = 0; i < 0x40; i++) MEM_W8(st + (uint32_t)i, 0);
-    MEM_W32(st + 0, is_dir ? 0x11ffu : 0x21ffu);
-    MEM_W32(st + 4, is_dir ? 0x0010u : 0x0020u);
-    if (!is_dir) {
-        MEM_W32(st + 8, (uint32_t)fsize);
-        MEM_W32(st + 12, (uint32_t)(fsize >> 32));
-    }
-}
-
 /* The ms0 leg of sceIoGetstat: what is at `path` under the unified Memory Stick root, reached
  * without passing through a link. The object named is described itself, so a link at the leaf
- * is reported as the link and its target is never looked at. 1: found, *is_dir and *size set;
+ * is reported as the link and its target is never looked at. 1: found, entry filled;
  * 0: nothing there, and the caller goes on to the data lookups; -1: the path passes through a
  * link inside the Memory Stick and is refused with *error. */
-static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uint32_t *error) {
+static int ms0_stat_contained(const char *path, SrVfsDirEntry *entry, uint32_t *error) {
 #ifdef _WIN32
     /* The verified open sceIoOpen uses: the handle's final path must lie inside the root, so
      * a junction or symlink above the leaf that leads outside fails the open, which reads as
@@ -3376,8 +3471,10 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
         if (h != INVALID_HANDLE_VALUE) {
             BY_HANDLE_FILE_INFORMATION info;
             if (GetFileInformationByHandle(h, &info)) {
-                *is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                *size = ((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow;
+                entry->is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                entry->size = entry->is_dir ? 0u : ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+                ms0_windows_metadata(entry, info.dwFileAttributes, info.ftCreationTime,
+                                     info.ftLastAccessTime, info.ftLastWriteTime);
                 found = 1;
             }
             CloseHandle(h);
@@ -3408,9 +3505,11 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
     sr_cd_status st = SR_CD_OK;
 #ifdef SR_CD_BACKEND_3DS
     st = sr_cd_fat_stat(&root, is_root ? "" : rel, &info);
+    if (st == SR_CD_OK) ms0_posix_metadata(entry, &info, -1, NULL);
 #else
     if (is_root) {
         if (fstat(root.fd, &info) != 0) st = SR_CD_IO_ERROR;
+        else ms0_posix_metadata(entry, &info, root.fd, ".");
     } else {
         int dir_fd = -1;
         st = sr_cd__at_walk(root.fd, parent, &dir_fd);
@@ -3419,6 +3518,7 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
                 !(sr_cd__at_respell(dir_fd, leaf) &&
                   fstatat(dir_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0))
                 st = errno == ENOENT ? SR_CD_NOT_FOUND : SR_CD_IO_ERROR;
+            else ms0_posix_metadata(entry, &info, dir_fd, leaf);
             close(dir_fd);
         }
     }
@@ -3435,17 +3535,24 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
         return -1;
     }
     if (st != SR_CD_OK) return 0;
-    *is_dir = S_ISDIR(info.st_mode);
-    *size = S_ISREG(info.st_mode) ? (uint64_t)info.st_size : 0u;
+    entry->is_dir = S_ISDIR(info.st_mode);
+    entry->size = S_ISREG(info.st_mode) ? (uint64_t)info.st_size : 0u;
     return 1;
 #else
-    (void)is_dir;
-    (void)size;
+    (void)entry;
     if (sr_ms0_classify(path, NULL) != SR_MS0_OWNED) return 0;
     fprintf(stderr, "sceIoGetstat: %s\n", sr_cd_backend_name());
     *error = sr_cd_psp_error(SR_CD_UNSUPPORTED_HOST);
     return -1;
 #endif
+}
+
+/* A host open can refuse a folder or a read-only file with different errors. */
+int io_memstick_open_denied(const char *path, int writing) {
+    SrVfsDirEntry entry = {0};
+    uint32_t error;
+    return ms0_stat_contained(path, &entry, &error) > 0 &&
+           (entry.is_dir || (writing && (entry.attributes & 1u)));
 }
 
 /* sceIoGetstat for flash0: (read-only font device). A served font reports its size as a
@@ -3483,6 +3590,7 @@ static uint32_t h_IoGetstat(CpuState *s) {
      * sector (e.g. REGFILE.CDI at LBN 0x5f20 was read as 0x80). */
     char path[256];
     uint32_t path_rc = io_guest_path(A0, path, sizeof(path));
+    if (path_rc == 0x80010002u) return path_rc;  /* Above the device root (#5619). */
     if (path_rc != 0u)
         return io_path_error(path_rc, 0x80010016u);
     if (io_raw_device_path(path) != IO_RAW_DEVICE_NONE)
@@ -3493,15 +3601,14 @@ static uint32_t h_IoGetstat(CpuState *s) {
     if (iso_lookup(path, &lba, &size) != 0) {
         /* Host-backed path under the unified Memory Stick root (ordinary ms0:
          * sceIoGetstat). Foreign devices fail closed here and fall through. */
-        int is_dir = 0;
-        uint64_t fsize = 0;
+        SrVfsDirEntry ms_entry = {0};
         uint32_t refused = 0;
         /* Looked up without the slash at the end, which Windows takes for a missing file. */
         char ms0_path[sizeof(path)];
         size_t ms0_length = strlen(path);
         memcpy(ms0_path, path, ms0_length + 1u);
         while (ms0_length > 0u && path[ms0_length - 1u] == '/') ms0_path[--ms0_length] = '\0';
-        const int ms0 = ms0_stat_contained(ms0_path, &is_dir, &fsize, &refused);
+        const int ms0 = ms0_stat_contained(ms0_path, &ms_entry, &refused);
         if (ms0 < 0) return refused;
         /* A PSP answers EINVAL for the Memory Stick's top folder (stat.expected, "the volume root")
          * and for a folder or file named with a slash at the end (PSP-3000, #5619 and #5622; on
@@ -3510,7 +3617,11 @@ static uint32_t h_IoGetstat(CpuState *s) {
             (path[ms0_length] || ms0_path[ms0_length - 1u] == ':'))
             return 0x80010016u;
         if (ms0 > 0) {
-            ms0_stat_write(path, st, is_dir, fsize);
+            if (io_statlog_on())
+                nk_guest_log("Getstat(%s) -> ms0 host size=0x%llx dir=%d\n",
+                             path, (unsigned long long)ms_entry.size, ms_entry.is_dir);
+            if (!st || !sr_guest_span_writable(st, 0x40u)) return 0x80010016u;
+            ms0_stat_write(st, &ms_entry);
             return 0;
         }
         if (io_getstat_disc_folder(path, st)) return 0;

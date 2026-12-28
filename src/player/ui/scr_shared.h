@@ -171,9 +171,6 @@ typedef struct {
                     button under the box, past rows the box has clipped away */
 } WizardColumn;
 
-/* The wizard and Settings show this one line, telling the user to turn on online features in
-   Settings (#2007). There is no Online mode switch (#4834); each feature has its own. */
-#define SCR_ONLINE_OFF_UNTIL_ON_LINE NK_UI_STR(SHARED_ONLINE_OFF_UNTIL_ON)
 /* The Nickname row in Settings (#2197): its button opens the nickname editor. */
 #define SCR_NICKNAME_SENTENCE NK_UI_STR(SHARED_NICKNAME_DESCRIPTION)
 /* Discord status (#2259) on Settings > Online and developer. */
@@ -190,7 +187,7 @@ typedef struct {
 /* A build that cannot show Discord status (no application ID, or no local pipes) hides the
    row, except for a stored On, which it shows with this sentence so it can be turned off. */
 #define SCR_DISCORD_STORED_ON_SENTENCE NK_UI_STR(SHARED_DISCORD_STORED_ON)
-/* The developer switch, in the wizard and in Settings. */
+/* The developer switch in Settings. */
 #define WIZARD_DEVELOPER_SENTENCE NK_UI_STR(SHARED_DEVELOPER_DESCRIPTION)
 /* Opt-in ad hoc online play (#1139) on Settings > Online and its own subpage. */
 #define SCR_ONLINE_PLAY_ROW_SENTENCE NK_UI_STR(SHARED_ONLINE_PLAY_DESCRIPTION)
@@ -231,6 +228,7 @@ void scr_input_guide_box(NkUi *ui, NkUiId base, const PlayerUiInputGuide *guide,
 /* Setting rows (scr_form.c). */
 float scr_check_column_width(NkUi *ui, const PlayerUiCheckRow *checks, size_t count, bool status,
                              NkUiTypeRole role, const char *fallback, float design);
+void scr_wizard_steps(NkUi *ui, int step, unsigned omitted, float inner);
 bool scr_wizard_box_begin(NkUi *ui, uint32_t edge);
 WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, float width,
                               bool stack_at_design_size);
@@ -246,6 +244,5 @@ bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
 bool scr_wizard_online_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                               const char *sentence, bool on, bool turn_on_connects, float width,
                               const WizardColumn *column);
-WizardColumn scr_online_developer_column(NkUi *ui, bool developer, float width);
 
 #endif /* NK_PLAYER_UI_SCR_SHARED_H */

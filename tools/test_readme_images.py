@@ -7,8 +7,7 @@ The README embeds committed framebuffer snapshots. A missing file, a wrong
 pixel format, an oversized capture or a path the publication policy does not
 admit must fail here rather than ship a broken or unpublishable image.
 
-The badges about the project itself are committed files (tools/gen_badges.py). Status
-badges are the one kind of remote image allowed: HTTPS only, and only from the
+Status badges are the one kind of remote image allowed: HTTPS only, and only from the
 badge services listed in ``BADGE_URL_RES``, so the README cannot hot-link
 arbitrary third-party images or tracking pixels.
 """
@@ -115,6 +114,9 @@ MAX_SHARE_CARD_BYTES = 300 * 1024
 REPOSITORY_RE = r"(?i:Jstar269/nakagawa-recomp)"
 # Remote images the README may show: status badges from these services only.
 BADGE_URL_RES = (
+    *(re.compile(re.escape(url)) for _, url, _ in gen_badges.LIVE_STATUS),
+    *(re.compile(re.escape(gen_badges.static_shield(badge)))
+      for badge in (gen_badges.license_badge(ROOT), gen_badges.platform_badge(ROOT))),
     re.compile(rf"https://github\.com/{REPOSITORY_RE}/actions/workflows/[\w.-]+\.ya?ml/badge\.svg(\?[\w=&%.-]*)?"),
     re.compile(rf"https://api\.scorecard\.dev/projects/github\.com/{REPOSITORY_RE}/badge"),
     re.compile(r"https://www\.bestpractices\.dev/projects/\d+/(badge|baseline)"),
@@ -238,12 +240,30 @@ class ReadmeImageTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertFalse(any(p.fullmatch(url) for p in BADGE_URL_RES))
 
+    def test_only_the_project_shields_are_allowed(self) -> None:
+        stars = ("https://img.shields.io/github/stars/Jstar269/Nakagawa-Recomp"
+                 "?style=flat&label=stars&labelColor=1c2430&color=2f6fdb")
+        refused = (
+            stars.replace("Nakagawa-Recomp", "another-repo"),
+            "https://img.shields.io/endpoint?url=https://example.com/data",
+            "https://img.shields.io/badge/dynamic/json?url=https://example.com/data&query=x",
+            stars + "&logo=github",
+            stars + "&link=https://example.com",
+            stars.replace("https:", "http:"),
+            stars.replace("img.shields.io", "example.com"),
+            stars + "&extra=1",
+        )
+        for url in refused:
+            with self.subTest(url=url):
+                self.assertFalse(any(p.fullmatch(url) for p in BADGE_URL_RES))
+        self.assertTrue(any(p.fullmatch(stars) for p in BADGE_URL_RES))
+
     def test_our_own_badges_say_what_their_sources_say(self) -> None:
         """#5553: a badge file or its alt text that differs from its source fails here."""
         text = README.read_text(encoding="utf-8")
         badges = gen_badges.generate(ROOT)
         fix = "run python tools/gen_badges.py"
-        self.assertEqual(gen_badges.with_alt_texts(text, badges), text, f"a badge's alt text is stale; {fix}")
+        self.assertEqual(gen_badges.updated_readme(text, badges), text, f"the README badges are stale; {fix}")
         for name, badge in badges.items():
             with self.subTest(badge=name):
                 committed = (IMAGES / "badges" / f"{name}.svg").read_text(encoding="utf-8")
