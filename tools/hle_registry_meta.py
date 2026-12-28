@@ -140,7 +140,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_ResumeThread": {
         "status": "partial",
-        "limitation": "resume clears the scheduler suspension flag and applies strict-priority preemption; the not-suspended and DORMANT codes are hardware measured, while resume of UID 0 (the running caller) answers the not-suspended code without a measurement and interrupt/dispatch-context precedence is unmeasured",
+        "limitation": "resume clears the scheduler suspension flag and applies strict-priority preemption; resume of UID 0 and of a thread that has ended are hardware measured (PSP-THREAD-003), the running caller and a thread that never started answer as pspautotests tests/threads/threads/suspend records (issue #5681), and interrupt/dispatch-context precedence is unmeasured",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_suspend_resume_errors_and_ready_thread",
             "tests/native/sched_selftest.c:test_suspend_resume_error_codes",
@@ -148,8 +148,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_RotateThreadReadyQueue": {
         "status": "partial",
-        "limitation": "rotates the cyclic slot-order ready queue of one priority (0 selects the caller's priority) and yields when the caller leads that queue; no range-error code is returned for an out-of-range priority because none is sourced, and ordering relative to threads that become ready after the rotation is not hardware measured",
+        "limitation": "moves the head of one priority's first-in, first-out ready queue to its back (0 selects the caller's priority) and yields when the caller leads that queue; the three recorded pspautotests readyqueue.expected cells are reproduced, and a rotation made while dispatch or interrupts are suspended, which puts the caller at the back when it is next interrupted, is not measured",
         "evidence": [
+            "tests/native/hle_thread_selftest.c:test_ready_queue_recorded_orders",
             "tests/native/hle_thread_selftest.c:test_rotate_ready_queue_selection_order",
             "tests/native/hle_thread_selftest.c:test_rotate_equal_priority_yields_to_peers",
             "tests/native/sched_selftest.c:test_rotate_ready_queue_moves_head_behind_peers",
@@ -395,7 +396,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # scheduled time); the rest is project-defined.
     "h_SetAlarm": {
         "status": "partial",
-        "limitation": "the handler runs in interrupt context at the next interrupt-service point once the guest-time deadline passes (so it can run later than the deadline, and only while CPU interrupts are enabled) and a non-zero return re-arms the alarm that many microseconds after the call's scheduled time, as measured (PSP-HLE-INTR-001), so a late call owes the scheduled points it fell behind; whether a return below 100 us is raised to 100 us, as a VTimer handler return is, is not measured; a NULL handler returns the invalid-address code and a full alarm table the out-of-resources code without a measurement, SetAlarm(0) is accepted without a measurement, the interrupt-context rules for blocking waits made from a handler are the per-API ones (unmeasured for most waits), and the SysClock variants (sceKernelSetSysClockAlarm, sceKernelReferAlarmStatus) are not implemented",
+        "limitation": "the handler runs in interrupt context at the next interrupt-service point once the guest-time deadline passes (so it can run later than the deadline, and only while CPU interrupts are enabled) and a non-zero return re-arms the alarm that many microseconds after the call's scheduled time, as measured (PSP-HLE-INTR-001), so a late call owes the scheduled points it fell behind; whether a return below 100 us is raised to 100 us, as a VTimer handler return is, is not measured; a NULL handler returns the invalid-address code without a measurement, the table holds 4286 alarms before the measured out-of-resources code (PSP-ALARM-001 counted 4289 and 4286; the console's count follows its free kernel memory, which is not modelled), SetAlarm(0) is accepted without a measurement, the interrupt-context rules for blocking waits made from a handler are the per-API ones (unmeasured for most waits), and the SysClock variants (sceKernelSetSysClockAlarm, sceKernelReferAlarmStatus) are not implemented",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_alarm_one_shot_fires_once_at_its_time_with_its_argument",
             "tests/native/hle_thread_selftest.c:test_alarm_rearm_by_return_value",
@@ -654,15 +655,21 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/display/vblankmulti.expected (the Multi block: a count of 3 waits three VBLANK starts)",
+            "PSPAutotests tests/display/multiphase.expected (recorded on a PSP: the count starts at the end of the thread's last VBLANK wait, and at least one VBLANK is waited for)",
             "tests/native/hle_thread_selftest.c:test_wc_display_multi_count_signed",
+            "tests/native/hle_thread_selftest.c:test_display_multi_wait_counts_from_the_last_wait",
+            "tests/native/sched_selftest.c:test_multi_vblank_wait_counts_from_the_last_wait",
         ],
-        "limitation": "waits the requested positive count of scheduler VBLANK periods; a count of 0 or below as a signed int answers 0x800001FE, a rule taken from the waits matrix and not from a recorded cell; hardware timing is not measured (#341)",
+        "limitation": "waits the requested positive count of scheduler VBLANK periods, counted from the end of the thread's last VBLANK wait, and at least one; a count of 0 or below as a signed int answers 0x800001FE, a rule taken from the waits matrix and not from a recorded cell; hardware timing is not measured (#341)",
     },
     "h_DisplayWaitVblankStartMultiCB": {
         "status": "partial",
-        "limitation": "the requested positive count of scheduler VBLANK periods, servicing the caller's callbacks in each; the zero-count and wait-context refusals follow the non-CB form; hardware timing is not measured",
+        "limitation": "the requested positive count of scheduler VBLANK periods, counted as the non-CB form does, servicing the caller's callbacks in each; the zero-count and wait-context refusals follow the non-CB form; hardware timing is not measured",
         "evidence": [
+            "PSPAutotests tests/display/multiphase.expected (the MultiCB block, as the Multi block)",
             "tests/native/hle_thread_selftest.c:test_display_multi_cb_wait",
+            "tests/native/hle_thread_selftest.c:test_display_multi_wait_counts_from_the_last_wait",
+            "tests/native/sched_selftest.c:test_multi_vblank_wait_counts_from_the_last_wait",
         ],
     },
     # sceDisplayGetFramePerSec: writes the measured 60000/1001 float refresh
@@ -1088,9 +1095,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "public ABI (PSPSDK pspopenpsid.h: sceOpenPSIDGetOpenPSID)",
+            "probe case hle-user-misc, row misc-psid (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): answers 0, writes 16 bytes and nothing behind them, the same both times; the bytes were not recorded",
             "tests/native/hle_thread_selftest.c:test_console_profile_identity",
         ],
-        "limitation": "no PSP measurement: answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's",
+        "limitation": "answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's",
     },
     "h_NetTerm": {
         "status": "partial",
@@ -1721,10 +1729,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_msg_dialog_abort_sequence",
             "tests/native/hle_thread_selftest.c:test_msg_dialog_abort_without_update",
+            "tests/native/hle_thread_selftest.c:test_msg_dialog_abort_rows",
             "PSPAutotests tests/utility/msgdialog/abort.expected (2ed7c9c5, recorded on a PSP): the return codes and status sequence before init, during init, while visible, after the next Update and through shutdown",
-            "PSPAutotests tests/utility/dialog/abort.expected (5c8d925c): an Abort before the 8th Update finishes at the 8th when Update is called once per vblank (with one every other vblank the test's author saw 6, so it is not a plain count), a later one on the next Update, with the dialog's own result word 0 and buttonPressed unchanged",
+            "PSPAutotests tests/utility/dialog/abort.expected (5c8d925c, recorded on a PSP): with one Update per vblank, an Abort after 0, 2 or 5 Updates finishes at the dialog's 8th Update and one after 10 at the next; the dialog's own result word (+0x30) is 0 and buttonPressed keeps the game's value",
         ],
-        "limitation": "return codes and the RUNNING to FINISHED step after the 8th Update are pspautotests-recorded; an earlier Abort finishes on the next Update here, not at the 8th (which holds for one Update per vblank only), and the dialog's own result word (+0x30) is not written; the common result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT in PPSSPP's PSPDialog.h) is this model's choice, not PSP-measured and queued for the next PSP matrix run: PPSSPP's message dialog writes no common result on an abort (3bc60270 and v2.0), and a button answer the model wrote at the first Update stays, where a PSP leaves buttonPressed unchanged",
+        "limitation": "return codes, the Update that finishes at one Update per vblank, the dialog's own result word and an untouched buttonPressed are pspautotests-recorded; the model counts Updates at any pace, which is unmeasured for other paces and differs for one Update every other vblank, where the test's author notes 6 Updates and not 8; the common result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT in PPSSPP's PSPDialog.h) is this model's choice, not PSP-measured and queued for the next PSP matrix run: PPSSPP's message dialog writes no common result on an abort (3bc60270 and v2.0); a person's answer given before the Abort stays in buttonPressed, which is unmeasured",
     },
     "h_FontGetFontList": {
         "status": "partial",
@@ -2035,7 +2044,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/video/psmfplayer/setpsmf.expected (e37443a6, recorded on a PSP): 0 and STANDBY; 0x80616001 when deleted or already set, 0x80616008 for a NULL name, 0x800200D2 for a file that is missing or no movie",
             "tests/native/hle_thread_selftest.c:test_psmf_set_psmf_and_change_play_mode",
         ],
-        "limitation": "a movie on the disc is opened; a missing file and one that is no movie answer 0x80616008 here where the PSP recorded 0x800200D2",
+        "limitation": "only a movie on the disc is opened; a file too short for a header, one that cannot be read and any file on another device than the disc get the code recorded for a missing file, which no recording covers",
     },
     "h_PsmfSetPsmfCB": {
         "status": "partial",
@@ -2044,7 +2053,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/psmf_media_selftest.c:test_player_handle_word",
             "tests/native/hle_thread_selftest.c:test_psmf_rejected_stream_names_the_boundary",
         ],
-        "limitation": "a movie on the disc is opened; callbacks are not run during the open, and a missing file and one that is no movie answer 0x80616008 here where the PSP recorded 0x800200D2",
+        "limitation": "only a movie on the disc is opened, and callbacks are not run during the open; a file too short for a header, one that cannot be read and any file on another device than the disc get the code recorded for a missing file, which no recording covers",
     },
     "h_PsmfChangePlayMode": {
         "status": "partial",
@@ -2369,7 +2378,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table",
             "tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs",
         ],
-        "limitation": "this status covers the measured cells only: PSP-SAS-002 is one acceptance-eligible launch on a PSP-3000 (system software 6.61, game context) of the probe built from 06a6c942c, 696 records all PASS, and it calls __sceSasSetADSRmode on voice 0 of one core before KeyOn, in its 32-row table after the baseline curves 0/1/1/1 (sas-adsr-m00-calls..sas-adsr-m31-calls and their heights) and in the expatk, expatk-g64, bound and bound-half runs; the selftest replays those calls and asserts the measured words: 0 for attack curves 0, 2 and 4, decay and release curves 1, 3 and 5 and sustain curves 0 to 5 under mask 0xf and under each single-phase mask, 0x80420013 for attack 1, 3 or 5, decay or release 0, 2 or 4, sustain 6 and all four at 5, the baseline's heights after every refusal, mask 1 returning 0 without checking the curves it leaves out, the top bit ignored (0, and the heights of the same curve without it), and a release-only mask leaving the heights before KeyOff alone; the absolute height a curve gives is not claimed: the exponent attack reads 0x00a76d9d at grain 0 of the expatk run on the PSP and 0x00bf40cd here, which is this runtime's curve after 256 steps instead of 224, because the runtime has no key-on delay (#1296); masks above 0xf, a bad core or voice index, other voices and calls while a voice sounds are unmeasured and not reviewed here (#2807)",
+        "limitation": "this status covers the measured cells only: PSP-SAS-002 is one acceptance-eligible launch on a PSP-3000 (system software 6.61, game context) of the probe built from 06a6c942c, 696 records all PASS, and it calls __sceSasSetADSRmode on voice 0 of one core before KeyOn, in its 32-row table after the baseline curves 0/1/1/1 (sas-adsr-m00-calls..sas-adsr-m31-calls and their heights) and in the expatk, expatk-g64, bound and bound-half runs; the selftest replays those calls and asserts the measured words: 0 for attack curves 0, 2 and 4, decay and release curves 1, 3 and 5 and sustain curves 0 to 5 under mask 0xf and under each single-phase mask, 0x80420013 for attack 1, 3 or 5, decay or release 0, 2 or 4, sustain 6 and all four at 5, the baseline's heights after every refusal, mask 1 returning 0 without checking the curves it leaves out, the top bit ignored (0, and the heights of the same curve without it), and a release-only mask leaving the heights before KeyOff alone; the absolute height a curve gives is not claimed: the exponent attack reads 0x00a76d9d at grain 0 of the expatk run on the PSP and 0x00bf40cd here, which is this runtime's curve after 256 steps instead of 224, because the runtime has no key-on delay (#1296); masks above 0xf, a bad core or voice index, other voices and calls while a voice sounds are unmeasured and not reviewed here (#2807), except mask -1, which means every phase (pspautotests tests/audio/sascore/setadsr, issue #5681)",
     },
     "h_SasSetADSR": {
         "status": "partial",
@@ -2658,7 +2667,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: CreateThread with a NULL entry returned a UID)",
             "docs/research/PSP_THREADING_SEMANTICS.md (FIRMWARE_CREATE_THREAD_ARG5_T0: attribute arrives in $t0)",
         ],
-        "limitation": "the argument checks above match the recorded cells one argument at a time; which error wins when several arguments are wrong is not measured, kernel-mode creates (priority under 8) are not modelled, the entry check is only 'readable guest memory', the SceKernelThreadOptParam in $t1 is ignored, and the 'Create 1024' cell (a PSP fails the 29th 1 MiB stack with 0x80020190) is not reproduced because the stack arena's capacity differs (#341)",
+        "limitation": "the argument checks above match the recorded cells one argument at a time; which error wins when several arguments are wrong is not measured, kernel-mode creates (priority under 8) are not modelled, a create from the thread that suspended dispatch turns dispatch back on (pspautotests tests/threads/scheduling/dispatch, issue #5681), one inside an interrupt or GE handler, or from another thread, is not recorded and leaves it off, the entry check is only 'readable guest memory', the SceKernelThreadOptParam in $t1 is ignored, and the 'Create 1024' cell (a PSP fails the 29th 1 MiB stack with 0x80020190) is not reproduced because the stack arena's capacity differs (#341)",
     },
     "h_StartThread": {
         "status": "partial",
@@ -3049,7 +3058,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_DeleteVTimer": {
         "status": "partial",
-        "limitation": "delete of a stopped timer returns 0 (PSP-HLE-VTIMER-002) and a second delete returns 0x800201BE (PSP-HLE-VTIMER-001, -003); interrupt-context placement unmeasured (#325)",
+        "limitation": "delete of a stopped timer returns 0 (PSP-HLE-VTIMER-002) and a second delete returns 0x800201BE (PSP-HLE-VTIMER-001, -003); inside an interrupt handler it returns 0x80020064, uid 0 too (pspautotests tests/threads/vtimers/interrupt, issue #5681); the same answer inside a GE finish or signal handler is inferred from the GE interrupt, not recorded (#325)",
     },
     "h_GetVTimerTime": {
         "status": "partial",
@@ -3673,35 +3682,42 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
+            "PSPAutotests tests/modules/selfunload/selfunload.expected (the calling thread ends with the first argument, 0x1234 or 0x800200D2 for -1; module_stop returning 1 answers 0x80020136 and 2 answers 0x80020138, and the module stays)",
             "tests/native/hle_thread_selftest.c:test_self_stop_unload_measured_forms",
+            "tests/native/hle_thread_selftest.c:test_runtime_placed_modules",
         ],
-        "limitation": "only (0, 0, NULL) and (1, 0, NULL) from a started helper's own thread "
-        "are reproduced: module_stop runs once with length zero and a null pointer, the caller "
-        "does not resume, and address lookup returns 0x8002012e after unload. For (0, 4, argp past RAM) "
+        "limitation": "the measured (0, 0, NULL) and (1, 0, NULL) and the recorded argument-block forms are "
+        "reproduced: module_stop runs once, the caller does not resume, and address lookup returns "
+        "0x8002012e after unload. For (0, 4, argp past RAM) "
         "the PSP ran module_stop with a substituted pointer and unloaded; the runtime refuses the span "
-        "with 0x80000103 and preserves the module (#2397). Other first-argument and argument-block forms, "
-        "a call from the module_start thread, sibling threads, no stop entry and a nonzero module_stop "
-        "return remain unmeasured (#341)",
+        "with 0x80000103 and preserves the module (#2397). A negative module_stop result follows uOFW; it, "
+        "a call from the module_start thread, sibling threads and no stop entry remain unmeasured (#341)",
     },
     "h_LoadModule": {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-load-missing, mc-load-no-device, mc-load-empty-path, mc-load-no-colon, mc-load-opt-partition-9, mc-load-opt-position-9)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-003: mc-load-opt-size-0, mc-load-opt-size-16)",
+            "uOFW src/kd/modulemgr/loadModuleChecks_inline.h (_checkLMOptionConditions: the option's size counts from SDK 2.08 on)",
             "uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)",
             "tests/native/hle_thread_selftest.c:test_guest_module_load_binding",
         ],
-        "limitation": "a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed",
+        "limitation": "a file that opens and is declared or host-served answers a module UID; a path that opens nothing, an unknown device, partition 9 and position 9 are refused as measured; an undeclared module is served by the host or named, not executed, and its file is not read, so one that is empty, cut off or no module loads here where the PSP recorded 0x80020130 and 0x80020148; an option of another size than 20 is refused with SDK 6.06 and loads with no version, as measured, and is refused from 2.08 on by uOFW, which is not measured; the refusal to load from the Memory Stick in a disc game is not measured",
     },
     "h_StartModule": {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-start, nostart-start-twice)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-start-own, me-busy-stop, me-args-kernel)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-start-again, mc-start-unloaded, mc-start-opt-stack-0x10, mc-start-opt-priority-5, mc-start-opt-priority-0x7f, mc-start-opt-partition-9)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-003: mc-start-opt-size-0, mc-start-opt-size-16)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
             "PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_start returning 0 answers the module id and writes status 0",
             "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",
             "tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries",
         ],
-        "limitation": "a start answers the module UID, and a start-less module refuses a second start; where module_start returns 1, 2 or a negative value the PSP recorded 0, 2 or 0x800200D2 as the result and the module gone, while this handler still answers the UID and keeps it loaded; the option block's recorded refusals and a second start of a module that has a module_start are not pinned or measured",
+        "limitation": "a start answers the module UID, a second one 0x80020001 and one of an unloaded module 0x8002012E; where module_start returns something other than 0 the module goes, as recorded; a start while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured",
     },
     "h_StopModule_Trace": {
         "status": "partial",
@@ -3711,16 +3727,18 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",
             "tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries",
         ],
-        "limitation": "a stop answers 0, writes the status only when module_stop ran, and answers 0x80020134 before a start; where module_stop returns 1, 2 or a negative value the PSP recorded 0x80020136, 2 or 0x800200D2 with the module still started, while the test here pins 0 for a nonzero status; an unknown module's code is not measured",
+        "limitation": "a stop answers 0, writes the status only when module_stop ran, and answers 0x80020134 before a start; where module_stop returns 1, another value or a negative one it answers 0x80020136, that value or 0x800200D2 and the module stays started, as recorded; a stop while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured",
     },
     "h_UnloadModule_Trace": {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-unload-started, nostart-stop-unload, nostart-lib-unload-started, stoponly-unload-started, stoponly-stop-unload)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-busy-start, me-busy-stop, me-unload-own, me-live-thread)",
+            "tests/native/hle_thread_selftest.c:test_module_unload_waits_for_a_running_entry",
             "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",
             "tests/native/hle_thread_selftest.c:test_late_prx_unload_reload_lifecycle",
         ],
-        "limitation": "a started module is refused with 0x80020138 and stays loaded, as measured; a successful unload answers 0 here where the PSP measured the module's UID; an unknown module's code and an unload with a thread still running are not measured",
+        "limitation": "a started module is refused with 0x80020138 and stays loaded, a successful unload answers the module's UID, and an unload waits for a module_start or module_stop that another thread is running, as measured; a sleeping thread of the module stays behind, as measured, while one that is ready to run stops the unload by name, which is not measured",
     },
     "h_QueryModuleInfo": {
         "status": "partial",
@@ -3736,9 +3754,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): an address in a module's text answers that module, one past its end or 0 answers 0x8002012E, a kernel address 0x800200D3",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-id-no-module, mc-id-by-address, mc-unload-loaded)",
             "tests/native/hle_thread_selftest.c:test_module_id_queries_resolve_owning_module",
         ],
-        "limitation": "owned, unowned and unloaded addresses follow the recordings; a kernel address answers 0x8002012E here where the PSP recorded 0x800200D3",
+        "limitation": "owned, unowned, unloaded and kernel addresses follow the recordings; the main program is found by its whole image, whose ends are not measured",
     },
     "h_GetModuleId": {
         "status": "partial",
@@ -3761,9 +3780,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): the caller's exit status is the status passed, the call does not return and the module is gone",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-self-stop, me-self-stop-args, me-self-stop-refused)",
             "tests/native/hle_thread_selftest.c:test_module_stop_join_failure_keeps_stop_single",
         ],
-        "limitation": "only the calling thread ends, with the status passed; module_stop does not run, the module's other threads keep running and its memory stays, where the PSP recorded one module_stop call and the module gone; the recorded refusal when module_stop returns 2 is not modeled",
+        "limitation": "called by a module's own thread, module_stop runs once with the caller's argument block, its result goes to the status word, and the module goes with the calling thread, whose waiter gets the status passed; a module_stop that returns 1 answers 0x80020136 and one that returns another value 0x80020138, with the module still started, as recorded; the main program's own exit and a module with other threads still running are not measured",
     },
     "h_LoadExecForUser_362A956B": {
         "status": "partial",
@@ -3955,7 +3975,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_AllocateFplCB": {
         "status": "partial",
         "evidence": [
-            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled, for a bad and a valid pool",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad and a valid pool",
             "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): fpl block: release, delete, cancel and timeout around a callback",
             "tests/native/hle_thread_selftest.c:test_allocate_fpl_context_precedence",
         ],
@@ -4106,8 +4126,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-free-a, fpl-free-b, and status after free)",
+            "PSPAutotests tests/threads/fpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block 0x800201B6, 0xDEADBEEF 0x800200D3, an unknown pool 0x8002019D",
+            "tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer",
         ],
-        "limitation": "valid block frees and resulting free counts are covered; invalid, unaligned, repeated, or foreign-pool frees and waiter ordering are not established by the cited cells",
+        "limitation": "valid block frees, resulting free counts and the recorded refusals are covered; that every address with bit 31 set answers as 0xDEADBEEF does is inferred; an address inside a block or in another pool (0x800201B6 here, as recorded for a VPL), a kernel address together with an unknown pool, and waiter ordering are not established by the cited cells",
     },
     "h_CancelVpl": {
         "status": "partial",
@@ -4121,8 +4143,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-B1-01: VPL pool accounting, allocation placement, and free sequence)",
+            "PSPAutotests tests/threads/vpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block of the pool 0x800201B6, 0xDEADBEEF 0x800200D3 even with an unknown pool, an unknown pool 0x8002019C",
+            "tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer",
         ],
-        "limitation": "valid frees under the measured pool accounting are covered; invalid IDs/addresses, misalignment, arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established",
+        "limitation": "valid frees under the measured pool accounting and the recorded refusals are covered; that every address with bit 31 set answers as 0xDEADBEEF does is inferred; an address that is not word-aligned (0x800201B6 here; the recording's source says that the PSP crashes), arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established",
     },
     "h_GetThreadmanIdType": {
         "status": "partial",
@@ -4199,14 +4223,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: unmet poll output and zero-bit refusal)",
         ],
-        "limitation": "the cited cells cover an unmet poll's outBits and the zero-bit refusal; other wait modes, invalid output pointers, and error precedence are not established",
+        "limitation": "the cited cells cover an unmet poll's outBits and the zero-bit refusal, and an unmet poll of a single-wait flag that has a waiter returns 0x800201B0 (pspautotests tests/threads/events/poll, issue #5681); other wait modes, invalid output pointers, and error precedence are not established",
     },
     "h_ReceiveMsgPipe": {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: blocked receiver is served directly by a sender)",
         ],
-        "limitation": "the cited cell covers a blocked receiver served by a sender; empty/short receive result sizes, invalid pointers, timeout precedence, and multiple-receiver ordering are not established",
+        "limitation": "the cited cell covers a blocked receiver served by a sender; the order of several waiting receivers follows PSPAutotests tests/threads/msgpipe/receive.expected, recorded on a PSP; empty/short receive result sizes, invalid pointers, and timeout precedence are not established",
     },
     "h_ReceiveMsgPipeCB": {
         "status": "partial",
@@ -4252,7 +4276,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: no-room, oversize, and blocked-receiver message-pipe cells)",
         ],
-        "limitation": "the cited cells cover no-room refusal, oversize refusal, and a receiver served by a sender; result-size pointers, timeout behavior, multi-waiter ordering, and all mode/error-precedence combinations are not established",
+        "limitation": "the cited cells cover no-room refusal, oversize refusal, and a receiver served by a sender; the order of several waiting senders follows PSPAutotests tests/threads/msgpipe/send.expected and data.expected, recorded on a PSP, but which waiting sender goes on when a receive makes room that only a later one fits is inferred from the order recorded for arrivals; result-size pointers, timeout behavior, and all mode/error-precedence combinations are not established",
     },
     "h_SendMsgPipeCB": {
         "status": "partial",
@@ -4277,7 +4301,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-B1-01: semaphore signal count boundaries)",
             "docs/HARDWARE_ORACLE.md (PSP-WAIT-001: sema-signal-before-deadline-late-dispatch)",
         ],
-        "limitation": "the cited cells cover selected count boundaries and waking a waiter; invalid output pointers, negative-count ranges outside the tested values, and multi-waiter ordering are not established",
+        "limitation": "the cited cells cover selected count boundaries and waking a waiter; the order of several waiters follows PSPAutotests tests/threads/scheduling/readyqueue.expected, recorded on a PSP; invalid output pointers, negative-count ranges outside the tested values, and a signal that a later FIFO waiter could take and the first cannot, are not established",
     },
     # Route-A batch 6: these remaining kernel wait/transfer rows have direct
     # cells, but their unmeasured argument and ordering branches stay partial.
@@ -4334,14 +4358,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: message-pipe buffered and empty receive cells)",
         ],
-        "limitation": "the cited message-pipe cells cover selected buffered and empty receives; result-size pointer handling, partial-mode edge cases, invalid pointers, and error precedence are not fully summarized by the public oracle row",
+        "limitation": "the cited message-pipe cells cover selected buffered and empty receives; result-size pointer handling, partial-mode edge cases, invalid pointers, and error precedence are not fully summarized by the public oracle row; that an all-or-nothing poll the waiting threads cannot serve whole moves no byte on a pipe without a buffer is inferred",
     },
     "h_TrySendMsgPipe": {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: message-pipe no-room and oversize cells)",
         ],
-        "limitation": "the cited cells cover no-room refusal, oversize refusal, and a partial-mode send; result-size pointer handling, invalid pointers, and all mode/error-precedence combinations are not established",
+        "limitation": "the cited cells cover no-room refusal, oversize refusal, and a partial-mode send; result-size pointer handling, invalid pointers, and all mode/error-precedence combinations are not established; that an all-or-nothing poll the waiting threads cannot serve whole moves no byte on a pipe without a buffer is inferred",
     },
     "h_UnlockMutex": {
         "status": "partial",
@@ -4356,18 +4380,18 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-WAIT-001: event signal/cancel before deadline and late dispatch)",
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: event flag poll/wait modes and outputs)",
         ],
-        "limitation": "the cited cells cover the named signal/cancel outcomes and selected wait modes; an unknown UID, or a UID of another kernel-object kind, returns 0x8002019A; other mode, pointer, and multi-waiter precedence is not established",
+        "limitation": "the cited cells cover the named signal/cancel outcomes and selected wait modes; a timeout of 0 that expires leaves outBits alone (pspautotests tests/threads/events/wait, issue #5681); an unknown UID, or a UID of another kernel-object kind, returns 0x8002019A; other mode, pointer, and multi-waiter precedence is not established",
     },
     "h_WaitEventFlagCB": {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): event flag block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback",
-            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): an invalid mode answers 0x80020195 and an unmatched valid flag 0x800201A7 with interrupts or dispatch disabled",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): with interrupts or dispatch disabled an invalid mode answers 0x80020195, and a bad, an unmatched and an already set flag 0x800201A7; in an interrupt handler an invalid mode, a bad and an unmatched flag answer 0x80020064",
             "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
             "tests/native/hle_thread_selftest.c:test_evf_cb_immediate",
             "tests/native/hle_thread_selftest.c:test_evf_typed_uids_and_delete",
         ],
-        "limitation": "with interrupts or dispatch disabled the recording answers 0x800201A7 for a bad flag and for an already-set pattern too, while this handler answers 0x8002019A and 0 there; timeout durations and several waiters are not pinned",
+        "limitation": "an already set flag in an interrupt handler answers 0x80020064 as a bad one does, inferred and not recorded; timeout durations and several waiters are not pinned",
     },
     "h_WaitSema": {
         "status": "partial",
@@ -4375,12 +4399,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-WAIT-001: semaphore signal/cancel before deadline and late dispatch)",
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: semaphore count and wait results)",
         ],
-        "limitation": "the cited cells cover selected count, signal/cancel, and timeout outcomes; invalid timeout pointers, negative counts, general multi-waiter ordering, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured",
+        "limitation": "the cited cells cover selected count, signal/cancel, and timeout outcomes; the arrival order on a FIFO semaphore follows PSPAutotests tests/threads/semaphores/fifo.expected, recorded on a PSP; invalid timeout pointers, negative counts, an arrival on a priority semaphore (attribute 0x100) that others wait on, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured",
     },
     "h_WaitSemaCB": {
         "status": "partial",
         "evidence": [
-            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled, for a bad semaphore, a bad count and a valid wait",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad semaphore, a bad count and a valid wait",
             "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): sema block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback",
             "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
             "tests/native/hle_thread_selftest.c:test_wait_sema_count_validation",
@@ -4424,14 +4448,24 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "runs a pending callback, then waits the full duration; the context refusal is recorded, the callback order and the delay's length are source-tested, not measured",
     },
+    "h_KernelPrintf": {
+        "status": "partial",
+        "evidence": [
+            "probe case hle-user-misc, row misc-printf (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): 0 for a plain text, for one with a number and a string, and for an empty one",
+            "tests/native/hle_thread_selftest.c:test_guest_log_framing",
+        ],
+        "limitation": "the text goes to the host log; the answer for an unreadable format, 0x80000103 here, is not measured, nor is the call with a debug console attached",
+    },
     "h_LibcClock": {
         "status": "partial",
         "evidence": [
+            "probe case hle-user-misc, row misc-time (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): over a 20 ms delay it advances with the system time, 1 microsecond apart, from another zero",
             "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcClock: OK (the value advances)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-clock, tt-libc-time)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
             "tests/native/hle_thread_selftest.c:test_delay_advances_unified_timeline",
         ],
-        "limitation": "returns the low word of the runtime's microsecond clock; the recording shows only that the value advances, not its origin or rate",
+        "limitation": "the low word of the RTC tick, as measured; the recording in libc.expected shows only that the value advances",
     },
     "h_LibcTime": {
         "status": "partial",
@@ -4439,16 +4473,17 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
         ],
-        "limitation": "NULL and valid pointers follow the recording; an invalid pointer answers 0x80000103 here where the PSP recorded 0",
+        "limitation": "NULL, a valid pointer and the recording's invalid one (0xDEADBEEF) follow it, and so does every address outside memory; a kernel address such as 0x88000000 is still taken here: the call returns the time and writes it to the memory below, and what a PSP does with one is not measured",
     },
     "h_LibcGettimeofday": {
         "status": "partial",
         "evidence": [
             "public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-time, tt-libc-second)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
             "tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free",
         ],
-        "limitation": "no PSP measurement: the seconds and microseconds come from the RTC clock, the timezone record's shape and the refusal of an unwritable span are the runtime's own",
+        "limitation": "the seconds since midnight UTC and a timezone record of 0, 0, as measured on a console five hours behind UTC; both runs were on one day, and at the next midnight the seconds count on here, which is not measured; a console with daylight saving time set and the refusal of an unwritable span are not measured",
     },
     # Interrupt-enable predicate: returns 1 when the CPU interrupt state is enabled. The selftest
     # reads it before and after SuspendIntr/ResumeIntr in the production scheduler path.
@@ -4580,7 +4615,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_ge_blocking_sync_waits_for_stalled_list",
             "tests/native/hle_thread_selftest.c:test_ge_sync_ids_match_psp",
         ],
-        "limitation": "the syncType 1 peeks (paused 4, stalled 3, 0x80000100 for an unknown id, a reset-removed list or a list after a sceGeDrawSync(0)), the 0x80000107 for other sync types and the syncType 0 results (0 at once for a completed list, no return for a list a reset removed) are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the queued peek 1 follows uofw unmeasured; a completed list's peek before any sceGeDrawSync(0) read 0 in one PSP launch and often 0x80000100 in others, and the runtime keeps 0 until a sceGeDrawSync(0); command-boundary timing is not measured",
+        "limitation": "the syncType 1 peeks (paused 4, stalled 3, 0x80000100 for an unknown id, a reset-removed list or a list after a sceGeDrawSync(0)), the 0x80000107 for other sync types and the syncType 0 results (0 at once for a completed list, no return for a list a reset removed) are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the queued peek 1 follows uofw unmeasured; a completed list's peek before any sceGeDrawSync(0) read 0 in one PSP launch and often 0x80000100 in others, and the runtime keeps 0 until a sceGeDrawSync(0); with dispatch or interrupts suspended syncType 0 returns 0x800201A7 (pspautotests tests/gpu/ge/intrsuspend, issue #5681); command-boundary timing is not measured",
     },
     "h_GeGetCmd": {
         "status": "partial",
@@ -4599,7 +4634,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_ge_blocking_sync_waits_for_stalled_list",
             "tests/native/hle_thread_selftest.c:test_ge_sync_ids_match_psp",
         ],
-        "limitation": "the mode 1 peeks (paused 2, stalled 3, 0 after a reset) and the 0x80000107 for modes 2 and -1 are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the mode 0 wait frees completed lists' slots, so their peeks read 0x80000100 afterwards (measured); after a reset of a stalled list the PSP's mode 0 returned in some launches and did not return in others, and the runtime returns",
+        "limitation": "the mode 1 peeks (paused 2, stalled 3, 0 after a reset) and the 0x80000107 for modes 2 and -1 are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the mode 0 wait frees completed lists' slots, so their peeks read 0x80000100 afterwards (measured); after a reset of a stalled list the PSP's mode 0 returned in some launches and did not return in others, and the runtime returns; with dispatch or interrupts suspended mode 0 returns 0x800201A7 (pspautotests tests/gpu/ge/intrsuspend, issue #5681)",
     },
     "h_DcacheRangeMaintenance": {
         "status": "partial",
@@ -4647,12 +4682,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_WaitThreadEndCB": {
         "status": "partial",
         "evidence": [
-            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad thread answers 0x80020197 in every context, a running one 0x800201A7 with interrupts or dispatch disabled",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad thread answers 0x80020197 in every context, a running and a never started one 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler",
             "PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): WaitThreadEndCB timeouts answer 0x800201A8",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-cb-one, tt-cb-two, tt-cb-pending, tt-cb-pending-ended, tt-cb-pending-bad-uid, tt-cb-returns-1, tt-cb-target-ends-inside, tt-cb-timeout-inside, tt-cb-timeout-after, tt-cb-timeout-0, tt-wait-suspend, tt-dispatch-off, tt-interrupts-off)",
+            "tests/native/hle_thread_selftest.c:test_psp_measured_wait_thread_end",
             "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
             "tests/native/hle_thread_selftest.c:test_wait_thread_end_cb_execution",
         ],
-        "limitation": "with interrupts or dispatch disabled a thread that is not running answers 0x800201A7 in the recording and 0x800201A2 here; the callback-aware join and the target's exit status are pinned, a callback during the join and the timeouts are not",
+        "limitation": "callbacks, timeouts, a suspended waiter and the refusals are pinned to one run; an ended thread in an interrupt handler is refused by inference, and from which SDK version on the wait type has the bit 0x100 is not measured",
     },
     "h_UmdCheckMedium": {
         "status": "partial",
@@ -4729,13 +4766,17 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-MODULE-START-001: after the module_start thread's 0x40000-byte stack is freed, sceKernelMaxFreeMemSize does not change, because the stack of the thread module_start created sits directly below the freed range)",
+            "tests/native/hle_thread_selftest.c:test_largest_free_size_is_given",
+            "tests/native/hle_thread_selftest.c:test_low_block_takes_a_gap_above_a_live_high_block",
+            "tests/native/hle_thread_selftest.c:test_random_blocks_and_largest_free_size",
+            "tests/native/hle_thread_selftest.c:test_gaps_keep_to_the_partition",
             "tests/native/hle_thread_selftest.c:test_partition_ends_at_lowest_live_stack",
             "tests/native/hle_thread_selftest.c:test_max_free_unchanged_after_top_stack_deleted",
             "tests/native/hle_thread_selftest.c:test_partition_spans_the_whole_user_partition",
             "PSPAutotests tests/sysmem/freesize.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): live Low blocks lower the value by exactly their size, a smaller freed block leaves it alone, and a block of the value allocates while one 0x100 larger does not",
             "tests/native/hle_thread_selftest.c:test_free_sizes_follow_live_blocks",
         ],
-        "limitation": "the result is the larger of the span below the lowest live thread stack and the biggest freed block; the recorded changes are reproduced, and the absolute value at boot is not measured (#341)",
+        "limitation": "the result is the largest of the span below the lowest live High block or thread stack, the biggest freed block and the biggest gap above that High block or stack, in whole 256-byte slots; the recorded changes are reproduced, and the absolute value at boot is not measured (#341)",
     },
     "h_GeSetCallback": {
         "status": "partial",
@@ -4761,16 +4802,18 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells: an owner's unlock hands ownership directly to the waiter; a self-held non-recursive timed Lock fails immediately with 0x800201CF)",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad count and a free mutex",
             "tests/native/hle_thread_selftest.c:test_lwmutex_hardware_codes",
             "tests/native/hle_thread_selftest.c:test_b23_second_round",
         ],
-        "limitation": "uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait, interrupt context and several-waiter ordering are not measured (#341)",
+        "limitation": "uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait and several-waiter ordering are not measured (#341)",
     },
     "h_LockLwMutexCB": {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/threads/lwmutex/callbacks.expected (e37443a6, recorded on a PSP): a pending callback runs before the lock blocks; the lock then answers 0 after a release, 0x800201B5 after a delete and 0x800201A8 with 0 left after a timeout",
             "PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): LockLwMutexCB timeouts of 0 to 1000 us answer 0x800201A8",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): as sceKernelLockLwMutex",
             "tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_runs_callbacks",
             "tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_overflow_after_callback",
         ],
@@ -5104,7 +5147,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/threads/callbacks/check.expected (0 with none pending; 1 with one or two pending, run in slot order; 0 from a thread whose callbacks are not pending)",
             "tests/native/hle_thread_selftest.c:test_callback_check_pump_services_pending_in_slot_order",
         ],
-        "limitation": "the result and the slot-order dispatch follow the recorded cells; nested and recursive dispatch and a check from interrupt context are not measured (#341)",
+        "limitation": "the result and the slot-order dispatch follow the recorded cells; a check inside one of the thread's own callbacks returns 0x80020064 and runs nothing (pspautotests tests/threads/callbacks/nested, issue #5681); callback-aware waits inside a callback and a check from interrupt context are not reviewed here (#341)",
     },
     "h_ReferLwMutexStatus": {
         "status": "partial",
@@ -5439,7 +5482,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/umd/api/api.expected (a stat with no valid bit 0x80010016, checked first; dispatch or interrupts disabled 0x800201A7; an already satisfied wait 0; a cancel 0x800201A9)",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a valid stat 0x80020064 in an interrupt handler, for all three waits",
+            "PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)",
             "tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat",
+            "tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state",
         ],
         "limitation": "the recorded codes and waits are reproduced; the drive states a disc swap passes through are not modelled (#341)",
     },
@@ -5447,7 +5493,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/umd/api/api.expected (as sceUmdWaitDriveStat; a timeout of 0 waits until cancelled; timeouts of 5 to 200 us end after about 250 us with 0x800201A8)",
+            "PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)",
             "tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat",
+            "tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state",
         ],
         "limitation": "as sceUmdWaitDriveStat; the timeout rounding follows the recorded buckets, not a measured rule (#341)",
     },
@@ -5455,7 +5503,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/umd/api/api.expected (as sceUmdWaitDriveStatWithTimer, with callbacks serviced; a cancel during a callback 0x800201A9)",
+            "PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)",
             "tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat",
+            "tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state",
         ],
         "limitation": "as sceUmdWaitDriveStatWithTimer; a cancel from inside the callback answering 0x800201A8 is not modelled (#341)",
     },
@@ -5978,7 +6028,7 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_CreateNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
     "h_DeleteNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
     "h_IoRename": "#5715 carries its PSP measurements (PSP-HLE-IO-NAMES-001); review it on those once they land",
-    "h_KernelPrintf": "the return value, and the result for an unreadable format, need a PSP measurement",
+    "h_KernelStdioPrintf": "answers the length of the text; the return value needs a PSP measurement",
     "h_LoadExec": "the refusals and what the next program receives need a PSP measurement",
     "h_LoadModuleByID": "no recorded cell and no test enters it through its NID; a load by descriptor needs both",
     "h_ModuleLogPrint": "one game's own log call, not a PSP function; #5787 checked it against that game, and its status as a stand-in for one title is still to be decided",

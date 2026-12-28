@@ -1700,6 +1700,10 @@ void sr_ctrl_sample(void) {
         refresh_taps = ctrl_unread_refresh_taps();
     }
     buttons |= refresh_taps;
+    /* So does a tap no guest call was handed yet: every sample of a catch-up has it (#5637). */
+    if (keyboard_took_sample) ctrl_taps_drop();
+    const uint32_t unread_taps = ctrl_unread_taps();
+    buttons |= unread_taps;
     /* The sample is final here: SR_RECORD writes it down and SR_REPLAY hands back the recorded
      * one, before anything below reads it (replay_checkpoint.h). */
     sr_replay_pad_sample(&buttons, &lx, &ly, &keyboard_took_sample);
@@ -1734,7 +1738,9 @@ void sr_ctrl_sample(void) {
      * here, which a refresh of this sample must keep. */
     s_ctrl_live_poll_ns = gui_on() ? gui_input_poll_ns() : sched_host_now_ns();
     s_ctrl_live_keyboard = keyboard_took_sample;
-    s_ctrl_live_taps = (gui_on() ? buttons & gui_consume_button_pulses() : 0u) | refresh_taps;
+    const uint32_t new_taps = (gui_on() ? buttons & gui_consume_button_pulses() : 0u) | refresh_taps;
+    s_ctrl_live_taps = new_taps | unread_taps;
+    ctrl_taps_latched(new_taps, sched_vblank_more_owed());
     if (s_ctrl_sampling_cycle) return;
     /* Stamped with the low 32 bits of the guest microsecond clock at latch. */
     ctrl_push(&s_ctrl_live, (uint32_t)sched_vtime_us());
@@ -2775,6 +2781,10 @@ static GeFinishRun *ge_finish_run_of(uint32_t owner) {
  *     UNMEASURED: this runtime runs the waiting completions after each owed VBLANK episode, so
  *     between owed VBLANKs, then as a GE interrupt ahead of any due alarm or VTimer, and again
  *     after an alarm or VTimer episode whose handler raised one (scheduler_service_pending()).
+ *     When the masked window itself owes a VBLANK and none was owed before it, the alarms and
+ *     VTimers due at the resume run first, one call each, as a PSP runs an alarm before that
+ *     VBLANK (PSP-HLE-INTR-002); the completions still follow the VBLANK, so they come after
+ *     those timers (scheduler_service_window_timers()).
  * Here the list runs at once inside sceGeListEnQueue, so without this a guest that keeps
  * interrupts off around its own GE queue bookkeeping (enqueue a list, then advance its queue) had
  * the callback run inside that bookkeeping: a callback that runs the same queue again found the
@@ -3017,8 +3027,15 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
  *     record holds the list base). Under a version set to 0x02000010 or lower, 0: uofw f7b06231
  *     src/kd/ge/ge.c _sceGeListInterrupt (MIT, reference only), UNMEASURED; the caller chooses
  *     (hle_ge.c ge_list_run).
- * The PSP runs the handler in the GE interrupt; here it runs on the thread that ran the list, as
- * the finish callback does. So this runtime takes one only where an interrupt could be taken and
+ * The PSP runs the handler in the GE interrupt, and a thread it readies runs only after the
+ * interrupt: uofw f7b06231 (MIT, reference only, UNMEASURED) calls the signal function from the GE
+ * interrupt (src/kd/ge/ge.c _sceGeListInterrupt, sceKernelCallSubIntrHandler), and its interrupt
+ * manager asks for another thread's context only where the outermost interrupt returns
+ * (src/kd/interruptman/start.S, the hook at mod_0400). The finish callback of the same interrupt
+ * gets the interrupt-context code from a GE wait on a PSP (pspautotests tests/gpu/ge/intrsuspend).
+ * Here it runs on the host stack of the thread that ran the list, but as an interrupt episode
+ * (sched_interrupt_handler_enter): no thread switch and no other interrupt before it returns, and a
+ * call that would wait is refused as in any interrupt handler (hle.c hle_wait_refused). This runtime takes one only where an interrupt could be taken and
  * no GE interrupt handler is running: with the CPU's interrupts enabled, outside an interrupt
  * handler, outside a finish callback and its waiting completions, and outside another signal
  * handler (one at a time, so a handler is never entered from inside one and the host never
@@ -3027,6 +3044,19 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
  * calls of sceGe stop by name too (hle_ge.c ge_signal_reentry_stop), as does a finish
  * completion that would be delivered then. */
 int ge_signal_handler_running(void) { return s_ge_signal_depth != 0; }
+
+/* 1 when the caller is inside an interrupt handler as a PSP counts one: an interrupt episode, or a
+ * GE finish or signal handler, which a PSP runs in the GE interrupt and this runtime runs on the
+ * thread that ran the list. The records: a finish handler waits for the CPU's interrupts
+ * (display-ge-mask, docs/ARCHITECTURE.md) and gets the interrupt-context code 0x80020064 from both
+ * GE waits (pspautotests tests/gpu/ge/intrsuspend, as read in the review of issue #5681). That a
+ * signal handler counts too is inferred: the GE driver calls it from the same interrupt. Another
+ * thread that runs while such a handler blocks is not inside it. */
+int hle_in_interrupt_handler(void) {
+    const uint32_t uid = sched_current_uid();
+    return sched_servicing_interrupts() || ge_finish_run_of(uid) != NULL ||
+           (s_ge_signal_depth && s_ge_signal_owner == uid);
+}
 
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2) {
     const char *name = behaviour == 0x01u ? "GE SIGNAL HANDLER_SUSPEND" : "GE SIGNAL HANDLER_CONTINUE";
@@ -3054,7 +3084,9 @@ int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint3
                 cbid, behaviour, id, fn, arg, a2);
     s_ge_signal_depth = 1;
     s_ge_signal_owner = owner;
+    const SrSchedHandlerFrame frame = sched_interrupt_handler_enter();
     ge_call_guest(s, fn, id, arg, a2);
+    sched_interrupt_handler_leave(frame);
     s_ge_signal_depth = 0;
     return s->flow_kind != SR_FLOW_FATAL;
 }

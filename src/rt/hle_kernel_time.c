@@ -104,7 +104,11 @@ static uint32_t h_StopVTimer(CpuState *s) {
 }
 
 static uint32_t h_DeleteVTimer(CpuState *s) {
-    /* a0=uid. The UID is never reissued (sr_alloc_uid), so a deleted UID stays unknown. */
+    /* a0=uid. pspautotests tests/threads/vtimers/interrupt (issue #5681): refused inside an interrupt
+     * handler, uid 0 too, so the context comes before the uid. That a GE handler gets the same
+     * code is inferred from its interrupt context (hle_in_interrupt_handler). */
+    if (hle_in_interrupt_handler()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+    /* The UID is never reissued (sr_alloc_uid), so a deleted UID stays unknown. */
     VTimer *t = vtimer_lookup(A0);
     if (!t) return VTIMER_BAD_ID;
     memset(t, 0, sizeof *t);
@@ -392,9 +396,12 @@ static uint32_t h_USec2SysClockWide(CpuState *s) {
     s->r[3] = 0u;
     return A0;
 }
+/* sceKernelLibcTime(out) returns the time and writes it to a pointer that is not NULL. For one that
+ * cannot be written a PSP returned 0, not an error code (PSPAutotests tests/misc/libc.expected,
+ * e37443a6, recorded on a PSP). */
 static uint32_t h_LibcTime(CpuState *s) {
     (void)s;
-    if (A0 && !sr_guest_span_writable(A0, 4u)) return RTC_ILLEGAL_ADDR;
+    if (A0 && !sr_guest_span_writable(A0, 4u)) return 0u;
     uint64_t tick = rtc_now_tick();
     uint64_t seconds = tick >= RTC_UNIX_EPOCH_TICK
         ? (tick - RTC_UNIX_EPOCH_TICK) / 1000000u : 0u;
@@ -402,30 +409,31 @@ static uint32_t h_LibcTime(CpuState *s) {
     if (A0) MEM_W32(A0, value);
     return value;
 }
-/* The PSP libc clock surface uses the same one-million-tick-per-second unit as
- * sceKernelGetSystemTime; it is an elapsed guest CPU-time value, not Unix time. */
-static uint32_t h_LibcClock(CpuState *s) { (void)s; return (uint32_t)now_usec(); }
-/* Fill a struct timeval {sec, usec} and struct timezone {minuteswest,dsttime}.
- * Both spans are preflighted before any write. The timezone record carries the
- * system profile's settings in the BSD shape (minutes west of UTC, standard
- * offset only, and the daylight flag); what the PSP itself writes there is
- * unmeasured. */
+/* The low word of the RTC's tick, not the system time (PSP-HLE-THREAD-TIME-001 and -002 tt-libc-clock and
+ * tt-libc-time: sceRtcGetCurrentTick read next is 14 and 12 ms on, while the system time differs from it by a
+ * figure that is another in each run). */
+static uint32_t h_LibcClock(CpuState *s) { (void)s; return (uint32_t)rtc_now_tick(); }
+/* Fill a struct timeval {sec, usec} and struct timezone {minuteswest,dsttime}. The seconds are those since
+ * midnight UTC, not since 1970, and the timezone record is 0, 0 on a console whose local clock is five
+ * hours behind UTC (PSP-HLE-THREAD-TIME-001 and -002 tt-libc-time, tt-libc-second).
+ * Both runs were on one day, so what a PSP does at the next midnight is not known. Here the seconds count on
+ * from the midnight before the program started: after a jump from 86399 to 0, a game that waits for a
+ * difference would wait for a day.
+ * Both spans are preflighted before any write; the refusal is unmeasured. */
 static uint32_t h_LibcGettimeofday(CpuState *s) {
     (void)s;
     if (A0 && !sr_guest_span_writable(A0, 8u)) return RTC_ILLEGAL_ADDR;
     if (A1 && !sr_guest_span_writable(A1, 8u)) return RTC_ILLEGAL_ADDR;
     uint64_t tick = rtc_now_tick();
-    uint64_t unix_usec = tick >= RTC_UNIX_EPOCH_TICK ? tick - RTC_UNIX_EPOCH_TICK : 0u;
+    const uint64_t midnight = rtc_start_midnight_tick();
+    const uint64_t usec = tick >= midnight ? tick - midnight : 0u;
     if (A0) {
-        MEM_W32(A0, (uint32_t)(unix_usec / 1000000u));
-        MEM_W32(A0 + 4u, (uint32_t)(unix_usec % 1000000u));
+        MEM_W32(A0, (uint32_t)(usec / 1000000u));
+        MEM_W32(A0 + 4u, (uint32_t)(usec % 1000000u));
     }
     if (A1) {
-        int32_t zone;
-        uint32_t daylight;
-        (void)psp_profile_local_offset_minutes(&zone, &daylight);
-        MEM_W32(A1, 0u - (uint32_t)zone);
-        MEM_W32(A1 + 4u, daylight);
+        MEM_W32(A1, 0u);
+        MEM_W32(A1 + 4u, 0u);
     }
     return 0;
 }

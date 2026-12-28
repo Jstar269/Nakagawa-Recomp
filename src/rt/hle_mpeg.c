@@ -987,10 +987,14 @@ static uint32_t psmf_set_psmf(CpuState *s) {
     if (!guest_cstr(A1, path, sizeof(path))) return PSMF_ERR_PARAM;
     uint32_t lba = 0, sz = 0;
     uint8_t h[2048];
+    /* pspautotests tests/video/psmfplayer/setpsmf (issue #5681) records one code for a file that does
+     * not exist (its path is on host0:), for a directory and for a file with invalid data. A file too
+     * short for a header, one that cannot be read and any file on another device than the disc, which
+     * this player does not read, get the same code; those are not recorded. */
     if (iso_lookup(path, &lba, &sz) != 0 || sz < sizeof(h) ||
         iso_read(lba, 0, h, sizeof(h)) != (int)sizeof(h) ||
         !psmf_parse_header(p, h, sizeof(h)))
-        return PSMF_ERR_PARAM;
+        return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
     if (p->producer) sr_psmf_producer_close(p->producer);
     p->producer = NULL;
     p->source.lba = lba;
@@ -1042,12 +1046,13 @@ static uint32_t h_PsmfStart(CpuState *s) {
     uint32_t d = A1, vc = MEM_R32(d), vs = MEM_R32(d + 4), ac = MEM_R32(d + 8), as = MEM_R32(d + 12);
     int32_t mode = (int32_t)MEM_R32(d + 16), speed = (int32_t)MEM_R32(d + 20), pts = (int32_t)A2;
     if (mode < 0 || mode > PSMF_PLAY_MODE_REWIND || vs >= p->videoStreams ||
-        (p->audioStreams ? (as >= p->audioStreams) : (as > 0 && as != (uint32_t)-1)))
+        (p->audioStreams && as >= p->audioStreams))
         return PSMF_ERR_CONFIG;
     if (vc && vc != PSMF_VIDEO_CODEC_AVC) return PSMF_ERR_STREAM;
     /* An audio codec of 1 is the other value the reference player accepts. */
     if (p->audioStreams && ac != 1 && ac != PSMF_AUDIO_CODEC_ATRAC3PLUS) return PSMF_ERR_STREAM;
-    if (!p->audioStreams && ac != 0) return PSMF_ERR_STREAM;
+    /* A movie without sound starts whatever sound format is named, and with sound stream 1 (pspautotests
+     * tests/video/psmfplayer/start, issue #5681); that it takes every other stream number is inferred. */
     if (p->playerVersion == PSMF_PLAYER_VERSION_BASIC && pts != 0) return PSMF_ERR_PARAM;
     p->videoCodec = vc;
     p->videoStreamNum = vs;
@@ -1557,6 +1562,14 @@ static void hle_register_mpeg_ring_handlers(void) {
     sr_hle_register(0xb5f6dc87, "sceMpegRingbufferAvailableSize", h_MpegRingbufferAvailable);
     sr_hle_register(0xfe246728, "sceMpegGetAvcAu", h_MpegGetAvcAu);
 }
+static void hle_register_mpeg_stream_handlers(void) {
+    sr_hle_register(0x42560f23, "sceMpegRegistStream", h_MpegRegistStream);
+    sr_hle_register(0x591a4aa2, "sceMpegUnRegistStream", h_MpegUnRegistStream);
+}
+static void hle_register_mpeg_atrac_handlers(void) {
+    sr_hle_register(0xe1ce83a7, "sceMpegGetAtracAu", h_MpegGetAtracAu);
+    sr_hle_register(0x800c44df, "sceMpegAtracDecode", h_MpegAtracDecode);
+}
 static void hle_register_mpeg_stream_size_handlers(void) {
     sr_hle_register(0x611e9e11, "sceMpegQueryStreamSize", h_MpegQueryStreamSize);
     sr_hle_register(0xd7a29f46, "sceMpegRingbufferQueryMemSize", h_MpegRingbufferQueryMemSize);
@@ -1596,6 +1609,11 @@ void sr_hle_test_register_mpeg_ring_handlers(void) {
     hle_register_mpeg_stream_offset_handler();
     hle_register_mpeg_ring_handlers();
 }
+/* The stream registration and ATRAC imports a whole movie needs beside the ring's (#279, #286). */
+void sr_hle_test_register_mpeg_movie_handlers(void) {
+    hle_register_mpeg_stream_handlers();
+    hle_register_mpeg_atrac_handlers();
+}
 /* The ES-buffer and stream-size queries, so the fixture enters them through sr_syscall with the
  * production argument marshalling. */
 void sr_hle_test_register_mpeg_es_handlers(void) {
@@ -1611,8 +1629,7 @@ void hle_register_init_mpeg(void) {
     hle_register_mpeg_init_finish_handlers();
     sr_hle_register(0xc132e22f, "sceMpegQueryMemSize", h_MpegQueryMemSize);
     hle_register_mpeg_create_delete_handlers();
-    sr_hle_register(0x42560f23, "sceMpegRegistStream", h_MpegRegistStream);
-    sr_hle_register(0x591a4aa2, "sceMpegUnRegistStream", h_MpegUnRegistStream);
+    hle_register_mpeg_stream_handlers();
     hle_register_mpeg_stream_offset_handler();
     hle_register_mpeg_stream_size_handlers();
     hle_register_mpeg_ycbcr_handlers();
@@ -1624,10 +1641,9 @@ void hle_register_init_mpeg(void) {
      * through hle_register_mpeg_shared_handlers(). */
     hle_register_mpeg_shared_handlers();
     hle_register_mpeg_ring_handlers();
-    sr_hle_register(0xe1ce83a7, "sceMpegGetAtracAu", h_MpegGetAtracAu);
+    hle_register_mpeg_atrac_handlers();
     hle_register_mpeg_avc_decode_handler();
     hle_register_mpeg_userdata_handlers();
-    sr_hle_register(0x800c44df, "sceMpegAtracDecode", h_MpegAtracDecode);
     hle_register_mpeg_es_buffer_handlers();
 }
 #endif

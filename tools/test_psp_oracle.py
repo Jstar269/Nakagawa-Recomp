@@ -4061,7 +4061,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213, 280}
+                         | {204, 206, 207, 208, 209, 211, 213, 216, 280}
                          | {270, 271, 272, 273, 274, 1272}
                          | {285, 286, 287, 288}
                          | {260, 261, 262}
@@ -5364,6 +5364,10 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
                 # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
                 "PSP-HLE-HPRM-002",
+                # The 2026-12-23 (UTC) hle-intr-order run of 6f5ee9fbc (#325, boot 363, XMB context).
+                "PSP-HLE-INTR-002",
+                # The 2026-12-23 (UTC) dma-timing-large runs of 9fa372c2f (#303, boots 352 and 353).
+                "PSP-DMAC-003",
                 # The 2026-12-25 (UTC) sas-key run of 972c8d53f (#5651, boot 374, game context, ARK 5.3.1).
                 "PSP-SAS-005",
                 # The sas-next run of 3cac63e9f (#6062, boot 376, game context) on 2026-12-26 (UTC).
@@ -8454,10 +8458,12 @@ class HleMeasureProbeTests(unittest.TestCase):
     def test_case_ids_are_registered_once_and_match_the_families(self) -> None:
         pairs = re.findall(r"else ifeq \(\$\(CASE\),(hle-[a-z0-9-]+)\)\nCASE_ID = (\d+)",
                            self.makefile)
-        # The HLE issue cells (106-107) are routed too, from their own source.
+        # The HLE issue cells (106-107) and the interrupt order cells (216, HleIntrOrderProbeTests)
+        # are routed too, from their own source.
         # The self stop-unload helper PRX (case 172) and the no-start helper PRXs (cases 197-199)
         # are built from their own sources, not families.
-        registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-self-stop-helper", 172),
+        registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-intr-order", 216),
+                      ("hle-self-stop-helper", 172),
                       ("hle-nostart-helper", 197), ("hle-stoponly-helper", 198),
                       ("hle-nostart-lib-helper", 199), ("hle-module-calls-helper", 242),
                       *((case, case_id) for case, case_id, *_ in ModuleThreadCallsProbeTests.CASES),
@@ -10243,7 +10249,7 @@ class HleIssuesProbeTests(unittest.TestCase):
             "HLE_CASE_NULL_CODE_REGISTRATION", "HLE_CASE_NULL_THREAD_INVOCATION",
             "HLE_CASE_NULL_CALLBACK_INVOCATION",
         ]
-        for macro in ["HLE_CASE_VFPU_FORMS", "HLE_CASE_INTR_CAUSE", "HLE_CASE_CPU_EDGES",
+        for macro in ["HLE_CASE_VFPU_FORMS", "HLE_CASE_INTR_CAUSE", "HLE_CASE_CPU_EDGES", "HLE_CASE_INTR_ORDER",
                       *new_macros, *reversed(macros)]:
             start = text.rindex(f"#if PSP_ORACLE_CASE == {macro}\n")
             end = text.index(f"#endif /* {macro} */", start) + len(f"#endif /* {macro} */")
@@ -10437,6 +10443,7 @@ class HleIssuesProbeTests(unittest.TestCase):
             "(uint32_t)(sceKernelGetSystemTimeLow() - t0) < us",
             "(uint32_t)(sceKernelGetSystemTimeLow() - base) < us",
             "(uint32_t)(sceKernelGetSystemTimeLow() - start) < CE_COUNT_WINDOW_US",
+            "(uint32_t)(sceKernelGetSystemTimeLow() - from) < us",
         ]))
         for banned in ("for (;;)", "do {", "goto ", "malloc(", "sceKernelAllocPartitionMemory"):
             self.assertNotIn(banned, code)
@@ -10480,7 +10487,7 @@ class HleIssuesProbeTests(unittest.TestCase):
         helpers = {name for name, body in functions.items()
                    if self.MEASURED_CALL_RE.search(body) and "hle_step(" not in body
                    and name not in self.HANDLERS}
-        self.assertEqual(helpers, {"ic_vbl_align", "ca_snap", "ce_kernel"})
+        self.assertEqual(helpers, {"ic_vbl_align", "ca_snap", "ce_kernel", "io_alarm"})
         event_re = re.compile(r"\bhle_step\(|\bhle_record\(|" + self.MEASURED_CALL_RE.pattern
                               + r"|\b(?:" + "|".join(sorted(helpers)) + r")\(")
         checked = 0
@@ -11715,7 +11722,7 @@ class IntrCellsRuntimeContractTests(unittest.TestCase):
 
     def test_vtimer_return_below_100us_reschedules_100us_on(self) -> None:
         self.assertIn("#define VTIMER_MIN_DELAY_US 100u", self.hle)
-        body = self._body(self.hle, "static void vtimer_service_one(void)")
+        body = self._body(self.hle, "static void vtimer_service_one(uint32_t only)")
         self.assertIn("t->schedule = scheduled + (delay < VTIMER_MIN_DELAY_US ? VTIMER_MIN_DELAY_US : delay);",
                       body)
 
@@ -15161,7 +15168,7 @@ class DmaTimingProbeTests(unittest.TestCase):
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         cls.manifest = json.loads((root / "tools" / "psp_oracle" / "manifest.json")
                                   .read_text(encoding="utf-8"))
-        start = cls.probe.index("#if PSP_ORACLE_CASE == DMAC_CASE_TIMING\n\n")
+        start = cls.probe.index("/* What both cases use. */")
         end = cls.probe.index("#endif /* DMAC_CASE_TIMING */", start)
         cls.section = _c_code(cls.probe[start:end])
 
@@ -15260,6 +15267,66 @@ class DmaTimingProbeTests(unittest.TestCase):
         self.assertEqual(row["prx"], "dma_timing.prx")
         self.assertEqual(row["diagnostic_case_ids"], ["dma-timing"])
         self.assertEqual(row["issues"], [303])
+
+
+class DmacTimingLargeProbeTests(unittest.TestCase):
+    """CASE=dma-timing-large (211, PSP-DMAC-003) in probe_dmac_timing.c (#303): DMAC time for up to
+    8 MiB at both bus clocks, main RAM only, so the case needs no empty scanout."""
+
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.probe = probe_source(fixture / "probe_dmac_timing.c")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == DMAC_CASE_TIMING_LARGE\n\n")
+        cls.section = _c_code(cls.probe[start:cls.probe.index("#endif /* DMAC_CASE_TIMING_LARGE */", start)])
+
+    def test_route_and_the_log_the_runner_reads(self) -> None:
+        self.assertIn("else ifeq ($(CASE),dma-timing-large)\nCASE_ID = 211\n", self.makefile)
+        self.assertIn("else ifeq ($(CASE),dma-timing-large)\nTARGET = $(BUILD_DIR)/dma_timing_large\n"
+                      "OBJS = $(BUILD_DIR)/probe_dmac_timing.o $(BUILD_DIR)/threadman_user_imports.o\n",
+                      self.makefile)
+        self.assertIn("#define DMAC_CASE_TIMING_LARGE 211\n", self.probe)
+        # The runner names a dma-* case's log dmac_*; another name reads as a probe that never ended.
+        log = _campaign_host0_log_path(Path("/scratch"), "dma-timing-large").name
+        self.assertIn('#define HLE_CAMPAIGN_ID "dma-timing-large"\n#define HLE_TEST_ID "PSP-DMAC-003"\n'
+                      f'#define HLE_LOG "host0:/{log}"', self.probe)
+        self.assertEqual(_campaign_completeness_contract("dma-timing-large"), "strict-golden-sequence")
+
+    def test_only_owned_main_ram_and_volatile_clocks(self) -> None:
+        self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)), {
+            "scePowerSetClockFrequency", "scePowerGetCpuClockFrequencyInt",
+            "scePowerGetBusClockFrequencyInt"})
+        self.assertNotIn("DT_VRAM", self.section)
+        self.assertNotIn("DT_API_TRY", self.section)
+        for banned in ("while (", "for (;;)", "goto ", "malloc("):
+            self.assertNotIn(banned, self.section)
+        run = " ".join(_c_function_bodies(self.section)["hle_run"].split())
+        # Both blocks hold the largest request, its offset and the guard after it.
+        self.assertIn("s_dt_a = dt_alloc(0, \"dt-large-a\", DT_LARGE_CAP);", run)
+        self.assertIn("s_dt_b = dt_alloc(1, \"dt-large-b\", DT_LARGE_BLOCK);", run)
+        self.assertLess(run.index("return 0;"), run.index("dt_time_cell("))
+        # The clocks found are put back before the last cells.
+        self.assertLess(run.index('dt_clock("clk-restore", cpu, bus)'), run.index("s_dt_apart[k]"))
+
+    def test_stream_is_the_registry(self) -> None:
+        spec, counts = CAMPAIGN_PROBE_CASES["dma-timing-large"]
+        self.assertEqual(spec.test_id, "PSP-DMAC-003")
+        sizes = re.search(r"s_dt_large\[8\] = \{([^}]*)\}", self.section)
+        apart = re.search(r"s_dt_apart\[4\] = \{([^}]*)\}", self.section)
+        self.assertEqual(tuple(int(v.strip().rstrip("u"), 16) for v in _matched(sizes).group(1).split(",")),
+                         parse_golden.DMA_TIMING_LARGE_SIZES)
+        self.assertEqual(tuple(int(v.strip().rstrip("u"), 16) for v in _matched(apart).group(1).split(",")),
+                         parse_golden.DMA_TIMING_LARGE_APART)
+        self.assertEqual(len(spec.ordered_cases), 1 + 2 * 9 + 1 + 4 + 1)
+        self.assertEqual(spec.ordered_cases[:3], ("tl-setup", "clk-111", "tl-111-001000"))
+        self.assertEqual(spec.ordered_cases[-6:], ("clk-restore", "tp-0040", "tp-1000", "tp-2000",
+                                                   "tp-8000", "dma-timing-large-done"))
+        self.assertEqual((counts["tl-setup"], counts["clk-166"], counts["tl-166-800000"]), (5, 3, 13))
 
 
 class MemoryEdgeProbeTests(unittest.TestCase):
@@ -17220,7 +17287,9 @@ class XmbVramRefusalTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
         cls.ge = _c_code(probe_source(fixture / "probe_ge_sample.c"))
-        cls.dmac = _c_code(probe_source(fixture / "probe_dmac_timing.c"))
+        # dma-timing's part of the file; the dma-timing-large section after it uses no VRAM.
+        dmac = _c_code(probe_source(fixture / "probe_dmac_timing.c"))
+        cls.dmac = dmac[:dmac.index("#if PSP_ORACLE_CASE == DMAC_CASE_TIMING_LARGE\n\n")]
 
     def _section(self, case: str) -> dict[str, str]:
         macro = self.MACROS[case]
@@ -19122,6 +19191,74 @@ class CpuEdgesProbeTests(unittest.TestCase):
             self.assertEqual(len(pairs), sum(1 for row in rows if re.fullmatch(rf"{op}-\d\d", row)))
         self.assertEqual(re.findall(r'ce_llsc\("([a-z-]+)"', self.section),
                          [row for row in rows if row.startswith("llsc-")])
+
+
+class HleIntrOrderProbeTests(unittest.TestCase):
+    """CASE=hle-intr-order (216, PSP-HLE-INTR-002) in probe_hle_issues.c (#325): two interrupt sources
+    at once. User mode only, windows and held handlers inside what hle-intr-cells measured, and
+    everything a pass installs removed in that pass."""
+
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.probe = probe_source(fixture / "probe_hle_issues.c")
+        start = cls.probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_INTR_ORDER\n")
+        cls.section = _c_code(cls.probe[start:cls.probe.index("#endif /* HLE_CASE_INTR_ORDER */", start)])
+
+    def test_route_registration_and_log(self) -> None:
+        self.assertIn("else ifeq ($(CASE),hle-intr-order)\nCASE_ID = 216\n", self.makefile)
+        self.assertIn("#define HLE_CASE_INTR_ORDER 216\n", self.probe)
+        log = _campaign_host0_log_path(Path("/scratch"), "hle-intr-order").name
+        self.assertIn('#define HLE_CAMPAIGN_ID "hle-intr-order"\n#define HLE_TEST_ID "PSP-HLE-INTR-002"\n'
+                      f'#define HLE_LOG "host0:/{log}"', self.probe)
+        self.assertIn("hle-intr-order", parse_golden.HLE_OBSERVATION_CASES)
+        self.assertEqual(_campaign_completeness_contract("hle-intr-order"), "strict-golden-sequence")
+
+    def test_link_gate_pins_the_imports_exactly(self) -> None:
+        start = _matched(re.search(r"^ifeq \(\$\(CASE\),hle-intr-order\)\n", self.makefile, re.MULTILINE)).start()
+        block = self.makefile[start:self.makefile.index("\nendif\n", start)]
+        self.assertEqual(dict(re.findall(r"--exact-library (\w+)=([0-9A-Fx,]+)", block)), {
+            "InterruptManager": "0xCA04A2B9,0xD61E6961,0xFB8E22EC,0x8A389411",
+            "Kernel_Library": "0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B",
+        })
+        self.assertIn("--forbid-library KUBridge --forbid-library SystemCtrlForUser", block)
+        self.assertNotRegex(self.section, r"kuKernelCall|__asm__|asm\s*\(")
+
+    def test_rows_are_the_cell_table_and_every_window_is_short(self) -> None:
+        cells = re.findall(r'\{"([a-z-]+)", ([^}]*)\}', self.section)
+        self.assertEqual(tuple(name for name, _ in cells), parse_golden.HLE_INTR_ORDER_CELLS)
+        spec, counts = CAMPAIGN_PROBE_CASES["hle-intr-order"]
+        self.assertEqual(spec.ordered_cases[:3], ("vbl-register", "free-alarms-p0", "free-alarms-p1"))
+        self.assertEqual(spec.ordered_cases[-2:], ("vbl-release", "hle-intr-order-done"))
+        self.assertEqual(counts["hold-alarm-alarm-p2"], 42)
+        self.assertIn("#define IO_LOG 12u\n#define IO_PASSES 3u\n", self.section)
+        for name, fields in cells:
+            values = [field.strip().rstrip("u") for field in fields.split(",")]
+            self.assertLessEqual(int(values[4]), 20000, name)
+            # The thread wakes up to 3.4 ms after its VBLANK: an earlier due time has passed by then
+            # (boot 362: a wrapped delay, and a pass with no alarm call).
+            for due in values[:3]:
+                self.assertTrue(due.startswith("IO_FRAME_US") or due == "0" or int(due) >= 4000, name)
+        self.assertIn('hle_record(name, w[5] == armed ? "PASS" : "FAIL", entries, w, IO_WORDS);', self.section)
+        self.assertEqual(self.section.count("sceKernelSetAlarm("), 1)  # through io_left
+        self.assertEqual(re.findall(r"= 3000u;", self.section), ["= 3000u;"])  # the only hold
+
+    def test_a_pass_removes_what_it_installs(self) -> None:
+        bodies = _c_function_bodies(self.section)
+        body = bodies["io_pass"]
+        self.assertNotIn("return", body)
+        self.assertLess(body.index("sceKernelCpuSuspendIntr("), body.index("sceKernelCpuResumeIntr(flags)"))
+        for name in ("sceKernelCancelAlarm(a)", "sceKernelCancelAlarm(b)", "sceKernelStopVTimer(vt)",
+                     "sceKernelDeleteVTimer(vt)"):
+            self.assertLess(body.index("sceKernelCpuResumeIntr(flags)"), body.index(name))
+        run = bodies["hle_run"]
+        self.assertLess(run.index("sceKernelRegisterSubIntrHandler("), run.index("sceKernelReleaseSubIntrHandler("))
+        self.assertIn("if (slot >= 0) {", run[:run.index("sceKernelDisableSubIntr(")][-120:])
 
 
 class CostsProbeTests(unittest.TestCase):
@@ -24904,6 +25041,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
+            ("hle-intr-order", "PSP-HLE-INTR-002", "MEASURED"),
             ("cpu-costs", "PSP-CPU-COSTS-001", "NOT_RUN"),
             ("thread-costs", "PSP-THREAD-COSTS-001", "CAPTURED"),
             ("scratch-costs", "PSP-CPU-COSTS-002", "NOT_RUN"),
@@ -24911,6 +25049,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "NOT_RUN"),
             ("hle-font-faults", "PSP-HLE-FONT-CALLS-002", "CAPTURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
+            ("dma-timing-large", "PSP-DMAC-003", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),

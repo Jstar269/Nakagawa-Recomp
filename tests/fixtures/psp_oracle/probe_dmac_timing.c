@@ -2,7 +2,7 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 //
 // sceDmacMemcpy / sceDmacTryMemcpy transfer time and busy-channel cells for the PSP-3000
-// oracle, one PRX and one launch:
+// oracle, one PRX and one launch per case:
 //   CASE=dma-timing (PSP-DMAC-002, #303): how long a transfer keeps its caller and the
 //     channel busy, by size, source/destination memory (main RAM or VRAM) and alignment;
 //     what a Try refused with BUSY leaves in its destination; whether BUSY is decided
@@ -10,8 +10,11 @@
 //     callers queued behind a pending transfer are served; how long a lower-priority
 //     thread sees the channel busy; and, call by call from 0x10 to 0x10000 bytes, which
 //     sizes a Try refuses and a blocking call waits for while another transfer is pending.
+//   CASE=dma-timing-large (PSP-DMAC-003, #303): dma-timing's uncontended time cell for
+//     requests of up to 8 MiB at 111 and 166 MHz bus clock, main RAM to main RAM. Its own
+//     section; see there.
 //
-// Memory: three 0x110000-byte blocks from user partition 2 (A, B, C) and the two 1 MiB
+// Memory (dma-timing): three 0x110000-byte blocks from user partition 2 (A, B, C) and the two 1 MiB
 // halves of VRAM (0x04000000 and 0x04100000). The CPU fills and checks every byte through
 // the uncached mirrors (address | 0x40000000) and the cached alias of every DMA span is
 // written back and invalidated before each call, so a stale cache line can neither feed
@@ -27,7 +30,7 @@
 // that does not end within its bound is recorded and terminated. The probe writes only its
 // own RAM blocks, the 2 MiB of VRAM and host0 logs.
 //
-// Context (#3343): the 2 MiB of VRAM hold the XMB's display buffers and live XMB data (a
+// Context of dma-timing (#3343): the 2 MiB of VRAM hold the XMB's display buffers and live XMB data (a
 // 2026-11-30 launch of another probe faulted the XMB's graphics thread on a fill of
 // 0x110000..0x13ffff, and the console froze later). The probe therefore runs only when
 // sceDisplayGetFrameBuf reports no framebuffer scanned out (result >= 0 and a null address:
@@ -58,11 +61,16 @@ PSP_HEAP_SIZE_KB(64);
 #endif
 
 #define DMAC_CASE_TIMING 118
+#define DMAC_CASE_TIMING_LARGE 211
 
 #if PSP_ORACLE_CASE == DMAC_CASE_TIMING
 #define HLE_CAMPAIGN_ID "dma-timing"
 #define HLE_TEST_ID "PSP-DMAC-002"
 #define HLE_LOG "host0:/dmac_timing_log.txt"
+#elif PSP_ORACLE_CASE == DMAC_CASE_TIMING_LARGE
+#define HLE_CAMPAIGN_ID "dma-timing-large"
+#define HLE_TEST_ID "PSP-DMAC-003"
+#define HLE_LOG "host0:/dmac_timing_large_log.txt"
 #else
 #error probe_dmac_timing.c has no case for this PSP_ORACLE_CASE
 #endif
@@ -92,7 +100,7 @@ int module_stop(SceSize args, void *argp)
 }
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == DMAC_CASE_TIMING
+/* What both cases use. */
 
 #define DT_API_MEMCPY 0u
 #define DT_API_TRY 1u
@@ -111,79 +119,13 @@ int module_stop(SceSize args, void *argp)
 #define DT_JOIN_TIMEOUT_US 2000000u    /* a worker that has not ended after 2 s is terminated */
 #define DT_POLL_MAX 200000u            /* b4: Try polls before the cell gives up */
 
-static uint32_t s_dt_a, s_dt_b, s_dt_c;    /* cached base addresses of the three RAM blocks */
+static uint32_t s_dt_a, s_dt_b;    /* cached base addresses of the first two RAM blocks */
 static SceUID s_dt_blocks[3] = {-1, -1, -1};
-
-typedef struct DtJob {
-    uint32_t api, dst, src, n;
-    volatile uint32_t entered, returned, result, enter_us, exit_us;
-} DtJob;
-
-static DtJob s_dt_jobs[3];
 
 static int dt_call(uint32_t api, uint32_t dst, uint32_t src, uint32_t n)
 {
     return api == DT_API_TRY ? sceDmacTryMemcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n)
                              : sceDmacMemcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
-}
-
-static int dt_worker(SceSize args, void *argp)
-{
-    const uint32_t index = args == sizeof(uint32_t) ? *(const uint32_t *)argp : 0u;
-    DtJob *job = &s_dt_jobs[index < 3u ? index : 0u];
-    job->enter_us = sceKernelGetSystemTimeLow();
-    job->entered = 1;
-    job->result = (uint32_t)dt_call(job->api, job->dst, job->src, job->n);
-    job->exit_us = sceKernelGetSystemTimeLow();
-    job->returned = 1;
-    return 0;
-}
-
-static void dt_job(uint32_t index, uint32_t api, uint32_t dst, uint32_t src, uint32_t n)
-{
-    DtJob *job = &s_dt_jobs[index];
-    job->api = api;
-    job->dst = dst;
-    job->src = src;
-    job->n = n;
-    job->entered = 0;
-    job->returned = 0;
-    job->result = 0;
-    job->enter_us = 0;
-    job->exit_us = 0;
-}
-
-/* Create and start worker `index` at `priority`; a stronger priority than main's runs at
-   once and is left blocked inside its DMAC call. Returns the thread UID or the error. */
-static SceUID dt_start(uint32_t index, int priority)
-{
-    const SceUID thread = sceKernelCreateThread("dt-worker", dt_worker, priority, 0x2000,
-                                                THREAD_ATTR_USER, NULL);
-    if (thread < 0) {
-        return thread;
-    }
-    uint32_t arg = index;
-    const int started = sceKernelStartThread(thread, sizeof(arg), &arg);
-    if (started < 0) {
-        sceKernelDeleteThread(thread);
-        return started;
-    }
-    return thread;
-}
-
-/* Bounded join: 1 when the worker ended, 0 when it had to be terminated. */
-static int dt_join(SceUID thread)
-{
-    if (thread < 0) {
-        return 1;
-    }
-    SceUInt timeout = DT_JOIN_TIMEOUT_US;
-    if (sceKernelWaitThreadEnd(thread, &timeout) < 0) {
-        sceKernelTerminateDeleteThread(thread);
-        return 0;
-    }
-    sceKernelDeleteThread(thread);
-    return 1;
 }
 
 static uint8_t dt_byte(uint32_t seed, uint32_t offset)
@@ -273,26 +215,14 @@ static uint32_t dt_check(uint32_t dst, uint32_t dst_off, uint32_t n, uint32_t ca
     return bad;
 }
 
-static uint32_t dt_changed(uint32_t dst, uint32_t len)
-{
-    volatile uint8_t *bytes = dt_u8(dst);
-    uint32_t changed = 0;
-    for (uint32_t j = 0; j < len; j++) {
-        if (bytes[j] != DT_SENTINEL) {
-            changed++;
-        }
-    }
-    return changed;
-}
-
 static void dt_flush(uint32_t addr, uint32_t len)
 {
     sceKernelDcacheWritebackInvalidateRange((void *)(uintptr_t)addr, len);
 }
 
-static uint32_t dt_alloc(uint32_t index, const char *name)
+static uint32_t dt_alloc(uint32_t index, const char *name, uint32_t bytes)
 {
-    const SceUID block = sceKernelAllocPartitionMemory(2, name, PSP_SMEM_Low, DT_BLOCK_BYTES + 64u, NULL);
+    const SceUID block = sceKernelAllocPartitionMemory(2, name, PSP_SMEM_Low, bytes + 64u, NULL);
     if (block < 0) {
         return 0;
     }
@@ -314,19 +244,6 @@ static void dt_release(void)
 /* #3343: nonzero when the launch refused (the file header): the scanned-out display
    address, or sceDisplayGetFrameBuf's result when the call failed. */
 static uint32_t s_dt_refusal;
-
-static uint32_t dt_scanout_refusal(void)
-{
-    hle_step("display-check");
-    void *top = NULL;
-    int width = 0;
-    int format = -1;
-    const int fb_rc = sceDisplayGetFrameBuf(&top, &width, &format, PSP_DISPLAY_SETBUF_IMMEDIATE);
-    if (fb_rc < 0) {
-        return (uint32_t)fb_rc;
-    }
-    return (uint32_t)(uintptr_t)top;
-}
 
 /* A refused launch records `case_id` as SKIP with its usual word count (all 0) and the
    refusal as its result; the cell then does nothing else. */
@@ -381,6 +298,101 @@ static void dt_time_cell(const char *case_id, uint32_t src, uint32_t dst, uint32
                               stray, nonzero, src_off, dst_off};
     const int pass = full == DT_TRIALS && batch_full && stray == 0u && nonzero == 0u;
     hle_record(case_id, pass ? "PASS" : "FAIL", last, out, 13);
+}
+
+#if PSP_ORACLE_CASE == DMAC_CASE_TIMING
+
+static uint32_t s_dt_c;            /* the third block */
+
+typedef struct DtJob {
+    uint32_t api, dst, src, n;
+    volatile uint32_t entered, returned, result, enter_us, exit_us;
+} DtJob;
+
+static DtJob s_dt_jobs[3];
+
+static int dt_worker(SceSize args, void *argp)
+{
+    const uint32_t index = args == sizeof(uint32_t) ? *(const uint32_t *)argp : 0u;
+    DtJob *job = &s_dt_jobs[index < 3u ? index : 0u];
+    job->enter_us = sceKernelGetSystemTimeLow();
+    job->entered = 1;
+    job->result = (uint32_t)dt_call(job->api, job->dst, job->src, job->n);
+    job->exit_us = sceKernelGetSystemTimeLow();
+    job->returned = 1;
+    return 0;
+}
+
+static void dt_job(uint32_t index, uint32_t api, uint32_t dst, uint32_t src, uint32_t n)
+{
+    DtJob *job = &s_dt_jobs[index];
+    job->api = api;
+    job->dst = dst;
+    job->src = src;
+    job->n = n;
+    job->entered = 0;
+    job->returned = 0;
+    job->result = 0;
+    job->enter_us = 0;
+    job->exit_us = 0;
+}
+
+/* Create and start worker `index` at `priority`; a stronger priority than main's runs at
+   once and is left blocked inside its DMAC call. Returns the thread UID or the error. */
+static SceUID dt_start(uint32_t index, int priority)
+{
+    const SceUID thread = sceKernelCreateThread("dt-worker", dt_worker, priority, 0x2000,
+                                                THREAD_ATTR_USER, NULL);
+    if (thread < 0) {
+        return thread;
+    }
+    uint32_t arg = index;
+    const int started = sceKernelStartThread(thread, sizeof(arg), &arg);
+    if (started < 0) {
+        sceKernelDeleteThread(thread);
+        return started;
+    }
+    return thread;
+}
+
+/* Bounded join: 1 when the worker ended, 0 when it had to be terminated. */
+static int dt_join(SceUID thread)
+{
+    if (thread < 0) {
+        return 1;
+    }
+    SceUInt timeout = DT_JOIN_TIMEOUT_US;
+    if (sceKernelWaitThreadEnd(thread, &timeout) < 0) {
+        sceKernelTerminateDeleteThread(thread);
+        return 0;
+    }
+    sceKernelDeleteThread(thread);
+    return 1;
+}
+
+static uint32_t dt_changed(uint32_t dst, uint32_t len)
+{
+    volatile uint8_t *bytes = dt_u8(dst);
+    uint32_t changed = 0;
+    for (uint32_t j = 0; j < len; j++) {
+        if (bytes[j] != DT_SENTINEL) {
+            changed++;
+        }
+    }
+    return changed;
+}
+
+static uint32_t dt_scanout_refusal(void)
+{
+    hle_step("display-check");
+    void *top = NULL;
+    int width = 0;
+    int format = -1;
+    const int fb_rc = sceDisplayGetFrameBuf(&top, &width, &format, PSP_DISPLAY_SETBUF_IMMEDIATE);
+    if (fb_rc < 0) {
+        return (uint32_t)fb_rc;
+    }
+    return (uint32_t)(uintptr_t)top;
 }
 
 typedef struct DtPair {
@@ -909,9 +921,9 @@ static int hle_run(void)
         dt_followup_cells();
         return 1;
     }
-    s_dt_a = dt_alloc(0, "dt-a");
-    s_dt_b = dt_alloc(1, "dt-b");
-    s_dt_c = dt_alloc(2, "dt-c");
+    s_dt_a = dt_alloc(0, "dt-a", DT_BLOCK_BYTES);
+    s_dt_b = dt_alloc(1, "dt-b", DT_BLOCK_BYTES);
+    s_dt_c = dt_alloc(2, "dt-c", DT_BLOCK_BYTES);
     if (!s_dt_a || !s_dt_b || !s_dt_c) {
         const uint32_t out[3] = {s_dt_a, s_dt_b, s_dt_c};
         hle_record("dt-setup", "ERROR", 0, out, 3);
@@ -929,6 +941,81 @@ static int hle_run(void)
 }
 
 #endif /* DMAC_CASE_TIMING */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == DMAC_CASE_TIMING_LARGE
+
+#include <psppower.h>
+
+/* #303: dma-timing's time cell for requests above its 1 MiB and at both bus clocks, main RAM to
+   main RAM through sceDmacMemcpy. Two partition-2 blocks of the probe's, no VRAM and no second
+   caller of the probe's, so it runs whatever is displayed; under the XMB the system's own work
+   shares the memory bus and the channel, which the minimum of the eight calls shows least.
+
+   The destination base lies a multiple of 0x10000 bytes past the source, so a cell's destination
+   offset is the distance between the spans modulo 0x10000. Records: `tl-setup` (5 words): the two
+   block sizes, that distance and the CPU and bus clocks found. `clk-<bus>` (3 words):
+   scePowerSetClockFrequency's result and the two clocks read back, before the `tl-<bus>-<size>`
+   cells of 222/111 and 333/166 MHz; `clk-restore`: the same for the clocks found. Last, at those,
+   `tp-<offset>`: 1 MiB at four distances. */
+#define DT_LARGE_MAX 0x00800000u
+#define DT_LARGE_STEP 0x00010000u
+#define DT_LARGE_CAP (DT_LARGE_MAX + DT_LARGE_STEP + DT_GUARD)
+#define DT_LARGE_BLOCK (DT_LARGE_CAP + DT_LARGE_STEP)
+static const uint32_t s_dt_large[8] = {0x1000u, 0x10000u, 0x40000u, 0x100000u,
+                                       0x200000u, 0x300000u, 0x400000u, 0x800000u};
+static const uint32_t s_dt_apart[4] = {0x40u, 0x1000u, 0x2000u, 0x8000u};
+
+static int dt_clock(const char *case_id, int cpu, int bus)
+{
+    const int rc = scePowerSetClockFrequency(cpu, cpu, bus);
+    const uint32_t out[3] = {(uint32_t)rc, (uint32_t)scePowerGetCpuClockFrequencyInt(),
+                             (uint32_t)scePowerGetBusClockFrequencyInt()};
+    const int pass = rc == 0 && out[1] == (uint32_t)cpu && out[2] == (uint32_t)bus;
+    hle_record(case_id, pass ? "PASS" : "FAIL", out[0], out, 3);
+    return pass;
+}
+
+static int hle_run(void)
+{
+    static char id[48];
+    const int cpu = scePowerGetCpuClockFrequencyInt();
+    const int bus = scePowerGetBusClockFrequencyInt();
+    s_dt_a = dt_alloc(0, "dt-large-a", DT_LARGE_CAP);
+    s_dt_b = dt_alloc(1, "dt-large-b", DT_LARGE_BLOCK);
+    if (s_dt_a && s_dt_b) {
+        s_dt_b += (s_dt_a - s_dt_b) & (DT_LARGE_STEP - 1u);
+    }
+    const uint32_t setup[5] = {DT_LARGE_CAP, DT_LARGE_BLOCK, s_dt_b - s_dt_a, (uint32_t)cpu, (uint32_t)bus};
+    hle_record("tl-setup", s_dt_a && s_dt_b ? "PASS" : "ERROR", 0, setup, 5);
+    if (!s_dt_a || !s_dt_b) {
+        dt_release();
+        return 0;
+    }
+    dt_flush(s_dt_a, DT_LARGE_CAP);
+    dt_flush(s_dt_b, DT_LARGE_CAP);
+    int ok = 1;
+    for (unsigned fast = 0; fast < 2u; fast++) {
+        ok &= dt_clock(fast ? "clk-166" : "clk-111", fast ? 333 : 222, fast ? 166 : 111);
+        for (unsigned s = 0; s < 8u; s++) {
+            snprintf(id, sizeof(id), "tl-%s-%06x", fast ? "166" : "111", (unsigned int)s_dt_large[s]);
+            hle_step(id);
+            dt_time_cell(id, s_dt_a, s_dt_b, DT_LARGE_CAP, DT_API_MEMCPY, s_dt_large[s], 0u, 0u,
+                         0x800u + fast * 16u + s);
+        }
+    }
+    ok &= dt_clock("clk-restore", cpu, bus);
+    for (unsigned k = 0; k < 4u; k++) {
+        snprintf(id, sizeof(id), "tp-%04x", (unsigned int)s_dt_apart[k]);
+        hle_step(id);
+        dt_time_cell(id, s_dt_a, s_dt_b, DT_LARGE_CAP, DT_API_MEMCPY, 0x100000u, 0u, s_dt_apart[k],
+                     0x820u + k);
+    }
+    dt_release();
+    return ok;
+}
+
+#endif /* DMAC_CASE_TIMING_LARGE */
 
 /* ------------------------------------------------------------------------- */
 

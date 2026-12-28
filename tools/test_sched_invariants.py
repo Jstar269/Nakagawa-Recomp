@@ -82,13 +82,18 @@ def function_body(source, name):
 
 
 class PickNextStrictPriorityTests(unittest.TestCase):
-    def test_rotation_is_filtered_to_best_priority(self):
-        body = strip_comments(function_body(SCHED, "pick_next"))
-        self.assertIn("best_pri", body, "pick_next must compute the best runnable priority")
+    def test_place_in_the_queue_only_orders_equal_priorities(self):
         self.assertRegex(
+            strip_comments(function_body(SCHED, "pick_next")),
+            r"sched_ready_head\(-1\)",
+            "pick_next must take the head of the best priority's ready queue",
+        )
+        body = re.sub(r"\s+", " ", strip_comments(function_body(SCHED, "sched_ready_head")))
+        self.assertIn(
+            "head < 0 || t->priority < s_tcb[head].priority || "
+            "(t->priority == s_tcb[head].priority && t->ready_place < s_tcb[head].ready_place)",
             body,
-            r"priority\s*==\s*best_pri",
-            "rotation candidates must be restricted to the best priority",
+            "priority comes first; the place in the queue may only decide between equals",
         )
 
     def test_anti_starvation_override_is_gone(self):
@@ -101,8 +106,10 @@ class PickNextStrictPriorityTests(unittest.TestCase):
         self.assertNotIn("SCHED_ROT", strip_comments(SCHED))
 
     def test_only_ready_threads_are_selectable(self):
-        body = strip_comments(function_body(SCHED, "pick_next"))
-        self.assertRegex(body, r"state\s*==\s*TH_READY")
+        body = strip_comments(function_body(SCHED, "sched_ready_head"))
+        self.assertRegex(
+            body, r"if \(t->state != TH_READY \|\| t->suspended \|\|[^;]*\) continue;"
+        )
 
 
 class DisplayWaitIsReadinessIndependentTests(unittest.TestCase):

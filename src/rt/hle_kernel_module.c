@@ -64,6 +64,7 @@ int sr_hle_register_late_import(uint32_t nid, uint32_t target) {
             (s_late_import_n - kept) * sizeof(s_late_imports[0]));
     s_late_imports[kept] = (LateImportEntry){nid, target};
     s_late_import_n++;
+    hle_unlinked_import_forget_locked(nid);
     hle_unlock();
     return 1;
 }
@@ -245,6 +246,20 @@ static int module_path_on_device(const char *path, const char *device) {
     return 1;
 }
 
+/* The path names a device that a PSP does not have: a name before the first ':' that is none of its
+ * filesystems and block devices, with or without a unit number. */
+static int module_path_device_unknown(const char *path) {
+    static const char *const k_devices[] = {"disc", "umd", "isofs", "ms", "fatms", "msstor", "msstor0p", "host",
+                                            "flash", "flashfat", "lflash", "ef", "fatef", "eflash"};
+    const char *colon = path ? strchr(path, ':') : NULL;
+    if (!colon) return 0;
+    size_t length = (size_t)(colon - path);
+    while (length > 0u && path[length - 1u] >= '0' && path[length - 1u] <= '9') length--;
+    for (size_t i = 0; i < sizeof(k_devices) / sizeof(k_devices[0]); ++i)
+        if (strlen(k_devices[i]) == length && module_path_on_device(path, k_devices[i])) return 0;
+    return 1;
+}
+
 /* The running program came from the disc: the program the last sceKernelLoadExec booted, or
  * before any LoadExec the boot path the driver seeds, names disc0: or umd0:. */
 static int module_program_from_disc(void) {
@@ -338,6 +353,23 @@ static const ModuleEntryKind k_module_stop_entry = {
 #define MODULE_SM_LEGAL_ATTR 0x00f06000u
 #define MODULE_SM_OPTION_SIZE 20u
 #define GUEST_MODULE_PARTITION_USER 2u
+/* The module manager's answer to an address it won't read, not the 0x80000103 of other libraries:
+ * PSP-HLE-MODULE-CALLS-001 mc-id-no-module and -002 me-args-kernel. */
+#define MODULE_MGR_ILLEGAL_ADDR 0x800200d3u
+#define GUEST_MODULE_PARTITION_LAST 6u
+
+/* Only 9 was measured for a partition or a position that does not exist; any other says so. */
+static void module_option_note(const char *what, uint32_t value) {
+    if (value != 9u)
+        fprintf(stderr, "PRX_MODULE_OPTION_UNMEASURED: %s %u is refused as 9 is, which a PSP was asked for\n",
+                what, (unsigned)value);
+}
+
+/* A load or start option whose size is not the structure's 20 bytes. */
+static void module_option_size_note(const char *kind, uint32_t size, uint32_t sdk, int refused) {
+    fprintf(stderr, "PRX_MODULE_OPTION_SIZE: %s option of size %u, not 20, with SDK version 0x%08x: %s\n", kind,
+            (unsigned)size, (unsigned)sdk, refused ? "refused with 0x800201bc" : "taken");
+}
 
 /* Apply a SceKernelSMOption {size, mpIdStack, stackSize, priority, attribute}, as the module
  * manager reads it (uOFW src/kd/modulemgr/loadModuleChecks_inline.h, _checkSMOptionConditions,
@@ -350,11 +382,17 @@ static uint32_t read_module_sm_option(uint32_t option, ModuleEntryThread *thread
     if (!option) return 0u;
     if (!sr_guest_span_readable(option, MODULE_SM_OPTION_SIZE)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if ((sr_sdkver_get(&g_sdk_version) & 0xffff0000u) >= 0x02080000u &&
-        MEM_R32(option) != MODULE_SM_OPTION_SIZE)
+        MEM_R32(option) != MODULE_SM_OPTION_SIZE) {
+        module_option_size_note(k->kind, MEM_R32(option), sr_sdkver_get(&g_sdk_version), 1);
         return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
+    }
     const uint32_t mpid = MEM_R32(option + 4u), stack_size = MEM_R32(option + 8u);
     const uint32_t priority = MEM_R32(option + 12u), attr = MEM_R32(option + 16u);
     if (attr & ~MODULE_SM_LEGAL_ATTR) return 0x80020001u; /* SCE_KERNEL_ERROR_ERROR */
+    if (mpid > GUEST_MODULE_PARTITION_LAST) { /* PSP-HLE-MODULE-CALLS-001 mc-start-opt-partition-9 */
+        module_option_note("partition", mpid);
+        return SCE_KERNEL_ERROR_PARTITION_MISMATCH;
+    }
     if (mpid != 0u && mpid != GUEST_MODULE_PARTITION_USER) {
         fprintf(stderr, "SEMANTIC_BOUNDARY: MODULE_%s_PARTITION_UNSUPPORTED: %s thread stack "
                         "in partition %u; only the user partition is modelled; refusing\n",
@@ -411,18 +449,22 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
     }
     /* uOFW start-stopModule.c checks the block only when argp is not NULL; a NULL block with
      * a length starts the thread with no argument, as sched_start_thread models it. */
-    if (argp != 0u && arglen != 0u && !sr_guest_span_readable(argp, arglen))
-        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    if (argp != 0u && arglen != 0u && (((argp | arglen | (argp + arglen)) & 0x80000000u) != 0u ||
+                                       !sr_guest_span_readable(argp, arglen)))
+        return MODULE_MGR_ILLEGAL_ADDR;
     /* The module manager creates the entry thread with sceKernelCreateThread (uOFW
      * modulemgr.c, _PrologueModule and _StopModule), whose user-thread priority range is
-     * 8..0x77; a priority outside it is that call's error and no entry runs. uOFW-read, not
-     * PSP-measured for the module manager. */
+     * 8..0x77 and whose smallest stack is 0x200 bytes; anything else is that call's error, no entry
+     * runs and the module stays loaded (PSP-HLE-MODULE-CALLS-001 mc-start-opt-priority-5, -0x7f and
+     * mc-start-opt-stack-0x10; for a stop, inferred). */
     if (thread.priority < 0x08 || thread.priority > 0x77) {
         fprintf(stderr, "PRX_MODULE_%s_THREAD_PRIORITY: %s thread priority 0x%x is outside "
                         "8..0x77; refusing with ILLEGAL_PRIORITY\n", k->tag, k->kind,
                 (unsigned)thread.priority);
         return SCE_KERNEL_ERROR_ILLEGAL_PRIORITY;
     }
+    if (thread.stack_size != 0u && thread.stack_size < 0x200u)
+        return 0x80020194u; /* SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE */
     /* With dispatch or interrupts suspended the join below cannot wait. Refuse before the entry
      * thread exists, or the entry would run later behind a module still reported in its old
      * state. The result is the wait's own; the PSP's return here is unmeasured. */
@@ -436,7 +478,10 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
     uint32_t thread_uid = sched_create_thread_ex(entry, thread.priority, thread.stack_size,
                                                  thread.attr, k->thread_name);
     if (!thread_uid) return 0x80020190u; /* SCE_KERNEL_ERROR_NO_MEMORY */
-    uint32_t gp = mod->runtime_placed ? mod->gp : caller->r[28];
+    /* A module's own entry runs with its own $gp: the value its module info records, relocated
+     * by the loader, wherever the module was placed. A fixed-address module that records none
+     * keeps the caller's. */
+    uint32_t gp = (mod->runtime_placed || mod->gp != 0u) ? mod->gp : caller->r[28];
     if (sched_thread_set_gp(thread_uid, gp) != 0) {
         (void)sched_delete_thread(thread_uid);
         fprintf(stderr, "PRX_MODULE_%s_THREAD_GP_SYNTHETIC: failed to seed $gp; refusing\n",
@@ -451,7 +496,17 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
 
     caller->r[4] = thread_uid;
     caller->r[5] = 0u;
+    const uint32_t module_uid = mod->uid;
+    LoadedModule *running = find_loaded_module(module_uid);
+    if (running) {
+        running->entry_thread = thread_uid;
+        running->entry_caller = sched_current_uid();
+    }
     uint32_t join_rc = h_WaitThreadEnd_impl(caller, 0);
+    /* No thread runs between here and the caller's new state for the module. */
+    running = find_loaded_module(module_uid);
+    if (running) running->entry_thread = running->entry_caller = 0u;
+    sched_wake(module_uid);
     /* The module's status is the entry thread's exit status, not the join's result: a join
      * another thread released (ReleaseWaitThread) ends without the entry thread ending. Whether
      * the entry thread still runs is read from its state, never from that status: the entry
@@ -522,6 +577,9 @@ uint32_t s_last_prx_base = 0;
 /* The last module register_prx_exports read exports a function host HLE implements: its
  * identity is the export table, never its path (#1385). */
 static int s_last_prx_host_served = 0;
+/* The $gp of the image load_prx_image last staged or found resident, as its module info
+ * records it after relocation. */
+static uint32_t s_last_prx_gp = 0;
 
 static const char *var_export_add(const char *lib, uint32_t nid, uint32_t addr, uint32_t owner);
 
@@ -962,6 +1020,64 @@ static void note_psmfplayer_lib_version(const SrPrxImage *img) {
 }
 
 static unsigned char *read_guest_module_file(const char *path, size_t *size_out, int *unreadable);
+static uint32_t guest_module_boundary(const char *boundary, const char *file, const char *detail);
+
+/* The module's start-thread parameters: the system library's first
+ * module_start_thread_parameter variable, {count, priority, stack size, attribute}, as the
+ * module manager reads it (uOFW src/kd/modulemgr/modulemgr.c, _ProcessModuleExportEnt;
+ * tools/codegen.py reads the main module's the same way). The image is in guest memory at
+ * [base, base + span). Returns 0, with *bad_addr the variable's address, when the image does not
+ * hold the declaration; the load is then refused rather than start the module on guessed values. */
+static int module_start_param_read(const SrPrxImage *img, uint32_t base, uint32_t span,
+                                   SrMainModuleRecord *info, uint32_t *bad_addr) {
+    for (uint32_t i = 0; i < img->nexp; i++) {
+        const SrPrxExport *e = &img->exps[i];
+        if (e->is_func || e->lib[0] != '\0' || e->nid != SR_PRX_NID_MODULE_START_THREAD_PARAM)
+            continue;
+        if (e->addr < base || span < 16u || e->addr - base > span - 16u) {
+            *bad_addr = e->addr;
+            return 0;
+        }
+        info->has_start_thread_param = 1u;
+        info->start_thread_priority = MEM_R32(e->addr + 4u);
+        info->start_thread_stack_size = MEM_R32(e->addr + 8u);
+        info->start_thread_attr = MEM_R32(e->addr + 12u);
+        break;
+    }
+    return 1;
+}
+
+/* What sceKernelQueryModuleInfo answers for a module placed at `base`, from the loader's
+ * relocated image and the ELF's section sizes. The start-thread fields are not touched. */
+static void module_info_fill(SrMainModuleRecord *info, const SrPrxImage *img, uint32_t base,
+                             uint32_t text_size, uint32_t data_size, uint32_t bss_size) {
+    info->nsegment = img->nseg;
+    for (uint32_t i = 0; i < img->nseg; i++) {
+        info->segment_addr[i] = img->segs[i].guest_addr;
+        info->segment_size[i] = img->segs[i].mem_size;
+    }
+    info->entry_addr = img->entry;
+    info->gp_value = img->gp;
+    info->text_addr = base;
+    info->text_size = text_size;
+    info->data_size = data_size;
+    info->bss_size = bss_size;
+    info->attribute = img->attr;
+    info->version[0] = img->version[0];
+    info->version[1] = img->version[1];
+    memcpy(info->name, img->modname, sizeof(info->name));
+}
+
+/* Give a module record the kernel's record of the fixed-address image it names. A second load of
+ * a resident image gets the same one. */
+void module_info_from_image(LoadedModule *mod) {
+    for (unsigned i = 0; i < s_prx_image_count; i++) {
+        if (s_prx_images[i].base != mod->image_base) continue;
+        mod->info = s_prx_images[i].info;
+        mod->has_info = s_prx_images[i].has_info;
+        return;
+    }
+}
 
 int load_prx_image(const char *host_path, uint32_t base, const char *name) {
     for (unsigned i = 0; i < s_prx_image_count; i++) {
@@ -972,6 +1088,7 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
          * holding module_start/module_stop addresses into a range the image owner
          * frees on its own unload, and unload would never know to keep it alive. */
         s_last_prx_base = base;
+        s_last_prx_gp = s_prx_images[i].gp;
         return 1;
     }
     if (s_prx_image_count >= sizeof(s_prx_images) / sizeof(s_prx_images[0])) return 0;
@@ -995,6 +1112,9 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
     s_prx_staging = 1;
     int rc = sr_prx_load_from_memory(bytes, file_size, base, &img, err, sizeof(err));
     s_prx_staging = 0;
+    uint32_t text_size = 0, data_size = 0, bss_size = 0;
+    const int sized = rc == 0 &&
+                      prx_text_data_bss(bytes, file_size, &text_size, &data_size, &bss_size);
     free(bytes);
     if (rc != 0) {
         fprintf(stderr, "PRX image: %s at 0x%08x: load failed: %s\n", host_path, base, err);
@@ -1022,6 +1142,18 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
     } else {
         memcpy(SR_HOST(base), s_prx_stage, s_prx_stage_len);
         if (size > s_prx_stage_len) memset(SR_HOST(base + s_prx_stage_len), 0, size - s_prx_stage_len);
+        SrMainModuleRecord info;
+        memset(&info, 0, sizeof(info));
+        uint32_t bad_param = 0u;
+        if (!module_start_param_read(&img, base, size, &info, &bad_param)) {
+            char detail[128];
+            snprintf(detail, sizeof(detail), "module_start_thread_parameter at 0x%08x is not "
+                     "inside the image [0x%08x,0x%08x)", bad_param, base, base + size);
+            (void)guest_module_boundary("guest-module-start-thread-parameter-refused", name, detail);
+            free_block(alloc_uid);
+            sr_prx_image_free(&img);
+            return 0;
+        }
         uint32_t bad_site = 0u;
         const SrVarImport *bad = NULL;
         const char *why = var_fixed_imports_link(name, base, &bad_site, &bad);
@@ -1033,7 +1165,12 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
             sr_prx_image_free(&img);
             return 0;
         }
-        s_prx_images[s_prx_image_count++] = (PrxImage){base, base + size, alloc_uid, 0, NULL};
+        const int has_info = sized && img.nseg <= 4u;
+        if (has_info) module_info_fill(&info, &img, base, text_size, data_size, bss_size);
+        s_prx_images[s_prx_image_count] = (PrxImage){base, base + size, alloc_uid, 0, NULL,
+                                                     img.gp, has_info, info};
+        s_prx_image_count++;
+        s_last_prx_gp = img.gp;
         s_last_prx_base = base;
         note_psmfplayer_lib_version(&img);
         fprintf(stderr, "PRX image: %s -> [0x%08x,0x%08x) %u exports, %u import stubs\n",
@@ -1051,6 +1188,7 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
     s_last_prx_entry = 0;
     s_last_prx_stop = 0;
     s_last_prx_base = 0;
+    s_last_prx_gp = 0;
     char image_path[1024];
     if (!guest_module_path(image_path, sizeof(image_path), file)) {
         fprintf(stderr, "GUEST_MODULE_LOAD_FAILED: manifest module path exceeds the runtime limit "
@@ -1092,6 +1230,7 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
 #define GUEST_MODULE_OPTION_BYTES 20u
 #define GUEST_MODULE_POSITION_LOW 0u
 #define GUEST_MODULE_POSITION_HIGH 1u
+#define GUEST_MODULE_POSITION_LAST 4u /* Addr, LowAligned and HighAligned are the others */
 /* The user partition hands out 256-byte slots (alloc_block). */
 #define GUEST_MODULE_PARTITION_GRANULE 0x100u
 
@@ -1150,6 +1289,16 @@ static uint32_t read_guest_module_option(uint32_t option, GuestModuleLoadOption 
     if (!option) return 0;
     if (!sr_guest_span_readable(option, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     uint32_t declared = MEM_R32(option);
+    /* A wrong size is refused with SDK 6.06 declared and taken with no SDK version: measured
+     * (PSP-HLE-MODULE-CALLS-003 and -001 mc-load-opt-size-0, -16). That it is refused from 2.08 on is
+     * uOFW's src/kd/modulemgr/loadModuleChecks_inline.h, _checkLMOptionConditions, the same condition as
+     * the start option's; not measured. */
+    if (declared != GUEST_MODULE_OPTION_BYTES) {
+        const uint32_t sdk = sr_sdkver_get(&g_sdk_version);
+        const int refused = (sdk & 0xffff0000u) >= 0x02080000u;
+        module_option_size_note("load", declared, sdk, refused);
+        if (refused) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
+    }
     uint32_t span = declared < GUEST_MODULE_OPTION_BYTES ? declared : GUEST_MODULE_OPTION_BYTES;
     if (span > 4u && !sr_guest_span_readable(option, span)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (span >= 8u) out->mpidtext = MEM_R32(option + 4u);
@@ -1242,6 +1391,16 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     GuestModuleLoadOption opt;
     uint32_t error = read_guest_module_option(option, &opt);
     if (error) return error;
+    /* A partition and a position that do not exist (PSP-HLE-MODULE-CALLS-001 mc-load-opt-partition-9,
+     * mc-load-opt-position-9). */
+    if (opt.mpidtext > GUEST_MODULE_PARTITION_LAST || opt.mpiddata > GUEST_MODULE_PARTITION_LAST) {
+        module_option_note("partition", opt.mpidtext > GUEST_MODULE_PARTITION_LAST ? opt.mpidtext : opt.mpiddata);
+        return SCE_KERNEL_ERROR_PARTITION_MISMATCH;
+    }
+    if (opt.position > GUEST_MODULE_POSITION_LAST) {
+        module_option_note("position", opt.position);
+        return 0x800200d8u; /* ILLEGAL_MEMBLOCKTYPE */
+    }
     if ((opt.mpidtext && opt.mpidtext != GUEST_MODULE_PARTITION_USER) ||
         (opt.mpiddata && opt.mpiddata != GUEST_MODULE_PARTITION_USER)) {
         snprintf(detail, sizeof(detail), "requested partitions text=%u data=%u; only the user "
@@ -1300,6 +1459,8 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
         return guest_module_boundary("guest-module-translation-unsupported", file,
                                      code->unsupported_reason);
     }
+    /* This runtime's own limit (#704), not a PSP answer: a PSP loads the same file a second time and
+     * gives it a UID of its own (PSP-HLE-MODULE-NOSTART-001, PSP-HLE-MODULE-RESULT-001). */
     if (sr_module_code_is_bound(code, &base)) {
         free(bytes);
         snprintf(detail, sizeof(detail), "one instance is already live at 0x%08x; each "
@@ -1395,28 +1556,14 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     memcpy(SR_HOST(image), s_prx_stage, s_prx_stage_len);
     if (span > s_prx_stage_len) memset(SR_HOST(image + s_prx_stage_len), 0, span - s_prx_stage_len);
 
-    /* The module's start-thread parameters: the system library's first
-     * module_start_thread_parameter variable, {count, priority, stack size, attribute}, as the
-     * module manager reads it (uOFW src/kd/modulemgr/modulemgr.c, _ProcessModuleExportEnt;
-     * tools/codegen.py reads the main module's the same way). A declaration the placed image
-     * does not hold refuses the load rather than start the module on guessed values. */
-    int has_start_param = 0;
-    uint32_t start_param[3] = {0u, 0u, 0u};
-    for (uint32_t i = 0; i < img.nexp; i++) {
-        const SrPrxExport *e = &img.exps[i];
-        if (e->is_func || e->lib[0] != '\0' || e->nid != SR_PRX_NID_MODULE_START_THREAD_PARAM)
-            continue;
-        if (e->addr < image || span < 16u || e->addr - image > span - 16u) {
-            snprintf(detail, sizeof(detail), "module_start_thread_parameter at 0x%08x is not "
-                     "inside the image [0x%08x,0x%08x)", e->addr, image, image + span);
-            sr_prx_image_free(&img);
-            free_block(alloc_uid);
-            return guest_module_boundary("guest-module-start-thread-parameter-refused", file,
-                                         detail);
-        }
-        has_start_param = 1;
-        for (uint32_t w = 0; w < 3u; w++) start_param[w] = MEM_R32(e->addr + 4u + 4u * w);
-        break;
+    memset(&mod->info, 0, sizeof(mod->info));
+    uint32_t bad_param = 0u;
+    if (!module_start_param_read(&img, image, span, &mod->info, &bad_param)) {
+        snprintf(detail, sizeof(detail), "module_start_thread_parameter at 0x%08x is not "
+                 "inside the image [0x%08x,0x%08x)", bad_param, image, image + span);
+        sr_prx_image_free(&img);
+        free_block(alloc_uid);
+        return guest_module_boundary("guest-module-start-thread-parameter-refused", file, detail);
     }
 
     /* The module's own variable imports link now, while it loads, and before the bind
@@ -1443,7 +1590,8 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
         free_block(alloc_uid);
         return guest_module_boundary("guest-module-bind-refused", file, detail);
     }
-    s_prx_images[s_prx_image_count++] = (PrxImage){image, image + span, alloc_uid, 0, code};
+    s_prx_images[s_prx_image_count++] = (PrxImage){image, image + span, alloc_uid, 0, code,
+                                                   img.gp, 0, {0}};
     note_psmfplayer_lib_version(&img);
 
     /* Exports: the named libraries' functions become link targets for importers once the
@@ -1489,31 +1637,11 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     mod->module_stop = module_stop;
     mod->image_base = image;
     mod->image_end = image + span;
-    memset(&mod->info, 0, sizeof(mod->info));
     /* The start-thread fields are kept whether or not the rest of the record is complete
      * (has_info): sceKernelStartModule reads them, sceKernelQueryModuleInfo does not. */
-    mod->info.has_start_thread_param = (uint32_t)has_start_param;
-    mod->info.start_thread_priority = start_param[0];
-    mod->info.start_thread_stack_size = start_param[1];
-    mod->info.start_thread_attr = start_param[2];
     mod->has_info = sized && img.nseg <= 4u;
-    if (mod->has_info) {
-        mod->info.nsegment = img.nseg;
-        for (uint32_t i = 0; i < img.nseg; i++) {
-            mod->info.segment_addr[i] = img.segs[i].guest_addr;
-            mod->info.segment_size[i] = img.segs[i].mem_size;
-        }
-        mod->info.entry_addr = img.entry;
-        mod->info.gp_value = img.gp;
-        mod->info.text_addr = image;
-        mod->info.text_size = text_size;
-        mod->info.data_size = data_size;
-        mod->info.bss_size = bss_size;
-        mod->info.attribute = img.attr;
-        mod->info.version[0] = img.version[0];
-        mod->info.version[1] = img.version[1];
-        memcpy(mod->info.name, img.modname, sizeof(mod->info.name));
-    }
+    if (mod->has_info)
+        module_info_fill(&mod->info, &img, image, text_size, data_size, bss_size);
     sr_flight_prx_load(image, 0u, mod->module_start, img.nimp, exported);
     sr_prx_image_free(&img);
     return 0;
@@ -1537,6 +1665,7 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
     s_last_prx_stop = 0;
     s_last_prx_base = 0;
     s_last_prx_host_served = 0;
+    s_last_prx_gp = 0;
     if (declared && placement == SR_GUEST_MODULE_RUNTIME) {
         uint32_t error = load_guest_placed_module(file, required, option, mod);
         if (error) {
@@ -1559,7 +1688,9 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
         mod->module_stop = s_last_prx_stop;
         mod->image_base = s_last_prx_base;
         mod->host_served = s_last_prx_host_served;
+        mod->gp = s_last_prx_gp;
         (void)prx_image_bounds(mod->image_base, NULL, &mod->image_end);
+        module_info_from_image(mod);
     }
     uint32_t uid = sr_alloc_uid();
     nk_guest_log("sceKernelLoadModule(\"%s\") -> uid=0x%x\n", path, uid);
@@ -1781,10 +1912,11 @@ static uint32_t module_uid_at(uint32_t addr) {
     return 0u;
 }
 
-/* An address no live module owns -- unmapped, or the range of a module since unloaded --
- * is refused. The PSP's error for it is unmeasured; this is the kernel's unknown-module
- * error, assumed until a hardware capture pins it. */
+/* An address no live module owns -- unmapped, or the range of a module since unloaded -- is
+ * UNKNOWN_MODULE, and one of the kernel's half of the address space ILLEGAL_ADDR
+ * (PSP-HLE-MODULE-CALLS-001 mc-id-no-module, mc-id-by-address, mc-unload-loaded). */
 static uint32_t h_GetModuleIdByAddress(CpuState *s) {
+    if (A0 & 0x80000000u) return MODULE_MGR_ILLEGAL_ADDR;
     uint32_t uid = module_uid_at(A0);
     return uid ? uid : SCE_KERNEL_ERROR_UNKNOWN_MODULE;
 }
@@ -1892,8 +2024,8 @@ static uint32_t h_QueryModuleInfo(CpuState *s) {
             goto answer;
         }
         fprintf(stderr, "SEMANTIC_BOUNDARY: MODULE_INFO_RECORD_UNAVAILABLE: sceKernelQueryModuleInfo "
-                        "uid=0x%x is a module the runtime did not place, whose record holds no segment table, sizes, "
-                        "attribute, version or name; refusing (0x80020002)\n", uid);
+                        "uid=0x%x is a module with no complete record: its image is not loaded, or its headers "
+                        "give no segment table or sizes; refusing (0x80020002)\n", uid);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
     if (!r) {
@@ -1928,6 +2060,21 @@ answer:
     return 0;
 }
 
+/* What module_start or module_stop returned, as the module manager sees it: the exit status of
+ * the entry's thread, where a negative value reads SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT (pspautotests
+ * tests/modules/startresult/startresult.expected, recorded on a PSP: -1 and 0x80001234; a PSP-3000 gave
+ * the same, PSP-HLE-MODULE-RESULT-001). */
+static uint32_t module_entry_result(uint32_t status) {
+    return (int32_t)status < 0 ? SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT : status;
+}
+
+/* What a stop answers for that value (startresult.expected): 0 stops the module; 1 is
+ * CAN_NOT_STOP; anything else is answered as it is. After a value other than 0 the module keeps
+ * running and can be stopped again. */
+static uint32_t module_stop_answer(uint32_t result) {
+    return result == 1u ? SCE_KERNEL_ERROR_CAN_NOT_STOP : result;
+}
+
 static uint32_t h_StopModule_Trace(CpuState *s) {
     uint32_t modid = A0;
     LoadedModule *mod = find_loaded_module(modid);
@@ -1950,7 +2097,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     fprintf(stderr, "sceKernelStopModule(modid=0x%x, arglen=%u, argp=0x%x)\n", modid, arglen, argp);
 
     if (!mod) {
-        return SCE_ERROR_MODULE_BAD_ID; /* unmeasured */
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE; /* pspautotests startresult.expected */
     }
     switch (mod->state) {
     case MODULE_STATE_STARTED:
@@ -1968,7 +2115,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
         return reject_module_transition("sceKernelStopModule", modid, mod,
                                         SCE_KERNEL_ERROR_MODULE_MGR_BUSY);
     default:
-        return SCE_ERROR_MODULE_BAD_ID;
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
 
     ModuleEntryThread stop_thread = MODULE_STOP_THREAD_DEFAULT;
@@ -2011,31 +2158,68 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     int stop_running = 0;
     uint32_t call_rc = module_stop_thread_invoke(s, mod, stop_thread, arglen, argp, &rv,
                                                  &stop_running);
+    /* Other threads ran meanwhile, and a module that unloads moves the records behind it. */
+    mod = find_loaded_module(modid);
+    if (!mod) return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     if (call_rc != 0u) {
         if (!stop_running) mod->state = MODULE_STATE_STARTED;
         return call_rc;
     }
+    rv = module_entry_result(rv);
     if (status_ptr && sr_guest_span_writable(status_ptr, 4u)) {
         MEM_W32(status_ptr, rv);
     }
-    mod->state = MODULE_STATE_STOPPED;
-    return 0;
+    mod->state = rv == 0u ? MODULE_STATE_STOPPED : MODULE_STATE_STARTED;
+    return module_stop_answer(rv);
+}
+
+/* sceKernelUnloadModule while another thread is inside the module's module_start or module_stop waits
+ * until that has ended (PSP-HLE-MODULE-CALLS-002 me-busy-start and me-busy-stop, PSP-3000 6.61: an
+ * unload 10 ms into an entry of 60 ms came back after 62 ms). The entry's own thread can't wait for
+ * itself, and an entry whose caller stopped waiting (a released join, or that thread was terminated) has
+ * nobody to end the state: both keep the refusals below, which are not measured. Returns 0, or why the caller may not wait. */
+static uint32_t module_wait_for_entry(uint32_t uid) {
+    for (;;) {
+        const LoadedModule *mod = find_loaded_module(uid);
+        if (!mod || mod->entry_thread == 0u || mod->entry_thread == sched_current_uid()) return 0u;
+        const uint32_t refused = hle_wait_refused();
+        if (refused) return refused;
+        if (sched_current_uid() == 0u) return 0u;
+        sched_block_on(uid);
+        uint32_t woken = 0u;
+        if (sched_take_wake_result(&woken) && woken != 0u) return woken; /* ReleaseWaitThread */
+    }
+}
+
+/* `thread_uid` was terminated. When it was waiting for a module's entry, nobody ends that module's state
+ * any more: whoever waits for the entry goes on, and gets the refusal. */
+void module_entry_caller_gone(uint32_t thread_uid) {
+    for (int i = 0; i < s_nloaded_modules; ++i) {
+        LoadedModule *mod = &s_loaded_modules[i];
+        if (!mod->in_use || mod->entry_caller != thread_uid || thread_uid == 0u) continue;
+        mod->entry_thread = mod->entry_caller = 0u;
+        sched_wake(mod->uid);
+    }
 }
 
 static uint32_t h_UnloadModule_Trace(CpuState *s) {
     uint32_t modid = A0;
-    LoadedModule *mod = find_loaded_module(modid);
     fprintf(stderr, "sceKernelUnloadModule(modid=0x%x)\n", modid);
+    const uint32_t refused = module_wait_for_entry(modid);
+    if (refused) return refused;
+    LoadedModule *mod = find_loaded_module(modid);
 
+    /* pspautotests tests/modules/startresult/startresult.expected (recorded on a PSP): a stop
+     * and an unload of a module that is gone both answer 0x8002012e. */
     if (!mod) {
-        return SCE_ERROR_MODULE_BAD_ID; /* unmeasured */
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
     /* A loaded module that never started, and a stopped one, unload. A started module is
      * refused with NOT_REMOVABLE and stays loaded, with or without a module_stop, which the
      * refusal does not run. Measured for modules with no module_start
      * (PSP-HLE-MODULE-NOSTART-001 nostart-unload-started, nostart-lib-unload-started and
-     * stoponly-unload-started, PSP-3000 6.61). A started module that has a module_start gets
-     * the same answer by inference from those cells; that case is hardware-unmeasured. */
+     * stoponly-unload-started, PSP-3000 6.61), and for one that has a module_start
+     * (PSP-HLE-MODULE-CALLS-002 me-unload-own and me-busy-start). */
     switch (mod->state) {
     case MODULE_STATE_LOADED:
     case MODULE_STATE_STOPPED:
@@ -2050,7 +2234,7 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
         return reject_module_transition("sceKernelUnloadModule", modid, mod,
                                         SCE_KERNEL_ERROR_ALREADY_STOPPING);
     default:
-        return SCE_ERROR_MODULE_BAD_ID;
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
     if (mod->image_base && mod->image_end > mod->image_base &&
         sched_module_range_busy(mod->image_base, mod->image_end, 0u)) {
@@ -2074,45 +2258,41 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
         unload_prx_image(mod->image_base);
     }
     retire_loaded_module(mod);
-    /* The unloaded module's UID, not 0: measured after a stop and for a module that never
-     * started, both with no module_start (PSP-HLE-MODULE-NOSTART-001, PSP-3000 6.61). A module
-     * that has a module_start gets the same answer by inference; that case is
-     * hardware-unmeasured. */
+    /* The UID, not 0 (PSP-HLE-MODULE-NOSTART-001, PSP-3000 6.61: modules with no module_start, after a
+     * stop and never started; PSP-HLE-MODULE-CALLS-002 me-live-thread and me-busy-stop: one that has a
+     * module_start and a module_stop, with a sleeping thread of its own left behind). */
     return modid;
 }
 
+/* The loaded module whose code issued the call, found as sceKernelGetModuleId finds it: by $ra.
+ * pc shows where the thread's last slice ended, which can be a module it has left, so it decides
+ * only when $ra lies in no module and not in the main program either. */
 static LoadedModule *module_for_guest_pc(const CpuState *s) {
     if (!s) return NULL;
+    LoadedModule *by_pc = NULL;
     for (int i = 0; i < s_nloaded_modules; i++) {
         LoadedModule *mod = &s_loaded_modules[i];
         if (!mod->in_use || mod->state == MODULE_STATE_UNLOADED ||
             mod->image_end <= mod->image_base) continue;
-        if ((s->pc >= mod->image_base && s->pc < mod->image_end) ||
-            (s->r[31] >= mod->image_base && s->r[31] < mod->image_end))
-            return mod;
+        if (s->r[31] >= mod->image_base && s->r[31] < mod->image_end) return mod;
+        if (!by_pc && s->pc >= mod->image_base && s->pc < mod->image_end) by_pc = mod;
     }
-    return NULL;
+    return s->r[31] >= sr_loaded_base() && s->r[31] < sr_loaded_end() ? NULL : by_pc;
 }
 
-/* PSPSDK declares the first argument unnamed. PSP-HLE-SELFSTOP-001 (docs/HARDWARE_ORACLE.md,
- * 2026-11-08, PSP-3000) measured (0, 0, NULL), (1, 0, NULL) and (0, 4, argp past RAM) from a
- * helper module's own thread: each runs module_stop once, unloads the module and never returns.
- * A first argument of 1 is taken only in its measured form, with no argument block; other
- * values stay behind a named refusal until their meaning is measured. */
-static uint32_t h_SelfStopUnloadModule(CpuState *s) {
-    uint32_t unknown = A0;
-    uint32_t arglen = A1;
-    uint32_t argp = A2;
-    LoadedModule *mod = module_for_guest_pc(s);
-    uint32_t current_uid = sched_current_uid();
-    if (unknown > 1u || (unknown == 1u && (arglen != 0u || argp != 0u)) || !mod ||
-        current_uid == 0u || !mod->start_entry_ran ||
-        mod->state != MODULE_STATE_STARTED) {
-        nk_guest_log("PRX_SELFSTOP_UNAVAILABLE_SYNTHETIC: unknown=0x%x module=%s "
-                        "thread=0x%x; refusing unsupported caller state\n",
-                unknown, mod ? mod->path : "none", current_uid);
-        return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
-    }
+/* The part sceKernelSelfStopUnloadModule and sceKernelStopUnloadSelfModuleWithStatus share: run
+ * module_stop, and when it returns 0 end the calling thread with `status` and unload its module.
+ * pspautotests tests/modules/selfunload/selfunload.expected (recorded on a PSP, the call made by
+ * module code on a thread the main program created): the call does not return, a join on the
+ * thread gives the status (0x1234; -1 reads 0x800200d2), *status_ptr is what module_stop returned
+ * and the module is gone. When module_stop returns 1 the call returns 0x80020136, when it returns
+ * 2 it returns 0x80020138, and the module keeps running. uOFW (start-stopModule.c and modulemgr.c)
+ * shows why: a negative stop answer is returned, any other goes on to the unload, which a module
+ * still started refuses. A negative module_stop result follows from that; it is not recorded. */
+static uint32_t self_stop_unload(CpuState *s, LoadedModule *mod, uint32_t status, uint32_t arglen,
+                                 uint32_t argp, uint32_t status_ptr,
+                                 ModuleEntryThread stop_thread) {
+    const uint32_t modid = mod->uid, thread_uid = sched_current_uid();
     /* Differs from PSP-HLE-SELFSTOP-001: the PSP took (0, 4, argp past RAM) and ran module_stop
      * with an argp of its own choosing, which the record does not give (#2397). Until that value
      * is known, an unreadable argument block is refused by name. */
@@ -2121,6 +2301,57 @@ static uint32_t h_SelfStopUnloadModule(CpuState *s) {
                         "(the argp the PSP hands module_stop here is unmeasured)\n", arglen, argp);
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     }
+    if (mod->module_stop != 0u) {
+        if (sr_lookup(mod->module_stop) == NULL)
+            return SCE_KERNEL_ERROR_CAN_NOT_STOP;
+        mod->state = MODULE_STATE_STOPPING;
+        uint32_t result = 0u;
+        int stop_running = 0;
+        uint32_t rc = module_stop_thread_invoke(s, mod, stop_thread, arglen, argp, &result,
+                                                &stop_running);
+        /* Other threads ran meanwhile, and a module that unloads moves the records behind it. */
+        mod = find_loaded_module(modid);
+        if (!mod) return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
+        if (rc != 0u) {
+            if (!stop_running) mod->state = MODULE_STATE_STARTED;
+            return rc;
+        }
+        result = module_entry_result(result);
+        if (status_ptr) MEM_W32(status_ptr, result);
+        if (result != 0u) {
+            mod->state = MODULE_STATE_STARTED;
+            const uint32_t answer = module_stop_answer(result);
+            return (int32_t)answer < 0 ? answer : SCE_KERNEL_ERROR_NOT_REMOVABLE;
+        }
+    } else {
+        fprintf(stderr, "PRX_SELFSTOP_NO_ENTRY_SYNTHETIC: uid=0x%x has no module_stop; "
+                        "treating stop as a no-op\n", modid);
+    }
+    mod->state = MODULE_STATE_STOPPED;
+    s_deferred_self_stop_uid = modid;
+    s_deferred_self_stop_thread_uid = thread_uid;
+    /* The caller is executing from the image being retired. Delete its thread, as uOFW does with
+     * sceKernelExitDeleteThread; the scheduler exit hook releases the image only after this guest
+     * frame is no longer runnable. */
+    sched_exit_current_delete((int32_t)module_entry_result(status));
+    return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
+}
+
+/* sceKernelSelfStopUnloadModule(status, arglen, argp). PSPSDK declares the first argument unnamed;
+ * it is the status the calling thread ends with (selfunload.expected). PSP-HLE-SELFSTOP-001
+ * (docs/HARDWARE_ORACLE.md, 2026-11-08, PSP-3000) measured (0, 0, NULL), (1, 0, NULL) and (0, 4,
+ * argp past RAM) from a helper module's own thread: each runs module_stop once, unloads the module
+ * and never returns. */
+static uint32_t h_SelfStopUnloadModule(CpuState *s) {
+    LoadedModule *mod = module_for_guest_pc(s);
+    uint32_t current_uid = sched_current_uid();
+    if (!mod || current_uid == 0u || !mod->start_entry_ran ||
+        mod->state != MODULE_STATE_STARTED) {
+        nk_guest_log("PRX_SELFSTOP_UNAVAILABLE_SYNTHETIC: status=0x%x module=%s "
+                        "thread=0x%x; refusing unsupported caller state\n",
+                A0, mod ? mod->path : "none", current_uid);
+        return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
+    }
     if (mod->image_end > mod->image_base &&
         sched_module_range_busy(mod->image_base, mod->image_end, current_uid)) {
         fprintf(stderr, "PRX_SELFSTOP_SIBLING_THREAD_SYNTHETIC: uid=0x%x has another "
@@ -2128,31 +2359,7 @@ static uint32_t h_SelfStopUnloadModule(CpuState *s) {
                 mod->uid);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
-
-    uint32_t stop_status = 0u;
-    if (mod->module_stop != 0u) {
-        if (sr_lookup(mod->module_stop) == NULL)
-            return SCE_KERNEL_ERROR_CAN_NOT_STOP;
-        mod->state = MODULE_STATE_STOPPING;
-        int stop_running = 0;
-        uint32_t rc = module_stop_thread_invoke(s, mod, MODULE_STOP_THREAD_DEFAULT, arglen, argp,
-                                                &stop_status, &stop_running);
-        if (rc != 0u) {
-            if (!stop_running) mod->state = MODULE_STATE_STARTED;
-            return rc;
-        }
-    } else {
-        fprintf(stderr, "PRX_SELFSTOP_NO_ENTRY_SYNTHETIC: uid=0x%x has no module_stop; "
-                        "treating stop as a no-op\n", mod->uid);
-    }
-    mod->state = MODULE_STATE_STOPPED;
-    s_deferred_self_stop_uid = mod->uid;
-    s_deferred_self_stop_thread_uid = current_uid;
-    /* The caller is executing from the image being retired. Delete its thread;
-     * the scheduler exit hook releases the image only after this guest frame is
-     * no longer runnable. The terminal result uses the module_stop result. */
-    sched_exit_current_delete((int32_t)stop_status);
-    return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
+    return self_stop_unload(s, mod, A0, A1, A2, 0u, MODULE_STOP_THREAD_DEFAULT);
 }
 
 static int loadexec_manifest_file_safe(const char *file) {
@@ -2304,6 +2511,7 @@ static uint32_t h_LoadExec(CpuState *s) {
                     current_module->uid);
             return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
         }
+        const uint32_t current_uid = current_module->uid;
         if (current_module->module_stop != 0u) {
             if (sr_lookup(current_module->module_stop) == NULL)
                 return SCE_KERNEL_ERROR_CAN_NOT_STOP;
@@ -2313,15 +2521,18 @@ static uint32_t h_LoadExec(CpuState *s) {
             uint32_t stop_rc = module_stop_thread_invoke(s, current_module,
                                                          MODULE_STOP_THREAD_DEFAULT, 0u, 0u,
                                                          &stop_status, &stop_running);
+            /* Other threads ran meanwhile, and a module that unloads moves the records behind
+             * it. The record itself stays: a stopping module cannot be unloaded. */
+            current_module = find_loaded_module(current_uid);
             if (stop_rc != 0u) {
-                if (!stop_running) current_module->state = MODULE_STATE_STARTED;
+                if (!stop_running && current_module) current_module->state = MODULE_STATE_STARTED;
                 return stop_rc;
             }
-            current_module->state = MODULE_STATE_STOPPED;
+            if (current_module) current_module->state = MODULE_STATE_STOPPED;
         } else {
             fprintf(stderr, "LOAD_EXEC_CURRENT_MODULE_NO_STOP_SYNTHETIC: uid=0x%x "
                             "has no module_stop entry; continuing replacement\n",
-                    current_module->uid);
+                    current_uid);
             current_module->state = MODULE_STATE_STOPPED;
         }
     }
@@ -2358,17 +2569,26 @@ static uint32_t h_RegisterExitCallback(CpuState *s) {
         fprintf(stderr, "CBLOG: registered external-exit callback uid=0x%x\n", cb_uid);
     return 0;
 }
-/* sceKernelStopUnloadSelfModuleWithStatus(status, ...): on hardware the kernel stops the
- * module's threads and reclaims its memory -- control NEVER returns to the caller. The
- * runtime loads exactly one game module and its threads are the only execution surface,
- * so full module-wide dissolution is not reproducible; the faithful-and-safe model is to
- * terminate the CALLING thread with the given status. That preserves the syscall's
- * terminal contract for the caller (returning 0 instead makes the guest panic
- * -- "something wrong" -- because it detects it is still alive after self-destruct),
- * while sibling threads keep running. Historical builds carried launcher/worker
- * keep-alive bypasses here ("silently succeed", "put the caller back to sleep"); those
- * are GONE -- the earlier comments describing them were stale. Behavior is identical for
- * every thread; no role/UID special cases. */
+/* The program that runs: the boot program, which has no module record, or the one the last
+ * sceKernelLoadExec booted, which has one. Any other record is a module a call loaded. */
+static int module_is_main_program(const LoadedModule *mod) {
+    return !mod || (s_loadexec_program_path[0] && strcmp(mod->path, s_loadexec_program_path) == 0);
+}
+
+/* sceKernelStopUnloadSelfModuleWithStatus(status, arglen, argp, int *stop_status, option).
+ *
+ * From a module that a call loaded and that is running, it is self_stop_unload() above, after the
+ * checks selfunload.expected and uOFW give: a status pointer in the kernel segment answers
+ * 0x800200d3 before module_stop runs. When another thread of the module can still run, the module
+ * stays in memory, stopped, and the exit hook names it.
+ *
+ * From the main program, only the CALLING thread ends, with the given status: on hardware the
+ * kernel stops the program and control never returns to the caller, but a title's main module
+ * calls this while its other threads must go on. That keeps the syscall's terminal contract for the
+ * caller (returning 0 instead makes the guest panic, because it detects it is still alive after
+ * self-destruct). A module_start or module_stop thread that calls it ends the same way, and its
+ * status is that entry's result; a PSP's answer there is unmeasured. No thread or UID is a special
+ * case. */
 static uint32_t h_StopUnloadSelfModuleWithStatus(CpuState *s) {
     uint32_t uid = sched_current_uid();
     fprintf(stderr, "HLE: StopUnloadSelfModuleWithStatus uid=0x%x ra=0x%08x\n",
@@ -2378,7 +2598,20 @@ static uint32_t h_StopUnloadSelfModuleWithStatus(CpuState *s) {
             s->r[29] ? MEM_R32(s->r[29] + 0x0c) : 0,
             s->r[29] ? MEM_R32(s->r[29] + 0x10) : 0);
     fflush(stderr);
-    /* Module self-unload is a separate lifecycle contract.  Its status has not
+    LoadedModule *mod = module_for_guest_pc(s);
+    if (uid && !module_is_main_program(mod) && mod->start_entry_ran &&
+        mod->state == MODULE_STATE_STARTED) {
+        const uint32_t status_ptr = A3;
+        if (status_ptr && (((status_ptr | (status_ptr + 4u)) & 0x80000000u) != 0u ||
+                           !sr_guest_span_writable(status_ptr, 4u)))
+            return 0x800200d3u;   /* ILLEGAL_ADDR (module manager's) */
+        ModuleEntryThread stop_thread = MODULE_STOP_THREAD_DEFAULT;
+        uint32_t option_error = read_module_sm_option(stack_arg(s, 0), &stop_thread,
+                                                      &k_module_stop_entry);
+        if (option_error != 0u) return option_error;
+        return self_stop_unload(s, mod, A0, A1, A2, status_ptr, stop_thread);
+    }
+    /* The main program's exit is a separate lifecycle contract.  Its status has not
      * been covered by the ThreadMan exit oracle, so preserve the caller value
      * rather than routing it through the measured ExitThread normalization. */
     sched_exit_current_unchecked((int32_t)A0);
@@ -2408,6 +2641,8 @@ static int hle_loadexec_dialog_busy(void) {
  * translated libfont, not an undeclared host-served record with no start entry (#299). */
 static uint32_t h_LoadModule(CpuState *s) {
     char resolved[512];
+    /* An empty path names no file (PSP-HLE-MODULE-CALLS-001 mc-load-empty-path). */
+    if (A0 && sr_guest_span_readable(A0, 1u) && MEM_R8(A0) == 0u) return 0x80010002u;
     uint32_t rc = io_guest_path(A0, resolved, sizeof(resolved));
     /* An unreadable path string is the module manager's illegal address, not an I/O error. */
     if (rc == 0x80010016u) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
@@ -2426,6 +2661,8 @@ static uint32_t h_LoadModule(CpuState *s) {
     if (!sr_title_config_guest_module(resolved, NULL, NULL, NULL, NULL) &&
         !module_path_on_device(resolved, "flash0:")) {
         rc = hle_io_probe_open(resolved);
+        /* mc-load-no-device: a path that opens nothing on a device the PSP does not have. */
+        if (rc == 0x80010002u && module_path_device_unknown(resolved)) rc = HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
         if (rc == 0u && module_program_from_disc() &&
             (module_path_on_device(resolved, "ms0:") || module_path_on_device(resolved, "fatms0:")))
             rc = SCE_KERNEL_ERROR_PROHIBIT_LOADMODULE_DEVICE;
@@ -2495,9 +2732,16 @@ static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy
  * PSP-3000 (PSP-HLE-SELFSTOP-001, boot 165): in each of the three forms the call returned the
  * UID sceKernelLoadModule had returned for that module. Titles test it: Persona 3 Portable
  * (ULUS10512) loads a module, takes a start result of 0 or less as a failure, unloads the module
- * and tries again. Every start this handler accepts therefore returns the UID; a refusal returns
- * its error. A start whose module_start returned a nonzero status is unmeasured and keeps the
- * same success answer. */
+ * and tries again. A refusal returns its error.
+ *
+ * module_start decides whether its module stays (pspautotests
+ * tests/modules/startresult/startresult.expected, recorded on a PSP): 0 keeps it and answers the
+ * UID. Any other result unloads it without running module_stop, and a later stop or unload of the
+ * UID finds no module; the answer is 0 for 1 ("do not keep me"), 0x800200d2 for a negative result
+ * and the result itself otherwise. The status word holds the result, 0x800200d2 when negative. A
+ * PSP-3000 gave the same (PSP-HLE-MODULE-RESULT-001), and a call the game then still makes into the
+ * module answers 0x8002013a there and here (hle_module_release_failed_start). A start the host
+ * skipped returned no value, so it always keeps the module. */
 static uint32_t h_StartModule(CpuState *s) {
     uint32_t uid = A0;
     uint32_t arglen = A1;
@@ -2508,34 +2752,31 @@ static uint32_t h_StartModule(CpuState *s) {
     LoadedModule *mod = find_loaded_module(uid);
     if (!mod) {
         fprintf(stderr, "sceKernelStartModule(uid=0x%x) -> unknown or unloaded module\n", uid);
-        return SCE_ERROR_MODULE_BAD_ID; /* unmeasured */
+        /* PSP-HLE-MODULE-CALLS-002 me-busy-stop: a start of an unloaded module, status unwritten. */
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
     const char *path = mod->path;
     switch (mod->state) {
     case MODULE_STATE_LOADED:
         break;
     case MODULE_STATE_STOPPED:
-        /* Inference, not hardware-measured: a stopped module is restartable. */
-        break;
+        /* A stopped module can only be unloaded: startresult.expected "Start after stop"
+         * answers SCE_KERNEL_ERROR_ERROR, runs no module_start and writes no status. */
+        return reject_module_transition("sceKernelStartModule", uid, mod,
+                                        SCE_KERNEL_ERROR_ERROR);
     case MODULE_STATE_STARTED:
         /* A start the host skipped (startup unavailable, or the module is host-HLE'd)
          * ran no guest code, and titles retry an unavailable startup: take the same
          * nonfatal host-skip path again rather than refusing it. */
         if (!mod->start_entry_ran) break;
-        /* A module that declares no start routine answers a second start with
-         * SCE_KERNEL_ERROR_ERROR and leaves its status word unwritten (PSP-HLE-MODULE-NOSTART-001
-         * nostart-start-twice, PSP-3000 6.61). A second start of a module that has a
-         * module_start stays the unmeasured ALREADY_STARTED below. */
-        if (mod->module_start == 0) {
-            return reject_module_transition("sceKernelStartModule", uid, mod,
-                                            SCE_KERNEL_ERROR_ERROR);
-        }
-        /* One module_start per live module record: a repeated StartModule would re-run
-         * the guest entry (and its one-shot init side effects) over an initialised module. */
+        /* A second start answers SCE_KERNEL_ERROR_ERROR, runs no module_start and leaves the status
+         * word unwritten, for a module with no start routine (PSP-HLE-MODULE-NOSTART-001
+         * nostart-start-twice) and for one that has it (PSP-HLE-MODULE-CALLS-002 me-start-own,
+         * PSP-3000 6.61). */
         nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> already started, "
                         "refusing re-entry\n", uid, mod->path);
         return reject_module_transition("sceKernelStartModule", uid, mod,
-                                        SCE_KERNEL_ERROR_ALREADY_STARTED);
+                                        SCE_KERNEL_ERROR_ERROR);
     case MODULE_STATE_STARTING:
         return reject_module_transition("sceKernelStartModule", uid, mod,
                                         SCE_KERNEL_ERROR_MODULE_MGR_BUSY);
@@ -2543,7 +2784,7 @@ static uint32_t h_StartModule(CpuState *s) {
         return reject_module_transition("sceKernelStartModule", uid, mod,
                                         SCE_KERNEL_ERROR_ALREADY_STOPPING);
     default:
-        return SCE_ERROR_MODULE_BAD_ID;
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
     LoadedModuleState previous_state = mod->state;
     /* The module manager checks the SceKernelSMOption before it starts anything (uOFW
@@ -2624,14 +2865,29 @@ static uint32_t h_StartModule(CpuState *s) {
         uint32_t call_rc = module_entry_thread_invoke(s, mod, mod->module_start,
                                                       &k_module_start_entry, start_thread,
                                                       arglen, argp, &rv, &start_running);
+        /* Other threads ran meanwhile, and a module that unloads moves the records behind it. */
+        mod = find_loaded_module(uid);
+        if (!mod) return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
         if (call_rc != 0u) {
             if (!start_running) mod->state = previous_state;
             return call_rc;
         }
-        mark_module_started(mod->module_start);
+        rv = module_entry_result(rv);
         if (status_ptr && sr_guest_span_writable(status_ptr, 4u)) {
             MEM_W32(status_ptr, rv);
         }
+        if (rv != 0u) {
+            nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> module_start returned "
+                            "0x%x; unloading the module\n", uid, mod->path, rv);
+            mod->start_entry_ran = 1;
+            mod->state = MODULE_STATE_STOPPED;
+            if (!hle_module_release_failed_start(mod))
+                fprintf(stderr, "PRX_MODULE_START_UNLOAD_ACTIVE_THREAD_SYNTHETIC: uid=0x%x "
+                                "module_start returned 0x%x but left a ready/running thread in "
+                                "the image; keeping it in memory, stopped\n", uid, rv);
+            return rv == 1u ? 0u : rv;
+        }
+        mark_module_started(mod->module_start);
         mod->start_entry_ran = 1;
         mod->state = MODULE_STATE_STARTED;
         return uid;

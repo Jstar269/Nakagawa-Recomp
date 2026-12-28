@@ -397,7 +397,7 @@
     "classification": "dedicated",
     "handler": "h_KernelPrintf",
     "name": "sceKernelPrintf",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x13f592bc": {
     "classification": "dedicated",
@@ -3936,7 +3936,7 @@
   },
   "0xcab439df": {
     "classification": "dedicated",
-    "handler": "h_KernelPrintf",
+    "handler": "h_KernelStdioPrintf",
     "name": "printf",
     "status": "unreviewed"
   },

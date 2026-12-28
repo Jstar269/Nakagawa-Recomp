@@ -3035,6 +3035,21 @@ _register_campaign_probe(
     },
 )
 
+# dma-timing-large (211, probe_dmac_timing.c): `tl-setup` (5 words); per bus clock its `clk-<bus>`
+# record (3 words) and dma-timing's time cell (13 words) for sceDmacMemcpy at eight sizes up to
+# 8 MiB, main RAM to main RAM; `clk-restore`; then 1 MiB at four distances modulo 0x10000.
+DMA_TIMING_LARGE_SIZES = (0x1000, 0x10000, 0x40000, 0x100000, 0x200000, 0x300000, 0x400000, 0x800000)
+DMA_TIMING_LARGE_APART = (0x40, 0x1000, 0x2000, 0x8000)
+DMA_TIMING_LARGE_CASES = (
+    "tl-setup",
+    *(case for bus in (111, 166)
+      for case in (f"clk-{bus}", *(f"tl-{bus}-{size:06x}" for size in DMA_TIMING_LARGE_SIZES))),
+    "clk-restore",
+    *(f"tp-{offset:04x}" for offset in DMA_TIMING_LARGE_APART))
+_register_campaign_probe("dma-timing-large", "PSP-DMAC-003",
+                         {case: (5 if case == "tl-setup" else 3 if case.startswith("clk-") else 13)
+                          for case in DMA_TIMING_LARGE_CASES})
+
 # insn-trace (119, probe_insn_trace.c): the #312 real-PSP instruction trace. Per fixture of
 # tests/fixtures/psp_oracle/insn_trace_fixtures.h, an `<id>-init` record (44 words), one
 # `<id>-sNNNN` record per executed instruction (44 words: pc, op, r1..r25, r29..r31, hi,
@@ -3055,6 +3070,18 @@ _register_campaign_probe(
 )
 _register_campaign_probe(
     "insn-trace-exception", "PSP-TRACE-EXCEPTION-001", {"exception-armed": 1}, terminal_case="exception-armed",
+)
+
+# hle-intr-order (216, probe_hle_issues.c): #325, two interrupt sources at once. Per cell of the
+# k_io_cells table, in order, three passes of 42 words; the VBLANK handler's register and release
+# around them.
+HLE_INTR_ORDER_CELLS = ("free-alarms", "mask-vbl-alarm", "mask-alarm-vbl", "mask-alarms-ab", "mask-alarms-ba",
+                        "mask-alarms-late-first", "mask-vtimer-alarm", "mask-alarm-vtimer", "mask-alarm-again",
+                        "hold-vbl-alarm", "hold-alarm-vbl", "hold-alarm-alarm")
+_register_campaign_probe(
+    "hle-intr-order", "PSP-HLE-INTR-002",
+    (("vbl-register", 2), *((f"{cell}-p{i}", 42) for cell in HLE_INTR_ORDER_CELLS for i in range(3)),
+     ("vbl-release", 2)),
 )
 
 # cpu-edges (209, probe_hle_issues.c): #3915. div/divu edges, sc after a store, a syscall or a
@@ -4838,7 +4865,7 @@ VFPU_RAW_WORD_CASES = frozenset({"vfpu-transcendental-corpus"})
 HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause", "vfpu-forms2",
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
-                                   "hle-io-open-cells", "cpu-edges", "cpu-costs", "thread-costs",
+                                   "hle-io-open-cells", "cpu-edges", "hle-intr-order", "cpu-costs", "thread-costs",
                                    "scratch-costs", "wait-kinds", "hle-font-calls",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",

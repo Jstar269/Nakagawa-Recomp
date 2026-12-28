@@ -2480,7 +2480,8 @@ window's keys turn it on, and it never runs in an Authentic run.
   the same guest times, only sooner in wall time. A host that cannot keep up skips VBLANK slots, as it does at normal
   speed.
 - **What the guest sees differently.** Its clock runs ahead of wall time by the extra speed for as long as fast
-  forward was on (at 3x, two extra seconds of guest time for each second). The host audio device is given no audio while it runs. The
+  forward was on (at 3x, two extra seconds of guest time for each second), its calendar included; saves carry the PC's
+  date. The host audio device is given no audio while it runs. The
   blocking audio outputs and the queue depth the guest reads come from the same guest-time model as under the
   deterministic clock, seeded with the host queue's depth when fast forward starts, so the game paces its sound as it
   would on a PSP. When it stops, the guest reads the host queue again, which drained while nothing was pushed.

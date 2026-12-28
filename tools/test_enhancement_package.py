@@ -10690,6 +10690,7 @@ static uint32_t guest_word(uint32_t a) { if (a != COUNTER_ADDR) abort(); return 
 static int ge_log_on(void) { return 0; }
 uint32_t sched_current_uid(void) { return 0x101u; }
 int sched_is_intr_context(void) { return 0; }
+int sched_servicing_interrupts(void) { return 0; }
 int sched_pause_pending(void) { return 0; }
 uint64_t sched_pause_count(void) { return 0; }
 int sched_fast_forward_on(void) { return 0; }
@@ -10700,6 +10701,7 @@ uint64_t sched_vblank_period_ns(void) { return PERIOD_NS; }
 static int pad_refresh_possible(void) { return 1; }
 static int pad_refresh_live(void) { return 1; }
 static void vtime_refresh(void) {}
+static void sched_vblank_wait_ended(void) {}  /* only the multi-period wait reads its record */
 static uint64_t s_vblank_episodes_served;
 int sr_perf_enabled;
 void sr_perf_vblank_wait(uint32_t owed_episodes) { (void)owed_episodes; }
@@ -10723,6 +10725,7 @@ void sched_delay_current_dispatching(uint64_t us) {
             f"{wait_source}\n"
             f"{hle_sources.function_text('void sr_enhancement_update_begin(void)')}\n"
             f"{hle_sources.function_text('void sr_enhancement_update_waits(void)')}\n"
+            f"{hle_sources.function_text('uint32_t hle_wait_refused(void)')}\n"
             f"{hle_sources.function_text('static uint32_t h_DisplayWaitVblankStart(')}\n"
             f"{self._skip_helper_source()}\n"
             f"{hle_sources.function_text('int nk_ace_load_skip_wait(')}\n"

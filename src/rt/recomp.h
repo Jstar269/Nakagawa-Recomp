@@ -3097,6 +3097,10 @@ int      sched_thread_set_gp(uint32_t uid, uint32_t gp);
 int      sched_module_range_busy(uint32_t start, uint32_t end, uint32_t ignored_uid);
 typedef void (*SrSchedThreadExitHook)(uint32_t uid);
 void     sched_set_thread_exit_hook(SrSchedThreadExitHook hook);
+/* Called when a timed object wait expires, with the object's uid, before any thread runs: a
+ * thread queued behind the expired one may be served now. It readies threads, never switches. */
+typedef void (*SrSchedWaitExpiredHook)(uint32_t object);
+void     sched_set_wait_expired_hook(SrSchedWaitExpiredHook hook);
 /* Watchdog thread-dump detail: hle.c names the kernel object an object wait is on (returns
  * 0 when no object has the uid) and the NID of an import; sr_syscall reports each import's
  * return on the current thread. */
@@ -3116,11 +3120,19 @@ void     sched_set_ge_timing_hooks(SrSchedGeNextDeadline next_deadline, SrSchedG
  * called. */
 void     sched_set_ge_waiting_hook(SrSchedGeServiceDue deliver_waiting);
 /* VTimer handlers (hle.c): the earliest guest-time deadline of a running VTimer with a
- * handler (UINT64_MAX when none), and the interrupt-service step that runs the most overdue
- * handler once.  With no hooks registered the scheduler behaves as before. */
+ * handler (UINT64_MAX when none), the list of the handlers due now (at most `max`; returns how
+ * many it wrote), and the interrupt-service step that runs one due handler once: the timer `uid`,
+ * or the most overdue one for uid 0.  With no hooks registered the scheduler behaves as before. */
+#define SR_SCHED_VTIMER_DUE_MAX 64u
+typedef struct {
+    uint64_t deadline;
+    uint32_t uid;
+} SrSchedVtimerDue;
 typedef uint64_t (*SrSchedVtimerNextDeadline)(void);
-typedef void (*SrSchedVtimerServiceOne)(void);
+typedef unsigned (*SrSchedVtimerListDue)(SrSchedVtimerDue *out, unsigned max);
+typedef void (*SrSchedVtimerServiceOne)(uint32_t uid);
 void     sched_set_vtimer_hooks(SrSchedVtimerNextDeadline next_deadline,
+                                SrSchedVtimerListDue list_due,
                                 SrSchedVtimerServiceOne service_one);
 /* hle.c's user-partition overlap test: sched.c refuses a thread stack range it reports. */
 typedef int (*SrSchedStackRangeRefusal)(uint32_t base, uint32_t end);
@@ -3167,6 +3179,9 @@ int      sr_thread_has_pending_callbacks(uint32_t thread_uid);
 int      sr_thread_dispatch_callbacks(void);
 int      sr_vblank_dispatch_registered(void);
 void     sr_vblank_tick(void);
+/* Asked inside sr_vblank_tick: whether another VBLANK of the same catch-up follows before any
+ * guest thread runs (#5637). */
+int      sched_vblank_more_owed(void);
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
 /* Exact software scanout observation within the current VBLANK service batch. */
 int      sched_scanout_batch_clean(void);
@@ -3195,6 +3210,7 @@ int      sched_interrupts_enabled(void);
 uint32_t sched_suspend_dispatch(void);              /* sceKernelSuspendDispatchThread */
 uint32_t sched_resume_dispatch(uint32_t state);     /* sceKernelResumeDispatchThread */
 int      sched_dispatch_enabled(void);
+int      sched_current_suspended_dispatch(void);    /* 1 when dispatch is off and the running thread turned it off */
 /* State-only query: interrupts enabled AND dispatch enabled. Carries no policy --
  * each blocking handler asks it at its own point, after its own validation. See the
  * definition in sched.c for why a universal pre-handler gate is ruled out. */
@@ -3236,6 +3252,7 @@ uint64_t sched_host_work_finish(SrHostWork *work);    /* after done: releases th
 void     sched_host_work_abandon(SrHostWork *work);   /* the waiting thread ended */
 void     sched_wait_vblank_start(void);             /* sceDisplayWaitVblankStart: always block to the next vblank start edge */
 int      sched_wait_vblank(void);                   /* sceDisplayWaitVblank: 1 if already inside the vblank interval (no block), else blocks and returns 0 */
+int      sched_wait_vblank_periods(uint32_t periods, int callbacks); /* sceDisplayWaitVblankStartMulti[CB]: `periods` after the thread's last vblank wait, at least one; -1 without a current thread */
 int      sched_wait_vblank_cb(int wait_start);       /* callback-aware display wait; wait_start selects WaitVblankStart semantics */
 int      sched_block_on_timeout(uint32_t obj, uint32_t usec);  /* returns 1 if timed out */
 void     sched_wake(uint32_t obj);                  /* ready all threads blocked on obj */
@@ -3273,10 +3290,15 @@ int      sched_wait_notify(SrWaitHandle handle); /* notification, not an object 
 int      sched_wait_complete(SrWaitHandle handle, uint32_t result); /* exact invocation, including callback parents */
 SrWaitHandle sched_wait_begin_join(uint32_t target, uint64_t deadline, int callback_enabled);
 int      sched_wait_take_result(SrWaitHandle handle, uint32_t *result);
+uint32_t sched_wait_time_left(SrWaitHandle handle); /* at the end of the last block */
+int      sched_thread_waits_cb_join(uint32_t uid);
 int      sched_wait_finish(SrWaitHandle handle); /* returns notifications; caller owns preemption */
 void     sched_wait_cancel_object(uint32_t object, uint32_t result);
 void     sched_set_current_wait_kind(int kind); /* latch Refer waitType before blocking */
 int      sched_is_intr_context(void);               /* 1 if running in interrupt context, 0 otherwise */
+typedef struct { int cur, servicing; } SrSchedHandlerFrame;
+SrSchedHandlerFrame sched_interrupt_handler_enter(void); /* run a guest handler as an interrupt episode... */
+void     sched_interrupt_handler_leave(SrSchedHandlerFrame frame); /* ...and back; the caller owns preemption */
 int      sched_servicing_interrupts(void);          /* 1 inside an interrupt episode (handlers run with the CPU's interrupts off on a PSP) */
 void     sr_hle_release_thread_resources(uint32_t thread_uid); /* release HLE resources on thread teardown */
 /* Wait-object ids shared between hle.c (wait side) and sched.c (thread-dump side). */
@@ -3324,6 +3346,9 @@ static inline int sr_vcount_window_crossed(uint32_t vcount, uint32_t period,
 }
 void     sched_set_current_cb_wait(int cb_wait);    /* mark running thread as callback-waiting */
 void     sched_wake_callbacks(uint32_t thread_uid); /* wake thread waiting in CB-wait */
+void     sched_current_callback_enter(void);         /* the running thread starts a callback body */
+void     sched_current_callback_leave(void);         /* ... and returned from it */
+int      sched_current_in_callback(void);            /* 1 while the running thread is inside one */
 uint32_t sched_thread_sleep(void);                  /* sceKernelSleepThread (wakeup-count); 0 or a release result */
 uint32_t sched_thread_sleep_cb(void);               /* sceKernelSleepThreadCB (wakeup-count); 0 or a release result */
 uint32_t sched_thread_wakeup(uint32_t uid);         /* sceKernelWakeupThread (banks if not asleep) */

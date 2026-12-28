@@ -587,6 +587,9 @@ CASE_ID = 160
 # 118: the #303 DMAC transfer-time and busy-channel cells (probe_dmac_timing.c).
 else ifeq ($(CASE),dma-timing)
 CASE_ID = 118
+# 211: #303 again (probe_dmac_timing.c): DMAC times up to 8 MiB at both bus clocks, main RAM.
+else ifeq ($(CASE),dma-timing-large)
+CASE_ID = 211
 # 138: the #303/#1380 memory-edge cells and the placement fixture mem_edge.h (probe_memory_edge.c).
 else ifeq ($(CASE),memory-edge)
 CASE_ID = 138
@@ -604,6 +607,10 @@ CASE_ID = 120
 # and sceRegCloseRegistry on a closed or forged handle.
 else ifeq ($(CASE),cpu-edges)
 CASE_ID = 209
+# 216: #325's two interrupt sources at once (probe_hle_issues.c): the order after a masked window,
+# a rescheduling alarm that fell behind, and an interrupt that comes due inside a handler.
+else ifeq ($(CASE),hle-intr-order)
+CASE_ID = 216
 # 285 and 286: #6092's costs in CPU cycles at 222 and 333 MHz (probe_hle_issues.c): memory, latencies
 # and VFPU operations; then thread switches, a thread's life and real delays.
 else ifeq ($(CASE),cpu-costs)
@@ -1004,6 +1011,9 @@ OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),intr-cause)
 TARGET = $(BUILD_DIR)/intr_cause
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-intr-order)
+TARGET = $(BUILD_DIR)/hle_intr_order
+OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),cpu-edges)
 TARGET = $(BUILD_DIR)/cpu_edges
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
@@ -1101,6 +1111,9 @@ OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 # block and module lifecycle as the HLE issue cells.
 else ifeq ($(CASE),dma-timing)
 TARGET = $(BUILD_DIR)/dma_timing
+OBJS = $(BUILD_DIR)/probe_dmac_timing.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),dma-timing-large)
+TARGET = $(BUILD_DIR)/dma_timing_large
 OBJS = $(BUILD_DIR)/probe_dmac_timing.o $(BUILD_DIR)/threadman_user_imports.o
 # The memory-edge cells: their own source with the same writer, ThreadManForUser block and
 # module lifecycle as the HLE issue cells, plus the placement header mem_edge.h.
@@ -1395,6 +1408,17 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceDisplay=0x984C27E7,0x9C6EAAD7
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+endif
+# hle-intr-order: the same two libraries as hle-intr-cells, nothing from the kernel bridge.
+ifeq ($(CASE),hle-intr-order)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library InterruptManager=0xCA04A2B9,0xD61E6961,0xFB8E22EC,0x8A389411
+USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library SystemCtrlForUser
+endif
+# dma-timing-large: the clock set and the two getters, all volatile, and nothing else of scePower.
+ifeq ($(CASE),dma-timing-large)
+LIBS += -lpsppower
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
 endif
 # cpu-edges: kuKernelCall, the registry's open and close only, the clock set and its two getters,
 # and from Kernel_Library the same four calls as intr-cause.

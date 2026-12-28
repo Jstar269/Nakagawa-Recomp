@@ -2165,7 +2165,7 @@ class LiveManifestTests(unittest.TestCase):
             self.assertIn(needle, limitation)
         self.assertNotIn(nid, meta.PROFILE_ZERO_UNREVIEWED_IMPORTS)
 
-    def test_profile_zero_self_stop_cites_only_the_two_reproduced_forms(self) -> None:
+    def test_profile_zero_self_stop_cites_only_the_reproduced_forms(self) -> None:
         nid = 0xD675EBB8
         handler = "h_SelfStopUnloadModule"
         registration = self.regs[nid]
@@ -2179,8 +2179,9 @@ class LiveManifestTests(unittest.TestCase):
         self._assert_cited_cells_are_manifest_cells(evidence)
         self.assertIn(nid, hle_manifest.selftest_dispatched_nids(hle_manifest.SELFTEST_C.read_text(encoding="utf-8")))
         limitation = meta.HANDLER_LIMITATIONS[handler]
+        self.assertTrue(any("selfunload.expected" in reference for reference in evidence))
         for term in ("(0, 0, NULL)", "(1, 0, NULL)", "0x80000103", "past RAM", "module_start thread",
-                     "nonzero module_stop return", "unmeasured"):
+                     "negative module_stop result", "unmeasured"):
             self.assertIn(term, limitation)
         self.assertNotIn(nid, meta.PROFILE_ZERO_UNREVIEWED_IMPORTS)
 
@@ -2227,9 +2228,7 @@ class LiveManifestTests(unittest.TestCase):
     def test_recorded_differences_stay_named(self) -> None:
         """#2807: where a PSP recording and the handler differ, the limitation gives both answers."""
         differences = {
-            "h_StartModule": "0x800200D2",
             "h_StopModule_Trace": "0x80020136",
-            "h_UnloadModule_Trace": "where the PSP measured the module's UID",
             "h_SasSetOutputmode": "where the PSP recorded 0x80420003",
             "h_MpegRingbufferDestruct": "where the PSP recorded them unchanged",
             "h_DcacheWritebackInvalidateRange": "where the PSP recorded 0x80000104",
@@ -3509,7 +3508,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-CPU-TIMING-001",
                 "PSP-DISPLAY-001",
                 "PSP-DISPLAY-002", "PSP-DISPLAY-003", "PSP-DISPLAY-004", "PSP-DMAC-001",
-                "PSP-DMAC-002",
+                "PSP-DMAC-002", "PSP-DMAC-003",
                 "PSP-EXCEPTION-001", "PSP-FPU-001", "PSP-FPU-CC-001", "PSP-GE-001",
                 "PSP-GE-CONTROL-001", "PSP-GE-EXACT-001", "PSP-GE-EXACT-002", "PSP-GE-EXACT-006", "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
                 "PSP-GE-OVERLAP-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",
@@ -3520,6 +3519,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-SRC-001",
                 "PSP-HLE-CTRL-LATCH-001",
                 "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-HPRM-002", "PSP-HLE-INTR-001",
+                "PSP-HLE-INTR-002",
                 "PSP-HLE-IO-OPEN-001",
                 "PSP-HLE-IO-SEEK-001", "PSP-HLE-IO-SEEK-002", "PSP-HLE-IO-TRUNC-001", "PSP-HLE-ISSUES-001",
                 "PSP-HLE-KERNEL-STATUS-001", "PSP-HLE-KERNEL-STATUS-002", "PSP-HLE-MODULE-NOSTART-001",

@@ -152,9 +152,8 @@ proposals. Each claim covers only the exact fixture named:
   of the pattern unique). Nothing in either block's redzones changed and the source stayed intact. The slowest
   of the three calls took 54,437 us (`sceDmacMemcpy`) and 54,138 us (`sceDmacTryMemcpy`). The runtime copies
   the whole span, as measured; its channel window for sizes above `0x100000` extends the `0x80000`-`0x100000`
-  timing segment and gives about 69,319 us here, longer than any measured call. That is one size and a
-  slowest-of-three figure, not the mean of 16 back-to-back calls the timing table uses, so it does not give the
-  curve above 1 MiB. An earlier launch of the same cell at `2b6e62156` (boot 333) is CAPTURED only: its
+  timing segment and gave about 69,319 us here, longer than any measured call. That run did not record the clocks;
+  `PSP-DMAC-003` below measures the same size at 222/111 and 333/166 MHz, and these calls fit the faster pair. An earlier launch of the same cell at `2b6e62156` (boot 333) is CAPTURED only: its
   plain High blocks were not page aligned under the XMB, so both records were setup SKIPs and no DMA ran.
 - **VFPU fixtures** (live record: issue #40): Group A vhdp/vdot NaN/Inf
   matrix, 13 records PASS across 4 launches in two sessions; Group B 91-cell
@@ -1311,6 +1310,44 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Busy window.* A weaker thread polling a 0x10000-byte Try saw the channel busy until the first call returned
     (within -142 to +31 us of its return; 0x10000 to 0x100000 bytes).
 
+- **PSP-3000 runs of `dma-timing-large` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 211 in `tests/fixtures/psp_oracle/probe_dmac_timing.c` at `9fa372c2f`
+  (`dma_timing_large.prx` sha256 `3b4bc5635417c6743ab7c4cafcfaf56950e8506a0829a495dfedc13b0f9ecadf`). Two launches, on
+  boots 352 and 353, each on a boot of its own after a Nakagawa Link restart and the `transport-write` preflight
+  (PSP-TRANSPORT-001 is not re-cited). Both envelopes are acceptance-eligible with 0 blockers: 24 records and the done
+  record, all PASS. The raw envelopes and host0 logs stay in the private run directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-DMAC-003` | `tl-*`, `clk-*`, `tp-*`, `dma-timing-large-done` | the slowest of the eight single calls; VRAM; `sceDmacTryMemcpy`; clock pairs other than 222/111 and 333/166 | MEASURED, twice |
+
+  Each cell copies between two probe-owned main-RAM blocks with `sceDmacMemcpy`; every byte of every destination was
+  checked. Microseconds per call, both launches:
+
+  | Bytes | 222/111 MHz: shortest of 16 calls | mean of 16 back-to-back calls | 333/166 MHz: shortest | mean |
+  | --- | --- | --- | --- | --- |
+  | `0x1000` | 56 | 59, 227 | 37 | 37, 37 |
+  | `0x10000` | 521 | 536, 811 | 339 | 354, 511 |
+  | `0x40000` | 2,241 | 2,741, 2,745 | 1,453 | 1,695, 1,675 |
+  | `0x100000` | 8,425 | 10,503, 10,669 | 5,495 | 6,280, 6,232 |
+  | `0x200000` | 16,505 | 20,687, 20,480 | 10,820 | 12,265, 12,431 |
+  | `0x300000` | 24,678 | 30,838, 31,065 | 17,274 | 18,275, 18,376 |
+  | `0x400000` | 37,726 | 40,738, 41,298 | 23,476 | 24,636, 24,529 |
+  | `0x800000` | 68,654 | 79,568, 80,121 | 43,154 | 47,226, 46,983 |
+
+  What they establish (#303):
+  - *The clocks set the time.* The shortest calls of `0x1000` to `0x100000` bytes at 333/166 MHz take 0.65 to 0.66 of
+    their time at 222/111 MHz: the ratio of the clocks. The runtime's table was measured at 222/111 MHz, and the
+    runtime now scales it by the bus clock.
+  - *No change of rate above 1 MiB.* The mean time per byte at 1 and at 8 MiB differs by 5 to 7 % in each launch and
+    clock pair, so the runtime keeps extending the table's last segment.
+  - *The distance between the spans does not matter.* 1 MiB copies with the destination `0x40`, `0x1000`, `0x2000`
+    or `0x8000` bytes past a multiple of `0x10000` (`tp-*`) average 10,263 to 10,593 us, as at a multiple.
+  - *The XMB takes part of the time.* Its own drawing runs during these calls, so from `0x40000`
+    bytes the means are 5 to 27 % above the shortest calls, and at 222/111 MHz they are above the game-context means
+    of `PSP-DMAC-002`. They are not a title's figures.
+
 - **PSP-3000 single-case runs of the `ge-raster` probe (2026-10-29)**: firmware 6.6.1, PSPLink 3.2.1,
   operator-declared model PSP-3000, case 123 in `tests/fixtures/psp_oracle/probe_ge_sample.c` (built as case 118 at the measured commits; renumbered because other probes took 118 and 120), each launch after the
   `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). The cited run is boot 71 on commit `990748ec`:
@@ -1950,6 +1987,43 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *`sceRegCloseRegistry`* returns `0x80082715` for a handle already closed and for the forged handle `0xffffffff`.
     That is not the `0x8008272E` that `sceRegGetKeysNum` gives a forged handle.
 
+- **PSP-3000 runs of `hle-intr-order` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 216 in `tests/fixtures/psp_oracle/probe_hle_issues.c`, each launch on a fresh boot after a
+  Nakagawa Link restart and the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). The cited launch is
+  boot 363 at `6f5ee9fbc` (`hle_intr_order.prx` sha256
+  `3933700e2e06c823283d9c56f9c7e9bf30f42e2e20ca38558528df12f2a67faf`): 38 records and the done record, all PASS,
+  acceptance-eligible with 0 blockers. Boots 361 and 362 at `e213860bb`, also eligible, gave the same order in every
+  pass but one: on boot 362 the thread woke 3.2 ms after its VBLANK, too late for the 3 ms alarm of
+  `mask-alarm-again-p2`, and the probe asked for a wrapped delay. That cell now uses 5 ms, and a pass that starts too
+  late is a FAIL record. The raw envelopes and host0 logs stay in the private run directories.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-INTR-002` | `vbl-register`, `free-*`, `mask-*`, `hold-*`, `vbl-release` | `hle-intr-order-done`; the game context; two timers with the same due time; more than one timer together with a VBLANK; the VCOUNT a timer's handler reads before the window's VBLANK; GE and other interrupts | MEASURED: 38 records and the done record, all PASS |
+
+  What it establishes (#325), in all three passes of each cell and on all three boots:
+  - *A VBLANK and an alarm that came due inside one `sceKernelCpuSuspendIntr` window:* the alarm's handler runs first
+    and the VBLANK's 60 to 130 us later, whether the alarm was due before the VBLANK or after it (18 of 18 windows).
+  - *Two timers that came due inside a window* run in the order of their due times, about 9 us apart: two alarms in
+    either order of setting them, and an alarm and a VTimer either way round.
+  - *The resume.* The first pending handler runs before the statement after `sceKernelCpuResumeIntr`.
+  - *An alarm that reschedules itself and fell behind* gets one call at the resume. Its other late calls follow about
+    215 us apart, and the interrupted thread runs in between. A call that is not late comes at its scheduled time.
+  - *Handlers do not nest.* An alarm due inside a 3 ms VBLANK handler, a VBLANK inside a 3 ms alarm handler and an
+    alarm inside another alarm's handler each run after that handler has returned, 70 to 220 us later.
+
+  Runtime comparison: `src/rt/sched.c` ran a VBLANK before every due alarm. At the resume of a window that owes a
+  VBLANK it now runs the due timers first, by due time and one call each
+  (`test_alarms_of_a_masked_window_run_before_its_vblank` and
+  `test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank` in `tests/native/sched_selftest.c`). Which of
+  the two a PSP takes first when both come due with interrupts enabled is a matter of time order there, and stays as it
+  was here. The other rows match in order, with one difference: a rescheduling alarm that fell behind
+  (`mask-alarm-again`) makes all its late calls here before `sceKernelCpuResumeIntr` returns, with no time for the
+  interrupted thread between them. That predates this change and stays open in #325. Three things are this runtime's
+  choice and not measured: several timers before one VBLANK, a GE completion that waited in the window running after its
+  VBLANK and so after those timers, and a timer's handler reading the VCOUNT that the resume has already credited.
+
 - **PSP-3000 run of `thread-costs` (2026-12-26), captured, not measured**: one PSP-3000, game context, one launch on
   boot 400 of `ba5ee0973e03` (case 286, `tests/fixtures/psp_oracle/probe_hle_issues.c`, #6092): 80 records and the
   done record, all PASS. The runner did not count it as acceptance-eligible, only because the case had no registered
@@ -2513,6 +2587,114 @@ One console is one data point; see §11. Nothing here closes issue #70
     `0xffff0000`, `0x00000000`): the `vs2i.p` result, each half shifted left by 16.
   - In all four the other 12 words of M200 kept the sentinel and C000 was unchanged: at `.t` and `.q` both forms
     read two source lanes and write four, as at `.p`.
+
+- **PSP run of `hle-module-calls-edge` (2026-12-26 UTC)**: PSP-3000 (operator-declared model), pspver 6.6.1, custom firmware
+  ARK-5.3.1, boot 412, game context, one launch of case 243 built from `4c5ed6e2e9b9` (branch
+  `claude/psp-modules-threads-20261225`), 13 records and the done record, all PASS, no hang. The helper module of case 242 has a `module_start` and a `module_stop` of its own. The probe
+  declares no SDK version. The raw records stay in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-MODULE-CALLS-002` | `me-busy-start`, `me-busy-stop`, `me-args-kernel`, `me-start-own`, `me-unload-own`, `me-live-thread`, `me-self-stop`, `me-self-stop-args`, `me-self-stop-refused` | `me-load-cut-52` and `me-load-cut-512` (`0x80020148`, see `PSP-HLE-MODULE-CALLS-001`); `me-path-kernel` (`0x80010002`) and `me-option-kernel` (`0x80020132`) depend on what the kernel's memory held; start and stop during a running entry; another SDK version | MEASURED (one run) |
+
+  | Situation | PSP result |
+  | --- | --- |
+  | `sceKernelUnloadModule` 10 ms into a `module_start` of 60 ms on another thread | came back after 63 ms with `0x80020138`: it waited, and the module was started by then; the start answered the UID and wrote 0 |
+  | the same during a `module_stop` of 60 ms | came back after 62 ms with the UID: it waited, and the stopped module went; the stop answered 0 |
+  | `sceKernelStartModule` of a stopped module | `0x80020001`, status not written |
+  | start, stop and `sceKernelGetModuleIdByAddress` after the unload | `0x8002012e`, status not written |
+  | start with an argument block at `0x88000000` | `0x800200d3`, status not written; the module stays loaded (stop `0x80020134`, unload the UID) |
+  | the probe starts its own, started module | `0x80020001`, status not written |
+  | the probe unloads its own module | `0x80020138` |
+  | stop and unload of a module whose own thread sleeps | stop 0, unload the UID; the thread is still there, waiting, and can be terminated |
+  | the module's own thread calls `sceKernelStopUnloadSelfModuleWithStatus(0x11, 0, NULL, &status, NULL)` | the call does not return; `module_stop` ran once with (0, NULL) and its 0 went to `status`; the module is gone, and the thread that waited for the caller got `0x11` |
+  | the same with 8 argument bytes, `module_stop` returning `0x44` | answers `0x80020138`, `status` is `0x44`, `module_stop` got a copy of the 8 bytes; the module stays started and stops and unloads normally afterwards |
+  | the same, `module_stop` returning 1 | answers `0x80020136`, `status` is 1; the module stays started |
+
+  Each `module_stop` ran on a thread of its own with priority `0x20`, stack `0x40000` and attribute `0x800000ff`, and
+  `sceKernelGetModuleId` there and on the module's own thread answered the module's UID.
+
+- **PSP runs of `hle-thread-time-calls`, the same with SDK 6.06 declared, and `hle-module-calls` (2026-12-26 UTC)**: the
+  console and firmware of boot 412 above; boots 438 (case 240), 442 (case 244) and 440 (case 241), built from
+  `4c5ed6e2e9b9`, game context, one launch each, 58, 59 and 56 records and the done records, all PASS, no hang. The raw
+  records stay in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-THREAD-TIME-001` | case 240: `tt-wait-*`, `tt-cb-*`, `tt-dispatch-off`, `tt-interrupts-off`, `tt-alarm-handler`, `tt-libc-clock`, `tt-libc-time`, `tt-libc-second` | `tt-wait-timeout-1` left 1 of 1 µs, one reading; `tt-cache-*`; an ended thread in a handler; the plain form without dispatch | MEASURED (one run) |
+  | `PSP-HLE-THREAD-TIME-002` | case 244, SDK 6.06 declared: `tt-wait-wakeup` and the other five rows with a waiter, `tt-libc-clock`, `tt-libc-time`, `tt-exit-*` | from which SDK version on; the wait type of the plain form and of other CB waits | MEASURED (one run) |
+  | `PSP-HLE-MODULE-CALLS-001` | case 241: `mc-id-no-module`, `mc-id-by-address`, `mc-unload-loaded`, `mc-load-opt-*`, `mc-start-*`, `mc-stop-*`, `mc-unload-*`, `mc-wrong-uid-*`, `mc-load-missing`, `mc-load-no-device`, `mc-load-empty-path`, `mc-load-no-colon`, `mc-load-garbage`, `mc-load-empty-file` | another SDK version, see the next row | MEASURED (one run) |
+  | `PSP-HLE-MODULE-CALLS-003` | case 245 (boot 450, 57 records and the done record, all PASS, no hang), SDK 6.06 declared: the rows of case 241 | from which SDK version on a wrong option size is refused | MEASURED (one run) |
+
+  `sceKernelWaitThreadEndCB`:
+
+  | Situation | PSP result |
+  | --- | --- |
+  | a pending callback, an unknown thread | `0x80020198`, and the callback stays pending |
+  | a pending callback, an ended thread | the callback runs, then the exit status; the timeout word is untouched |
+  | a callback of 30 ms from 10 ms on, the thread ends at 20 ms | the exit status after 40 ms, 290 of 300 ms left: the time left is that when the callback began |
+  | the same from 5 ms on with a timeout of 15 ms | `0x800201a8` after 35 ms, 10 ms left |
+  | the waiter is suspended, the thread ends at 80 ms, the waiter is resumed at 110 ms | the exit status, 220 of 300 ms left |
+  | dispatch or interrupts off, a running or an ended thread | `0x800201a7`, timeout untouched |
+  | in an alarm handler, a running thread | `0x80020064`, timeout untouched |
+  | `sceKernelReferThreadStatus` of a waiter | wait type 9, with SDK 6.06 declared `0x109`; the wait's id is the thread's UID |
+
+  The libc clocks, in both runs: `sceKernelLibcClock` is the low word of `sceRtcGetCurrentTick`; `sceKernelLibcTime` is
+  the seconds since 1970 in UTC; `sceKernelLibcGettimeofday` gives the seconds since midnight UTC (`0x544f`, where the
+  time was `0x6b2f57cf`) and a timezone record of 0 and 0, although the console's local time is five hours behind UTC.
+  Both runs were on one UTC day, 26 December, about 6 minutes apart: what the seconds do at the next midnight is not
+  measured. The runtime counts on from the midnight before the program started, without a jump.
+
+  Modules, beyond what the entries around this one have:
+
+  | Situation | PSP result |
+  | --- | --- |
+  | `sceKernelGetModuleIdByAddress` of 0, 4, `0x04000000`, `0x08000000`, `0x0c000000`, or a module's address with `0x40000000` | `0x8002012e` |
+  | the same of `0x88000000`, `0xfffffffc`, or a module's address with `0x80000000` | `0x800200d3` |
+  | load option position 9; partition 9 | `0x800200d8`; `0x80020132` |
+  | load or start option of size 0 or 16 with no SDK version; with SDK 6.06 declared | loaded or started; `0x800201bc`, no status, and the module to start stays loaded |
+  | start option stack `0x10`; priority 5 or `0x7f`; partition 9 | `0x80020194`; `0x80020193`; `0x80020132`; no status, the module stays loaded |
+  | load of a missing file or folder, an empty path, a path with no device; an unknown device | `0x80010002`; `0x80020321` |
+  | load of a file of 64 bytes `0x4e`; of an empty file | `0x80020148`; `0x80020130` |
+
+  With SDK 6.06 declared every other code of case 241 is the same. Between no version and 6.06 nothing is measured: the
+  runtime refuses a load or start option of another size from 2.08 on, the limit in uOFW's
+  `src/kd/modulemgr/loadModuleChecks_inline.h`, and names it on stderr.
+
+  Not modelled: the last row of the table, and the cut-off files of case 243. The runtime doesn't read a file the title's manifest
+  does not declare: such a module is served by the host, whatever the file holds.
+
+- **PSP-3000 run of a module-result test program (2026-12-25)**: PSP-3000 on custom firmware 6.61, operator-declared
+  model, XMB context, one run, no hang. The program is not one of this harness's cases: it loads a helper module whose
+  `module_start` and `module_stop` return the value it asks for, and keeps a weak import (attribute `0x0009`) of an
+  export of that helper. Neither the program nor its raw output is in this repository.
+
+  | Evidence id | Covers | Not covered | Outcome (2026-12-25) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-MODULE-RESULT-001` | results 1, 2, `0xffffffff` and `0x80001234` of `module_start` and of `module_stop`; a call into the module after its start failed; a second load of the same file | starting the second copy while the first one runs; the game context; an import that is not weak; another console | MEASURED (one run) |
+
+  | `module_start` returned | `sceKernelStartModule` | status word |
+  | --- | --- | --- |
+  | 1 | 0 | 1 |
+  | 2 | 2 | 2 |
+  | `0xffffffff`, `0x80001234` | `0x800200d2` | `0x800200d2` |
+
+  The module is gone each time, and a later stop or unload of its UID answers `0x8002012e`. The import stub is back in
+  its unlinked form (`0x0000054c`, `0x00000000`), as it was before the first load. A call through it answers
+  `0x8002013a`, and the program goes on.
+
+  | `module_stop` returned | `sceKernelStopModule` | status word |
+  | --- | --- | --- |
+  | 1 | `0x80020136` | 1 |
+  | 2 | 2 | 2 |
+  | `0xffffffff`, `0x80001234` | `0x800200d2` | `0x800200d2` |
+
+  The module stays and can be called, and `sceKernelUnloadModule` answers `0x80020138`. The same file can be loaded a
+  second time and gets a UID of its own. Once `module_stop` returns 0, the stop and the unload work.
+
+  The runtime gives the same answers. It links an import by its NID and does not write the stub's words, so only the
+  call shows the unlinked state. A second load of the same file is still refused with `0x80020002`; that is the
+  runtime's own limit ([#704](https://github.com/Jstar269/nakagawa-recomp/issues/704)), not a PSP answer.
 
 - **PSP-3000 single-case run of `hle-module-nostart` (2026-12-08)**: PSP-3000 6.61 measurement. Firmware 6.61
   (`pspver` reports 6.6.0 in the XMB context), PSPLink v3.2.1, operator-declared model PSP-3000, XMB context, one
@@ -4811,6 +4993,7 @@ not expected PSP values.
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |
 | `dma-timing` | `PSP-DMAC-002` | `MEASURED` (2026-10-29, `0e40e7d3`, `281a21a4` and `1310e632`; single launches, not in the campaign queue) | #303: `sceDmacMemcpy` / `sceDmacTryMemcpy` per-call duration by size (0x10 to 0x100000) and main-RAM/VRAM pair, relative-alignment cost, BUSY against the NULL and zero-size checks, what a refused Try copies, the order of queued callers, the busy window, and the sizes a pending transfer lets through. 202 result records in the last build. |
+| `dma-timing-large` | `PSP-DMAC-003` | `MEASURED` (2026-12-23 UTC, PSP-3000, boots 352 and 353, XMB context, `9fa372c2f`; 25 records, two runs) | #303: `sceDmacMemcpy` time from 4 KiB to 8 MiB, main RAM to main RAM, at 222/111 and 333/166 MHz, and at four distances between the spans. |
 | `ge-raster` | `PSP-GE-RASTER-001` | `MEASURED` (2026-10-29, `990748ec`; single launch, not in the campaign queue) | #343: the raw pixels of a 16x4 window after 189 project-written display lists: blend factors and equations, alpha, colour, stencil and depth tests, texture functions, formats, CLUT modes and row pitch, wrap and clamp, triangle, line and point coverage, 16-bit framebuffers, dithering, pixel masks, logic operations, clear mode, and transform-mode triangles, sprites and fog. 945 result records. |
 | `ge-through-z` | `PSP-GE-THROUGHZ-001` | `MEASURED` (2026-11-10, PSP-3000, boot 180, XMB context, `e4e6a3a2`; 23 records) | Through-mode vertex z outside 0..65535, fractional, infinite and NaN: the depth word the GE writes under a 16x16 sprite (depth test ALWAYS, writes on, cleared to 0x1234) and whether colour is written: clamp, wrap or a dropped draw (a Ridge Racer 2 fix). Every z, +inf and NaN included, drew all 256 colour pixels; no word of the depth block the probe read linearly changed, so the stored depth, and clamp or wrap, is not shown. Run again on 2026-11-20 UTC (boot 226, XMB context, `6380c2c5a`, 22 records and the done record) with the depth words read at word index XOR 0x1020: the z is clamped to 0..65535 and its fraction dropped (0x0000 for -1.0 to 0.5, 0x0001 for 1.5, 0xffff from 65535.0 up, for +inf and for the quiet NaN). Run a third time on 2026-11-20 UTC (boot 229, `1972d515c`, 23 records and the done record) after the case gained its VRAM save and restore: the same depth words, exactly 256 colour pixels per cell, and 0 words differing after the restore. |
 | `ge-raster-bounds` | `PSP-GE-RASTER-002` | `MEASURED` (2026-11-13 UTC, PSP-3000, boot 214, XMB context, `05aafe975`; 38 records and the done record, all PASS, acceptance-eligible; unattended run; the depth cells UNDECIDED) | #2193: colour writes past the frame-buffer stride (fbw 512, 500, 256), depth writes past zbw 256, and a depth-only clear under a scissor. Colour written past the frame-buffer width continues linearly (8012 pixels at fbw 500, 2784 at fbw 256) and only the scissor clips; drawn 8888 pixels keep the fill's alpha byte (`0x5a00ff00`). The depth view read 0 for every word, so `depth-zbw256-past` and `depth-clear-scissor` are UNDECIDED, not measured. See the `ge-raster-bounds` run in the measured-to-date index. Development runs of earlier builds (PSP-3000, XMB context, 2026-11-12, boots 194 and 195) are not results. |
@@ -4846,7 +5029,7 @@ not expected PSP values.
 | `hle-utility-attended-netconf` | `PSP-HLE-UTILITY-DIALOG-003` | `NOT_RUN` | Built #1386 ATTENDED netconf run (case 189): the netconf dialog alone, dismissed by hand by a person at the console within a 90-second window, so the sequence can reach FINISHED and ShutdownStart is made there; no hardware result is claimed. Game context, WLAN switch on, one launch per boot; a dialog still up at the window's end needs a power cycle. |
 | `hle-utility-attended-sharing` | `PSP-HLE-UTILITY-DIALOG-004` | `NOT_RUN` | Built #1386 ATTENDED game sharing run (case 190), dismissed by hand as for case 189; no hardware result is claimed. Game context, WLAN switch on (the dialog starts the ad hoc radio on its own), one launch per boot. |
 | `hle-utility-attended-gamedata` | `PSP-HLE-UTILITY-DIALOG-005` | `NOT_RUN` | Built #1386 ATTENDED gamedata install run (case 191), after case 161's precheck and with its cleanup, dismissed by hand as for case 189; no hardware result is claimed. Game context, no UMD, one launch per boot. |
-| `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN OFF, `bfbfc20d63b1`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes. Each switch position uses a separate boot. |
+| `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN off, `bfbfc20d63b1`; WLAN on, 2026-12-23, boot 354, `da2d039ac`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes and the [WLAN-on measurement](#psp-hle-adhocctl-switch-001-wlan-on-measurement) for the events. Each switch position uses a separate boot. |
 | `hle-net-args` | `PSP-HLE-NET-ARGS-001` | `NOT_RUN` | Built #6094 case 230: `sceNetEtherStrton` and `sceNetEtherNtostr` with made-up addresses, and Init, AddHandler, DelHandler and Term of `sceNetAdhocctl` in the wrong and the right order. No connect, scan or socket call is linked. No hardware result is claimed. Game context. |
 | `hle-user-misc` | `PSP-HLE-USER-MISC-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 436, `1c031aa9cda5`; 5 records and the done record) | #6094, case 231: how many bytes `sceOpenPSIDGetOpenPSID` writes (never its bytes), the return of `sceKernelPrintf`, the libc clocks, and a rename in a Memory Stick folder of its own. Game context. |
 | `hle-utility-args` | `PSP-HLE-UTILITY-ARGS-001` | `NOT_RUN` | Built #6094 case 232: six dialogs with nothing started, then InitStart with sizes that none accepts. No dialog should open; if one does, the probe asks it to end and stops. No hardware result is claimed. Game context. |
@@ -4860,6 +5043,7 @@ not expected PSP values.
 | `hle-mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 416, game context, `e6af07f28`; 73 records and the done record, all PASS, acceptance-eligible) | #302: the cells of `mpeg-ycbcr` below with a registered list of rows, one decode in mode 3 and the project's own movie. See [PSP-MPEG-YCBCR-001 capture 2026-12-26](#psp-mpeg-ycbcr-001-capture-2026-12-26). |
 | `hle-psmf-player` | `PSP-HLE-PSMF-PLAYER-001` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 410, game context, `e6af07f28`; 85 records, all PASS; not acceptance-eligible, as four threads of the library were left after the unload) | #6094: `scePsmfPlayer` from Create to Delete with the status after each call, on the project's own movie. See [PSP-HLE-PSMF-PLAYER-001 capture 2026-12-26](#psp-hle-psmf-player-001-capture-2026-12-26). |
 | `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
+| `hle-intr-order` | `PSP-HLE-INTR-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 363, `6f5ee9fbc`; 39 records; boots 361 and 362 agree) | #325: two interrupt sources at once. After a masked window an alarm runs before the VBLANK and timers run by due time; handlers do not nest. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
 | `cpu-costs` | `PSP-CPU-COSTS-001` | `NOT_RUN` | #6092: memory, latencies, FPU and VFPU operations and cache calls in CPU cycles, at 222 and 333 MHz. |
 | `thread-costs` | `PSP-THREAD-COSTS-001` | `CAPTURED` (2026-12-26, PSP-3000, boot 400, `ba5ee0973e03`; 81 records; no contract was registered yet) | #6092: thread switches, a thread's life, and how long short delays and timed-out waits take, at 222 and 333 MHz. |
@@ -4937,6 +5121,29 @@ including calls that returned a PSP error.
 | `adhocsw-term` | DelHandler, AdhocctlTerm, AdhocTerm, NetTerm and both unloads returned `0`. |
 | `adhocsw-watchdog` | Both thread-end waits returned `0`. |
 | `hle-adhocctl-switch-done` | PASS. |
+
+### PSP-HLE-ADHOCCTL-SWITCH-001 WLAN-on measurement
+
+On 2026-12-23 (UTC), case 204 ran once on the same PSP-3000 (system software 6.61, boot 354, XMB context) with the
+WLAN switch on, built from `da2d039ac` (main), after the `transport-write` preflight. The run is acceptance-eligible:
+15 PASS rows, the done record and COMPLETE PASS, and the console was idle afterwards. Both switch reads and both
+power reads returned `1`. Nobody else was in range.
+
+Every call returned what the WLAN-off table above gives, the `0x80410B08` of the empty-name Connect before ad hoc
+Init included. What differs is the state and the events. Each request got one handler event, with error `0`:
+
+| Probe row | Event | Milliseconds after the call | GetState then |
+| --- | --- | --- | --- |
+| `adhocsw-create` | 1 (connected) | 1,076 | 1 |
+| `adhocsw-connect`, named | 1 (connected) | 3,568 | 1 |
+| `adhocsw-connect-empty` | 1 (connected) | 4,042 | 1 |
+| `adhocsw-create-leave`, `adhocsw-connect-leave`, `adhocsw-connect-empty-leave` | 2 (disconnected) | 104, 104 and 105 | 0 |
+| `adhocsw-scan` | 3 (scan done) | 982 | 0 |
+
+So a Connect with an empty name does what a Connect to a group nobody hosts does (#4084), and the runtime models it
+so. Not measured: a Create with an empty name, and what `sceNetAdhocctlGetParameter` answers in that group. With the
+WLAN switch off, an earlier capture (boot 315, `e8f144a2e`) shows event 0 (error) with `0x80410B03` at once after each
+Create, Connect and Scan, and the state staying 0; the runtime does not model that switch position.
 
 ### PSP-HLE-UTILITY-DIALOG-001 captures 2026-11-12
 
