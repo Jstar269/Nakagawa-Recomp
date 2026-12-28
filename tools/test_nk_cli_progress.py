@@ -1428,7 +1428,11 @@ class NkCliProgressTests(unittest.TestCase):
             headers = tmp / "install" / "include" / "SDL3"
             headers.mkdir(parents=True)
             for index in range(60):
-                (headers / f"SDL_{index}.h").write_text(f"/* {index} */\n" * 500, encoding="ascii")
+                # Declarations, as in a real header: 500 equal comment lines cost Microsoft
+                # Defender about 10 s in each open of some of these files.
+                (headers / f"SDL_{index}.h").write_text("".join(
+                    f"extern int SDL_Synthetic{index}_{line}(void);\n" for line in range(100)),
+                    encoding="ascii")
             (tmp / "install" / "libSDL3.so.0").write_bytes(b"\x7fELF" + bytes(1 << 20))
             for name, copy in (("linux", _copy_linux_sdl3), ("android", _copy_android_sdl3)):
                 roots = [tmp / f"{name}-{index}" for index in range(20)]
