@@ -4491,7 +4491,8 @@ class AndroidPackageExportTests(unittest.TestCase):
             ["cc", "-std=c11", "-D_GNU_SOURCE", f"-I{core}", f"-I{ROOT / 'src' / 'player'}",
              *shlex.split(build_profile.app_identity_make_flags(identity)),
              str(self.root / "harness.c"), str(ROOT / "src" / "player" / "package_builder.c"),
-             *(str(core / name) for name in ("nk_platform_posix.c", "nk_json.c", "nk_shared_helpers.c")),
+             *(str(core / name) for name in ("nk_platform_posix.c", "nk_json.c", "nk_shared_helpers.c", "nk_zip.c",
+                                             "nk_psp_inflate.c")),
              "-ldl", "-lm", "-pthread", "-o", str(program)], check=True)
         environment = dict(os.environ, NK_APP_NAME="Inherited", NK_APP_ID="Inherited.Id")
         for apk, expected in (("", "name=Example Port id=Example.Port"),
