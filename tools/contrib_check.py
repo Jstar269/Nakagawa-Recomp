@@ -2264,6 +2264,8 @@ _IMPORT_LIST = re.compile(
     r"import\b(?:[ \t\f]|\\\n)*((?:\((?:[^()#]|#[^\n]*\n)*\)|\([^)]*\))?(?:\\\n|[^\n#;])*)")
 _IMPORT_SOURCE = re.compile(r"from(?:(?:[ \t\f]|\\\n)+|(?=\.))(\.*[\w.\x80-\U0010ffff]*)(?:[ \t\f]|\\\n)*\Z")
 _IMPORTED_NAME = re.compile(r"\s*([\w.\x80-\U0010ffff]+|\*)")
+_LINE_IMPORT = re.compile(
+    r"^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
 #: The start of a line that opens a comment: a ``#`` outside its quotes.
 _COMMENTED = re.compile(r"(?:[^'\"#\\]|\\.|'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")*#")
 
@@ -2286,15 +2288,21 @@ def _imported_names(text: str) -> list[tuple[str, list[str]]]:
             text.count(quotes, line, at) for quotes in ('"""', "'''"))
         listing = None if in_comment else _IMPORT_LIST.match(text, at)
         if listing is not None:
-            names = [name[1] for item in re.split(r"[,;#\n]", re.sub(r"[()\\]", " ", listing[1]))
+            names = [name[1] for item in re.split(r"[,;#\n]", re.sub(r"[()\\]|[^\S\n]", " ", listing[1]))
                      if (name := _IMPORTED_NAME.match(item)) is not None]
             source = _IMPORT_SOURCE.search(text, start, at)
-            if names:
+            if names or source is not None:  # ``import {name}``: a name that the test fills in
                 found.append((source[1] if source is not None else "", names))
                 if source is not None and source.start() < line:
                     found.append(("", names))
         at = text.find("import", at + 6)
     return found
+
+
+def _line_imports(text: str) -> list[tuple[str, list[str]]]:
+    """The imports of ``_imported_names`` that start a line, the plain way to use a tool."""
+    return [(match[1] or "", [item.split()[0] for item in re.sub(r"[()\\]", " ", match[2] or match[3]).split(",")
+                              if item.split()]) for match in _LINE_IMPORT.finditer(text)]
 
 
 @lru_cache(maxsize=4096)
@@ -2314,12 +2322,13 @@ def _real_imports(text: str) -> tuple[tuple[str, tuple[str, ...]], ...] | None:
 
 
 def _import_targets(tools_dir: Path, module_path: Path, text: str,
-                    deleted: frozenset[str] = frozenset(), statements: bool = False) -> set[str]:
+                    deleted: frozenset[str] = frozenset(), statements: bool = False,
+                    lines: bool = False) -> set[str]:
     """The ``tools/`` Python files *module_path* imports, as strings: ``import x``, ``import pkg.mod``,
     ``from x import y``, ``from pkg import mod`` (a submodule), ``from tools import x`` and the
     relative imports of a package module.  A name that is neither a file under *tools_dir* nor in
     *deleted* (the files a change removed) is left out.  With *statements* an import in a string does
-    not count."""
+    not count, with *lines* only one that starts a line does."""
 
     def candidates(parts: list[str], base: Path) -> list[Path]:
         if parts and parts[0] == "tools" and base == tools_dir:
@@ -2331,7 +2340,7 @@ def _import_targets(tools_dir: Path, module_path: Path, text: str,
 
     found: set[Path] = set()
     real = _real_imports(text) if statements else None
-    for source, listed in _imported_names(text) if real is None else real:
+    for source, listed in _line_imports(text) if lines else _imported_names(text) if real is None else real:
         if not source:
             for name in listed:
                 found.update(candidates(name.split("."), tools_dir))
@@ -2690,9 +2699,10 @@ def _runs_tool(path: str) -> re.Pattern[str]:
 
 def _tool_users(path: str, root: Path) -> set[str]:
     """The test modules that import the tool at *path* or run it (``_runs_tool``); when there is none,
-    those that import it through another tool.  A module with the import only in a string is one more
-    in both cases: the string can be code for another Python or just an example, so it never takes the
-    place of the others.  *path* may be a file the change deleted."""
+    those that import it through another tool.  A module with the import only in a string, or after
+    something else on its line, is one more in both cases: the string can be code for another Python or
+    just an example, and the line can be one that never runs, so neither takes the place of the others.
+    *path* may be a file the change deleted."""
     target = str(root / path)
     deleted = frozenset() if (root / path).is_file() else frozenset({target})
     tool = PurePosixPath(path)
@@ -2705,7 +2715,8 @@ def _tool_users(path: str, root: Path) -> set[str]:
             continue
         named = target in _import_targets(root / "tools", module_path, text, deleted)
         if (module_name not in _TOOL_NAME_ONLY and runs.search(text)) or (
-                named and target in _import_targets(root / "tools", module_path, text, deleted, statements=True)):
+                named and target in _import_targets(root / "tools", module_path, text, deleted, statements=True)
+                and target in _import_targets(root / "tools", module_path, text, deleted, lines=True)):
             users.add(module_name)
         elif named:
             quoted.add(module_name)

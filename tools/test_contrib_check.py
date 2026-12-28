@@ -768,6 +768,9 @@ class TestImportedHelperSelection(unittest.TestCase):
                 self.assertIn("maker", [name for _, names in contrib_check._imported_names(written) for name in names])
                 self.assertNotIn("maker", str(contrib_check._real_imports(written)))
         self.assertIsNone(contrib_check._real_imports("not Python: import maker\n"))
+        # The module counts when a test fills in the name, and strip() takes a no-break space away.
+        self.assertIn(("tools.maker", []), contrib_check._imported_names('CODE = f"""\nfrom tools.maker import {name}\n"""\n'))
+        self.assertIn(("", ["tools.maker"]), contrib_check._imported_names('CODE = """\nimport tools.maker\u00a0\n""".strip()\n'))
         # A comment does not go on at its backslash, so the import below it is one of its own.
         for comment in ("# from old_package \\\n", "x = 1  # it's from old_package \\\n"):
             with self.subTest(comment=comment):
@@ -802,8 +805,9 @@ class TestImportedHelperSelection(unittest.TestCase):
             self.assertIn("tools.test_user", contrib_check._source_tests_for_paths(["src/rt/other.c"], root))
 
     def test_an_import_in_a_string_adds_a_test_and_replaces_none(self) -> None:
-        """A string with an import can be code for another Python or only an example, so the test that
-        imports the tool through another one stays selected beside it."""
+        """A string with an import can be code for another Python or only an example, and an import after
+        something else on its line can be one that never runs, so the test that imports the tool through
+        another one stays selected beside both."""
         with tempfile.TemporaryDirectory() as scratch:
             root = self._root(scratch)
             for name, text in {
@@ -811,15 +815,16 @@ class TestImportedHelperSelection(unittest.TestCase):
                 "wrap.py": "from tools.maker import answer\n",
                 "test_read.py": "from tools import wrap\n",
                 "test_syntax.py": "import ast\nTREE = ast.parse('import maker')\n",
+                "test_types.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING: from tools import maker\n",
             }.items():
                 (root / "tools" / name).write_text(text, encoding="utf-8")
             self.assertEqual(contrib_check._tool_users("tools/maker.py", root),
-                             {"tools.test_read", "tools.test_syntax"})
+                             {"tools.test_read", "tools.test_syntax", "tools.test_types"})
             (root / "tools" / "test_direct_user.py").write_text("from tools import maker\n", encoding="utf-8")
             for cached in (contrib_check._test_module_texts, contrib_check._imported_helpers):
                 getattr(cached, "cache_clear", lambda: None)()
             self.assertEqual(contrib_check._tool_users("tools/maker.py", root),
-                             {"tools.test_direct_user", "tools.test_syntax"})
+                             {"tools.test_direct_user", "tools.test_syntax", "tools.test_types"})
 
     def test_importing_a_fixture_does_not_run_unrelated_test_methods(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
