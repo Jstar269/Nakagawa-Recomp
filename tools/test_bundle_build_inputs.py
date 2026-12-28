@@ -97,6 +97,13 @@ class TestTitleBuild(unittest.TestCase):
         # SDL3_ttf is loaded at run time; the test below names who asks for its library.
         self.assertEqual(sorted(bundled), sorted(title | helpers | GCC_LIBRARIES | {"SDL3_ttf"}))
 
+    def test_the_bundle_has_the_headers_the_generators_write_into_a_games_c(self) -> None:
+        # The bundle's headers are the ones the C sources include, but a game's own C comes from Python.
+        written = {name.lower() for path in (ROOT / "tools").rglob("*.py") if not path.name.startswith("test_")
+                   for name in re.findall(r"#[ ]*include[ ]*<([\w./+-]+)>", path.read_text(encoding="utf-8"))}
+        self.assertLessEqual({"stdint.h", "math.h", "string.h"}, written)
+        self.assertEqual(written - prereq_fetcher._source_includes(), set())
+
     def test_the_files_that_turn_in_game_text_on_are_required(self) -> None:
         # mk/build_common.mk builds a game without text, and without a word, when one of them is missing.
         probe, = re.findall(r"SDL3_TTF_AVAILABLE := (.*root=Path.*)", (ROOT / "mk/build_common.mk").read_text(encoding="utf-8"))
