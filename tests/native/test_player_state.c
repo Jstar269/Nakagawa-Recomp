@@ -1374,6 +1374,7 @@ typedef struct {
     char memstick[1024];
     char display[256];  /* "SR_RESOLUTION_SCALE=1;SR_PRESENT_SCALING=sharp;..." (#2150) */
     char contrast[16];  /* SR_HIGH_CONTRAST_FOCUS */
+    char motion[16];    /* SR_REDUCE_MOTION */
     char ace[256];      /* SR_ACE */
     char logic_60[16];
     char acceptance_frames[16];
@@ -1409,6 +1410,8 @@ static RepeatLaunchReport read_repeat_launch_report(const char *path) {
             copy_report_value(report.display, sizeof(report.display), line + 8);
         } else if (strncmp(line, "CONTRAST=", 9) == 0) {
             copy_report_value(report.contrast, sizeof(report.contrast), line + 9);
+        } else if (strncmp(line, "MOTION=", 7) == 0) {
+            copy_report_value(report.motion, sizeof(report.motion), line + 7);
         } else if (strncmp(line, "ACE=", 4) == 0) {
             copy_report_value(report.ace, sizeof(report.ace), line + 4);
         } else if (strncmp(line, "LOGIC_60=", 9) == 0) {
@@ -2654,6 +2657,8 @@ static int repeat_launch_child_mode(void) {
         }
         const char *contrast = getenv("SR_HIGH_CONTRAST_FOCUS");
         ok = ok && fprintf(report, "\nCONTRAST=%s", contrast ? contrast : "<unset>") >= 0;
+        const char *motion = getenv("SR_REDUCE_MOTION");
+        ok = ok && fprintf(report, "\nMOTION=%s", motion ? motion : "<unset>") >= 0;
         const char *ace = getenv("SR_ACE");
         const char *logic_60 = getenv("SR_EXPERIMENTAL_60HZ");
         const char *acceptance_frames = getenv("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES");
@@ -43139,6 +43144,12 @@ static int run_player_state_test(int argc, char **argv) {
     assert(strcmp(player_system_choice_label(PLAYER_SYSTEM_CHOICE_AUTO), "Automatic") == 0);
     assert(strcmp(player_system_choice_label(PLAYER_SYSTEM_CHOICE_ON), "On") == 0);
     assert(strcmp(player_system_choice_label(PLAYER_SYSTEM_CHOICE_OFF), "Off") == 0);
+    /* The confirm button (#2576): south unless the player chooses east. */
+    assert(!settings->settings.confirm_east);
+    player_app_toggle_confirm_button(settings);
+    assert(settings->settings.confirm_east);
+    player_app_toggle_confirm_button(settings);
+    assert(!settings->settings.confirm_east);
     {
         static const int sizes[] = {100, 125, 150, 200, 0, 100};
         assert(settings->settings.interface_size_pct == 0);
@@ -43425,6 +43436,62 @@ static int run_player_state_test(int argc, char **argv) {
         /* The disc with the pad off needs schema 7 and keeps it. */
         assert(player_app_apply_input_profile_to_session(mapped, &tennis) == NK_OK);
         assert(nk_user_data_file_version(profile_path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 7);
+
+        /* #1791: the same for the second stick, schema 8. A disc whose mapping does not use it
+         * gets a file it can read, and a game built before the second stick gets its own mapping
+         * without it instead of one it refuses, which would lose the player's own buttons. */
+        mapped->input_settings.profile.second_stick.control[NK_PSP_STICK_UP] = NK_PSP_BTN_TRIANGLE + 1;
+        assert(input_settings_save(&mapped->input_settings, NULL) == NK_OK);
+        assert(nk_user_data_file_version(global_profile, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 8);
+        assert(player_app_apply_input_profile_to_session(mapped, &boxing) == NK_OK);
+        assert(nk_user_data_file_version(profile_path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 6);
+        remove(profile_path);
+        assert(player_app_apply_input_profile_to_session(mapped, &tennis) == NK_OK);
+        assert(nk_user_data_file_version(profile_path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 8);
+        {
+            static const char *const runtimes[] = {"..second_stick..", "a runtime built before it"};
+            char exe[NK_MAX_PATH];
+            char fitted[NK_MAX_PATH];
+            snprintf(exe, sizeof(exe), "%s/second_stick_runtime.bin", run_scratch_root());
+            for (int old = 0; old < 2; ++old) {
+                FILE *f = fopen(exe, "wb");
+                assert(f != NULL && fputs(runtimes[old], f) >= 0 && fclose(f) == 0);
+                snprintf(fitted, sizeof(fitted), "%s", profile_path);
+                player_fit_input_profile_to_runtime(exe, tennis.disc_id, fitted, sizeof(fitted));
+                assert(nk_input_profile_load(&handed, fitted, diag, sizeof(diag)) == NK_OK);
+                assert(nk_user_data_file_version(fitted, NK_INPUT_PROFILE_MAX_FILE_BYTES) == (old ? 7 : 8));
+                assert(nk_input_profile_uses_second_stick(&handed) == !old);
+                assert(handed.touch_pad_off);
+                assert(handed.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_LEFT_STICK);
+            }
+            /* A mouse that presses the buttons: that game knows only a mouse that moves the PSP
+             * stick, so it gets one that is off, and one that moves the stick stays on. */
+            for (int buttons = 0; buttons < 2; ++buttons) {
+                mapped->input_settings.profile.aim.mouse = true;
+                mapped->input_settings.profile.aim.second_stick = buttons != 0;
+                assert(input_settings_save(&mapped->input_settings, NULL) == NK_OK);
+                snprintf(fitted, sizeof(fitted), "%s", global_profile);
+                player_fit_input_profile_to_runtime(exe, tennis.disc_id, fitted, sizeof(fitted));
+                assert(nk_input_profile_load(&handed, fitted, diag, sizeof(diag)) == NK_OK);
+                assert(handed.aim.mouse == !buttons && !handed.aim.second_stick);
+            }
+            mapped->input_settings.profile.aim.mouse = mapped->input_settings.profile.aim.second_stick = false;
+            assert(input_settings_save(&mapped->input_settings, NULL) == NK_OK);
+            /* The global file, when the disc has no mapping of its own: the player's file stays. */
+            snprintf(fitted, sizeof(fitted), "%s", global_profile);
+            player_fit_input_profile_to_runtime(exe, tennis.disc_id, fitted, sizeof(fitted));
+            assert(strcmp(fitted, global_profile) != 0);
+            assert(nk_user_data_file_version(global_profile, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 8);
+            /* A mapping without the second stick, and no file at all, are handed on as they are. */
+            snprintf(fitted, sizeof(fitted), "%s", global_profile);
+            player_fit_input_profile_to_runtime(exe, boxing.disc_id, fitted, sizeof(fitted));
+            assert(strcmp(fitted, global_profile) == 0);
+            snprintf(fitted, sizeof(fitted), "%s/no_such_profile.json", run_scratch_root());
+            snprintf(before, sizeof(before), "%s", fitted);
+            player_fit_input_profile_to_runtime(exe, boxing.disc_id, fitted, sizeof(fitted));
+            assert(strcmp(fitted, before) == 0);
+            remove(exe);
+        }
 
         remove(profile_path);
         remove(global_profile);
@@ -47354,6 +47421,37 @@ static int run_player_state_test(int argc, char **argv) {
             free(saved);
         }
 
+        /* The confirm button (#2576): saved as a word and read back; an older file has none, and
+         * a word or value this player does not know is the default. */
+        s_app2->settings.confirm_east = true;
+        assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+        {
+            char *saved = read_text_file(test_settings_path);
+            assert(saved != NULL && strstr(saved, "\"confirm_button\": \"east\",") != NULL);
+            free(saved);
+        }
+        s_app2->settings.confirm_east = false;
+        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+        assert(s_app2->settings.confirm_east);
+        {
+            static const char *const others[] = {
+                "{\"schema_version\": 2, \"high_contrast_focus\": \"on\"}",
+                "{\"schema_version\": 2, \"confirm_button\": \"north\"}",
+                "{\"schema_version\": 2, \"confirm_button\": true}",
+                "{\"schema_version\": 2, \"confirm_button\": \"south\"}"
+            };
+            for (size_t i = 0u; i < sizeof(others) / sizeof(others[0]); ++i) {
+                s_app2->settings.confirm_east = true;
+                write_text_file(test_settings_path, others[i]);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(!s_app2->settings.confirm_east);
+            }
+            assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            char *saved = read_text_file(test_settings_path);
+            assert(saved != NULL && strstr(saved, "\"confirm_button\": \"south\",") != NULL);
+            free(saved);
+        }
+
         /* Corrupt JSON file resets to defaults and produces notice */
         write_text_file(test_settings_path, "{ invalid_json: [1, 2, ");
         assert(player_app_load_settings(s_app2, test_settings_path) == NK_ERROR_GENERIC);
@@ -49977,6 +50075,45 @@ static int run_player_state_test(int argc, char **argv) {
             restore_environment_value("SR_HIGH_CONTRAST_FOCUS", old_contrast, had_contrast);
             free(old_contrast);
             printf("[PLAYER_STATE_TEST] saved high-contrast focus reaches the game PASS\n");
+        }
+
+        /* #5951: a game that cannot ask the system for reduced motion (Android) is told the
+           launcher's answer as it starts, On and Off still win over it, and the saved choice
+           stays Automatic. Any other game asks the system itself. */
+        {
+            static const struct {
+                NkHostKind host;
+                bool system;
+                PlayerSystemChoice choice;
+                const char *want;
+            } cases[] = {
+                {NK_HOST_ANDROID, true, PLAYER_SYSTEM_CHOICE_AUTO, "on"},
+                {NK_HOST_ANDROID, false, PLAYER_SYSTEM_CHOICE_AUTO, "off"},
+                {NK_HOST_ANDROID, true, PLAYER_SYSTEM_CHOICE_OFF, "off"},
+                {NK_HOST_ANDROID, false, PLAYER_SYSTEM_CHOICE_ON, "on"},
+                {NK_HOST_WINDOWS, true, PLAYER_SYSTEM_CHOICE_AUTO, "system"},
+                {NK_HOST_LINUX, true, PLAYER_SYSTEM_CHOICE_AUTO, "system"},
+            };
+            const PlayerSystemChoice kept = rep->settings.reduce_motion_choice;
+            player_app_read_system_preferences(rep);
+            assert(!rep->game_takes_system_motion);   /* this test's host is no Android */
+            for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+                player_app_read_system_preferences_for_host(rep, cases[i].host);
+                rep->system_reduced_motion = cases[i].system;
+                rep->settings.reduce_motion_choice = cases[i].choice;
+                repeat_launch_and_settle(rep, 0, 3000, 3500, memstick1);
+                RepeatLaunchReport report = read_repeat_launch_report(report_path);
+                assert(report.valid);
+                if (strcmp(report.motion, cases[i].want) != 0) {
+                    fprintf(stderr, "Reduce motion case %u: child got %s, expected %s\n",
+                            (unsigned)i, report.motion, cases[i].want);
+                    assert(false);
+                }
+                assert(rep->settings.reduce_motion_choice == cases[i].choice);
+            }
+            rep->settings.reduce_motion_choice = kept;
+            player_app_read_system_preferences(rep);
+            printf("[PLAYER_STATE_TEST] the system's reduced motion reaches the game PASS\n");
         }
 
         /* #2150: a graphics preset reaches the launch environment of an Enhanced session

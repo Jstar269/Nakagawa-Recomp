@@ -1124,14 +1124,15 @@ static int pause_notice_paint(SDL_Renderer *ren, const PauseNotice *n) {
     return ok;
 }
 
-/* While the pause has no pages: Esc or F1 (not a key's repeat) and the pad's back button (east)
- * resume. Guide resumes from any pause (gui_pause_input). */
-static int pause_bare_key_resumes(const SDL_Event *ev) {
+/* While the pause has no pages: Esc or F1 (not a key's repeat) and the pad's back button (east,
+ * or south when the player confirms with east) resume. Guide resumes from any pause (gui_pause_input). */
+static int pause_bare_key_resumes(const SDL_Event *ev, bool confirm_east) {
     switch (ev->type) {
     case SDL_EVENT_KEY_DOWN:
         return !ev->key.repeat && (ev->key.key == SDLK_ESCAPE || ev->key.key == SDLK_F1);
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-        return ev->gbutton.button == SDL_GAMEPAD_BUTTON_EAST;
+        return ev->gbutton.button ==
+               (confirm_east ? SDL_GAMEPAD_BUTTON_SOUTH : SDL_GAMEPAD_BUTTON_EAST);
     default:
         return 0;
     }
@@ -1853,9 +1854,11 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         (void)sdl3vk_window_scales(&f.display_scale, &pixels_per_point);
     }
     f.now_s = (double)now / 1e9;
-    /* The same accessibility choices as the pause overlay. */
-    f.reduce_motion = nk_overlay_system_choice(getenv("SR_REDUCE_MOTION"),
-                                               nk_platform_prefers_reduced_motion());
+    /* The same accessibility choices as the pause overlay, the system asked only on Automatic. */
+    const char *motion = getenv("SR_REDUCE_MOTION");
+    f.reduce_motion = nk_overlay_system_choice(motion, false) ||
+                      (nk_overlay_system_choice(motion, true) &&
+                       nk_platform_prefers_reduced_motion());
     f.high_contrast = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
                                                nk_platform_high_contrast());
     /* The readout steps aside while the developer HUD shows. A UI made only for the render
@@ -1944,7 +1947,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
             f.host_toast_alpha = (float)(s_host_toast_until_ns - now) / 300000000.0f;
     }
     /* The on-screen touch pad (#4211), in any mode, while fingers reach the game and no
-     * controller is open: drawn from the zones the fingers are pressed by. */
+     * controller was used last: drawn from the zones the fingers are pressed by. */
     if (sdl3vk_touch_pad_view(f.pixel_w, f.pixel_h, &touch_pad)) f.touch_pad = &touch_pad;
     s_ui_dialog_asked = f.dialog != NULL || f.save_list != NULL;
     if (!ace_ui_frame_wants(&f)) return 0;
@@ -4026,7 +4029,7 @@ static void gui_pause_input(const void *event, void *user) {
         }
         return;
     }
-    if (pause_bare_key_resumes(ev)) s_pause_resume = 1;
+    if (pause_bare_key_resumes(ev, nk_overlay_confirm_east())) s_pause_resume = 1;
 }
 #endif
 
@@ -4600,23 +4603,27 @@ static void selftest_pause_notice_layout_and_paint(const char *argv0) {
         memset(&ev, 0, sizeof(ev));
         ev.type = SDL_EVENT_KEY_DOWN;
         ev.key.key = SDLK_ESCAPE;
-        assert(pause_bare_key_resumes(&ev));
+        assert(pause_bare_key_resumes(&ev, false));
         ev.key.key = SDLK_F1;
-        assert(pause_bare_key_resumes(&ev));
+        assert(pause_bare_key_resumes(&ev, false));
         ev.key.repeat = true;
-        assert(!pause_bare_key_resumes(&ev));
+        assert(!pause_bare_key_resumes(&ev, false));
         ev.key.repeat = false;
         ev.key.key = SDLK_A;
-        assert(!pause_bare_key_resumes(&ev));
+        assert(!pause_bare_key_resumes(&ev, false));
         ev.type = SDL_EVENT_KEY_UP;
         ev.key.key = SDLK_ESCAPE;
-        assert(!pause_bare_key_resumes(&ev));
+        assert(!pause_bare_key_resumes(&ev, false));
         memset(&ev, 0, sizeof(ev));
         ev.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         ev.gbutton.button = SDL_GAMEPAD_BUTTON_EAST;
-        assert(pause_bare_key_resumes(&ev));
+        assert(pause_bare_key_resumes(&ev, false));
         ev.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
-        assert(!pause_bare_key_resumes(&ev));
+        assert(!pause_bare_key_resumes(&ev, false));
+        /* The player confirms with the east button (#2576): the south one goes back. */
+        assert(pause_bare_key_resumes(&ev, true));
+        ev.gbutton.button = SDL_GAMEPAD_BUTTON_EAST;
+        assert(!pause_bare_key_resumes(&ev, true));
     }
 
     for (size_t r = 0; r < sizeof(reasons) / sizeof(reasons[0]); r++) {

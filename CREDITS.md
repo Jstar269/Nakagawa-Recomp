@@ -16,8 +16,8 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   project-written detector for silent disc loads. The three encryption modes of PSP saves in
   [`src/core/nk_psp_savecrypt.c`](src/core/PROVENANCE.md) are translated from its `savedata_crypto.cpp`
   (Copyright (c) 2026 PSPRecomp contributors, Copyright (c) 2026 Yakumo contributors). Its caller-naming write
-  watches, its per-entry count of interpreted instructions and its live debug commands inspired Nakagawa's own; no
-  code was taken for those. [Upstream revision `0a506b81`](https://github.com/TeamGDB/Yakumo/tree/0a506b81af44f4c70a3a197e81795891f5567968).
+  watches, its per-entry count of interpreted instructions, its live debug commands, its confirm-button setting and its
+  mapping wizard inspired Nakagawa's own; no code was taken for those. [Upstream revision `0a506b81`](https://github.com/TeamGDB/Yakumo/tree/0a506b81af44f4c70a3a197e81795891f5567968).
 - **psprecomp — sp00nznet** — MIT. Its write-watch context inspired Nakagawa's; no code was taken.
   [Upstream revision `5ca18fac`](https://github.com/sp00nznet/psprecomp/tree/5ca18fac1691a4a7b40ae683dabdf72a5703d2b8).
 - **Ridge Racer PSP Static Recomp — SpeedyJustice2** — idea only, no code taken: the power state and refresh rate

@@ -147,6 +147,11 @@ static bool launch_cheat_database_path(const char *user_data_root, char *out_pat
     return written > 0 && (size_t)written < out_size;
 }
 
+/* The profile member's name, in the runtime's profile reader (nk_input_profile.c). */
+bool nk_launch_runtime_reads_second_stick(const char *executable_path) {
+    return launch_runtime_names(executable_path, "second_" "stick");
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that
@@ -3008,7 +3013,8 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     envp[env_count++] = session->config.render_scale_not_kept ? "SR_RENDER_SCALE_NOT_KEPT=1"
                                                               : "SR_RENDER_SCALE_NOT_KEPT=0";
-    /* The overlay resolves Automatic against the system as it draws, just like the launcher. */
+    /* The overlay resolves Automatic against the system as it draws, just like the launcher. On
+       Android the launcher has already turned it into on or off (player_app_launch_begin). */
     envp[env_count++] = session->config.reduce_motion == NK_REDUCE_MOTION_ON ? "SR_REDUCE_MOTION=on"
         : session->config.reduce_motion == NK_REDUCE_MOTION_OFF ? "SR_REDUCE_MOTION=off"
         : "SR_REDUCE_MOTION=system";
@@ -3016,6 +3022,8 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         ? "SR_HIGH_CONTRAST_FOCUS=on"
         : session->config.high_contrast_focus == NK_HIGH_CONTRAST_FOCUS_OFF
             ? "SR_HIGH_CONTRAST_FOCUS=off" : "SR_HIGH_CONTRAST_FOCUS=system";
+    envp[env_count++] = session->config.confirm_button == NK_CONFIRM_BUTTON_EAST
+        ? "SR_CONFIRM_BUTTON=east" : "SR_CONFIRM_BUTTON=south";
     /* And Ace Mode (src/rt/ace.h): "off" unless the player resolved it on for this title. The
        acceptance route needs an authentic run, so a session with it refuses an Ace line. */
     {

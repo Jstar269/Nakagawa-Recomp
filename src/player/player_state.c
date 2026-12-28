@@ -1745,6 +1745,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->master_volume = 80;
     settings->reduce_motion_choice = PLAYER_SYSTEM_CHOICE_AUTO;
     settings->high_contrast_choice = PLAYER_SYSTEM_CHOICE_AUTO;
+    settings->confirm_east = false;
     settings->interface_size_pct = 0;
     settings->text_size_pct = 100;
     settings->ui_sounds = false;
@@ -2603,6 +2604,12 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     (void)player_system_choice_parse(
         nk_json_get_string(nk_json_obj_get(root, "high_contrast_focus")),
         &app->settings.high_contrast_choice);
+    /* A file from before the setting has no key; that, and a word this build does not know,
+       keep the south button. */
+    {
+        const char *confirm = nk_json_get_string(nk_json_obj_get(root, "confirm_button"));
+        app->settings.confirm_east = confirm != NULL && strcmp(confirm, "east") == 0;
+    }
     {
         int64_t size_val = 0;
         if (nk_json_get_int64(nk_json_obj_get(root, "interface_size"), &size_val) &&
@@ -3049,6 +3056,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
             player_system_choice_key(app->settings.reduce_motion_choice));
     fprintf(f, "  \"high_contrast_focus\": \"%s\",\n",
             player_system_choice_key(app->settings.high_contrast_choice));
+    fprintf(f, "  \"confirm_button\": \"%s\",\n",
+            app->settings.confirm_east ? "east" : "south");
     fprintf(f, "  \"interface_size\": %d,\n",
             interface_size_valid(app->settings.interface_size_pct)
                 ? app->settings.interface_size_pct : 0);
@@ -3804,6 +3813,12 @@ void player_app_cycle_high_contrast_focus(PlayerApp *app) {
     maybe_persist_settings(app);
 }
 
+void player_app_toggle_confirm_button(PlayerApp *app) {
+    if (!app) return;
+    app->settings.confirm_east = !app->settings.confirm_east;
+    maybe_persist_settings(app);
+}
+
 void player_app_cycle_interface_size(PlayerApp *app) {
     static const int sizes[] = {0, 100, 125, 150, 200};
     const size_t count = sizeof(sizes) / sizeof(sizes[0]);
@@ -3845,9 +3860,14 @@ const char *player_system_choice_label(PlayerSystemChoice choice) {
 }
 
 void player_app_read_system_preferences(PlayerApp *app) {
+    player_app_read_system_preferences_for_host(app, nk_platform_host_kind());
+}
+
+void player_app_read_system_preferences_for_host(PlayerApp *app, NkHostKind host) {
     if (!app) return;
     app->system_reduced_motion = nk_platform_prefers_reduced_motion();
     app->system_high_contrast = nk_platform_high_contrast();
+    app->game_takes_system_motion = host == NK_HOST_ANDROID;
 }
 
 static bool player_system_choice_resolve(PlayerSystemChoice choice, bool system) {
@@ -9552,6 +9572,13 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     /* From here on this game can go online, or have a room, whatever the switches say later. */
     app->running_online_play = player_app_online_play_consented(&work->settings);
     app->running_local_play = player_app_local_play_consented(&work->settings);
+    /* Automatic is answered here, on the launcher's own thread, for a game that cannot ask the
+       system itself. The game keeps this answer until it ends. */
+    if (app->game_takes_system_motion &&
+        work->settings.reduce_motion_choice == PLAYER_SYSTEM_CHOICE_AUTO) {
+        work->settings.reduce_motion_choice = player_app_reduce_motion(app)
+            ? PLAYER_SYSTEM_CHOICE_ON : PLAYER_SYSTEM_CHOICE_OFF;
+    }
     if (work->settings.save_backup_keep > 0) {
         player_app_save_stamp_now(work->save_backup_stamp, sizeof(work->save_backup_stamp));
     }
@@ -9967,6 +9994,9 @@ void player_launch_work_run(PlayerLaunchWork *work) {
         snprintf(session->config.input_profile_path,
                  sizeof(session->config.input_profile_path), "%s",
                  work->input_profile_path);
+        player_fit_input_profile_to_runtime(session->executable_path, game->disc_id,
+                                            session->config.input_profile_path,
+                                            sizeof(session->config.input_profile_path));
     }
     session->config.headless_accept_presented_frames =
         work->headless_accept_presented_frames;
@@ -11007,6 +11037,8 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
         ? NK_HIGH_CONTRAST_FOCUS_ON
         : settings->high_contrast_choice == PLAYER_SYSTEM_CHOICE_OFF ? NK_HIGH_CONTRAST_FOCUS_OFF
                                                                      : NK_HIGH_CONTRAST_FOCUS_SYSTEM;
+    config->confirm_button = settings->confirm_east ? NK_CONFIRM_BUTTON_EAST
+                                                    : NK_CONFIRM_BUTTON_SOUTH;
 }
 
 /* The NK_INPUT_PROFILE path `game` launches with, written to `out`; `out` is
@@ -11044,6 +11076,24 @@ static NkResult player_resolve_input_profile(PlayerApp *app, const GameRecord *g
 
     snprintf(out, out_size, "%s", path);
     return NK_OK;
+}
+
+void player_fit_input_profile_to_runtime(const char *executable_path, const char *disc_id,
+                                         char *path, size_t path_size) {
+    char plain[NK_MAX_PATH] = {0};
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN] = {0};
+    NkResult written;
+    if (!path || !path[0] || nk_launch_runtime_reads_second_stick(executable_path)) return;
+    written = input_settings_write_profile_without_second_stick(path, disc_id, plain, sizeof(plain),
+                                                                diag, sizeof(diag));
+    if (written != NK_OK) {
+        printf("[PLAYER] %s was built before the second stick's buttons existed, and its mapping "
+               "could not be written without them: %s\n", disc_id, diag);
+    } else if (plain[0]) {
+        snprintf(path, path_size, "%s", plain);
+        printf("[PLAYER] %s was built before the second stick's buttons existed: it starts without "
+               "them, and a mouse set to press them does nothing. Rebuild the game to use them.\n", disc_id);
+    }
 }
 
 NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRecord *game) {

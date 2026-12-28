@@ -55,6 +55,10 @@ bool nk_overlay_host_due(const NkOverlayHost *host, double now_s);
    preference, which the host reads again for every frame it draws. */
 bool nk_overlay_system_choice(const char *choice, bool system);
 
+/* Whether the player chose the pad's east button to confirm in Nakagawa's menus
+   (SR_CONFIRM_BUTTON=east, #2576); its south one then goes back. Anything else is south. */
+bool nk_overlay_confirm_east(void);
+
 /* The image the pause presenter composes the pages in, for a window of window_w x window_h
    pixels at display_scale (#4621). SDL's software renderer draws the pages, and its cost grows
    with the pixels they cover, so on a window with a high display scale the image has fewer

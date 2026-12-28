@@ -3209,6 +3209,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 "scratch": str(scratch),
                 "portable_marker_moved": marker_moved.is_set(),
                 "profile_exists": profile.is_file(),
+                "pad_mappings": next((path.read_text(encoding="utf-8")
+                                      for path in scratch.rglob("gamecontrollerdb.txt")), None),
                 "profile_text": profile.read_text(encoding="utf-8") if profile.is_file() else "",
                 "stdout": completed.stdout,
                 "wall_seconds": wall_seconds,
@@ -3953,6 +3955,7 @@ class NativePlayerUiTests(unittest.TestCase):
     FIND = str(0x1007)
     FIND_DONE = str(0x1008)
     FIND_KEY_Q = str(0x1080 + 10)
+    TAB_SETTINGS = str(0x0F03)
 
     def test_next_ui_find_from_the_keyboard(self) -> None:
         """'/' opens the find box on DONE; typing filters the library (D is typed,
@@ -3993,6 +3996,36 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual((frames[-1]["next_route"], frames[-1]["selected"]), ("2", "1"),
                          "Enter, Enter opens the first match")
+
+    def test_next_ui_space_opens_the_find_box_every_time(self) -> None:
+        """#5916: Space opens the box each time it is pressed. Failing before: the open box took
+        the key's release, so the launcher held Space down and passed over its next press."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=1000",) + ("KEY_SPACE_HOLD", "WAIT_MS=60", "KEY_SPACE_UP",
+                                            "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=60") * 3,
+            library_titles=4)
+        trail = self.focus_trail(run)
+        self.assertEqual(trail.count(self.FIND_KEY_Q), 3, trail)
+        self.assertEqual(trail[-1], self.FIND)
+
+    def test_next_ui_a_held_key_types_nothing_into_the_find_box_it_opened(self) -> None:
+        """#5916: a key held since before the box had the keyboard types and deletes nothing in
+        it: Space, which opened it, and Backspace, which left the game's page for it. A key
+        pressed in the box repeats as before."""
+        space = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "KEY_SPACE_HOLD", "WAIT_MS=60", "KEY_SPACE_REPEAT",
+                        "TEXT= ", "KEY_SPACE_UP", "KEY_X", "TEXT=x", "WAIT_MS=60"),
+            library_titles=4)
+        self.assertEqual(self.find_states(space), ["", "x"])
+        back = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "KEY_SLASH", "TEXT=title", "WAIT_MS=60", "KEY_RETURN",
+                        "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200", "KEY_BACKSPACE_HOLD",
+                        "WAIT_MS=100", "KEY_BACKSPACE_REPEAT", "KEY_BACKSPACE_REPEAT",
+                        "KEY_BACKSPACE_UP", "WAIT_MS=60", "KEY_BACKSPACE_HOLD",
+                        "KEY_BACKSPACE_REPEAT", "KEY_BACKSPACE_UP", "WAIT_MS=60"),
+            library_titles=4)
+        self.assertEqual([route for _, route in self.screens(back)], ["1", "2", "1"])
+        self.assertEqual(self.find_states(back), ["", "title", "titl", "tit"])
 
     def test_next_ui_find_with_a_controller_and_esc_clears_it(self) -> None:
         """The pad's west button opens the box on the on-screen keyboard's Q, and the
@@ -4085,6 +4118,35 @@ class NativePlayerUiTests(unittest.TestCase):
             assert isinstance(frames, list)
             self.assertEqual(frames[-1]["next_route"], "2", "the game's page is open")
             self.assertTrue(all(frame["picker"] == "0" for frame in frames))
+
+    @staticmethod
+    def text_input_states(run: dict[str, object]) -> list[str]:
+        """Whether SDL's text input was on, each time it changed."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] text_input frame=\d+ active=([01])\r?$",
+                          str(run["stdout"]), re.M)
+
+    def test_next_ui_find_under_settings_takes_no_keys(self) -> None:
+        """#5916: Settings opened over the find box takes the keys: a letter does not reach the
+        box, SDL's text input stops, and one Esc (or Backspace) closes Settings. The box then
+        shows its text again. Failing before: the letter went into the hidden box, and Esc
+        closed the box and left Settings open."""
+        for back in ("KEY_ESCAPE", "KEY_BACKSPACE"):
+            with self.subTest(back=back):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=1000", "KEY_SLASH", "WAIT_MS=100", "TEXT=title", "WAIT_MS=100",
+                     f"MOUSE_ON={self.TAB_SETTINGS}", "MOUSE_DOWN", "MOUSE_UP",
+                     "WAIT_VIEW=settings,5000", "WAIT_MS=100", "KEY_X", "TEXT=x", back,
+                     "WAIT_MS=200"), library_titles=4)
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["library", "settings", "library"])
+                self.assertEqual(self.find_states(run), ["", "title"], "the box kept its text")
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertRegex(str(run["stdout"]).split("view=settings")[-1],
+                                 r"find_box frame=\d+ text_hex=" + b"title".hex(),
+                                 "the box is there again after Settings")
+                self.assertEqual(self.text_input_states(run), ["0", "1", "0", "1"])
 
     def test_next_ui_find_stops_at_its_cap(self) -> None:
         """#2206: what a hardware keyboard types into the find box goes through the shared
@@ -7871,7 +7933,8 @@ class NativePlayerUiTests(unittest.TestCase):
             stored = self.next_ui_run(
                 "settings",
                 (*agree, "WAIT_VIEW=online_settings,5000", "WAIT_LAID_OUT=5000",
-                 *(("KEY_DOWN", "WAIT_MS=40") * (8 + len(self.DISCORD_ROW_FOCUS))), "KEY_RETURN",
+                 # AGREE goes back to the Achievements row (#5914); the account row is under it.
+                 "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
                  "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
                 env_extra={**env, "NK_UI_TEST_ACH_STORED_TOKEN": self.ACH_TOKEN}, **self.TALL)
             own = self.next_ui_run("settings", (*agree, *fill, *leave), env_extra=env, **self.TALL)
@@ -10291,8 +10354,8 @@ class NativePlayerUiTests(unittest.TestCase):
                          [focus["calibrate"], focus["calibration_cancel"], focus["calibrate"]],
                          "the rest step opens on Cancel and Esc returns to Calibrate stick")
 
-        # Down from Calibrate stick reaches Back, at the right end of the button
-        # row; the mapping choice is next to it and Reset to defaults is first.
+        # Down from Calibrate stick reaches Second stick, beside Back at the right end of the
+        # button row; the mapping choice is next to it and Reset to defaults is first.
         scope = self.next_ui_run(
             "controller",
             ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_LEFT", "KEY_RETURN",
@@ -10301,7 +10364,7 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = scope["frames"]
         assert isinstance(frames, list)
         self.assertEqual(self.focus_trail(scope)[-3:],
-                         [focus["calibrate"], focus["back"], focus["scope"]])
+                         [focus["calibrate"], self.SECOND_FOCUS["open"], focus["scope"]])
         self.assertEqual(frames[0]["input_scope"], "global")
         self.assertEqual(frames[-1]["input_scope"], "TEST00005")
         self.assertEqual(frames[-1]["input_titles"], "1")
@@ -10323,9 +10386,10 @@ class NativePlayerUiTests(unittest.TestCase):
             kept = {"NK_INPUT_PROFILE": str(Path(tmp) / "input_profile.json")}
             to_row = ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN",)
             self.next_ui_run("controller", to_row + ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100",
-                                                     "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"),
+                                                     "KEY_RIGHT", "KEY_RIGHT", "KEY_RETURN",
+                                                     "WAIT_MS=100"),
                              env_extra=kept)
-            opened = self.next_ui_run("controller", to_row + ("KEY_RETURN", "WAIT_MS=100",
+            opened = self.next_ui_run("controller", to_row + ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100",
                                                               "KEY_RETURN", "WAIT_MS=100"),
                                       env_extra=kept)
         frames = opened["frames"]
@@ -10343,7 +10407,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         back = self.next_ui_run(
             "controller",
-            ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_RETURN", "WAIT_MS=100"),
+            ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"),
         )
         self.assertEqual([view for view, _ in self.screens(back)], ["controller", "settings"])
         self.assertEqual(self.focus_trail(back)[-1], self.SETTINGS_FOCUS["controller"],
@@ -10354,7 +10418,8 @@ class NativePlayerUiTests(unittest.TestCase):
         # leaves without saving.
         unwritable = {"NK_INPUT_PROFILE": str(PLAYER_EXE / "input_profile.json")}
         rebind_and_back = (("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "PAD_SOUTH", "WAIT_MS=100",
-                            "KEY_UP") + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_RETURN", "WAIT_MS=100"))
+                            "KEY_UP") + self.TO_CALIBRATE +
+                           ("KEY_DOWN", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"))
         stay = self.next_ui_run("controller", rebind_and_back, env_extra=unwritable)
         frames = stay["frames"]
         assert isinstance(frames, list)
@@ -10364,6 +10429,154 @@ class NativePlayerUiTests(unittest.TestCase):
                                  env_extra=unwritable)
         self.assertEqual([view for view, _ in self.screens(leave)], ["controller", "settings"],
                          "Back again leaves without saving")
+
+    def test_next_ui_controls_stick_let_go_during_a_wait_leaves_the_focus(self) -> None:
+        """#5915: a stick or d-pad held when A starts a wait, or pushed or unplugged during it,
+        never moves the focus off the control that waits. Failing before: the stick's way back
+        was lost, and the focus walked on to Reset to defaults."""
+        focus = self.CONTROLLER_FOCUS
+        connect = ("VIRTUAL_PAD=1", "WAIT_MS=200")
+        waits = {
+            "held, then let go": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=900", "PAD_LEFT_Y=0",
+                                  "WAIT_MS=100", "PAD_NORTH", "WAIT_MS=900"),
+            "held through": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=900", "PAD_LEFT_Y=90",
+                             "PAD_NORTH", "WAIT_MS=900"),
+            "pushed during it": ("PAD_SOUTH", "WAIT_MS=100", "PAD_LEFT_Y=100", "WAIT_MS=900",
+                                 "PAD_LEFT_Y=0", "PAD_EAST", "WAIT_MS=900"),
+            "d-pad": ("PAD_DPAD_DOWN_HOLD", "PAD_SOUTH", "WAIT_MS=900", "PAD_DPAD_DOWN_UP",
+                      "PAD_NORTH", "WAIT_MS=900"),
+            "unplugged": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=100", "VIRTUAL_PAD=0",
+                          "WAIT_MS=900", "KEY_ESCAPE", "WAIT_MS=900"),
+            "a trigger is the binding": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=100",
+                                         "PAD_LEFT_TRIGGER=100", "PAD_LEFT_TRIGGER=0",
+                                         "WAIT_MS=900"),
+        }
+        for name, steps in waits.items():
+            with self.subTest(name):
+                run = self.next_ui_run("controller", ("WAIT_MS=100", *connect, *steps))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                waiting = [i for i, frame in enumerate(frames)
+                           if frame["controller_capturing"] == "1"]
+                self.assertTrue(waiting, "A started no wait")
+                after = {frame["next_focus"] for frame in frames[waiting[0]:]}
+                self.assertEqual(len(after), 1, f"the focus moved: {self.focus_trail(run)}")
+                self.assertIn(after.pop(), (focus["select"], focus["start"]))
+                self.assertEqual(frames[-1]["controller_capturing"], "0")
+                self.assertEqual(frames[-1]["view"], "controller")
+
+        # Let go and pushed again after the wait, the stick moves the focus as always.
+        again = self.next_ui_run(
+            "controller", ("WAIT_MS=100", *connect, "PAD_SOUTH", "WAIT_MS=100", "PAD_LEFT_Y=100",
+                           "WAIT_MS=100", "PAD_NORTH", "WAIT_MS=100", "PAD_LEFT_Y=0",
+                           "WAIT_MS=50", "PAD_LEFT_Y=100", "WAIT_MS=50", "PAD_LEFT_Y=0",
+                           "WAIT_MS=100"))
+        self.assertEqual(self.focus_trail(again), [focus["select"], focus["start"]])
+
+    def test_next_ui_calibration_reads_the_chosen_stick_and_keeps_the_focus(self) -> None:
+        """#5915: turning a stick in the calibration moves no focus, the d-pad and the keyboard
+        still do, and the page's numbers are the chosen stick's. Failing before: the focus went
+        to Cancel, and with the right stick chosen the numbers were the left one's."""
+        focus = self.CONTROLLER_FOCUS
+        finish = str(0x462A)
+        turn = ("=100", "=0", "=-100", "=0")
+        text = {"NK_UI_TEST_PAGE_TEXT": "1"}
+        prefix = "[PLAYER_UI_TEST] page_text "
+
+        def drawn(run: dict[str, object]) -> str:
+            return "\n".join(" ".join(line[len(prefix):].split())
+                             for line in str(run["stdout"]).splitlines()
+                             if line.startswith(prefix))
+
+        for side in ("LEFT", "RIGHT"):
+            with self.subTest(side):
+                # RETURN on the stick choice makes the right stick the PSP's.
+                choose = self.TO_STICK + (("KEY_RETURN",) if side == "RIGHT" else ())
+                circle = tuple(step for value in turn
+                               for step in (f"PAD_{side}_X{value}", "WAIT_MS=40",
+                                            f"PAD_{side}_Y{value}", "WAIT_MS=40"))
+                start = ("WAIT_MS=100", "VIRTUAL_PAD=1", "WAIT_MS=200", *choose, "WAIT_MS=50")
+                calibrate = start + ("KEY_DOWN",) * 3 + ("KEY_RETURN", "WAIT_MS=1500")
+                live = self.next_ui_run(
+                    "controller", (*start, f"PAD_{side}_X=50", f"PAD_{side}_Y=-25",
+                                   "WAIT_MS=100"), env_extra=text)
+                self.assertIn("Stick 16383, -8191", drawn(live))
+                run = self.next_ui_run("controller", (*calibrate, *circle, "WAIT_MS=100"),
+                                       env_extra=text)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["calib_stage"], "2")
+                self.assertEqual({frame["next_focus"] for frame in frames
+                                  if frame["calib_stage"] == "2"}, {finish})
+                for axis in "XY":
+                    self.assertIn(f"Stick {axis} -32767 to 32767 now 0", drawn(run))
+                moved = self.next_ui_run(
+                    "controller", (*calibrate, "PAD_DPAD_RIGHT", "WAIT_MS=50", "KEY_LEFT",
+                                   "WAIT_MS=50"))
+                self.assertEqual(self.focus_trail(moved)[-3:],
+                                 [finish, focus["calibration_cancel"], finish])
+
+    def test_next_ui_controls_every_way_out_says_a_failed_write_once(self) -> None:
+        """#5915: Esc, B held, a dropped file and closing the window keep the Controls page once
+        when its change can't be written, as its Back button does, and the next one leaves.
+        Failing before: each left without a word."""
+        unwritable = {"NK_INPUT_PROFILE": str(PLAYER_EXE / "input_profile.json")}
+        change = ("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "PAD_SOUTH", "WAIT_MS=100")
+        hint = "Not saved. Back again leaves without saving. BUTTONS"
+        b_held = ("PAD_EAST_HOLD", "WAIT_MS=1100", "PAD_EAST_UP", "WAIT_MS=50")
+        ways = {"Esc": ("KEY_ESCAPE", "WAIT_MS=100"), "B": b_held,
+                "a tab": ("KEY_Q", "WAIT_MS=100"),
+                "a dropped file": (f"DROP_FILE={ROOT / 'README.md'}", "WAIT_MS=100"),
+                "the window": ("CLOSE", "WAIT_MS=100")}
+        for name, leave in ways.items():
+            with self.subTest(name):
+                env = {**unwritable, "NK_UI_TEST_PAGE_TEXT": "1"}
+                once = self.next_ui_run("controller", change + leave + ("WAIT_MS=300",),
+                                        env_extra=env)
+                self.assertEqual({view for view, _ in self.screens(once)}, {"controller"})
+                self.assertEqual(once["frames"][-1]["profile_save_notice"], "1")  # type: ignore[index]
+                self.assertIn(hint, str(once["stdout"]))
+                if name == "the window":
+                    # Closed by then, or the Esc after it would open Settings.
+                    twice = self.next_ui_run("controller", change + leave + leave + ways["Esc"],
+                                             env_extra=env)
+                    self.assertEqual([view for view, _ in self.screens(twice)], ["controller"])
+                else:
+                    twice = self.next_ui_run("controller", change + leave + leave, env_extra=env)
+                    self.assertNotEqual(twice["frames"][-1]["view"], "controller")  # type: ignore[index]
+        # Written, the change holds no one up.
+        saved = self.next_ui_run("controller", change + ("KEY_ESCAPE", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(saved)], ["controller", "settings"])
+        self.saved_profile(saved)
+
+    def test_next_ui_controls_a_dropped_file_kept_back_opens_later(self) -> None:
+        """#5915 with #5909: the page keeps the first dropped file back once, to say that a change
+        wasn't saved. That file is not lost: it opens when the library shows again, or before a
+        second file that is dropped. When none of them is a disc image the library says so."""
+        env = {"NK_INPUT_PROFILE": str(PLAYER_EXE / "input_profile.json")}
+        change = ("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "PAD_SOUTH", "WAIT_MS=100")
+        to_library = ("KEY_ESCAPE", "WAIT_MS=150", "KEY_ESCAPE", "WAIT_MS=250")
+        again = "DROP_FILE=Z:/dropped/"
+        for first, then, view, pending, notice, opens in (
+            ("a.iso", to_library, "error", "0", "none", ["a.iso"]),
+            ("a.iso", (f"{again}b.iso", "WAIT_MS=200"), "error", "1", "summary", ["a.iso"]),
+            ("a.txt", (f"{again}b.iso", "WAIT_MS=200"), "error", "0", "summary", ["b.iso"]),
+            ("a.txt", (f"{again}b.txt", "WAIT_MS=200"), "library", "0", "summary", []),
+        ):
+            with self.subTest(first=first, then=then[0]):
+                run = self.next_ui_run(
+                    "controller", (*change, f"{again}{first}", "WAIT_MS=100", *then), env_extra=env)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                kept = [frame for frame in frames if frame["drop_pending"] != "0"]
+                self.assertTrue(kept, "the first file was dropped, not kept back")
+                self.assertEqual(kept[0]["view"], "controller", "the page kept the first file back")
+                self.assertEqual(kept[0]["drop_pending"], "1")
+                last = frames[-1]
+                self.assertEqual((last["view"], last["drop_pending"], last["drop_notice"]),
+                                 (view, pending, notice))
+                self.assertEqual(
+                    re.findall(r"ISO Selected: Z:/dropped/(\S+)", str(run["stdout"])), opens)
 
     def test_next_ui_controls_page_stays_while_pad_buttons_are_tried(self) -> None:
         """No button of a controller leaves the Controls page while its buttons are tried.
@@ -10408,6 +10621,220 @@ class NativePlayerUiTests(unittest.TestCase):
                                    "WAIT_MS=150"))
         self.assertEqual(self.screens(out), self.screens(direct),
                          "the library behind Settings asks nothing")
+
+    # A made-up controller SDL has no layout for, one step of its setup after another: buttons 1,
+    # 2, 0 and 3, the hat, the shoulders, two triggers that rest at an end, Select and Start, two
+    # sticks (the left one upside down), then no stick clicks and no Home button.
+    @staticmethod
+    def joy_press(button: int) -> tuple[str, ...]:
+        return (f"JOY_DOWN={button}", f"JOY_UP={button}", "WAIT_MS=260")
+
+    @staticmethod
+    def joy_push(axis: int, value: int, rest: int = 0) -> tuple[str, ...]:
+        return (f"JOY_AXIS={axis}:{value}", f"JOY_AXIS={axis}:{rest}", "WAIT_MS=260")
+
+    # From the Controls page's first button up to the offer beside CONTROLLER and KEYBOARD.
+    TO_PAD_SETUP = ("WAIT_MS=100", "KEY_UP", "KEY_RIGHT", "KEY_RIGHT", "WAIT_MS=60")
+
+    @staticmethod
+    def pad_setup_states(run: dict[str, object]) -> list[str]:
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return [state for state, _ in itertools.groupby(frame["pad_setup"] for frame in frames)]
+
+    def test_next_ui_sets_up_a_controller_sdl_does_not_know(self) -> None:
+        """#2576: a controller with no known layout does nothing, and the Controls page offers to
+        set it up: its presses answer the steps, the keyboard skips what it lacks, the layout is
+        saved, and the controller then works at once. Failing before: nothing said why it was
+        dead."""
+        steps = self.joy_press(1) + self.joy_press(2) + self.joy_press(0) + self.joy_press(3)
+        for bit in (1, 4, 8, 2):
+            steps += (f"JOY_HAT={bit}", "JOY_HAT=0", "WAIT_MS=260")
+        steps += self.joy_press(4) + self.joy_press(5)
+        steps += self.joy_push(2, 32767, -32768) + self.joy_push(5, 32767, -32768)
+        steps += self.joy_press(8) + self.joy_press(9)
+        steps += self.joy_push(0, 32767) + self.joy_push(1, -32768)
+        steps += self.joy_push(3, 32767) + self.joy_push(4, 32767)
+        run = self.next_ui_run(
+            "controller", ("JOY_PLUG=1", "JOY_AXIS=2:-32768", "JOY_AXIS=5:-32768") +
+            self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1400") + steps +
+            ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN",
+             "WAIT_MS=200",
+             # It is a controller now: its hat moves the focus, and its right button, held, goes back.
+             "JOY_HAT=4", "JOY_HAT=0", "JOY_DOWN=2", "WAIT_MS=1300", "JOY_UP=2", "WAIT_MS=100"),
+            timeout=60)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        stdout = str(run["stdout"])
+        self.assertIn("A controller with no known layout is connected", stdout)
+        offers = [offer for offer, _ in itertools.groupby(f["pad_setup_offer"] for f in frames)]
+        self.assertEqual(offers[-2:], ["1", "2"], "then it can be set up again")
+        self.assertEqual([f["pad_connected"] for f in frames if f["pad_setup"] == "2:0"][0], "0")
+        states = self.pad_setup_states(run)
+        self.assertEqual([state for state in states if state.startswith("2:")],
+                         [f"2:{step}" for step in range(21)], "each input answered one step")
+        self.assertIn("A controller's layout is saved in gamecontrollerdb.txt", stdout)
+        self.assertEqual(frames[-1]["pad_connected"], "1")
+        self.assertEqual([view for view, _ in self.screens(run)], ["controller", "settings"])
+        lines = str(run["pad_mappings"]).splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"^[0-9a-f]{32},Player UI test joystick,"
+                         r"a:b1,b:b2,x:b0,y:b3,dpup:h0\.1,dpdown:h0\.4,dpleft:h0\.8,dpright:h0\.2,"
+                         r"leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,"
+                         r"back:b8,start:b9,leftx:a0,lefty:a1~,rightx:a3,righty:a4,platform:\w+,$")
+
+        # The next start reads the file, with a comment and a broken line a person left in it.
+        again = self.next_ui_run(
+            "controller", ("JOY_PLUG=1", "WAIT_MS=100", "JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=100"),
+            config_files={"gamecontrollerdb.txt": f"# mine\nnot a mapping\n{lines[0]}\n"})
+        frames = again["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("1 controller layout(s) from gamecontrollerdb.txt", str(again["stdout"]))
+        self.assertIn("gamecontrollerdb.txt line 2 is not used", str(again["stderr"]))
+        self.assertEqual((frames[-1]["pad_connected"], frames[-1]["pad_setup_offer"]), ("1", "2"))
+        self.assertEqual(len(self.focus_trail(again)), 2, "its D-pad moved the focus")
+
+    @staticmethod
+    def setup_stop_lines(run: dict[str, object]) -> list[str]:
+        """What the setup page said skips and cancels, each time it changed."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] next_ui_pad_setup_stop (.*?)\r?$", str(run["stdout"]), re.M)
+
+    def known_pad(self) -> dict[str, str]:
+        """gamecontrollerdb.txt with a layout for the made-up controller, whose GUID SDL makes."""
+        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1400")
+        run = self.next_ui_run("controller", begin + self.joy_press(1) + self.joy_press(2) +
+                               ("KEY_RIGHT",) + ("KEY_RETURN", "WAIT_MS=40") * 19 + ("WAIT_MS=100",))
+        fields = str(run["pad_mappings"]).strip().split(",")
+        self.assertEqual(fields[2:4], ["a:b1", "b:b2"], fields)
+        self.assertEqual(self.setup_stop_lines(run), [
+            "This controller doesn't work here yet. To cancel, use the keyboard, mouse or touch, or wait a minute.",
+            "Hold the bottom button to skip, or the right one to cancel."])
+        buttons = "a:b1,b:b2,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2"
+        return {"gamecontrollerdb.txt": f"{fields[0]},{fields[1]},{buttons},{fields[-2]},\n"}
+
+    # The same way as TO_PAD_SETUP, and the press on "Set up again", with the controller alone.
+    JOY_SET_UP_AGAIN = ("JOY_PLUG=1", "WAIT_MS=100", "JOY_HAT=1", "JOY_HAT=0", "JOY_HAT=2", "JOY_HAT=0",
+                        "JOY_HAT=2", "JOY_HAT=0", "WAIT_MS=60", "JOY_DOWN=1", "JOY_UP=1",
+                        "WAIT_MS=1400")
+    # From wherever the focus is to the first binding, which the bottom button then waits for.
+    JOY_BIND_FIRST = ("WAIT_MS=200", "JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=60", "JOY_DOWN=1", "JOY_UP=1",
+                      "WAIT_MS=100")
+
+    def test_next_ui_pad_setup_with_the_controller_alone(self) -> None:
+        """#2576: "Set up again" pressed with the controller itself. It cancels with its right
+        button held, and finishes with its bottom one held for the Home button it lacks; Esc ends it
+        too. After each the first press counts. Failing before: that press was lost, because the
+        launcher never saw the one that started the setup let go, and without a keyboard a
+        controller that lacks a button could not finish."""
+        known = self.known_pad()
+        begin = self.JOY_SET_UP_AGAIN
+        two = self.joy_press(1) + self.joy_press(2)
+        answers = two + self.joy_press(0) + self.joy_press(3)
+        for bit in (1, 4, 8, 2):
+            answers += (f"JOY_HAT={bit}", "JOY_HAT=0", "WAIT_MS=260")
+        for button in range(4, 10):
+            answers += self.joy_press(button)
+        for axis in (0, 1, 3, 4):
+            answers += self.joy_push(axis, 32767)
+        answers += self.joy_press(10) + self.joy_press(11)
+        for name, events, last in (
+                ("Esc", ("KEY_ESCAPE",), "2:0"),
+                # Held on after it cancelled, the button goes nowhere back.
+                ("cancel", two + ("JOY_DOWN=2", "WAIT_MS=2600", "JOY_UP=2"), "3:2"),
+                ("skip", answers + ("JOY_DOWN=1", "WAIT_MS=1300", "JOY_UP=1", "WAIT_MS=260"), "3:21")):
+            with self.subTest(end=name):
+                run = self.next_ui_run("controller", begin + events + self.JOY_BIND_FIRST,
+                                       config_files=known, timeout=60)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                states = self.pad_setup_states(run)
+                self.assertEqual(states[-2:], [last, "0:0"], states)
+                self.assertEqual(self.setup_stop_lines(run)[0],
+                                 "To cancel, use the keyboard, mouse or touch, or wait a minute.",
+                                 "it did work here until now")
+                self.assertEqual([view for view, _ in self.screens(run)], ["controller"])
+                self.assertEqual(frames[-1]["controller_capturing"], "1",
+                                 "the first press after the setup counts")
+                line = str(run["pad_mappings"]).strip()
+                if name == "skip":
+                    self.assertIn("leftstick:b10,rightstick:b11,platform:", line)
+                else:
+                    self.assertEqual(line, known["gamecontrollerdb.txt"].strip(), "nothing is written")
+
+    def test_next_ui_pad_setup_stops_and_leaves_no_file(self) -> None:
+        """#2576: Esc, a click on another page and unplugging the controller each end the setup,
+        and nothing is written. Without such a controller there is no offer, and without a file
+        nothing about one in the log."""
+        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1200")
+        begin += self.joy_press(1)
+        for end, view in ((("KEY_ESCAPE",), "controller"), (("JOY_PLUG=0",), "controller"),
+                          (("KEY_Q",), "about"), (("KEY_RETURN",), "controller")):
+            with self.subTest(end=end):
+                run = self.next_ui_run("controller", begin + end + ("WAIT_MS=150",))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("2:1", self.pad_setup_states(run))
+                self.assertEqual(frames[-1]["pad_setup"], "0:0")
+                if view == "controller":
+                    self.assertEqual(frames[-1]["view"], view)
+                self.assertIsNone(run["pad_mappings"])
+        none = self.next_ui_run("controller", ("WAIT_MS=100",))
+        frames = none["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual({f["pad_setup_offer"] for f in frames}, {"0"})
+        self.assertNotIn("gamecontrollerdb", str(none["stdout"]) + str(none["stderr"]))
+
+    # From the Controls page's first button to the one that names the menus' select button.
+    TO_CONFIRM_BUTTON = ("PAD_DPAD_DOWN",) * 7 + ("WAIT_MS=100",)
+
+    def test_next_ui_confirm_button_is_chosen_with_the_controller_alone(self) -> None:
+        """#2576: on the Controls page the controller chooses which of its buttons selects. The
+        press that changes it counts once, its long hold and release go nowhere, and from then
+        on the right button selects and the bottom one goes back, saved for the next start.
+        Failing before: there was no such button, and the bottom one always selected."""
+        changed = self.next_ui_run(
+            "controller", ("WAIT_MS=100",) + self.TO_CONFIRM_BUTTON +
+            ("PAD_SOUTH_HOLD", "WAIT_MS=1400", "PAD_SOUTH_UP", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(changed)], ["controller"],
+                         "the bottom button held through the change is no held Back")
+        settings = changed["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual(settings.get("confirm_button"), "east", "changed once, and saved")
+        round_trip = self.next_ui_run(
+            "controller", ("WAIT_MS=100",) + self.TO_CONFIRM_BUTTON +
+            ("PAD_SOUTH_HOLD", "WAIT_MS=50", "PAD_SOUTH_UP", "WAIT_MS=50",
+             # The bottom button goes back when held, as the right one did.
+             "PAD_SOUTH_HOLD", "WAIT_MS=1400", "PAD_SOUTH_UP", "WAIT_MS=100",
+             # The right one selects: Settings' Controls row opens the page again, and changes
+             # the choice back.
+             "PAD_EAST", "WAIT_MS=100") + self.TO_CONFIRM_BUTTON +
+            ("PAD_EAST_HOLD", "WAIT_MS=1400", "PAD_EAST_UP", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(round_trip)],
+                         ["controller", "settings", "controller"])
+        settings = round_trip["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual(settings.get("confirm_button"), "south")
+
+    def test_next_ui_confirm_button_from_the_saved_settings(self) -> None:
+        """#2576: a start with the right button chosen: it selects and the bottom one goes back
+        from the first page on, Start still opens Settings, and the keyboard is as it was."""
+        east: dict[str, object] = {"confirm_button": "east"}
+        pad = self.next_ui_run(
+            "library", ("WAIT_MS=600", "PAD_EAST", "WAIT_MS=300", "PAD_SOUTH", "WAIT_MS=300",
+                        "PAD_START", "WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=100"),
+            library_titles=1, settings=east)
+        keys = self.next_ui_run(
+            "library", ("WAIT_MS=600", "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300",
+                        "KEY_S", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+            library_titles=1, settings=east)
+        self.assertEqual(self.screens(pad), self.screens(keys))
+        self.assertGreater(len(self.screens(pad)), 4, self.screens(pad))
+        # The first run's setup, before anyone could choose: the bottom button goes on.
+        wizard = self.next_ui_run("wizard", ("WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=150"))
+        enter = self.next_ui_run("wizard", ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=150"))
+        self.assertEqual(self.screens(wizard), self.screens(enter))
+        self.assertEqual(wizard["frames"][-1]["wizard_step"],  # type: ignore[index]
+                         enter["frames"][-1]["wizard_step"])  # type: ignore[index]
 
     def test_next_ui_controls_page_goes_back_when_b_is_held(self) -> None:
         """B held for a second is the pad's way out of the Controls page. Held for less, or
@@ -10691,6 +11118,99 @@ class NativePlayerUiTests(unittest.TestCase):
                           "smoothing": 0},
                          "the switch and the last row's switch both answer at 150% text")
 
+    # The second stick's buttons (#1791): their button, and the page's controls.
+    SECOND_FOCUS = {
+        "open": str(0x4660), "up_previous": str(0x4661), "up_next": str(0x4662),
+        "right_next": str(0x4668), "deadzone_up": str(0x466A), "press_up": str(0x466C),
+        "done": str(0x466D), "aim_target": str(0x466E), "aim_buttons": str(0x466F),
+    }
+
+    @staticmethod
+    def second_trail(run: dict[str, object]) -> list[tuple[str, str, str]]:
+        """(view, second_open, aim_open) as the frames show them, with repeats collapsed."""
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        trail: list[tuple[str, str, str]] = []
+        for frame in frames:
+            state = (frame["view"], frame["second_open"], frame["aim_open"])
+            if not trail or trail[-1] != state:
+                trail.append(state)
+        return trail
+
+    def test_next_ui_second_stick_buttons_with_keyboard_and_controller(self) -> None:
+        """#1791: the second stick's directions get PSP buttons from the player. With CONTROLLER
+        shown, SECOND STICK beside Back opens the page: a button for each direction and the two
+        points, each change in the input profile at once. The mouse aiming settings lead to the
+        same page once the mouse presses buttons. Done, Esc and B return to where it was opened."""
+        second = self.SECOND_FOCUS
+        # From the first binding: the stick card is to the right, and Down from its last control
+        # reaches SECOND STICK or Back: Right then Left ends on SECOND STICK from either.
+        to_button = ("WAIT_MS=100",) + ("KEY_RIGHT",) * 2 + ("KEY_DOWN",) * 7 + (
+            "KEY_RIGHT", "KEY_LEFT", "WAIT_MS=100")
+        fresh = self.next_ui_run("controller", to_button)
+        frames = fresh["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(self.focus_trail(fresh)[-1], second["open"])
+        self.assertEqual((frames[-1]["second_stick"], frames[-1]["second_points"],
+                          frames[-1]["aim_buttons"]), ("0,0,0,0", "9831,16384", "0"),
+                         "a new profile gives the second stick no button")
+
+        # Up: > twice is the D-pad's down. Right: < once is Select, the last of the list. Then
+        # the dead zone up one step, the press point up one step, and Done.
+        keys = self.next_ui_run(
+            "controller",
+            to_button + ("KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "KEY_RETURN", "KEY_DOWN",
+                         "KEY_DOWN", "KEY_DOWN", "KEY_LEFT", "KEY_RETURN", "KEY_DOWN", "KEY_RIGHT",
+                         "KEY_RETURN", "KEY_RIGHT", "KEY_RIGHT", "KEY_RETURN", "KEY_DOWN",
+                         "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100"))
+        self.assertEqual(self.second_trail(keys),
+                         [("controller", "0", "0"), ("controller", "1", "0"),
+                          ("controller", "0", "0")])
+        trail = self.focus_trail(keys)
+        self.assertEqual(trail[trail.index(second["up_next"]) - 1], second["open"],
+                         "the page opens on the first direction")
+        self.assertEqual(trail[-1], second["open"], "Done returns to the button that opened it")
+        self.assertEqual(self.saved_profile(keys)["second_stick"],
+                         {"up": "down", "down": "none", "left": "none", "right": "select",
+                          "deadzone": 11469, "threshold": 18022},
+                         "every change is in the input profile, with no Save step")
+
+        # Esc closes the page and keeps Controls; so does B, which then has to be held to leave.
+        escaped = self.next_ui_run("controller", to_button + (
+            "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"))
+        self.assertEqual(self.second_trail(escaped)[-2:],
+                         [("controller", "1", "0"), ("controller", "0", "0")])
+        self.assertEqual(self.focus_trail(escaped)[-1], second["open"])
+        self.assertEqual(self.saved_profile(escaped)["second_stick"]["up"], "up")  # type: ignore[index]
+        pad_to_button = tuple(step.replace("KEY_", "PAD_DPAD_") for step in to_button)
+        pad = self.next_ui_run("controller", pad_to_button + (
+            "PAD_SOUTH", "WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=100", "PAD_EAST", "WAIT_MS=100",
+            "PAD_EAST_HOLD", "WAIT_MS=1400", "PAD_EAST_UP", "WAIT_MS=100"))
+        self.assertEqual(self.second_trail(pad),
+                         [("controller", "0", "0"), ("controller", "1", "0"),
+                          ("controller", "0", "0"), ("settings", "0", "0")])
+
+        # The mouse: its settings' last button makes it press buttons. None is chosen yet, so the
+        # page opens to choose them, over the settings it returns to.
+        aim_open = ("WAIT_MS=100", "KEY_UP", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN",
+                    "KEY_RIGHT", "KEY_RIGHT", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN",
+                    "KEY_RIGHT", "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100")
+        mouse = self.next_ui_run(
+            "controller",
+            aim_open + ("KEY_RETURN",) + ("KEY_DOWN",) * 5 +
+            ("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+             "KEY_ESCAPE", "WAIT_MS=100"),
+            settings={"text_size": 150}, width=960, height=540)
+        self.assertEqual(self.second_trail(mouse)[-3:],
+                         [("controller", "0", "1"), ("controller", "1", "1"),
+                          ("controller", "0", "1")],
+                         "the buttons open over the mouse aiming settings and close back to them")
+        self.assertIn(second["aim_target"], self.focus_trail(mouse))
+        self.assertEqual(self.focus_trail(mouse)[-1], second["aim_buttons"])
+        saved = self.saved_profile(mouse)
+        self.assertEqual((saved["aim"]["mouse"], saved["aim"]["second_stick"],  # type: ignore[index]
+                          saved["second_stick"]["up"]), (True, True, "up"))  # type: ignore[index]
+
     def test_next_ui_settings_opens_controls_and_esc_returns(self) -> None:
         """Settings > Controls opens the next UI's controller page; Esc comes back.
 
@@ -10907,6 +11427,60 @@ class NativePlayerUiTests(unittest.TestCase):
         handed = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_MS=2400",),
                                  motion=True)
         self.assertEqual(self.screens(handed)[-1][1], self.LOVE_ALL_ROUTE)
+
+    @staticmethod
+    def credits_offsets(run: dict[str, object]) -> list[tuple[int, int]]:
+        """Where Love All's list was and how far it goes, each time it moved."""
+        return [(int(offset), int(most)) for offset, most in re.findall(
+            r"^\[PLAYER_UI_TEST\] love_all_scroll offset=(\d+) max=(\d+) rolling=[01]\r?$",
+            str(run["stdout"]), re.M)]
+
+    def test_next_ui_credits_open_at_the_top_and_a_held_key_scrolls_them(self) -> None:
+        """#5916: with Reduce motion on, Love All opens at its top and stands still, from the code
+        and from About. Down held scrolls it step by step. Failing before: it opened at its end,
+        where Back is, and a held Down jumped there."""
+        still = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_MS=400",))
+        self.assertEqual([offset for offset, _ in self.credits_offsets(still)], [0])
+        about = self.next_ui_run(
+            "library", ("WAIT_MS=100", "MOUSE_ON=" + str(0x0F02), "MOUSE_DOWN", "MOUSE_UP",
+                        "WAIT_MS=200", "MOUSE_ON=" + str(0x3002), "MOUSE_DOWN", "MOUSE_UP",
+                        "WAIT_MS=300"), settings={"theme_unlocks": ["wave"]})
+        self.assertEqual(self.screens(about)[-1][1], self.LOVE_ALL_ROUTE)
+        self.assertEqual([offset for offset, _ in self.credits_offsets(about)], [0])
+        held = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=200", "KEY_DOWN_HOLD", "WAIT_MS=800", "KEY_DOWN_UP", "WAIT_MS=200"))
+        offsets = self.credits_offsets(held)
+        self.assertGreater(len(offsets), 3, offsets)
+        self.assertEqual({offset % 72 for offset, _ in offsets}, {0}, "whole steps")
+        self.assertLess(offsets[-1][0], offsets[-1][1], "it did not jump to the end")
+
+    def test_next_ui_settings_over_the_credits_take_the_keys(self) -> None:
+        """#5916: Settings opened over Love All moves its own focus with Down, and the credits are
+        where they were once it closes. Failing before: the hidden list took Up and Down."""
+        run = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=200", "KEY_DOWN", "KEY_DOWN", "WAIT_MS=60", "KEY_S", "WAIT_MS=200",
+            "KEY_DOWN", "WAIT_MS=60", "KEY_DOWN", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=300"))
+        self.assertEqual([view for view, _ in self.screens(run)][-3:],
+                         ["library", "settings", "library"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertGreaterEqual(len({frame["next_focus"] for frame in frames
+                                     if frame["view"] == "settings"}), 3, "Down moved twice")
+        self.assertEqual([offset for offset, _ in self.credits_offsets(run)], [0, 72, 144])
+
+    def test_next_ui_credits_can_be_dragged_while_they_roll(self) -> None:
+        """#5916: a drag moves Love All's list while it rolls, and ends the roll. Failing before:
+        the roll put the list back in each frame."""
+        run = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=4500", "MOUSE_MOVE=640,500", "MOUSE_DOWN", "WAIT_MS=60",
+            "MOUSE_MOVE=640,400", "WAIT_MS=60", "MOUSE_MOVE=640,300", "WAIT_MS=300", "MOUSE_UP",
+            "WAIT_MS=600"), motion=True)
+        offsets = [offset for offset, _ in self.credits_offsets(run)]
+        jumps = [b - a for a, b in zip(offsets, offsets[1:], strict=False)]
+        self.assertIn("rolling=1", str(run["stdout"]), "the list rolled first")
+        self.assertGreater(max(jumps), 80, offsets)
+        self.assertGreaterEqual(min(jumps), -2, "it never went back to where the roll was")
+        self.assertIn("rolling=0", str(run["stdout"]).split("love_all_scroll")[-1])
 
     # The pictures of the launcher's secret a review looks at: (name, events after the code,
     # settings, motion). The toast is taken mid-ripple; Love All with Reduce motion on, which
@@ -13446,6 +14020,41 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertTrue(all(f["package_building"] == "1" for f in frames[:cancelled]))
                 self.assertEqual(frames[-1]["view"], "library")
 
+    def test_a_held_esc_goes_back_once(self) -> None:
+        """#5916: a held Esc, Backspace or system Back asks to cancel a build or a download
+        once, and leaves one page of Settings, not each page behind it. Failing before: every
+        repeat of the key opened or closed the question, and went back once more."""
+        for key in ("ESCAPE", "BACKSPACE", "AC_BACK"):
+            held = (f"KEY_{key}_HOLD", *(("WAIT_MS=40", f"KEY_{key}_REPEAT") * 3),
+                    "WAIT_MS=60", f"KEY_{key}_UP", "WAIT_MS=60")
+            for view, env in (("building", {}), ("ready", {"NK_UI_TEST_TOOLS": "progress"})):
+                with self.subTest(view=view, key=key):
+                    run = self.next_ui_run(view, held, env_extra=env)
+                    trail = self.focus_trail(run)
+                    self.assertEqual(trail[1:], [self.JOB_KEEP], "asked once, and still asked")
+                    again = self.next_ui_run(view, held * 2, env_extra=env)
+                    self.assertEqual(self.focus_trail(again), [trail[0], self.JOB_KEEP, trail[0]],
+                                     "the next press answers it")
+            with self.subTest(view="accessibility-settings", key=key):
+                run = self.next_ui_run("accessibility-settings", ("WAIT_MS=100", *held))
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["accessibility_settings", "settings"])
+
+    def test_a_held_arrow_stays_on_the_page_it_was_pressed_on(self) -> None:
+        """#5916: Right held while an error card opens moves nothing on the card, and moves on it
+        once pressed there. Failing before: the held key went on through the card's buttons."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=300", "KEY_RIGHT_HOLD", "BUILD_RUNNING_CARD=pc", "WAIT_MS=900",
+                        "KEY_RIGHT_UP", "WAIT_MS=60", "KEY_RIGHT", "WAIT_MS=60"),
+            library_titles=4)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        card = [frame for frame in frames if frame["view"] == "error"]
+        moves = [frame for i, frame in enumerate(card)
+                 if i > 1 and frame["next_focus"] != card[i - 1]["next_focus"]]
+        self.assertEqual(len(moves), 1, "only the press made on the card moves on it")
+        self.assertGreater(int(moves[0]["ticks_ms"]) - int(card[0]["ticks_ms"]), 800)
+
     def test_cancel_job_ends_during_question(self) -> None:
         for view in ("building", "ready"):
             for result in ("FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN"):
@@ -14505,7 +15114,8 @@ class NativePlayerUiTests(unittest.TestCase):
                             self.assertEqual(last["games"], frames[0]["games"])
                             self.assertEqual(kept, saves)
                         else:
-                            self.assertEqual(trail[asked:],
+                            # On a slow drive the card of the running removal shows too, with no control on it.
+                            self.assertEqual([focus for focus in trail[asked:] if focus != "0"],
                                              [self.NO_BACKUP_BACK, self.NO_BACKUP_DELETE], trail)
                             self.assertEqual(last["next_route"], "1", trail)
                             self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1)
@@ -14589,6 +15199,212 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(last["next_route"], "1")
         self.assertEqual(last["next_focus"], self.LIBRARY_ADD)
         self.assertEqual(last["selected_disc"], "TEST00005")
+
+    # #5914: after an action the focus goes to the row the player came from, or the nearest
+    # thing of the same kind, and one more press changes no setting. Each step is written for
+    # the keyboard, and on_pad() turns it into the controller's.
+    PAD_FOR_KEY = {"KEY_RETURN": "PAD_SOUTH", "KEY_UP": "PAD_DPAD_UP", "KEY_DOWN": "PAD_DPAD_DOWN",
+                   "KEY_LEFT": "PAD_DPAD_LEFT", "KEY_RIGHT": "PAD_DPAD_RIGHT"}
+    ONE_MORE_PRESS = ("KEY_RETURN", "WAIT_MS=200")
+    BOTH_INPUTS = ("keyboard", "controller")
+    UPDATE_NOTICE = str(0x4528)
+    PAGE_NEXT = str(0x1004)
+
+    def on_pad(self, steps: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(self.PAD_FOR_KEY.get(step, step) for step in steps)
+
+    def after_action(self, device: str, view: str, steps: tuple[str, ...],
+                     **kwargs: object) -> tuple[dict[str, object], dict[str, object]]:
+        """The run that ends after `steps`, and the run that then presses once more, both by
+        the keyboard or by the controller."""
+        press = steps + self.ONE_MORE_PRESS
+        if device == "controller":
+            steps, press = self.on_pad(steps), self.on_pad(press)
+        return self.next_ui_run(view, steps, **kwargs), self.next_ui_run(view, press, **kwargs)
+
+    def last_frame(self, run: dict[str, object]) -> dict[str, str]:
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return frames[-1]
+
+    def test_focus_returns_to_the_local_play_row_after_its_card(self) -> None:
+        """#5914: NOT NOW and TURN ON on Local play's card go back to the Local play row.
+        Failing before: they went to Developer mode, and one more press switched it."""
+        local = self.SETTINGS_FOCUS["local_play_toggle"]
+        to_card = (("WAIT_MS=100",) + ("KEY_DOWN",) * (3 + len(self.DISCORD_ROW_FOCUS)) +
+                   ("WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=online_play_card,5000",
+                    "WAIT_LAID_OUT=5000", "WAIT_MS=100"))
+        saved = {"local_play_address": "192.168.50.2"}
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "online-settings", to_card + ("KEY_RETURN", "WAIT_MS=200"),
+                    settings=saved)
+                self.assertIn(self.ONLINE_PLAY_NOT_NOW, self.focus_trail(run))
+                last = self.last_frame(run)
+                self.assertEqual((last["view"], last["next_focus"]), ("online_settings", local))
+                self.assertEqual(self.last_frame(again)["view"], "online_play_card",
+                                 "one more press asks again")
+                self.assertEqual(again["settings"], run["settings"], "and changes no setting")
+        turn_on = to_card + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200")
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "online-settings", turn_on, settings=saved)
+                self.assertIn(self.ONLINE_PLAY_TURN_ON, self.focus_trail(run))
+                last = self.last_frame(run)
+                self.assertEqual((last["view"], last["next_focus"]), ("online_settings", local))
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                self.assertIs(settings.get("local_play"), True)
+                # The row is the switch the player just used, so a press there is its own Off.
+                self.assertEqual(self.last_frame(again)["developer_mode"], "0")
+
+    def test_focus_returns_to_the_achievements_rows_after_their_pages(self) -> None:
+        """#5914: RetroAchievements' card goes back to its switch, and its sign-in to the
+        account's row. Failing before: both went to Developer mode."""
+        steps = self.achievements_switch_steps() + ("KEY_RETURN", "WAIT_MS=200")
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "settings", steps, env_extra={"NK_UI_TEST_ACHIEVEMENTS": "off"})
+                self.assertIn(self.ACHIEVEMENTS_NOT_NOW, self.focus_trail(run))
+                last = self.last_frame(run)
+                self.assertEqual((last["view"], last["next_focus"]),
+                                 ("online_settings", self.SETTINGS_ACHIEVEMENTS))
+                self.assertEqual(self.last_frame(again)["view"], "achievements_card")
+                self.assertEqual(again["settings"], run["settings"], "one more press changes nothing")
+        signed_in = self.last_frame(self.achievements_sign_in_from_files(self.ACH_LOGIN_OK))
+        self.assertEqual((signed_in["view"], signed_in["next_focus"]),
+                         ("online_settings", str(0x455D)))
+
+    def test_focus_goes_to_choose_after_remove_texture_pack(self) -> None:
+        """#5914: Remove texture pack leaves the focus on Choose, the row over it. Failing
+        before: it went to Graphics preset, and one more press changed it for every game."""
+        focus = self.SETTINGS_FOCUS
+        steps = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+                 "KEY_RETURN", "WAIT_MS=250",
+                 *(("KEY_DOWN", "WAIT_MS=50") * (3 + len(self.enhanced_tab_rows(0, True)))),
+                 "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200")
+        with tempfile.TemporaryDirectory(prefix=".player-ui-pack-", dir=ROOT) as tmp:
+            pack = Path(tmp) / "pack"
+            pack.mkdir()
+            (pack / "textures.ini").write_text(
+                "[options]\nversion = 1\nhash = quick\n[hashes]\n"
+                "0880000004040000deadbeef = a.png\n", encoding="utf-8")
+            saved = {**self.LIBRARY_ENHANCED, "title_play": {"TEST00005": {"mode": "enhanced"}},
+                     "texture_packs": {"TEST00005": str(pack)}}
+            for device in self.BOTH_INPUTS:
+                with self.subTest(input=device):
+                    run, again = self.after_action(
+                        device, "library", steps, settings=saved, wait_background=True)
+                    trail = self.focus_trail(run)
+                    self.assertEqual(trail[-2:], [focus["texpack_remove"], focus["texpack_choose"]],
+                                     trail)
+                    settings = run["settings"]
+                    assert isinstance(settings, dict)
+                    self.assertFalse(settings.get("texture_packs"), "the pack was removed")
+                    self.assertEqual(again["settings"], settings, "one more press changes no setting")
+
+    def test_focus_stays_on_refresh_while_the_news_loads(self) -> None:
+        """#5914: Refresh keeps the focus while it is off and after it failed, so a press then
+        tries again. Failing before: the focus went to another button of About, and the press
+        opened that one's page."""
+        refresh = str(0x3004)
+        feed = {"format": "nakagawa-news", "schema_version": 1,
+                "items": [{"date": "2026-12-18", "title": "One headline", "text": "Shown.",
+                           "link": self.NEWS_LINK}]}
+        with tempfile.TemporaryDirectory(prefix=".news-", dir=ROOT) as tmp:
+            fixture = Path(tmp) / "news.json"
+            fixture.write_text(json.dumps(feed), encoding="utf-8")
+            failed = ("WAIT_MS=100", "KEY_RETURN", "WAIT_NEWS=failed,5000",
+                      "WAIT_LAID_OUT=5000", "WAIT_MS=150")
+            # The click puts the focus on Refresh and asks once; the press asks again. A press
+            # while it loads asks nothing.
+            steps = (self.news_click(0x0F02) + ("WAIT_NEWS=ready,5000",) +
+                     self.news_click(refresh) + failed + ("KEY_RETURN",) + failed)
+            for device in self.BOTH_INPUTS:
+                with self.subTest(input=device):
+                    run, again = self.after_action(
+                        device, "library", steps,
+                        settings={"online_news": True, "news_area_version": 1},
+                        env_extra={"NK_UI_TEST_NEWS_FILE": str(fixture),
+                                   "NK_UI_TEST_NEWS_ANSWERS": "1",
+                                   "NK_UI_TEST_NEWS_DELAY_MS": "500"})
+                    trail = self.focus_trail(run)
+                    self.assertEqual(trail[trail.index(refresh):], [refresh], "it never leaves Refresh")
+                    self.assertEqual(len(self.news_requests(run)), 3, "the press asked again")
+                    self.assertEqual(len(self.news_requests(again)), 4, "and so does one more")
+                    self.assertEqual(self.screens(again)[-1], ("library", "3"), "on the same page")
+
+    def test_focus_on_the_last_library_page_passes_the_update_notice(self) -> None:
+        """#5914: with a newer version out, NEXT onto the last page goes to its first card.
+        Failing before: it went to the update notice, and one more press opened Updates."""
+        steps = (f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=600",
+                 "WAIT_LAID_OUT=5000", f"MOUSE_ON={self.PAGE_NEXT}", "WAIT_MS=60", "MOUSE_DOWN",
+                 "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200")
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                words = steps + self.ONE_MORE_PRESS
+                run, reports, _ = self.update_run(
+                    "library", words if device == "keyboard" else self.on_pad(words),
+                    {"signed": False}, library_titles=17,
+                    env_extra={"NK_UI_TEST_CHECK_AT_START": "1"})
+                self.assertEqual([step["notice"] for step in reports], ["1"])
+                trail = self.focus_trail(run)
+                after_next = trail[trail.index(self.PAGE_NEXT) + 1:]
+                self.assertTrue(after_next, "NEXT turned off on the last page")
+                self.assertGreaterEqual(int(after_next[0]), int(self.library_item(0)), trail)
+                self.assertNotIn("updates", [view for view, _ in self.screens(run)])
+                self.assertEqual(self.last_frame(run)["next_route"], "2",
+                                 "one more press opens that game")
+
+    def removal_steps(self, *to_game: str) -> tuple[str, ...]:
+        """Opens the game `to_game` leads to and removes it from the library."""
+        # Remove from library ends the last row of an added game's page, after the reports.
+        return ("WAIT_MS=1000", *to_game, "KEY_RETURN", "WAIT_MS=300",
+                *(("KEY_DOWN", "WAIT_MS=80") * 6), *(("KEY_RIGHT", "WAIT_MS=80") * 2),
+                "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
+
+    def test_focus_takes_the_removed_games_place_on_the_screen(self) -> None:
+        """#5914: with a sort, the card after the removed one on the screen has the focus.
+        Failing before: the game with the removed one's number in the library had it."""
+        # Newest first: 5 4 3 2 1 0. Right goes to 4, and 3 takes its place.
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "library", self.removal_steps("KEY_RIGHT", "WAIT_MS=100"),
+                    library_titles=6, settings={"library_sort": "added"})
+                last = self.last_frame(run)
+                self.assertEqual((last["games"], last["next_route"]), ("5", "1"), "one game left")
+                self.assertEqual((last["next_focus"], last["selected_disc"]),
+                                 (self.library_item(3), "SCAL00003"))
+                self.assertEqual(self.last_frame(again)["next_route"], "2", "one more press opens it")
+                self.assertEqual(again["settings"], run["settings"])
+
+    def test_focus_after_removing_a_game_found_with_the_search(self) -> None:
+        """#5914: the next match has the focus, after the last match the one before it, and with
+        none left DONE under the search field. Failing before: a key of the on-screen keyboard
+        had it, and one more press typed its letter."""
+        # "title 1" keeps 1, 10 and 11, in that order; "title 11" keeps 11.
+        cases = (("title 1", (), self.library_item(9), "SCAL00010"),
+                 ("title 1", ("KEY_RIGHT", "WAIT_MS=80") * 2, self.library_item(10), "SCAL00010"),
+                 ("title 11", (), self.FIND_DONE, None))
+        for text, moves, expected, disc in cases:
+            with self.subTest(find=text, moves=len(moves)):
+                steps = self.removal_steps("KEY_SLASH", "WAIT_MS=100", f"TEXT={text}",
+                                           "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", *moves)
+                for device in self.BOTH_INPUTS:
+                    with self.subTest(input=device):
+                        run, again = self.after_action(
+                            device, "library", steps, library_titles=12)
+                        last = self.last_frame(run)
+                        self.assertEqual((last["games"], last["next_route"]), ("11", "1"))
+                        self.assertEqual(last["next_focus"], expected)
+                        if disc is not None:
+                            self.assertEqual(last["selected_disc"], disc)
+                        self.assertEqual(self.find_states(again)[-1], text, "no letter is typed")
+                        self.assertEqual(again["settings"], run["settings"])
 
     # Build for Android (#3956, player_ui_nk.h), as the frame records print them.
     TITLE_ANDROID = str(0x2024)
@@ -16777,6 +17593,21 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["next_route"], self.LIBRARY_VIEW[1])
         self.assertEqual(frames[-1]["next_focus"], before)
 
+    def test_a_card_over_the_leave_question_is_its_cancel(self) -> None:
+        """#5916: an error card that opens over the quit question answers it with Cancel: once
+        the card is closed, the library is back on the game it was on. Failing before: the
+        question was there again."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=100",
+                        "BUILD_RUNNING_CARD=pc", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+            library_titles=4)
+        self.assertEqual(self.screens(run)[:2], [("library", "1"), self.LEAVE_VIEW])
+        self.assertEqual(self.screens(run)[-2:], [("error", "1"), ("library", "1")])
+        trail = self.focus_trail(run)
+        asked_from = trail[trail.index(self.LEAVE_CANCEL) - 1]
+        self.assertGreater(int(asked_from), 0x10000, "the second game's card")
+        self.assertEqual(trail[-1], asked_from)
+
     def test_android_offers_no_leave_full_screen(self) -> None:
         """#5343: Android's full-screen setting hides the system bars, so it has Cancel and Quit
         only: one Right from Cancel is Quit."""
@@ -17328,6 +18159,23 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["game_running"], "1")
+
+    def test_quit_confirmation_keeps_the_windows_size(self) -> None:
+        """#5916: the quit box brings the launcher to the front as it is: only a minimized window
+        is restored, never a maximized or full-screen one, which would be small afterwards, also
+        after Cancel. With SR_WINDOW_HIDDEN no box opens, so the question is asked and no window
+        is brought to the front. A run that has it set keeps it: only the hidden half runs then."""
+        env_hides = os.environ.get("SR_WINDOW_HIDDEN", "") not in ("", "0")
+        for state, restored in (("minimized", "1"), ("maximized", "0"), ("full-screen", "0")):
+            for hidden in ((True,) if env_hides else (False, True)):
+                with self.subTest(window=state, hidden=hidden):
+                    run = self.run_player("library", ("CLOSE",), env_extra={
+                        "NK_UI_TEST_GAME_RUNNING": "TEST00005", "NK_UI_TEST_MESSAGEBOX_FAIL": "1",
+                        "NK_UI_TEST_WINDOW_STATE": state,
+                        **({"SR_WINDOW_HIDDEN": "1"} if hidden else {})})
+                    self.assertEqual(len(self.quit_dialogs(str(run["stdout"]))), 1, run["stdout"])
+                    self.assertEqual(re.findall(r"window_front restored=(\d)", str(run["stdout"])),
+                                     [] if hidden else [restored])
 
     def test_hidden_window_answers_the_quit_box_with_cancel(self) -> None:
         """SR_WINDOW_HIDDEN (every test and agent run): the quit confirmation opens no box,

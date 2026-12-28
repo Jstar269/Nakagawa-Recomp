@@ -200,18 +200,36 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   (`NK_UI_BUTTON_NOT_DEFAULT`) and danger buttons never are; a screen whose only control is a danger button (CANCEL
   BUILD while a build runs) starts with nothing focused, and a move reaches it. PLAY or BUILD GAME gets focus back
   when it comes back on after STARTING… or a package check, unless the user moved meanwhile.
+- When the focused control goes or turns off and its page stays, one more press must not change something the player
+  did not choose (#5914). Focus goes to the nearest control in the same scroll container, then in the one around it,
+  that changes nothing: no switch, no control that owns Left and Right, none a screen names with
+  `nk_ui_focus_changes` (a button that steps a value), no danger button and none that is `NK_UI_BUTTON_NOT_DEFAULT`.
+  With none there, it is the page's default control, else its first one, that changes nothing
+  (`test_stand_in_changes_nothing` in `tests/native/test_nk_ui_focus.c`).
+- A button whose own action takes a while (REFRESH in the news) is `NK_UI_BUTTON_BUSY` meanwhile, not
+  `NK_UI_BUTTON_DISABLED`: it looks turned off and a press does nothing, but it keeps the focus.
+- Back from a page or a card, focus is on the row that opened it (`player_ui_flow_focus`).
 
 ### Scrolling
 
 A list longer than its room is a scroll container (`NkUiLayout.scroll`), scrolled by Clay
 (`Clay_UpdateScrollContainers`, every frame, with the time since the last one): a wheel notch over it moves it 48 px,
 three of its 16 px lines; a drag with the mouse held, or a finger, moves it with the pointer and a fling keeps going a
-moment; a drag that scrolls more than 8 px is no click on the control it started on. A control inside it that takes
-focus, by key, pad or pointer, is scrolled fully into view, by the least it takes. Where scroll containers nest (a
-list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around the control scrolls,
-the innermost first, each to show what the one inside it shows of the control. A control can name an element around
-it, such as its card (`nk_ui_focus_shows`): focus moved to it then shows the whole element where it fits, else the
-control and as much of the element above it as fits. What lies above a page's first
+moment. A press and a release on the same control are a click, however far the pointer went between, unless it scrolled
+something by more than 8 px: that was a drag, and no click. The drag counts from where the pointer went down, and one
+over before a frame could show it counts by what it would have scrolled. Where nothing can scroll, or the page is
+already at the end the pointer pulls towards, nothing moved, so the click counts: ignored, it would look like a dead
+button. A press on a list a fling still moves stops the list and does nothing else, focus included; a press elsewhere
+acts as ever. A drag goes on from where the page puts itself (focus brought into view, a new line followed), and only
+the pointer's own part, past the same 8 px, is the player's scrolling (`nk_ui_scrolled_by_player`). A control inside it
+that takes focus, by key, pad or pointer, is scrolled fully into view, by the least it takes; a pointer's only when it
+is let go (and not after a drag), since a control that scrolled away under a held press would lose its click. Focus
+a page gives under a held press (`nk_ui_focus`, as a pressed value that hands it to its row) waits the same way. A page
+that scrolls a list by itself, to show or to settle a row, waits for the release too (`nk_ui_pointer_held`). Where
+scroll containers nest (a list inside a page that scrolls, up to `NK_UI_FOCUS_SCROLL_DEPTH` deep) every container around
+the control scrolls, the innermost first, each to show what the one inside it shows of the control. A control can name
+an element around it, such as its card (`nk_ui_focus_shows`): focus moved to it then shows the whole element where it
+fits, else the control and as much of the element above it as fits. What lies above a page's first
 control takes no focus, so a move or Tab to that control shows the page's top with it when both fit, and Up from there,
 whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A click never moves a page whose
 control is whole in view, though the ring around it is cut (`nk_ui_focus_press`), and a layout that moves the control
@@ -223,9 +241,8 @@ focus change bring the focused control into view again where they put it (`NK_UI
 page can still change shape under the focused control on its own (a card appears above it, or a library refresh
 moves the title page's Play mode beside PLAY): a focused control the screen showed whole that a layout moves out of
 view is scrolled back into view, focus unchanged, while one the user scrolled away from stays where they scrolled.
-When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
-page's default control, else its first one that is not destructive, and that control is scrolled into view as a
-move would scroll it.
+When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to a
+stand-in (see Focus), and that control is scrolled into view as a move would scroll it.
 
 A page opens at its top, its first line in view, whichever control its first focus is on (#4817): when the page
 changes, the player calls `nk_ui_open_page`, which puts every container at its top and leaves the first focus where
@@ -240,6 +257,9 @@ The pad's right stick scrolls without moving focus, up to 1200 px a second in pr
 (`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
 the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
 into view, one with nowhere to go too.
+A list that is only read (a game's achievements) is one focus stop (`NK_UI_BUTTON_READS`): Up and Down scroll it
+through before they leave it at its ends, Up from below enters it at its end, and a click never focuses it. Page Up and
+Page Down (the pad's triggers) scroll a game's page (#5916).
 The launcher draws at 60 Hz while a list, or anything else, still moves (`player_ui_nk_wait_ms`) and waits for input
 again once it settles. A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers
@@ -386,7 +406,8 @@ nothing moved then, so a transition starting now is given one display frame of i
 its course at the beginning. nk_ui gives Clay the layout's size at the start of every frame, as Clay's lifecycle asks:
 Clay holds moves back on a frame whose size changed, and given the size only on a resize it took every frame for one.
 The in-game overlay follows the player's Reduce motion choice too: the launcher exports it as `SR_REDUCE_MOTION`
-(`on`, `off`, or `system` for Automatic, which the overlay resolves against Windows' setting as it draws), and the
+(`on`, `off`, or `system` for Automatic, which the overlay resolves against Windows' setting as it draws; on Android
+the launcher resolves Automatic itself as the game starts, because the game cannot ask the system), and the
 overlay keeps drawing while a transition eases. The goldens are stills at a clock that never moves, so their contexts
 cut motion too; the motion itself is tested at a moving clock in `tests/native/test_nk_ui_core.c`.
 
@@ -424,7 +445,8 @@ decode falls back to the project-drawn geometric form, which tests and SDL-free 
 - **Controller** (a pad connected or was the last used): its D-pad for MOVE and its own face buttons, picked from the
   label SDL reports on the south button, never from the pad's name: A south gives the Xbox-style set, B south (A
   east) the Switch-style set, a cross the PlayStation-style set, and anything else the neutral position dots.
-  Confirm and back follow position (south confirms), so a pad with A east shows B for confirm. The chip names the
+  Confirm and back follow position (south confirms), so a pad with A east shows B for confirm. With the confirm
+  button on east (`NkUiPrefs.confirm_east`) the two change places, and so do their glyphs (`nk_ui_prompt_face`). The chip names the
   pad the way a player would: XBOX-STYLE CONTROLLER, NINTENDO-STYLE CONTROLLER, PLAYSTATION-STYLE CONTROLLER, or
   CONTROLLER for the neutral set.
 - **Touch** (a tap or a pen press was the last input: SDL's mouse events from `SDL_TOUCH_MOUSEID` or
@@ -497,7 +519,9 @@ Start or F1, the menu prompt, opens it too); `LIBRARY` in `DISPLAY` with the cou
 grid of the user's games, ending with the add card ("Add a disc image you own", "Choose a disc image"); prompt bar with MOVE, OPEN and
 SETTINGS and no corner text. Past 1600 px of content the side margins grow, so a wide window centres the heading,
 the grid and TEST THIS PC in one column, as Settings centres its cards. The first card, never the pager, has the first
-focus. Page Down and Page Up, the pad's
+focus, and it gets the focus again when PREVIOUS or NEXT turns off on the first or last page. After Remove from
+library the focus is on the card that took the removed one's place in the grid as shown; in the find box, on the match
+before it when it was the last one, and on DONE when none is left (#5914). Page Down and Page Up, the pad's
 right and left triggers and the mouse wheel turn the page too; a focused card hands focus to the card in the same place
 on the new page (the last one when that page is shorter). Home and End go to the first game and to the last one, on
 its page (`NK_UI_EV_EDGE`). A small SORT button in the heading row names the sort and steps to the next: Recently
@@ -1247,7 +1271,7 @@ its place, so one input never drives two controls and every mapping can be saved
 ("PSP Cross now uses B (Circle), not A (Cross)."), calling the PSP's control PSP because a PlayStation pad has a
 Cross of its own; a control left with nothing (the chosen one had no input to give) is named in `error` so
 it can be bound next. Nothing a player does here can take the launcher's own keys and
-buttons, which are fixed: the arrows, Enter and Esc, and the pad's D-pad, south and east buttons.
+buttons, which no mapping changes: the arrows, Enter and Esc, and the pad's D-pad, south and east buttons.
 
 With KEYBOARD (#1299) the rows show each control's keys by their names on a US keyboard (`KEYS · GLOBAL MAPPING`),
 the waiting control shows `Press a key…`, and the next key pressed is its key; Esc or a controller press stops the
@@ -1256,6 +1280,32 @@ keys, which the runtime keeps) is refused and the status line says why in `error
 the stick's four keys (UP, DOWN, LEFT, RIGHT; I, K, J and L by default) as rows like the buttons', where a held key
 pushes that axis to its edge in game, then the keys Nakagawa keeps. Under the card, beside BACK, MOUSE AIM: OFF or
 MOUSE AIM: ON says whether the mouse moves that stick too; the card has no room for it at the largest text size.
+
+With CONTROLLER shown, the same row has MENU SELECT: BOTTOM or MENU SELECT: RIGHT (#2576). It
+chooses which of the pad's two buttons selects in the launcher and in the in-game menu; the other one goes back, here
+when held too. It is a setting of the launcher (`confirm_button` in `settings.json`, `south` or `east`, handed to a game
+as `SR_CONFIRM_BUTTON`) and no part of a mapping, so RESET TO DEFAULTS and a game's own mapping leave it, and the status
+line says that games keep their own buttons: the PSP's dialogs and on-screen keyboard follow the PSP's own setting. The
+prompts name the new buttons at once, the press that made the change counts once, and a remote and the keyboard never
+change.
+
+A controller SDL has no layout for is a joystick to SDL and does nothing (#2576). While one with at least four buttons
+is connected, the status line says "A connected controller isn't recognized. Set it up to use it." and SET UP THIS
+CONTROLLER stands before it. With none, and the controller in use set up here earlier, the button is SET UP AGAIN. It
+opens a 720 px dialog card, as a calibration step does: `SET UP A CONTROLLER, 3 OF 21` in the eyebrow, what to press in
+`TITLE`, a lead, a bar of the steps done, one line kept for the note ("Now let go." in `ready`; "That one is already
+used. Try a different one." or "That wasn't a stick. Push the stick itself." in `error`), a `CAPTION` that says what can
+skip and cancel, then CANCEL, the first focus, and SKIP. The bottom and the right button have no SKIP: without them the
+menus could be neither used nor left. The controller being set up moves nothing on the page; the keyboard, the mouse,
+touch and another controller do. Once those two are answered, the bottom one held for a second skips and the right one
+held cancels, whichever of them MENU SELECT names: the note says so ("Keep holding to skip.") and the caption is
+"Hold the bottom button to skip, or the right one to cancel." Before that the caption names the other inputs and the
+minute's wait, and says "This controller doesn't work here yet." only for one SDL has no layout for. The launcher lets
+go of what it holds as the setup begins and ends, so the first press after it counts. Esc, another page, unplugging it and a minute without a press end it and write
+nothing. An input counts once it is let go and the axes are still, so a trigger that also presses a button is its axis,
+and a button that also moves an axis is the button (`InputPadSetup` in `src/player/input_settings.h`). The layout goes to
+SDL at once and into `<config>/gamecontrollerdb.txt` as one line, in place of an older line of the same controller; the
+launcher and a game read that file at start, and only when there is one.
 
 MOUSE AIM (#1791) opens the mouse aiming settings, which replace the cards with a 720 px dialog card as a calibration
 step does: the mapping they belong to in the eyebrow (`MOUSE AIMING · GLOBAL MAPPING`), a lead that says the mouse
@@ -1272,8 +1322,8 @@ A controller's buttons can be tried on this page without leaving it: LB, RB, Sta
 input. B held for a second goes back to Settings, and the prompt bar says `Hold to go back` beside the pad's own B
 glyph. The hold ends when the window loses the focus. Esc and the mouse act at once. While a control waits for its
 button, B is that button and the prompt bar says `Change`; where a key is waited for, any press on the controller ends
-the wait and the bar says `Cancel`. In the calibration B cancels, and in the mouse aiming settings it goes back to the
-keys.
+the wait and the bar says `Cancel`. The control that waits keeps the focus: a direction held or a stick let go
+meanwhile moves nothing. In the calibration B cancels, and in the mouse aiming settings it goes back to the keys.
 
 A host input is named by the label the pad shown prints on it, the pause menu's word for that button (#4987):
 `Cross`, `L1` and `L2` on a PlayStation-type pad, `A`, `LB` and `LT` on an Xbox-type one, `B`, `L` and `ZL` on a
@@ -1288,8 +1338,10 @@ one input fit their button whole: at most 20 characters (`INPUT_SETTINGS_BINDING
 
 Under the cards RESET TO DEFAULTS (the device shown only) and, with a game selected, USE THIS GAME'S OWN MAPPING or
 USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There is no save step: every change is
-written to the input profile as it is made, and a write that fails says so in the status line. The page opens on the
-first binding, with the selected game's own mapping if it has one and the global one otherwise (#5587).
+written to the input profile as it is made, and a write that fails says so in the status line. Every way out (BACK,
+Esc, B held, a tab, a dropped file, closing the window) tries a failed write again first; if that fails too, the page
+stays once and says `Not saved. Back again leaves without saving.` The page opens on the first binding,
+with the selected game's own mapping if it has one and the global one otherwise (#5587).
 
 Every row shows its whole name, and its whole binding when that has at most 20 characters, in every launcher window at
 every text size (`test_controller_rows_read_whole`, #5354). Each default binding and each single input is within that;
@@ -1305,8 +1357,20 @@ held buttons than two rows hold end in "…". At 720 px tall that page has the n
 the bottom keep theirs.
 
 Calibration replaces the cards with a 720 px dialog card per step: rest (a progress bar, CANCEL only), range
-(FINISH) and result (ACCEPT), each with its live numbers. Esc or East cancels a step and returns to CALIBRATE STICK.
-Every page, the mouse aiming settings included, fits 960 x 540.
+(FINISH) and result (ACCEPT), each with its live numbers. The numbers, here and under LIVE INPUT, are those of the
+stick chosen as the PSP's. While rest and range read the sticks these move no focus; the D-pad and the keyboard do.
+Esc or East cancels a step and returns to CALIBRATE STICK.
+Every page, the mouse aiming settings and the second stick's buttons included, fits 960 x 540.
+
+With CONTROLLER shown, SECOND STICK (#1791) sits in the same place, `SECOND STICK: OFF` until a direction has a button.
+It opens the same kind of dialog card: for each of Up, Down, Left and Right a PSP button chosen with < and > (none, the
+D-pad, then the others; Home and Hold are not offered), and one row with the dead zone (from 10%) and the point a
+direction presses at (to 70%, which a stick pushed to a corner still reaches both ways), in steps of 5%. The second
+stick is the one that does not move the PSP stick, and the lead names it. In the mouse aiming settings the button beside
+DONE says what the mouse does, `MOUSE MOVES THE STICK` or `MOUSE PRESSES BUTTONS`; with buttons, CHOOSE BUTTONS opens
+this page over those settings, and so does the switch while no button is chosen. The game takes the pointer only once a
+direction has a button; until then the lead says that the mouse does nothing. DONE, Esc and East return to where the
+page was opened from.
 
 ### Developer log (built)
 
