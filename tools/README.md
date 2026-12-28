@@ -335,31 +335,41 @@ isolated directory at least three times. The report records generated-C compile 
 sampled peak compiler-process-tree working set, link wall time, object and executable sizes,
 and SHA-256 hashes of normalized fixture-run output. After those repeats, it also runs the
 existing #282 runtime workload matrix once for that compiler/linker pair, using explicit Make
-assignments, a separate `BUILD_DIR` prefix and a per-row `BUILD_ROOT` for targets that honor it.
-The platform-ladder workloads use fixed trees under `build/platform-ladder`, so they are not
-row-isolated; `run_perf_benchmarks.py` runs all workloads sequentially. The report retains each
-workload's status, elapsed time, output and SR_PERF summary path. A failed or skipped runtime matrix is
+assignments and the row's own `BUILD_DIR` prefix and `BUILD_ROOT`; `run_perf_benchmarks.py` runs
+all workloads sequentially. The report retains each workload's status, elapsed time (its own build
+included), output and SR_PERF summary path. A failed or skipped runtime matrix is
 `WORKLOAD_FAILED`, not `MEASURED`. GCC/Clang and the default/lld linker are separate report
 rows; the lld row adds `-fuse-ld=lld` to that run's `LDFLAGS`.
 The common runtime and generated-code flags explicitly disable fast-math and reassociation.
 The comparison omits Makefile's existing GCC-only `-ftrack-macro-expansion=0`
 so that its compile-time and memory results are not biased by that tracking flag; normal builds
 keep their current default.
+The hash covers what the programs print. A compiler's own warnings go to the trial's
+`compiler_events.jsonl` instead, and the normalization drops build roots, host addresses, host
+times, the counts the host's clock paces and the profile stamps that name the toolchain, so two
+compilers can match.
 The harness does not acquire the machine RAM lock, change the default compiler, or apply a
 compiler-specific guest-semantics workaround. Callers running builds must wrap it in the
 machine's RAM lock.
 
+Run it on a machine that does nothing else. When a time differs by more than 5% between repeats,
+the summary gives that spread and no time. `--veto-jobs N` builds the gates, which only pass or fail,
+with N Make jobs; everything measured stays serial. It runs on Windows and Linux; on Linux the
+native tests need an audio device or `SDL_AUDIO_DRIVER=dummy`, and Clang its sanitizer runtime
+(`libclang-rt-18-dev` on Ubuntu 24.04).
+
 ```powershell
 python tools/compiler_compare.py --compilers gcc,clang --linkers default,lld --repeats 3
 python tools/compiler_compare.py --compilers clang --linkers default --repeats 3
-python tools/compiler_compare.py --output build/compiler-compare
+python tools/compiler_compare.py --output build/compiler-compare --veto-jobs 4
 ```
 
 The harness writes `compiler_compare.json` and `compiler_compare.md` beneath
 `--output`. It stores every effective Make flag and the observed compiler argument
 vectors. The repeated-run hash summary identifies unstable output rather than collapsing it
-into a pass. Exit status is `0` when at least one row is measured and none is
-`NOT_AVAILABLE`, `FAILED_VETO`, `FAILED_MEASUREMENT` or `WORKLOAD_FAILED`; a requested compiler or linker
+into a pass. Exit status is `0` when at least one row is measured, none is
+`NOT_AVAILABLE`, `FAILED_VETO`, `FAILED_MEASUREMENT`, `WORKLOAD_FAILED` or `MEASURED_HASH_UNSTABLE`, and the
+rows' hashes do not differ; a requested compiler or linker
 that is unavailable has a named `NOT_AVAILABLE` row and returns `1`. A missing Make executable or invalid
 configuration is exit `2`. No game title, ISO, ELF or PRX input is read. Findings belong
 in issue #317. The measured result snapshot is in

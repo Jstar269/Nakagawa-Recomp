@@ -9,7 +9,10 @@ from __future__ import annotations
 import contextlib
 import json
 import io
+import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -145,6 +148,90 @@ class ProcessTreeSamplingTests(unittest.TestCase):
         self.assertEqual(api_loader.call_count, 2)
 
 
+    def test_linux_sums_the_resident_pages_of_the_tree_below_the_compiler(self) -> None:
+        def stat(pid: int, command: str, parent: int, pages: int) -> str:
+            return f"{pid} ({command}) S {parent} " + "0 " * 19 + f"{pages} 0 0\n"
+
+        rows = {10: ("gcc", 1, 5), 11: ("cc1 (a) b", 10, 700), 12: ("as", 11, 30), 13: ("other", 1, 9000)}
+        with tempfile.TemporaryDirectory() as temporary:
+            proc = Path(temporary)
+            (proc / "self").mkdir()
+            (proc / "14").mkdir()  # ended between the listing and the read: no stat file
+            for pid, (command, parent, pages) in rows.items():
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / "stat").write_text(stat(pid, command, parent, pages), encoding="utf-8")
+            with mock.patch.object(compiler_compare.os, "sysconf", return_value=4096, create=True):
+                self.assertEqual(compiler_compare._linux_process_tree_working_set(10, proc), 735 * 4096)
+                with self.assertRaisesRegex(OSError, "process 99 is gone"):
+                    compiler_compare._linux_process_tree_working_set(99, proc)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads this process from /proc")
+    def test_linux_samples_a_live_process(self) -> None:
+        self.assertGreater(compiler_compare._process_tree_working_set(os.getpid()), 1024 * 1024)
+
+
+class CompilerWrapperTests(unittest.TestCase):
+    """The wrapper keeps a compiler's own words out of the output that is hashed."""
+
+    def wrap(self, script: str, *options: str) -> tuple[int, str, dict[str, Any]]:
+        """Run the wrapper on a compiler that is this Python: its exit code, stderr and event."""
+        with tempfile.TemporaryDirectory() as temporary:
+            events = Path(temporary) / "events.jsonl"
+            completed = subprocess.run(
+                [sys.executable, "-I", str(compiler_compare.ROOT / "tools" / "compiler_compare.py"),
+                 "--_compiler-wrapper", "--compiler", sys.executable, "--", "-c", script, *options],
+                env={**os.environ, "NK_COMPILER_COMPARE_EVENTS": str(events),
+                     "NK_COMPILER_COMPARE_BUILD_ROOT": temporary},
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+            (event,) = compiler_compare._read_events(events)
+        self.assertEqual(completed.stdout, "")
+        return completed.returncode, completed.stderr, event
+
+    def test_a_successful_compile_warns_in_the_event_log_only(self) -> None:
+        code, shown, event = self.wrap("import sys; print('x.c:1: warning: odd', file=sys.stderr)")
+        self.assertEqual((code, shown), (0, ""))
+        self.assertEqual(event["category"], "compile")
+        self.assertIn("x.c:1: warning: odd", event["diagnostics"])
+
+    def test_a_failed_compile_still_shows_its_errors(self) -> None:
+        code, shown, event = self.wrap(
+            "import sys; print('x.c:1: error: bad', file=sys.stderr); sys.exit(3)")
+        self.assertEqual(code, 3)
+        self.assertIn("x.c:1: error: bad", shown)
+        self.assertIn("x.c:1: error: bad", event["diagnostics"])
+
+
+class LaterGateTests(unittest.TestCase):
+    """What Clang met at the later veto gates (#317)."""
+
+    @unittest.skipIf(os.name == "nt", "sr_coro.c uses no feature macro on Windows")
+    @unittest.skipUnless(shutil.which("make") and shutil.which("gcc"), "needs make and gcc")
+    def test_the_mutated_prelude_leaves_the_coroutine_unit_its_declarations(self) -> None:
+        # Clang and GCC 14 refuse an undeclared function; GCC 13 only warns, so ask it to refuse.
+        prelude = "src/rt/fp_convert.h"
+        planned = subprocess.run(
+            ["make", "--no-print-directory", "-n", f"COSIM_FP_CONVERT_PRELUDE={prelude}",
+             "--eval=nk-show-prelude: ; @echo PRELUDE $(COSIM_FP_CONVERT_PRELUDE_FLAG)", "nk-show-prelude"],
+            cwd=compiler_compare.ROOT, capture_output=True, text=True, timeout=300, check=True).stdout
+        flags = next(line.partition("PRELUDE ")[2] for line in planned.splitlines()
+                     if line.startswith("echo PRELUDE "))
+        self.assertIn(f'-include "{prelude}"', flags)
+        completed = subprocess.run(
+            ["gcc", "-fsyntax-only", "-Werror=implicit-function-declaration", "-Isrc/rt",
+             *shlex.split(flags), "src/rt/sr_coro.c"],
+            cwd=compiler_compare.ROOT, capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is not installed")
+    def test_clang_accepts_the_pad_and_pointer_unit_without_sdl(self) -> None:
+        completed = subprocess.run(
+            ["clang", "-std=c11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", "-Isrc/ui",
+             "src/ui/nk_ui_sdl_input.c"],
+            cwd=compiler_compare.ROOT, capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+
 class FakeToolchain:
     """Fake compiler, linker and Make output without executing a build."""
 
@@ -155,6 +242,8 @@ class FakeToolchain:
         self.workload_status = compiler_compare.GATE_PASS
         # (compiler path, trial index) -> semantic_sha256; every trial agrees by default.
         self.semantic_hash: Callable[[str, int], str] = lambda _compiler, _index: "a" * 64
+        # Trial index -> seconds, close enough together to be one time by default.
+        self.compile_seconds: Callable[[int], float] = lambda index: 3.96 + index / 50
         self.gate_calls: list[str] = []
         self.measurement_calls: list[tuple[str, Path]] = []
         self.workload_calls: list[dict[str, Any]] = []
@@ -219,9 +308,9 @@ class FakeToolchain:
         return [
             {
                 "trial": index,
-                "generated_c_compile_wall_seconds": 2.0 + index,
+                "generated_c_compile_wall_seconds": self.compile_seconds(index),
                 "peak_working_set_bytes": 20_000_000 + index,
-                "link_wall_seconds": 0.5 + index / 10,
+                "link_wall_seconds": 0.5 + index / 1000,
                 "object_bytes": 1000,
                 "executable_bytes": 4000,
                 "semantic_sha256": self.semantic_hash(compiler, index),
@@ -510,10 +599,50 @@ class CompilerCompareTests(unittest.TestCase):
     def test_minimum_median_and_hash_stability_are_reported(self) -> None:
         report = self.compare()
         summary = report["toolchains"][0]["measurements"]["summary"]
-        self.assertEqual(summary["generated_c_compile_wall_seconds"]["min"], 3.0)
-        self.assertEqual(summary["generated_c_compile_wall_seconds"]["median"], 4.0)
+        self.assertAlmostEqual(summary["generated_c_compile_wall_seconds"]["min"], 3.98)
+        self.assertAlmostEqual(summary["generated_c_compile_wall_seconds"]["median"], 4.0)
+        self.assertAlmostEqual(summary["time_spread"]["generated_c_compile_wall_seconds"], 0.01)
         self.assertEqual(summary["semantic_sha256"], "a" * 64)
         self.assertTrue(summary["semantic_hash_stable"])
+
+    def _summary_row(self) -> str:
+        markdown = compiler_compare.render_markdown(self.compare())
+        return next(line for line in markdown.splitlines() if line.startswith("| gcc | default |"))
+
+    def test_repeats_that_lie_far_apart_give_no_time_in_the_summary(self) -> None:
+        self.assertIn("| 3.980/4.000 s |", self._summary_row())
+        self.fake.compile_seconds = lambda index: 3.8 + index / 10  # 3.9, 4.0, 4.1: 5 %
+        self.assertIn("| 3.900/4.000 s |", self._summary_row())
+        self.fake.compile_seconds = lambda index: 3.0 + index / 2  # 3.5, 4.0, 4.5: 25 %
+        row = self._summary_row()
+        self.assertIn("| varies by 25% |", row)
+        self.assertNotIn("4.000 s", row)
+        self.assertIn("| 0.501/0.502 s |", row)  # the link times of the same row are close
+
+    def test_the_report_names_the_machine_but_not_the_host(self) -> None:
+        report = self.compare()
+        self.assertEqual(sorted(report["host_machine"]),
+                         ["logical_cpus", "machine", "processor", "release", "system"])
+        markdown = compiler_compare.render_markdown(report)
+        self.assertRegex(markdown, r"(?m)^Machine: .+, \d+ logical CPUs, .+\.$")
+        self.assertNotIn(compiler_compare.platform.node() or "no-node", markdown)
+
+    def test_veto_jobs_reach_the_gates_and_nothing_that_is_measured(self) -> None:
+        def make_jobs() -> set[str]:
+            return {token for command in self.fake.commands for token in command
+                    if token.startswith("-j")}
+
+        self.compare()
+        self.assertEqual(make_jobs(), {"-j1"})
+        self.fake.commands.clear()
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(compiler_compare.main([
+                "--compilers", "gcc", "--linkers", "default", "--make", "mingw32-make",
+                "--python", sys.executable, "--output", str(self.output), "--veto-jobs", "4",
+            ]), 0)
+        self.assertEqual(make_jobs(), {"-j4"})
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            compiler_compare.main(["--veto-jobs", "0"])
 
     def test_v2_report_keeps_runtime_workload_results_in_its_shape(self) -> None:
         report = self.compare()
@@ -834,6 +963,28 @@ class CompilerCompareTests(unittest.TestCase):
                 ["-O0", "-o", str(root / "fixture.exe"), str(root / "fixture.o")], root,
             )
             self.assertEqual((category, generated), ("link", False))
+            # A title links from a response file, and off Windows its output has no suffix.
+            self.assertEqual(compiler_compare._classify_compiler_args(
+                ["-O0", "-o", str(root / "title"), f"@{root / 'link-objects.rsp'}", "-lm"], root),
+                ("link", False))
+            self.assertEqual(compiler_compare._classify_compiler_args(["-dumpmachine"], root),
+                             ("other", False))
+
+    def test_an_executable_without_a_suffix_counts_when_a_link_wrote_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "trial-1"
+            root.mkdir()
+            (root / "title").write_bytes(b"t" * 5)
+            (root / "check.exe").write_bytes(b"c" * 7)
+            (root / "notes").write_bytes(b"n" * 100)
+            outside = Path(temp) / "elsewhere"
+            outside.write_bytes(b"o" * 1000)
+            links = [{"argv": ["-o", str(root / "title"), "@objects.rsp"]},
+                     {"argv": ["-o", str(root / "check.exe"), "check.o"]},
+                     {"argv": ["-o", str(root / "title"), "@objects.rsp"]},
+                     {"argv": ["-o", str(outside), "other.o"]},
+                     {"argv": ["-o", str(root / "never-written"), "other.o"]}]
+            self.assertEqual(compiler_compare._executable_bytes(root, links), 12)
 
     def test_semantic_hash_normalizes_trial_build_roots(self) -> None:
         first = compiler_compare._semantic_digest([("display-smoke-run", "PASS: C:/root/a")],
@@ -872,6 +1023,26 @@ class CompilerCompareTests(unittest.TestCase):
         a = compiler_compare._semantic_digest([("production-smoke", first)], compiler_compare.ROOT / "build" / "a")
         b = compiler_compare._semantic_digest([("production-smoke", second)], compiler_compare.ROOT / "build" / "b")
         self.assertEqual(a, b)
+
+    def test_semantic_hash_ignores_what_the_host_paces_and_what_names_the_toolchain(self) -> None:
+        def digest(*lines: str) -> str:
+            return cast(str, compiler_compare._semantic_digest(
+                [("display-smoke-run", "\n".join(lines) + "\n")], compiler_compare.ROOT / "build" / "a"))
+
+        # glibc's %p writes the second 0x.
+        first = digest("generated profile: 609696887adb1391dc23", "runtime profile: d886ad43cb169dd53c54",
+                       "codegen profile: 1ebe48943d553170628d", "vaddr=0x08804000 SR_HOST=0x0x7fa4538ff010",
+                       "DISPLAY_FLIGHT_SMOKE ge=4 set_framebuf=60 host_present=32,32 pixels=EXACT",
+                       "DISPLAY_SMOKE_VRAMDUMP first_present_vblank=2 png_pixels=IDENTICAL")
+        same = ("generated profile: efac1144a5cf136a6b88", "runtime profile: e06e5327a52a29cf7dc0",
+                "codegen profile: 1ebe48943d553170628d", "vaddr=0x08804000 SR_HOST=0x0x7ff5c30ff010",
+                "DISPLAY_FLIGHT_SMOKE ge=4 set_framebuf=60 host_present=39,38 pixels=EXACT",
+                "DISPLAY_SMOKE_VRAMDUMP first_present_vblank=5 png_pixels=IDENTICAL")
+        self.assertEqual(first, digest(*same))
+        # The guest's own counts, its addresses and the generated C's inputs still count.
+        for old, new in (("set_framebuf=60", "set_framebuf=61"), ("vaddr=0x08804000", "vaddr=0x08804004"),
+                         ("codegen profile: 1ebe", "codegen profile: 2ebe"), ("pixels=EXACT", "pixels=OFF")):
+            self.assertNotEqual(first, digest(*(line.replace(old, new) for line in same)), new)
 
     def _make_trial(self, root: Path, outputs: list[tuple[str, str]]) -> dict[str, Any]:
         root.mkdir(parents=True, exist_ok=True)

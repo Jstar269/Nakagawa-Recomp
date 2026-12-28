@@ -33,7 +33,11 @@ COSIM_BASE_ADDR  := 0x08900000
 # and direct production-helper translation units.
 COSIM_INTERP_SRC ?= src/rt/guest_interp.c
 COSIM_FP_CONVERT_PRELUDE ?=
-COSIM_FP_CONVERT_PRELUDE_FLAG = $(if $(strip $(COSIM_FP_CONVERT_PRELUDE)),-include "$(COSIM_FP_CONVERT_PRELUDE)",)
+# The prelude is read before a source's own first line and includes <math.h>, so the _GNU_SOURCE
+# that src/rt/sr_coro.c sets for itself would come too late: pthread_getattr_np stays undeclared,
+# which Clang and GCC 14 refuse, and no mutant gets a verdict (#317). The flag sets it here, where
+# sr_coro.c does (not on Windows).
+COSIM_FP_CONVERT_PRELUDE_FLAG = $(if $(strip $(COSIM_FP_CONVERT_PRELUDE)),$(if $(filter windows,$(NK_TARGET_OS)),,-D_GNU_SOURCE )-include "$(COSIM_FP_CONVERT_PRELUDE)",)
 COSIM_FPU_REFERENCE_SRC ?= tests/fixtures/cosim/fpu_reference.c
 COSIM_CODEGEN_ARGS ?= --stack-census
 COSIM_LDFLAGS ?= $(filter -fuse-ld=lld,$(LDFLAGS))
