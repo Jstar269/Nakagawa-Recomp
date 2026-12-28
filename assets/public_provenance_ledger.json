@@ -4117,6 +4117,28 @@
       }
     },
     {
+      "path": "src/player/steam_art.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "steam_artwork_2810_20261227",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/player/steam_art.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "steam_artwork_2810_20261227",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "src/player/ui/launcher_secret.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -10606,6 +10628,17 @@
       }
     },
     {
+      "path": "src/rt/iso_mods.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "disc_mods_and_port_seam_6047_3400_20261227",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "src/rt/iso_public.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -10818,6 +10851,28 @@
         "evidence_tier": "S",
         "generator": "documented public-source data path",
         "source_family": "public source data"
+      }
+    },
+    {
+      "path": "src/rt/nk_port.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "disc_mods_and_port_seam_6047_3400_20261227",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "src/rt/nk_port.h",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "disc_mods_and_port_seam_6047_3400_20261227",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
       }
     },
     {
@@ -21226,6 +21281,14 @@
       }
     },
     {
+      "path": "tools/test_disc_mods.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_disc_verify.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -22582,6 +22645,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_port_seam.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {
